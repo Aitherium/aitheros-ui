@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
+<title>GargBot — Simple Desktop</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg-deep); color: var(--text-primary); user-select: none;
+    font: 13px/1.4 var(--font-sans);
+  }
+  .shell {
+    display: flex; flex-direction: column; height: 100%;
+    padding: 14px; gap: 12px;
+    border: 1px solid var(--dg-accent-border);
+    background: linear-gradient(180deg, var(--bg-base) 0%, var(--bg-deep) 100%);
+  }
+  .hdr {
+    display: flex; align-items: center; gap: 10px;
+    -webkit-app-region: drag;
+  }
+  .hdr button { -webkit-app-region: no-drag; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: var(--dg-accent-soft);
+    border: 1px solid var(--dg-accent-border);
+    color: var(--accent-primary); font-weight: 800; font-size: 16px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .title-col { flex: 1; }
+  .title { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .sub { font-size: 11px; color: #7C88A6; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: rgba(74, 222, 128, 0.12);
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    font: 600 11px/1 "JetBrains Mono", "Consolas", monospace; color: #4ADE80;
+  }
+  .pill.warn {
+    background: rgba(250, 204, 21, 0.12);
+    border-color: rgba(250, 204, 21, 0.35);
+    color: #FACC15;
+  }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    transition: background 90ms ease, border-color 90ms ease;
+  }
+  .icon-btn {
+    width: 28px; height: 28px; border-radius: 7px;
+    border: 1px solid #1E2433; background: #0C0E13; color: #8A94B0; font-size: 13px;
+  }
+  .icon-btn:hover { color: #FFF; border-color: rgba(0,229,255,0.45); }
+  .grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+  }
+  .card {
+    background: #0C0E13; border: 1px solid #1E2433; border-radius: 10px;
+    padding: 12px; flex-direction: column; align-items: flex-start; gap: 4px;
+  }
+  .card:hover { background: #141A28; border-color: rgba(0, 229, 255, 0.48); }
+  .card.primary {
+    grid-column: span 2;
+    background: linear-gradient(135deg, rgba(0,229,255,0.14) 0%, rgba(12,14,19,0.95) 65%);
+    border-color: rgba(0, 229, 255, 0.45);
+  }
+  .card .ct { font-weight: 700; font-size: 13.5px; color: #F0F5FC; }
+  .card .cd { font-size: 11.5px; color: #8A94B0; }
+  .chat-box {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+    background: #0A0C11; border: 1px solid #1B2231; border-radius: 10px;
+    padding: 10px;
+  }
+  .chat-hdr {
+    font: 700 10px/1 "JetBrains Mono", "Consolas", monospace;
+    letter-spacing: 0.9px; color: #6B7694;
+  }
+  .feed {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    user-select: text; padding-right: 4px;
+  }
+  .feed::-webkit-scrollbar { width: 5px; }
+  .feed::-webkit-scrollbar-thumb { background: #252D40; border-radius: 4px; }
+  .msg {
+    padding: 8px 10px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap;
+    border: 1px solid #1C2333; background: #0E121B; color: #DCE6F2;
+  }
+  .msg.me { align-self: flex-end; background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.35); color: #FFF; }
+  .composer { display: flex; gap: 6px; }
+  input {
+    flex: 1; min-width: 0; height: 34px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid #242D40;
+    background: #07080B; color: #F0F5FC; font: inherit; outline: none;
+  }
+  input:focus { border-color: rgba(0, 229, 255, 0.55); }
+  .send {
+    height: 34px; padding: 0 14px; border-radius: 8px;
+    background: rgba(0, 229, 255, 0.18); border: 1px solid rgba(0, 229, 255, 0.5);
+    color: #00E5FF; font-weight: 700; font-size: 12px;
+  }
+  .send:hover { background: rgba(0, 229, 255, 0.28); }
+  .foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hdr">
+    <div class="logo">G</div>
+    <div class="title-col">
+      <div class="title">GargBot</div>
+      <div class="sub">Simple Studio &amp; Assistant</div>
+    </div>
+    <div class="pill" id="statusPill">● Ready</div>
+    <button class="icon-btn" id="minBtn" title="Hide">—</button>
+  </div>
+
+  <div class="grid">
+    <button class="card primary" data-cmd="app.gargbot">
+      <div class="ct">✦ Open GargBot Studio</div>
+      <div class="cd">Film Desk, episodes, scripts &amp; full workspace</div>
+    </button>
+    <button class="card" data-cmd="app.mediaforge">
+      <div class="ct">◈ Media Forge</div>
+      <div class="cd">Images, characters &amp; video</div>
+    </button>
+    <button class="card" data-cmd="talk.toggle">
+      <div class="ct">◉ Talk to GargBot</div>
+      <div class="cd">Hands-free voice input</div>
+    </button>
+    <button class="card" data-cmd="note.new">
+      <div class="ct">✎ Quick Note</div>
+      <div class="cd">Save an idea fast</div>
+    </button>
+    <button class="card" data-cmd="snip.region">
+      <div class="ct">✂ Screen Snip</div>
+      <div class="cd">Capture &amp; send to GargBot</div>
+    </button>
+  </div>
+
+  <div class="chat-box">
+    <div class="chat-hdr">ASK GARGBOT</div>
+    <div class="feed" id="feed">
+      <div class="msg">Ready when you are, Jason. Ask anything below, or click GargBot Studio to open your full workspace.</div>
+    </div>
+    <div class="composer">
+      <input id="prompt" type="text" placeholder="Ask GargBot anything…" autocomplete="off" />
+      <button class="send" id="sendBtn">Send</button>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>Press Copilot key or Alt+Space</span>
+    <div class="dg-swatches">
+      <button class="dg-swatch" style="background:#00E5FF" data-accent="#00E5FF" title="Cyan"></button>
+      <button class="dg-swatch" style="background:#FACC15" data-accent="#FACC15" title="GargBot Gold"></button>
+      <button class="dg-swatch" style="background:#22C55E" data-accent="#22C55E" title="Emerald"></button>
+      <input class="dg-color-pick" type="color" id="gbColorPick" value="#00E5FF" title="Custom Accent" />
+    </div>
+    <span id="hostHint">Connected</span>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  document.querySelectorAll("[data-cmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+  document.getElementById("minBtn").addEventListener("click", () => api.run?.("gargbot.hide"));
+
+  const feed = document.getElementById("feed");
+  const input = document.getElementById("prompt");
+  const sendBtn = document.getElementById("sendBtn");
+
+  function pushMsg(text, me = false) {
+    const d = document.createElement("div");
+    d.className = "msg" + (me ? " me" : "");
+    d.textContent = text;
+    feed.appendChild(d);
+    feed.scrollTop = feed.scrollHeight;
+    return d;
+  }
+
+  async function send() {
+    const q = input.value.trim();
+    if (!q) return;
+    input.value = "";
+    pushMsg(q, true);
+    const pending = pushMsg("Thinking…", false);
+    try {
+      const reply = await api.ask?.(q, false);
+      pending.textContent = reply || "GargBot is waking up — try again in a second.";
+    } catch {
+      pending.textContent = "Could not reach GargBot right now — click Open GargBot Studio.";
+    }
+  }
+  sendBtn.addEventListener("click", send);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+
+  async function refreshStatus() {
+    try {
+      const t = await api.getTelemetry?.();
+      const pill = document.getElementById("statusPill");
+      const hint = document.getElementById("hostHint");
+      if (t) {
+        pill.textContent = "● Ready";
+        pill.className = "pill";
+        hint.textContent = t.awshOk ? "Local + Cloud ready" : "Cloud ready";
+      }
+    } catch {}
+  }
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v) r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+    }
+    const pick = document.getElementById("gbColorPick");
+    if (pick && p.accent_primary && /^#[0-9a-fA-F]{6}$/.test(p.accent_primary)) pick.value = p.accent_primary;
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+  document.querySelectorAll(".dg-swatch").forEach((b) => {
+    b.addEventListener("click", () => {
+      const p = { accent_primary: b.getAttribute("data-accent") };
+      applyPalette(p);
+      api.setTheme?.(p);
+    });
+  });
+  document.getElementById("gbColorPick")?.addEventListener("input", (e) => {
+    const p = { accent_primary: e.target.value };
+    applyPalette(p);
+    api.setTheme?.(p);
+  });
+  refreshStatus();
+  setInterval(refreshStatus, 15000);
+})();
+</script>
+</body>
+</html>

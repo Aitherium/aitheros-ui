@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
+<title>Aither Encasing Rail</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg-deep); color: var(--text-primary); user-select: none;
+    font: 12px/1.35 var(--font-sans);
+  }
+  .rail {
+    display: flex; flex-direction: column; height: 100%;
+    padding: 10px; gap: 7px; border-right: 1px solid var(--border-subtle);
+    background: var(--dg-glass-bg);
+  }
+  .avatar-card {
+    background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-base) 100%);
+    border: 1px solid var(--dg-accent-border); border-radius: 12px;
+    padding: 8px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .av-hdr { display: flex; align-items: center; gap: 6px; }
+  .dot { color: var(--accent-primary); font-size: 10px; }
+  .av-title { flex: 1; font-weight: 700; font-size: 13px; }
+  .av-title span { color: #6B7694; font-weight: 500; font-size: 11px; margin-left: 3px; }
+  .av-img-wrap {
+    height: 148px; border-radius: 8px; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #161F33 0%, #080A0F 100%);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .av-img-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .av-fallback {
+    width: 68px; height: 68px; border-radius: 50%;
+    border: 2px solid rgba(0,229,255,0.65);
+    background: radial-gradient(circle, rgba(0,229,255,0.35), rgba(7,8,11,0.9));
+    display: flex; align-items: center; justify-content: center;
+    font-size: 26px; color: #00E5FF;
+  }
+  .btn-row { display: flex; gap: 6px; }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background 90ms ease, border-color 90ms ease;
+  }
+  .primary-pill {
+    flex: 1; background: var(--dg-accent-soft);
+    border: 1px solid var(--dg-accent-border); border-radius: 8px;
+    padding: 6px 8px; color: var(--accent-primary); font-weight: 700; font-size: 12px;
+  }
+  .primary-pill:hover { background: var(--dg-accent-hover); }
+  .ghost-btn {
+    border: 1px solid transparent; border-radius: 8px;
+    padding: 5px 8px; color: var(--text-primary); font-weight: 500;
+  }
+  .ghost-btn:hover { background: var(--bg-elevated); border-color: var(--dg-accent-border); color: #FFF; }
+  .nav { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
+  .nav::-webkit-scrollbar { width: 5px; }
+  .nav::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: 4px; }
+  .sec {
+    color: var(--text-muted); font: 700 10px/1.2 var(--font-mono);
+    letter-spacing: 0.8px; margin: 8px 0 3px 4px;
+  }
+  .nav-item {
+    width: 100%; justify-content: flex-start; padding: 6px 9px;
+    border-radius: 8px; border: 1px solid transparent; color: var(--text-primary);
+  }
+  .nav-item:hover { background: var(--bg-elevated); border-color: var(--dg-accent-border); color: #FFF; }
+  .nav-item .ic { width: 18px; text-align: center; color: var(--accent-primary); font-size: 13px; }
+  .nav-item .lbl { flex: 1; text-align: left; }
+  .badge {
+    background: rgba(239,68,68,0.88); color: #FFF; border-radius: 9px;
+    padding: 1px 6px; font-size: 10px; font-weight: 700;
+  }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tile {
+    background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 8px;
+    padding: 7px 8px; flex-direction: column; align-items: flex-start; gap: 1px;
+  }
+  .tile:hover { background: var(--bg-elevated); border-color: var(--dg-accent-border); }
+  .tile .t { font-weight: 700; font-size: 12px; color: var(--text-primary); }
+  .tile .s { font: 10.5px/1.2 var(--font-mono); color: var(--text-muted); }
+  .bar-track { width: 100%; height: 4px; border-radius: 3px; background: var(--bg-overlay); overflow: hidden; margin-top: 3px; }
+  .bar-fill { height: 100%; width: 0%; border-radius: 3px; background: var(--dg-gradient); transition: width 220ms ease; }
+  .mini-handle {
+    display: none; width: 100%; height: 100%; cursor: pointer;
+    background: linear-gradient(180deg, var(--dg-accent-soft), var(--dg-accent-border), var(--dg-accent-soft));
+    border-right: 2px solid var(--accent-primary);
+  }
+  .theme-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 8px; border-radius: 8px;
+    background: var(--bg-surface); border: 1px solid var(--border-subtle);
+  }
+  .theme-lbl { font: 700 9.5px/1 var(--font-mono); color: var(--text-muted); letter-spacing: 0.6px; }
+  body.minimized .rail { display: none; }
+  body.minimized .mini-handle { display: block; }
+  .tile.switch {
+    background: rgba(74, 222, 128, 0.10); border-color: rgba(74, 222, 128, 0.44);
+  }
+  .tile.switch .t { color: #4ADE80; }
+  .tile.switch:hover { background: rgba(74, 222, 128, 0.20); }
+</style>
+</head>
+<body>
+<div class="mini-handle" id="miniHandle" title="Restore Aither Left Rail"></div>
+<div class="rail">
+  <div class="avatar-card">
+    <div class="av-hdr">
+      <span class="dot">●</span>
+      <div class="av-title">Aither <span>Prime</span></div>
+      <button class="ghost-btn" title="Minimize Rail to 8px Edge Handle" data-cmd="shell.minimize-left">—</button>
+      <button class="ghost-btn" title="Switch back to Standard Desktop (Ctrl+Alt+Shift+A)" data-cmd="shell.off">⇄</button>
+    </div>
+    <div class="av-img-wrap" id="avWrap">
+      <div class="av-fallback">✦</div>
+    </div>
+    <div class="btn-row">
+      <button class="primary-pill" data-cmd="radial.open">✦ Radial</button>
+      <button class="ghost-btn" data-cmd="shell.sidecar">◨ Connect</button>
+    </div>
+  </div>
+
+  <div class="nav">
+    <div class="sec">CAPTURE & VOICE</div>
+    <button class="nav-item" data-cmd="snip.region"><span class="ic">✂</span><span class="lbl">Freeze Snip</span></button>
+    <button class="nav-item" data-cmd="talk.toggle"><span class="ic">◉</span><span class="lbl">Talk (Voice)</span></button>
+    <button class="nav-item" data-cmd="audio.settings"><span class="ic">♪</span><span class="lbl">Audio & Voice</span></button>
+    <button class="nav-item" data-cmd="note.new"><span class="ic">✎</span><span class="lbl">Quick Note</span></button>
+
+    <div class="sec">WORKSPACE</div>
+    <button class="nav-item" data-cmd="app.aitherone"><span class="ic">◆</span><span class="lbl">AitherOne</span></button>
+    <button class="nav-item" data-cmd="app.artcraft"><span class="ic">◈</span><span class="lbl">ArtCraft Studio</span></button>
+    <button class="nav-item" data-cmd="console.open"><span class="ic">◎</span><span class="lbl">AitherBrowser</span></button>
+    <button class="nav-item" data-cmd="desktop.overlay.toggle"><span class="ic">✧</span><span class="lbl">Living Desktop</span></button>
+    <button class="nav-item" data-cmd="terminal.open"><span class="ic">&gt;_</span><span class="lbl">AitherShell</span></button>
+    <button class="nav-item" data-cmd="files.open"><span class="ic">▤</span><span class="lbl">Files</span></button>
+
+    <div class="sec">FLEET & SPIRITS</div>
+    <button class="nav-item" data-cmd="shell.hotbar"><span class="ic">▦</span><span class="lbl">MMO F1–F10 Hotbar</span></button>
+    <button class="nav-item" data-cmd="gargbot.open"><span class="ic">G</span><span class="lbl">GargBot (Simple)</span></button>
+    <button class="nav-item" data-cmd="shell.spirits"><span class="ic">✦</span><span class="lbl">8 Spirit Fairies</span><span class="badge" id="inbBadge" hidden>0</span></button>
+    <button class="nav-item" data-cmd="shell.system"><span class="ic">▦</span><span class="lbl">System & GPU HUD</span></button>
+    <button class="nav-item" data-cmd="app.pulse"><span class="ic">♥</span><span class="lbl">Fleet Pulse</span></button>
+    <button class="nav-item" data-cmd="settings.open"><span class="ic">⚙</span><span class="lbl">Settings</span></button>
+  </div>
+
+  <div class="theme-row">
+    <span class="theme-lbl">DARKGLASS</span>
+    <div class="dg-swatches">
+      <button class="dg-swatch" style="background:#00E5FF" data-accent="#00E5FF" data-sec="#8B5CF6" title="Aither Cyan"></button>
+      <button class="dg-swatch" style="background:#A855F7" data-accent="#A855F7" data-sec="#38BDF8" title="Cosmic Violet"></button>
+      <button class="dg-swatch" style="background:#22C55E" data-accent="#22C55E" data-sec="#00E5FF" title="Emerald Matrix"></button>
+      <button class="dg-swatch" style="background:#F59E0B" data-accent="#F59E0B" data-sec="#FB7185" title="Solar Amber"></button>
+      <button class="dg-swatch" style="background:#F43F5E" data-accent="#F43F5E" data-sec="#FB923C" title="Crimson Forge"></button>
+      <input class="dg-color-pick" type="color" id="dgColorPick" value="#00E5FF" title="Custom DarkGlass Accent" />
+    </div>
+  </div>
+
+  <div class="tiles">
+    <button class="tile" data-cmd="terminal.open">
+      <div class="t">awsh</div>
+      <div class="s" id="tAwsh">ready</div>
+    </button>
+    <button class="tile" data-cmd="shell.system">
+      <div class="t" id="tGpuName">GPU</div>
+      <div class="s" id="tGpu">checking…</div>
+      <div class="bar-track"><div class="bar-fill" id="bGpu"></div></div>
+    </button>
+    <button class="tile" data-cmd="app.pulse">
+      <div class="t">Pulse</div>
+      <div class="s" id="tPulse">live</div>
+      <div class="bar-track"><div class="bar-fill" id="bRam"></div></div>
+    </button>
+    <button class="tile switch" data-cmd="shell.off">
+      <div class="t">⇄ Desktop</div>
+      <div class="s">Ctrl+Alt+Shift+A</div>
+    </button>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  document.querySelectorAll("[data-cmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+  document.getElementById("miniHandle")?.addEventListener("click", () => api.run?.("shell.minimize-left"));
+  api.onTab?.((tab) => {
+    if (tab === "__left_min") document.body.classList.add("minimized");
+    else if (tab === "__left_max") document.body.classList.remove("minimized");
+  });
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v) r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+    }
+    const pick = document.getElementById("dgColorPick");
+    if (pick && p.accent_primary && /^#[0-9a-fA-F]{6}$/.test(p.accent_primary)) pick.value = p.accent_primary;
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+  document.querySelectorAll(".dg-swatch").forEach((b) => {
+    b.addEventListener("click", () => {
+      const p = { accent_primary: b.getAttribute("data-accent"), accent_secondary: b.getAttribute("data-sec") };
+      applyPalette(p);
+      api.setTheme?.(p);
+    });
+  });
+  document.getElementById("dgColorPick")?.addEventListener("input", (e) => {
+    const p = { accent_primary: e.target.value };
+    applyPalette(p);
+    api.setTheme?.(p);
+  });
+  api.getAvatarUrl?.().then((url) => {
+    if (!url) return;
+    const wrap = document.getElementById("avWrap");
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = "Aither";
+    img.onload = () => { wrap.innerHTML = ""; wrap.appendChild(img); };
+  }).catch(() => {});
+
+  async function refresh() {
+    try {
+      const t = await api.getTelemetry?.();
+      if (t) {
+        document.getElementById("tAwsh").textContent = t.awshOk ? "ready" : "standby";
+        if (t.gpuName) document.getElementById("tGpuName").textContent = t.gpuName;
+        document.getElementById("tGpu").textContent = t.vramTot ? `${t.vramUsed}/${t.vramTot}M` : `RAM ${t.ramPct}%`;
+        const bGpu = document.getElementById("bGpu");
+        if (bGpu && t.vramTot) bGpu.style.width = `${Math.min(100, Math.round((t.vramUsed / t.vramTot) * 100))}%`;
+        const bRam = document.getElementById("bRam");
+        if (bRam) bRam.style.width = `${Math.min(100, Number(t.ramPct || 0))}%`;
+      }
+      const p = await api.getPulse?.();
+      if (p && Array.isArray(p.hosts) && p.hosts.length) {
+        const fresh = p.hosts.filter((h) => !h.stale).length;
+        document.getElementById("tPulse").textContent = `${fresh}/${p.hosts.length} hosts`;
+      }
+      const inb = await api.getInbox?.();
+      const b = document.getElementById("inbBadge");
+      if (inb && inb.length > 0) { b.textContent = String(inb.length); b.hidden = false; }
+      else { b.hidden = true; }
+    } catch {}
+  }
+  refresh();
+  setInterval(refresh, 7000);
+})();
+</script>
+</body>
+</html>

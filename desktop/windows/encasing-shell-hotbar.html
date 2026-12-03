@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>Aither MMO Hotbar</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: var(--text-primary); user-select: none;
+    font: 11px/1.2 var(--font-sans);
+  }
+  .bar {
+    height: 100%; display: flex; align-items: center; gap: 5px;
+    padding: 4px 8px;
+    background: var(--dg-glass-bg);
+    border: 1px solid var(--dg-accent-border);
+    border-radius: 10px;
+  }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+  }
+  .pager {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; height: 42px; min-width: 78px; padding: 0 6px;
+    border-radius: 7px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+  }
+  .pager-row { display: flex; align-items: center; gap: 5px; }
+  .pager-lbl {
+    font: 700 9.5px/1 var(--font-mono);
+    letter-spacing: 0.7px; color: var(--accent-primary);
+  }
+  .arr { color: var(--text-muted); font-size: 9px; padding: 1px 3px; }
+  .arr:hover { color: var(--accent-primary); }
+  .dots { display: flex; gap: 4px; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--border-default); }
+  .dot.on { background: var(--accent-primary); box-shadow: 0 0 6px var(--dg-accent-border); }
+  .slots { display: flex; flex: 1; gap: 4px; overflow: hidden; }
+  .slot {
+    flex: 1; min-width: 0; height: 42px; padding: 3px 5px;
+    border-radius: 7px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    flex-direction: column; gap: 2px; position: relative;
+  }
+  .slot:hover { background: var(--bg-elevated); border-color: var(--dg-accent-border); }
+  .slot.hi { border-color: rgba(250, 204, 21, 0.55); }
+  .slot .k {
+    position: absolute; top: 3px; left: 5px;
+    font: 700 8.5px/1 var(--font-mono); color: #FACC15;
+  }
+  .slot .ic { font-size: 13px; color: var(--accent-primary); margin-top: 2px; }
+  .slot .lb { font-size: 10px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .close-btn {
+    width: 24px; height: 42px; border-radius: 7px;
+    background: var(--bg-surface); border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 12px;
+  }
+  .close-btn:hover { color: #FFF; border-color: rgba(239,68,68,0.5); }
+</style>
+</head>
+<body>
+<div class="bar" id="bar">
+  <div class="pager" title="Scroll wheel or click arrows to cycle hotbar rows (1: APPS · 2: SPIRITS · 3: MEDIA)">
+    <div class="pager-row">
+      <button class="arr" id="prev">◄</button>
+      <span class="pager-lbl" id="rowLbl">1 APPS</span>
+      <button class="arr" id="next">►</button>
+    </div>
+    <div class="dots">
+      <span class="dot on" data-d="0"></span>
+      <span class="dot" data-d="1"></span>
+      <span class="dot" data-d="2"></span>
+    </div>
+  </div>
+  <div class="slots" id="slots"></div>
+  <button class="close-btn" id="hideBtn" title="Hide Hotbar">×</button>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const ROWS = [
+    {
+      label: "1 APPS",
+      items: [
+        { k: "F1", ic: ">_", lb: "Term", cmd: "terminal.open", hi: true },
+        { k: "F2", ic: "✦", lb: "awsh", cmd: "terminal.open" },
+        { k: "F3", ic: "◎", lb: "Web", cmd: "console.open" },
+        { k: "F4", ic: "▤", lb: "Files", cmd: "files.open" },
+        { k: "F5", ic: "◉", lb: "Chat", cmd: "spirit.aither" },
+        { k: "F6", ic: "✧", lb: "Iris", cmd: "spirit.iris" },
+        { k: "F7", ic: "◆", lb: "One", cmd: "app.aitherone" },
+        { k: "F8", ic: "◈", lb: "Draw", cmd: "app.artcraft" },
+        { k: "F9", ic: "✂", lb: "Snip", cmd: "snip.region" },
+        { k: "F10", ic: "✦", lb: "Radial", cmd: "radial.open" },
+      ],
+    },
+    {
+      label: "2 SPIRITS",
+      items: [
+        { k: "F1", ic: "✦", lb: "Aither", cmd: "spirit.aither", hi: true },
+        { k: "F2", ic: "◈", lb: "Atlas", cmd: "spirit.atlas" },
+        { k: "F3", ic: "⚙", lb: "Demi", cmd: "spirit.demiurge" },
+        { k: "F4", ic: "◎", lb: "Lyra", cmd: "spirit.lyra" },
+        { k: "F5", ic: "✧", lb: "Iris", cmd: "spirit.iris" },
+        { k: "F6", ic: "▤", lb: "Vera", cmd: "spirit.vera" },
+        { k: "F7", ic: "✎", lb: "Saga", cmd: "spirit.saga" },
+        { k: "F8", ic: "◉", lb: "Hera", cmd: "spirit.hera" },
+        { k: "F9", ic: "♥", lb: "Pulse", cmd: "app.pulse" },
+        { k: "F10", ic: "◨", lb: "Connect", cmd: "shell.sidecar" },
+      ],
+    },
+    {
+      label: "3 MEDIA",
+      items: [
+        { k: "F1", ic: "◈", lb: "Forge", cmd: "app.mediaforge", hi: true },
+        { k: "F2", ic: "◎", lb: "Eusyra", cmd: "app.eusyra" },
+        { k: "F3", ic: "✦", lb: "GargBot", cmd: "app.gargbot" },
+        { k: "F4", ic: "◈", lb: "ArtCraft", cmd: "app.artcraft" },
+        { k: "F5", ic: "◉", lb: "Talk", cmd: "talk.toggle" },
+        { k: "F6", ic: "♪", lb: "Audio", cmd: "audio.settings" },
+        { k: "F7", ic: "✎", lb: "Note", cmd: "note.new" },
+        { k: "F8", ic: "▦", lb: "HUD", cmd: "shell.system" },
+        { k: "F9", ic: "✧", lb: "Overlay", cmd: "desktop.overlay.toggle" },
+        { k: "F10", ic: "⇄", lb: "Desktop", cmd: "shell.off" },
+      ],
+    },
+  ];
+  let idx = Number(localStorage.getItem("awdesk-hotbar-row") || "0") || 0;
+  idx = ((idx % ROWS.length) + ROWS.length) % ROWS.length;
+
+  function render() {
+    const row = ROWS[idx];
+    document.getElementById("rowLbl").textContent = row.label;
+    document.querySelectorAll(".dot").forEach((d, i) => d.classList.toggle("on", i === idx));
+    const el = document.getElementById("slots");
+    el.innerHTML = "";
+    row.items.forEach((it) => {
+      const b = document.createElement("button");
+      b.className = "slot" + (it.hi ? " hi" : "");
+      b.title = `${it.k} · ${it.lb}`;
+      b.innerHTML = `<span class="k">${it.k}</span><span class="ic">${it.ic}</span><span class="lb">${it.lb}</span>`;
+      b.addEventListener("click", () => api.run?.(it.cmd));
+      el.appendChild(b);
+    });
+  }
+  function step(delta) {
+    idx = (idx + delta + ROWS.length) % ROWS.length;
+    try { localStorage.setItem("awdesk-hotbar-row", String(idx)); } catch {}
+    render();
+  }
+  document.getElementById("prev").addEventListener("click", () => step(-1));
+  document.getElementById("next").addEventListener("click", () => step(1));
+  document.getElementById("hideBtn").addEventListener("click", () => api.run?.("shell.hotbar"));
+  document.getElementById("bar").addEventListener("wheel", (e) => {
+    if (Math.abs(e.deltaY) < 4) return;
+    e.preventDefault();
+    step(e.deltaY > 0 ? 1 : -1);
+  }, { passive: false });
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v) r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+    }
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+  render();
+})();
+</script>
+</body>
+</html>
