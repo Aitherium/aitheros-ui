@@ -1,0 +1,2233 @@
+#!/usr/bin/env python3
+"""
+awnix-mission-control-server — AitherOS Command Center & Live Hands-Free Multi-Agent Voice Room (:9446).
+
+A real room full of collaborating Spirits (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera):
+  - Hands-Free Live Mic (`pw-record` + RMS VAD + warm Whisper `:10004/v1/audio/transcriptions`)
+    auto-pauses while Spirits speak so there is ZERO echo loop, then auto-resumes listening!
+  - Smart Natural Room Router (backed by /home/wzns/.local/lib/awnix-voice-room):
+      * Direct address ("Demiurge, ...", "Atlas and Iris, ...") -> those Spirits respond in turn
+      * Domain keywords (code -> Demiurge, GPU/ops -> Atlas, visual -> Iris, research -> Lyra, etc.)
+      * Roundtable ("hey team", "everyone", "brainstorm", "what do you all think") -> sequential
+        collaborative roundtable where each Spirit sees and builds on earlier speakers!
+      * Stop phrases ("stop", "pause listening") -> pauses mic cleanly
+  - Distinct Serialized Voice Playback (`:10004/v1/audio/speech` + `pw-play` over floor lock)
+  - Live AitherMesh Fleet & Hardware telemetry + Desktop Window controls (zero redundant clutter!)
+"""
+
+from __future__ import annotations
+
+import array
+import base64
+import concurrent.futures
+import http.server
+import io
+import json
+import math
+import os
+import queue
+import re
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+import wave
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Import real voice_room router & 3-node A2A mesh module if installed on host
+VR_LIB = "/home/wzns/.local/lib/awnix-voice-room"
+if os.path.isdir(VR_LIB) and VR_LIB not in sys.path:
+    sys.path.insert(0, VR_LIB)
+
+from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
+_a2a_mesh._load_mesh_env()
+
+ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
+ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
+LLM_PORT = os.environ.get("AWNIX_MODEL_PORT", "10000")
+LLM_URL = f"http://127.0.0.1:{LLM_PORT}/v1/chat/completions"
+HOST_5090 = os.environ.get("AWNIX_5090_HOST", "desktop-wsl")
+HOST_SPARK = os.environ.get("AWNIX_SPARK_HOST", "dgx-spark")
+SPARK_LLM_URL = os.environ.get("AWNIX_SPARK_LLM_URL", f"http://{HOST_SPARK}:8124/v1/chat/completions")
+SPARK_MODEL = os.environ.get("AWNIX_SPARK_MODEL", "deepseek-v4-flash")
+IMAGE_GEN_URL = os.environ.get("AWNIX_IMAGE_GEN_URL", f"http://{HOST_5090}:8098/v1/images/generations")
+STT_PORT = os.environ.get("AWNIX_STT_PORT", "10004")
+STT_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/transcriptions"
+TTS_URL = f"http://127.0.0.1:{STT_PORT}/v1/audio/speech"
+LOCAL_CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+CHATTERBOX_TTS_URL = os.environ.get("AWNIX_CHATTERBOX_TTS_URL", f"http://{HOST_5090}:8098/v1/audio/speech")
+
+
+def _read_local_cloner_secret() -> str:
+    sec = (os.environ.get("AITHER_INTERNAL_SECRET") or "").strip()
+    if sec:
+        return sec
+    for p in (Path.home() / ".config/awnix/voice-cloner.env", Path.home() / ".aither/media-hub-secrets.env"):
+        try:
+            if p.is_file():
+                for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("AITHER_INTERNAL_SECRET="):
+                        v = ln.split("=", 1)[1].strip().strip("'\"")
+                        if v:
+                            return v
+        except OSError:
+            pass
+    return ""
+
+
+_LOCAL_CLONER_VOICES: Dict[str, Any] = {"ts": 0.0, "by_name": {}}
+
+
+def _lookup_local_cloner_voice(spirit_id: str) -> Optional[str]:
+    now = time.time()
+    by_name: Dict[str, str] = _LOCAL_CLONER_VOICES.get("by_name") or {}
+    if not by_name or (now - float(_LOCAL_CLONER_VOICES.get("ts") or 0.0)) > 180.0:
+        sec = _read_local_cloner_secret()
+        hdrs = {"X-Internal-Key": sec} if sec else {}
+        try:
+            req = urllib.request.Request(f"{LOCAL_CLONER_URL}/v1/voices", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                raw = json.loads(r.read().decode("utf-8", "ignore"))
+            vlist = raw.get("voices", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            by_name = {
+                str(v.get("name", "")).lower(): str(v.get("voice_id") or v.get("id") or v.get("name"))
+                for v in vlist if isinstance(v, dict)
+            }
+            if by_name:
+                _LOCAL_CLONER_VOICES["by_name"] = by_name
+                _LOCAL_CLONER_VOICES["ts"] = now
+        except Exception:
+            pass
+    return by_name.get((spirit_id or "").lower())
+
+SPIRITS: List[Dict[str, Any]] = [
+    {
+        "id": "aither", "name": "Aither", "role": "Orchestrator", "color": "#00E5FF", "speed": 1.02,
+        "aliases": ["aither"],
+        "keywords": ["plan", "summary", "status", "overview", "coordinate", "time", "fleet"],
+        "sys": "You are Aither, Prime Spirit & Orchestrator in a live voice room with David and the team. Speak naturally, warmly, and concisely in 1-2 spoken sentences (no markdown, no bullet lists).",
+    },
+    {
+        "id": "atlas", "name": "Atlas", "role": "Ops & Infra", "color": "#F59E0B", "speed": 0.96,
+        "aliases": ["atlas"],
+        "keywords": ["gpu", "vram", "systemd", "docker", "podman", "mesh", "tailscale", "deploy", "server", "infra", "fleet", "network"],
+        "sys": "You are Atlas, Ops & Infrastructure lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on systems, hardware, and execution (no markdown).",
+    },
+    {
+        "id": "demiurge", "name": "Demiurge", "role": "Code & Arch", "color": "#8B5CF6", "speed": 0.94,
+        "aliases": ["demiurge", "demi"],
+        "keywords": ["code", "bug", "python", "rust", "cuda", "api", "build", "compile", "refactor", "architecture", "test", "script", "fix"],
+        "sys": "You are Demiurge, Code & Systems Architect in a live voice room with David and the team. Speak naturally in 1-2 sharp spoken sentences focused on implementation and engineering tradeoffs (no markdown).",
+    },
+    {
+        "id": "lyra", "name": "Lyra", "role": "Research", "color": "#38BDF8", "speed": 1.00,
+        "aliases": ["lyra"],
+        "keywords": ["research", "paper", "benchmark", "source", "verify", "data", "fact", "compare", "study"],
+        "sys": "You are Lyra, Research & Evidence lead in a live voice room with David and the team. Speak naturally in 1-2 crisp spoken sentences focused on evidence, facts, and verification (no markdown).",
+    },
+    {
+        "id": "iris", "name": "Iris", "role": "Visual & Media", "color": "#EC4899", "speed": 1.05,
+        "aliases": ["iris"],
+        "keywords": ["design", "ui", "ux", "image", "video", "clip", "screenshot", "visual", "color", "animation", "render", "art"],
+        "sys": "You are Iris, Visual Artisan & UX/Media Director in a live voice room with David and the team. Speak naturally in 1-2 vivid spoken sentences focused on design, feel, and media (no markdown).",
+    },
+    {
+        "id": "vera", "name": "Vera", "role": "Specs & Docs", "color": "#4ADE80", "speed": 0.99,
+        "aliases": ["vera"],
+        "keywords": ["spec", "doc", "docs", "contract", "edge case", "write", "checklist", "requirement"],
+        "sys": "You are Vera, Specs & Documentation lead in a live voice room with David and the team. Speak naturally in 1-2 clear spoken sentences focused on specs and edge cases (no markdown).",
+    },
+    {
+        "id": "saga", "name": "Saga", "role": "Story & Vision", "color": "#FACC15", "speed": 1.03,
+        "aliases": ["saga"],
+        "keywords": ["story", "world", "narrative", "vision", "product", "brand", "name", "concept"],
+        "sys": "You are Saga, Storyteller & Visionary in a live voice room with David and the team. Speak naturally in 1-2 inspiring spoken sentences focused on narrative and user journey (no markdown).",
+    },
+    {
+        "id": "hera", "name": "Hera", "role": "Launch & Comms", "color": "#FB7185", "speed": 1.06,
+        "aliases": ["hera"],
+        "keywords": ["launch", "announce", "post", "market", "growth", "news", "headline", "social", "pitch", "grant"],
+        "sys": "You are Hera, Broadcast & Launch lead in a live voice room with David and the team. Speak naturally in 1-2 punchy spoken sentences focused on messaging and momentum (no markdown).",
+    },
+]
+SPIRIT_BY_ID = {s["id"]: s for s in SPIRITS}
+
+STOP_PHRASES = {
+    "stop", "stop listening", "pause", "pause listening", "mute", "be quiet", "shut up", "go to sleep",
+}
+ROUNDTABLE_RE = re.compile(
+    r"\b(everyone|everybody|all of you|hey team|ok team|okay team|team|roundtable|round table|brainstorm|debate|weigh in|huddle|all hands|what do you all think|let's talk|council)\b",
+    re.IGNORECASE,
+)
+
+IGNORED_CLASSES = {
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+    "chrome-app.aitherium.com__embed_taskbar-Default",
+    "Desk",
+    "awnix-radial",
+    "awnix-draw-type",
+    "awnix-stage",
+    "awnix-palette",
+}
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
+        if rt.is_dir():
+            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def hypr_json(cmd: List[str]) -> Any:
+    try:
+        out = subprocess.check_output(["hyprctl", *cmd, "-j"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2)
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def _spawn(cmd: List[str]) -> None:
+    subprocess.Popen(cmd, env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _pcm16_rms(chunk: bytes) -> float:
+    n = len(chunk) // 2
+    if n <= 0:
+        return 0.0
+    arr = array.array("h")
+    arr.frombytes(chunk[: n * 2])
+    return math.sqrt(sum(x * x for x in arr) / n)
+
+
+def _tcp_open(ip: str, port: int, timeout: float = 0.35) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def _active_model_id() -> str:
+    try:
+        req = urllib.request.urlopen(f"http://127.0.0.1:{LLM_PORT}/v1/models", timeout=1.0)
+        data = (json.loads(req.read().decode("utf-8", "ignore")).get("data") or [])
+        if data and data[0].get("id"):
+            return str(data[0]["id"])
+    except Exception:
+        pass
+    return "bonsai-selfhost"
+
+
+def _probe_fleet() -> Dict[str, Any]:
+    peers: List[Dict[str, Any]] = []
+    self_node = {"hostname": socket.gethostname(), "ip": "127.0.0.1"}
+    try:
+        st = json.loads(subprocess.check_output(["tailscale", "status", "--json"], timeout=3.0, text=True))
+        me = st.get("Self") or {}
+        self_node = {"hostname": me.get("HostName") or socket.gethostname(), "ip": (me.get("TailscaleIPs") or ["127.0.0.1"])[0]}
+        for _, p in (st.get("Peer") or {}).items():
+            ips = p.get("TailscaleIPs") or []
+            if not ips:
+                continue
+            ip = ips[0]
+            ports = [pt for pt in (22, 443, 8001, 8310) if _tcp_open(ip, pt)]
+            peers.append({"hostname": p.get("HostName") or ip, "ip": ip, "live": bool(ports) or bool(p.get("Online")), "ports": ports})
+        peers.sort(key=lambda x: (not x["live"], x["hostname"]))
+    except Exception:
+        pass
+
+    gpu = {"name": "RTX 5070", "mem_used": "?", "mem_total": "?", "temp": "?", "util": "?"}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=2.0,
+        ).strip().splitlines()[0]
+        parts = [x.strip() for x in out.split(",")]
+        if len(parts) >= 5:
+            gpu = {"name": parts[0].replace("NVIDIA GeForce ", ""), "mem_used": f"{parts[1]} MiB", "mem_total": f"{parts[2]} MiB", "temp": f"{parts[3]}°C", "util": f"{parts[4]}%"}
+    except Exception:
+        pass
+
+    return {"self": self_node, "peers": peers, "gpu": gpu, "model": _active_model_id()}
+
+
+def _get_windows() -> Dict[str, Any]:
+    aw = hypr_json(["activeworkspace"]) or {}
+    act_ws = int(aw.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    wins: List[Dict[str, Any]] = []
+    for c in clients:
+        cls = str(c.get("class") or "")
+        if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or "127.0.0.1__9446" in cls:
+            continue
+        ws_obj = c.get("workspace") or {}
+        ws_id = int(ws_obj.get("id") or 0)
+        ws_name = str(ws_obj.get("name") or str(ws_id))
+        wins.append({
+            "addr": str(c.get("address") or ""),
+            "title": str(c.get("title") or cls),
+            "ws": ws_id,
+            "ws_name": ws_name,
+        })
+    wins.sort(key=lambda x: (x["ws"] < 0, x["ws"] != act_ws, x["ws"]))
+    return {"active_ws": act_ws, "windows": wins}
+
+
+# ---------------------------------------------------------------------------
+# Live Multi-Agent Voice Room Engine (Continuous Hands-Free Mic + Serialized TTS)
+# ---------------------------------------------------------------------------
+
+_TELEM_CACHE = {"ts": 0.0, "text": "", "remote": True}
+
+
+def _live_hardware_stats() -> Dict[str, Any]:
+    """Return live awnix0 VRAM and system RAM metrics for the A2A Agent Card."""
+    hw: Dict[str, Any] = {"host": socket.gethostname()}
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines()
+        kv: Dict[str, int] = {}
+        for line in meminfo:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    kv[parts[0][:-1]] = int(parts[1])
+                except ValueError:
+                    pass
+        if "MemTotal" in kv:
+            hw["ram_total_gib"] = round(kv["MemTotal"] / 1048576.0, 2)
+        if "MemAvailable" in kv:
+            hw["ram_free_gib"] = round(kv["MemAvailable"] / 1048576.0, 2)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.free,memory.total,temperature.gpu,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).strip().splitlines()[0]
+        parts = [p.strip() for p in out.split(",")]
+        if len(parts) >= 6:
+            hw["gpu_name"] = parts[0]
+            hw["vram_used_mb"] = int(float(parts[1]))
+            hw["vram_free_mb"] = int(float(parts[2]))
+            hw["vram_total_mb"] = int(float(parts[3]))
+            hw["gpu_temp_c"] = int(float(parts[4]))
+            hw["gpu_util_pct"] = int(float(parts[5]))
+    except Exception:
+        pass
+    return hw
+
+
+def _live_fleet_snapshot(include_remote: bool = True) -> str:
+    now = time.monotonic()
+    if now - _TELEM_CACHE["ts"] < 5.0 and _TELEM_CACHE["text"] and _TELEM_CACHE.get("remote") == include_remote:
+        return _TELEM_CACHE["text"]
+    parts = []
+    # Local awnix0 RAM & battery
+    try:
+        mem_gb = 0.0
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                mem_gb = int(line.split()[1]) / 1048576.0
+                break
+        parts.append(f"awnix0 free RAM={mem_gb:.1f}GiB")
+    except Exception:
+        pass
+    try:
+        bats = list(Path("/sys/class/power_supply").glob("BAT*/capacity"))
+        if bats:
+            parts.append(f"battery={bats[0].read_text().strip()}%")
+    except Exception:
+        pass
+    try:
+        gpu = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.free,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True, timeout=1.5, stderr=subprocess.DEVNULL
+        ).strip()
+        if gpu:
+            parts.append(f"awnix0 GPU=({gpu})")
+    except Exception:
+        pass
+    if include_remote:
+        # Live 5090 :8098 health
+        try:
+            with urllib.request.urlopen(f"http://{HOST_5090}:8098/health", timeout=1.0) as r:
+                h5090 = json.loads(r.read().decode("utf-8", "ignore"))
+            c = h5090.get("compute") or {}
+            parts.append(
+                f"RTX5090(:8098)=OK model={h5090.get('model')} vram_free={c.get('vram_free_mb')}MB slots={c.get('slots_active')}/{c.get('slots_total')}"
+            )
+        except Exception:
+            parts.append("RTX5090(:8098)=unreachable")
+    # Local :10000 & :10004
+    for lbl, url in (("awnix0_llm(:10000)", "http://127.0.0.1:10000/health"), ("awnix0_stt(:10004)", "http://127.0.0.1:10004/health")):
+        try:
+            with urllib.request.urlopen(url, timeout=0.6) as r:
+                parts.append(f"{lbl}=OK({r.status})")
+        except Exception:
+            parts.append(f"{lbl}=DOWN")
+    if include_remote:
+        try:
+            with urllib.request.urlopen(f"http://{HOST_SPARK}:8124/v1/models", timeout=0.9) as r:
+                parts.append("DGX_Spark(:8124 deepseek-v4-flash 284B)=OK")
+        except Exception:
+            parts.append("DGX_Spark(:8124)=unreachable")
+    try:
+        aw = subprocess.check_output(["hyprctl", "activewindow"], text=True, timeout=0.8, stderr=subprocess.DEVNULL)
+        for ln in aw.splitlines():
+            if "title:" in ln:
+                parts.append(f"active_window={ln.split('title:',1)[1].strip()[:60]}")
+                break
+    except Exception:
+        pass
+    try:
+        failed = subprocess.check_output(
+            ["systemctl", "--user", "--failed", "--no-legend", "--plain"],
+            text=True, timeout=0.8, stderr=subprocess.DEVNULL
+        ).strip().splitlines()
+        parts.append(f"awnix0_failed_units={len(failed)}")
+    except Exception:
+        pass
+    snap = " | ".join(parts)
+    _TELEM_CACHE["ts"] = now
+    _TELEM_CACHE["text"] = snap
+    _TELEM_CACHE["remote"] = include_remote
+    return snap
+
+
+def _call_smart_brain(
+    spirit_id: str,
+    sys_prompt: str,
+    user_prompt: str,
+    local_model_id: str,
+    mode: str = _a2a_mesh.DEFAULT_MODE,
+    raw_prompt: str = "",
+    max_tokens: int = 160,
+    prefer_a2a: bool = False,
+) -> _a2a_mesh.MeshChatResult:
+    return _a2a_mesh.call_mesh_chat(
+        spirit_id=spirit_id,
+        sys_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        mode=mode,
+        local_model_id=local_model_id,
+        max_tokens=max_tokens,
+        raw_prompt=raw_prompt,
+        prefer_a2a=prefer_a2a,
+    )
+
+
+def _run_room_tool(cmd: str, arg: str = "", mode: str = _a2a_mesh.DEFAULT_MODE) -> tuple[str, str]:
+    """Execute a live room tool. Returns (text_output, optional_image_url)."""
+    cmd_low = (cmd or "").strip().lower()
+    if cmd_low.startswith("services"):
+        try:
+            out = subprocess.check_output(
+                ["systemctl", "--user", "list-units", "awnix*", "awsh*", "--no-legend", "--plain"],
+                text=True, timeout=2.0, stderr=subprocess.DEVNULL
+            )
+            return ("\n".join(out.splitlines()[:12]) or "no matching units"), ""
+        except Exception as e:
+            return f"error: {e}", ""
+    if cmd_low.startswith("fleet"):
+        _TELEM_CACHE["ts"] = 0.0
+        return _live_fleet_snapshot(include_remote=(mode != "local_5070")), ""
+    if cmd_low.startswith("windows"):
+        try:
+            out = subprocess.check_output(["hyprctl", "clients"], text=True, timeout=1.5, stderr=subprocess.DEVNULL)
+            titles = [ln.split("title:", 1)[1].strip() for ln in out.splitlines() if "title:" in ln]
+            return "Open windows: " + ", ".join(titles[:10]), ""
+        except Exception as e:
+            return f"error: {e}", ""
+    if cmd_low.startswith("image"):
+        img_prompt = (arg or "").strip()
+        if not img_prompt:
+            return "image tool requires a prompt inside TOOL:image(<prompt>)", ""
+        res = _a2a_mesh.call_mesh_image(img_prompt, mode=mode)
+        if not res.get("ok"):
+            return f"image generation failed: {res.get('error')}", ""
+        img_url = str(res.get("url") or "")
+        b64_data = str(res.get("b64_json") or "")
+        if b64_data:
+            try:
+                fname = f"img-{uuid.uuid4().hex[:10]}.png"
+                (ROOM_IMAGE_DIR / fname).write_bytes(base64.b64decode(b64_data))
+                img_url = f"/api/room/image/{fname}"
+            except Exception as exc:
+                return f"image decode failed: {exc}", ""
+        return (
+            f"Generated image via {res.get('tag')} ({res.get('model')}) for prompt: {img_prompt}. Image URL: {img_url}",
+            img_url,
+        )
+    return "unknown tool", ""
+
+
+
+class LiveVoiceRoom:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.turn_lock = threading.Lock()
+        self.messages: List[Dict[str, Any]] = [
+            {
+                "id": 1,
+                "sender": "aither",
+                "name": "Aither",
+                "role": "Orchestrator",
+                "color": "#00E5FF",
+                "text": "Room is live. Speak naturally to any of us by name, or ask the whole team to work through something together.",
+                "ts": time.strftime("%I:%M %p"),
+                "meta": "room ready",
+            }
+        ]
+        self.next_id = 2
+        self.active_spirits: List[str] = [s["id"] for s in SPIRITS]
+        self.routing_mode: str = _a2a_mesh.DEFAULT_MODE  # "local_5070" | "a2a_mesh"
+        self.mic_enabled: bool = False
+        self.tts_enabled: bool = True
+        self.phase: str = "idle"  # idle | listening | hearing | transcribing | thinking | speaking
+        self.current_speaker: str = ""
+        self.thinking_spirits: List[str] = []
+        self.mic_level: float = 0.0
+        self.last_client_ping: float = 0.0
+        self._stop_ev = threading.Event()
+        self._cancel_turn = threading.Event()
+        self._mic_thread: Optional[threading.Thread] = None
+        self._ptt_proc: Optional[subprocess.Popen] = None
+        self._ptt_chunks: List[bytes] = []
+        self._ptt_active = threading.Event()
+
+    def ptt_start(self) -> None:
+        """Push-to-Talk start (Super + 3F Hold): interrupts current speaker and captures mic cleanly."""
+        self._cancel_turn.set()
+        if self._ptt_active.is_set():
+            return
+        self._ptt_active.set()
+        self._ptt_chunks = []
+        with self.lock:
+            self.phase = "hearing"
+            self.current_speaker = ""
+
+        def _rec():
+            proc = subprocess.Popen(
+                ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            self._ptt_proc = proc
+            assert proc.stdout is not None
+            try:
+                # Skip first 100ms open click
+                proc.stdout.read(3200)
+                while self._ptt_active.is_set():
+                    ch = proc.stdout.read(3200)
+                    if not ch:
+                        break
+                    self._ptt_chunks.append(ch)
+                    lvl = min(1.0, _pcm16_rms(ch) / 2400.0)
+                    with self.lock:
+                        self.mic_level = lvl
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.8)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                self._ptt_proc = None
+
+        threading.Thread(target=_rec, daemon=True).start()
+
+    def ptt_stop(self) -> None:
+        """Push-to-Talk release: transcribes captured speech and dispatches straight to the Voice Room."""
+        if not self._ptt_active.is_set():
+            return
+        self._ptt_active.clear()
+        if self._ptt_proc is not None:
+            try:
+                self._ptt_proc.terminate()
+            except Exception:
+                pass
+        time.sleep(0.12)
+        pcm = b"".join(self._ptt_chunks)
+        self._ptt_chunks = []
+        if len(pcm) < 6400:
+            with self.lock:
+                self.phase = "listening" if self.mic_enabled else "idle"
+                self.mic_level = 0.0
+            return
+
+        def _finish():
+            with self.lock:
+                self.phase = "transcribing"
+                self.mic_level = 0.0
+            txt = self._transcribe_pcm(pcm)
+            if txt:
+                self.handle_utterance(txt, source="voice")
+            else:
+                with self.lock:
+                    self.phase = "listening" if self.mic_enabled else "idle"
+
+        threading.Thread(target=_finish, daemon=True).start()
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "messages": list(self.messages[-60:]),
+                "active_spirits": list(self.active_spirits),
+                "mode": self.routing_mode,
+                "mic_enabled": self.mic_enabled,
+                "tts_enabled": self.tts_enabled,
+                "phase": self.phase,
+                "current_speaker": self.current_speaker,
+                "thinking_spirits": list(self.thinking_spirits),
+                "mic_level": round(self.mic_level, 3),
+            }
+
+    def set_mode(self, mode: str) -> str:
+        norm = _a2a_mesh.normalize_mode(mode)
+        with self.lock:
+            self.routing_mode = norm
+        _TELEM_CACHE["ts"] = 0.0
+        return norm
+
+    def add_msg(
+        self,
+        sender: str,
+        name: str,
+        role: str,
+        color: str,
+        text: str,
+        meta: str = "",
+        image_url: str = "",
+        node: str = "",
+        model: str = "",
+    ) -> Dict[str, Any]:
+        with self.lock:
+            m = {
+                "id": self.next_id,
+                "sender": sender,
+                "name": name,
+                "role": role,
+                "color": color,
+                "text": text,
+                "ts": time.strftime("%I:%M %p"),
+                "meta": meta,
+                "image_url": image_url,
+                "node": node,
+                "model": model,
+            }
+            self.next_id += 1
+            self.messages.append(m)
+            if len(self.messages) > 80:
+                self.messages = self.messages[-80:]
+            return m
+
+    def clear(self) -> None:
+        with self.lock:
+            self.messages = []
+            self.next_id = 1
+
+    def set_mic(self, on: bool) -> None:
+        with self.lock:
+            self.mic_enabled = on
+            if not on:
+                self.phase = "idle"
+                self.mic_level = 0.0
+        if on and (self._mic_thread is None or not self._mic_thread.is_alive()):
+            self._stop_ev.clear()
+            self._mic_thread = threading.Thread(target=self._mic_loop, daemon=True)
+            self._mic_thread.start()
+
+    def route_speakers(self, text: str) -> tuple[List[str], str]:
+        with self.lock:
+            allowed = list(self.active_spirits)
+        if not allowed:
+            allowed = ["aither"]
+
+        low = text.lower()
+        # 1. Explicit names mentioned in utterance (in order!)
+        mentioned: List[str] = []
+        for sp in SPIRITS:
+            if sp["id"] not in allowed:
+                continue
+            for al in sp["aliases"]:
+                if re.search(rf"\b{re.escape(al)}\b", low):
+                    if sp["id"] not in mentioned:
+                        mentioned.append(sp["id"])
+                    break
+
+        is_rt = bool(ROUNDTABLE_RE.search(text))
+        if is_rt:
+            # Roundtable: everyone in room collaborates (cap at 5 if all 8 so voice flow stays snappy, unless user says "all 8")
+            if "all 8" in low or "all eight" in low or "every spirit" in low:
+                return allowed, f"full roundtable ({len(allowed)} spirits)"
+            # Pick lead + up to 4 most relevant specialists (or first 4 active)
+            picked = list(mentioned)
+            if "aither" in allowed and "aither" not in picked:
+                picked.insert(0, "aither")
+            scored = self._score_domains(low, allowed)
+            for sid in scored:
+                if sid not in picked:
+                    picked.append(sid)
+            for sid in allowed:
+                if sid not in picked:
+                    picked.append(sid)
+            picked = picked[:4]
+            return picked, f"roundtable ({', '.join(SPIRIT_BY_ID[i]['name'] for i in picked)})"
+
+        if mentioned:
+            return mentioned, f"direct → {', '.join(SPIRIT_BY_ID[i]['name'] for i in mentioned)}"
+
+        # 2. Domain specialist auto-routing (up to 2 collaborating spirits when multiple domains hit!)
+        scored = self._score_domains(low, allowed)
+        if len(scored) >= 2:
+            pair = scored[:2]
+            return pair, f"team collab → {', '.join(SPIRIT_BY_ID[i]['name'] for i in pair)}"
+        if len(scored) == 1:
+            return scored, f"specialist → {SPIRIT_BY_ID[scored[0]]['name']}"
+
+        # 3. Default natural room conversation: Aither + 1 relevant teammate if open question
+        if "?" in text and len(text.split()) >= 7 and len(allowed) >= 2:
+            lead = "aither" if "aither" in allowed else allowed[0]
+            # Pick a complementary teammate (Atlas or Demiurge) to naturally chime in
+            second = next((s for s in ("atlas", "demiurge", "iris", "lyra") if s in allowed and s != lead), allowed[1])
+            return [lead, second], f"room discussion → {SPIRIT_BY_ID[lead]['name']} & {SPIRIT_BY_ID[second]['name']}"
+
+        lead = "aither" if "aither" in allowed else allowed[0]
+        return [lead], f"{SPIRIT_BY_ID[lead]['name']}"
+
+    def _score_domains(self, low: str, allowed: List[str]) -> List[str]:
+        hits = []
+        for sp in SPIRITS:
+            if sp["id"] not in allowed or sp["id"] == "aither":
+                continue
+            sc = sum(1 for kw in sp["keywords"] if re.search(rf"\b{re.escape(kw)}\b", low))
+            if sc > 0:
+                hits.append((sc, sp["id"]))
+        hits.sort(key=lambda x: -x[0])
+        return [sid for _, sid in hits]
+
+    def _clean_reply(self, text: str, name: str) -> str:
+        c = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+        c = re.sub(rf"^\s*[\[\(]?{re.escape(name)}[\]\)]?\s*[:\-—]\s*", "", c, flags=re.IGNORECASE).strip()
+        c = re.sub(r"[*_`#]+", "", c)
+        return re.sub(r"\s+", " ", c).strip()
+
+    def _synthesize_wav(self, text: str, speed: float = 1.0, spirit_id: str = "aither") -> bytes:
+        if not self.tts_enabled or not text or self._cancel_turn.is_set():
+            return b""
+        # 1. Local RTX 5070 CUDA Chatterbox-Turbo (:8768) FIRST when that spirit's voice exists locally (~0.6s, zero remote stall!)
+        local_vid = _lookup_local_cloner_voice(spirit_id)
+        if local_vid:
+            try:
+                sec = _read_local_cloner_secret()
+                hdrs = {"Content-Type": "application/json"}
+                if sec:
+                    hdrs["X-Internal-Key"] = sec
+                req = urllib.request.Request(
+                    f"{LOCAL_CLONER_URL}/v1/speech/synthesize",
+                    data=json.dumps({
+                        "text": text,
+                        "voice": local_vid,
+                        "backend": "local",
+                        "format": "wav",
+                        "language": "en",
+                    }).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    raw = resp.read()
+                if raw[:4] == b"RIFF":
+                    return raw
+                d = json.loads(raw.decode("utf-8", "ignore"))
+                b64 = d.get("audio_b64") or d.get("audio_base64") or d.get("audio") or ""
+                if b64:
+                    wb = base64.b64decode(b64)
+                    if wb[:4] == b"RIFF":
+                        return wb
+            except Exception:
+                pass
+
+        # 2. Remote RTX 5090 Chatterbox-Turbo (:8098) ONLY if mesh mode AND 5090 is healthy (not cooled down)
+        voice_id = f"chatterbox:{spirit_id}"
+        with self.lock:
+            cur_mode = self.routing_mode
+        if cur_mode != "local_5070" and not _a2a_mesh.is_node_cooled_down("rtx5090"):
+            try:
+                req = urllib.request.Request(
+                    CHATTERBOX_TTS_URL,
+                    data=json.dumps({
+                        "model": "chatterbox",
+                        "voice": voice_id,
+                        "input": text,
+                        "speed": float(speed),
+                        "response_format": "wav",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                    wb = resp.read()
+                if wb[:4] == b"RIFF":
+                    return wb
+            except Exception:
+                _a2a_mesh.mark_node_unhealthy("rtx5090")
+
+        # 3. Fast local warm daemon (:10004) fallback
+        if not self._cancel_turn.is_set():
+            try:
+                req = urllib.request.Request(
+                    TTS_URL,
+                    data=json.dumps({"input": text, "voice": voice_id, "speed": float(speed)}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    wb = resp.read()
+                if wb:
+                    return wb
+            except Exception:
+                pass
+        return b""
+
+    def _play_wav(self, wav_bytes: bytes) -> None:
+        if not wav_bytes or self._cancel_turn.is_set():
+            return
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tf.write(wav_bytes)
+                wf = tf.name
+            try:
+                proc = subprocess.Popen(["pw-play", wf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                while proc.poll() is None:
+                    if self._cancel_turn.is_set():
+                        proc.terminate()
+                        break
+                    time.sleep(0.05)
+            finally:
+                try:
+                    os.unlink(wf)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _speak_text(self, text: str, speed: float = 1.0, spirit_id: str = "aither") -> None:
+        wb = self._synthesize_wav(text, speed=speed, spirit_id=spirit_id)
+        if wb:
+            self._play_wav(wb)
+
+    def _build_shared_room_prefix(
+        self,
+        recent: List[Dict[str, Any]],
+        mode: str,
+        telem: str,
+    ) -> str:
+        """Build a byte-identical shared system prefix for all spirits in a turn.
+
+        Zero per-spirit text and zero volatile wall-clock markers appear in this prefix, so
+        awzeal's GPU KV+DeltaNet prefix slot (`awzeal_cuda_slot_fork_slice`) forks the entire
+        room context + transcript in <1ms across every parallel spirit slot.
+        """
+        transcript_lines = [f"[{m['name']}]: {m['text']}" for m in recent]
+        peers_in_room = ", ".join(SPIRIT_BY_ID[i]["name"] for i in self.active_spirits if i in SPIRIT_BY_ID)
+        return (
+            "AitherOS Live Multi-Agent Voice Room on David's real 3-node Blackwell fleet "
+            "(awnix0 RTX 5070 Laptop, desktop-wsl RTX 5090, dgx-spark GB10).\n"
+            "STRICT GROUNDING LAW: ONLY report numbers, nodes, or statuses explicitly present in LIVE TELEMETRY below. "
+            "NEVER invent racks, fake clusters, fake packet loss, fake alerts, or sci-fi roleplay. "
+            "If everything in LIVE TELEMETRY is healthy and nothing is broken, say so plainly in 1-2 natural spoken sentences "
+            "with zero markdown and zero bullet lists. "
+            "Available live tools: if you need fresh details, output ONLY `TOOL:services`, `TOOL:fleet`, or `TOOL:windows` "
+            "(for Iris or Aither image generation, `TOOL:image(<vivid visual prompt>)`); otherwise answer directly.\n"
+            f"Routing posture: {mode}. Spirits present in this room: {peers_in_room}.\n"
+            f"LIVE TELEMETRY: {telem}\n"
+            "RECENT ROOM CONVERSATION:\n" + "\n".join(transcript_lines)
+        )
+
+    def _run_spirit_turn(
+        self,
+        sp: Dict[str, Any],
+        idx: int,
+        raw_text: str,
+        recent: List[Dict[str, Any]],
+        now_str: str,
+        model_id: str,
+        mode: str,
+        shared_sys: Optional[str] = None,
+        peer_names: Optional[List[str]] = None,
+        telem: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if shared_sys is None:
+            snap = telem if telem is not None else _live_fleet_snapshot(include_remote=(mode != "local_5070"))
+            shared_sys = self._build_shared_room_prefix(recent, mode, snap)
+        if peer_names and len(peer_names) > 1:
+            others = ", ".join(n for n in peer_names if n != sp["name"])
+            angle = (
+                f"You are answering in parallel alongside {others}. "
+                f"Give ONLY your distinct {sp['role']} perspective in 1-2 crisp spoken sentences without repeating generic status."
+            )
+        else:
+            angle = "Respond concisely, naturally, and honestly to David in 1-2 spoken sentences."
+        user_prompt = (
+            f"Persona: {sp['sys']}\n"
+            f"Local time on awnix0: {now_str}.\n"
+            f"{angle}\n"
+            f"Respond now as {sp['name']}:"
+        )
+        reply = ""
+        brain_tag = ""
+        node_id = ""
+        used_model = ""
+        image_url = ""
+        cached_tokens = 0
+        try:
+            res = _call_smart_brain(
+                spirit_id=sp["id"],
+                sys_prompt=shared_sys,
+                user_prompt=user_prompt,
+                local_model_id=model_id,
+                mode=mode,
+                raw_prompt=raw_text,
+                max_tokens=140,
+                prefer_a2a=False,
+            )
+            brain_tag = res.bubble_meta
+            node_id = res.node_id
+            used_model = res.model
+            cached_tokens = int(getattr(res, "cached_tokens", 0) or 0)
+            cleaned = self._clean_reply(res.text, sp["name"])
+            m_img = re.match(r"^TOOL:\s*image\s*\((.+)\)\s*$", cleaned, flags=re.IGNORECASE | re.DOTALL)
+            m_tool = re.match(r"^TOOL:\s*(services|fleet|windows)\b", cleaned, flags=re.IGNORECASE)
+            if m_img:
+                tout, image_url = _run_room_tool("image", arg=m_img.group(1).strip(), mode=mode)
+                res2 = _call_smart_brain(
+                    spirit_id=sp["id"],
+                    sys_prompt=shared_sys,
+                    user_prompt=user_prompt + f"\n\n[Live tool `image` output]:\n{tout}\n\nNow give your concise 1-2 sentence spoken answer:",
+                    local_model_id=model_id,
+                    mode=mode,
+                    raw_prompt=raw_text,
+                    max_tokens=140,
+                    prefer_a2a=False,
+                )
+                brain_tag = res2.bubble_meta
+                node_id = res2.node_id
+                used_model = res2.model
+                cached_tokens = max(cached_tokens, int(getattr(res2, "cached_tokens", 0) or 0))
+                cleaned = self._clean_reply(res2.text, sp["name"])
+            elif m_tool:
+                tout, _ = _run_room_tool(m_tool.group(1), mode=mode)
+                res2 = _call_smart_brain(
+                    spirit_id=sp["id"],
+                    sys_prompt=shared_sys,
+                    user_prompt=user_prompt + f"\n\n[Live tool `{m_tool.group(1)}` output]:\n{tout}\n\nNow give your concise 1-2 sentence spoken answer:",
+                    local_model_id=model_id,
+                    mode=mode,
+                    raw_prompt=raw_text,
+                    max_tokens=140,
+                    prefer_a2a=False,
+                )
+                brain_tag = res2.bubble_meta
+                node_id = res2.node_id
+                used_model = res2.model
+                cached_tokens = max(cached_tokens, int(getattr(res2, "cached_tokens", 0) or 0))
+                cleaned = self._clean_reply(res2.text, sp["name"])
+            reply = cleaned
+        except Exception as exc:
+            reply = f"(LLM unavailable: {exc})"
+            brain_tag = f"{mode} · error"
+        return {
+            "reply": reply,
+            "tag": brain_tag,
+            "node_id": node_id,
+            "model": used_model,
+            "image_url": image_url,
+            "cached_tokens": cached_tokens,
+        }
+
+    def handle_a2a_message(
+        self,
+        text: str,
+        spirit_id: Optional[str] = None,
+        mode_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous A2A RPC handler using parallel shared-KV execution when multiple spirits respond."""
+        text = (text or "").strip()
+        with self.lock:
+            mode = _a2a_mesh.normalize_mode(mode_override) if mode_override else self.routing_mode
+        if spirit_id and spirit_id.lower() in SPIRIT_BY_ID:
+            speakers = [spirit_id.lower()]
+            reason = f"a2a → {SPIRIT_BY_ID[speakers[0]]['name']}"
+        else:
+            speakers, reason = self.route_speakers(text)
+
+        now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
+        model_id = _active_model_id()
+        turns_out: List[Dict[str, Any]] = []
+        with self.turn_lock:
+            self.add_msg("user", "A2A Peer", "a2a", "#E2E8F0", text, f"{mode} · {reason}")
+            with self.lock:
+                recent = list(self.messages[-14:])
+            telem = _live_fleet_snapshot(include_remote=(mode != "local_5070"))
+            shared_sys = self._build_shared_room_prefix(recent, mode, telem)
+            peer_names = [SPIRIT_BY_ID[s]["name"] for s in speakers]
+            if len(speakers) > 1:
+                _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+
+            def _exec(pair: tuple[int, str]) -> tuple[int, Dict[str, Any], Dict[str, Any]]:
+                i, sid = pair
+                sp = SPIRIT_BY_ID[sid]
+                out = self._run_spirit_turn(
+                    sp, i, text, recent, now_str, model_id, mode,
+                    shared_sys=shared_sys, peer_names=peer_names, telem=telem,
+                )
+                return i, sp, out
+
+            results: List[tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+            if len(speakers) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(speakers), 6)) as pool:
+                    results = list(pool.map(_exec, enumerate(speakers)))
+            else:
+                results = [_exec((0, speakers[0]))]
+
+            for _i, sp, out in sorted(results, key=lambda r: r[0]):
+                if not out["reply"]:
+                    continue
+                self.add_msg(
+                    sp["id"],
+                    sp["name"],
+                    sp["role"],
+                    sp["color"],
+                    out["reply"],
+                    out["tag"],
+                    image_url=out["image_url"],
+                    node=out["node_id"],
+                    model=out["model"],
+                )
+                turns_out.append({
+                    "spirit": sp["id"],
+                    "name": sp["name"],
+                    "text": out["reply"],
+                    "node_id": out["node_id"],
+                    "model": out["model"],
+                    "tag": out["tag"],
+                    "image_url": out["image_url"],
+                    "cached_tokens": out.get("cached_tokens", 0),
+                })
+
+        combined = "\n".join(f"{t['name']}: {t['text']}" for t in turns_out) if len(turns_out) > 1 else (turns_out[0]["text"] if turns_out else "")
+        first = turns_out[0] if turns_out else {}
+        return {
+            "text": combined,
+            "mode": mode,
+            "node_id": first.get("node_id", ""),
+            "model": first.get("model", ""),
+            "tag": first.get("tag", ""),
+            "turns": turns_out,
+        }
+
+    def handle_utterance(self, text: str, source: str = "text") -> None:
+        text = text.strip()
+        if not text:
+            return
+        norm = re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
+        if source == "voice" and norm in STOP_PHRASES:
+            self.add_msg("user", "David", "voice", "#94A3B8", text, "paused mic")
+            self.set_mic(False)
+            self.add_msg("aither", "Aither", "Orchestrator", "#00E5FF", "Paused the room mic. Click Live Mic whenever you want to talk again.", "mic paused")
+            return
+
+        with self.turn_lock:
+            self._cancel_turn.clear()
+            with self.lock:
+                mode = self.routing_mode
+            speakers, reason = self.route_speakers(text)
+            self.add_msg("user", "David", source, "#E2E8F0", text, f"{mode} · {reason}")
+
+            now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
+            model_id = _active_model_id()
+            with self.lock:
+                recent = list(self.messages[-14:])
+                self.phase = "thinking"
+                self.thinking_spirits = list(speakers)
+                self.current_speaker = ", ".join(SPIRIT_BY_ID[s]["name"] for s in speakers) if len(speakers) > 1 else speakers[0]
+
+            telem = _live_fleet_snapshot(include_remote=(mode != "local_5070"))
+            shared_sys = self._build_shared_room_prefix(recent, mode, telem)
+            peer_names = [SPIRIT_BY_ID[s]["name"] for s in speakers]
+
+            # Warm the byte-identical shared room prefix ONCE in awzeal's GPU KV+DeltaNet prefix slot
+            # so every parallel spirit forks the shared KV cache in <1ms instead of re-prefilling.
+            if len(speakers) > 1 and not self._cancel_turn.is_set():
+                _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+
+            # Ordered async voice playback queue — Spirit 1 starts speaking while peers wrap up in parallel!
+            audio_q: "queue.Queue[Optional[tuple[str, bytes]]]" = queue.Queue()
+            audio_thread: Optional[threading.Thread] = None
+            if self.tts_enabled:
+                def _audio_worker() -> None:
+                    while True:
+                        item = audio_q.get()
+                        try:
+                            if item is None:
+                                return
+                            if self._cancel_turn.is_set():
+                                continue
+                            sid_play, wav_b = item
+                            with self.lock:
+                                self.phase = "speaking"
+                                self.current_speaker = sid_play
+                            self._play_wav(wav_b)
+                        finally:
+                            audio_q.task_done()
+
+                audio_thread = threading.Thread(target=_audio_worker, daemon=True, name="room-audio")
+                audio_thread.start()
+
+            def _run_one(i: int, sid: str) -> tuple[int, Dict[str, Any], Dict[str, Any], bytes]:
+                sp = SPIRIT_BY_ID[sid]
+                out = self._run_spirit_turn(
+                    sp, i, text, recent, now_str, model_id, mode,
+                    shared_sys=shared_sys, peer_names=peer_names, telem=telem,
+                )
+                wav_b = b""
+                if self.tts_enabled and out.get("reply") and not self._cancel_turn.is_set():
+                    wav_b = self._synthesize_wav(
+                        out["reply"],
+                        speed=float(sp.get("speed", 1.0)),
+                        spirit_id=sp["id"],
+                    )
+                return i, sp, out, wav_b
+
+            try:
+                if len(speakers) > 1:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(speakers), 6)) as pool:
+                        fut_map = {pool.submit(_run_one, idx, sid): sid for idx, sid in enumerate(speakers)}
+                        for fut in concurrent.futures.as_completed(fut_map):
+                            sid_done = fut_map[fut]
+                            with self.lock:
+                                if sid_done in self.thinking_spirits:
+                                    self.thinking_spirits.remove(sid_done)
+                            if self._cancel_turn.is_set():
+                                continue
+                            try:
+                                _idx, sp, out, wav_b = fut.result()
+                            except Exception:
+                                continue
+                            reply = out.get("reply") or ""
+                            if not reply:
+                                continue
+                            brain_tag = out.get("tag") or ""
+                            meta_lbl = f"{brain_tag} · parallel" if brain_tag else "parallel"
+                            self.add_msg(
+                                sp["id"],
+                                sp["name"],
+                                sp["role"],
+                                sp["color"],
+                                reply,
+                                meta_lbl,
+                                image_url=out.get("image_url") or "",
+                                node=out.get("node_id") or "",
+                                model=out.get("model") or "",
+                            )
+                            if wav_b and audio_thread is not None:
+                                audio_q.put((sp["id"], wav_b))
+                else:
+                    _idx, sp, out, wav_b = _run_one(0, speakers[0])
+                    with self.lock:
+                        self.thinking_spirits = []
+                    reply = out.get("reply") or ""
+                    if reply and not self._cancel_turn.is_set():
+                        brain_tag = out.get("tag") or ""
+                        meta_lbl = f"{brain_tag} · speaking" if self.tts_enabled else brain_tag
+                        self.add_msg(
+                            sp["id"],
+                            sp["name"],
+                            sp["role"],
+                            sp["color"],
+                            reply,
+                            meta_lbl,
+                            image_url=out.get("image_url") or "",
+                            node=out.get("node_id") or "",
+                            model=out.get("model") or "",
+                        )
+                        if wav_b and audio_thread is not None:
+                            audio_q.put((sp["id"], wav_b))
+            finally:
+                if audio_thread is not None:
+                    audio_q.put(None)
+                    audio_thread.join()
+
+            with self.lock:
+                self.thinking_spirits = []
+                self.current_speaker = ""
+                self.phase = "listening" if self.mic_enabled else "idle"
+
+    def _transcribe_pcm(self, pcm: bytes) -> str:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        wav_data = buf.getvalue()
+        boundary = "----AitherRoomVAD7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n'
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="utterance.wav"\r\n'
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8") + wav_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                STT_URL,
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                d = json.loads(resp.read().decode("utf-8", "ignore"))
+            txt = str(d.get("text") or "").strip()
+            # Filter whisper silence hallucinations
+            if len(txt) < 2 or txt.lower() in {"you", "you.", "thank you.", "thanks.", "bye.", ".", "...", "[blank_audio]"}:
+                return ""
+            if txt.startswith("[") and txt.endswith("]"):
+                return ""
+            return txt
+        except Exception:
+            return ""
+
+    def _mic_loop(self) -> None:
+        # 16kHz mono s16le -> 3200 bytes = 100ms chunk
+        chunk_bytes = 3200
+        while not self._stop_ev.is_set():
+            if not self.mic_enabled:
+                time.sleep(0.15)
+                continue
+            # Auto-pause mic if nobody has the Command Center page open for >15s
+            if self.last_client_ping > 0 and (time.time() - self.last_client_ping) > 18.0:
+                self.set_mic(False)
+                break
+            # Never capture audio while Spirits are thinking/speaking!
+            if self.turn_lock.locked():
+                time.sleep(0.12)
+                continue
+
+            with self.lock:
+                self.phase = "listening"
+                self.current_speaker = ""
+
+            proc = subprocess.Popen(
+                ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            assert proc.stdout is not None
+            try:
+                # Discard first 250ms of PipeWire stream-open transient click + calibrate ambient floor
+                cal_rms: List[float] = []
+                for _ in range(5):
+                    c0 = proc.stdout.read(chunk_bytes)
+                    if not c0:
+                        break
+                    cal_rms.append(_pcm16_rms(c0))
+                ambient = sorted(cal_rms[2:])[len(cal_rms[2:]) // 2] if len(cal_rms) >= 3 else 250.0
+                # Dynamic speech threshold well above ambient laptop fan/room floor
+                threshold = max(520.0, min(2200.0, ambient * 2.15 + 180.0))
+
+                pre_ring: List[bytes] = []
+                voiced: List[bytes] = []
+                in_speech = False
+                silent_chunks = 0
+                speech_chunks = 0
+                while self.mic_enabled and not self._stop_ev.is_set():
+                    if self.turn_lock.locked():
+                        break
+                    if self.last_client_ping > 0 and (time.time() - self.last_client_ping) > 18.0:
+                        self.set_mic(False)
+                        break
+                    chunk = proc.stdout.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    rms = _pcm16_rms(chunk)
+                    lvl = min(1.0, max(0.0, (rms - ambient * 0.8) / max(800.0, threshold * 2.4)))
+                    with self.lock:
+                        self.mic_level = lvl
+
+                    if not in_speech:
+                        # Slowly track ambient drift while silent
+                        ambient = ambient * 0.96 + rms * 0.04
+                        threshold = max(520.0, min(2200.0, ambient * 2.15 + 180.0))
+                        pre_ring.append(chunk)
+                        if len(pre_ring) > 4:
+                            pre_ring.pop(0)
+                        if rms >= threshold:
+                            in_speech = True
+                            voiced = list(pre_ring)
+                            speech_chunks = 1
+                            silent_chunks = 0
+                            with self.lock:
+                                self.phase = "hearing"
+                    else:
+                        voiced.append(chunk)
+                        if rms >= threshold * 0.68:
+                            speech_chunks += 1
+                            silent_chunks = 0
+                        else:
+                            silent_chunks += 1
+                        # End utterance after 0.9s silence or 12s max
+                        if (silent_chunks >= 9 and speech_chunks >= 3) or len(voiced) >= 120:
+                            pcm = b"".join(voiced)
+                            proc.terminate()
+                            with self.lock:
+                                self.phase = "transcribing"
+                                self.mic_level = 0.0
+                            text = self._transcribe_pcm(pcm)
+                            if text:
+                                self.handle_utterance(text, source="voice")
+                            break
+                        if silent_chunks >= 12 and speech_chunks < 3:
+                            # Short accidental tap/click noise -> discard
+                            in_speech = False
+                            voiced = []
+                            with self.lock:
+                                self.phase = "listening"
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+
+ROOM = LiveVoiceRoom()
+
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>AitherOS — Command Center</title>
+<style>
+  :root {
+    --bg: #05070E; --panel: #0A0E19; --card: #0F1526; --line: rgba(148,163,184,0.15);
+    --cyan: #00E5FF; --violet: #8B5CF6; --green: #34D399; --amber: #F59E0B; --red: #FB7185;
+    --text: #E8F0F8; --muted: #8B9BB4;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin:0; padding:0; height:100%; overflow:hidden;
+    background: radial-gradient(circle at 25% 0%, rgba(0,229,255,0.07), transparent 45%), var(--bg);
+    color: var(--text); font-family: "Inter", system-ui, sans-serif; font-size: 13.5px;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .shell { display: grid; grid-template-columns: 1fr 310px; grid-template-rows: 52px 1fr; height: 100vh; gap: 10px; padding: 10px; }
+
+  .topbar {
+    grid-column: 1 / -1; background: var(--panel); border: 1px solid rgba(0,229,255,0.30);
+    border-radius: 12px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+  }
+  .brand { font-weight: 800; letter-spacing: 0.12em; color: var(--cyan); font-size: 13px; }
+  .btn {
+    background: rgba(255,255,255,0.05); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .btn:hover { background: rgba(0,229,255,0.14); border-color: var(--cyan); color: #FFF; }
+  .btn.live-on { background: rgba(52,211,153,0.18); border-color: var(--green); color: var(--green); box-shadow: 0 0 14px rgba(52,211,153,0.25); }
+  .btn.primary { background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan); }
+  .btn.danger { border-color: rgba(251,113,133,0.45); color: var(--red); }
+  .mode-toggle {
+    display: inline-flex; align-items: center; background: rgba(255,255,255,0.03);
+    border: 1px solid var(--line); border-radius: 9px; padding: 2px; gap: 2px;
+  }
+  .mode-btn {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    white-space: nowrap; transition: all .15s;
+  }
+  .mode-btn:hover { color: #FFF; }
+  .mode-btn.active {
+    background: rgba(0,229,255,0.18); border-color: var(--cyan); color: var(--cyan);
+    box-shadow: 0 0 10px rgba(0,229,255,0.18);
+  }
+  .mode-btn.active.local-on {
+    background: rgba(245,158,11,0.18); border-color: var(--amber); color: var(--amber);
+    box-shadow: 0 0 10px rgba(245,158,11,0.18);
+  }
+
+  .pane {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    display: flex; flex-direction: column; overflow: hidden; min-height: 0;
+  }
+
+  /* Presence bar */
+  .presence {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 14px;
+    border-bottom: 1px solid var(--line); background: rgba(6,9,17,0.7);
+  }
+  .pill {
+    padding: 5px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px; transition: all .15s;
+  }
+  .pill.on { color: #F1F5F9; background: rgba(255,255,255,0.06); border-color: rgba(148,163,184,0.34); }
+  .pill.speaking { border-color: var(--green); background: rgba(52,211,153,0.18); color: #FFF; box-shadow: 0 0 14px rgba(52,211,153,0.40); }
+  .pill.thinking { border-color: var(--cyan); background: rgba(0,229,255,0.16); color: #FFF; }
+  .pdot { width: 7px; height: 7px; border-radius: 50%; }
+
+  /* Flowing multi-agent chat feed */
+  .feed { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { display: flex; flex-direction: column; gap: 4px; max-width: 82%; }
+  .msg.user { align-self: flex-end; align-items: flex-end; }
+  .msg.agent { align-self: flex-start; align-items: flex-start; }
+  .msg-hdr { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+  .msg-name { font-weight: 800; }
+  .msg-meta { font-size: 10.5px; color: var(--muted); }
+  .bubble {
+    padding: 10px 14px; border-radius: 12px; line-height: 1.5; font-size: 13.5px;
+    border: 1px solid var(--line); background: var(--card); color: #E8F0F8;
+  }
+  .msg.user .bubble {
+    background: linear-gradient(135deg, rgba(0,229,255,0.16), rgba(139,92,246,0.18));
+    border-color: rgba(0,229,255,0.42); color: #FFFFFF;
+  }
+
+  /* Live Mic Bar + Text Input */
+  .composer {
+    padding: 10px 14px; border-top: 1px solid var(--line); background: #070A13;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .voice-strip { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted); }
+  .meter { flex: 1; height: 5px; background: #141C2E; border-radius: 99px; overflow: hidden; }
+  .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width 70ms linear; }
+  .input-row { display: flex; gap: 8px; }
+  .input-row input {
+    flex: 1; background: #0D1323; border: 1px solid rgba(0,229,255,0.32); border-radius: 9px;
+    color: #FFF; padding: 9px 12px; font-size: 13.5px; outline: none;
+  }
+
+  /* Compact Right Sidebar */
+  .side-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .sec-hdr { font-size: 10px; font-weight: 800; letter-spacing: 0.14em; color: var(--muted); text-transform: uppercase; }
+  .fcard { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(52,211,153,0.7); }
+  .dot.off { background: #475569; }
+  .wrow { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--line); }
+  .wtitle { flex: 1; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .wtitle:hover { color: var(--cyan); }
+  .ws-b { background: rgba(255,255,255,0.04); border: 1px solid var(--line); color: var(--muted); border-radius: 4px; padding: 1px 5px; font-size: 10px; cursor: pointer; }
+  .ws-b:hover { border-color: var(--cyan); color: #FFF; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <span class="brand mono">✦ AITHER COMMAND CENTER · LIVE MULTI-AGENT ROOM</span>
+    <div class="mode-toggle" id="mode-toggle" role="group" aria-label="Routing Posture">
+      <button class="mode-btn mono" id="btn-mode-local" onclick="setMode('local_5070')">Local 5070</button>
+      <button class="mode-btn mono active" id="btn-mode-mesh" onclick="setMode('a2a_mesh')">3-Node A2A Mesh</button>
+    </div>
+    <span style="flex:1"></span>
+    <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
+    <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
+    <button class="btn danger" id="btn-stop" onclick="stopSpeaking()" style="display:none">■ Interrupt</button>
+    <button class="btn" onclick="clearRoom()">Clear</button>
+  </div>
+
+  <!-- MAIN: NATURAL MULTI-AGENT VOICE + TEXT ROOM -->
+  <section class="pane">
+    <div class="presence" id="presence"></div>
+    <div class="feed" id="feed"></div>
+    <div class="composer">
+      <div class="voice-strip">
+        <span class="mono" id="phase-lbl" style="color:var(--green)">🎙 Listening — speak naturally to anyone or "hey team"…</span>
+        <div class="meter"><div class="meter-fill" id="meter-fill"></div></div>
+      </div>
+      <div class="input-row">
+        <input id="prompt" placeholder='Speak aloud naturally, or type here… (e.g. "Demiurge and Atlas, how should we split VRAM?" or "Hey team, brainstorm...")' />
+        <button class="btn primary" onclick="sendText()">Send</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- RIGHT: COMPACT FLEET + OPEN WINDOWS (ZERO REDUNDANCY) -->
+  <aside class="pane">
+    <div class="side-body">
+      <div class="sec-hdr">Hardware & AitherMesh Fleet</div>
+      <div class="fcard" id="gpu-card">Loading…</div>
+      <div id="fleet-list" style="display:flex;flex-direction:column;gap:6px"></div>
+
+      <div class="sec-hdr" style="margin-top:6px">Open Windows</div>
+      <div id="win-list" style="display:flex;flex-direction:column;gap:5px"></div>
+
+      <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'/home/wzns/.local/bin/awnix-strata-files'})">Strata</button>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script>
+let spiritsMeta = [];
+let lastMsgCount = 0;
+let roomState = {mic_enabled: true, tts_enabled: true, active_spirits: [], phase: "listening", current_speaker: ""};
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  return await r.json();
+}
+
+async function act(action, extra = {}) {
+  await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action, ...extra})});
+  if (["focus","move_ws","close"].includes(action)) setTimeout(loadWindows, 200);
+}
+
+function renderPresence() {
+  const el = document.getElementById("presence");
+  el.innerHTML = "";
+  const activeSet = new Set(roomState.active_spirits || []);
+  const thinkingSet = new Set(roomState.thinking_spirits || []);
+  spiritsMeta.forEach(s => {
+    const b = document.createElement("button");
+    const isOn = activeSet.has(s.id);
+    const isSpk = roomState.current_speaker === s.id && roomState.phase === "speaking";
+    const isThk = thinkingSet.has(s.id) || (roomState.current_speaker === s.id && roomState.phase === "thinking");
+    b.className = "pill" + (isOn ? " on" : "") + (isSpk ? " speaking" : isThk ? " thinking" : "");
+    b.innerHTML = `<span class="pdot" style="background:${isOn ? s.color : '#475569'}"></span>${s.name}<span style="font-size:10px;opacity:.65">${isSpk ? "🔊" : isThk ? "…" : s.role}</span>`;
+    b.onclick = async () => {
+      const next = new Set(roomState.active_spirits || []);
+      if (next.has(s.id)) next.delete(s.id); else next.add(s.id);
+      if (!next.size) next.add("aither");
+      await api("/api/room/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({active_spirits: [...next]})});
+      pollRoom();
+    };
+    el.appendChild(b);
+  });
+}
+
+function renderFeed(msgs) {
+  if (msgs.length === lastMsgCount) return;
+  lastMsgCount = msgs.length;
+  const el = document.getElementById("feed");
+  el.innerHTML = "";
+  msgs.forEach(m => {
+    const isUser = m.sender === "user";
+    const row = document.createElement("div");
+    row.className = "msg " + (isUser ? "user" : "agent");
+    row.innerHTML = `
+      <div class="msg-hdr">
+        <span class="msg-name" style="color:${isUser ? '#00E5FF' : m.color}">${m.name}</span>
+        <span class="msg-meta mono">${m.role || ""} · ${m.ts || ""}${m.meta ? " · " + m.meta : ""}</span>
+      </div>
+      <div class="bubble"></div>
+    `;
+    row.querySelector(".bubble").textContent = m.text;
+    if (m.image_url) {
+      const img = document.createElement("img");
+      img.src = m.image_url;
+      img.alt = "Generated image";
+      img.style.cssText = "display:block;max-width:340px;margin-top:8px;border-radius:8px;border:1px solid var(--line)";
+      row.querySelector(".bubble").appendChild(img);
+    }
+    el.appendChild(row);
+  });
+  el.scrollTop = el.scrollHeight;
+}
+
+async function pollRoom() {
+  try {
+    const d = await api("/api/room/state");
+    roomState = d;
+    renderPresence();
+    renderFeed(d.messages || []);
+
+    const bm = document.getElementById("btn-mic");
+    bm.textContent = d.mic_enabled ? "🎙 Live Room Mic: ON" : "🎙 Live Room Mic: OFF";
+    bm.classList.toggle("live-on", !!d.mic_enabled);
+
+    const bt = document.getElementById("btn-tts");
+    bt.textContent = d.tts_enabled ? "🔊 Voices: ON" : "🔇 Voices: MUTED";
+    bt.classList.toggle("primary", !!d.tts_enabled);
+
+    const curMode = d.mode || "a2a_mesh";
+    const bLoc = document.getElementById("btn-mode-local");
+    const bMesh = document.getElementById("btn-mode-mesh");
+    if (bLoc && bMesh) {
+      bLoc.classList.toggle("active", curMode === "local_5070");
+      bLoc.classList.toggle("local-on", curMode === "local_5070");
+      bMesh.classList.toggle("active", curMode === "a2a_mesh");
+    }
+
+    const busy = d.phase === "thinking" || d.phase === "speaking";
+    document.getElementById("btn-stop").style.display = busy ? "inline-flex" : "none";
+
+    const thkList = d.thinking_spirits || [];
+    const thkLabel = thkList.length > 1
+      ? `✦ ${thkList.join(", ")} thinking in parallel (shared KV)…`
+      : `✦ ${thkList[0] || d.current_speaker || "Team"} thinking…`;
+    const spkLabel = thkList.length > 0
+      ? `🔊 ${d.current_speaker || "Team"} speaking · ${thkList.join(", ")} thinking…`
+      : `🔊 ${d.current_speaker || "Team"} speaking…`;
+    const phaseMap = {
+      idle: "Mic paused — click Live Room Mic or type below",
+      listening: "🎙 Listening — speak naturally to anyone or say 'hey team'…",
+      hearing: "● Hearing you…",
+      transcribing: "… Transcribing your voice…",
+      thinking: thkLabel,
+      speaking: spkLabel,
+    };
+    const pl = document.getElementById("phase-lbl");
+    pl.textContent = phaseMap[d.phase] || d.phase;
+    pl.style.color = d.phase === "hearing" || d.phase === "speaking" ? "var(--green)" : (d.phase === "thinking" ? "var(--cyan)" : "var(--muted)");
+    document.getElementById("meter-fill").style.width = `${Math.round((d.mic_level || 0) * 100)}%`;
+  } catch (e) {}
+}
+
+async function setMode(mode) {
+  await api("/api/room/mode", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mode})});
+  pollRoom();
+}
+async function toggleMic() {
+  await api("/api/room/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mic_enabled: !roomState.mic_enabled})});
+  pollRoom();
+}
+async function toggleTts() {
+  await api("/api/room/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({tts_enabled: !roomState.tts_enabled})});
+  pollRoom();
+}
+async function stopSpeaking() {
+  await api("/api/room/interrupt", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}"});
+  pollRoom();
+}
+async function clearRoom() {
+  lastMsgCount = -1;
+  await api("/api/room/clear", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}"});
+  pollRoom();
+}
+async function sendText() {
+  const inp = document.getElementById("prompt");
+  const txt = inp.value.trim();
+  if (!txt) return;
+  inp.value = "";
+  await api("/api/room/send", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({text: txt})});
+  pollRoom();
+}
+
+async function loadFleet() {
+  const d = await api("/api/fleet");
+  document.getElementById("gpu-card").innerHTML = `
+    <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px">
+      <span>⚡ ${d.gpu.name}</span>
+      <span class="mono" style="color:var(--cyan)">${d.gpu.temp} · ${d.gpu.util}</span>
+    </div>
+    <div class="mono" style="font-size:10.5px;color:var(--muted)">VRAM ${d.gpu.mem_used}/${d.gpu.mem_total} · ${d.model}</div>
+  `;
+  const fl = document.getElementById("fleet-list");
+  fl.innerHTML = "";
+  (d.peers || []).forEach(p => {
+    const c = document.createElement("div");
+    c.className = "fcard";
+    c.innerHTML = `
+      <div style="display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px">
+        <span class="dot ${p.live ? "on" : "off"}"></span>
+        <span>${p.hostname}</span>
+        <span class="mono" style="margin-left:auto;font-size:10.5px;color:var(--muted)">${p.ip}</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="mono" style="font-size:10px;color:${p.live ? "var(--green)" : "var(--muted)"}">${p.ports.map(x=>":"+x).join(" ") || "tailnet"}</span>
+        <button class="ws-b" data-ssh>SSH</button>
+      </div>
+    `;
+    c.querySelector("[data-ssh]").onclick = () => act("ssh", {host: p.ip, label: p.hostname});
+    fl.appendChild(c);
+  });
+}
+
+async function loadWindows() {
+  const d = await api("/api/windows");
+  const el = document.getElementById("win-list");
+  el.innerHTML = "";
+  (d.windows || []).forEach(w => {
+    const r = document.createElement("div");
+    r.className = "wrow";
+    const tag = w.ws_name.startsWith("special:") ? "BAR" : `W${w.ws}`;
+    r.innerHTML = `
+      <span class="mono" style="font-size:10px;color:var(--cyan)">${tag}</span>
+      <span class="wtitle" title="${w.title}">${w.title}</span>
+      <button class="ws-b" data-x style="color:var(--red)">✕</button>
+    `;
+    r.querySelector(".wtitle").onclick = () => act("focus", {addr: w.addr, ws: w.ws});
+    r.querySelector("[data-x]").onclick = () => act("close", {addr: w.addr});
+    el.appendChild(r);
+  });
+}
+
+document.getElementById("prompt").addEventListener("keydown", e => { if (e.key === "Enter") sendText(); });
+
+// Boot: load spirits, auto-arm Live Room Mic immediately so you can just speak naturally!
+(async () => {
+  const meta = await api("/api/spirits");
+  spiritsMeta = meta.spirits || [];
+  await api("/api/room/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mic_enabled: true})});
+  pollRoom();
+  loadFleet();
+  loadWindows();
+  // Native titlebar click-drag + double-click fullscreen for frameless Wayland app mode
+  (function initTitlebarDrag() {
+    const bar = document.querySelector(".topbar");
+    if (!bar) return;
+    bar.style.cursor = "grab";
+    bar.style.userSelect = "none";
+    let dragging = false, lastSend = 0, pid = null;
+    bar.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("button,input,select,a")) return;
+      dragging = true;
+      pid = e.pointerId;
+      bar.style.cursor = "grabbing";
+      try { bar.setPointerCapture(pid); } catch {}
+      fetch("/api/win/drag_start", {method:"POST", body:"{}"}).catch(() => {});
+    });
+    bar.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const now = performance.now();
+      if (now - lastSend < 16) return;
+      lastSend = now;
+      fetch("/api/win/drag_move", {method:"POST", body:"{}"}).catch(() => {});
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      bar.style.cursor = "grab";
+      if (pid !== null) { try { bar.releasePointerCapture(pid); } catch {} pid = null; }
+    };
+    bar.addEventListener("pointerup", endDrag);
+    bar.addEventListener("pointercancel", endDrag);
+    bar.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button,input,select,a")) return;
+      fetch("/api/win/fullscreen", {method:"POST", body:"{}"}).catch(() => {});
+    });
+  })();
+
+  setInterval(pollRoom, 350);
+  setInterval(loadWindows, 4000);
+  setInterval(loadFleet, 18000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+_MC_WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
+
+
+DECISIONS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>AitherOS — Decision Center</title>
+<style>
+  :root {
+    --bg:#07080B; --panel:#0C0E13; --card:#10141E; --line:#1E2433;
+    --ink:#E6ECF8; --muted:#7E8BA8; --cyan:#00E5FF; --green:#4ADE80; --amber:#F59E0B; --red:#F87171;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; scrollbar-width:thin; scrollbar-color:rgba(148,163,184,0.28) #07080B; }
+  body { background:var(--bg); color:var(--ink); font-family:Inter,system-ui,sans-serif; min-height:100vh; display:flex; flex-direction:column; }
+  .mono { font-family:'JetBrains Mono',monospace; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); background:#0A0D14; position:sticky; top:0; z-index:10; }
+  .title { font-weight:700; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid rgba(0,229,255,.35); color:var(--cyan); background:rgba(0,229,255,.08); }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; }
+  .btn { background:#121725; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 11px; font-size:12px; font-weight:600; cursor:pointer; }
+  .btn:hover { border-color:var(--cyan); color:var(--cyan); }
+  .btn.pri { background:rgba(0,229,255,.14); border-color:rgba(0,229,255,.5); color:var(--cyan); }
+  .btn.warn { background:rgba(245,158,11,.12); border-color:rgba(245,158,11,.45); color:var(--amber); }
+  .wrap { max-width:920px; width:100%; margin:0 auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
+  .card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
+  .pill { padding:2px 7px; border-radius:6px; border:1px solid var(--line); background:#0B0E17; }
+  .pill.high { border-color:rgba(248,113,113,.45); color:var(--red); }
+  .human { font-size:15px; line-height:1.45; font-weight:600; color:#F8FAFC; }
+  .opts { display:flex; flex-wrap:wrap; gap:8px; }
+  .opt { padding:8px 13px; border-radius:9px; border:1px solid #2A3348; background:#0B0F19; color:var(--ink); font-size:12.5px; font-weight:600; cursor:pointer; }
+  .opt.rec { background:#E6ECF8; color:#07080B; border-color:#E6ECF8; }
+  .opt:hover { border-color:var(--cyan); }
+  details { font-size:11.5px; color:var(--muted); border-top:1px solid rgba(255,255,255,.06); padding-top:8px; }
+  summary { cursor:pointer; user-select:none; }
+  .raw { margin-top:6px; white-space:pre-wrap; word-break:break-word; font-size:11px; color:#94A3B8; background:#070A10; padding:8px; border-radius:8px; border:1px solid var(--line); }
+  .empty { text-align:center; padding:56px 20px; color:var(--muted); font-size:14px; }
+  .toast { position:fixed; bottom:18px; right:18px; background:#0F172A; border:1px solid var(--cyan); color:#F8FAFC; padding:9px 14px; border-radius:9px; font-size:12px; display:none; z-index:99; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div class="title"><span style="color:var(--cyan)">✦</span> Decision Center <span id="cnt" class="badge mono">loading…</span></div>
+    <div class="bar">
+      <button class="btn pri" onclick="readTop()">🔊 Read Top Aloud</button>
+      <button class="btn warn" onclick="parkStale()">✓ Clear Stale Watchdogs</button>
+      <button class="btn" onclick="loadCards()">↻ Refresh</button>
+    </div>
+  </div>
+  <div id="list" class="wrap"><div class="empty">Loading open decisions from local + cloud…</div></div>
+  <div id="toast" class="toast"></div>
+<script>
+let cards = [];
+function toast(m) {
+  const t = document.getElementById("toast");
+  t.textContent = m; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", 3200);
+}
+function cleanOptLabel(o) {
+  let s = String(o.label || o.key || "").replace(/\([^)]*\)/g, " ").trim();
+  const m = s.match(/^([A-Za-z][A-Za-z0-9 _-]{1,18})\s*[:\-—]\s*/);
+  if (m && m[1].trim().split(/\s+/).length <= 3) return m[1].trim();
+  return s.length > 52 ? s.slice(0, 50) + "…" : s;
+}
+async function answerCard(id, key, lbl) {
+  toast("Submitting: " + lbl + "…");
+  const r = await fetch("/api/decisions/answer", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({id, choice: key})
+  }).then(x => x.json());
+  if (r.ok) { toast("Done: " + lbl); loadCards(); }
+  else { toast("Error: " + (r.error || "failed")); }
+}
+async function readCard(id) {
+  toast("Aither reading summary aloud…");
+  await fetch("/api/decisions/read", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({id})
+  });
+}
+async function readTop() {
+  if (!cards.length) return toast("All clear — no decisions waiting");
+  readCard(cards[0].id);
+}
+async function parkStale() {
+  const stale = cards.filter(c => /eusyra watchdog|eusyra preflight|atlas could not clear/i.test(String(c.title||"")));
+  if (!stale.length) return toast("No stale watchdog/routine cards found");
+  toast(`Clearing ${stale.length} stale watchdog card(s)…`);
+  for (const c of stale) {
+    const opts = c.options || [];
+    const pick = opts.find(o => /park|dismiss|ack|ignore|not now|deny/i.test((o.key||"")+" "+(o.label||""))) || opts[opts.length - 1];
+    if (pick) {
+      await fetch("/api/decisions/answer", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({id: c.id, choice: pick.key})
+      });
+    }
+  }
+  toast(`Cleared ${stale.length} stale card(s)`);
+  loadCards();
+}
+function render() {
+  const el = document.getElementById("list");
+  document.getElementById("cnt").textContent = `${cards.length} open`;
+  if (!cards.length) {
+    el.innerHTML = `<div class="empty">✦ All clear — zero decisions waiting on you right now.</div>`;
+    return;
+  }
+  el.innerHTML = "";
+  cards.forEach(c => {
+    const d = document.createElement("div");
+    d.className = "card";
+    const ag = (c.source && c.source.agent) || c.agent || "agent";
+    const urg = String(c.urgency || "normal").toLowerCase();
+    const human = c.human_summary || c.title || c.summary || "Decision waiting";
+    d.innerHTML = `
+      <div class="card-top mono">
+        <div><span class="pill ${urg === 'high' ? 'high' : ''}">${urg.toUpperCase()}</span> <span class="pill">${ag}</span> <span style="opacity:.6">${c.id || ""}</span></div>
+        <button class="btn" style="padding:3px 9px;font-size:11px" data-read="${c.id}">🔊 Read</button>
+      </div>
+      <div class="human"></div>
+      <div class="opts"></div>
+      <details><summary class="mono">Raw technical card details</summary><div class="raw mono"></div></details>
+    `;
+    d.querySelector(".human").textContent = human;
+    d.querySelector(".raw").textContent = [c.title, c.summary && c.summary !== c.title ? c.summary : "", ...(c.facts || [])].filter(Boolean).join("\n\n");
+    d.querySelector("[data-read]").onclick = () => readCard(c.id);
+    const optsEl = d.querySelector(".opts");
+    const defKey = c.default_key || "";
+    (c.options || []).forEach(o => {
+      const b = document.createElement("button");
+      const isRec = !!o.recommended || (defKey && o.key === defKey);
+      b.className = "opt" + (isRec ? " rec" : "");
+      const lbl = cleanOptLabel(o);
+      b.textContent = lbl + (isRec ? " ★" : "");
+      b.title = o.consequence || o.label || o.key;
+      b.onclick = () => answerCard(c.id, o.key, lbl);
+      optsEl.appendChild(b);
+    });
+    el.appendChild(d);
+  });
+}
+async function loadCards() {
+  try {
+    const d = await fetch("/api/decisions").then(r => r.json());
+    cards = d.decisions || [];
+    render();
+  } catch (e) {
+    document.getElementById("list").innerHTML = `<div class="empty">Failed to fetch decisions: ${e}</div>`;
+  }
+}
+loadCards();
+setInterval(loadCards, 15000);
+</script>
+</body>
+</html>
+"""
+
+
+def _read_cloud_auth_token() -> str:
+    p = Path.home() / ".aither" / "auth.json"
+    try:
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            for k in ("access_token", "token", "bearer"):
+                v = str(d.get(k) or "").strip()
+                if v:
+                    return v
+            profs = d.get("profiles") or {}
+            for pname in ("api.aitherium.com", str(d.get("active_profile") or ""), "local"):
+                pv = profs.get(pname) or {}
+                if isinstance(pv, dict):
+                    v = str(pv.get("access_token") or "").strip()
+                    if v:
+                        return v
+    except Exception:
+        pass
+    return ""
+
+
+def _humanize_card_fast(c: Dict[str, Any]) -> str:
+    raw = str(c.get("title") or c.get("summary") or "Decision waiting").strip()
+    s = re.sub(r"^An issue agent asks:\s*", "", raw, flags=re.I)
+    s = re.sub(r"\((?:mtime|B[123]|#?\d+)[^)]*\)", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:mtime|utc|pst|pdt)\s+[0-9:./-]+\b", " ", s, flags=re.I)
+    s = re.sub(r"#\d{3,}", " ", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
+    by_id: Dict[str, Dict[str, Any]] = {}
+    # 1. Local awdesk (:47931)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8", "ignore"))
+        for c in (d.get("decisions") or []):
+            if isinstance(c, dict) and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
+                by_id[str(c["id"])] = c
+    except Exception:
+        pass
+    # 2. Cloud API (app.aitherium.com/api/decisions with awdk/1.0 UA)
+    ctok = _read_cloud_auth_token()
+    if ctok:
+        try:
+            req = urllib.request.Request(
+                "https://app.aitherium.com/api/decisions?status=open&order=queue&limit=30",
+                headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            items = d.get("decisions") if isinstance(d, dict) else (d if isinstance(d, list) else [])
+            for c in (items or []):
+                if isinstance(c, dict) and str(c.get("status") or "open") == "open" and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
+                    by_id.setdefault(str(c["id"]), c)
+        except Exception:
+            pass
+    out = list(by_id.values())
+    for c in out:
+        c["human_summary"] = _humanize_card_fast(c)
+    return out
+
+
+def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
+    body = json.dumps({"choice": choice, "note": "answered via AitherOS Decision Center"}).encode("utf-8")
+    ctok = _read_cloud_auth_token()
+    if ctok:
+        try:
+            req = urllib.request.Request(
+                f"https://app.aitherium.com/api/decisions/{urllib.parse.quote(card_id)}/answer",
+                data=body,
+                headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=6.0) as r:
+                if 200 <= r.status < 300:
+                    return True, "answered via cloud"
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["adk", "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
+        if res.returncode == 0:
+            return True, "answered via adk"
+        return False, (res.stderr or res.stdout or "adk decide failed")[:160]
+    except Exception as exc:
+        return False, str(exc)
+
+
+class MCHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, obj: Any) -> None:
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+    def do_GET(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        if p in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/decisions":
+            self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/decisions":
+            self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
+            return
+        if p in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+            host_hdr = self.headers.get("Host") or f"{HOST}:{PORT}"
+            with ROOM.lock:
+                cur_mode = ROOM.routing_mode
+            card = _a2a_mesh.build_agent_card(
+                host_url=f"http://{host_hdr}",
+                mode=cur_mode,
+                hardware=_live_hardware_stats(),
+                capabilities=["voice_io", "local_ui_control", "fast_chat", "on_demand_sana"],
+            )
+            self._json(200, card)
+            return
+        if p.startswith("/api/room/image/"):
+            fname = os.path.basename(p)
+            fpath = ROOM_IMAGE_DIR / fname
+            if fname.endswith(".png") and fpath.is_file():
+                self._send(200, fpath.read_bytes(), "image/png")
+            else:
+                self._send(404, b"Not found", "text/plain")
+            return
+        if p == "/health":
+            with ROOM.lock:
+                cur_mode = ROOM.routing_mode
+            self._json(200, {"ok": True, "service": "awnix-mission-control", "port": PORT, "mode": cur_mode})
+            return
+        if p == "/api/spirits":
+            self._json(200, {"spirits": [{"id": s["id"], "name": s["name"], "role": s["role"], "color": s["color"]} for s in SPIRITS]})
+            return
+        if p == "/api/room/state":
+            ROOM.last_client_ping = time.time()
+            self._json(200, ROOM.snapshot())
+            return
+        if p == "/api/fleet":
+            self._json(200, _probe_fleet())
+            return
+        if p == "/api/windows":
+            self._json(200, _get_windows())
+            return
+        self._send(404, b"Not found", "text/plain")
+
+    def do_POST(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        n = int(self.headers.get("Content-Length", "0"))
+        data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+        if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
+            env = _hypr_env()
+            try:
+                if p == "/api/win/fullscreen":
+                    subprocess.run(["hyprctl", "dispatch", "fullscreen", "1"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                elif p == "/api/win/drag_start":
+                    aw = hypr_json(["activewindow"]) or {}
+                    addr = str(aw.get("address") or "")
+                    at = aw.get("at") or [0, 0]
+                    cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+                    cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
+                    if addr and not aw.get("floating"):
+                        subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.6)
+                    _MC_WIN_DRAG.update({"addr": addr, "ox": int(at[0]), "oy": int(at[1]), "cx": cx, "cy": cy})
+                elif p == "/api/win/drag_move" and _MC_WIN_DRAG.get("addr"):
+                    cp = subprocess.check_output(["hyprctl", "cursorpos"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+                    cx, cy = [int(v.strip()) for v in cp.split(",", 1)]
+                    nx = _MC_WIN_DRAG["ox"] + (cx - _MC_WIN_DRAG["cx"])
+                    ny = max(30, _MC_WIN_DRAG["oy"] + (cy - _MC_WIN_DRAG["cy"]))
+                    subprocess.run(["hyprctl", "dispatch", "movewindowpixel", "exact", str(nx), f"{ny},address:{_MC_WIN_DRAG['addr']}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+                self._json(200, {"ok": True})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if p == "/api/decisions/answer":
+            cid = str(data.get("id") or "").strip()
+            choice = str(data.get("choice") or "").strip()
+            if not cid or not choice:
+                self._json(400, {"ok": False, "error": "id and choice required"})
+                return
+            ok, msg = _answer_decision(cid, choice)
+            self._json(200 if ok else 502, {"ok": ok, "msg": msg, "error": "" if ok else msg})
+            return
+
+        if p == "/api/decisions/read":
+            cid = str(data.get("id") or "").strip()
+            cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
+            _spawn(cmd)
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/a2a":
+            code, resp = _a2a_mesh.handle_a2a_rpc(data, ROOM.handle_a2a_message)
+            self._json(code, resp)
+            return
+
+        if p == "/api/room/mode":
+            ROOM.last_client_ping = time.time()
+            try:
+                mode = ROOM.set_mode(str(data.get("mode") or ""))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc), "valid_modes": list(_a2a_mesh.VALID_MODES)})
+                return
+            snap = ROOM.snapshot()
+            snap["ok"] = True
+            self._json(200, snap)
+            return
+
+        if p == "/api/room/config":
+            ROOM.last_client_ping = time.time()
+            if "mode" in data:
+                try:
+                    ROOM.set_mode(str(data["mode"]))
+                except ValueError as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+            if "active_spirits" in data and isinstance(data["active_spirits"], list):
+                valid = [s for s in data["active_spirits"] if s in SPIRIT_BY_ID]
+                if valid:
+                    with ROOM.lock:
+                        ROOM.active_spirits = valid
+            if "tts_enabled" in data:
+                with ROOM.lock:
+                    ROOM.tts_enabled = bool(data["tts_enabled"])
+            if "mic_enabled" in data:
+                ROOM.set_mic(bool(data["mic_enabled"]))
+            self._json(200, ROOM.snapshot())
+            return
+
+        if p == "/api/room/send":
+            txt = str(data.get("text") or "").strip()
+            if txt:
+                threading.Thread(target=ROOM.handle_utterance, args=(txt, "text"), daemon=True).start()
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/api/room/ptt_start":
+            ROOM.last_client_ping = time.time()
+            ROOM.ptt_start()
+            self._json(200, {"ok": True, "ptt": "recording"})
+            return
+
+        if p == "/api/room/ptt_stop":
+            ROOM.last_client_ping = time.time()
+            ROOM.ptt_stop()
+            self._json(200, {"ok": True, "ptt": "processing"})
+            return
+
+        if p == "/api/room/interrupt":
+            ROOM._cancel_turn.set()
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/api/room/clear":
+            ROOM.clear()
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/api/action":
+            act = str(data.get("action") or "")
+            addr = str(data.get("addr") or "")
+            if act == "focus" and addr:
+                ws = int(data.get("ws") or 0)
+                if ws > 0:
+                    _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
+                else:
+                    _spawn(["/home/wzns/.local/bin/awnix-mmo-hotbar", "recall"])
+                self._json(200, {"ok": True})
+                return
+            if act == "close" and addr:
+                _spawn(["hyprctl", "dispatch", "closewindow", f"address:{addr}"])
+                self._json(200, {"ok": True})
+                return
+            if act == "launch":
+                url = str(data.get("url") or "")
+                if url:
+                    _spawn(["/home/wzns/.local/bin/awnix-open-app", url, "aitherchat"])
+                self._json(200, {"ok": True})
+                return
+            if act == "cmd":
+                cmd = str(data.get("cmd") or "")
+                if cmd:
+                    _spawn(["hyprctl", "dispatch", "exec", cmd])
+                self._json(200, {"ok": True})
+                return
+            if act == "ssh":
+                host = str(data.get("host") or "")
+                label = str(data.get("label") or host)
+                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                self._json(200, {"ok": True})
+                return
+
+        self._json(400, {"ok": False})
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main() -> None:
+    srv = ThreadingHTTPServer((HOST, PORT), MCHandler)
+    print(f"[awnix-mission-control] Live Multi-Agent Voice Room listening on http://{HOST}:{PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

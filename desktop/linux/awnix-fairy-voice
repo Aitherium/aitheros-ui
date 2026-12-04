@@ -84,6 +84,12 @@ ORDINAL_MAP = {
 
 _CLOUD_CACHE: Dict[str, Any] = {"ts": 0.0, "cards": []}
 _VOICE_ID_CACHE: Dict[str, Any] = {"ts": 0.0, "by_name": {}}
+_CARD_SPEECH_CACHE: Dict[str, str] = {}
+LOCAL_LLM_URL = os.environ.get(
+    "AWNIX_LOCAL_LLM_URL",
+    f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
+)
+LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "bonsai-selfhost")
 
 
 def _read_token() -> str:
@@ -327,15 +333,144 @@ def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", ca
         return False
 
 
+def _humanize_option_label(opt: Dict[str, Any]) -> str:
+    """Turn verbose technical option text into a crisp 1-4 word spoken choice."""
+    raw_lbl = str(opt.get("label") or opt.get("key") or "").strip()
+    raw_key = str(opt.get("key") or "").strip()
+    # Strip parenthetical notes like "(this deletes ...)" or "(B2)" or "(max $6.14)"
+    lbl = re.sub(r"\([^)]*\)", " ", raw_lbl)
+    # If label starts with a short verb tag like "land: I merge..." or "drop: reset...", use the action verb
+    m_tag = re.match(r"^\s*([A-Za-z][A-Za-z0-9 _-]{1,18})\s*[:\-—]\s*(.+)$", lbl)
+    if m_tag:
+        verb = m_tag.group(1).strip()
+        if len(verb.split()) <= 3:
+            lbl = verb
+    lbl = re.sub(r"\b(?:whether to|not now\s*-\s*leave it open)\b", lambda m: "skip for now" if "not now" in m.group(0).lower() else "", lbl, flags=re.I)
+    lbl = re.sub(r"`([^`]+)`", r"\1", lbl)
+    lbl = re.sub(r"\b[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|cjs|json|yaml|yml|sh|md|rs|go)\b", "the file", lbl, flags=re.I)
+    lbl = re.sub(r"\b[A-Z]:\\", " ", lbl)
+    lbl = re.sub(r"\b[A-Z]:\b", " ", lbl)
+    lbl = clean_for_speech(lbl, max_chars=36).rstrip(" .,:;-")
+    if len(lbl.split()) > 5:
+        lbl = " ".join(lbl.split()[:4]).rstrip(" .,:;-")
+    if not lbl:
+        lbl = clean_for_speech(raw_key.replace("-", " ").replace("_", " "), max_chars=24).rstrip(" .")
+    return lbl or "that option"
+
+
+def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = True) -> str:
+    """Deterministic natural-English card summary when the local LLM is busy or offline."""
+    raw = str(card.get("title") or card.get("summary") or "a decision is waiting on you").strip()
+    # Strip noisy agent boilerplate, mtimes, issue IDs, drive paths, filenames, and raw code identifiers
+    s = re.sub(r"^An issue agent asks:\s*", "", raw, flags=re.I)
+    s = re.sub(r"\((?:mtime|B[123]|#?\d+)[^)]*\)", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:mtime|utc|pst|pdt)\s+[0-9:./-]+\b", " ", s, flags=re.I)
+    s = re.sub(r"#\d{3,}", " ", s)
+    s = re.sub(r"\b[A-Z]:\\[^\s,.;]+", " ", s)
+    s = re.sub(r"\bthe\s+[A-Z]:\s+copy\s+of\s+", "", s, flags=re.I)
+    s = re.sub(r"\b[A-Z]:\s+file\b", "local file", s, flags=re.I)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"\b([A-Za-z][A-Za-z0-9_-]*)\.(?:py|ts|tsx|js|cjs|json|yaml|yml|sh|rs|go)\b", r"\1", s)
+    # Split CamelCase & snake_case identifiers into speakable words
+    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    s = s.replace("_", " ").replace("-", " ")
+    # Take first complete sentence if the title is a multi-sentence wall of text
+    s = clean_for_speech(s, max_chars=140)
+    first_sent = re.split(r"(?<=[.!?])\s+", s)[0].strip()
+    if len(first_sent) >= 24:
+        s = first_sent
+    s = s.rstrip(" .?!;:-")
+    opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and (o.get("label") or o.get("key"))]
+    if include_options and len(opts) >= 2:
+        o1 = _humanize_option_label(opts[0])
+        o2 = _humanize_option_label(opts[1])
+        return clean_for_speech(f"Hey David — {s}. Want to {o1}, or {o2}?", max_chars=210)
+    if include_options and len(opts) == 1:
+        o1 = _humanize_option_label(opts[0])
+        return clean_for_speech(f"Hey David — {s}. Say {o1} to go ahead.", max_chars=200)
+    return clean_for_speech(f"Hey David — {s}.", max_chars=180)
+
+
+def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True) -> Optional[str]:
+    """Ask the fast local model to rewrite a dense engineering card into 1-2 natural spoken sentences."""
+    if os.environ.get("AWNIX_FAIRY_NO_LLM") == "1":
+        return None
+    title = str(card.get("title") or "").strip()
+    summary = str(card.get("summary") or "").strip()
+    facts = [str(f).strip() for f in (card.get("facts") or [])[:2] if str(f).strip()]
+    opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and (o.get("label") or o.get("key"))]
+    opt_lines = []
+    for o in opts[:3]:
+        lbl = str(o.get("label") or o.get("key") or "").strip()[:90]
+        cons = str(o.get("consequence") or "").strip()[:100]
+        rec = " [recommended]" if o.get("recommended") else ""
+        opt_lines.append(f"- {lbl}{rec}" + (f": {cons}" if cons and cons.lower() != lbl.lower() else ""))
+    user_blob = f"Title: {title}\n"
+    if summary and summary != title:
+        user_blob += f"Summary: {summary[:260]}\n"
+    if facts:
+        user_blob += "Facts: " + "; ".join(facts)[:200] + "\n"
+    if include_options and opt_lines:
+        user_blob += "Choices:\n" + "\n".join(opt_lines)
+
+    sys_prompt = (
+        "You are Aither speaking aloud to David through his desktop fairy. "
+        "Summarize this decision card into 1 or 2 short, natural, conversational spoken sentences (under 34 words total). "
+        "Explain the real-world point plainly and end by asking the simple choice in everyday English. "
+        "NEVER read filenames, .py extensions, file paths, drive letters, timestamps, mtime, issue numbers, hashes, "
+        "markdown, backticks, or code function names aloud."
+    )
+    payload = {
+        "model": LOCAL_LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_blob},
+        ],
+        "max_tokens": 75,
+        "temperature": 0.25,
+        "presence_penalty": 0.6,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "priority": "interactive",
+    }
+    req = urllib.request.Request(
+        LOCAL_LLM_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4.5) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        raw = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+        raw = raw.strip("\"' ")
+        cleaned = clean_for_speech(raw, max_chars=230)
+        if len(cleaned) >= 18:
+            return cleaned
+    except Exception:
+        pass
+    return None
+
+
 def _format_card_announcement(card: Dict[str, Any], include_options: bool = True) -> str:
-    title = clean_for_speech(str(card.get("title") or card.get("summary") or "Decision waiting"), max_chars=125)
-    opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and o.get("label")]
-    if include_options and opts:
-        short_opts = [clean_for_speech(str(o.get("label") or o.get("key") or ""), max_chars=48) for o in opts[:2]]
-        opt_phrase = f" Say {short_opts[0]}, or {short_opts[1]}." if len(short_opts) >= 2 else f" Option one: {short_opts[0]}."
-    else:
-        opt_phrase = ""
-    return f"Heads up David — {title}.{opt_phrase}"
+    cid = str(card.get("id") or "")
+    cache_key = f"{cid}:{int(include_options)}"
+    if cid and cache_key in _CARD_SPEECH_CACHE:
+        return _CARD_SPEECH_CACHE[cache_key]
+    spoken = _summarize_card_with_llm(card, include_options=include_options)
+    if not spoken:
+        spoken = _fallback_human_card_summary(card, include_options=include_options)
+    if cid:
+        if len(_CARD_SPEECH_CACHE) > 64:
+            _CARD_SPEECH_CACHE.clear()
+        _CARD_SPEECH_CACHE[cache_key] = spoken
+    return spoken
 
 
 def _fetch_cloud_cards() -> List[Dict[str, Any]]:
@@ -694,10 +829,21 @@ def _self_test() -> int:
         assert act == exp_act and got_key == exp_key, f"FAIL {phrase!r}: got ({act}, {got_key}) want ({exp_act}, {exp_key})"
     assert "Eigh-therium" in clean_for_speech("Aitherium https://example.com /app/foo/bar")
     assert "https" not in clean_for_speech("Alert https://example.com/abc")
+    ugly_card = {
+        "id": "d-ugly",
+        "title": "Live expiries come from uncommitted, unleased dwell-TTL work (mtime 12-02 17:28) in the C: copy of AitherLLMQueue.py, which the microscheduler runs. Develop is already fixed.",
+        "options": [
+            {"key": "land", "label": "land: I merge the C: work with develop, check the lane before the priority in queue_ttl_for"},
+            {"key": "drop", "label": "drop: reset the C: file to develop (this deletes the uncommitted work) and restart"},
+        ],
+    }
+    fb = _fallback_human_card_summary(ugly_card)
+    assert "mtime" not in fb.lower() and ".py" not in fb.lower() and "queue_ttl_for" not in fb.lower(), f"dirty fallback: {fb!r}"
+    assert "land" in fb.lower() and "drop" in fb.lower(), f"missing short choices: {fb!r}"
     assert infer_spirit("Hera News", "Breaking alert") == "hera"
     assert infer_spirit("Atlas Ops", "Node online") == "atlas"
     assert infer_spirit("Discord", "General alert") == "aither"
-    print("awnix-fairy-voice --self-test: PASS (8/8 voice-to-fairy + speech hygiene + spirit routing verified)")
+    print("awnix-fairy-voice --self-test: PASS (8/8 voice-to-fairy + natural card summary + speech hygiene + spirit routing verified)")
     return 0
 
 

@@ -70,13 +70,13 @@ BOTTOM_DOCK_H = 56
 # Core 8 Spirit Studios (live-QA verified: Aither -> AitherChat, all Spirits -> Agents Talk — ZERO AitherRelay!)
 SPIRITS = [
     ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", "/home/wzns/.local/bin/awnix-mission-control"),
-    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=atlas"),
-    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=demi"),
-    ("lyra", "Lyra", "Library & Research", "#38BDF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=lyra"),
-    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=iris"),
-    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=vera"),
-    ("saga", "Saga", "World Builder & Story", "#FACC15", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=saga"),
-    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=hera"),
+    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", "chromium-browser --app=https://atlas.aitherium.com/atlas"),
+    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", "chromium-browser --app=https://demiurge.aitherium.com/demiurge"),
+    ("lyra", "Lyra", "Library & Research", "#38BDF8", "chromium-browser --app=https://lyra.aitherium.com/lyra"),
+    ("iris", "Iris", "Visual Artisan & Media", "#EC4899", "/home/wzns/.local/bin/awnix-media-director"),
+    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", "chromium-browser --app=https://vera.aitherium.com/vera"),
+    ("saga", "Saga", "World Builder & Story", "#FACC15", "chromium-browser --app=https://saga.aitherium.com/?view=creative"),
+    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", "chromium-browser --app=https://hera.aitherium.com/hera"),
 ]
 
 # Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents -> verified Agents Talk, right-click: awsh)
@@ -852,15 +852,10 @@ def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -
         return actual_w
     else:
         if addr and info:
-            if not info.get("floating"):
-                _hyprctl("dispatch", "setfloating", f"address:{addr}")
-            if not info.get("pinned"):
+            # Unpin FIRST and move cleanly to special:awnix-right so Hyprland truly hides it off workspace!
+            if info.get("pinned"):
                 _hyprctl("dispatch", "pin", f"address:{addr}")
-            _hyprctl(
-                "--batch",
-                f"dispatch resizewindowpixel exact {w} {rh},address:{addr};"
-                f"dispatch movewindowpixel exact {mw + 40} {ry},address:{addr}",
-            )
+            _hyprctl("dispatch", "movetoworkspacesilent", f"special:awnix-right,address:{addr}")
         _set_right_reserve(0)
         return 0
 
@@ -1151,12 +1146,7 @@ def _run_left_rail() -> int:
         def _apply_geometry():
             w = max(180, min(360, int(st["width"])))
             if st["expanded"]:
-                strip.set_visible(False)
-                root.set_visible(True)
-                grip.set_visible(True)
-                root.set_size_request(max(174, w - 6), -1)
-                win.set_size_request(w, -1)
-                win.set_default_size(w, 900)
+                was_collapsed = not root.get_visible()
                 if ls is not None and ls.is_supported():
                     if st["pinned"]:
                         ls.set_layer(win, ls.Layer.TOP)
@@ -1166,9 +1156,20 @@ def _run_left_rail() -> int:
                         ls.set_layer(win, ls.Layer.OVERLAY)
                         ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
                         ls.set_exclusive_zone(win, EDGE_STRIP_W)
+                    if was_collapsed:
+                        # Start tucked off-screen so expanding ALWAYS plays the smooth 60fps slide-in!
+                        st["slide_cur"] = float(-(w - EDGE_STRIP_W))
+                        ls.set_margin(win, ls.Edge.LEFT, int(round(st["slide_cur"])))
+                strip.set_visible(False)
+                root.set_visible(True)
+                grip.set_visible(True)
+                root.set_size_request(max(174, w - 6), -1)
+                win.set_size_request(w, -1)
+                win.set_default_size(w, 900)
+                if ls is not None and ls.is_supported():
                     _animate_slide(0.0)
             else:
-                # Immediately drop keyboard focus & collapse cleanly to the 8px glowing strip (ZERO overhang!)
+                # Immediately drop keyboard focus & smoothly slide out into the 8px glowing strip (ZERO overhang!)
                 if ls is not None and ls.is_supported():
                     ls.set_layer(win, ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
@@ -1183,6 +1184,7 @@ def _run_left_rail() -> int:
                         win.set_size_request(EDGE_STRIP_W, -1)
                         win.set_default_size(EDGE_STRIP_W, 900)
                         ls.set_margin(win, ls.Edge.LEFT, 0)
+                        st["slide_cur"] = 0.0
             if st["pinned"]:
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_tooltip_text("Pinned (click to enable Auto-Hide tray)")
@@ -1363,7 +1365,7 @@ def _run_left_rail() -> int:
             _make_user_btn(
                 "👤 Profile",
                 "chromium-browser --app=https://app.aitherium.com/workspace/settings",
-                "chromium-browser --app=https://app.aitherium.com/decide",
+                "chromium-browser --app=http://127.0.0.1:9446/decisions",
                 "Left-click: Profile & Account · Right-click: Decisions Inbox",
             ),
             0, 0, 1, 1,
@@ -1445,7 +1447,7 @@ def _run_left_rail() -> int:
         btn_decide.set_size_request(0, -1)
         btn_decide.add_css_class("user-action-btn")
         btn_decide.set_tooltip_text("Open Decisions & Needs You")
-        btn_decide.connect("clicked", lambda *_: _launch("chromium-browser --app=https://app.aitherium.com/decide"))
+        btn_decide.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
         btn_mail = Gtk.Button(label="✉ Mail")
         btn_mail.set_hexpand(True)
         btn_mail.set_size_request(0, -1)
@@ -1695,7 +1697,7 @@ def _run_left_rail() -> int:
                     l2.set_markup(f"<span foreground='#94A3B8' size='x-small'>{icon} {GLib.markup_escape_text(ht)}</span>")
                     hb.set_child(l2)
                     hb.set_tooltip_text(f"{h.get('title', '')}\nRight-click: Fairy replays aloud")
-                    hb.connect("clicked", lambda *_: _launch("chromium-browser --app=https://app.aitherium.com/decide"))
+                    hb.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
                     hrc = Gtk.GestureClick.new()
                     hrc.set_button(3)
                     hrc.connect("pressed", lambda *_a, _txt=str(h.get("title") or ""): _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --say {shlex.quote(_txt)}"))
@@ -1963,6 +1965,31 @@ def _run_left_rail() -> int:
         win.present()
         GLib.timeout_add(250, lambda: (_apply_geometry(), False)[1])
 
+        # Keep Decision Cards ("Aither nudge") from spawning clipped behind the dual top bars!
+        def _guard_nudge_cards() -> bool:
+            try:
+                clients = json.loads(_hyprctl("clients", "-j") or "[]")
+                top_h = _get_top_reserved()
+                min_y = top_h + 12
+                for c in clients:
+                    cls = str(c.get("class") or "")
+                    title = str(c.get("title") or "").lower()
+                    addr = str(c.get("address") or "")
+                    if cls in ("Desk", "desk") and "nudge" in title and addr:
+                        at = c.get("at") or [0, 0]
+                        cx, cy = int(at[0]), int(at[1])
+                        if cy < min_y:
+                            _hyprctl(
+                                "--batch",
+                                f"dispatch movewindowpixel exact {cx} {min_y},address:{addr};"
+                                f"dispatch alterzorder top,address:{addr}",
+                            )
+            except Exception:
+                pass
+            return True
+
+        GLib.timeout_add(900, _guard_nudge_cards)
+
     app.connect("activate", _on_activate)
     try:
         app.run([])
@@ -1976,7 +2003,7 @@ def _run_left_rail() -> int:
 # 2. RIGHT REAL AWCONNECT TOP HEADER (📌 Pin/Auto-Hide · — Minimize · ⇔ Width)
 #    Lives DIRECTLY ABOVE awconnect (26px tall, exact width w) — ZERO vertical chasing seam!
 # =============================================================================
-def _run_right_awconnect_handle() -> int:
+def _run_right_awconnect_handle(start_open: bool = False) -> int:
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
     RIGHT_HANDLE_PID_FILE.write_text(str(os.getpid()))
 
@@ -1986,17 +2013,18 @@ def _run_right_awconnect_handle() -> int:
     )
 
     def _on_activate(a):
-        # 1) Top 26px control header directly ABOVE awconnect (Pin / Auto-Hide / Minimize / Width!)
+        top_reserved = _get_top_reserved()
+        # 1) Top 30px control header directly ABOVE awconnect (Pin / Auto-Hide / Hide / Width!)
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("awconnect Header")
         win.set_decorated(False)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-shell-rhdr")
-            ls.set_layer(win, ls.Layer.TOP)
+            ls.set_layer(win, ls.Layer.OVERLAY)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
             ls.set_anchor(win, ls.Edge.TOP, True)
-            ls.set_margin(win, ls.Edge.TOP, 0)
+            ls.set_margin(win, ls.Edge.TOP, top_reserved)
             ls.set_margin(win, ls.Edge.RIGHT, 0)
             ls.set_exclusive_zone(win, 0)
             ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
@@ -2012,7 +2040,7 @@ def _run_right_awconnect_handle() -> int:
             ls.set_anchor(edge_win, ls.Edge.RIGHT, True)
             ls.set_anchor(edge_win, ls.Edge.TOP, True)
             ls.set_anchor(edge_win, ls.Edge.BOTTOM, True)
-            ls.set_margin(edge_win, ls.Edge.TOP, 0)
+            ls.set_margin(edge_win, ls.Edge.TOP, top_reserved)
             ls.set_margin(edge_win, ls.Edge.BOTTOM, BOTTOM_DOCK_H)
             ls.set_exclusive_zone(edge_win, 0)
             ls.set_keyboard_mode(edge_win, ls.KeyboardMode.NONE)
@@ -2020,14 +2048,14 @@ def _run_right_awconnect_handle() -> int:
         edge_strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         edge_strip.add_css_class("edge-strip-right")
         edge_strip.set_size_request(5, -1)
-        edge_strip.set_tooltip_text("Hover or click to slide awconnect out (Super+Shift+C)")
+        edge_strip.set_tooltip_text("Click to slide awconnect out (F9 R-Rail)")
         edge_win.set_child(edge_strip)
         edge_win.set_default_size(5, 900)
 
         WIDTH_STEPS = [416, 480, 560]
         st = {
             "pinned": False,
-            "visible": False,
+            "visible": bool(start_open),
             "width_idx": 0,
             "width": DEFAULT_RIGHT_W,
             "outside_ticks": 0,
@@ -2065,6 +2093,10 @@ def _run_right_awconnect_handle() -> int:
 
         def _sync_handle(_commit: bool = True):
             st["outside_ticks"] = 0
+            top_h = _get_top_reserved()
+            if ls is not None and ls.is_supported():
+                ls.set_margin(win, ls.Edge.TOP, top_h)
+                ls.set_margin(edge_win, ls.Edge.TOP, top_h)
             if st["visible"]:
                 actual_w = _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
                 if actual_w >= 280:
@@ -2072,7 +2104,7 @@ def _run_right_awconnect_handle() -> int:
                     hdr.set_size_request(st["width"], RIGHT_HDR_H)
                     win.set_default_size(st["width"], RIGHT_HDR_H)
                     if ls is not None and ls.is_supported():
-                        ls.set_layer(win, ls.Layer.TOP if st["pinned"] else ls.Layer.OVERLAY)
+                        ls.set_layer(win, ls.Layer.OVERLAY)
                     win.set_visible(True)
                     edge_win.set_visible(False)
                 else:
@@ -2080,11 +2112,11 @@ def _run_right_awconnect_handle() -> int:
                     st["visible"] = False
                     st["pinned"] = False
                     win.set_visible(False)
-                    edge_win.set_visible(True)
+                    edge_win.set_visible(False)
             else:
                 _place_awconnect(st["width"], visible=False, pinned=False)
                 win.set_visible(False)
-                edge_win.set_visible(True)
+                edge_win.set_visible(False)
             if st["pinned"]:
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_tooltip_text("Pinned (click for Auto-Hide)")
@@ -2154,7 +2186,8 @@ def _run_right_awconnect_handle() -> int:
             def _do():
                 if not st["visible"]:
                     st["visible"] = True
-                    st["pinned"] = True
+                    # Default to Auto-Hide ON so moving away hides it cleanly (click 📌 to pin!)
+                    st["pinned"] = False
                 else:
                     st["pinned"] = False
                     st["visible"] = False
@@ -2344,6 +2377,7 @@ def _start_window_bridge() -> None:
 def _run_bottom_dock() -> int:
     DOCK_PID_FILE.write_text(str(os.getpid()))
     _start_window_bridge()
+    _toggle_plain_bottom_waybar(False)
     stop_flag = {"stop": False}
 
     def _on_term(_s, _f):
@@ -2372,8 +2406,13 @@ def _run_bottom_dock() -> int:
 
         last_open: Optional[bool] = None
         last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        last_wb_sweep = 0.0
 
         while not stop_flag["stop"]:
+            now_mono = time.monotonic()
+            if (now_mono - last_wb_sweep) >= 5.0:
+                last_wb_sweep = now_mono
+                _toggle_plain_bottom_waybar(False)
             info = _taskbar_client_info()
             if not info:
                 subprocess.Popen(
@@ -2709,7 +2748,9 @@ def main(argv: List[str]) -> int:
     if cmd == "--left-rail":
         return _run_left_rail()
     if cmd == "--right-handle":
-        return _run_right_awconnect_handle()
+        return _run_right_awconnect_handle(start_open="--open" in argv)
+    if cmd == "--right-handle-open":
+        return _run_right_awconnect_handle(start_open=True)
     if cmd == "--bottom-dock":
         return _run_bottom_dock()
     if cmd.startswith("--hud="):
@@ -2728,7 +2769,13 @@ def main(argv: List[str]) -> int:
         if _pid_alive(RIGHT_HANDLE_PID_FILE):
             _signal_pid(RIGHT_HANDLE_PID_FILE)
         else:
-            _spawn_self("--right-handle")
+            # If an orphan awconnect window is already visible on screen, hide it; otherwise open cleanly!
+            info = _awconnect_client_info()
+            if info and (info.get("workspace") or {}).get("id", 0) > 0:
+                _place_awconnect(DEFAULT_RIGHT_W, visible=False, pinned=False)
+                _spawn_self("--right-handle")
+            else:
+                _spawn_self("--right-handle-open")
         return 0
     if cmd in ("system", "spirits", "notes"):
         if _pid_alive(RIGHT_PID_FILE):
