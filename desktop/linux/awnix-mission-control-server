@@ -1943,8 +1943,13 @@ def _humanize_card_fast(c: Dict[str, Any]) -> str:
     return s
 
 
+_DECISIONS_LAST_GOOD: List[Dict[str, Any]] = []
+
+
 def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
+    global _DECISIONS_LAST_GOOD
     by_id: Dict[str, Dict[str, Any]] = {}
+    cloud_ok = False
     # 1. Local awdesk (:47931)
     try:
         with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.5) as r:
@@ -1954,7 +1959,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                 by_id[str(c["id"])] = c
     except Exception:
         pass
-    # 2. Cloud API (app.aitherium.com/api/decisions with awdk/1.0 UA)
+    # 2. Cloud API (app.aitherium.com/api/decisions with awdk/1.0 UA — prefers api.aitherium.com profile token!)
     ctok = _read_cloud_auth_token()
     if ctok:
         try:
@@ -1962,15 +1967,33 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                 "https://app.aitherium.com/api/decisions?status=open&order=queue&limit=30",
                 headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=5.0) as r:
+            with urllib.request.urlopen(req, timeout=10.0) as r:
                 d = json.loads(r.read().decode("utf-8", "ignore"))
             items = d.get("decisions") if isinstance(d, dict) else (d if isinstance(d, list) else [])
+            cloud_ok = True
             for c in (items or []):
                 if isinstance(c, dict) and str(c.get("status") or "open") == "open" and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
                     by_id.setdefault(str(c["id"]), c)
         except Exception:
             pass
+    # 3. Fallback to `adk decide list --json` if cloud timed out
+    if not by_id and not cloud_ok:
+        try:
+            res = subprocess.run(["adk", "decide", "list", "--json"], capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                items = json.loads(res.stdout)
+                if isinstance(items, dict):
+                    items = items.get("decisions") or items.get("items") or []
+                for c in (items or []):
+                    if isinstance(c, dict) and str(c.get("status") or "open") == "open" and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
+                        by_id.setdefault(str(c["id"]), c)
+        except Exception:
+            pass
     out = list(by_id.values())
+    if not out and not cloud_ok and _DECISIONS_LAST_GOOD:
+        out = list(_DECISIONS_LAST_GOOD)
+    elif out:
+        _DECISIONS_LAST_GOOD = list(out)
     for c in out:
         c["human_summary"] = _humanize_card_fast(c)
     return out
