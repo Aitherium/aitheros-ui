@@ -1,0 +1,994 @@
+#!/usr/bin/env python3
+"""awnix-console-ui — AitherOS Obsidian Control Center (http://127.0.0.1:9444).
+
+Replaces the barebones :9443 HTML console with a sleek Obsidian Glass Command Center
+integrating:
+  - Live Hardware & RTX 5070 Telemetry
+  - AitherMesh Fleet Pulse (pulse.aitherium.com/status + aithermesh-pulse-beat.timer)
+  - Aither Remote Control Tunnel (awnix-rc / a30.link) + Tailscale AitherMesh live probes
+  - Voice & Fairy Stack (:10004 Whisper, :8195 STT shim, hands-free fairy voice, :47931)
+  - Full transparent proxy to https://127.0.0.1:9443/api/* (Overview, Desktop, License, Updates, Endpoints)
+  - Interactive MMO Hotbar, Draw-to-Type & 8-Way Gesture quick reference
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import ssl
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOST = os.environ.get("AWNIX_CONSOLE_UI_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AWNIX_CONSOLE_UI_PORT", "9444"))
+CONSOLE_BACKEND = "https://127.0.0.1:9443"
+PULSE_URL = "https://pulse.aitherium.com/status"
+
+
+def _read_tailnet_roster() -> dict:
+    """Every enrolled tailnet device, with live parallel TCP probes (:22 :443 :8001 :8310)."""
+    import concurrent.futures as _cf
+    import socket as _sock
+    import subprocess as _sp
+    try:
+        raw = _sp.check_output(["tailscale", "status", "--json"], text=True, stderr=_sp.DEVNULL, timeout=3)
+        st = json.loads(raw)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "peers": []}
+    nodes = [dict(st.get("Self") or {}, _self=True)] + list((st.get("Peer") or {}).values())
+
+    def _tcp(ip: str, port: int) -> bool:
+        try:
+            with _sock.create_connection((ip, port), timeout=0.9):
+                return True
+        except OSError:
+            return False
+
+    peers = []
+    jobs = {}
+    with _cf.ThreadPoolExecutor(max_workers=16) as ex:
+        for n in nodes:
+            ip = (n.get("TailscaleIPs") or [""])[0]
+            p = {"host": n.get("HostName") or "?", "ip": ip, "os": n.get("OS") or "",
+                 "online": bool(n.get("Online")), "self": bool(n.get("_self")), "ports": {}}
+            peers.append(p)
+            if ip and not p["self"]:
+                for port in (22, 443, 8001, 8310):
+                    jobs[ex.submit(_tcp, ip, port)] = (p, port)
+        for fut, (p, port) in jobs.items():
+            p["ports"][str(port)] = fut.result()
+    return {"ok": True, "peers": peers}
+TOKEN_FILE = Path.home() / ".aither/harness_token"
+
+# Strictly non-guarded user units that are safe to restart from the Control Center
+SAFE_RESTART_UNITS = {
+    "awnix-gestures.service",
+    "awnix-stt-shim.service",
+    "awnix-fairy-voice.service",
+    "awnix-rc.service",
+    "awnix-voice-remote.service",
+}
+
+TRACKED_USER_UNITS = [
+    ("awnix-model.service", "Local LLM Engine — Bonsai 2.5 / awzeal (:10000)", False),
+    ("awnix-stt.service", "Warm Local Whisper STT (:10004)", False),
+    ("awnix-stt-shim.service", "awdesk Local STT Shim (:8195)", True),
+    ("awnix-fairy-voice.service", "Hands-Free Fairy Voice Auto-Listener", True),
+    ("awnix-gestures.service", "8-Way Multi-Touch Gesture Daemon", True),
+    ("awnix-rc.service", "Aither Remote Control Tunnel (a30.link)", True),
+    ("awnix-voice-remote.service", "Phone/Watch Voice Remote (:9448)", True),
+    ("awsh-agent.service", "Local awsh Agent Daemon (:10001)", False),
+    ("awsh-harness.service", "Local awsh Harness Daemon (:10002)", False),
+    ("aithermesh-pulse-beat.timer", "Fleet Pulse Heartbeat Timer (30s)", False),
+    ("aitheros-addon-darkmatter-engine.service", "Darkmatter Engine Addon (GHCR)", False),
+    ("aitheros-addon-eusyra-relay.service", "Eusyra Relay Addon (GHCR)", False),
+]
+
+SSL_NO_VERIFY = ssl._create_unverified_context()
+
+
+def _read_token() -> str:
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 2.5) -> Tuple[int, Any]:
+    try:
+        req = urllib.request.Request(url, headers=headers or {"Accept": "application/json", "User-Agent": "awnix-console-ui/1.0"})
+        ctx = SSL_NO_VERIFY if url.startswith("https://127.0.0.1") else None
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8", errors="replace"))
+        except Exception:
+            body = {"error": f"HTTP {e.code}"}
+        return e.code, body
+    except Exception as exc:
+        return 0, {"error": str(exc)[:140]}
+
+
+def _tcp_probe(ip: str, port: int, timeout: float = 0.6) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((ip, port))
+        ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {"port": port, "open": True, "ms": ms}
+    except Exception:
+        return {"port": port, "open": False, "ms": None}
+    finally:
+        s.close()
+
+
+def _read_hardware() -> Dict[str, Any]:
+    hw: Dict[str, Any] = {
+        "host": socket.gethostname(),
+        "load": ["0", "0", "0"],
+        "ram_used_gb": 0.0,
+        "ram_tot_gb": 0.0,
+        "ram_pct": 0,
+        "gpu_name": "RTX 5070",
+        "vram_used_mb": 0,
+        "vram_tot_mb": 0,
+        "gpu_util": 0,
+        "gpu_temp": 0,
+        "bat_pct": None,
+        "bat_status": "AC",
+        "uptime_s": 0,
+    }
+    try:
+        hw["load"] = Path("/proc/loadavg").read_text().split()[:3]
+    except Exception:
+        pass
+    try:
+        hw["uptime_s"] = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except Exception:
+        pass
+    try:
+        mem: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            p = line.split()
+            if len(p) >= 2:
+                mem[p[0].rstrip(":")] = int(p[1])
+        tot = mem.get("MemTotal", 0)
+        avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+        used = max(0, tot - avail)
+        hw["ram_tot_gb"] = round(tot / (1024 * 1024), 1)
+        hw["ram_used_gb"] = round(used / (1024 * 1024), 1)
+        hw["ram_pct"] = int(round((used / tot) * 100)) if tot else 0
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        ).strip()
+        if out:
+            cols = [c.strip() for c in out.splitlines()[0].split(",")]
+            if len(cols) >= 5:
+                hw["gpu_name"] = cols[0].replace("NVIDIA GeForce ", "")
+                hw["vram_used_mb"] = int(float(cols[1]))
+                hw["vram_tot_mb"] = int(float(cols[2]))
+                hw["gpu_util"] = int(float(cols[3]))
+                hw["gpu_temp"] = int(float(cols[4]))
+    except Exception:
+        pass
+    try:
+        for bat in Path("/sys/class/power_supply").glob("BAT*"):
+            hw["bat_pct"] = int((bat / "capacity").read_text().strip())
+            hw["bat_status"] = (bat / "status").read_text().strip()
+            break
+    except Exception:
+        pass
+    return hw
+
+
+def _read_local_llm() -> Dict[str, Any]:
+    out: Dict[str, Any] = {"ok": False, "health": None, "models": [], "posture": None}
+    code_h, h = _http_get_json("http://127.0.0.1:10000/health", timeout=1.2)
+    if code_h == 200 and isinstance(h, dict):
+        out["ok"] = True
+        out["health"] = h
+    code_m, m = _http_get_json("http://127.0.0.1:10000/v1/models", timeout=1.2)
+    if code_m == 200 and isinstance(m, dict):
+        out["models"] = [
+            {
+                "id": row.get("id"),
+                "vision": bool((row.get("capabilities") or {}).get("vision")),
+                "ctx": row.get("max_model_len") or (row.get("meta") or {}).get("n_ctx"),
+                "modalities": row.get("input_modalities") or [],
+            }
+            for row in (m.get("data") or [])
+            if isinstance(row, dict)
+        ]
+    try:
+        pf = Path.home() / ".config/aither/active-posture.json"
+        if pf.is_file():
+            out["posture"] = json.loads(pf.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return out
+
+
+def _read_services() -> List[Dict[str, Any]]:
+    rows = []
+    for unit, desc, can_restart in TRACKED_USER_UNITS:
+        try:
+            st = subprocess.check_output(
+                ["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "SubState", "--value"],
+                text=True, stderr=subprocess.DEVNULL, timeout=1.2,
+            ).splitlines()
+            active = st[0] if len(st) > 0 else "unknown"
+            sub = st[1] if len(st) > 1 else ""
+        except Exception:
+            active, sub = "unknown", ""
+        rows.append({
+            "unit": unit,
+            "desc": desc,
+            "active": active,
+            "sub": sub,
+            "can_restart": can_restart,
+        })
+    return rows
+
+
+def _read_mesh_and_tunnel(live_probe: bool = False) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "tailscale": {"ok": False, "self": None, "peers": []},
+        "rc_tunnel": {"ok": False, "data": None},
+        "local_ports": [],
+    }
+    # 1) Tailscale mesh snapshot + optional live TCP probes
+    try:
+        raw = subprocess.check_output(["tailscale", "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+        ts = json.loads(raw)
+        me = ts.get("Self") or {}
+        out["tailscale"]["ok"] = True
+        out["tailscale"]["self"] = {
+            "host": me.get("HostName"),
+            "ips": me.get("TailscaleIPs") or [],
+            "online": bool(me.get("Online")),
+        }
+        peers = []
+        for p in (ts.get("Peer") or {}).values():
+            ips = p.get("TailscaleIPs") or []
+            ip4 = next((x for x in ips if "." in x), "")
+            peers.append({
+                "host": p.get("HostName"),
+                "ip": ip4,
+                "online_reported": bool(p.get("Online")),
+                "cur_addr": p.get("CurAddr") or "",
+                "os": p.get("OS") or "",
+                "probes": [],
+            })
+        if live_probe and peers:
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                futs = []
+                for p in peers:
+                    if p["ip"]:
+                        for port in (22, 8001, 8310, 443):
+                            futs.append((p, ex.submit(_tcp_probe, p["ip"], port, 0.7)))
+                for p, fut in futs:
+                    p["probes"].append(fut.result())
+            for p in peers:
+                p["live_reachable"] = any(pr["open"] for pr in p["probes"])
+        out["tailscale"]["peers"] = peers
+    except Exception as exc:
+        out["tailscale"]["error"] = str(exc)[:120]
+
+    # 2) Aither Remote Control Tunnel (awnix-rc / a30.link)
+    tok = _read_token()
+    if tok:
+        for port in (8362, 10002):
+            code, data = _http_get_json(f"http://127.0.0.1:{port}/rc/status", headers={"Authorization": f"Bearer {tok}"}, timeout=1.5)
+            if code == 200 and isinstance(data, dict):
+                out["rc_tunnel"] = {"ok": True, "port": port, "data": data}
+                break
+    if not out["rc_tunnel"]["ok"]:
+        try:
+            st = subprocess.check_output(["systemctl", "--user", "is-active", "awnix-rc.service"], text=True, stderr=subprocess.DEVNULL).strip()
+            out["rc_tunnel"]["service_state"] = st
+        except Exception:
+            pass
+
+    # 3) Local loopback service probes
+    checks = [
+        ("Local LLM · Bonsai", 10000),
+        ("Whisper STT + TTS", 10004),
+        ("awdesk STT Shim", 8195),
+        ("awsh Agent", 10001),
+        ("awsh Harness", 10002),
+        ("awdesk Harness", 8362),
+        ("awdesk Fairies", 47931),
+        ("Window Bridge", 47935),
+        ("Voice Remote", 9448),
+        ("Appliance Console", 9443),
+    ]
+    with ThreadPoolExecutor(max_workers=9) as ex:
+        futs = [(name, port, ex.submit(_tcp_probe, "127.0.0.1", port, 0.35)) for name, port in checks]
+        for name, port, fut in futs:
+            r = fut.result()
+            out["local_ports"].append({"name": name, "port": port, "up": r["open"], "ms": r["ms"]})
+    return out
+
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AitherOS Control Center · awnix0</title>
+<style>
+:root {
+  --bg: #06080D;
+  --panel: rgba(13, 18, 30, 0.86);
+  --panel-solid: #0C101B;
+  --border: #1E273B;
+  --cyan: #00E5FF;
+  --violet: #A855F7;
+  --green: #4ADE80;
+  --amber: #FACC15;
+  --red: #FB7185;
+  --text: #E8F0F8;
+  --muted: #8A94B0;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: radial-gradient(circle at 12% 8%, rgba(0,229,255,0.09), transparent 36%),
+              radial-gradient(circle at 88% 92%, rgba(168,85,247,0.10), transparent 38%),
+              var(--bg);
+  color: var(--text);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+}
+.mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+.app { display: grid; grid-template-columns: 224px 1fr; height: 100vh; }
+.side {
+  background: rgba(8, 11, 18, 0.94);
+  border-right: 1px solid var(--border);
+  padding: 16px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.brand {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
+}
+.orb {
+  width: 32px; height: 32px; border-radius: 9px;
+  background: linear-gradient(135deg, rgba(0,229,255,0.22), rgba(168,85,247,0.28));
+  border: 1px solid rgba(0,229,255,0.65);
+  display: grid; place-items: center;
+  color: var(--cyan); font-weight: 800; font-size: 13px;
+  box-shadow: 0 0 18px rgba(0,229,255,0.18);
+}
+.brand-title { font-weight: 800; font-size: 14px; letter-spacing: 0.2px; }
+.brand-sub { font-size: 10.5px; color: var(--muted); }
+.nav-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: transparent; border: 1px solid transparent; border-radius: 9px;
+  padding: 9px 11px; color: #B4C2D9; cursor: pointer; text-align: left;
+  font-size: 12.5px; font-weight: 600; transition: all 120ms ease;
+}
+.nav-btn:hover { background: rgba(255,255,255,0.04); color: #fff; border-color: rgba(0,229,255,0.25); }
+.nav-btn.active {
+  background: linear-gradient(90deg, rgba(0,229,255,0.14), rgba(168,85,247,0.08));
+  border-color: rgba(0,229,255,0.52); color: var(--cyan);
+}
+.side-foot {
+  margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: var(--muted);
+}
+.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 13px 20px; border-bottom: 1px solid var(--border);
+  background: rgba(8, 11, 18, 0.72); backdrop-filter: blur(12px);
+}
+.page-title { font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 10px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  border: 1px solid var(--border); background: #0B101C; color: var(--muted);
+}
+.pill.ok { border-color: rgba(74,222,128,0.45); color: var(--green); background: rgba(74,222,128,0.10); }
+.pill.cyan { border-color: rgba(0,229,255,0.45); color: var(--cyan); background: rgba(0,229,255,0.10); }
+.pill.warn { border-color: rgba(250,204,21,0.45); color: var(--amber); background: rgba(250,204,21,0.10); }
+.pill.err { border-color: rgba(251,113,133,0.45); color: var(--red); background: rgba(251,113,133,0.10); }
+.content { flex: 1; overflow-y: auto; padding: 18px 20px 28px; }
+.grid { display: grid; gap: 14px; }
+.g-4 { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+.g-3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.g-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.card {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 13px; padding: 14px 16px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+}
+.card.accent-cyan { border-top: 2px solid rgba(0,229,255,0.70); }
+.card.accent-violet { border-top: 2px solid rgba(168,85,247,0.72); }
+.card.accent-green { border-top: 2px solid rgba(74,222,128,0.72); }
+.card.accent-amber { border-top: 2px solid rgba(250,204,21,0.72); }
+.k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); font-weight: 700; }
+.v { font-size: 22px; font-weight: 800; margin: 4px 0 2px; }
+.sub { font-size: 11.5px; color: var(--muted); }
+.bar { height: 6px; background: rgba(255,255,255,0.07); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+.bar > i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--cyan), var(--violet)); }
+.bar.green > i { background: linear-gradient(90deg, #22C55E, #00E5FF); }
+.btn {
+  background: #121828; border: 1px solid #26334D; color: #DCE6F2;
+  border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600;
+  cursor: pointer; transition: all 120ms ease;
+}
+.btn:hover { background: #192237; border-color: rgba(0,229,255,0.58); color: #fff; }
+.btn.primary {
+  background: linear-gradient(135deg, rgba(0,229,255,0.20), rgba(168,85,247,0.22));
+  border-color: rgba(0,229,255,0.68); color: var(--cyan);
+}
+.btn.primary:hover { background: linear-gradient(135deg, rgba(0,229,255,0.34), rgba(168,85,247,0.36)); color: #fff; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.wrap { display: flex; flex-wrap: wrap; gap: 8px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12px; }
+th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px; }
+input.inp {
+  background: #080C15; border: 1px solid #26334D; border-radius: 8px;
+  padding: 8px 11px; color: #fff; font-size: 13px; width: 260px;
+}
+input.inp:focus { outline: none; border-color: var(--cyan); }
+pre.json {
+  background: #070A12; border: 1px solid var(--border); border-radius: 9px;
+  padding: 12px; overflow: auto; max-height: 360px; font-size: 11.5px; color: #B8C7E0;
+}
+.section-title { font-size: 12px; font-weight: 800; letter-spacing: 0.9px; text-transform: uppercase; color: var(--muted); margin: 18px 0 10px; }
+.tab-pane { display: none; }
+.tab-pane.active { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="orb">Ai</div>
+      <div>
+        <div class="brand-title">Aither Console</div>
+        <div class="brand-sub mono" id="host-badge">awnix · detecting…</div>
+      </div>
+    </div>
+    <button class="nav-btn active" data-tab="overview">◈ Overview</button>
+    <button class="nav-btn" data-tab="pulse">♥ Fleet Pulse</button>
+    <button class="nav-btn" data-tab="tunnel">⇄ Tunnel &amp; Mesh</button>
+    <button class="nav-btn" data-tab="services">⚙ Services &amp; Voice</button>
+    <button class="nav-btn" data-tab="appliance">▣ Appliance (:9443)</button>
+    <button class="nav-btn" data-tab="hotkeys">⌘ MMO Bar &amp; Gestures</button>
+    <div class="side-foot mono">
+      <div>Voice STT :10004 · Shim :8195</div>
+      <div id="sync-ts">Updating…</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="page-title">
+        <span id="page-hdr">Overview</span>
+        <span class="pill ok" id="hdr-pulse-pill">● Pulse Live</span>
+        <span class="pill cyan" id="hdr-mesh-pill">● Mesh …</span>
+      </div>
+      <div class="wrap">
+        <button class="btn" onclick="refreshAll(true)">↻ Live Probe</button>
+        <button class="btn primary" onclick="triggerAction('draw-type')">Aa Draw-to-Type</button>
+        <button class="btn" onclick="triggerAction('voice')">◉ Voice</button>
+        <button class="btn" onclick="window.open('https://pulse.aitherium.com/','_blank')">↗ Pulse Web</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- OVERVIEW -->
+      <section class="tab-pane active" id="tab-overview">
+        <div class="grid g-4" id="hw-cards"></div>
+        <div class="section-title">Local LLM Engine · Bonsai 2.5 &amp; Active Posture</div>
+        <div id="llm-hero"></div>
+        <div class="section-title">Live Loopback Stack &amp; Voice / Fairy Endpoints</div>
+        <div class="grid g-3" id="port-cards"></div>
+        <div class="section-title">Quick Launch &amp; Desktop Controls</div>
+        <div class="card">
+          <div class="wrap">
+            <button class="btn primary" onclick="triggerAction('chat')">◉ Open Full Aither Chat</button>
+            <button class="btn primary" onclick="triggerAction('media-director')">✦ Live Voice Media Director</button>
+            <button class="btn" onclick="triggerAction('decisions')">🔔 Decisions Inbox</button>
+            <button class="btn" onclick="triggerAction('radial')">❂ Fairy Radial</button>
+            <button class="btn" onclick="triggerAction('stage')">⊞ Stage Manager</button>
+            <button class="btn" onclick="triggerAction('shell-toggle')">⇄ Toggle Shell / Desktop</button>
+            <button class="btn" onclick="triggerAction('voice-remote-qr')">📱 Voice Remote QR (:9448)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- FLEET PULSE -->
+      <section class="tab-pane" id="tab-pulse">
+        <div class="row" style="margin-bottom:12px;">
+          <div class="sub">Real-time multi-host telemetry from <span class="mono">https://pulse.aitherium.com/status</span></div>
+          <button class="btn primary" onclick="refreshAll(false)">↻ Refresh Pulse</button>
+        </div>
+        <div class="grid g-2" id="pulse-hosts"></div>
+      </section>
+
+      <!-- TUNNEL & MESH -->
+      <section class="tab-pane" id="tab-tunnel">
+        <div class="grid g-2">
+          <div class="card accent-cyan">
+            <div class="row">
+              <div>
+                <div class="k">Aither Remote Control Tunnel</div>
+                <div class="v" id="rc-state">Checking…</div>
+              </div>
+              <button class="btn" onclick="restartUnit('awnix-rc.service')">↻ Restart Tunnel</button>
+            </div>
+            <pre class="json mono" id="rc-json" style="margin-top:10px;max-height:200px;">Loading…</pre>
+          </div>
+          <div class="card accent-violet">
+            <div class="row">
+              <div>
+                <div class="k">AitherMesh Tailnet Node</div>
+                <div class="v mono" id="ts-self-ip">—</div>
+              </div>
+              <button class="btn primary" onclick="refreshAll(true)">⚡ Live TCP Probe Peers</button>
+            </div>
+            <div class="sub" id="ts-self-sub" style="margin-top:6px;">rtx5070-awnix0 · Tailscale</div>
+          </div>
+        </div>
+        <div class="section-title">AitherMesh Fleet Peers (Live TCP :22 / :8001 / :8310 / :443)</div>
+        <div class="grid g-2" id="mesh-peers"></div>
+      </section>
+
+      <!-- SERVICES & VOICE -->
+      <section class="tab-pane" id="tab-services">
+        <div class="card">
+          <table>
+            <thead><tr><th>Unit</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody id="svc-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- APPLIANCE CONSOLE (:9443 PROXY) -->
+      <section class="tab-pane" id="tab-appliance">
+        <div class="card accent-amber" id="console-auth-card" style="margin-bottom:14px;">
+          <div class="row">
+            <div>
+              <div class="k">Appliance Console Bridge (https://127.0.0.1:9443)</div>
+              <div class="sub" id="console-auth-status">Checking session…</div>
+            </div>
+            <div class="wrap">
+              <input class="inp mono" id="console-code" placeholder="Console code (sudo awnix console code)" />
+              <button class="btn primary" onclick="consoleLogin()">Sign In</button>
+              <button class="btn" onclick="loadAppliance()">↻ Load Data</button>
+            </div>
+          </div>
+        </div>
+        <div class="grid g-2" id="appliance-panes">
+          <div class="card">
+            <div class="row"><div class="k">Overview &amp; Desktop Settings</div><button class="btn" onclick="consoleAction('update-check')">Check Updates</button></div>
+            <pre class="json mono" id="ap-overview">Sign in with console code to load :9443 admin data.</pre>
+          </div>
+          <div class="card">
+            <div class="row"><div class="k">Endpoints &amp; License</div><button class="btn" onclick="consoleAction('endpoints-probe')">Probe Endpoints</button></div>
+            <pre class="json mono" id="ap-endpoints">—</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- HOTKEYS & GESTURES -->
+      <section class="tab-pane" id="tab-hotkeys">
+        <div class="grid g-2">
+          <div class="card accent-cyan">
+            <div class="k" style="margin-bottom:8px;">3-Layer MMO Hotbar &amp; Keyboard Shortcuts</div>
+            <table>
+              <tr><td class="mono">Super + F1..F10</td><td>Trigger active MMO bar slots 1–10</td></tr>
+              <tr><td class="mono">Super + F11 / F12</td><td>Cycle MMO Layers (1 APPS · 2 DOCK · 3 SKILL)</td></tr>
+              <tr><td class="mono">Super + Shift + ↓ / ↑</td><td>Dock active window to MMO bar / Recall</td></tr>
+              <tr><td class="mono">Super + Ctrl + Arrows / Enter</td><td>Move gold cursor &amp; trigger slot</td></tr>
+              <tr><td class="mono">Super + D</td><td>1:1 Touchpad Draw-to-Type HUD</td></tr>
+              <tr><td class="mono">Super + C</td><td>Open Full Aither Chat</td></tr>
+              <tr><td class="mono">Super + ,</td><td>Open this Aither Control Center</td></tr>
+            </table>
+          </div>
+          <div class="card accent-violet">
+            <div class="k" style="margin-bottom:8px;">8-Way Multi-Touch Trackpad Gestures</div>
+            <table>
+              <tr><td class="mono">2F Scroll on MMO Bar</td><td>Cycle MMO Layers 1 ↔ 2 ↔ 3</td></tr>
+              <tr><td class="mono">3F Left / Right</td><td>Switch Desktops (smooth 1:1)</td></tr>
+              <tr><td class="mono">3F Up / Down</td><td>Stage Manager / Dock Window → MMO Bar</td></tr>
+              <tr><td class="mono">3F Diag UR / UL</td><td>Recall Docked Window / Full Chat</td></tr>
+              <tr><td class="mono">3F Diag DR / DL</td><td>MMO Next / Prev Layer</td></tr>
+              <tr><td class="mono">4F Left / Right</td><td>Carry Active App → Prev / Next Desktop</td></tr>
+              <tr><td class="mono">4F Up / Down</td><td>Radial Constellation / Shell ⇄ Desktop</td></tr>
+              <tr><td class="mono">4F Diag UL / UR</td><td>Snap Left / Right Half</td></tr>
+              <tr><td class="mono">4F Diag DL / DR</td><td>Toggle Left Rail / Toggle awconnect</td></tr>
+              <tr><td class="mono">3F Hold / 4F Hold</td><td>Voice Talk / Draw-to-Type HUD</td></tr>
+              <tr><td class="mono">3F Pinch / 4F Pinch</td><td>Max &amp; Float / SysHUD &amp; Freeze Snip</td></tr>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+const titles = {
+  overview: 'Overview', pulse: 'AitherMesh Fleet Pulse', tunnel: 'Tunnel & AitherMesh',
+  services: 'Services & Voice Stack', appliance: 'Appliance Console (:9443)', hotkeys: 'MMO Bar, Hotkeys & Gestures'
+};
+document.querySelectorAll('.nav-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('.nav-btn').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    const t = b.dataset.tab;
+    document.getElementById('tab-' + t).classList.add('active');
+    document.getElementById('page-hdr').textContent = titles[t] || t;
+    if (t === 'appliance') loadAppliance();
+  });
+});
+
+async function refreshAll(liveProbe = false) {
+  try {
+    const r = await fetch('/api/snapshot' + (liveProbe ? '?probe=1' : ''));
+    const d = await r.json();
+    renderSnapshot(d);
+    document.getElementById('sync-ts').textContent = 'Synced ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('sync-ts').textContent = 'Sync error';
+  }
+}
+
+function renderSnapshot(d) {
+  const hw = d.hardware || {};
+  const vramPct = hw.vram_tot_mb ? Math.round((hw.vram_used_mb / hw.vram_tot_mb) * 100) : 0;
+  document.getElementById('hw-cards').innerHTML = `
+    <div class="card accent-cyan">
+      <div class="k">GPU · ${hw.gpu_name || 'RTX 5070'}</div>
+      <div class="v mono">${(hw.vram_used_mb/1024).toFixed(1)} / ${(hw.vram_tot_mb/1024).toFixed(0)} GB</div>
+      <div class="sub">${hw.gpu_util}% util · ${hw.gpu_temp}°C</div>
+      <div class="bar"><i style="width:${Math.min(100, vramPct)}%"></i></div>
+    </div>
+    <div class="card accent-violet">
+      <div class="k">Memory &amp; Load</div>
+      <div class="v mono">${hw.ram_used_gb} / ${hw.ram_tot_gb} GB</div>
+      <div class="sub">${hw.ram_pct}% RAM · load ${(hw.load||[]).join(' ')}</div>
+      <div class="bar"><i style="width:${Math.min(100, hw.ram_pct)}%"></i></div>
+    </div>
+    <div class="card accent-green">
+      <div class="k">Power &amp; Uptime</div>
+      <div class="v mono">${hw.bat_pct != null ? hw.bat_pct + '%' : 'AC'}</div>
+      <div class="sub">${hw.bat_status} · up ${Math.floor((hw.uptime_s||0)/60)}m</div>
+      <div class="bar green"><i style="width:${hw.bat_pct != null ? hw.bat_pct : 100}%"></i></div>
+    </div>
+    <div class="card accent-amber">
+      <div class="k">Voice &amp; Fairy Decisions</div>
+      <div class="v mono">${(d.decisions && d.decisions.waiting != null) ? d.decisions.waiting + ' waiting' : '0 waiting'}</div>
+      <div class="sub">Hands-free STT :10004 + Shim :8195</div>
+    </div>
+  `;
+
+  const llm = d.llm || {};
+  const lh = llm.health || {};
+  const lc = lh.compute || {};
+  const lp = llm.posture || {};
+  const modelIds = (llm.models || []).map(m => m.id).filter(Boolean);
+  const primaryModel = modelIds.find(id => id.includes('2.5')) || lh.model || modelIds[0] || 'offline';
+  const tps = lc.batch1_decode_tps_p50 ? lc.batch1_decode_tps_p50.toFixed(1) + ' tok/s' : '—';
+  const ttft = lc.batch1_ttft_ms_p50 ? lc.batch1_ttft_ms_p50.toFixed(0) + ' ms TTFT' : '—';
+  const ggufMb = lc.gguf_bytes ? (lc.gguf_bytes / (1024*1024)).toFixed(0) + ' MB GGUF' : '';
+  document.getElementById('llm-hero').innerHTML = `
+    <div class="card accent-cyan">
+      <div class="row" style="flex-wrap:wrap;">
+        <div>
+          <div class="k">LOCAL MODEL (:10000) · ${lh.engine || 'awzeal-core'} · POSTURE: ${(lp.posture || 'default').toUpperCase()}</div>
+          <div class="v mono" style="font-size:20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span>${primaryModel}</span>
+            <span class="pill ${llm.ok ? 'ok' : 'err'}">${llm.ok ? '● LOADED' : '○ OFFLINE'}</span>
+            ${lh.vision ? '<span class="pill cyan">👁 Vision (mmproj)</span>' : ''}
+            <span class="pill ok mono">${tps}</span>
+            <span class="pill cyan mono">${ttft}</span>
+          </div>
+          <div class="sub mono" style="margin-top:4px;">
+            ctx ${lh.n_ctx || '?'} · slots ${lc.slots_active ?? 0}/${lc.slots_total ?? '?'} · ${ggufMb} · aliases: ${modelIds.join(', ') || 'none'}
+          </div>
+        </div>
+        <div class="wrap">
+          <button class="btn primary" onclick="triggerAction('posture')">⇄ Switch Posture</button>
+          <button class="btn" onclick="triggerAction('awsh')">✦ Open awsh</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const ports = (d.mesh && d.mesh.local_ports) || [];
+  document.getElementById('port-cards').innerHTML = ports.map(p => `
+    <div class="card">
+      <div class="row">
+        <div>
+          <div style="font-weight:700">${p.name}</div>
+          <div class="sub mono">127.0.0.1:${p.port}</div>
+        </div>
+        <span class="pill ${p.up ? 'ok' : 'err'}">${p.up ? '● UP' + (p.ms != null ? ' ' + p.ms + 'ms' : '') : '○ DOWN'}</span>
+      </div>
+    </div>
+  `).join('');
+
+  // Pulse
+  const hosts = (d.pulse && d.pulse.hosts) || [];
+  document.getElementById('hdr-pulse-pill').textContent = hosts.length ? `● Pulse (${hosts.length} hosts)` : '○ Pulse offline';
+  document.getElementById('pulse-hosts').innerHTML = hosts.length ? hosts.map(h => {
+    const pct = h.units_total ? Math.round((h.units_active / h.units_total) * 100) : 0;
+    const notable = (h.notable || []).slice(0, 6).map(x => `<div class="mono" style="font-size:11px;color:#FACC15">• ${x}</div>`).join('');
+    return `
+      <div class="card ${h.stale ? 'accent-amber' : 'accent-green'}">
+        <div class="row">
+          <div>
+            <div style="font-size:15px;font-weight:800">${h.host}</div>
+            <div class="sub mono">load ${h.load || '?'} · booted ${h.booted_at || '?'}</div>
+          </div>
+          <span class="pill ${h.stale ? 'warn' : 'ok'}">${h.units_active}/${h.units_total} active · ${h.age_s ?? 0}s ago</span>
+        </div>
+        <div class="bar green"><i style="width:${pct}%"></i></div>
+        ${notable ? '<div style="margin-top:10px">' + notable + '</div>' : '<div class="sub" style="margin-top:8px;color:#4ADE80">All tracked units nominal</div>'}
+      </div>
+    `;
+  }).join('') : '<div class="card">Unable to reach pulse.aitherium.com/status</div>';
+
+  // Full AitherMesh tailnet roster (every enrolled device, live TCP-probed)
+  const tn = d.tailnet || {};
+  const peers = tn.peers || [];
+  const pulseNames = new Set(hosts.map(h => String(h.host || '').toLowerCase()));
+  const rosterHtml = `
+    <div class="card" style="grid-column:1/-1">
+      <div class="row"><div style="font-size:15px;font-weight:800">Tailnet Roster · ${peers.length} enrolled device(s)</div>
+      <span class="pill ${tn.ok ? 'ok' : 'err'}">${tn.ok ? 'tailscale status live' : (tn.error || 'tailscale unavailable')}</span></div>
+      ${peers.map(p => {
+        const open = Object.entries(p.ports || {}).filter(([k, v]) => v).map(([k]) => ':' + k).join(' ');
+        const reach = p.self || p.online || open;
+        const inPulse = pulseNames.has(String(p.host || '').toLowerCase());
+        return `<div class="row" style="padding:7px 0;border-top:1px solid rgba(255,255,255,0.06)">
+          <div><b>${p.host}</b> <span class="sub mono">${p.ip} · ${p.os || '?'}${p.self ? ' · this node' : ''}</span></div>
+          <div><span class="pill ${reach ? 'ok' : 'err'}">${reach ? '● reachable' : '○ unreachable'} ${open}</span>
+          <span class="pill ${inPulse ? 'ok' : 'warn'}">${inPulse ? 'pulse beat' : 'no pulse beat'}</span></div></div>`;
+      }).join('')}
+      <div class="sub" style="margin-top:8px">Devices not listed here (e.g. phones, tablets, Steam Deck, Optiplex) are not enrolled in this tailnet — join them with <span class="mono">tailscale up --login-server https://mesh.aitherium.com</span>.</div>
+    </div>`;
+  document.getElementById('pulse-hosts').innerHTML += rosterHtml;
+
+  // Tunnel & Mesh
+  const rc = (d.mesh && d.mesh.rc_tunnel) || {};
+  document.getElementById('rc-state').textContent = rc.ok ? '● Connected' : (rc.service_state || 'Active');
+  document.getElementById('rc-json').textContent = JSON.stringify(rc.data || rc, null, 2);
+
+  const ts = (d.mesh && d.mesh.tailscale) || {};
+  if (ts.self) {
+    const ip = (ts.self.ips || [])[0] || '';
+    document.getElementById('ts-self-ip').textContent = ip || ts.self.host;
+    document.getElementById('ts-self-sub').textContent = `${ts.self.host} · Online=${ts.self.online}`;
+    document.getElementById('host-badge').textContent = `${hw.host} · ${ip}`;
+    document.getElementById('hdr-mesh-pill').textContent = `● Mesh ${ip}`;
+  }
+  const meshPeers = ts.peers || [];
+  document.getElementById('mesh-peers').innerHTML = meshPeers.map(p => {
+    const probes = (p.probes || []).map(pr =>
+      `<span class="pill ${pr.open ? 'ok' : ''}" style="font-size:10px">:${pr.port} ${pr.open ? pr.ms+'ms' : '—'}</span>`
+    ).join(' ');
+    const badge = p.probes && p.probes.length
+      ? (p.live_reachable ? '<span class="pill ok">● LIVE REACHABLE</span>' : '<span class="pill warn">○ NO OPEN PROBE PORTS</span>')
+      : (p.online_reported ? '<span class="pill cyan">Tailscale Online</span>' : '<span class="pill">Click Live Probe</span>');
+    return `
+      <div class="card">
+        <div class="row">
+          <div>
+            <div style="font-weight:800;font-size:14px">${p.host}</div>
+            <div class="sub mono">${p.ip} · ${p.os} ${p.cur_addr ? '· ' + p.cur_addr : ''}</div>
+          </div>
+          ${badge}
+        </div>
+        ${probes ? '<div class="wrap" style="margin-top:10px">' + probes + '</div>' : ''}
+      </div>
+    `;
+  }).join('');
+
+  // Services
+  document.getElementById('svc-rows').innerHTML = (d.services || []).map(s => {
+    const cls = s.active === 'active' ? 'ok' : (s.active === 'activating' ? 'warn' : 'err');
+    const act = s.can_restart
+      ? `<button class="btn" onclick="restartUnit('${s.unit}')">↻ Restart</button>`
+      : `<span class="sub">guarded / read-only</span>`;
+    return `<tr>
+      <td class="mono">${s.unit}</td>
+      <td>${s.desc}</td>
+      <td><span class="pill ${cls}">${s.active}${s.sub ? ' ('+s.sub+')' : ''}</span></td>
+      <td>${act}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function restartUnit(unit) {
+  await fetch('/api/restart-unit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unit})});
+  setTimeout(() => refreshAll(false), 700);
+}
+async function triggerAction(action) {
+  await fetch('/api/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action})});
+}
+async function consoleLogin() {
+  const code = document.getElementById('console-code').value.trim();
+  const r = await fetch('/console-api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
+  document.getElementById('console-auth-status').textContent = r.ok ? '● Signed into :9443 Appliance Console' : 'Sign-in failed (HTTP ' + r.status + ')';
+  if (r.ok) loadAppliance();
+}
+async function loadAppliance() {
+  const s = await fetch('/console-api/session');
+  const sj = await s.json().catch(() => ({}));
+  if (s.ok && sj.authenticated) {
+    document.getElementById('console-auth-status').textContent = '● Authenticated on https://127.0.0.1:9443';
+    const [ov, ds, ep, lic] = await Promise.all([
+      fetch('/console-api/appliance/overview').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/desktop/settings').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/appliance/endpoints').then(r => r.json()).catch(() => ({})),
+      fetch('/console-api/appliance/license').then(r => r.json()).catch(() => ({})),
+    ]);
+    document.getElementById('ap-overview').textContent = JSON.stringify({overview: ov, desktop: ds}, null, 2);
+    document.getElementById('ap-endpoints').textContent = JSON.stringify({endpoints: ep, license: lic}, null, 2);
+  } else {
+    document.getElementById('console-auth-status').textContent = 'Not signed in — enter code from `sudo awnix console code`';
+  }
+}
+async function consoleAction(name) {
+  const r = await fetch('/console-api/appliance/actions/' + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const txt = await r.text();
+  document.getElementById('ap-endpoints').textContent = txt;
+}
+
+refreshAll(true);
+setInterval(() => refreshAll(false), 12000);
+</script>
+</body>
+</html>
+"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args) -> None:
+        return
+
+    def _send(self, code: int, body: bytes, ctype: str, extra_headers: Optional[List[Tuple[str, str]]] = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _proxy_console(self, method: str) -> None:
+        sub = self.path[len("/console-api"):]
+        url = f"{CONSOLE_BACKEND}/api{sub}"
+        ln = int(self.headers.get("Content-Length") or "0")
+        body = self.rfile.read(ln) if ln > 0 else None
+        hdrs = {
+            "Accept": "application/json",
+            "Origin": CONSOLE_BACKEND,
+        }
+        if self.headers.get("Content-Type"):
+            hdrs["Content-Type"] = self.headers["Content-Type"]
+        if self.headers.get("Cookie"):
+            hdrs["Cookie"] = self.headers["Cookie"]
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=8.0, context=SSL_NO_VERIFY) as r:
+                raw = r.read()
+                extra = []
+                for sc in r.headers.get_all("Set-Cookie") or []:
+                    # Strip Secure flag on loopback http://127.0.0.1:9444 so session cookie persists
+                    extra.append(("Set-Cookie", sc.replace("; Secure", "").replace("; secure", "")))
+                self._send(r.status, raw, r.headers.get("Content-Type") or "application/json", extra)
+        except urllib.error.HTTPError as e:
+            self._send(e.code, e.read(), "application/json")
+        except Exception as exc:
+            self._send(502, json.dumps({"error": str(exc)}).encode("utf-8"), "application/json")
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/health":
+            self._send(200, b'{"ok":true,"service":"awnix-console-ui"}', "application/json")
+            return
+        if path == "/api/snapshot":
+            live_probe = "probe=1" in self.path
+            _, pulse = _http_get_json(PULSE_URL, timeout=3.5)
+            _, decisions = _http_get_json("http://127.0.0.1:47931/decisions", timeout=1.2)
+            snap = {
+                "hardware": _read_hardware(),
+                "llm": _read_local_llm(),
+                "pulse": pulse if isinstance(pulse, dict) else {},
+                "tailnet": _read_tailnet_roster(),
+                "decisions": decisions if isinstance(decisions, dict) else {},
+                "mesh": _read_mesh_and_tunnel(live_probe=live_probe),
+                "services": _read_services(),
+            }
+            self._send(200, json.dumps(snap).encode("utf-8"), "application/json")
+            return
+        if path.startswith("/console-api/"):
+            self._proxy_console("GET")
+            return
+        self._send(404, b'{"error":"not found"}', "application/json")
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/console-api/"):
+            self._proxy_console("POST")
+            return
+        ln = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(min(ln, 8192)) if ln > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            data = {}
+
+        if path == "/api/restart-unit":
+            unit = str(data.get("unit") or "")
+            if unit not in SAFE_RESTART_UNITS:
+                self._send(403, b'{"ok":false,"error":"unit is read-only / guarded"}', "application/json")
+                return
+            subprocess.Popen(["systemctl", "--user", "restart", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._send(200, b'{"ok":true}', "application/json")
+            return
+
+        if path == "/api/action":
+            act = str(data.get("action") or "")
+            cmd_map = {
+                "draw-type": "/home/wzns/.local/bin/awnix-draw-type",
+                "voice": "/home/wzns/.local/bin/awnix-voice toggle",
+                "chat": "chromium-browser --app=https://app.aitherium.com/workspace/chats",
+                "files": "/home/wzns/.local/bin/awnix-strata-files",
+                "media-director": "/home/wzns/.local/bin/awnix-media-director",
+                "decisions": "chromium-browser --app=https://app.aitherium.com/decide",
+                "radial": "/home/wzns/.local/bin/awnix-radial",
+                "stage": "/home/wzns/.local/bin/awnix-stage",
+                "shell-toggle": "/home/wzns/.local/bin/awnix-shell-mode toggle",
+                "posture": "awnix-posture pick",
+                "awsh": "foot --app-id=awnix-awsh --title=awsh -e awsh",
+                "voice-remote-qr": "foot --app-id=awnix-float --title=awnix-voice-phone -e awnix-desktop-run 'awnix-voice-remote --qr; echo; read -r -p \"Press Enter to close \" _'",
+            }
+            cmd = cmd_map.get(act)
+            if cmd:
+                subprocess.Popen(["hyprctl", "dispatch", "exec", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+            self._send(400, b'{"ok":false,"error":"unknown action"}', "application/json")
+            return
+
+        self._send(404, b'{"error":"not found"}', "application/json")
+
+
+def main() -> int:
+    ThreadingHTTPServer.allow_reuse_address = True
+    srv = ThreadingHTTPServer((HOST, PORT), _Handler)
+    print(f"[awnix-console-ui] serving AitherOS Control Center on http://{HOST}:{PORT}", flush=True)
+    srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
