@@ -1817,26 +1817,12 @@ def _run_left_rail() -> int:
             except Exception:
                 return {}
 
-        fl_hdr = Gtk.Label(label="LIVE FLEET PULSE")
-        fl_hdr.set_xalign(0.0)
-        fl_hdr.add_css_class("section-hdr")
-        nav.append(fl_hdr)
-
-        live_fleet_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        live_fleet_card.add_css_class("card")
-        live_fleet_lbl = Gtk.Label(label="Checking fleet…")
-        live_fleet_lbl.set_xalign(0.0)
-        live_fleet_lbl.set_wrap(True)
-        live_fleet_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        live_fleet_lbl.set_max_width_chars(22)
-        live_fleet_lbl.add_css_class("mono")
-        live_fleet_card.append(live_fleet_lbl)
-        nav.append(live_fleet_card)
-
+        # Fleet pulse, GPU VRAM, RAM & Node/LLM/RC/Mic telemetry live in the top Waybar
+        # (~/.local/state/awnix/top-{telemetry,hw,fleet}.json) so the left rail stays clean.
         scroll.set_child(nav)
         root.append(scroll)
 
-        # ---- 3. Bottom 2x2 Live Obsidian Telemetry Cards (with live VRAM & RAM bars!) ----
+        # ---- 3. Compact Bottom Action Row (awsh + Minimal Layout Switch) ----
         grid = Gtk.Grid(column_spacing=5, row_spacing=5)
         grid.set_column_homogeneous(True)
         grid.set_hexpand(True)
@@ -1864,29 +1850,15 @@ def _run_left_rail() -> int:
             s.add_css_class("tile-sub")
             box.append(t)
             box.append(s)
-            bar_w = None
-            if with_bar:
-                bar_w = Gtk.ProgressBar()
-                bar_w.set_size_request(0, 4)
-                bar_w.set_hexpand(True)
-                bar_w.add_css_class("tile-bar")
-                if with_bar == "ram":
-                    bar_w.add_css_class("tile-bar-ram")
-                bar_w.set_fraction(0.15)
-                box.append(bar_w)
             b.set_child(box)
             b.connect("clicked", lambda *_, c=cmd: _launch(c))
-            return b, s, bar_w
+            return b, s, None
 
         b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "foot --app-id=awnix-awsh --title=awsh -e awsh", "tile-awsh")
-        b_gpu, lbl_gpu, bar_gpu = _make_tile("<span foreground='#38BDF8'>◈</span> <b>5070</b>", "…", "awnix-shell-mode system", "tile-gpu", with_bar="gpu")
-        b_pulse, lbl_pulse, bar_ram = _make_tile("<span foreground='#C084FC'>♥</span> <b>Pulse</b>", "live", "chromium-browser --app=https://pulse.aitherium.com/", "tile-pulse", with_bar="ram")
         b_desk, _, _ = _make_tile("<b>⇄ Minimal</b>", "Sup+Sh+A", "aither-desktop toggle-layout", "tile-switch")
 
         grid.attach(b_awsh, 0, 0, 1, 1)
-        grid.attach(b_gpu, 1, 0, 1, 1)
-        grid.attach(b_pulse, 0, 1, 1, 1)
-        grid.attach(b_desk, 1, 1, 1, 1)
+        grid.attach(b_desk, 1, 0, 1, 1)
         root.append(grid)
 
         rev_box.append(root)
@@ -1949,34 +1921,44 @@ def _run_left_rail() -> int:
                     pass
                 posture_btn.set_label(str(snap.get("posture") or "creator")[:12])
                 lbl_awsh.set_text("● ready" if snap["awsh_ok"] else "○ idle")
-                if snap["vram_tot_mb"]:
-                    gb_u = snap["vram_used_mb"] / 1024.0
-                    gb_t = snap["vram_tot_mb"] / 1024.0
-                    temp_s = f" {snap['gpu_temp']}°" if snap["gpu_temp"] else ""
-                    lbl_gpu.set_text(f"{gb_u:.1f}/{gb_t:.0f}G{temp_s}")
-                    if bar_gpu is not None:
-                        bar_gpu.set_fraction(max(0.03, min(1.0, snap["vram_used_mb"] / max(1, snap["vram_tot_mb"]))))
-                else:
-                    lbl_gpu.set_text(f"RAM {snap['ram_pct']}%")
-                lbl_pulse.set_text(f"RAM {snap['ram_pct']}% {snap['load']}")
-                if bar_ram is not None:
-                    bar_ram.set_fraction(max(0.03, min(1.0, snap["ram_pct"] / 100.0)))
+                try:
+                    st_dir = Path.home() / ".local/state/awnix"
+                    st_dir.mkdir(parents=True, exist_ok=True)
+                    if snap["vram_tot_mb"]:
+                        gb_u = snap["vram_used_mb"] / 1024.0
+                        gb_t = snap["vram_tot_mb"] / 1024.0
+                        temp_s = f" {snap['gpu_temp']}°" if snap["gpu_temp"] else ""
+                        hw_text = f"◈ 5070 {gb_u:.1f}/{gb_t:.0f}G{temp_s} · RAM {snap['ram_pct']}%"
+                    else:
+                        hw_text = f"RAM {snap['ram_pct']}% · load {snap['load']}"
+                    (st_dir / "top-hw.json").write_text(json.dumps({
+                        "text": hw_text,
+                        "tooltip": f"RTX 5070 VRAM & Host RAM (load {snap['load']}) — Click: System HUD",
+                        "class": "ok",
+                    }))
+                    hosts = [h for h in (pulse.get("hosts") or []) if isinstance(h, dict)]
+                    if hosts:
+                        live_n = sum(1 for h in hosts if not h.get("stale"))
+                        tip_lines = [f"{'●' if not h.get('stale') else '○'} {h.get('host')} {h.get('units_active','?')}/{h.get('units_total','?')}" for h in hosts]
+                        fl_text = f"♥ Fleet {live_n}/{len(hosts)}"
+                        fl_tip = "\n".join(tip_lines) + "\nClick: pulse.aitherium.com"
+                        fl_cls = "ok" if live_n == len(hosts) else "warn"
+                    else:
+                        fl_text = f"♥ awnix0"
+                        fl_tip = f"awnix0 · load {snap['load']} — Click: pulse.aitherium.com"
+                        fl_cls = "ok"
+                    (st_dir / "top-fleet.json").write_text(json.dumps({
+                        "text": fl_text,
+                        "tooltip": fl_tip,
+                        "class": fl_cls,
+                    }))
+                except Exception:
+                    pass
                 for aid, dlbl in list(agent_dots.items()):
                     if aid in live_ids:
                         dlbl.set_markup("<span foreground='#4ADE80' size='small'>●</span>")
                     else:
                         dlbl.set_text("")
-                hosts = pulse.get("hosts") or []
-                if hosts:
-                    lines = []
-                    for h in hosts:
-                        if not isinstance(h, dict):
-                            continue
-                        col = "#4ADE80" if not h.get("stale") else "#F59E0B"
-                        lines.append(f"<span foreground='{col}'>●</span> <b>{h.get('host')}</b> {h.get('units_active','?')}/{h.get('units_total','?')}")
-                    live_fleet_lbl.set_markup("\n".join(lines))
-                else:
-                    live_fleet_lbl.set_text(f"awnix0 · load {snap['load']}")
                 return False
 
             threading.Thread(target=_bg, daemon=True).start()
