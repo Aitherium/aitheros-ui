@@ -281,6 +281,7 @@ class DesktopCanvasApp(Gtk.Application):
         self.fixed = fixed
         overlay.add_overlay(fixed)
         overlay.set_measure_overlay(fixed, False)
+        fixed.set_can_target(False)
 
         # Render saved notes & pins
         for n in list(self.state.get("notes") or []):
@@ -339,6 +340,8 @@ class DesktopCanvasApp(Gtk.Application):
 
     def _toggle_draw(self) -> None:
         self.draw_mode = not self.draw_mode
+        if hasattr(self, "fixed"):
+            self.fixed.set_can_target(not self.draw_mode)
         if self.draw_mode:
             self.btn_draw.add_css_class("active")
             self.btn_draw.set_label("✦ Drawing ON")

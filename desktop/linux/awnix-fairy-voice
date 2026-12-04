@@ -71,6 +71,20 @@ STOPWORDS = {
     "the", "a", "an", "to", "for", "of", "on", "in", "it", "is", "and", "or",
     "this", "that", "please", "hey", "fairy", "aither", "just", "go", "ahead",
     "with", "from", "by", "at", "be", "my", "me", "i", "we", "you", "do",
+    "what", "why", "how", "who", "where", "when", "have", "has", "had", "did",
+    "does", "are", "was", "were", "can", "could", "would", "should", "will",
+}
+
+# Short/common English words that appear as option keys ("do", "go", "ok", "no", "all", etc.)
+# and MUST NEVER fire inside multi-word ambient speech like "What do you have?".
+AMBIGUOUS_KEYS = {
+    "do", "go", "ok", "no", "yes", "on", "off", "it", "all", "run", "set",
+    "use", "add", "get", "one", "two", "now", "see", "try", "new", "old", "fix",
+}
+
+QUESTION_STARTERS = {
+    "what", "why", "how", "who", "where", "when", "which", "whose",
+    "is", "are", "was", "were", "can", "could", "would", "should", "did", "does",
 }
 
 YES_WORDS = {"yes", "yeah", "yep", "yup", "approve", "approved", "allow", "accept", "confirm", "proceed", "ok", "okay", "sure", "apply", "affirmative"}
@@ -654,12 +668,19 @@ def match_voice_to_card(transcript: str, card: Dict[str, Any]) -> Tuple[str, Opt
     toks = _tokens(low)
     if not toks:
         return "none", None
-    if any(p in low for p in ("stop listening", "pause listening", "be quiet", "mute fairy")):
-        return "pause", None
     if any(p in low for p in ("read it", "read that", "read the card", "what does it say", "repeat")):
         return "read", None
-    if any(p in low for p in ("skip", "next card", "later", "pass")):
+    if any(p in low for p in ("stop listening", "pause listening", "be quiet", "mute fairy")):
+        return "pause", None
+    if any(p in low for p in ("skip", "next card", "pass")):
         return "skip", None
+    # Never auto-answer a card from ambient questions like "What do you have?" or "How does this work?"
+    if "?" in transcript or toks[0] in QUESTION_STARTERS:
+        return "none", None
+    # Ignore long rambling ambient chatter unless explicitly prefixed with a choice command
+    explicit_cmd = any(w in toks[:3] for w in ("option", "choice", "number", "pick", "choose", "select", "answer"))
+    if len(toks) > 8 and not explicit_cmd:
+        return "none", None
 
     opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and o.get("key")]
     if not opts:
@@ -672,31 +693,35 @@ def match_voice_to_card(transcript: str, card: Dict[str, Any]) -> Tuple[str, Opt
             return "answer", opts[idx]
 
     tok_set = set(toks)
+    # Match option key ONLY when it is a specific non-ambiguous keyword (>=4 chars, not a stopword/common verb)
     for o in opts:
         k = str(o.get("key") or "").lower()
-        if k in tok_set:
+        if len(k) >= 4 and k not in STOPWORDS and k not in AMBIGUOUS_KEYS and k in tok_set:
             return "answer", o
 
     has_yes = bool(tok_set & YES_WORDS)
     has_no = bool(tok_set & NO_WORDS)
-    if has_yes and not has_no:
+    if has_yes and not has_no and len(toks) <= 5:
         for o in opts:
             hay = (str(o.get("key") or "") + " " + str(o.get("label") or "")).lower()
-            if any(w in hay for w in ("allow", "approve", "yes", "accept", "apply", "confirm", "proceed", "patch")):
+            if any(w in hay for w in ("allow", "approve", "yes", "accept", "apply", "confirm", "proceed", "patch", "dispatch", "investigate")):
                 return "answer", o
-    if has_no and not has_yes:
+    if has_no and not has_yes and len(toks) <= 5:
         for o in opts:
             hay = (str(o.get("key") or "") + " " + str(o.get("label") or "")).lower()
-            if any(w in hay for w in ("deny", "reject", "no", "wait", "hold", "cancel", "decline")):
+            if any(w in hay for w in ("deny", "reject", "no", "wait", "hold", "cancel", "decline", "dismiss", "park", "defer", "later")):
                 return "answer", o
 
-    spoken_content = {w for w in toks if w not in STOPWORDS and len(w) >= 3}
+    spoken_content = {w for w in toks if w not in STOPWORDS and w not in AMBIGUOUS_KEYS and len(w) >= 4}
     if spoken_content:
         best_opt = None
         best_score = 0
         second_score = 0
         for o in opts:
-            opt_words = {w for w in _tokens(str(o.get("label") or "") + " " + str(o.get("key") or "")) if w not in STOPWORDS and len(w) >= 3}
+            opt_words = {
+                w for w in _tokens(str(o.get("label") or "") + " " + str(o.get("key") or ""))
+                if w not in STOPWORDS and w not in AMBIGUOUS_KEYS and len(w) >= 4
+            }
             score = len(spoken_content & opt_words)
             if score > best_score:
                 second_score = best_score
@@ -704,7 +729,9 @@ def match_voice_to_card(transcript: str, card: Dict[str, Any]) -> Tuple[str, Opt
                 best_opt = o
             elif score > second_score:
                 second_score = score
-        if best_opt is not None and best_score >= 1 and best_score > second_score:
+        # Require >=2 matching meaningful words for multi-word chatter, or 1 unambiguous word in a short direct command (<=4 words)
+        min_needed = 1 if (len(toks) <= 4 or explicit_cmd) else 2
+        if best_opt is not None and best_score >= min_needed and best_score > second_score:
             return "answer", best_opt
 
     return "none", None
@@ -885,6 +912,18 @@ def _self_test() -> int:
         act, opt = match_voice_to_card(phrase, sample_card)
         got_key = opt["key"] if opt else None
         assert act == exp_act and got_key == exp_key, f"FAIL {phrase!r}: got ({act}, {got_key}) want ({exp_act}, {exp_key})"
+    # Guard against accidental stopword key matches ("What do you have?" -> key "do")
+    do_card = {
+        "id": "d-do",
+        "title": "Briefing: Watch — Configure Cloudflare webhook",
+        "options": [
+            {"key": "do", "label": "Configure Cloudflare webhook now"},
+            {"key": "later", "label": "Defer"},
+        ],
+    }
+    for bad_q in ("What do you have?", "How do we fix this", "Why did that happen", "Do you see what I mean?"):
+        act_q, opt_q = match_voice_to_card(bad_q, do_card)
+        assert act_q == "none" and opt_q is None, f"FALSE TRIGGER on {bad_q!r}: got ({act_q}, {opt_q})"
     assert "Eigh-therium" in clean_for_speech("Aitherium https://example.com /app/foo/bar")
     assert "https" not in clean_for_speech("Alert https://example.com/abc")
     ugly_card = {
@@ -967,6 +1006,7 @@ def main(argv: List[str]) -> int:
 
     paused_until = 0.0
     skipped_ids: Dict[str, float] = {}
+    active_card_id = ""
 
     while not stop["flag"]:
         now = time.monotonic()
@@ -983,6 +1023,7 @@ def main(argv: List[str]) -> int:
                 cid = str(c.get("id") or "")
                 if cid and cid not in announced_ids:
                     announced_ids.add(cid)
+                    active_card_id = cid
                     ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                     try:
                         speech_q.put_nowait((ag, _format_card_announcement(c)))
@@ -993,7 +1034,11 @@ def main(argv: List[str]) -> int:
             time.sleep(1.8)
             continue
 
-        top = cards[0]
+        # Target the most recently announced/read card if still open, else newest open card (not a 5h-old buried card)
+        top = next((c for c in cards if str(c.get("id") or "") == active_card_id), None)
+        if top is None:
+            top = sorted(cards, key=lambda c: float(c.get("created_at") or 0.0), reverse=True)[0]
+            active_card_id = str(top.get("id") or "")
         cid = str(top.get("id") or "")
         txt = _listen_one_utterance(max_wait_s=10.0)
         if not txt:
@@ -1006,6 +1051,7 @@ def main(argv: List[str]) -> int:
             continue
         if act == "skip":
             skipped_ids[cid] = time.monotonic() + 300.0
+            active_card_id = ""
             continue
         if act == "read":
             try:
@@ -1015,14 +1061,20 @@ def main(argv: List[str]) -> int:
             continue
         if act == "answer" and opt:
             ok = _submit_answer(cid, str(opt["key"]), txt)
+            subj = clean_for_speech(str(top.get("title") or cid), max_chars=44)
             if ok:
-                lbl = clean_for_speech(str(opt.get("label") or opt["key"]), max_chars=70)
+                lbl = clean_for_speech(str(opt.get("label") or opt["key"]), max_chars=55)
+                active_card_id = ""
                 try:
-                    speech_q.put_nowait(("aither", f"Got it — {lbl}."))
+                    speech_q.put_nowait(("aither", f"Got it — {lbl} on {subj}."))
                 except queue.Full:
                     pass
                 time.sleep(1.0)
             else:
+                try:
+                    speech_q.put_nowait(("aither", f"Couldn't submit that answer on {subj} — the decisions server did not respond."))
+                except queue.Full:
+                    pass
                 time.sleep(2.0)
 
     return 0

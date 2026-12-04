@@ -59,14 +59,23 @@ AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Defau
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
 
 LEVEL_META: List[Dict[str, str]] = [
-    {"id": "1", "code": "1/8 APPS I",     "kind": "apps",            "key": "apps1",       "color": "#00E5FF", "css": "lvl-1"},
-    {"id": "2", "code": "2/8 APPS II",    "kind": "apps",            "key": "apps2",       "color": "#38BDF8", "css": "lvl-2"},
-    {"id": "3", "code": "3/8 DOCK I",     "kind": "dock",            "key": "dock1",       "color": "#FACC15", "css": "lvl-3"},
-    {"id": "4", "code": "4/8 DOCK II",    "kind": "dock",            "key": "dock2",       "color": "#FB923C", "css": "lvl-4"},
-    {"id": "5", "code": "5/8 SKILL·LIVE", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
-    {"id": "6", "code": "6/8 SKILL·PACK", "kind": "skills_packs",    "key": "skills_pack", "color": "#A78BFA", "css": "lvl-6"},
-    {"id": "7", "code": "7/8 6-PILLARS",  "kind": "cmd",             "key": "pillars",     "color": "#34D399", "css": "lvl-7"},
-    {"id": "8", "code": "8/8 SPIRITS",    "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
+    {"id": "1", "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#00E5FF", "css": "lvl-1"},
+    {"id": "2", "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#38BDF8", "css": "lvl-2"},
+    {"id": "3", "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#FACC15", "css": "lvl-3"},
+    {"id": "4", "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#FB923C", "css": "lvl-4"},
+    {"id": "5", "code": "SKL 1/2",    "cat": "SKILLS",  "cat_idx": "2", "page_idx": "0", "page_cnt": "2", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
+    {"id": "6", "code": "SKL 2/2",    "cat": "SKILLS",  "cat_idx": "2", "page_idx": "1", "page_cnt": "2", "kind": "skills_packs",    "key": "skills_pack", "color": "#A78BFA", "css": "lvl-6"},
+    {"id": "7", "code": "6-PILLARS",  "cat": "BRAIN",   "cat_idx": "3", "page_idx": "0", "page_cnt": "1", "kind": "cmd",             "key": "pillars",     "color": "#34D399", "css": "lvl-7"},
+    {"id": "8", "code": "SPIRIT 1/2", "cat": "SPIRITS", "cat_idx": "4", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
+    {"id": "9", "code": "CREW 2/2",   "cat": "SPIRITS", "cat_idx": "4", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "crew",        "color": "#FB7185", "css": "lvl-9"},
+]
+# 2D Category -> list of 1-based layer indices (Horizontal scroll switches Category; Vertical scroll switches Page!)
+CATEGORY_LAYERS: List[List[int]] = [
+    [1, 2],  # APPS
+    [3, 4],  # DOCK
+    [5, 6],  # SKILLS (Live Adaptive + Packs)
+    [7],     # 6-PILLARS BRAIN
+    [8, 9],  # SPIRITS (Core 8 + Specialists/Elementals Crew)
 ]
 NUM_LEVELS = len(LEVEL_META)
 SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
@@ -155,6 +164,18 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F9",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions", "cmd": "chromium-browser --app=http://127.0.0.1:9446/decisions", "match": ""},
         {"key": "F10", "icon": "\uf2d2", "color": "#94A3B8", "label": "Shell",     "cmd": "/home/wzns/.local/bin/awnix-shell-mode toggle", "match": ""},
     ],
+    "crew": [
+        {"key": "F1",  "icon": "\uf3ed", "color": "#38BDF8", "label": "Athena",     "cmd": "foot --app-id=awnix-awsh --title=athena -e awsh --agent athena", "match": ""},
+        {"key": "F2",  "icon": "\uf0e7", "color": "#FACC15", "label": "Apollo",     "cmd": "foot --app-id=awnix-awsh --title=apollo -e awsh --agent apollo", "match": ""},
+        {"key": "F3",  "icon": "\uf188", "color": "#FB7185", "label": "Chaos",      "cmd": "foot --app-id=awnix-awsh --title=chaos -e awsh --agent chaos", "match": ""},
+        {"key": "F4",  "icon": "\uf06d", "color": "#FB923C", "label": "Prometheus", "cmd": "foot --app-id=awnix-awsh --title=prometheus -e awsh --agent prometheus", "match": ""},
+        {"key": "F5",  "icon": "\uf085", "color": "#22D3EE", "label": "Genesis",    "cmd": "foot --app-id=awnix-awsh --title=genesis -e awsh --agent genesis", "match": ""},
+        {"key": "F6",  "icon": "\uf303", "color": "#C084FC", "label": "Scribe",     "cmd": "foot --app-id=awnix-awsh --title=scribe -e awsh --agent scribe", "match": ""},
+        {"key": "F7",  "icon": "\uf233", "color": "#4ADE80", "label": "Terra",      "cmd": "foot --app-id=awnix-awsh --title=terra -e awsh --agent terra", "match": ""},
+        {"key": "F8",  "icon": "\uf06d", "color": "#F87171", "label": "Ignis",      "cmd": "foot --app-id=awnix-awsh --title=ignis -e awsh --agent ignis", "match": ""},
+        {"key": "F9",  "icon": "\uf126", "color": "#60A5FA", "label": "Hydra",      "cmd": "foot --app-id=awnix-awsh --title=hydra -e awsh --agent hydra", "match": ""},
+        {"key": "F10", "icon": "\uf72e", "color": "#34D399", "label": "Aeros",      "cmd": "foot --app-id=awnix-awsh --title=aeros -e awsh --agent aeros", "match": ""},
+    ],
 }
 
 # Real AitherVeil taskbar action bridges (live pixel-measured on eDP-1 2560x1600@1.33 -> 1920x56).
@@ -163,17 +184,17 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
 TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
     # Left icons
     (10, 36, "Aither Command Center · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
-    (64, 32, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (64, 32, "AitherChat · Right-click: awcopilot Rail", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
     (103, 32, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
     (142, 32, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-mission-control"),
     (182, 32, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
     # Right tray (Clock 1840..1920 intentionally left outside input region so native AitherVeil Calendar opens!)
-    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
     (1602, 30, "Toggle Mic Mute (Super+Shift+M) · Right-click: Voice Talk", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "/home/wzns/.local/bin/awnix-voice toggle"),
     (1635, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (1667, 30, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
-    (1703, 62, "Toggle User & Agent Rail (David) · Right-click: awconnect Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1772, 58, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1667, 30, "Obsidian Decision Center · Right-click: Command Center", "chromium-browser --app=http://127.0.0.1:9446/decisions", "/home/wzns/.local/bin/awnix-mission-control"),
+    (1703, 62, "Toggle Today & Cognitive Rail (David) · Right-click: awcopilot Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1772, 58, "AitherChat · Right-click: awcopilot Rail", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
 ]
 
 CSS = b"""
@@ -199,6 +220,7 @@ window, .background {
 .mmo-frame.lvl-6 { border-top-color: rgba(167, 139, 250, 0.72); }
 .mmo-frame.lvl-7 { border-top-color: rgba(52, 211, 153, 0.78); }
 .mmo-frame.lvl-8 { border-top-color: rgba(244, 114, 182, 0.72); }
+.mmo-frame.lvl-9 { border-top-color: rgba(251, 113, 133, 0.72); }
 
 .layer-ctrl {
     background: linear-gradient(180deg, #0D1322 0%, #080B13 100%);
@@ -233,6 +255,7 @@ button.layer-arrow:hover {
 .layer-badge.lvl-6 { color: #A78BFA; }
 .layer-badge.lvl-7 { color: #34D399; }
 .layer-badge.lvl-8 { color: #F472B6; }
+.layer-badge.lvl-9 { color: #FB7185; }
 
 button.pip-btn {
     background: rgba(148, 163, 184, 0.28);
@@ -258,6 +281,7 @@ button.pip-btn.active.lvl-5 { background: #C084FC; }
 button.pip-btn.active.lvl-6 { background: #A78BFA; }
 button.pip-btn.active.lvl-7 { background: #34D399; }
 button.pip-btn.active.lvl-8 { background: #F472B6; }
+button.pip-btn.active.lvl-9 { background: #FB7185; }
 
 button.mmo-slot {
     background: linear-gradient(180deg, rgba(22, 30, 48, 0.92) 0%, rgba(11, 15, 25, 0.96) 100%);
@@ -526,8 +550,8 @@ def _short_label(cls_name: str, title: str) -> str:
     tl = t.lower()
     if "antigravity" in cl or "antigravity" in tl:
         return "AGY"
-    if "awconnect" in cl or "awconnect" in tl or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in tl:
-        return "Connect"
+    if "awconnect" in cl or "awconnect" in tl or "awcopilot" in cl or "awcopilot" in tl or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in tl:
+        return "Copilot"
     if "strata" in tl:
         return "Strata"
     if "mediadirector" in cl or "media director" in tl:
@@ -743,7 +767,8 @@ def _run_daemon() -> int:
 
     cfg = _load_cfg()
     state: Dict[str, Any] = {
-        "layer": 1,  # 1..8 across ALL scrollable levels
+        "layer": 1,  # 1..9 across 5 Categories x Pages
+        "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 8},
         "selected": 0,
         "hovered_idx": -1,
         "hover_ts": 0.0,
@@ -754,7 +779,8 @@ def _run_daemon() -> int:
         "active_win_class": "",
         "adaptive_skills": _ranked_adaptive_skills("web"),
         "taskbar_open": False,
-        "scroll_acc": 0.0,
+        "scroll_acc_x": 0.0,
+        "scroll_acc_y": 0.0,
         "last_scroll": 0.0,
     }
 
@@ -904,20 +930,54 @@ def _run_daemon() -> int:
         fixed.put(mmo_frame, MIDDLE_X, 0)
         bridge_rects.append((MIDDLE_X, 0, MIDDLE_W, BAR_H))
 
-        # Smooth multi-level scroll through ALL 6 levels (mouse wheel + 2F touchpad!)
+        # True 2D Touchpad + Mouse Scroll:
+        #   - Horizontal 2-finger swipe (dx): switch CATEGORY (APPS ↔ DOCK ↔ SKILLS ↔ 6-PILLARS ↔ SPIRITS)
+        #   - Vertical 2-finger swipe / wheel (dy): switch PAGE within the active Category (e.g. 1/2 ↔ 2/2)
         scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+
+        def _switch_category(step: int) -> None:
+            meta_cur = LEVEL_META[state["layer"] - 1]
+            c_idx = int(meta_cur["cat_idx"])
+            state["cat_last_page"][c_idx] = state["layer"]
+            next_c = (c_idx + step) % len(CATEGORY_LAYERS)
+            target_layer = state["cat_last_page"].get(next_c, CATEGORY_LAYERS[next_c][0])
+            if target_layer not in CATEGORY_LAYERS[next_c]:
+                target_layer = CATEGORY_LAYERS[next_c][0]
+            _set_layer(target_layer)
+
+        def _switch_page_in_category(step: int) -> None:
+            meta_cur = LEVEL_META[state["layer"] - 1]
+            c_idx = int(meta_cur["cat_idx"])
+            pages = CATEGORY_LAYERS[c_idx]
+            if len(pages) <= 1:
+                # On a 1-page category (6-PILLARS), vertical scroll gently advances category so wheel-only mice never get stuck
+                _switch_category(step)
+                return
+            pos = pages.index(state["layer"]) if state["layer"] in pages else 0
+            nxt_layer = pages[(pos + step) % len(pages)]
+            state["cat_last_page"][c_idx] = nxt_layer
+            _set_layer(nxt_layer)
 
         def _on_scroll(_ctrl, dx: float, dy: float) -> bool:
             now = time.monotonic()
-            delta = dy if abs(dy) >= abs(dx) else dx
-            if now - state["last_scroll"] < 0.16:
+            if now - state["last_scroll"] < 0.14:
                 return True
-            state["scroll_acc"] += delta
-            if abs(state["scroll_acc"]) >= 0.35:
-                step = 1 if state["scroll_acc"] > 0 else -1
-                state["scroll_acc"] = 0.0
-                state["last_scroll"] = now
-                _set_layer(((state["layer"] - 1 + step) % NUM_LEVELS) + 1)
+            if abs(dx) > abs(dy) * 1.15 and abs(dx) > 0.02:
+                state["scroll_acc_x"] += dx
+                state["scroll_acc_y"] = 0.0
+                if abs(state["scroll_acc_x"]) >= 0.32:
+                    step = 1 if state["scroll_acc_x"] > 0 else -1
+                    state["scroll_acc_x"] = 0.0
+                    state["last_scroll"] = now
+                    _switch_category(step)
+            elif abs(dy) > 0.02:
+                state["scroll_acc_y"] += dy
+                state["scroll_acc_x"] = 0.0
+                if abs(state["scroll_acc_y"]) >= 0.32:
+                    step = 1 if state["scroll_acc_y"] > 0 else -1
+                    state["scroll_acc_y"] = 0.0
+                    state["last_scroll"] = now
+                    _switch_page_in_category(step)
             return True
 
         scroll_ctrl.connect("scroll", _on_scroll)
@@ -994,7 +1054,7 @@ def _run_daemon() -> int:
             layer_lbl.add_css_class(meta["css"])
             if meta["kind"] == "adaptive_skills":
                 dom_tag = str(state.get("active_domain") or "web").upper()[:4]
-                layer_lbl.set_text(f"5/8 SKL·{dom_tag}")
+                layer_lbl.set_text(f"SKL·{dom_tag} 1/2")
             else:
                 layer_lbl.set_text(meta["code"])
             for i_pip, pb in enumerate(pip_btns, start=1):
@@ -1282,8 +1342,14 @@ def _run_daemon() -> int:
             else:
                 _pin_active_to_slot(idx)
 
-        prev_btn.connect("clicked", lambda *_: _set_layer(((state["layer"] - 2) % NUM_LEVELS) + 1))
-        next_btn.connect("clicked", lambda *_: _set_layer((state["layer"] % NUM_LEVELS) + 1))
+        prev_btn.set_tooltip_text("Previous Category (Horizontal Swipe Left)")
+        next_btn.set_tooltip_text("Next Category (Horizontal Swipe Right)")
+        prev_btn.connect("clicked", lambda *_: _switch_category(-1))
+        next_btn.connect("clicked", lambda *_: _switch_category(1))
+        lbl_click = Gtk.GestureClick.new()
+        lbl_click.connect("pressed", lambda *_: _switch_page_in_category(1))
+        layer_lbl.add_controller(lbl_click)
+        layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Vertical scroll / click: switch Page")
 
         def _refresh_clients() -> bool:
             state["live_clients"] = _list_hypr_clients()
