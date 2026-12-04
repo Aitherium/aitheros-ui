@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -412,6 +413,12 @@ def _live_fleet_snapshot(include_remote: bool = True) -> str:
         parts.append(f"awnix0_failed_units={len(failed)}")
     except Exception:
         pass
+    try:
+        g_line = _PLATFORM_BRAIN.grounding_summary()
+        if g_line:
+            parts.append(g_line)
+    except Exception:
+        pass
     snap = " | ".join(parts)
     _TELEM_CACHE["ts"] = now
     _TELEM_CACHE["text"] = snap
@@ -441,9 +448,406 @@ def _call_smart_brain(
     )
 
 
+# ---------------------------------------------------------------------------
+# Aitherium Platform Brain, 2010-Tool MCP Discovery, Fleet Pulse & Decisions
+# ---------------------------------------------------------------------------
+
+class PlatformBrainBridge:
+    """Live bridge to Aitherium MCP (mcp.aitherium.com), Workspace Brain, Fleet Pulse, awm, and Decisions."""
+
+    UA = "AitherOS-Agent/1.0"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._session_id: Optional[str] = None
+        self._mcp_url: str = "https://mcp.aitherium.com/mcp"
+        self._api_key: str = ""
+        self._tenant_id: str = "tnt_aitherium"
+        self._tools: List[Dict[str, Any]] = []
+        self._tools_ts: float = 0.0
+        self._pulse: Dict[str, Any] = {}
+        self._pulse_ts: float = 0.0
+        self._ground_text: str = ""
+        self._ground_ts: float = 0.0
+
+    def _load_cfg(self) -> None:
+        cfg_p = Path.home() / ".aither" / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+                self._mcp_url = str(cfg.get("mcp_url") or self._mcp_url).strip()
+                self._api_key = str(cfg.get("api_key") or "").strip()
+                self._tenant_id = str(cfg.get("tenant_id") or self._tenant_id).strip()
+            except Exception:
+                pass
+        if not self._api_key:
+            self._api_key = (os.environ.get("AITHER_API_KEY") or "").strip()
+
+    @staticmethod
+    def _parse_mcp_payload(raw: str) -> Dict[str, Any]:
+        for ln in raw.splitlines():
+            if ln.startswith("data:"):
+                try:
+                    return json.loads(ln[5:].strip())
+                except Exception:
+                    pass
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"raw": raw[:600]}
+
+    def _base_headers(self, with_session: bool = True) -> Dict[str, str]:
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": self.UA,
+        }
+        if self._api_key:
+            h["Authorization"] = f"Bearer {self._api_key}"
+        if with_session and self._session_id:
+            h["Mcp-Session-Id"] = self._session_id
+        return h
+
+    def _ensure_session_locked(self, force: bool = False) -> bool:
+        self._load_cfg()
+        if not self._api_key:
+            return False
+        if self._session_id and not force:
+            return True
+        body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "awnix-mission-control", "version": "1.0"},
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(self._mcp_url, data=body, headers=self._base_headers(with_session=False), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as r:
+                sid = r.headers.get("Mcp-Session-Id") or r.headers.get("mcp-session-id")
+                _ = r.read()
+            if not sid:
+                return False
+            self._session_id = sid
+            try:
+                notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+                urllib.request.urlopen(
+                    urllib.request.Request(self._mcp_url, data=notif, headers=self._base_headers(), method="POST"),
+                    timeout=4.0,
+                ).read()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            self._session_id = None
+            return False
+
+    def _rpc(self, method: str, params: Dict[str, Any], timeout: float = 12.0) -> Dict[str, Any]:
+        with self._lock:
+            if not self._ensure_session_locked():
+                return {"error": "Platform MCP not configured or unreachable (check ~/.aither/config.json api_key)"}
+            payload = json.dumps({"jsonrpc": "2.0", "id": int(time.time() * 1000) % 1000000, "method": method, "params": params}).encode("utf-8")
+            for attempt in range(2):
+                try:
+                    req = urllib.request.Request(self._mcp_url, data=payload, headers=self._base_headers(), method="POST")
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        return self._parse_mcp_payload(r.read().decode("utf-8", "replace"))
+                except urllib.error.HTTPError as e:
+                    if e.code in (400, 404) and attempt == 0 and self._ensure_session_locked(force=True):
+                        continue
+                    return {"error": f"MCP HTTP {e.code}"}
+                except Exception as e:
+                    return {"error": f"MCP call error: {e}"}
+            return {"error": "MCP retry exhausted"}
+
+    def ensure_tools(self, force: bool = False) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        if not force and self._tools and (now - self._tools_ts) < 600.0:
+            return self._tools
+        res = self._rpc("tools/list", {}, timeout=12.0)
+        tools = ((res.get("result") or {}).get("tools")) or []
+        if tools:
+            self._tools = tools
+            self._tools_ts = now
+        return self._tools
+
+    def discover_tools(self, query: str, limit: int = 12) -> str:
+        tools = self.ensure_tools()
+        if not tools:
+            return "Platform MCP tool catalog unavailable right now."
+        q = (query or "").strip().lower()
+        toks = [t for t in re.split(r"[^a-z0-9_]+", q) if len(t) >= 2]
+        scored: List[tuple[int, Dict[str, Any]]] = []
+        for t in tools:
+            name = str(t.get("name") or "")
+            nlow = name.lower()
+            desc = str(t.get("description") or "")
+            dlow = desc.lower()
+            props = list(((t.get("inputSchema") or {}).get("properties") or {}).keys())
+            plow = " ".join(props).lower()
+            if not toks:
+                score = 1
+            else:
+                score = 0
+                if q and q in nlow:
+                    score += 14
+                for tok in toks:
+                    if tok == nlow:
+                        score += 18
+                    elif tok in nlow:
+                        score += 7
+                    if tok in dlow:
+                        score += 3
+                    if tok in plow:
+                        score += 2
+            if score > 0:
+                scored.append((score, t))
+        scored.sort(key=lambda x: (-x[0], str(x[1].get("name") or "")))
+        lines = [f"Aitherium Platform MCP ({len(tools)} live tools on {self._tenant_id}). Top matches for '{query}':"]
+        for _sc, t in scored[:limit]:
+            schema = t.get("inputSchema") or {}
+            props = list((schema.get("properties") or {}).keys())[:6]
+            req_p = set(schema.get("required") or [])
+            sig = ", ".join((p + "*" if p in req_p else p) for p in props)
+            desc = re.sub(r"\s+", " ", str(t.get("description") or "")).strip()[:110]
+            lines.append(f"- {t['name']}({sig}): {desc}")
+        if len(lines) == 1:
+            lines.append("No direct match; try broader keywords (e.g. brain, recall, pulse, decision, service, health, fleet, catalog).")
+        return "\n".join(lines)
+
+    def call_tool(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
+        tname = (tool_name or "").strip()
+        if not tname:
+            return "TOOL:mcp requires a tool name, e.g. TOOL:mcp(get_platform_health, {})"
+        tools = self.ensure_tools()
+        names = {str(t.get("name") or "") for t in tools}
+        if names and tname not in names:
+            return f"Tool '{tname}' not found in live catalog.\n" + self.discover_tools(tname.replace("_", " "), limit=6)
+        res = self._rpc("tools/call", {"name": tname, "arguments": arguments or {}}, timeout=15.0)
+        if "error" in res and isinstance(res["error"], (str, dict)):
+            return f"MCP tool {tname} error: {res['error']}"
+        result = res.get("result") or {}
+        content = result.get("content") or []
+        texts: List[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                texts.append(str(item["text"]))
+        out = "\n".join(texts).strip() if texts else json.dumps(result, ensure_ascii=False)
+        if len(out) > 1600:
+            out = out[:1600] + "\n...[truncated]"
+        return out or f"({tname} returned empty output)"
+
+    def fetch_pulse(self, force: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        if not force and self._pulse and (now - self._pulse_ts) < 20.0:
+            return self._pulse
+        try:
+            req = urllib.request.Request("https://pulse.aitherium.com/status", headers={"User-Agent": self.UA})
+            with urllib.request.urlopen(req, timeout=5.0) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            if isinstance(data, dict):
+                self._pulse = data
+                self._pulse_ts = now
+        except Exception:
+            pass
+        return self._pulse
+
+    def query_pulse(self, filt: str = "") -> str:
+        p = self.fetch_pulse(force=True)
+        if not p:
+            return "pulse.aitherium.com/status unreachable right now."
+        f = (filt or "").strip().lower()
+        lines: List[str] = [f"Fleet Pulse Summary: {p.get('summary') or 'unknown'}"]
+        for h in (p.get("hosts") or []):
+            hname = str(h.get("host") or "")
+            failed = int(h.get("failed") or 0)
+            notable = [str(x) for x in (h.get("notable") or [])]
+            if f:
+                hits = [x for x in notable if f in x.lower() or f in hname.lower()]
+                if hits or f in hname.lower():
+                    lines.append(f"Host {hname} ({h.get('units_active')}/{h.get('units_total')} up, failed={failed}): " + "; ".join(hits[:10]))
+            else:
+                bad = [x for x in notable if "failed" in x.lower() or "inactive" in x.lower() or "error" in x.lower() or "vram" in x.lower()]
+                lines.append(f"Host {hname}: {h.get('units_active')}/{h.get('units_total')} up, failed={failed}" + (f" [{'; '.join(bad[:6])}]" if bad else ""))
+        alerts = ((p.get("platform") or {}).get("alerts")) or {}
+        if alerts:
+            top = alerts.get("top") or []
+            if f:
+                top = [a for a in top if f in json.dumps(a).lower()] or top[:3]
+            top_str = "; ".join(f"{a.get('title')} (sev={a.get('severity')}, count={a.get('count')})" for a in top[:6] if isinstance(a, dict))
+            lines.append(f"Platform Alerts: active={alerts.get('active', 0)}, critical={alerts.get('critical', 0)} | {top_str}")
+        inf = p.get("inference") or {}
+        models = inf.get("models") or []
+        if models:
+            mlist = [str(m.get("id") or m.get("name") or m) if isinstance(m, dict) else str(m) for m in models]
+            if f:
+                mlist = [m for m in mlist if f in m.lower()] or mlist[:6]
+            lines.append("Inference models: " + ", ".join(mlist[:10]))
+        return "\n".join(lines)[:1600]
+
+    def query_brain(self, query: str) -> str:
+        q = (query or "").strip()
+        if not q:
+            return "TOOL:brain requires a query, e.g. TOOL:brain(kimodo watchdog)"
+        sections: List[str] = []
+        tools = self.ensure_tools()
+        names = {str(t.get("name") or "") for t in tools}
+        # 1. Platform Workspace Brain & Knowledge MCP tools
+        for tname, arg_key in (("brain_search", "query"), ("tenant_recall", "query"), ("recall", "query"), ("agent_recall", "query")):
+            if tname in names:
+                out = self.call_tool(tname, {arg_key: q})
+                if out and '"found": 0' not in out and "error:" not in out.lower()[:30]:
+                    sections.append(f"[{tname}]: {out[:600]}")
+                elif tname == "brain_search":
+                    sections.append(f"[{tname}]: {out[:350]}")
+            if len(sections) >= 2:
+                break
+        # 2. Local awm memory CLI
+        try:
+            awm_out = subprocess.check_output(
+                ["awm", "recall", "--query", q],
+                text=True, timeout=2.0, stderr=subprocess.DEVNULL,
+            ).strip()
+            if awm_out:
+                sections.append(f"[local awm]: {awm_out[:500]}")
+        except Exception:
+            pass
+        if not sections:
+            return f"No direct Brain/memory hits for '{q}'. Try TOOL:discover({q}) to find specialized MCP tools."
+        return "\n".join(sections)[:1600]
+
+    def query_decisions(self) -> str:
+        cards: List[Dict[str, Any]] = []
+        try:
+            cards = list(_fetch_all_open_decisions())
+        except Exception:
+            pass
+        # Also try MCP decisions_list if local/cloud list was empty
+        if not cards:
+            tools = self.ensure_tools()
+            if any(str(t.get("name") or "") == "decisions_list" for t in tools):
+                raw = self.call_tool("decisions_list", {"status": "open"})
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        cards = parsed
+                    elif isinstance(parsed, dict):
+                        cards = parsed.get("decisions") or parsed.get("items") or []
+                except Exception:
+                    if raw:
+                        return f"MCP decisions_list:\n{raw[:1400]}"
+        if not cards:
+            return "No open decision cards right now."
+        lines = [f"Open Decision Cards ({len(cards)}):"]
+        for c in cards[:8]:
+            cid = str(c.get("id") or "")[:10]
+            title = str(c.get("title") or c.get("summary") or "Untitled").strip()
+            summary = str(c.get("summary") or c.get("body") or c.get("question") or "").strip()[:180]
+            facts = c.get("facts") or []
+            opts = c.get("options") or []
+            opt_lbls = [str(o.get("label") or o.get("key") or o) if isinstance(o, dict) else str(o) for o in opts[:4]]
+            line = f"- [{cid}] {title}"
+            if summary and summary != title:
+                line += f" — {summary}"
+            if facts:
+                line += f" | facts: {'; '.join(str(x) for x in facts[:3])}"
+            if opt_lbls:
+                line += f" | options: {', '.join(opt_lbls)}"
+            lines.append(line)
+        return "\n".join(lines)[:1600]
+
+    def grounding_summary(self) -> str:
+        now = time.monotonic()
+        if self._ground_text and (now - self._ground_ts) < 25.0:
+            return self._ground_text
+        bits: List[str] = []
+        tools = self.ensure_tools()
+        bits.append(f"platform_mcp={len(tools)}_tools({self._tenant_id})" if tools else "platform_mcp=offline")
+        p = self.fetch_pulse()
+        if p:
+            if p.get("summary"):
+                bits.append(f"pulse=({p['summary']})")
+            alerts = ((p.get("platform") or {}).get("alerts")) or {}
+            if alerts.get("active"):
+                top_titles = [str(a.get("title") or "") for a in (alerts.get("top") or [])[:3] if isinstance(a, dict)]
+                bits.append(f"pulse_alerts={alerts.get('active')}({alerts.get('critical', 0)}_crit: {', '.join(top_titles)})")
+            failed_units: List[str] = []
+            for h in (p.get("hosts") or []):
+                for item in (h.get("notable") or []):
+                    s = str(item)
+                    if ": failed" in s:
+                        failed_units.append(f"{h.get('host')}/{s.split(':')[0].strip()}")
+            if failed_units:
+                bits.append("failed_units=[" + ", ".join(failed_units[:6]) + "]")
+        try:
+            decs = _fetch_all_open_decisions()
+            if decs:
+                titles = [str(d.get("title") or d.get("summary") or "")[:48] for d in decs[:3]]
+                bits.append(f"open_decisions={len(decs)}[{'; '.join(titles)}]")
+            else:
+                bits.append("open_decisions=0")
+        except Exception:
+            pass
+        self._ground_text = " | ".join(bits)
+        self._ground_ts = now
+        return self._ground_text
+
+    def status_dict(self) -> Dict[str, Any]:
+        tools = self.ensure_tools()
+        p = self.fetch_pulse()
+        alerts = ((p.get("platform") or {}).get("alerts")) or {}
+        try:
+            decs = _fetch_all_open_decisions()
+        except Exception:
+            decs = []
+        return {
+            "ok": True,
+            "mcp_connected": bool(tools),
+            "mcp_url": self._mcp_url,
+            "tenant_id": self._tenant_id,
+            "tools_count": len(tools),
+            "pulse_summary": p.get("summary") or "",
+            "active_alerts": int(alerts.get("active") or 0),
+            "critical_alerts": int(alerts.get("critical") or 0),
+            "open_decisions": len(decs),
+        }
+
+
+_PLATFORM_BRAIN = PlatformBrainBridge()
+
+
 def _run_room_tool(cmd: str, arg: str = "", mode: str = _a2a_mesh.DEFAULT_MODE) -> tuple[str, str]:
     """Execute a live room tool. Returns (text_output, optional_image_url)."""
     cmd_low = (cmd or "").strip().lower()
+    if cmd_low == "discover":
+        return _PLATFORM_BRAIN.discover_tools(arg or ""), ""
+    if cmd_low == "brain":
+        return _PLATFORM_BRAIN.query_brain(arg or ""), ""
+    if cmd_low == "pulse":
+        return _PLATFORM_BRAIN.query_pulse(arg or ""), ""
+    if cmd_low == "decisions":
+        return _PLATFORM_BRAIN.query_decisions(), ""
+    if cmd_low == "mcp":
+        raw_arg = (arg or "").strip()
+        if not raw_arg:
+            return "TOOL:mcp requires tool_name and optional JSON args, e.g. TOOL:mcp(get_platform_health, {})", ""
+        m_call = re.match(r"^([a-zA-Z0-9_.:-]+)\s*(?:,\s*(.*))?$", raw_arg, flags=re.DOTALL)
+        if not m_call:
+            return f"Invalid TOOL:mcp syntax: {raw_arg}", ""
+        tname = m_call.group(1).strip()
+        jraw = (m_call.group(2) or "").strip()
+        targs: Dict[str, Any] = {}
+        if jraw:
+            try:
+                parsed = json.loads(jraw)
+                if isinstance(parsed, dict):
+                    targs = parsed
+            except Exception as exc:
+                return f"Invalid JSON args for TOOL:mcp({tname}): {exc}", ""
+        return _PLATFORM_BRAIN.call_tool(tname, targs), ""
     if cmd_low.startswith("services"):
         try:
             out = subprocess.check_output(
@@ -869,8 +1273,14 @@ class LiveVoiceRoom:
         ]
         if "tools" not in disabled:
             parts.append(
-                "Available live tools: if you need fresh details, output ONLY `TOOL:services`, `TOOL:fleet`, or `TOOL:windows` "
-                "(for Iris or Aither image generation, `TOOL:image(<vivid visual prompt>)`); otherwise answer directly."
+                "LIVE PLATFORM & WORKSPACE BRAIN TOOLS (NEVER say you are 'working in the dark' — use these live tools first!):\n"
+                "- `TOOL:discover(<keywords>)` — search all live Aitherium Platform MCP tools (2000+ tools) and see exact names & parameters\n"
+                "- `TOOL:mcp(<tool_name>, <json_args>)` — invoke ANY discovered Aitherium Platform MCP tool live (e.g. `TOOL:mcp(get_platform_health, {})`, `TOOL:mcp(pulse_alerts, {})`, `TOOL:mcp(dev_service_health, {\"service\":\"kimodo\"})`)\n"
+                "- `TOOL:brain(<query>)` — query Aitherium Workspace Brain, knowledge base, tenant/agent memory, and local `awm`\n"
+                "- `TOOL:pulse(<optional filter>)` — inspect live pulse.aitherium.com fleet status, failed systemd units, alerts, and inference models\n"
+                "- `TOOL:decisions` — read live open decision cards across the fleet with full summary, facts & options\n"
+                "- `TOOL:services`, `TOOL:fleet`, `TOOL:windows`, `TOOL:image(<vivid visual prompt>)`\n"
+                "To call a tool, output ONLY the single `TOOL:...` line (you get up to 2 chained tool calls before your final spoken reply). Otherwise answer directly."
             )
         parts.append(f"Routing posture: {mode}. Spirits present in this room: {peers_in_room}.")
         if "telemetry" not in disabled:
@@ -940,35 +1350,44 @@ class LiveVoiceRoom:
                 parallel_count=len(peer_names) if peer_names else 1,
             )
             cleaned = self._clean_reply(res.text, sp["name"])
-            m_img = re.match(r"^TOOL:\s*image\s*\((.+)\)\s*$", cleaned, flags=re.IGNORECASE | re.DOTALL)
-            m_tool = re.match(r"^TOOL:\s*(services|fleet|windows)\b", cleaned, flags=re.IGNORECASE)
-            if m_img:
-                tout, image_url = _run_room_tool("image", arg=m_img.group(1).strip(), mode=mode)
-                res2 = _call_smart_brain(
-                    spirit_id=sp["id"],
-                    sys_prompt=shared_sys,
-                    user_prompt=user_prompt + f"\n\n[Live tool `image` output]:\n{tout}\n\nNow give your concise 1-2 sentence spoken answer:",
-                    local_model_id=model_id,
-                    mode=mode,
-                    raw_prompt=raw_text,
-                    max_tokens=140,
-                    prefer_a2a=False,
+            tool_history = ""
+            for _hop in range(2):
+                cand = cleaned.strip().strip("`").strip()
+                # Also detect a standalone TOOL:... line if the model wrapped a short prefix
+                if not re.match(r"^TOOL:\s*", cand, flags=re.IGNORECASE):
+                    m_line = re.search(r"(?:^|\n)\s*`?(TOOL:\s*(?:discover|mcp|brain|pulse|decisions|services|fleet|windows|image)(?:\s*\(.*\))?)`?\s*$", cleaned, flags=re.IGNORECASE | re.DOTALL)
+                    if m_line:
+                        cand = m_line.group(1).strip()
+                m_paren = re.match(r"^TOOL:\s*(discover|mcp|brain|pulse|image)\s*\((.*)\)\s*$", cand, flags=re.IGNORECASE | re.DOTALL)
+                m_bare = re.match(r"^TOOL:\s*(services|fleet|windows|pulse|decisions)\b", cand, flags=re.IGNORECASE)
+                if m_paren:
+                    tcmd = m_paren.group(1).lower()
+                    targ = m_paren.group(2).strip()
+                    tout, maybe_img = _run_room_tool(tcmd, arg=targ, mode=mode)
+                    if maybe_img:
+                        image_url = maybe_img
+                    tool_label = f"{tcmd}({targ[:60]})"
+                elif m_bare:
+                    tcmd = m_bare.group(1).lower()
+                    tout, _ = _run_room_tool(tcmd, mode=mode)
+                    tool_label = tcmd
+                else:
+                    break
+                tool_history += f"\n\n[Live tool `{tool_label}` output]:\n{tout}"
+                follow = (
+                    "\n\nYou may invoke ONE more `TOOL:...` call if needed (e.g. `TOOL:mcp(...)`), "
+                    "or give your concise 1-2 sentence spoken answer grounded strictly in the live output above:"
+                    if _hop == 0
+                    else "\n\nNow give your concise 1-2 sentence spoken answer grounded strictly in the live tool output above:"
                 )
-                brain_tag = res2.bubble_meta
-                node_id = res2.node_id
-                used_model = res2.model
-                cached_tokens = max(cached_tokens, int(getattr(res2, "cached_tokens", 0) or 0))
-                cleaned = self._clean_reply(res2.text, sp["name"])
-            elif m_tool:
-                tout, _ = _run_room_tool(m_tool.group(1), mode=mode)
                 res2 = _call_smart_brain(
                     spirit_id=sp["id"],
                     sys_prompt=shared_sys,
-                    user_prompt=user_prompt + f"\n\n[Live tool `{m_tool.group(1)}` output]:\n{tout}\n\nNow give your concise 1-2 sentence spoken answer:",
+                    user_prompt=user_prompt + tool_history + follow,
                     local_model_id=model_id,
                     mode=mode,
                     raw_prompt=raw_text,
-                    max_tokens=140,
+                    max_tokens=160,
                     prefer_a2a=False,
                 )
                 brain_tag = res2.bubble_meta
@@ -2150,6 +2569,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/api/windows":
             self._json(200, _get_windows())
+            return
+        if p == "/api/platform/status":
+            self._json(200, _PLATFORM_BRAIN.status_dict())
             return
         if p == "/api/layout/state":
             cfg_path = Path.home() / ".config/awnix/desktop.json"
