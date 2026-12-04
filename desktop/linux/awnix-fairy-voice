@@ -62,7 +62,7 @@ FRAME_BYTES = FRAME_SAMPLES * 2                 # 640 bytes (s16le)
 SPIRITS = ("aither", "atlas", "demiurge", "lyra", "iris", "vera", "saga", "hera")
 
 IGNORED_NOTIFY_APPS = {
-    "aither voice", "aitherlayout", "aitherosd", "aitheros", "awnix", "awnix-gestures",
+    "aither voice", "aither fairy", "aitherlayout", "aitherosd", "aitheros", "awnix", "awnix-gestures",
     "awnix-mmo-hotbar", "awnix-fairy-voice", "awnix-voice", "awnix-layout-mode",
     "mako", "volume", "brightness", "screenshot", "swappy", "cliphist",
 }
@@ -85,6 +85,9 @@ ORDINAL_MAP = {
 _CLOUD_CACHE: Dict[str, Any] = {"ts": 0.0, "cards": []}
 _VOICE_ID_CACHE: Dict[str, Any] = {"ts": 0.0, "by_name": {}}
 _CARD_SPEECH_CACHE: Dict[str, str] = {}
+_SPEAKING_EV = threading.Event()
+_LAST_SPOKE_MONO: float = 0.0
+LOCAL_TTS_FALLBACK_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/speech"
 LOCAL_LLM_URL = os.environ.get(
     "AWNIX_LOCAL_LLM_URL",
     f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
@@ -261,7 +264,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
     }).encode("utf-8")
     req = urllib.request.Request(f"{CLONER_URL}/v1/speech/synthesize", data=payload, headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=60.0) as r:
+        with urllib.request.urlopen(req, timeout=14.0) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             raw = r.read()
         if "audio/" in ctype and raw[:4] == b"RIFF":
@@ -274,6 +277,20 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
                 return wav
     except Exception as exc:
         print(f"[awnix-fairy-voice] chatterbox :8768 synth error: {exc}", flush=True)
+    # Fast local fallback WAV (:10004) so audio STILL streams through the visual desktop fairy (/swarm/speak)!
+    try:
+        req2 = urllib.request.Request(
+            LOCAL_TTS_FALLBACK_URL,
+            data=json.dumps({"input": text, "voice": f"chatterbox:{agent}", "speed": 1.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=6.0) as r2:
+            raw2 = r2.read()
+        if raw2[:4] == b"RIFF":
+            return raw2
+    except Exception as exc2:
+        print(f"[awnix-fairy-voice] local :10004 fallback synth error: {exc2}", flush=True)
     return None
 
 
@@ -313,24 +330,65 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
                 pass
 
 
+def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str = "") -> None:
+    """Ensure every spoken fairy update also shows a crisp visual card/bubble and raises any open Desk nudge."""
+    try:
+        sp_lbl = agent.capitalize()
+        subprocess.Popen(
+            [
+                "notify-send", "-a", "Aither Fairy", "-t", "6500",
+                "-h", "string:x-canonical-private-synchronous:aither-fairy-bubble",
+                f"✦ {sp_lbl}" + (f" · {card_id}" if card_id else ""),
+                text,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+    # Also raise any Desk avatar / nudge window to top so the fairy stays visually present!
+    try:
+        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        for c in json.loads(out or "[]"):
+            if str(c.get("class") or "").lower() == "desk" and c.get("address"):
+                subprocess.Popen(
+                    ["hyprctl", "dispatch", "alterzorder", f"top,address:{c['address']}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+    except Exception:
+        pass
+
+
 def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", card_id: str = "") -> bool:
+    global _LAST_SPOKE_MONO
     spoken_text = clean_for_speech(text)
     if not spoken_text:
         return False
     _log_history(log_kind, spoken_text, agent=agent, card_id=card_id)
-    wav = _synthesize_chatterbox(spoken_text, agent=agent)
-    if wav:
-        return _play_via_fairy_or_local(wav, agent=agent)
-    # Last resort: awnix-voice CLI (which no longer spams mako)
-    vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
+    _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id)
+    _SPEAKING_EV.set()
     try:
-        subprocess.run(
-            [vb, "say", "--voice", f"chatterbox:{agent}", spoken_text],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
-        )
-        return True
-    except Exception:
-        return False
+        wav = _synthesize_chatterbox(spoken_text, agent=agent)
+        if wav:
+            ok = _play_via_fairy_or_local(wav, agent=agent)
+            # Estimate WAV duration when streamed to /swarm/speak so mic stays paused through playback!
+            dur_s = max(1.5, min(14.0, len(wav) / 48000.0))
+            _LAST_SPOKE_MONO = time.monotonic() + dur_s
+            return ok
+        # Last resort: awnix-voice CLI
+        vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
+        try:
+            subprocess.run(
+                [vb, "say", "--voice", f"chatterbox:{agent}", spoken_text],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
+            )
+            _LAST_SPOKE_MONO = time.monotonic() + 1.8
+            return True
+        except Exception:
+            return False
+    finally:
+        _SPEAKING_EV.clear()
+        _LAST_SPOKE_MONO = max(_LAST_SPOKE_MONO, time.monotonic() + 1.5)
 
 
 def _humanize_option_label(opt: Dict[str, Any]) -> str:
@@ -687,8 +745,8 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
 
 
 def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
-    if _is_mic_muted():
-        time.sleep(1.5)
+    if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+        time.sleep(0.5)
         return None
     proc = subprocess.Popen(
         ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
@@ -705,7 +763,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
         silent_frames = 0
         thresh = 520.0
         while (time.monotonic() - t0) < max_wait_s:
-            if _is_mic_muted():
+            if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
                 return None
             chunk = proc.stdout.read(FRAME_BYTES)
             if not chunk or len(chunk) < FRAME_BYTES:

@@ -59,14 +59,40 @@ AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Defau
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
 
 LEVEL_META: List[Dict[str, str]] = [
-    {"id": "1", "code": "1/6 APPS I",  "kind": "apps",  "key": "apps1",   "color": "#00E5FF", "css": "lvl-1"},
-    {"id": "2", "code": "2/6 APPS II", "kind": "apps",  "key": "apps2",   "color": "#38BDF8", "css": "lvl-2"},
-    {"id": "3", "code": "3/6 DOCK I",  "kind": "dock",  "key": "dock1",   "color": "#FACC15", "css": "lvl-3"},
-    {"id": "4", "code": "4/6 DOCK II", "kind": "dock",  "key": "dock2",   "color": "#FB923C", "css": "lvl-4"},
-    {"id": "5", "code": "5/6 SKILLS",  "kind": "cmd",   "key": "skills",  "color": "#C084FC", "css": "lvl-5"},
-    {"id": "6", "code": "6/6 SPIRITS", "kind": "cmd",   "key": "spirits", "color": "#F472B6", "css": "lvl-6"},
+    {"id": "1", "code": "1/8 APPS I",     "kind": "apps",            "key": "apps1",       "color": "#00E5FF", "css": "lvl-1"},
+    {"id": "2", "code": "2/8 APPS II",    "kind": "apps",            "key": "apps2",       "color": "#38BDF8", "css": "lvl-2"},
+    {"id": "3", "code": "3/8 DOCK I",     "kind": "dock",            "key": "dock1",       "color": "#FACC15", "css": "lvl-3"},
+    {"id": "4", "code": "4/8 DOCK II",    "kind": "dock",            "key": "dock2",       "color": "#FB923C", "css": "lvl-4"},
+    {"id": "5", "code": "5/8 SKILL·LIVE", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
+    {"id": "6", "code": "6/8 SKILL·PACK", "kind": "skills_packs",    "key": "skills_pack", "color": "#A78BFA", "css": "lvl-6"},
+    {"id": "7", "code": "7/8 6-PILLARS",  "kind": "cmd",             "key": "pillars",     "color": "#34D399", "css": "lvl-7"},
+    {"id": "8", "code": "8/8 SPIRITS",    "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
 ]
 NUM_LEVELS = len(LEVEL_META)
+SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
+
+ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
+    {"id": "brain_pillars", "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "domains": ["code", "web", "files", "comms", "ops"], "base": 82, "desc": "Full 6 Pillars Cognitive Spine + Active Neurons + Flame Graph", "cmd": "chromium-browser --app=http://127.0.0.1:9446/brain"},
+    {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["code", "comms", "ops"],                 "base": 80, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "chromium-browser --app=http://127.0.0.1:9446/brain#flame"},
+    {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 78, "desc": "Demiurge Code Forge — AST audit, diff & refactor", "cmd": "chromium-browser --app=https://demiurge.aitherium.com/demiurge"},
+    {"id": "awgit_status",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "domains": ["code"],                                 "base": 76, "desc": "Semantic awgit status, leases & attribution ledger", "cmd": "foot --title='awGit Status' -e bash -lc 'awgit --help | head -n 30; echo \"\"; exec bash'"},
+    {"id": "deep_research", "icon": "\uf002", "color": "#38BDF8", "label": "Research",   "domains": ["web", "code", "comms"],                 "base": 79, "desc": "Lyra Evidence-Grounded Research Studio", "cmd": "chromium-browser --app=https://lyra.aitherium.com/lyra"},
+    {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "files", "comms", "code"],        "base": 77, "desc": "Capture screen region & ask local vision model", "cmd": "/home/wzns/.local/bin/awnix-vision region"},
+    {"id": "voice_council", "icon": "\uf0c0", "color": "#00E5FF", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 78, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "/home/wzns/.local/bin/awnix-mission-control"},
+    {"id": "read_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "domains": ["comms", "ops", "web"],                  "base": 74, "desc": "Aither Fairy summarizes & reads top Decision Card aloud", "cmd": "/home/wzns/.local/bin/awnix-fairy-voice --read-now"},
+    {"id": "decisions_hub", "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "domains": ["comms", "ops"],                         "base": 75, "desc": "Local Obsidian Decision Center (1-click answer & clear)", "cmd": "chromium-browser --app=http://127.0.0.1:9446/decisions"},
+    {"id": "media_gen",     "icon": "\uf03e", "color": "#EC4899", "label": "MediaGen",   "domains": ["files", "web"],                         "base": 75, "desc": "Iris Media Director & SANA local image/video forge", "cmd": "/home/wzns/.local/bin/awnix-media-director"},
+    {"id": "strata_files",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "domains": ["files", "ops"],                         "base": 76, "desc": "AitherStrata Mesh File Manager (drag-drop & Taildrop)", "cmd": "/home/wzns/.local/bin/awnix-strata-files"},
+    {"id": "adk_doctor",    "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "domains": ["ops", "code"],                          "base": 74, "desc": "Run adk doctor + GPU/VRAM/mesh diagnostics", "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; echo \"\"; read -n1 -r -p \"Press any key...\"'"},
+    {"id": "awrise_wakes",  "icon": "\uf017", "color": "#FBBF24", "label": "awRise",     "domains": ["ops", "code"],                          "base": 70, "desc": "Inspect & schedule awrise autonomous wakes", "cmd": "foot --title='awRise Wakes' -e bash -lc 'awrise list; echo \"\"; exec bash'"},
+    {"id": "atlas_ops",     "icon": "\uf57d", "color": "#38BDF8", "label": "AtlasOps",   "domains": ["ops", "files"],                         "base": 73, "desc": "Atlas Fleet Ops Bridge & GPU telemetry", "cmd": "chromium-browser --app=https://atlas.aitherium.com/atlas"},
+    {"id": "vera_specs",    "icon": "\uf058", "color": "#4ADE80", "label": "VeraSpec",   "domains": ["code", "web"],                          "base": 68, "desc": "Vera API Contract & Spec Studio", "cmd": "chromium-browser --app=https://vera.aitherium.com/vera"},
+    {"id": "hera_comms",    "icon": "\uf1ea", "color": "#F87171", "label": "HeraWire",   "domains": ["comms", "web"],                         "base": 68, "desc": "Hera Newsroom & Launch Broadcast Studio", "cmd": "chromium-browser --app=https://hera.aitherium.com/hera"},
+    {"id": "warm_kv",       "icon": "\uf0e7", "color": "#00E5FF", "label": "WarmKV",     "domains": ["code", "comms", "ops"],                 "base": 71, "desc": "Pre-warm shared room prefix in GPU KV+DeltaNet slot", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
+    {"id": "compact_ctx",   "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "domains": ["code", "comms"],                        "base": 69, "desc": "Surgically compact older unpinned context turns", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
+    {"id": "fleet_pulse",   "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "domains": ["ops"],                                  "base": 67, "desc": "Live AitherOS Fleet Pulse across all nodes", "cmd": "chromium-browser --app=https://pulse.aitherium.com/"},
+    {"id": "skills_hub",    "icon": "\uf542", "color": "#FACC15", "label": "SkillHub",   "domains": ["web", "code", "files", "comms", "ops"], "base": 64, "desc": "Browse & install AitherOS Agent Skills", "cmd": "chromium-browser --app=https://app.aitherium.com/skills"},
+]
 
 DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps1": [
@@ -104,6 +130,18 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F8",  "icon": "\uf017", "color": "#FBBF24", "label": "awRise",    "cmd": "foot --title='awRise Wakes' -e bash -lc 'awrise list; echo \"\"; exec bash'", "match": ""},
         {"key": "F9",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",     "cmd": "foot --title='awGit Status' -e bash -lc 'awgit --help | head -n 30; echo \"\"; exec bash'", "match": ""},
         {"key": "F10", "icon": "\uf0e7", "color": "#FACC15", "label": "Skills",    "cmd": "chromium-browser --app=https://app.aitherium.com/skills", "match": ""},
+    ],
+    "pillars": [
+        {"key": "F1",  "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "cmd": "chromium-browser --app=http://127.0.0.1:9446/brain", "match": "six pillars"},
+        {"key": "F2",  "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "cmd": "chromium-browser --app=http://127.0.0.1:9446/brain#flame", "match": "six pillars"},
+        {"key": "F3",  "icon": "\uf542", "color": "#00E5FF", "label": "Neurons",    "cmd": "chromium-browser --app=http://127.0.0.1:9446/brain#neurons", "match": "six pillars"},
+        {"key": "F4",  "icon": "\uf0e7", "color": "#38BDF8", "label": "WarmKV",     "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
+        {"key": "F5",  "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
+        {"key": "F6",  "icon": "\uf1f8", "color": "#FB7185", "label": "PruneCtx",   "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"prune_stale\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
+        {"key": "F7",  "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "cmd": "/home/wzns/.local/bin/awnix-fairy-voice --read-now", "match": ""},
+        {"key": "F8",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "cmd": "chromium-browser --app=http://127.0.0.1:9446/decisions", "match": "decision center"},
+        {"key": "F9",  "icon": "\uf0c0", "color": "#22D3EE", "label": "Council",    "cmd": "/home/wzns/.local/bin/awnix-mission-control", "match": "command center"},
+        {"key": "F10", "icon": "\uf0ae", "color": "#4ADE80", "label": "Tasks",      "cmd": "chromium-browser --app=http://127.0.0.1:9446/tasks", "match": "six pillars"},
     ],
     "spirits": [
         {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "/home/wzns/.local/bin/awnix-mission-control", "match": ""},
@@ -158,7 +196,9 @@ window, .background {
 .mmo-frame.lvl-3 { border-top-color: rgba(250, 204, 21, 0.72); }
 .mmo-frame.lvl-4 { border-top-color: rgba(251, 146, 60, 0.72); }
 .mmo-frame.lvl-5 { border-top-color: rgba(192, 132, 252, 0.72); }
-.mmo-frame.lvl-6 { border-top-color: rgba(244, 114, 182, 0.72); }
+.mmo-frame.lvl-6 { border-top-color: rgba(167, 139, 250, 0.72); }
+.mmo-frame.lvl-7 { border-top-color: rgba(52, 211, 153, 0.78); }
+.mmo-frame.lvl-8 { border-top-color: rgba(244, 114, 182, 0.72); }
 
 .layer-ctrl {
     background: linear-gradient(180deg, #0D1322 0%, #080B13 100%);
@@ -190,30 +230,34 @@ button.layer-arrow:hover {
 .layer-badge.lvl-3 { color: #FACC15; }
 .layer-badge.lvl-4 { color: #FB923C; }
 .layer-badge.lvl-5 { color: #C084FC; }
-.layer-badge.lvl-6 { color: #F472B6; }
+.layer-badge.lvl-6 { color: #A78BFA; }
+.layer-badge.lvl-7 { color: #34D399; }
+.layer-badge.lvl-8 { color: #F472B6; }
 
 button.pip-btn {
     background: rgba(148, 163, 184, 0.28);
     border: none;
     border-radius: 99px;
-    min-width: 8px;
+    min-width: 6px;
     min-height: 6px;
     padding: 0;
-    margin: 0 2px;
+    margin: 0 1.5px;
     transition: all 100ms ease;
 }
 button.pip-btn:hover {
     background: rgba(255, 255, 255, 0.75);
 }
 button.pip-btn.active {
-    min-width: 16px;
+    min-width: 14px;
     background: #00E5FF;
 }
 button.pip-btn.active.lvl-2 { background: #38BDF8; }
 button.pip-btn.active.lvl-3 { background: #FACC15; }
 button.pip-btn.active.lvl-4 { background: #FB923C; }
 button.pip-btn.active.lvl-5 { background: #C084FC; }
-button.pip-btn.active.lvl-6 { background: #F472B6; }
+button.pip-btn.active.lvl-6 { background: #A78BFA; }
+button.pip-btn.active.lvl-7 { background: #34D399; }
+button.pip-btn.active.lvl-8 { background: #F472B6; }
 
 button.mmo-slot {
     background: linear-gradient(180deg, rgba(22, 30, 48, 0.92) 0%, rgba(11, 15, 25, 0.96) 100%);
@@ -530,6 +574,114 @@ def _short_label(cls_name: str, title: str) -> str:
     return (t.split()[0][:9] if t else cls_name[:9]) or "Window"
 
 
+def _detect_window_domain(cls_name: str, title: str) -> str:
+    hay = f"{cls_name} {title}".lower()
+    if any(k in hay for k in ("antigravity", "code", "foot", "awsh", "term", "nvim", "vim", "github", "demiurge", "forge")):
+        return "code"
+    if any(k in hay for k in ("strata", "thunar", "files", "media director", "artcraft", "imv", "eusyra", "blender")):
+        return "files"
+    if any(k in hay for k in ("pulse", "control center", "atlas", "monitor", "six pillars", "brain", "btop", "htop")):
+        return "ops"
+    if any(k in hay for k in ("command center", "discord", "chat", "mail", "decision", "slack", "hera")):
+        return "comms"
+    return "web"
+
+
+def _load_skill_usage() -> Dict[str, int]:
+    try:
+        if SKILL_USAGE_FILE.is_file():
+            d = json.loads(SKILL_USAGE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {str(k): int(v) for k, v in d.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def _record_skill_use(skill_id: str, label: str, domain: str) -> None:
+    try:
+        u = _load_skill_usage()
+        u[skill_id] = int(u.get(skill_id, 0)) + 1
+        SKILL_USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SKILL_USAGE_FILE.write_text(json.dumps(u, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    _emit_cognitive_event("skill_fired", {"skill_id": skill_id, "label": label, "domain": domain})
+
+
+def _emit_cognitive_event(kind: str, payload: Dict[str, Any]) -> None:
+    def _send() -> None:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                "http://127.0.0.1:9446/api/cognitive/event",
+                data=json.dumps({"kind": kind, **payload}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=0.6).read()
+        except Exception:
+            pass
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def _discover_local_skill_packs() -> List[Dict[str, Any]]:
+    """Auto-discover installed SKILL.md packs on disk so new skills show up automatically."""
+    found: List[Dict[str, Any]] = []
+    seen = {s["id"] for s in ADAPTIVE_SKILL_POOL}
+    for base in (Path.home() / ".gemini/config/skills", Path.home() / ".aither/skills"):
+        if not base.is_dir():
+            continue
+        try:
+            for d in sorted(base.iterdir()):
+                if not d.is_dir():
+                    continue
+                sf = d / "SKILL.md"
+                if not sf.is_file():
+                    continue
+                sid = f"pack_{d.name}"
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                short = d.name.replace("aithermesh-", "").replace("aither-", "")[:10]
+                found.append({
+                    "id": sid,
+                    "icon": "\uf466",
+                    "color": "#A78BFA",
+                    "label": short,
+                    "domains": ["ops", "code"],
+                    "base": 62,
+                    "desc": f"Installed Skill Pack: {d.name}",
+                    "cmd": f"foot --title='Skill: {d.name}' -e bash -lc 'head -n 60 {sf}; echo \"\"; exec bash'",
+                })
+        except Exception:
+            pass
+    return found
+
+
+def _ranked_adaptive_skills(domain: str) -> List[Dict[str, Any]]:
+    usage = _load_skill_usage()
+    pool = list(ADAPTIVE_SKILL_POOL) + _discover_local_skill_packs()
+    scored: List[Tuple[float, Dict[str, Any]]] = []
+    for sk in pool:
+        doms = sk.get("domains") or []
+        dom_bonus = 35.0 if domain in doms else 0.0
+        if doms and doms[0] == domain:
+            dom_bonus += 12.0
+        use_bonus = min(24.0, float(usage.get(str(sk.get("id") or ""), 0)) * 3.5)
+        score = float(sk.get("base") or 60) + dom_bonus + use_bonus
+        item = dict(sk)
+        item["score"] = round(score, 1)
+        item["domain_match"] = domain in doms
+        scored.append((score, item))
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for idx, (_sc, item) in enumerate(scored):
+        item["key"] = f"F{(idx % 10) + 1}"
+        out.append(item)
+    return out
+
+
 def _list_hypr_clients() -> List[Dict[str, Any]]:
     try:
         clients = json.loads(_hyprctl("clients", "-j") or "[]")
@@ -591,12 +743,16 @@ def _run_daemon() -> int:
 
     cfg = _load_cfg()
     state: Dict[str, Any] = {
-        "layer": 1,  # 1..6 across ALL scrollable levels
+        "layer": 1,  # 1..8 across ALL scrollable levels
         "selected": 0,
         "hovered_idx": -1,
         "hover_ts": 0.0,
         "docked": [],
         "live_clients": [],
+        "active_domain": "web",
+        "active_win_title": "",
+        "active_win_class": "",
+        "adaptive_skills": _ranked_adaptive_skills("web"),
         "taskbar_open": False,
         "scroll_acc": 0.0,
         "last_scroll": 0.0,
@@ -836,7 +992,11 @@ def _run_daemon() -> int:
                 layer_lbl.remove_css_class(lm["css"])
             mmo_frame.add_css_class(meta["css"])
             layer_lbl.add_css_class(meta["css"])
-            layer_lbl.set_text(meta["code"])
+            if meta["kind"] == "adaptive_skills":
+                dom_tag = str(state.get("active_domain") or "web").upper()[:4]
+                layer_lbl.set_text(f"5/8 SKL·{dom_tag}")
+            else:
+                layer_lbl.set_text(meta["code"])
             for i_pip, pb in enumerate(pip_btns, start=1):
                 if i_pip == layer:
                     pb.add_css_class("active")
@@ -848,7 +1008,36 @@ def _run_daemon() -> int:
                 for c in state["live_clients"]
             )
 
-            if meta["kind"] == "dock":
+            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+                ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
+                dom_now = str(state.get("active_domain") or "web").upper()
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    if i >= len(chunk):
+                        b.add_css_class("empty-slot")
+                        sw["ico"].set_markup("<span foreground='#334155'>·</span>")
+                        sw["lbl"].set_text("empty")
+                        sw["lbl"].add_css_class("muted")
+                        b.set_tooltip_text("Install more skills in ~/.aither/skills to populate this slot")
+                        continue
+                    it = chunk[i]
+                    if it.get("domain_match") and meta["kind"] == "adaptive_skills":
+                        b.add_css_class("running")
+                    col = it.get("color", meta["color"])
+                    ico = GLib.markup_escape_text(it.get("icon", "\uf0e7"))
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(it.get("label", ""))
+                    why = f"Adapted for {dom_now} context (score {it.get('score')})" if it.get("domain_match") else f"Global skill (score {it.get('score')})"
+                    b.set_tooltip_text(f"{it.get('label', '')} — {it.get('desc', '')}\n{why}")
+            elif meta["kind"] == "dock":
                 entries = _get_dock_page(layer)
                 for i, sw in enumerate(slot_widgets):
                     ent = entries[i]
@@ -919,7 +1108,15 @@ def _run_daemon() -> int:
             _flash_slot(idx)
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
-            if meta["kind"] == "dock":
+            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+                ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
+                if idx < len(chunk):
+                    it = chunk[idx]
+                    _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
+                    state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
+                    _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
+            elif meta["kind"] == "dock":
                 entries = _get_dock_page(layer)
                 ent = entries[idx]
                 if ent and ent.get("kind") == "workspace":
@@ -1068,7 +1265,15 @@ def _run_daemon() -> int:
 
         def _right_click_slot(idx: int) -> None:
             meta = LEVEL_META[state["layer"] - 1]
-            if meta["kind"] == "dock":
+            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+                ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
+                if idx < len(chunk):
+                    it = chunk[idx]
+                    _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
+                    state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
+                    _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
+            elif meta["kind"] == "dock":
                 entries = _get_dock_page(state["layer"])
                 ent = entries[idx]
                 if ent and ent.get("address"):
@@ -1082,6 +1287,28 @@ def _run_daemon() -> int:
 
         def _refresh_clients() -> bool:
             state["live_clients"] = _list_hypr_clients()
+            try:
+                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                acls = str(aw.get("class") or "")
+                atitle = str(aw.get("title") or "")
+                if acls and acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                    dom = _detect_window_domain(acls, atitle)
+                    changed = (dom != state["active_domain"]) or (atitle[:60] != state["active_win_title"][:60])
+                    state["active_win_class"] = acls
+                    state["active_win_title"] = atitle
+                    if dom != state["active_domain"]:
+                        state["active_domain"] = dom
+                        state["adaptive_skills"] = _ranked_adaptive_skills(dom)
+                    if changed:
+                        top_names = [s["label"] for s in (state["adaptive_skills"] or [])[:5]]
+                        _emit_cognitive_event("window_context", {
+                            "domain": dom,
+                            "window_class": acls,
+                            "window_title": atitle[:90],
+                            "top_skills": top_names,
+                        })
+            except Exception:
+                pass
             try:
                 all_c = json.loads(_hyprctl("clients", "-j") or "[]")
                 tb_open = any(
@@ -1136,7 +1363,15 @@ def _run_daemon() -> int:
             idx = state["selected"]
             _flash_slot(idx)
             meta = LEVEL_META[state["layer"] - 1]
-            if meta["kind"] == "dock":
+            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+                ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
+                if idx < len(chunk):
+                    it = chunk[idx]
+                    _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
+                    state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
+                    _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
+            elif meta["kind"] == "dock":
                 entries = _get_dock_page(state["layer"])
                 ent = entries[idx]
                 if ent and ent.get("kind") == "workspace":

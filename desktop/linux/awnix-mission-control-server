@@ -47,6 +47,7 @@ if os.path.isdir(VR_LIB) and VR_LIB not in sys.path:
     sys.path.insert(0, VR_LIB)
 
 from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
+from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
 _a2a_mesh._load_mesh_env()
 
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
@@ -853,22 +854,31 @@ class LiveVoiceRoom:
         Zero per-spirit text and zero volatile wall-clock markers appear in this prefix, so
         awzeal's GPU KV+DeltaNet prefix slot (`awzeal_cuda_slot_fork_slice`) forks the entire
         room context + transcript in <1ms across every parallel spirit slot.
+        Respects live surgical layer toggles from the P2 Context Flame Graph!
         """
-        transcript_lines = [f"[{m['name']}]: {m['text']}" for m in recent]
+        with _cog.SPINE.lock:
+            disabled = set(_cog.SPINE.disabled_layers)
         peers_in_room = ", ".join(SPIRIT_BY_ID[i]["name"] for i in self.active_spirits if i in SPIRIT_BY_ID)
-        return (
+        parts = [
             "AitherOS Live Multi-Agent Voice Room on David's real 3-node Blackwell fleet "
             "(awnix0 RTX 5070 Laptop, desktop-wsl RTX 5090, dgx-spark GB10).\n"
             "STRICT GROUNDING LAW: ONLY report numbers, nodes, or statuses explicitly present in LIVE TELEMETRY below. "
             "NEVER invent racks, fake clusters, fake packet loss, fake alerts, or sci-fi roleplay. "
             "If everything in LIVE TELEMETRY is healthy and nothing is broken, say so plainly in 1-2 natural spoken sentences "
-            "with zero markdown and zero bullet lists. "
-            "Available live tools: if you need fresh details, output ONLY `TOOL:services`, `TOOL:fleet`, or `TOOL:windows` "
-            "(for Iris or Aither image generation, `TOOL:image(<vivid visual prompt>)`); otherwise answer directly.\n"
-            f"Routing posture: {mode}. Spirits present in this room: {peers_in_room}.\n"
-            f"LIVE TELEMETRY: {telem}\n"
-            "RECENT ROOM CONVERSATION:\n" + "\n".join(transcript_lines)
-        )
+            "with zero markdown and zero bullet lists."
+        ]
+        if "tools" not in disabled:
+            parts.append(
+                "Available live tools: if you need fresh details, output ONLY `TOOL:services`, `TOOL:fleet`, or `TOOL:windows` "
+                "(for Iris or Aither image generation, `TOOL:image(<vivid visual prompt>)`); otherwise answer directly."
+            )
+        parts.append(f"Routing posture: {mode}. Spirits present in this room: {peers_in_room}.")
+        if "telemetry" not in disabled:
+            parts.append(f"LIVE TELEMETRY: {telem}")
+        if "transcript" not in disabled:
+            transcript_lines = [f"[{m['name']}]: {m['text']}" for m in recent]
+            parts.append("RECENT ROOM CONVERSATION:\n" + "\n".join(transcript_lines))
+        return "\n".join(parts)
 
     def _run_spirit_turn(
         self,
@@ -921,6 +931,14 @@ class LiveVoiceRoom:
             node_id = res.node_id
             used_model = res.model
             cached_tokens = int(getattr(res, "cached_tokens", 0) or 0)
+            _cog.SPINE.record_spirit_completion(
+                spirit_id=sp["id"],
+                node_id=node_id or "local_5070",
+                cached_tokens=cached_tokens,
+                prompt_tokens=_cog.est_tokens(shared_sys + user_prompt),
+                latency_ms=int(getattr(res, "latency_ms", 0) or 0),
+                parallel_count=len(peer_names) if peer_names else 1,
+            )
             cleaned = self._clean_reply(res.text, sp["name"])
             m_img = re.match(r"^TOOL:\s*image\s*\((.+)\)\s*$", cleaned, flags=re.IGNORECASE | re.DOTALL)
             m_tool = re.match(r"^TOOL:\s*(services|fleet|windows)\b", cleaned, flags=re.IGNORECASE)
@@ -998,7 +1016,8 @@ class LiveVoiceRoom:
             shared_sys = self._build_shared_room_prefix(recent, mode, telem)
             peer_names = [SPIRIT_BY_ID[s]["name"] for s in speakers]
             if len(speakers) > 1:
-                _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+                wres = _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+                _cog.SPINE.record_kv_warm(wres)
 
             def _exec(pair: tuple[int, str]) -> tuple[int, Dict[str, Any], Dict[str, Any]]:
                 i, sid = pair
@@ -1085,7 +1104,8 @@ class LiveVoiceRoom:
             # Warm the byte-identical shared room prefix ONCE in awzeal's GPU KV+DeltaNet prefix slot
             # so every parallel spirit forks the shared KV cache in <1ms instead of re-prefilling.
             if len(speakers) > 1 and not self._cancel_turn.is_set():
-                _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+                wres = _a2a_mesh.warm_shared_prefix(shared_sys, local_port=LLM_PORT)
+                _cog.SPINE.record_kv_warm(wres)
 
             # Ordered async voice playback queue — Spirit 1 starts speaking while peers wrap up in parallel!
             audio_q: "queue.Queue[Optional[tuple[str, bytes]]]" = queue.Queue()
@@ -1459,6 +1479,9 @@ HTML_PAGE = r"""<!doctype html>
       <button class="mode-btn mono active" id="btn-mode-mesh" onclick="setMode('a2a_mesh')">3-Node A2A Mesh</button>
     </div>
     <span style="flex:1"></span>
+    <a class="btn" style="text-decoration:none" href="/brain">◈ 6-Pillars</a>
+    <a class="btn" style="text-decoration:none" href="/tasks">⚙ Processes</a>
+    <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
     <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
     <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
     <button class="btn danger" id="btn-stop" onclick="stopSpeaking()" style="display:none">■ Interrupt</button>
@@ -2044,6 +2067,15 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p in ("/", "/index.html"):
             self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p in ("/brain", "/tasks"):
+            self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/cognitive/state":
+            self._json(200, _cog.build_cognitive_state(ROOM, _a2a_mesh, LLM_PORT))
+            return
+        if p == "/api/tasks":
+            self._json(200, _cog.build_tasks_snapshot(ROOM, _a2a_mesh, HOST_5090, HOST_SPARK))
+            return
         if p == "/decisions":
             self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -2118,6 +2150,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"ok": True})
             except Exception as exc:
                 self._json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if p == "/api/cognitive/event":
+            _cog.SPINE.record_event(data if isinstance(data, dict) else {})
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/api/cognitive/curate":
+            res = _cog.curate_context(ROOM, _a2a_mesh, data if isinstance(data, dict) else {}, LLM_PORT)
+            self._json(200 if res.get("ok") else 400, res)
+            return
+
+        if p == "/api/tasks/action":
+            res = _cog.run_task_action(data if isinstance(data, dict) else {})
+            self._json(200 if res.get("ok") else 400, res)
             return
 
         if p == "/api/decisions/answer":
