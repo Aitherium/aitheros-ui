@@ -51,8 +51,14 @@ VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
 FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
 VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
 CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://app.aitherium.com/api/decisions")
+HOME_SENTINEL_BASE = os.environ.get("AITHER_HOME_SENTINEL_URL", "https://app.aitherium.com/api/tutor").rstrip("/")
+MAKO_CONF_FILE = Path.home() / ".config/awnix/theme/mako.conf"
+FAIRY_AVATAR_PNG = Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
+NODE_ID = os.environ.get("AITHER_NODE_ID") or os.uname().nodename
+ROOM_NAME = os.environ.get("AITHER_ROOM_NAME") or NODE_ID
 CLOUD_UA = "awdk/1.0"
 AUTH_FILE = Path.home() / ".aither/auth.json"
+_HOME_STATE_CACHE: Dict[str, Any] = {"ts": 0.0, "state": "home", "mute_home_speakers": False, "acoustic_guard_armed": False}
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
@@ -181,6 +187,192 @@ def _alerts_enabled() -> bool:
     except Exception:
         pass
     return True
+
+
+def _wayland_env() -> Dict[str, str]:
+    """Build a Wayland+Hyprland child env even when launched by systemd --user before Hyprland sets env vars."""
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        try:
+            for p in sorted(Path(rt).glob("wayland-*")):
+                if not p.name.endswith(".lock") and p.is_socket():
+                    env["WAYLAND_DISPLAY"] = p.name
+                    break
+        except Exception:
+            pass
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            hdir = Path(rt) / "hypr"
+            if hdir.is_dir():
+                dirs = [d for d in hdir.iterdir() if d.is_dir()]
+                if dirs:
+                    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = dirs[0].name
+        except Exception:
+            pass
+    return env
+
+
+def _sync_mako_fairy_mode(fairies_on: bool) -> None:
+    """Suppress boring mako desktop notifications while visual fairies are active; restore if fairies are disabled."""
+    env = _wayland_env()
+    try:
+        if MAKO_CONF_FILE.is_file():
+            txt = MAKO_CONF_FILE.read_text(encoding="utf-8")
+            if "[mode=fairy-active]" not in txt:
+                MAKO_CONF_FILE.write_text(
+                    txt.rstrip() + "\n\n[mode=fairy-active]\ninvisible=1\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["makoctl", "reload"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+        if fairies_on:
+            subprocess.run(["makoctl", "mode", "-a", "fairy-active"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+            subprocess.run(["makoctl", "dismiss", "-a"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+        else:
+            subprocess.run(["makoctl", "mode", "-r", "fairy-active"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+    except Exception:
+        pass
+
+
+def _home_presence_state(force_refresh: bool = False) -> Dict[str, Any]:
+    """Fetch cached home presence state so home speakers stay silent while the owner is away."""
+    now = time.time()
+    if not force_refresh and (now - float(_HOME_STATE_CACHE.get("ts") or 0.0)) < 20.0:
+        return dict(_HOME_STATE_CACHE)
+    tok = _read_cloud_token()
+    if not tok:
+        return dict(_HOME_STATE_CACHE)
+    try:
+        req = urllib.request.Request(
+            f"{HOME_SENTINEL_BASE}/family/home/state",
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": CLOUD_UA},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict) and "state" in d:
+            _HOME_STATE_CACHE["ts"] = now
+            _HOME_STATE_CACHE["state"] = str(d.get("state") or "home")
+            _HOME_STATE_CACHE["mute_home_speakers"] = bool(d.get("mute_home_speakers", False))
+            _HOME_STATE_CACHE["acoustic_guard_armed"] = bool(d.get("acoustic_guard_armed", False))
+    except Exception:
+        _HOME_STATE_CACHE["ts"] = now
+    return dict(_HOME_STATE_CACHE)
+
+
+def _is_media_playing_local() -> bool:
+    """Detect active desktop audio/media playback via playerctl so ambient/voice guards ignore videos."""
+    try:
+        out = subprocess.check_output(["playerctl", "status"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        return "playing" in out.lower()
+    except Exception:
+        return False
+
+
+def _post_ambient_telemetry(
+    db_rms: float,
+    db_peak: float,
+    floor_db: float,
+    quiet_seconds: float,
+    *,
+    speech_detected: bool = False,
+    duration_ms: int = 0,
+) -> Optional[Dict[str, Any]]:
+    tok = _read_cloud_token()
+    if not tok:
+        return None
+    payload = json.dumps({
+        "node_id": NODE_ID,
+        "room": ROOM_NAME,
+        "db_rms": round(db_rms, 1),
+        "db_peak": round(db_peak, 1),
+        "ambient_floor_db": round(floor_db, 1),
+        "quiet_seconds": round(max(0.0, quiet_seconds), 1),
+        "speech_detected": bool(speech_detected),
+        "media_playing": _is_media_playing_local(),
+        "duration_ms": int(duration_ms),
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            f"{HOME_SENTINEL_BASE}/family/home/ambient",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": CLOUD_UA,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict) and isinstance(d.get("presence"), dict):
+            p = d["presence"]
+            _HOME_STATE_CACHE["ts"] = time.time()
+            _HOME_STATE_CACHE["state"] = str(p.get("state") or "home")
+            _HOME_STATE_CACHE["mute_home_speakers"] = bool(p.get("mute_home_speakers", False))
+            _HOME_STATE_CACHE["acoustic_guard_armed"] = bool(p.get("acoustic_guard_armed", False))
+        return d
+    except Exception:
+        return None
+
+
+def _verify_speaker_biometrics(pcm_frames: List[bytes]) -> Tuple[bool, str]:
+    """Verify live owner voice (rejecting phone-speaker playback / fake TTS) before executing spoken replies."""
+    raw = b"".join(pcm_frames)
+    if len(raw) < SAMPLE_RATE // 2:
+        return True, "short_pass"
+    # Local fast anti-spoof pre-check using numpy if installed (catches phone-speaker bass roll-off offline)
+    try:
+        import numpy as np
+        sig = np.frombuffer(raw[:len(raw) - (len(raw) % 2)], dtype="<i2").astype(np.float64) / 32768.0
+        sig = sig - float(np.mean(sig))
+        if sig.size >= 4096:
+            spec = np.abs(np.fft.rfft(sig[:min(sig.size, 32768)])) ** 2
+            freqs = np.fft.rfftfreq(min(sig.size, 32768), d=1.0 / SAMPLE_RATE)
+            e_low = float(np.sum(spec[(freqs >= 75.0) & (freqs < 260.0)]))
+            e_mid = float(np.sum(spec[(freqs >= 260.0) & (freqs < 3400.0)])) + 1e-12
+            if (e_low / e_mid) < 0.022 and _is_media_playing_local():
+                return False, "local_media_speaker_playback"
+    except Exception:
+        pass
+    tok = _read_cloud_token()
+    if not tok:
+        return True, "no_cloud_token"
+    try:
+        import io
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(raw)
+        body = json.dumps({
+            "audio_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "sample_rate": SAMPLE_RATE,
+            "media_playing": _is_media_playing_local(),
+            "device_label": NODE_ID,
+            "mark_home_on_pass": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{HOME_SENTINEL_BASE}/me/biometrics/verify",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": CLOUD_UA,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.5) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict) and "allow_listen" in d:
+            return bool(d["allow_listen"]), str(d.get("verdict") or "ok")
+    except Exception:
+        pass
+    return True, "offline_fallback"
 
 
 def _is_mic_muted() -> bool:
@@ -348,7 +540,7 @@ BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fai
 
 
 def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_id: str = "") -> int:
-    """Native GTK4 LayerShell top-right Obsidian speech bubble that streams words as Aither speaks."""
+    """Native GTK4 LayerShell fly-in visual Spirit Fairy + word-by-word streaming Obsidian speech bubble."""
     import ctypes
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -357,10 +549,12 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
         except OSError:
             pass
+    import cairo
     import gi
     gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
     gi.require_version("Pango", "1.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
     try:
         gi.require_version("Gtk4LayerShell", "1.0")
         from gi.repository import Gtk4LayerShell as ls
@@ -381,23 +575,41 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         pass
 
     sp_colors = {
-        "aither": "#00E5FF", "atlas": "#38BDF8", "demiurge": "#F59E0B", "lyra": "#A78BFA",
-        "iris": "#F472B6", "vera": "#4ADE80", "saga": "#FB923C", "hera": "#F87171",
+        "aither": ("#00E5FF", (0.00, 0.90, 1.00)),
+        "atlas": ("#38BDF8", (0.22, 0.74, 0.97)),
+        "demiurge": ("#F59E0B", (0.96, 0.62, 0.04)),
+        "lyra": ("#A78BFA", (0.65, 0.55, 0.98)),
+        "iris": ("#F472B6", (0.96, 0.45, 0.71)),
+        "vera": ("#4ADE80", (0.29, 0.87, 0.50)),
+        "saga": ("#FB923C", (0.98, 0.57, 0.24)),
+        "hera": ("#F87171", (0.97, 0.44, 0.44)),
     }
-    accent = sp_colors.get(agent.lower(), "#00E5FF")
+    accent, rgb = sp_colors.get(agent.lower(), ("#00E5FF", (0.00, 0.90, 1.00)))
     sp_lbl = agent.capitalize()
     words = text.split()
     dur = max(1.8, float(duration_s or 4.5))
-    linger_ms = 4800
+    linger_ms = 5200
+
+    # Pre-load circular portrait surface if available
+    avatar_surf = None
+    if FAIRY_AVATAR_PNG.is_file():
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(FAIRY_AVATAR_PNG), 64, 64, True)
+            avatar_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+            c_ctx = cairo.Context(avatar_surf)
+            Gdk.cairo_set_source_pixbuf(c_ctx, pb, 0, 0)
+            c_ctx.paint()
+        except Exception:
+            avatar_surf = None
 
     css = f"""
     window, .background {{ background: transparent; }}
     .fairy-bubble {{
       background: linear-gradient(180deg, rgba(11, 15, 26, 0.96) 0%, rgba(7, 10, 18, 0.98) 100%);
       border: 1.5px solid {accent};
-      border-radius: 14px;
+      border-radius: 16px;
       padding: 12px 16px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.75), 0 0 18px rgba({int(rgb[0]*255)}, {int(rgb[1]*255)}, {int(rgb[2]*255)}, 0.22);
     }}
     .fb-hdr {{
       font-family: "JetBrains Mono", "Inter", sans-serif;
@@ -409,12 +621,12 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
     .fb-sub {{
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
-      color: #64748B;
+      color: #94A3B8;
     }}
     .fb-body {{
       font-family: "Inter", sans-serif;
       font-size: 13.5px;
-      line-height: 1.4;
+      line-height: 1.42;
       color: #F1F5F9;
     }}
     """.encode("utf-8")
@@ -431,23 +643,32 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
         )
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Speech Bubble")
+        win.set_title("Aither Fairy Speech Bubble")
         win.set_decorated(False)
-        win.set_default_size(400, -1)
+        win.set_default_size(510, -1)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-fairy-bubble")
             ls.set_layer(win, ls.Layer.OVERLAY)
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, 86)
-            ls.set_margin(win, ls.Edge.RIGHT, 18)
+            ls.set_margin(win, ls.Edge.TOP, 64)
+            ls.set_margin(win, ls.Edge.RIGHT, 14)
             ls.set_exclusive_zone(win, 0)
             ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
+        revealer = Gtk.Revealer()
+        revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        revealer.set_transition_duration(240)
+        revealer.set_reveal_child(False)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_valign(Gtk.Align.CENTER)
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.add_css_class("fairy-bubble")
-        box.set_size_request(380, -1)
+        box.set_size_request(376, -1)
+        box.set_valign(Gtk.Align.CENTER)
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hl = Gtk.Label(label=f"✦ {sp_lbl.upper()}" + (f" · {card_id}" if card_id else ""))
@@ -469,12 +690,113 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         body_l.set_width_chars(38)
         box.append(body_l)
 
-        win.set_child(box)
+        # Animated Spirit Fairy sprite right beside the speech bubble (wings + glowing orb + portrait + sparkles)
+        fairy_area = Gtk.DrawingArea()
+        fairy_area.set_content_width(116)
+        fairy_area.set_content_height(116)
+        fairy_area.set_valign(Gtk.Align.CENTER)
+        anim = {"phase": 0.0, "speaking": True}
+
+        def _draw_fairy(_da, cr, w, h):
+            ph = anim["phase"]
+            cx = w * 0.52
+            cy = h * 0.50 + math.sin(ph * 2.2) * 5.0
+            flap = math.sin(ph * (13.0 if anim["speaking"] else 5.5)) * 0.28
+            r, g, b = rgb
+
+            # Outer luminous aura
+            grad = cairo.RadialGradient(cx, cy, 8, cx, cy, 48)
+            grad.add_color_stop_rgba(0.0, r, g, b, 0.52 if anim["speaking"] else 0.30)
+            grad.add_color_stop_rgba(0.55, r, g, b, 0.16)
+            grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
+            cr.set_source(grad)
+            cr.arc(cx, cy, 48, 0, math.tau)
+            cr.fill()
+
+            # Translucent luminescent fairy wings (left + right upper & lower)
+            for side in (-1.0, 1.0):
+                cr.save()
+                cr.translate(cx + side * 12, cy - 2)
+                cr.rotate(side * (0.28 + flap))
+                cr.set_source_rgba(r, g, b, 0.34)
+                cr.move_to(0, 0)
+                cr.curve_to(side * 22, -26, side * 44, -14, side * 34, 6)
+                cr.curve_to(side * 24, 14, side * 10, 8, 0, 0)
+                cr.fill_preserve()
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
+                cr.set_line_width(1.1)
+                cr.stroke()
+                # Lower winglet
+                cr.set_source_rgba(r, g, b, 0.24)
+                cr.move_to(0, 4)
+                cr.curve_to(side * 24, 8, side * 26, 26, side * 10, 22)
+                cr.curve_to(side * 4, 18, side * 2, 10, 0, 4)
+                cr.fill()
+                cr.restore()
+
+            # Speech pointer chevron connecting bubble -> fairy
+            cr.set_source_rgba(r, g, b, 0.85)
+            cr.move_to(4, cy - 6)
+            cr.line_to(14, cy)
+            cr.line_to(4, cy + 6)
+            cr.close_path()
+            cr.fill()
+
+            # Glowing core orb + circular clipped portrait (or luminous sigil)
+            orb_r = 25.0 + (math.sin(ph * 8.0) * 1.6 if anim["speaking"] else 0.0)
+            cr.save()
+            cr.arc(cx, cy, orb_r, 0, math.tau)
+            cr.clip()
+            if avatar_surf is not None:
+                aw = avatar_surf.get_width()
+                ah = avatar_surf.get_height()
+                sc = (orb_r * 2.05) / max(1, min(aw, ah))
+                cr.translate(cx - aw * sc / 2.0, cy - ah * sc / 2.0)
+                cr.scale(sc, sc)
+                cr.set_source_surface(avatar_surf, 0, 0)
+                cr.paint()
+            else:
+                og = cairo.RadialGradient(cx - 5, cy - 6, 3, cx, cy, orb_r)
+                og.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98)
+                og.add_color_stop_rgba(0.5, r, g, b, 0.92)
+                og.add_color_stop_rgba(1.0, r * 0.3, g * 0.3, b * 0.4, 0.95)
+                cr.set_source(og)
+                cr.paint()
+            cr.restore()
+
+            # Crisp glowing ring around orb
+            cr.set_source_rgba(r, g, b, 0.95)
+            cr.set_line_width(2.2)
+            cr.arc(cx, cy, orb_r, 0, math.tau)
+            cr.stroke()
+
+            # Floating sparkle motes orbiting the fairy
+            for idx in range(5):
+                ang = ph * 1.4 + idx * (math.tau / 5.0)
+                dist = 34.0 + math.sin(ph * 3.0 + idx) * 5.0
+                sx = cx + math.cos(ang) * dist
+                sy = cy + math.sin(ang) * dist * 0.72
+                sr = 1.6 + 0.9 * abs(math.sin(ph * 4.0 + idx * 1.3))
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75)
+                cr.arc(sx, sy, sr, 0, math.tau)
+                cr.fill()
+
+        fairy_area.set_draw_func(_draw_fairy)
+
+        row.append(box)
+        row.append(fairy_area)
+        revealer.set_child(row)
+        win.set_child(revealer)
 
         st = {"idx": 0, "hovered": False, "close_id": 0}
+        def _fly_out_and_quit():
+            revealer.set_reveal_child(False)
+            GLib.timeout_add(250, lambda: (a.quit(), False)[1])
+            return False
+
         click = Gtk.GestureClick.new()
-        click.connect("pressed", lambda *_: a.quit())
-        box.add_controller(click)
+        click.connect("pressed", lambda *_: _fly_out_and_quit())
+        row.add_controller(click)
 
         mot = Gtk.EventControllerMotion.new()
         def _enter(*_):
@@ -485,10 +807,16 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         def _leave(*_):
             st["hovered"] = False
             if st["idx"] >= len(words) and not st["close_id"]:
-                st["close_id"] = GLib.timeout_add(2400, lambda: (a.quit(), False)[1])
+                st["close_id"] = GLib.timeout_add(2400, _fly_out_and_quit)
         mot.connect("enter", _enter)
         mot.connect("leave", _leave)
-        box.add_controller(mot)
+        row.add_controller(mot)
+
+        # Animate fairy wings + hover bob at ~30 fps
+        def _anim_tick() -> bool:
+            anim["phase"] += 0.08
+            fairy_area.queue_draw()
+            return True
 
         # Pace word-by-word reveal smoothly across 92% of the spoken WAV duration
         step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(words)))))
@@ -500,14 +828,17 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 cursor = " ▍" if st["idx"] < len(words) else ""
                 body_l.set_text(shown + cursor)
                 return True
+            anim["speaking"] = False
             status_l.set_text("click to dismiss")
             if not st["hovered"] and not st["close_id"]:
-                st["close_id"] = GLib.timeout_add(linger_ms, lambda: (a.quit(), False)[1])
+                st["close_id"] = GLib.timeout_add(linger_ms, _fly_out_and_quit)
             return False
 
         _tick()
+        GLib.timeout_add(33, _anim_tick)
         GLib.timeout_add(step_ms, _tick)
         win.present()
+        GLib.idle_add(lambda: (revealer.set_reveal_child(True), False)[1])
 
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     app.connect("activate", _on_activate)
@@ -523,7 +854,8 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
 
 
 def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str = "", duration_s: float = 5.0) -> None:
-    """Launch non-truncating, word-by-word streaming Obsidian speech bubble in sync with WAV playback."""
+    """Launch fly-in visual Spirit Fairy + word-by-word Obsidian speech bubble on the live Wayland display."""
+    env = _wayland_env()
     try:
         subprocess.Popen(
             [
@@ -534,6 +866,7 @@ def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str 
                 "--card-id", str(card_id or ""),
                 text,
             ],
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -542,22 +875,30 @@ def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str 
         pass
     # Also raise any Desk avatar / nudge window to top so the fairy stays visually present!
     try:
-        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0)
         for c in json.loads(out or "[]"):
             if str(c.get("class") or "").lower() == "desk" and c.get("address"):
                 subprocess.Popen(
                     ["hyprctl", "dispatch", "alterzorder", f"top,address:{c['address']}"],
+                    env=env,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
     except Exception:
         pass
 
 
-def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", card_id: str = "") -> bool:
+def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", card_id: str = "", force: bool = False) -> bool:
     global _LAST_SPOKE_MONO
     spoken_text = clean_for_speech(text)
     if not spoken_text:
         return False
+    # Home-aware guard: never yap out loud to an empty house when away/sleep (unless forced via CLI --say/--read-now)
+    if not force:
+        hp = _home_presence_state()
+        if hp.get("mute_home_speakers"):
+            print(f"[awnix-fairy-voice] home state={hp.get('state')} — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
+            _log_history(f"{log_kind}_away_muted", spoken_text, agent=agent, card_id=card_id)
+            return False
     _log_history(log_kind, spoken_text, agent=agent, card_id=card_id)
     _SPEAKING_EV.set()
     try:
@@ -1013,6 +1354,10 @@ def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
                 if silent_frames >= 42 or len(speech_frames) >= 350:
                     break
         if speaking and len(speech_frames) >= 18:
+            ok_bio, verdict = _verify_speaker_biometrics(speech_frames)
+            if not ok_bio:
+                print(f"[awnix-fairy-voice] ignored utterance (biometric/anti-spoof={verdict})", flush=True)
+                return None
             return _transcribe_pcm(speech_frames)
         return None
     finally:
@@ -1021,6 +1366,75 @@ def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
             proc.wait(timeout=1.0)
         except Exception:
             proc.kill()
+
+
+def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
+    """Low-CPU ambient mic telemetry + away loud-sound sentinel (numeric dBFS only, zero raw audio uploaded)."""
+    floor_db = -58.0
+    quiet_since = time.monotonic()
+    last_post = 0.0
+    while not stop["flag"]:
+        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+            time.sleep(2.0)
+            continue
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            assert proc.stdout is not None
+            chunk_n = SAMPLE_RATE // 4  # 250ms window
+            chunk_bytes = chunk_n * 2
+            spike_ms = 0
+            while not stop["flag"]:
+                if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+                    break
+                buf = proc.stdout.read(chunk_bytes)
+                if not buf or len(buf) < chunk_bytes:
+                    break
+                arr = array.array("h")
+                arr.frombytes(buf)
+                rms = math.sqrt(sum(x * x for x in arr) / max(1, len(arr)))
+                peak = max((abs(x) for x in arr), default=1)
+                db_rms = 20.0 * math.log10(max(1.0, rms) / 32768.0)
+                db_peak = 20.0 * math.log10(max(1.0, float(peak)) / 32768.0)
+                # Slowly track quiet ambient noise floor
+                if db_rms < floor_db + 6.0:
+                    floor_db = floor_db * 0.96 + db_rms * 0.04
+                else:
+                    floor_db = floor_db * 0.995 + db_rms * 0.005
+                now_m = time.monotonic()
+                is_loud = (db_peak >= -16.0 and (db_peak - floor_db) >= 20.0) or db_rms >= -24.0
+                if db_rms >= max(-45.0, floor_db + 10.0):
+                    quiet_since = now_m
+                quiet_s = max(0.0, now_m - quiet_since)
+                if is_loud:
+                    spike_ms += 250
+                else:
+                    spike_ms = 0
+                # Post immediately on loud anomaly while away, otherwise every 30s
+                hp = _home_presence_state()
+                urgent_spike = is_loud and spike_ms >= 250 and bool(hp.get("acoustic_guard_armed"))
+                if urgent_spike or (now_m - last_post) >= 30.0:
+                    last_post = now_m
+                    _post_ambient_telemetry(
+                        db_rms, db_peak, floor_db, quiet_s,
+                        speech_detected=(db_rms >= -34.0 and not is_loud),
+                        duration_ms=spike_ms,
+                    )
+        except Exception:
+            time.sleep(4.0)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 def _dbus_alert_watcher(speech_q: "queue.Queue[Tuple[str, str]]", stop: Dict[str, bool]) -> None:
@@ -1173,16 +1587,16 @@ def main(argv: List[str]) -> int:
             if ai + 1 < len(argv):
                 agent = argv[ai + 1].strip().lower()
                 text = " ".join(a for i, a in enumerate(argv[1:], 1) if i not in (idx, ai, ai + 1)).strip()
-        return 0 if speak_as_fairy(text, agent=agent) else 1
+        return 0 if speak_as_fairy(text, agent=agent, force=True) else 1
 
     if "--read-now" in argv:
         cards = _fetch_open_cards()
         if not cards:
-            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither")
+            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither", force=True)
             return 0
         top = cards[0]
         extra = f" Plus {len(cards) - 1} more waiting." if len(cards) > 1 else ""
-        speak_as_fairy(_format_card_announcement(top) + extra, agent=infer_spirit("", str(top.get("title") or "")))
+        speak_as_fairy(_format_card_announcement(top) + extra, agent=infer_spirit("", str(top.get("title") or "")), force=True)
         return 0
 
     if "--read-card" in argv:
@@ -1191,12 +1605,17 @@ def main(argv: List[str]) -> int:
         cards = _fetch_open_cards()
         card = next((c for c in cards if str(c.get("id") or "") == wanted), cards[0] if cards else None)
         if card:
-            speak_as_fairy(_format_card_announcement(card), agent=infer_spirit("", str(card.get("title") or "")))
+            speak_as_fairy(_format_card_announcement(card), agent=infer_spirit("", str(card.get("title") or "")), force=True)
         return 0
 
     stop = {"flag": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("flag", True))
     signal.signal(signal.SIGINT, lambda *_: stop.__setitem__("flag", True))
+
+    # Replace boring mako notifications with fly-in visual fairies while fairies are enabled!
+    last_mako_state: List[Optional[bool]] = [None]
+    _sync_mako_fairy_mode(_alerts_enabled())
+    last_mako_state[0] = _alerts_enabled()
 
     speech_q: "queue.Queue[Tuple[str, str]]" = queue.Queue(maxsize=8)
 
@@ -1215,10 +1634,11 @@ def main(argv: List[str]) -> int:
 
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
+    threading.Thread(target=_ambient_sentinel_worker, args=(stop,), daemon=True, name="fairy-ambient").start()
 
     # Seed already-open backlog so startup never blurts 10 old alerts at once; announce every NEW card cleanly!
     announced_ids = {str(c.get("id") or "") for c in _fetch_open_cards() if c.get("id")}
-    print(f"[awnix-fairy-voice] ready (Chatterbox-Turbo + fairy /swarm/speak + D-Bus alerts; seeded {len(announced_ids)} existing cards)", flush=True)
+    print(f"[awnix-fairy-voice] ready (fly-in fairies + mako suppressed when active + home-aware away mute + ambient sentinel; seeded {len(announced_ids)} existing cards)", flush=True)
 
     paused_until = 0.0
     skipped_ids: Dict[str, float] = {}
@@ -1226,6 +1646,10 @@ def main(argv: List[str]) -> int:
 
     while not stop["flag"]:
         now = time.monotonic()
+        cur_enabled = _alerts_enabled()
+        if cur_enabled != last_mako_state[0]:
+            _sync_mako_fairy_mode(cur_enabled)
+            last_mako_state[0] = cur_enabled
         if now < paused_until:
             time.sleep(1.5)
             continue
