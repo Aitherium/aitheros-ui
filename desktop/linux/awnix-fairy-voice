@@ -50,7 +50,8 @@ TOKEN_FILE = Path.home() / ".aither/harness_token"
 VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
 FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
 VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
-CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://api.aitherium.com/api/v1/decisions")
+CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://app.aitherium.com/api/decisions")
+CLOUD_UA = "awdk/1.0"
 AUTH_FILE = Path.home() / ".aither/auth.json"
 
 SAMPLE_RATE = 16000
@@ -347,8 +348,8 @@ def _fetch_cloud_cards() -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     try:
         req = urllib.request.Request(
-            f"{CLOUD_DECISIONS_URL}?status=open&limit=20",
-            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            f"{CLOUD_DECISIONS_URL}?status=open&order=queue&limit=20",
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": CLOUD_UA},
         )
         with urllib.request.urlopen(req, timeout=4.0) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -429,7 +430,7 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
             req = urllib.request.Request(
                 f"{CLOUD_DECISIONS_URL}/{card_id}/answer",
                 data=body,
-                headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json"},
+                headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": CLOUD_UA},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=6.0) as r:

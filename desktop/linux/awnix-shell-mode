@@ -1524,11 +1524,62 @@ def _run_left_rail() -> int:
         today_card.append(todo_box)
         root.append(today_card)
 
+        def _read_cloud_bearer() -> str:
+            try:
+                ap = Path.home() / ".aither/auth.json"
+                if ap.is_file():
+                    ad = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
+                    profs = ad.get("profiles") or {}
+                    for pname in ("api.aitherium.com", str(ad.get("active_profile") or ""), "local"):
+                        pv = profs.get(pname) or {}
+                        if isinstance(pv, dict) and pv.get("access_token"):
+                            return str(pv["access_token"]).strip()
+                    if ad.get("access_token"):
+                        return str(ad["access_token"]).strip()
+            except Exception:
+                pass
+            return ""
+
+        def _answer_card_inline(cid: str, choice_key: str) -> None:
+            def _run():
+                tok = _read_cloud_bearer()
+                if tok:
+                    try:
+                        req = urllib.request.Request(
+                            f"https://app.aitherium.com/api/decisions/{cid}/answer",
+                            data=json.dumps({"choice": choice_key, "note": "answered from awnix left sidebar"}).encode("utf-8"),
+                            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=8.0) as _:
+                            pass
+                    except Exception:
+                        pass
+                GLib.idle_add(_refresh_tiles)
+            threading.Thread(target=_run, daemon=True).start()
+
         def _fetch_open_needs_you() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-            """Return (open_cards, recent_history_and_alerts) from local harness/desk + fairy alert log."""
+            """Return (open_cards, recent_history_and_alerts) from app.aitherium.com/api/decisions + local desk/harness + fairy alert log."""
             open_cards: List[Dict[str, Any]] = []
             seen_ids = set()
-            # 1) Local awdesk bridge (:47931)
+            # 1) Authoritative AitherOS /decide queue (app.aitherium.com/api/decisions)
+            ctok = _read_cloud_bearer()
+            if ctok:
+                try:
+                    req = urllib.request.Request(
+                        "https://app.aitherium.com/api/decisions?status=open&order=queue&limit=20",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.5) as r:
+                        d = json.loads(r.read().decode("utf-8", errors="replace"))
+                        for c in (d.get("decisions") or []):
+                            cid = str(c.get("id") or "")
+                            if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                open_cards.append(c)
+                except Exception:
+                    pass
+            # 2) Local awdesk bridge (:47931) & harness (:10002 / :8362)
             try:
                 with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.0) as r:
                     d = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -1539,32 +1590,9 @@ def _run_left_rail() -> int:
                             open_cards.append(c)
             except Exception:
                 pass
-            # 2) Local harness daemons (:10002 / :8362)
-            htok = ""
-            try:
-                hp = Path.home() / ".aither/harness_token"
-                if hp.is_file():
-                    htok = hp.read_text(encoding="utf-8").strip()
-            except Exception:
-                pass
-            if htok:
-                for port in (10002, 8362):
-                    try:
-                        req = urllib.request.Request(
-                            f"http://127.0.0.1:{port}/decisions?status=open",
-                            headers={"Authorization": f"Bearer {htok}", "Accept": "application/json"},
-                        )
-                        with urllib.request.urlopen(req, timeout=1.0) as r:
-                            d = json.loads(r.read().decode("utf-8", errors="replace"))
-                            for c in (d.get("decisions") or []):
-                                cid = str(c.get("id") or "")
-                                if isinstance(c, dict) and str(c.get("status") or "open") == "open" and cid not in seen_ids:
-                                    seen_ids.add(cid)
-                                    open_cards.append(c)
-                    except Exception:
-                        pass
-            # 3) Local persisted decision files (~/.aither/decisions/*.json) + fairy alert history log
+            # 3) Fairy alert history + deduplicated recent answered decisions
             history: List[Dict[str, Any]] = []
+            seen_hist = set()
             hist_log = Path.home() / ".local/state/awnix/fairy-alert-history.jsonl"
             try:
                 if hist_log.is_file():
@@ -1572,36 +1600,32 @@ def _run_left_rail() -> int:
                     for ln in reversed(lines):
                         try:
                             rec = json.loads(ln)
-                            if isinstance(rec, dict) and rec.get("title"):
+                            t = str(rec.get("title") or "").strip()
+                            if t and t.lower() not in seen_hist:
+                                seen_hist.add(t.lower())
                                 history.append(rec)
                         except Exception:
                             pass
             except Exception:
                 pass
-            try:
-                ddir = Path.home() / ".aither/decisions"
-                if ddir.is_dir():
-                    files = sorted(ddir.glob("d-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]
-                    for fp in files:
-                        try:
-                            c = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                            cid = str(c.get("id") or fp.stem)
-                            st_c = str(c.get("status") or "open")
-                            if st_c == "open" and cid not in seen_ids:
-                                seen_ids.add(cid)
-                                open_cards.append(c)
-                            elif st_c != "open":
-                                history.append({
-                                    "kind": "answered",
-                                    "id": cid,
-                                    "title": str(c.get("title") or c.get("summary") or cid),
-                                    "choice": str(c.get("choice") or c.get("answer") or st_c),
-                                })
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-            return open_cards, history[:6]
+            if ctok and len(history) < 4:
+                try:
+                    req = urllib.request.Request(
+                        "https://app.aitherium.com/api/decisions?status=answered&limit=6",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=2.5) as r:
+                        d = json.loads(r.read().decode("utf-8", errors="replace"))
+                        for c in (d.get("decisions") or []):
+                            t = str(c.get("title") or c.get("summary") or "").strip()
+                            if t and t.lower() not in seen_hist:
+                                seen_hist.add(t.lower())
+                                history.append({"kind": "answered", "id": str(c.get("id") or ""), "title": t})
+                except Exception:
+                    pass
+            return open_cards, history[:4]
+
+        expanded_card_id = {"id": ""}
 
         def _render_needs_you(payload: Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]) -> None:
             cards, history = payload
@@ -1615,30 +1639,50 @@ def _run_left_rail() -> int:
                 today_badge.set_markup("<span foreground='#4ADE80' size='x-small'>● all clear</span>")
             else:
                 today_badge.set_markup(f"<span foreground='#FACC15' size='x-small'>● {n} waiting</span>")
-            for c in cards[:3]:
+            for c in cards[:4]:
                 title = str(c.get("title") or c.get("summary") or c.get("id") or "Decision").strip()
                 cid = str(c.get("id") or "")
+                opts = [o for o in (c.get("options") or []) if isinstance(o, dict) and o.get("key")]
                 ib = Gtk.Button()
                 ib.add_css_class("nav-btn")
                 ib.set_size_request(0, -1)
-                il = Gtk.Label(label=f"● {title[:26]}")
+                il = Gtk.Label()
                 il.set_xalign(0.0)
                 il.set_ellipsize(Pango.EllipsizeMode.END)
-                il.set_max_width_chars(22)
+                il.set_max_width_chars(23)
+                urg_col = "#FB7185" if str(c.get("urgency") or "") == "critical" else "#FACC15"
+                il.set_markup(f"<span foreground='{urg_col}'>●</span> {GLib.markup_escape_text(title[:26])}")
                 ib.set_child(il)
-                ib.set_tooltip_text(f"{title}\nLeft-click: Open in Decisions · Right-click: Fairy reads aloud")
-                ib.connect("clicked", lambda *_: _launch("chromium-browser --app=https://app.aitherium.com/decide"))
+                ib.set_tooltip_text(f"{title}\nLeft-click: Inline options · Right-click: Fairy reads aloud")
+                def _tog_card(_b, _cid=cid, _p=payload):
+                    expanded_card_id["id"] = "" if expanded_card_id["id"] == _cid else _cid
+                    _render_needs_you(_p)
+                ib.connect("clicked", _tog_card)
                 irc = Gtk.GestureClick.new()
                 irc.set_button(3)
                 irc.connect("pressed", lambda *_a, _cid=cid: _launch(f"/home/wzns/.local/bin/awnix-fairy-voice --read-card {_cid}"))
                 ib.add_controller(irc)
                 today_list_box.append(ib)
+                if expanded_card_id["id"] == cid and opts:
+                    orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+                    orow.set_homogeneous(True)
+                    for o in opts[:2]:
+                        ok_key = str(o.get("key") or "")
+                        ok_lbl = str(o.get("label") or ok_key)[:11]
+                        ob = Gtk.Button(label=ok_lbl)
+                        ob.set_hexpand(True)
+                        ob.set_size_request(0, -1)
+                        ob.add_css_class("user-action-btn")
+                        ob.set_tooltip_text(f"Answer '{o.get('label')}'")
+                        ob.connect("clicked", lambda *_, _cid=cid, _k=ok_key: _answer_card_inline(_cid, _k))
+                        orow.append(ob)
+                    today_list_box.append(orow)
             if history:
                 hlbl = Gtk.Label()
                 hlbl.set_xalign(0.0)
-                hlbl.set_markup("<span foreground='#64748B' size='xx-small'>RECENT CARDS &amp; ALERTS</span>")
+                hlbl.set_markup("<span foreground='#64748B' size='xx-small'>RECENT ALERTS &amp; HISTORY</span>")
                 today_list_box.append(hlbl)
-                for h in history[:3]:
+                for h in history[:2]:
                     ht = str(h.get("title") or "")[:24]
                     icon = "✓" if h.get("kind") == "answered" else "✦"
                     hb = Gtk.Button()
