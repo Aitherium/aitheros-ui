@@ -1814,44 +1814,9 @@ def _run_left_rail() -> int:
                     hist_box.append(hb)
                 today_list_box.append(hist_box)
 
-        # ---- 2c. Live Cognitive Spine Pulse (replaces redundant 44-agent list — Spirits live on bottom MMO bar!) ----
+        # Six Pillars Cognitive Spine + Tasks live in the top-bar System Tray dropdown and
+        # the 6-PILLARS MMO hotbar level so the left rail stays clean and uncluttered.
         agent_dots: Dict[str, Any] = {}
-        cog_hdr = Gtk.Label(label="SIX PILLARS · CONTEXT PULSE")
-        cog_hdr.set_xalign(0.0)
-        cog_hdr.add_css_class("section-hdr")
-        nav.append(cog_hdr)
-
-        cog_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        cog_card.add_css_class("card")
-        cog_lbl = Gtk.Label(label="Loading cognitive spine…")
-        cog_lbl.set_xalign(0.0)
-        cog_lbl.set_wrap(True)
-        cog_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        cog_lbl.set_max_width_chars(28)
-        cog_lbl.add_css_class("mono")
-        cog_card.append(cog_lbl)
-
-        cog_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
-        cog_btns.set_homogeneous(True)
-        b_brain = Gtk.Button(label="◈ 6-Pillars")
-        b_brain.add_css_class("user-action-btn")
-        b_brain.set_tooltip_text("Open Full 6 Pillars Cognitive Spine + Flame Graph + Active Neurons")
-        b_brain.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/brain"))
-        b_tasks = Gtk.Button(label="⚡ Tasks")
-        b_tasks.add_css_class("user-action-btn")
-        b_tasks.set_tooltip_text("Open Foreground / Background / Remote Agent Task Manager")
-        b_tasks.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/tasks"))
-        cog_btns.append(b_brain)
-        cog_btns.append(b_tasks)
-        cog_card.append(cog_btns)
-        nav.append(cog_card)
-
-        def _fetch_cognitive_pulse() -> Dict[str, Any]:
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:9446/api/cognitive/state", timeout=1.2) as r:
-                    return json.loads(r.read().decode("utf-8", errors="replace"))
-            except Exception:
-                return {}
 
         # Fleet pulse, GPU VRAM, RAM & Node/LLM/RC/Mic telemetry live in the top Waybar
         # (~/.local/state/awnix/top-{telemetry,hw,fleet}.json) so the left rail stays clean.
@@ -1908,34 +1873,10 @@ def _run_left_rail() -> int:
                 pulse = _fetch_fleet_pulse()
                 live_ids = _fetch_live_swarm_ids()
                 needs_you = _fetch_open_needs_you()
-                cog = _fetch_cognitive_pulse()
-                GLib.idle_add(_apply, snap, pulse, live_ids, needs_you, cog)
+                GLib.idle_add(_apply, snap, pulse, live_ids, needs_you)
 
-            def _apply(snap, pulse, live_ids, needs_you, cog):
+            def _apply(snap, pulse, live_ids, needs_you):
                 _render_needs_you(needs_you)
-                try:
-                    if isinstance(cog, dict) and cog:
-                        mname = str((cog.get("model") or {}).get("name") or "Ternary-Bonsai-2.5-27B-PTQ1_0")
-                        if mname == "bonsai-selfhost":
-                            mname = "Ternary-Bonsai-2.5-27B-PTQ1_0"
-                        dom = str(cog.get("active_domain") or "web").upper()
-                        ctx = cog.get("context") or {}
-                        used = int(ctx.get("used_tokens") or 0)
-                        nctx = int(ctx.get("n_ctx") or 8192)
-                        skills = [str(s.get("label") or "") for s in (cog.get("top_skills") or [])[:3] if isinstance(s, dict)]
-                        sk_line = " · ".join(skills) if skills else "Adaptive skills ready"
-                        cog_lbl.set_markup(
-                            f"<span foreground='#34D399'>◈</span> <b>{GLib.markup_escape_text(mname[:26])}</b>\n"
-                            f"<span foreground='#94A3B8' size='x-small'>Ctx {used}/{nctx} tok · Mode: <b>{GLib.markup_escape_text(dom)}</b></span>\n"
-                            f"<span foreground='#C084FC' size='x-small'>Skills: {GLib.markup_escape_text(sk_line)}</span>"
-                        )
-                    else:
-                        cog_lbl.set_markup(
-                            "<span foreground='#34D399'>◈</span> <b>Ternary-Bonsai-2.5-27B</b>\n"
-                            "<span foreground='#94A3B8' size='x-small'>Six Pillars online · click ◈ 6-Pillars</span>"
-                        )
-                except Exception:
-                    pass
                 try:
                     telem_path = Path.home() / ".local/state/awnix/top-telemetry.json"
                     telem_path.parent.mkdir(parents=True, exist_ok=True)
