@@ -344,19 +344,199 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
                 pass
 
 
-def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str = "") -> None:
-    """Ensure every spoken fairy update also shows a crisp visual card/bubble and raises any open Desk nudge."""
+BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
+
+
+def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_id: str = "") -> int:
+    """Native GTK4 LayerShell top-right Obsidian speech bubble that streams words as Aither speaks."""
+    import ctypes
     try:
-        sp_lbl = agent.capitalize()
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        ls = None
+
+    # Replace any previous speech bubble cleanly so two bubbles never overlap
+    try:
+        if BUBBLE_PID_FILE.is_file():
+            old_pid = int(BUBBLE_PID_FILE.read_text().strip() or "0")
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        BUBBLE_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    sp_colors = {
+        "aither": "#00E5FF", "atlas": "#38BDF8", "demiurge": "#F59E0B", "lyra": "#A78BFA",
+        "iris": "#F472B6", "vera": "#4ADE80", "saga": "#FB923C", "hera": "#F87171",
+    }
+    accent = sp_colors.get(agent.lower(), "#00E5FF")
+    sp_lbl = agent.capitalize()
+    words = text.split()
+    dur = max(1.8, float(duration_s or 4.5))
+    linger_ms = 4800
+
+    css = f"""
+    window, .background {{ background: transparent; }}
+    .fairy-bubble {{
+      background: linear-gradient(180deg, rgba(11, 15, 26, 0.96) 0%, rgba(7, 10, 18, 0.98) 100%);
+      border: 1.5px solid {accent};
+      border-radius: 14px;
+      padding: 12px 16px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+    }}
+    .fb-hdr {{
+      font-family: "JetBrains Mono", "Inter", sans-serif;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      color: {accent};
+    }}
+    .fb-sub {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 10px;
+      color: #64748B;
+    }}
+    .fb-body {{
+      font-family: "Inter", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.4;
+      color: #F1F5F9;
+    }}
+    """.encode("utf-8")
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.fairybubble.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
+        )
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither Speech Bubble")
+        win.set_decorated(False)
+        win.set_default_size(400, -1)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-fairy-bubble")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, 86)
+            ls.set_margin(win, ls.Edge.RIGHT, 18)
+            ls.set_exclusive_zone(win, 0)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.add_css_class("fairy-bubble")
+        box.set_size_request(380, -1)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hl = Gtk.Label(label=f"✦ {sp_lbl.upper()}" + (f" · {card_id}" if card_id else ""))
+        hl.add_css_class("fb-hdr")
+        hl.set_xalign(0.0)
+        hl.set_hexpand(True)
+        status_l = Gtk.Label(label="● speaking")
+        status_l.add_css_class("fb-sub")
+        hdr.append(hl)
+        hdr.append(status_l)
+        box.append(hdr)
+
+        body_l = Gtk.Label(label="")
+        body_l.add_css_class("fb-body")
+        body_l.set_xalign(0.0)
+        body_l.set_wrap(True)
+        body_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        body_l.set_max_width_chars(46)
+        body_l.set_width_chars(38)
+        box.append(body_l)
+
+        win.set_child(box)
+
+        st = {"idx": 0, "hovered": False, "close_id": 0}
+        click = Gtk.GestureClick.new()
+        click.connect("pressed", lambda *_: a.quit())
+        box.add_controller(click)
+
+        mot = Gtk.EventControllerMotion.new()
+        def _enter(*_):
+            st["hovered"] = True
+            if st["close_id"]:
+                GLib.source_remove(st["close_id"])
+                st["close_id"] = 0
+        def _leave(*_):
+            st["hovered"] = False
+            if st["idx"] >= len(words) and not st["close_id"]:
+                st["close_id"] = GLib.timeout_add(2400, lambda: (a.quit(), False)[1])
+        mot.connect("enter", _enter)
+        mot.connect("leave", _leave)
+        box.add_controller(mot)
+
+        # Pace word-by-word reveal smoothly across 92% of the spoken WAV duration
+        step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(words)))))
+
+        def _tick() -> bool:
+            if st["idx"] < len(words):
+                st["idx"] += 1
+                shown = " ".join(words[:st["idx"]])
+                cursor = " ▍" if st["idx"] < len(words) else ""
+                body_l.set_text(shown + cursor)
+                return True
+            status_l.set_text("click to dismiss")
+            if not st["hovered"] and not st["close_id"]:
+                st["close_id"] = GLib.timeout_add(linger_ms, lambda: (a.quit(), False)[1])
+            return False
+
+        _tick()
+        GLib.timeout_add(step_ms, _tick)
+        win.present()
+
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
+                BUBBLE_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str = "", duration_s: float = 5.0) -> None:
+    """Launch non-truncating, word-by-word streaming Obsidian speech bubble in sync with WAV playback."""
+    try:
         subprocess.Popen(
             [
-                "notify-send", "-a", "Aither Fairy", "-t", "6500",
-                "-h", "string:x-canonical-private-synchronous:aither-fairy-bubble",
-                f"✦ {sp_lbl}" + (f" · {card_id}" if card_id else ""),
+                sys.executable, str(Path(__file__).resolve()),
+                "--bubble",
+                "--agent", agent,
+                "--duration", f"{max(1.8, float(duration_s)):.2f}",
+                "--card-id", str(card_id or ""),
                 text,
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except Exception:
         pass
@@ -379,17 +559,26 @@ def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", ca
     if not spoken_text:
         return False
     _log_history(log_kind, spoken_text, agent=agent, card_id=card_id)
-    _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id)
     _SPEAKING_EV.set()
     try:
         wav = _synthesize_chatterbox(spoken_text, agent=agent)
         if wav:
+            # Compute exact WAV playback duration from header (or 24kHz 16-bit mono estimate)
+            dur_s = max(1.8, min(20.0, len(wav) / 48000.0))
+            try:
+                import io
+                with wave.open(io.BytesIO(wav), "rb") as wf:
+                    fr = wf.getframerate() or 24000
+                    dur_s = max(1.6, min(25.0, wf.getnframes() / float(fr)))
+            except Exception:
+                pass
+            _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id, duration_s=dur_s)
             ok = _play_via_fairy_or_local(wav, agent=agent)
-            # Estimate WAV duration when streamed to /swarm/speak so mic stays paused through playback!
-            dur_s = max(1.5, min(14.0, len(wav) / 48000.0))
-            _LAST_SPOKE_MONO = time.monotonic() + dur_s
+            _LAST_SPOKE_MONO = time.monotonic() + dur_s + 0.6
             return ok
         # Last resort: awnix-voice CLI
+        est_dur = max(2.2, len(spoken_text.split()) * 0.36)
+        _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id, duration_s=est_dur)
         vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
         try:
             subprocess.run(
@@ -947,6 +1136,33 @@ def _self_test() -> int:
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+
+    if "--bubble" in argv:
+        agent = "aither"
+        duration_s = 5.0
+        card_id = ""
+        rest: List[str] = []
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a == "--bubble":
+                i += 1
+            elif a == "--agent" and i + 1 < len(argv):
+                agent = argv[i + 1].strip().lower() or "aither"
+                i += 2
+            elif a == "--duration" and i + 1 < len(argv):
+                try:
+                    duration_s = float(argv[i + 1])
+                except ValueError:
+                    duration_s = 5.0
+                i += 2
+            elif a == "--card-id" and i + 1 < len(argv):
+                card_id = argv[i + 1].strip()
+                i += 2
+            else:
+                rest.append(a)
+                i += 1
+        return _run_streaming_bubble(agent, " ".join(rest).strip(), duration_s=duration_s, card_id=card_id)
 
     if "--say" in argv:
         idx = argv.index("--say")
