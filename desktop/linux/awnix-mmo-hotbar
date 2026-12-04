@@ -50,10 +50,10 @@ SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
-MIDDLE_X = 290
-MIDDLE_W = 1044  # spans x=290..1334 — clean gap between Rocket (240) and node-online (1350)
-POD_W = 114
-SLOTS_X0 = MIDDLE_X + POD_W + 10  # ~414..1328
+MIDDLE_X = 250
+MIDDLE_W = 1182  # spans x=250..1432 — cleanly covers clipped pills between Rocket (227) and node-online (1450)
+POD_W = 118
+SLOTS_X0 = MIDDLE_X + POD_W + 10  # ~378..1426
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
@@ -119,23 +119,23 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
 }
 
-# Real AitherVeil taskbar action bridges (pixel-measured logical X coordinates on 1920px bar).
+# Real AitherVeil taskbar action bridges (pixel-measured from live 2560x74 grim capture at 1.333x DPI).
+# Left clusters:  Ai=16..38 | Chat=79..95 | Heart=123..140 | Layers=166..183 | Rocket=211..227
+# Right clusters: node=1450..1551 | Mic=1579..1588 | Audio=1613..1625 | Bell=1650..1661 | DAVID=1688..1738 | Chat=1764..1813 | Clock=1838..1898 (native pass-through!)
 TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
-    # Left icons: Ai | Chat | Heart/Pulse | Layers/Files | Rocket/Studio
-    (6, 44, "Aither Command Center (Multi-Agent Room) · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
-    (67, 40, "awconnect Live Sidebar · Right-click: Aither Command Center", "/home/wzns/.local/bin/awnix-shell-mode copilot", "/home/wzns/.local/bin/awnix-mission-control"),
-    (111, 40, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
-    (154, 40, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-mission-control"),
-    (200, 40, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
-    # Right tray: node online | Mic | Sound | Bell | DAVID | Chat | Support | Clock
-    (1350, 118, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1474, 34, "Voice Talk (Alt+V) · Right-click: Mic Mute Toggle", "/home/wzns/.local/bin/awnix-voice toggle", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar"),
-    (1510, 34, "Sound Mixer · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (1546, 36, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
-    (1586, 68, "Toggle User & Agent Rail (David) · Right-click: Toggle awconnect Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1658, 74, "Aither Command Center (Multi-Agent Room) · Right-click: awconnect", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1736, 86, "AitherOS Control Center (:9444) · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1828, 88, "Notes & Quick Palette · Right-click: Radial Menu", "/home/wzns/.local/bin/awnix-palette --notes", "/home/wzns/.local/bin/awnix-radial"),
+    # Left icons
+    (8, 40, "Aither Command Center · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
+    (68, 38, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (112, 38, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
+    (156, 38, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-mission-control"),
+    (200, 38, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
+    # Right tray (Clock 1830..1920 intentionally left pass-through so native AitherVeil Calendar opens!)
+    (1442, 118, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1568, 32, "Toggle Mic Mute (Super+Shift+M) · Right-click: Voice Talk", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "/home/wzns/.local/bin/awnix-voice toggle"),
+    (1604, 32, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+    (1640, 32, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
+    (1680, 68, "Toggle User & Agent Rail (David) · Right-click: awconnect Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1756, 68, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
 ]
 
 CSS = b"""
