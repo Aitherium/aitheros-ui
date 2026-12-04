@@ -1203,6 +1203,163 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
     return False
 
 
+def _submit_steer(card_id: str, note: str) -> bool:
+    """Deliver a free-form voice steer / instruction back to the raising session or card."""
+    tok = _read_token()
+    body = json.dumps({"text": note, "note": note, "source": "voice"}).encode("utf-8")
+    if tok:
+        for port in HARNESS_PORTS:
+            for ep in (f"/decisions/{card_id}/steer", f"/decisions/{card_id}/note"):
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{ep}",
+                        data=body,
+                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=2.5) as r:
+                        if 200 <= r.status < 300:
+                            return True
+                except Exception:
+                    continue
+    ctok = _read_cloud_token()
+    if ctok:
+        for ep in (f"{CLOUD_DECISIONS_URL}/{card_id}/steer", f"{CLOUD_DECISIONS_URL}/{card_id}/note"):
+            try:
+                req = urllib.request.Request(
+                    ep,
+                    data=body,
+                    headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": CLOUD_UA},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as r:
+                    if 200 <= r.status < 300:
+                        return True
+            except Exception:
+                continue
+    return False
+
+
+def _open_chat_handoff(card: Dict[str, Any], history: List[Dict[str, str]], transcript: str) -> None:
+    """Transition seamlessly from voice back-and-forth into a full interactive Chat window."""
+    handoff_path = Path.home() / ".local/state/awnix/fairy-chat-handoff.md"
+    try:
+        handoff_path.parent.mkdir(parents=True, exist_ok=True)
+        cid = str(card.get("id") or "")
+        title = str(card.get("title") or "")
+        agent = str(card.get("agent") or "aither")
+        facts = [str(f) for f in (card.get("facts") or []) if f]
+        opts = [f"- [{o.get('key')}] {o.get('label') or o.get('key')}" for o in (card.get("options") or []) if isinstance(o, dict)]
+        lines = [
+            f"# Decision Card Handoff ({cid})",
+            f"- **Agent**: {agent}",
+            f"- **Title**: {title}",
+        ]
+        if card.get("summary"):
+            lines.append(f"- **Summary**: {card.get('summary')}")
+        if facts:
+            lines.append("- **Facts**: " + " | ".join(facts[:6]))
+        if opts:
+            lines.append("- **Options**:\n" + "\n".join(opts))
+        if history:
+            lines.append("\n## Voice Conversation")
+            for turn in history[-8:]:
+                lines.append(f"- **Owner**: {turn.get('user', '')}")
+                lines.append(f"- **Aither**: {turn.get('assistant', '')}")
+        lines.append(f"- **Owner (latest)**: {transcript}")
+        md = "\n".join(lines) + "\n"
+        handoff_path.write_text(md, encoding="utf-8")
+        try:
+            subprocess.run(["wl-copy"], input=md.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(
+            ["hyprctl", "dispatch", "exec", "chromium-browser --app=https://app.aitherium.com/workspace/chats"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dict[str, str]]) -> Dict[str, Any]:
+    """Use the live local LLM (:10000) to judge and naturally converse about an open decision card.
+
+    Zero hardcoded phrase lists: distinguishes ambient room/call chatter (`ignore`) from real
+    owner follow-ups (`discuss`, `steer`, `answer`, `open_chat`) with full card context and
+    multi-turn memory.
+    """
+    cid = str(card.get("id") or "")
+    opts = [
+        {"key": str(o.get("key") or ""), "label": str(o.get("label") or o.get("key") or ""), "recommended": bool(o.get("recommended"))}
+        for o in (card.get("options") or [])
+        if isinstance(o, dict) and o.get("key")
+    ]
+    facts = [str(f)[:220] for f in (card.get("facts") or []) if f][:6]
+    card_ctx = {
+        "id": cid,
+        "agent": str(card.get("agent") or ""),
+        "title": str(card.get("title") or "")[:240],
+        "summary": str(card.get("summary") or card.get("body") or card.get("context") or "")[:500],
+        "facts": facts,
+        "options": opts,
+        "source": str(card.get("source") or ""),
+    }
+    sys_prompt = (
+        "You are Aither, the live voice companion on the owner's desktop, currently discussing an open Decision Card.\n"
+        "The microphone is open-mic and sometimes overhears unrelated phone/Zoom calls or background room speech.\n"
+        "Respond ONLY with a single JSON object (no markdown fences):\n"
+        '{"intent":"ignore|discuss|steer|answer|open_chat","reply":"concise spoken reply (1-3 punchy sentences, plain speech, no markdown)","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
+        "Rules:\n"
+        "- intent='ignore': clearly unrelated background chatter or talking to another person (e.g. a phone/Zoom call).\n"
+        "- intent='discuss': owner is asking about the ticket/card ('what ticket?', 'what is going on?', 'get me more info', 'why did it fail?', pushing back, or continuing our back-and-forth). Give concrete details from the card (ticket/card id, agent, facts, options) and invite their next reply.\n"
+        "- intent='steer': owner rejects closing/defaulting or gives a new instruction (e.g. 'no, I want that fixed — investigate and get me more info'). Put their directive in `note`, confirm in `reply` that you're keeping it open and relaying the instruction, and share what the card currently says.\n"
+        "- intent='answer': owner unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
+        "- intent='open_chat': owner asks to move to proper chat / open chat / type about this. Confirm you're opening Chat with the context copied."
+    )
+    msgs: List[Dict[str, str]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"},
+    ]
+    for turn in history[-6:]:
+        if turn.get("user"):
+            msgs.append({"role": "user", "content": f"Owner said: {turn['user']}"})
+        if turn.get("assistant"):
+            msgs.append({"role": "assistant", "content": json.dumps({"intent": "discuss", "reply": turn["assistant"]})})
+    msgs.append({"role": "user", "content": f"Owner just said aloud: {transcript}"})
+
+    payload = json.dumps({
+        "model": LOCAL_LLM_MODEL,
+        "messages": msgs,
+        "temperature": 0.2,
+        "max_tokens": 240,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            LOCAL_LLM_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=14.0) as r:
+            res = json.loads(r.read().decode("utf-8", errors="replace"))
+        content = str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        # Strip optional <think>...</think> or code fences if model emits them
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        m = re.search(r"\{.*\}", content, flags=re.S)
+        if m:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict) and parsed.get("intent"):
+                return parsed
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] converse llm error: {exc}", flush=True)
+    return {"intent": "ignore"}
+
+
 def _tokens(s: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9']+", s.lower()) if w]
 
@@ -1657,6 +1814,8 @@ def main(argv: List[str]) -> int:
     paused_until = 0.0
     skipped_ids: Dict[str, float] = {}
     active_card_id = ""
+    convo_until = 0.0
+    convo_history: Dict[str, List[Dict[str, str]]] = {}
 
     while not stop["flag"]:
         now = time.monotonic()
@@ -1678,6 +1837,7 @@ def main(argv: List[str]) -> int:
                 if cid and cid not in announced_ids:
                     announced_ids.add(cid)
                     active_card_id = cid
+                    convo_until = time.monotonic() + 120.0
                     ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                     try:
                         speech_q.put_nowait((ag, _format_card_announcement(c)))
@@ -1701,13 +1861,16 @@ def main(argv: List[str]) -> int:
         act, opt = match_voice_to_card(txt, top)
         if act == "pause":
             paused_until = time.monotonic() + 60.0
+            convo_until = 0.0
             _osd("🔇 Fairy Voice Paused", "Paused listening for 60s")
             continue
         if act == "skip":
             skipped_ids[cid] = time.monotonic() + 300.0
             active_card_id = ""
+            convo_until = 0.0
             continue
         if act == "read":
+            convo_until = time.monotonic() + 120.0
             try:
                 speech_q.put_nowait(("aither", _format_card_announcement(top)))
             except queue.Full:
@@ -1719,6 +1882,8 @@ def main(argv: List[str]) -> int:
             if ok:
                 lbl = clean_for_speech(str(opt.get("label") or opt["key"]), max_chars=55)
                 active_card_id = ""
+                convo_until = 0.0
+                convo_history.pop(cid, None)
                 try:
                     speech_q.put_nowait(("aither", f"Got it — {lbl} on {subj}."))
                 except queue.Full:
@@ -1730,6 +1895,67 @@ def main(argv: List[str]) -> int:
                 except queue.Full:
                     pass
                 time.sleep(2.0)
+            continue
+
+        # Live multi-turn back-and-forth via local LLM (:10000) — zero hardcoded phrase lists.
+        # Runs while inside an active card discussion window (120s) OR when explicitly addressed.
+        low_txt = txt.lower()
+        addressed = any(w in low_txt for w in ("aither", "fairy", "ticket", "card", "fix", "close", "chat", "what's going on", "more info", "why"))
+        if time.monotonic() < convo_until or addressed:
+            hist = convo_history.setdefault(cid, [])
+            turn = _converse_with_card(txt, top, hist)
+            intent = str(turn.get("intent") or "ignore").lower()
+            reply = clean_for_speech(str(turn.get("reply") or ""), max_chars=360)
+            print(f"[awnix-fairy-voice] converse intent={intent!r} reply={reply[:90]!r}", flush=True)
+            if intent == "ignore":
+                continue
+            if intent == "answer" and turn.get("choice_key"):
+                ck = str(turn["choice_key"])
+                ok = _submit_answer(cid, ck, txt)
+                if ok:
+                    active_card_id = ""
+                    convo_until = 0.0
+                    convo_history.pop(cid, None)
+                    msg = reply or f"Done — recorded {ck}."
+                else:
+                    msg = f"Couldn't submit {ck} — the decisions server did not respond."
+                try:
+                    speech_q.put_nowait(("aither", msg))
+                except queue.Full:
+                    pass
+                continue
+            if intent == "open_chat":
+                _open_chat_handoff(top, hist, txt)
+                convo_until = time.monotonic() + 60.0
+                msg = reply or "Opening Chat with this ticket and our conversation copied to your clipboard."
+                try:
+                    speech_q.put_nowait(("aither", msg))
+                except queue.Full:
+                    pass
+                continue
+            if intent == "steer":
+                note = str(turn.get("note") or txt).strip()
+                sent = _submit_steer(cid, note)
+                convo_until = time.monotonic() + 120.0
+                msg = reply or ("Keeping it open and relaying that instruction now." if sent else "Got it — keeping this open. Tell me if you want to open Chat for a deeper look.")
+                hist.append({"user": txt, "assistant": msg})
+                if len(hist) > 8:
+                    del hist[:-8]
+                try:
+                    speech_q.put_nowait(("aither", msg))
+                except queue.Full:
+                    pass
+                continue
+            if intent == "discuss" and reply:
+                convo_until = time.monotonic() + 120.0
+                hist.append({"user": txt, "assistant": reply})
+                if len(hist) > 8:
+                    del hist[:-8]
+                try:
+                    speech_q.put_nowait(("aither", reply))
+                except queue.Full:
+                    pass
+                continue
 
     return 0
 

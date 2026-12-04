@@ -554,6 +554,16 @@ pre.json {
 
       <!-- SERVICES & VOICE -->
       <section class="tab-pane" id="tab-services">
+        <div class="card accent-cyan" style="margin-bottom:14px;">
+          <div class="row" style="margin-bottom:8px;">
+            <div>
+              <div class="k">Local LLM Engine Swapper (:10000 · On-Demand)</div>
+              <div class="sub" id="model-lane-sub">Loading local model lanes…</div>
+            </div>
+            <button class="btn" onclick="loadModelLanes()">↻ Refresh</button>
+          </div>
+          <div class="wrap" id="model-lane-btns"></div>
+        </div>
         <div class="card">
           <table>
             <thead><tr><th>Unit</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
@@ -821,6 +831,30 @@ function renderSnapshot(d) {
   }).join('');
 }
 
+async function loadModelLanes() {
+  try {
+    const r = await fetch('/api/model-lane');
+    const d = await r.json();
+    const box = document.getElementById('model-lane-btns');
+    const sub = document.getElementById('model-lane-sub');
+    if (!box || !Array.isArray(d.lanes)) return;
+    const act = d.lanes.find(x => x.active);
+    sub.textContent = act ? ('Active: ' + act.label + ' — ' + act.detail) : ('Active lane: ' + d.active);
+    box.innerHTML = d.lanes.map(l => {
+      const cls = l.active ? 'btn primary' : 'btn';
+      const badge = l.active ? ' ● LIVE' : (l.ready ? '' : (l.downloading ? (' ⏳ ' + l.size_gib + ' GiB…') : ' (not on disk)'));
+      const dis = (!l.ready || l.active) ? 'disabled' : '';
+      return '<button class="' + cls + '" ' + dis + ' onclick="switchModelLane(\'' + l.id + '\')" title="' + l.detail + '">' + l.label + badge + '</button>';
+    }).join(' ');
+  } catch (e) {}
+}
+async function switchModelLane(lane) {
+  const sub = document.getElementById('model-lane-sub');
+  if (sub) sub.textContent = 'Swapping awnix-model.service to ' + lane + '…';
+  await fetch('/api/model-lane', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({lane})});
+  setTimeout(() => { loadModelLanes(); if (typeof refreshAll === 'function') refreshAll(false); }, 1800);
+}
+window.addEventListener('DOMContentLoaded', () => { setTimeout(loadModelLanes, 300); });
 async function restartUnit(unit) {
   await fetch('/api/restart-unit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({unit})});
   setTimeout(() => refreshAll(false), 700);
@@ -914,6 +948,13 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._send(200, b'{"ok":true,"service":"awnix-console-ui"}', "application/json")
             return
+        if path == "/api/model-lane":
+            try:
+                out = subprocess.check_output(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "status"], text=True, timeout=4)
+                self._send(200, out.encode("utf-8"), "application/json")
+            except Exception as exc:
+                self._send(500, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"), "application/json")
+            return
         if path == "/api/snapshot":
             live_probe = "probe=1" in self.path
             _, pulse = _http_get_json(PULSE_URL, timeout=3.5)
@@ -945,6 +986,17 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8", errors="replace"))
         except Exception:
             data = {}
+
+        if path == "/api/model-lane":
+            lane = str(data.get("lane") or "").strip()
+            try:
+                p_res = subprocess.run(["/usr/bin/python3", str(Path.home() / "awzeal-omni/awzeal_local_lane.py"), "use", lane], capture_output=True, text=True, timeout=8)
+                code = 200 if p_res.returncode == 0 else 409
+                body = (p_res.stdout or json.dumps({"ok": False, "error": p_res.stderr})).encode("utf-8")
+                self._send(code, body, "application/json")
+            except Exception as exc:
+                self._send(500, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"), "application/json")
+            return
 
         if path == "/api/restart-unit":
             unit = str(data.get("unit") or "")
