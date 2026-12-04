@@ -55,7 +55,11 @@ NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
 AWCONNECT_URL = "chrome-extension://hlmfknhcfhjjngckfpacgleffckpmphe/sidepanel.html"
-AWCONNECT_EXT_DIR = Path("/usr/share/awnix/awconnect")
+AWCONNECT_EXT_DIR = (
+    Path.home() / ".local/share/awconnect-awnix"
+    if (Path.home() / ".local/share/awconnect-awnix/manifest.json").is_file()
+    else Path("/usr/share/awnix/awconnect")
+)
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
 TASKBAR_URL = "https://app.aitherium.com/embed/taskbar?host=awnix"
@@ -1396,22 +1400,7 @@ def _run_left_rail() -> int:
             1, 1, 1, 1,
         )
         user_card.append(ugrid)
-
-        status_btn = Gtk.Button()
-        status_btn.add_css_class("user-status-bar")
-        status_btn.set_tooltip_text("Live local statuses (Node · LLM · Tunnel · Voice) · Click: Control Center · Right-click: System HUD")
-        user_status_lbl = Gtk.Label()
-        user_status_lbl.set_xalign(0.0)
-        user_status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        user_status_lbl.set_max_width_chars(28)
-        user_status_lbl.set_markup("<span foreground='#64748B'>Checking node · LLM · RC · voice…</span>")
-        status_btn.set_child(user_status_lbl)
-        status_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-console-app"))
-        st_rc = Gtk.GestureClick.new()
-        st_rc.set_button(3)
-        st_rc.connect("pressed", lambda *_: _launch("/home/wzns/.local/bin/awnix-shell-mode system"))
-        status_btn.add_controller(st_rc)
-        user_card.append(status_btn)
+        # Live Node/LLM/RC/Mic telemetry belongs in the top Waybar (not cramped inside the left-rail profile card).
         root.append(user_card)
 
         # ---- 2b. Full-Space TODAY · NEEDS YOU + COGNITIVE PULSE (replaces redundant 44-agent roster) ----
@@ -1939,14 +1928,25 @@ def _run_left_rail() -> int:
                         )
                 except Exception:
                     pass
-                def _dot(ok: bool) -> str:
-                    return "<span foreground='#4ADE80'>●</span>" if ok else "<span foreground='#F59E0B'>○</span>"
-                user_status_lbl.set_markup(
-                    f"{_dot(snap.get('node_ok', False))}Node "
-                    f"{_dot(snap.get('model_ok', False))}LLM "
-                    f"{_dot(snap.get('rc_ok', False))}RC "
-                    f"{_dot(snap.get('voice_ok', False))}Mic"
-                )
+                try:
+                    telem_path = Path.home() / ".local/state/awnix/top-telemetry.json"
+                    telem_path.parent.mkdir(parents=True, exist_ok=True)
+                    def _d(ok: bool) -> str:
+                        return "●" if ok else "○"
+                    telem_text = (
+                        f"{_d(snap.get('node_ok', False))}Node "
+                        f"{_d(snap.get('model_ok', False))}LLM "
+                        f"{_d(snap.get('rc_ok', False))}RC "
+                        f"{_d(snap.get('voice_ok', False))}Mic"
+                    )
+                    all_ok = all(snap.get(k, False) for k in ("node_ok", "model_ok", "rc_ok", "voice_ok"))
+                    telem_path.write_text(json.dumps({
+                        "text": telem_text,
+                        "tooltip": "Live local statuses (Node · LLM · Remote Control · Mic) — Click: Control Center",
+                        "class": "ok" if all_ok else "warn",
+                    }))
+                except Exception:
+                    pass
                 posture_btn.set_label(str(snap.get("posture") or "creator")[:12])
                 lbl_awsh.set_text("● ready" if snap["awsh_ok"] else "○ idle")
                 if snap["vram_tot_mb"]:
