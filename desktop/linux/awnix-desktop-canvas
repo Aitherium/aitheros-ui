@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""
+awnix-desktop-canvas — Interactive Obsidian Desktop Canvas (Gtk4LayerShell.Layer.BOTTOM).
+
+Sits directly BEHIND all real Hyprland app windows (above swaybg) so when you cascade
+windows to the side strip (3F Down / Super+O) or float/pinch them, your actual desktop
+background IS a living interactive canvas:
+  - Obsidian architectural dot-grid with subtle radial cyan/violet nebula depth
+  - Direct freehand sketching / ink mode on the desktop background (Pen colors, Eraser, Undo, Clear)
+  - Draggable, editable Obsidian glass Sticky Notes right on the desktop (double-click canvas or `+ Note`)
+  - Draggable Pinned Screenshot Cards (`+ Pin Snip` drops your latest screenshot onto the canvas with 1-click `✦ Iris` edit)
+  - Subtle bottom-right Canvas Dock: Cascade, Restore, Draw, + Note, Pin Snip, Undo, Clear
+  - Full persistence to ~/.config/awnix/desktop-canvas.json
+"""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+except OSError:
+    pass
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
+
+STATE_PATH = Path.home() / ".config/awnix/desktop-canvas.json"
+SCREENSHOT_DIRS = [Path.home() / "Screenshots", Path.home() / "Pictures"]
+
+INK_COLORS: List[Tuple[str, str, Tuple[float, float, float]]] = [
+    ("cyan", "#00E5FF", (0.00, 0.90, 1.00)),
+    ("violet", "#A78BFA", (0.65, 0.55, 0.98)),
+    ("amber", "#FBBF24", (0.98, 0.75, 0.14)),
+    ("emerald", "#34D399", (0.20, 0.83, 0.60)),
+    ("rose", "#FB7185", (0.98, 0.44, 0.52)),
+    ("white", "#F1F5F9", (0.95, 0.96, 0.98)),
+]
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    color: #E8F0F8;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+}
+.canvas-dock {
+    background: rgba(8, 12, 22, 0.86);
+    border: 1px solid rgba(0, 229, 255, 0.28);
+    border-radius: 12px;
+    padding: 6px 10px;
+}
+.cd-btn {
+    background: rgba(255, 255, 255, 0.04);
+    color: #CBD5E1;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 0;
+}
+.cd-btn:hover {
+    background: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #FFFFFF;
+}
+.cd-btn.active {
+    background: rgba(0, 229, 255, 0.22);
+    border-color: #00E5FF;
+    color: #00E5FF;
+}
+.cd-btn.violet {
+    background: rgba(139, 92, 246, 0.18);
+    border-color: rgba(139, 92, 246, 0.48);
+    color: #DDD6FE;
+}
+.cd-swatch {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+    margin: 0 1px;
+    border-radius: 99px;
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    background-image: none;
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.45);
+}
+.cd-swatch:hover {
+    border-color: rgba(255, 255, 255, 0.85);
+}
+.cd-swatch.active {
+    border: 2.5px solid #FFFFFF;
+    box-shadow: 0 0 10px rgba(255, 255, 255, 0.55);
+}
+button.cd-swatch.sw-cyan    { background-color: #00E5FF; background-image: none; }
+button.cd-swatch.sw-violet  { background-color: #A78BFA; background-image: none; }
+button.cd-swatch.sw-amber   { background-color: #FBBF24; background-image: none; }
+button.cd-swatch.sw-emerald { background-color: #34D399; background-image: none; }
+button.cd-swatch.sw-rose    { background-color: #FB7185; background-image: none; }
+button.cd-swatch.sw-white   { background-color: #F1F5F9; background-image: none; }
+.sticky-card {
+    background: rgba(10, 15, 28, 0.90);
+    border: 1px solid rgba(0, 229, 255, 0.34);
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+.sticky-card.violet { border-color: rgba(167, 139, 250, 0.45); }
+.sticky-card.amber { border-color: rgba(251, 191, 36, 0.45); }
+.sticky-card.emerald { border-color: rgba(52, 211, 153, 0.45); }
+.sticky-card.rose { border-color: rgba(251, 113, 133, 0.45); }
+.sticky-hdr {
+    background: rgba(255, 255, 255, 0.04);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: 11px 11px 0 0;
+    padding: 4px 8px;
+}
+.sticky-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94A3B8;
+    letter-spacing: 0.06em;
+}
+.sticky-mini {
+    background: transparent;
+    border: none;
+    color: #94A3B8;
+    padding: 1px 5px;
+    min-height: 0;
+    min-width: 0;
+    font-size: 11px;
+}
+.sticky-mini:hover { color: #FFFFFF; }
+.sticky-tv, .sticky-tv text, textview.sticky-tv, textview.sticky-tv text {
+    background-color: transparent;
+    background-image: none;
+    color: #E2E8F0;
+    caret-color: #00E5FF;
+    font-size: 12px;
+}
+.sticky-tv selection, textview.sticky-tv text selection {
+    background-color: rgba(0, 229, 255, 0.25);
+    color: #FFFFFF;
+}
+scrolledwindow.sticky-sc, scrolledwindow.sticky-sc viewport {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+}
+"""
+
+
+def _load_state() -> Dict[str, Any]:
+    try:
+        if STATE_PATH.is_file():
+            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {
+        "strokes": [],
+        "notes": [
+            {
+                "id": "welcome",
+                "x": 660,
+                "y": 130,
+                "w": 290,
+                "h": 170,
+                "accent": "cyan",
+                "title": "AITHER CANVAS",
+                "text": "• 3F Swipe Down → Stage Manager Strip\n• 3F Pinch In/Out → Live resize active window\n• Double-click canvas → Drop a sticky note\n• Click Draw below to sketch on desktop",
+            }
+        ],
+        "pins": [],
+    }
+
+
+def _save_state(st: Dict[str, Any]) -> None:
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(json.dumps(st, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _latest_screenshot() -> Optional[Path]:
+    cands: List[Path] = []
+    for d in SCREENSHOT_DIRS:
+        if d.is_dir():
+            for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+                cands.extend(d.glob(ext))
+    if not cands:
+        return None
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0]
+
+
+def _spawn(cmd: List[str]) -> None:
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+class DesktopCanvasApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="com.aitherium.awnix.desktopcanvas")
+        self.state: Dict[str, Any] = _load_state()
+        self.draw_mode: bool = False
+        self.ink_idx: int = 0
+        self.active_stroke: Optional[Dict[str, Any]] = None
+        self.note_widgets: Dict[str, Gtk.Widget] = {}
+        self.pin_widgets: Dict[str, Gtk.Widget] = {}
+        self._save_timer: int = 0
+
+    def _schedule_save(self) -> None:
+        if self._save_timer:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(400, self._do_save)
+
+    def _do_save(self) -> bool:
+        self._save_timer = 0
+        _save_state(self.state)
+        return False
+
+    def do_activate(self) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=self)
+        win.set_title("AitherOS Desktop Canvas")
+        self.win = win
+
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "awnix-desktop-canvas")
+        LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
+        LayerShell.set_exclusive_zone(win, -1)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        overlay = Gtk.Overlay()
+        self.overlay = overlay
+
+        # 1. DrawingArea: Obsidian architectural grid + persisted freehand ink
+        da = Gtk.DrawingArea()
+        da.set_hexpand(True)
+        da.set_vexpand(True)
+        da.set_draw_func(self._on_draw)
+        self.da = da
+        overlay.set_child(da)
+
+        # Freehand ink drag gesture on the DrawingArea
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_ink_begin)
+        drag.connect("drag-update", self._on_ink_update)
+        drag.connect("drag-end", self._on_ink_end)
+        da.add_controller(drag)
+
+        # Double-click empty canvas -> drop new sticky note right there!
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_canvas_click)
+        da.add_controller(click)
+
+        # 2. Fixed container for draggable Sticky Notes & Pinned Screenshots
+        fixed = Gtk.Fixed()
+        fixed.set_hexpand(True)
+        fixed.set_vexpand(True)
+        self.fixed = fixed
+        overlay.add_overlay(fixed)
+        overlay.set_measure_overlay(fixed, False)
+
+        # Render saved notes & pins
+        for n in list(self.state.get("notes") or []):
+            self._mount_note(n)
+        for p in list(self.state.get("pins") or []):
+            if Path(p.get("path", "")).is_file():
+                self._mount_pin(p)
+
+        # 3. Bottom-right subtle Canvas & Stage Dock (sits cleanly above the 56px bottom bar)
+        dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dock.add_css_class("canvas-dock")
+        dock.set_halign(Gtk.Align.END)
+        dock.set_valign(Gtk.Align.END)
+        dock.set_margin_end(22)
+        dock.set_margin_bottom(72)
+
+        def mk_btn(label: str, cb, extra_cls: str = "") -> Gtk.Button:
+            b = Gtk.Button(label=label)
+            b.add_css_class("cd-btn")
+            if extra_cls:
+                b.add_css_class(extra_cls)
+            b.connect("clicked", lambda *_: cb())
+            dock.append(b)
+            return b
+
+        mk_btn("✦ Mission", lambda: _spawn(["/home/wzns/.local/bin/awnix-mission-control"]))
+        mk_btn("▤ Tile All", lambda: _spawn(["/home/wzns/.local/bin/awnix-layout-mode", "set", "tile"]))
+        mk_btn("⧉ Cascade", lambda: _spawn(["/home/wzns/.local/bin/awnix-layout-mode", "set", "cascade"]))
+        self.btn_draw = mk_btn("✦ Draw", self._toggle_draw)
+
+        # Color swatches
+        self.swatch_btns: List[Gtk.Button] = []
+        for idx, (cname, chex, _) in enumerate(INK_COLORS):
+            sb = Gtk.Button()
+            sb.add_css_class("cd-swatch")
+            sb.add_css_class(f"sw-{cname}")
+            sb.set_tooltip_text(f"Ink color: {cname}")
+            sb.set_size_request(20, 20)
+            if idx == self.ink_idx:
+                sb.add_css_class("active")
+            sp = Gtk.CssProvider()
+            sp.load_from_data(f"button.cd-swatch {{ background-color: {chex}; background-image: none; }}".encode())
+            sb.get_style_context().add_provider(sp, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            sb.connect("clicked", lambda _b, i=idx: self._pick_color(i))
+            dock.append(sb)
+            self.swatch_btns.append(sb)
+
+        mk_btn("+ Note", lambda: self._add_note(680, 180))
+        mk_btn("◉ Pin Snip", self._pin_latest_snip, "violet")
+        mk_btn("↶ Undo", self._undo_stroke)
+        mk_btn("✕ Ink", self._clear_ink)
+
+        overlay.add_overlay(dock)
+        win.set_child(overlay)
+        win.present()
+
+    def _toggle_draw(self) -> None:
+        self.draw_mode = not self.draw_mode
+        if self.draw_mode:
+            self.btn_draw.add_css_class("active")
+            self.btn_draw.set_label("✦ Drawing ON")
+        else:
+            self.btn_draw.remove_css_class("active")
+            self.btn_draw.set_label("✦ Draw")
+        self.da.queue_draw()
+
+    def _pick_color(self, idx: int) -> None:
+        self.ink_idx = idx
+        if not self.draw_mode:
+            self._toggle_draw()
+        for i, b in enumerate(self.swatch_btns):
+            if i == idx:
+                b.add_css_class("active")
+            else:
+                b.remove_css_class("active")
+
+    def _undo_stroke(self) -> None:
+        strokes = self.state.get("strokes") or []
+        if strokes:
+            strokes.pop()
+            self._schedule_save()
+            self.da.queue_draw()
+
+    def _clear_ink(self) -> None:
+        self.state["strokes"] = []
+        self._schedule_save()
+        self.da.queue_draw()
+
+    def _on_canvas_click(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        if n_press == 2 and not self.draw_mode:
+            self._add_note(int(x) - 120, int(y) - 30)
+
+    def _on_ink_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
+        if not self.draw_mode:
+            return
+        _, _, rgb = INK_COLORS[self.ink_idx]
+        self.active_stroke = {"rgb": list(rgb), "w": 3.0, "pts": [[round(x, 1), round(y, 1)]]}
+        self.state.setdefault("strokes", []).append(self.active_stroke)
+        self.da.queue_draw()
+
+    def _on_ink_update(self, gesture: Gtk.GestureDrag, ox: float, oy: float) -> None:
+        if not self.draw_mode or not self.active_stroke:
+            return
+        ok, sx, sy = gesture.get_start_point()
+        if not ok:
+            return
+        px, py = round(sx + ox, 1), round(sy + oy, 1)
+        pts = self.active_stroke["pts"]
+        if not pts or math.hypot(px - pts[-1][0], py - pts[-1][1]) >= 2.2:
+            pts.append([px, py])
+            self.da.queue_draw()
+
+    def _on_ink_end(self, _g: Gtk.GestureDrag, _ox: float, _oy: float) -> None:
+        if self.active_stroke:
+            self.active_stroke = None
+            self._schedule_save()
+
+    def _on_draw(self, _da: Gtk.DrawingArea, cr: cairo.Context, w: int, h: int) -> None:
+        # 1. Deep Obsidian base gradient
+        bg = cairo.LinearGradient(0, 0, w, h)
+        bg.add_color_stop_rgb(0.0, 0.024, 0.035, 0.063)
+        bg.add_color_stop_rgb(0.55, 0.020, 0.028, 0.052)
+        bg.add_color_stop_rgb(1.0, 0.035, 0.025, 0.065)
+        cr.set_source(bg)
+        cr.paint()
+
+        # Subtle ambient nebula glow
+        g1 = cairo.RadialGradient(w * 0.72, h * 0.28, 10, w * 0.72, h * 0.28, max(w, h) * 0.45)
+        g1.add_color_stop_rgba(0.0, 0.0, 0.90, 1.0, 0.065)
+        g1.add_color_stop_rgba(1.0, 0.0, 0.90, 1.0, 0.0)
+        cr.set_source(g1)
+        cr.paint()
+
+        g2 = cairo.RadialGradient(w * 0.35, h * 0.78, 10, w * 0.35, h * 0.78, max(w, h) * 0.38)
+        g2.add_color_stop_rgba(0.0, 0.55, 0.36, 0.96, 0.06)
+        g2.add_color_stop_rgba(1.0, 0.55, 0.36, 0.96, 0.0)
+        cr.set_source(g2)
+        cr.paint()
+
+        # 2. Architectural Canvas Dot-Grid + major crosshairs
+        step = 32
+        cr.set_source_rgba(0.58, 0.72, 0.88, 0.14)
+        for gx in range(step, w, step):
+            for gy in range(step, h, step):
+                cr.rectangle(gx - 0.8, gy - 0.8, 1.6, 1.6)
+        cr.fill()
+
+        cr.set_source_rgba(0.0, 0.90, 1.0, 0.055)
+        cr.set_line_width(1.0)
+        for gx in range(step * 4, w, step * 4):
+            cr.move_to(gx + 0.5, 0)
+            cr.line_to(gx + 0.5, h)
+        for gy in range(step * 4, h, step * 4):
+            cr.move_to(0, gy + 0.5)
+            cr.line_to(w, gy + 0.5)
+        cr.stroke()
+
+        # Subtle watermark in top-right of canvas
+        cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11)
+        cr.set_source_rgba(0.0, 0.90, 1.0, 0.30 if self.draw_mode else 0.18)
+        label = "AITHEROS LIVING CANVAS  ·  INK MODE ACTIVE" if self.draw_mode else "AITHEROS LIVING CANVAS  ·  DOUBLE-CLICK FOR NOTE  ·  3F DOWN TO CASCADE"
+        ext = cr.text_extents(label)
+        cr.move_to(w - ext.width - 28, 56)
+        cr.show_text(label)
+
+        # 3. Render all freehand ink strokes
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        for st in self.state.get("strokes") or []:
+            pts = st.get("pts") or []
+            if len(pts) < 2:
+                continue
+            r, g, b = st.get("rgb") or [0.0, 0.9, 1.0]
+            lw = float(st.get("w") or 3.0)
+            # Soft neon underglow
+            cr.set_source_rgba(r, g, b, 0.18)
+            cr.set_line_width(lw + 5.0)
+            cr.move_to(pts[0][0], pts[0][1])
+            for px, py in pts[1:]:
+                cr.line_to(px, py)
+            cr.stroke()
+            # Crisp core stroke
+            cr.set_source_rgba(r, g, b, 0.94)
+            cr.set_line_width(lw)
+            cr.move_to(pts[0][0], pts[0][1])
+            for px, py in pts[1:]:
+                cr.line_to(px, py)
+            cr.stroke()
+
+    def _add_note(self, x: int, y: int) -> None:
+        note = {
+            "id": uuid.uuid4().hex[:8],
+            "x": max(270, min(1520, x)),
+            "y": max(52, min(880, y)),
+            "w": 270,
+            "h": 165,
+            "accent": INK_COLORS[self.ink_idx][0],
+            "title": "NOTE",
+            "text": "",
+        }
+        self.state.setdefault("notes", []).append(note)
+        self._mount_note(note)
+        self._schedule_save()
+
+    def _mount_note(self, note: Dict[str, Any]) -> None:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("sticky-card")
+        acc = note.get("accent") or "cyan"
+        if acc != "cyan":
+            card.add_css_class(acc)
+        card.set_size_request(int(note.get("w", 270)), int(note.get("h", 165)))
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr.add_css_class("sticky-hdr")
+        lbl = Gtk.Label(label=note.get("title") or "NOTE")
+        lbl.add_css_class("sticky-title")
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_hexpand(True)
+        hdr.append(lbl)
+
+        btn_del = Gtk.Button(label="✕")
+        btn_del.add_css_class("sticky-mini")
+        btn_del.connect("clicked", lambda *_: self._delete_note(note["id"]))
+        hdr.append(btn_del)
+        card.append(hdr)
+
+        # Drag header to move card freely on canvas
+        drag = Gtk.GestureDrag()
+        origin = [int(note["x"]), int(note["y"])]
+
+        def on_b(_g, _x, _y):
+            origin[0], origin[1] = int(note["x"]), int(note["y"])
+
+        def on_u(_g, ox, oy):
+            nx = max(254, min(1620, int(origin[0] + ox)))
+            ny = max(36, min(980, int(origin[1] + oy)))
+            note["x"], note["y"] = nx, ny
+            self.fixed.move(card, nx, ny)
+
+        def on_e(_g, _ox, _oy):
+            self._schedule_save()
+
+        drag.connect("drag-begin", on_b)
+        drag.connect("drag-update", on_u)
+        drag.connect("drag-end", on_e)
+        hdr.add_controller(drag)
+
+        sc = Gtk.ScrolledWindow()
+        sc.add_css_class("sticky-sc")
+        sc.set_vexpand(True)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tv = Gtk.TextView()
+        tv.add_css_class("sticky-tv")
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.set_left_margin(10)
+        tv.set_right_margin(10)
+        tv.set_top_margin(8)
+        tv.set_bottom_margin(8)
+        buf = tv.get_buffer()
+        buf.set_text(note.get("text") or "")
+        # Place cursor at end with zero selection so GTK never draws a grey highlight block on startup
+        buf.place_cursor(buf.get_end_iter())
+
+        def on_changed(b):
+            note["text"] = b.get_text(b.get_start_iter(), b.get_end_iter(), True)
+            self._schedule_save()
+
+        buf.connect("changed", on_changed)
+        sc.set_child(tv)
+        card.append(sc)
+
+        self.fixed.put(card, int(note["x"]), int(note["y"]))
+        self.note_widgets[note["id"]] = card
+
+    def _delete_note(self, nid: str) -> None:
+        w = self.note_widgets.pop(nid, None)
+        if w:
+            self.fixed.remove(w)
+        self.state["notes"] = [n for n in (self.state.get("notes") or []) if n.get("id") != nid]
+        self._schedule_save()
+
+    def _pin_latest_snip(self) -> None:
+        p = _latest_screenshot()
+        if not p:
+            return
+        pin = {
+            "id": uuid.uuid4().hex[:8],
+            "x": 980,
+            "y": 140,
+            "path": str(p),
+            "name": p.name,
+        }
+        self.state.setdefault("pins", []).append(pin)
+        self._mount_pin(pin)
+        self._schedule_save()
+
+    def _mount_pin(self, pin: Dict[str, Any]) -> None:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.add_css_class("sticky-card")
+        card.add_css_class("violet")
+        card.set_size_request(280, 210)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr.add_css_class("sticky-hdr")
+        lbl = Gtk.Label(label=f"▣ {pin.get('name', 'Snip')[:22]}")
+        lbl.add_css_class("sticky-title")
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_hexpand(True)
+        hdr.append(lbl)
+
+        b_iris = Gtk.Button(label="✦ Iris")
+        b_iris.add_css_class("sticky-mini")
+        b_iris.connect("clicked", lambda *_: _spawn(["/home/wzns/.local/bin/awnix-media-director", pin["path"]]))
+        hdr.append(b_iris)
+
+        b_del = Gtk.Button(label="✕")
+        b_del.add_css_class("sticky-mini")
+        b_del.connect("clicked", lambda *_: self._delete_pin(pin["id"]))
+        hdr.append(b_del)
+        card.append(hdr)
+
+        drag = Gtk.GestureDrag()
+        origin = [int(pin["x"]), int(pin["y"])]
+
+        def on_b(_g, _x, _y):
+            origin[0], origin[1] = int(pin["x"]), int(pin["y"])
+
+        def on_u(_g, ox, oy):
+            nx = max(254, min(1600, int(origin[0] + ox)))
+            ny = max(36, min(920, int(origin[1] + oy)))
+            pin["x"], pin["y"] = nx, ny
+            self.fixed.move(card, nx, ny)
+
+        drag.connect("drag-begin", on_b)
+        drag.connect("drag-update", on_u)
+        drag.connect("drag-end", lambda *_: self._schedule_save())
+        hdr.add_controller(drag)
+
+        pic = Gtk.Picture.new_for_filename(pin["path"])
+        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        pic.set_hexpand(True)
+        pic.set_vexpand(True)
+        pic.set_size_request(276, 174)
+        card.append(pic)
+
+        self.fixed.put(card, int(pin["x"]), int(pin["y"]))
+        self.pin_widgets[pin["id"]] = card
+
+    def _delete_pin(self, pid: str) -> None:
+        w = self.pin_widgets.pop(pid, None)
+        if w:
+            self.fixed.remove(w)
+        self.state["pins"] = [p for p in (self.state.get("pins") or []) if p.get("id") != pid]
+        self._schedule_save()
+
+
+def main() -> int:
+    app = DesktopCanvasApp()
+    return app.run(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

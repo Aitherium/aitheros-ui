@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""awnix-fairy-voice — Chatterbox-Turbo Fairy Alert Narrator & Hands-Free Voice Responder.
+
+Overhauled integration between Aither's real Chatterbox-Turbo voice (:8768), the live
+desktop fairies (awdesk :47931 /swarm/speak?agent=<spirit>), Decision Cards, and desktop alerts:
+  - Synthesizes speech natively via local CUDA Chatterbox-Turbo (`127.0.0.1:8768`, canonical
+    `chatterbox:aither` artifact) and streams `audio/wav` straight into the desktop fairy
+    (`POST http://127.0.0.1:47931/swarm/speak?agent=<spirit>`) so the fairy animates & speaks.
+  - Ordered single-queue speech worker: alerts never talk over each other and never spam mako.
+  - Automatically narrates NEW Decision Cards (once per card ID) AND real desktop/fleet alerts
+    via D-Bus `org.freedesktop.Notifications` (strictly filtering noisy micro-OSD apps).
+  - Respects PipeWire mic mute (`[MUTED]`) — reads alerts aloud while muted without recording.
+  - When mic is live and a Decision Card is open, transcribes replies locally via `awnix-stt`
+    (:10004) and submits answers to local harness (:8362/:10002) or cloud `/api/v1/decisions`.
+
+CLI:
+  awnix-fairy-voice                    # run background fairy alert & voice daemon
+  awnix-fairy-voice --read-now         # have the fairy read the top open decision card aloud
+  awnix-fairy-voice --read-card <id>   # have the fairy read a specific decision card aloud
+  awnix-fairy-voice --say "text"       # speak a line through the fairy in Chatterbox-Turbo
+  awnix-fairy-voice --self-test        # verify card matching, speech hygiene & spirit routing
+"""
+from __future__ import annotations
+
+import array
+import base64
+import json
+import math
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
+DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
+DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
+CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+HARNESS_PORTS = (8362, 10002)
+TOKEN_FILE = Path.home() / ".aither/harness_token"
+VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
+FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
+VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
+CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://api.aitherium.com/api/v1/decisions")
+AUTH_FILE = Path.home() / ".aither/auth.json"
+
+SAMPLE_RATE = 16000
+FRAME_MS = 20
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320 samples
+FRAME_BYTES = FRAME_SAMPLES * 2                 # 640 bytes (s16le)
+
+SPIRITS = ("aither", "atlas", "demiurge", "lyra", "iris", "vera", "saga", "hera")
+
+IGNORED_NOTIFY_APPS = {
+    "aither voice", "aitherlayout", "aitherosd", "aitheros", "awnix", "awnix-gestures",
+    "awnix-mmo-hotbar", "awnix-fairy-voice", "awnix-voice", "awnix-layout-mode",
+    "mako", "volume", "brightness", "screenshot", "swappy", "cliphist",
+}
+
+STOPWORDS = {
+    "the", "a", "an", "to", "for", "of", "on", "in", "it", "is", "and", "or",
+    "this", "that", "please", "hey", "fairy", "aither", "just", "go", "ahead",
+    "with", "from", "by", "at", "be", "my", "me", "i", "we", "you", "do",
+}
+
+YES_WORDS = {"yes", "yeah", "yep", "yup", "approve", "approved", "allow", "accept", "confirm", "proceed", "ok", "okay", "sure", "apply", "affirmative"}
+NO_WORDS = {"no", "nope", "nah", "deny", "denied", "reject", "decline", "refuse", "wait", "hold", "cancel", "block", "negative", "dont", "don't"}
+ORDINAL_MAP = {
+    "one": 0, "first": 0, "1": 0, "1st": 0,
+    "two": 1, "second": 1, "2": 1, "2nd": 1,
+    "three": 2, "third": 2, "3": 2, "3rd": 2,
+    "four": 3, "fourth": 3, "4": 3, "4th": 3,
+}
+
+_CLOUD_CACHE: Dict[str, Any] = {"ts": 0.0, "cards": []}
+_VOICE_ID_CACHE: Dict[str, Any] = {"ts": 0.0, "by_name": {}}
+
+
+def _read_token() -> str:
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _read_cloner_secret() -> str:
+    sec = (os.environ.get("AITHER_INTERNAL_SECRET") or "").strip()
+    if sec:
+        return sec
+    for p in (VOICE_CLONER_ENV, Path.home() / ".aither/media-hub-secrets.env"):
+        try:
+            if p.is_file():
+                for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("AITHER_INTERNAL_SECRET="):
+                        v = ln.split("=", 1)[1].strip().strip("'\"")
+                        if v:
+                            return v
+        except Exception:
+            pass
+    return ""
+
+
+HISTORY_LOG = Path.home() / ".local/state/awnix/fairy-alert-history.jsonl"
+
+
+def _log_history(kind: str, title: str, agent: str = "aither", card_id: str = "", choice: str = "") -> None:
+    try:
+        HISTORY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": int(time.time()),
+            "kind": kind,
+            "agent": agent,
+            "id": card_id,
+            "title": str(title or "")[:160],
+            "choice": choice,
+        }
+        with HISTORY_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
+
+
+def _read_cloud_token() -> str:
+    try:
+        if AUTH_FILE.exists():
+            d = json.loads(AUTH_FILE.read_text(encoding="utf-8", errors="replace"))
+            for k in ("access_token", "token", "bearer"):
+                v = str(d.get(k) or "").strip()
+                if v:
+                    return v
+            profs = d.get("profiles") or {}
+            for pname in ("api.aitherium.com", str(d.get("active_profile") or ""), "local"):
+                pv = profs.get(pname) or {}
+                if isinstance(pv, dict):
+                    v = str(pv.get("access_token") or "").strip()
+                    if v:
+                        return v
+    except Exception:
+        pass
+    return ""
+
+
+def _alerts_enabled() -> bool:
+    try:
+        if FAIRY_CFG_FILE.is_file():
+            d = json.loads(FAIRY_CFG_FILE.read_text(encoding="utf-8"))
+            return bool(d.get("enabled", True))
+    except Exception:
+        pass
+    return True
+
+
+def _is_mic_muted() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        return "[MUTED]" in out
+    except Exception:
+        return False
+
+
+def _osd(title: str, body: str) -> None:
+    try:
+        subprocess.Popen(
+            [
+                "notify-send", "-a", "awnix-fairy-voice", "-t", "2000",
+                "-h", "string:x-canonical-private-synchronous:fairy-voice",
+                title, body,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def clean_for_speech(text: str, max_chars: int = 210) -> str:
+    """Turn raw card/alert text into crisp, natural spoken English for Chatterbox-Turbo."""
+    s = str(text or "")
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"(?:/[A-Za-z0-9._-]+){2,}", " ", s)
+    s = re.sub(r"\b[0-9a-f]{8,}\b", " ", s, flags=re.I)
+    s = re.sub(r"[`*_#>~\[\]{}|]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Canonical Chatterbox-Turbo pronunciation rules
+    s = re.sub(r"\bAitherium\b", "Eigh-therium", s, flags=re.I)
+    s = re.sub(r"\bClaude\b", "Clawd", s, flags=re.I)
+    s = re.sub(r"\bawnix\b", "aw-nix", s, flags=re.I)
+    if len(s) > max_chars:
+        cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        s = cut + "."
+    return s
+
+
+def infer_spirit(source: str, text: str = "") -> str:
+    hay = f"{source} {text}".lower()
+    for sp in SPIRITS:
+        if sp != "aither" and re.search(rf"\b{sp}\b", hay):
+            return sp
+    return "aither"
+
+
+def _resolve_cloner_voice_id(agent: str = "aither") -> str:
+    now = time.time()
+    by_name: Dict[str, str] = _VOICE_ID_CACHE.get("by_name") or {}
+    if not by_name or (now - float(_VOICE_ID_CACHE.get("ts") or 0)) > 180.0:
+        sec = _read_cloner_secret()
+        hdrs = {"X-Internal-Key": sec} if sec else {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{CLONER_URL}/v1/voices", headers=hdrs), timeout=2.5) as r:
+                raw = json.loads(r.read().decode("utf-8"))
+                vlist = raw.get("voices", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                by_name = {
+                    str(v.get("name", "")).lower(): str(v.get("voice_id") or v.get("id") or v.get("name"))
+                    for v in vlist if isinstance(v, dict)
+                }
+                if by_name:
+                    _VOICE_ID_CACHE["by_name"] = by_name
+                    _VOICE_ID_CACHE["ts"] = now
+        except Exception:
+            pass
+    al = agent.lower()
+    if al in by_name:
+        return by_name[al]
+    if "aither" in by_name:
+        return by_name["aither"]
+    return "local:73b68f1ac386c19c"
+
+
+def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
+    """Synthesize real Chatterbox-Turbo WAV directly from local CUDA VoiceCloner (:8768)."""
+    sec = _read_cloner_secret()
+    hdrs = {"Content-Type": "application/json"}
+    if sec:
+        hdrs["X-Internal-Key"] = sec
+    voice_id = _resolve_cloner_voice_id(agent)
+    payload = json.dumps({
+        "text": text,
+        "voice": voice_id,
+        "backend": "local",
+        "format": "wav",
+        "language": "en",
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{CLONER_URL}/v1/speech/synthesize", data=payload, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60.0) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read()
+        if "audio/" in ctype and raw[:4] == b"RIFF":
+            return raw
+        d = json.loads(raw.decode("utf-8"))
+        b64 = d.get("audio_b64") or d.get("audio_base64") or d.get("audio") or ""
+        if b64:
+            wav = base64.b64decode(b64)
+            if wav[:4] == b"RIFF":
+                return wav
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] chatterbox :8768 synth error: {exc}", flush=True)
+    return None
+
+
+def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
+    """Stream WAV straight into the desktop fairy body (/swarm/speak) for live lip-sync; fallback to pw-play."""
+    tok = _read_token()
+    if tok:
+        try:
+            req = urllib.request.Request(
+                f"{DESK_BASE}/swarm/speak?agent={agent}",
+                data=wav,
+                headers={
+                    "Content-Type": "audio/wav",
+                    "Authorization": f"Bearer {tok}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20.0) as r:
+                if 200 <= r.status < 300:
+                    return True
+        except Exception as exc:
+            print(f"[awnix-fairy-voice] fairy /swarm/speak fallback to pw-play: {exc}", flush=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tmp = tf.name
+            tf.write(wav)
+        res = subprocess.run(["pw-play", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        return res.returncode == 0
+    except Exception:
+        return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", card_id: str = "") -> bool:
+    spoken_text = clean_for_speech(text)
+    if not spoken_text:
+        return False
+    _log_history(log_kind, spoken_text, agent=agent, card_id=card_id)
+    wav = _synthesize_chatterbox(spoken_text, agent=agent)
+    if wav:
+        return _play_via_fairy_or_local(wav, agent=agent)
+    # Last resort: awnix-voice CLI (which no longer spams mako)
+    vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
+    try:
+        subprocess.run(
+            [vb, "say", "--voice", f"chatterbox:{agent}", spoken_text],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _format_card_announcement(card: Dict[str, Any], include_options: bool = True) -> str:
+    title = clean_for_speech(str(card.get("title") or card.get("summary") or "Decision waiting"), max_chars=125)
+    opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and o.get("label")]
+    if include_options and opts:
+        short_opts = [clean_for_speech(str(o.get("label") or o.get("key") or ""), max_chars=48) for o in opts[:2]]
+        opt_phrase = f" Say {short_opts[0]}, or {short_opts[1]}." if len(short_opts) >= 2 else f" Option one: {short_opts[0]}."
+    else:
+        opt_phrase = ""
+    return f"Heads up David — {title}.{opt_phrase}"
+
+
+def _fetch_cloud_cards() -> List[Dict[str, Any]]:
+    now = time.time()
+    if now - float(_CLOUD_CACHE.get("ts") or 0) < 12.0:
+        return list(_CLOUD_CACHE["cards"])
+    tok = _read_cloud_token()
+    if not tok:
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        req = urllib.request.Request(
+            f"{CLOUD_DECISIONS_URL}?status=open&limit=20",
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+            items = d.get("decisions") if isinstance(d, dict) else (d if isinstance(d, list) else [])
+            for c in (items or []):
+                if (
+                    isinstance(c, dict)
+                    and str(c.get("status") or "open") == "open"
+                    and str(c.get("kind") or "").lower() != "credential"
+                ):
+                    out.append(c)
+    except Exception:
+        pass
+    _CLOUD_CACHE["ts"] = now
+    _CLOUD_CACHE["cards"] = out
+    return list(out)
+
+
+def _fetch_open_cards() -> List[Dict[str, Any]]:
+    cards: List[Dict[str, Any]] = []
+    try:
+        with urllib.request.urlopen(DESK_DECISIONS_URL, timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+            for c in (d.get("decisions") or []):
+                if isinstance(c, dict) and str(c.get("kind") or "").lower() != "credential":
+                    cards.append(c)
+    except Exception:
+        pass
+    if cards:
+        return cards
+    tok = _read_token()
+    if tok:
+        for port in HARNESS_PORTS:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/decisions",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                with urllib.request.urlopen(req, timeout=1.5) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="replace"))
+                    for c in (d.get("decisions") or []):
+                        if (
+                            isinstance(c, dict)
+                            and c.get("status", "open") == "open"
+                            and str(c.get("kind") or "").lower() != "credential"
+                        ):
+                            cards.append(c)
+                    if cards:
+                        return cards
+            except Exception:
+                pass
+    return _fetch_cloud_cards()
+
+
+def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
+    tok = _read_token()
+    body = json.dumps({
+        "choice": choice_key,
+        "note": f"answered hands-free by voice: {transcript}",
+    }).encode("utf-8")
+    if tok:
+        for port in HARNESS_PORTS:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/decisions/{card_id}/answer",
+                    data=body,
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.5) as r:
+                    if 200 <= r.status < 300:
+                        return True
+            except Exception:
+                continue
+    ctok = _read_cloud_token()
+    if ctok:
+        try:
+            req = urllib.request.Request(
+                f"{CLOUD_DECISIONS_URL}/{card_id}/answer",
+                data=body,
+                headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=6.0) as r:
+                if 200 <= r.status < 300:
+                    _CLOUD_CACHE["ts"] = 0.0
+                    return True
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(
+            ["adk", "decide", "answer", str(card_id), str(choice_key)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25, check=False,
+        )
+        if res.returncode == 0:
+            _CLOUD_CACHE["ts"] = 0.0
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _tokens(s: str) -> List[str]:
+    return [w for w in re.findall(r"[a-z0-9']+", s.lower()) if w]
+
+
+def match_voice_to_card(transcript: str, card: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+    low = transcript.strip().lower()
+    toks = _tokens(low)
+    if not toks:
+        return "none", None
+    if any(p in low for p in ("stop listening", "pause listening", "be quiet", "mute fairy")):
+        return "pause", None
+    if any(p in low for p in ("read it", "read that", "read the card", "what does it say", "repeat")):
+        return "read", None
+    if any(p in low for p in ("skip", "next card", "later", "pass")):
+        return "skip", None
+
+    opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and o.get("key")]
+    if not opts:
+        return "none", None
+
+    m = re.search(r"\b(?:option|choice|number|pick|choose|select)?\s*(one|two|three|four|first|second|third|fourth|1st|2nd|3rd|4th|[1-4])\b", low)
+    if m and (len(toks) <= 4 or any(w in toks for w in ("option", "choice", "number", "first", "second", "third", "fourth", "pick", "choose", "select"))):
+        idx = ORDINAL_MAP.get(m.group(1))
+        if idx is not None and 0 <= idx < len(opts):
+            return "answer", opts[idx]
+
+    tok_set = set(toks)
+    for o in opts:
+        k = str(o.get("key") or "").lower()
+        if k in tok_set:
+            return "answer", o
+
+    has_yes = bool(tok_set & YES_WORDS)
+    has_no = bool(tok_set & NO_WORDS)
+    if has_yes and not has_no:
+        for o in opts:
+            hay = (str(o.get("key") or "") + " " + str(o.get("label") or "")).lower()
+            if any(w in hay for w in ("allow", "approve", "yes", "accept", "apply", "confirm", "proceed", "patch")):
+                return "answer", o
+    if has_no and not has_yes:
+        for o in opts:
+            hay = (str(o.get("key") or "") + " " + str(o.get("label") or "")).lower()
+            if any(w in hay for w in ("deny", "reject", "no", "wait", "hold", "cancel", "decline")):
+                return "answer", o
+
+    spoken_content = {w for w in toks if w not in STOPWORDS and len(w) >= 3}
+    if spoken_content:
+        best_opt = None
+        best_score = 0
+        second_score = 0
+        for o in opts:
+            opt_words = {w for w in _tokens(str(o.get("label") or "") + " " + str(o.get("key") or "")) if w not in STOPWORDS and len(w) >= 3}
+            score = len(spoken_content & opt_words)
+            if score > best_score:
+                second_score = best_score
+                best_score = score
+                best_opt = o
+            elif score > second_score:
+                second_score = score
+        if best_opt is not None and best_score >= 1 and best_score > second_score:
+            return "answer", best_opt
+
+    return "none", None
+
+
+def _frame_rms(pcm: bytes) -> float:
+    arr = array.array("h")
+    arr.frombytes(pcm)
+    if not arr:
+        return 0.0
+    s = sum(x * x for x in arr)
+    return math.sqrt(s / len(arr))
+
+
+def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tmp = tf.name
+        with wave.open(tmp, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(b"".join(pcm_frames))
+        out = subprocess.check_output(
+            ["curl", "-sS", "-m", "15", "-X", "POST", STT_URL, "-F", f"file=@{tmp}", "-F", "model=whisper-1"],
+            text=True, stderr=subprocess.DEVNULL, timeout=16,
+        )
+        return str(json.loads(out or "{}").get("text") or "").strip()
+    except Exception:
+        return ""
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
+    if _is_mic_muted():
+        time.sleep(1.5)
+        return None
+    proc = subprocess.Popen(
+        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    try:
+        t0 = time.monotonic()
+        calib: List[float] = []
+        pre_buf: List[bytes] = []
+        speech_frames: List[bytes] = []
+        speaking = False
+        hot_streak = 0
+        silent_frames = 0
+        thresh = 520.0
+        while (time.monotonic() - t0) < max_wait_s:
+            if _is_mic_muted():
+                return None
+            chunk = proc.stdout.read(FRAME_BYTES)
+            if not chunk or len(chunk) < FRAME_BYTES:
+                break
+            rms = _frame_rms(chunk)
+            if len(calib) < 15:
+                calib.append(rms)
+                pre_buf.append(chunk)
+                if len(calib) == 15:
+                    floor = sorted(calib)[len(calib) // 2]
+                    thresh = max(460.0, min(2600.0, floor * 2.8 + 180.0))
+                continue
+            if not speaking:
+                pre_buf.append(chunk)
+                if len(pre_buf) > 12:
+                    pre_buf.pop(0)
+                if rms >= thresh:
+                    hot_streak += 1
+                    if hot_streak >= 3:
+                        speaking = True
+                        speech_frames = list(pre_buf)
+                        silent_frames = 0
+                else:
+                    hot_streak = 0
+            else:
+                speech_frames.append(chunk)
+                if rms < thresh * 0.72:
+                    silent_frames += 1
+                else:
+                    silent_frames = 0
+                if silent_frames >= 42 or len(speech_frames) >= 350:
+                    break
+        if speaking and len(speech_frames) >= 18:
+            return _transcribe_pcm(speech_frames)
+        return None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            proc.kill()
+
+
+def _dbus_alert_watcher(speech_q: "queue.Queue[Tuple[str, str]]", stop: Dict[str, bool]) -> None:
+    """Watch real desktop/fleet notifications via D-Bus and queue concise fairy readouts (ignoring micro-OSD spam)."""
+    recent: Dict[str, float] = {}
+    while not stop["flag"]:
+        try:
+            proc = subprocess.Popen(
+                ["dbus-monitor", "--session", "interface='org.freedesktop.Notifications',member='Notify'"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            assert proc.stdout is not None
+            strings: List[str] = []
+            in_call = False
+            for raw_ln in proc.stdout:
+                if stop["flag"]:
+                    break
+                ln = raw_ln.strip()
+                if "member=Notify" in ln:
+                    in_call = True
+                    strings = []
+                    continue
+                if not in_call:
+                    continue
+                if ln.startswith('string "'):
+                    val = ln[len('string "'):-1] if ln.endswith('"') else ln[len('string "'):]
+                    strings.append(val)
+                    # Notify signature: (app_name[0], replaces_id, app_icon[1], summary[2], body[3], ...)
+                    if len(strings) >= 4:
+                        in_call = False
+                        app_name, _icon, summary, body = strings[0], strings[1], strings[2], strings[3]
+                        low_app = app_name.strip().lower()
+                        low_sum = summary.strip().lower()
+                        if low_app in IGNORED_NOTIFY_APPS or low_sum in IGNORED_NOTIFY_APPS:
+                            continue
+                        if any(k in low_sum for k in ("aither voice", "mode:", "docked", "shelved", "brought up", "opened", "pinned", "⤢", "volume", "brightness")):
+                            continue
+                        if not _alerts_enabled():
+                            continue
+                        sig_key = f"{low_app}:{low_sum[:40]}"
+                        now = time.monotonic()
+                        if (now - recent.get(sig_key, 0.0)) < 45.0:
+                            continue
+                        recent[sig_key] = now
+                        agent = infer_spirit(app_name, f"{summary} {body}")
+                        spoken = clean_for_speech(f"{summary}. {body}" if body else summary, max_chars=170)
+                        if spoken and len(spoken) >= 8:
+                            print(f"[awnix-fairy-voice] alert queued ({agent}): {spoken}", flush=True)
+                            try:
+                                speech_q.put_nowait((agent, spoken))
+                            except queue.Full:
+                                pass
+            proc.terminate()
+        except Exception:
+            time.sleep(3.0)
+
+
+def _self_test() -> int:
+    sample_card = {
+        "id": "d-test",
+        "title": "Apply the 13-line patch and restart aitheros-microscheduler?",
+        "options": [
+            {"key": "patch", "label": "yes, patch C: and restart the scheduler"},
+            {"key": "hold", "label": "no, wait for whoever owns the uncommitted dwell edit"},
+        ],
+    }
+    cases = [
+        ("yes patch it", "answer", "patch"),
+        ("no wait", "answer", "hold"),
+        ("option 1", "answer", "patch"),
+        ("option 2", "answer", "hold"),
+        ("restart the scheduler", "answer", "patch"),
+        ("uncommitted dwell edit", "answer", "hold"),
+        ("read it to me", "read", None),
+        ("skip", "skip", None),
+    ]
+    for phrase, exp_act, exp_key in cases:
+        act, opt = match_voice_to_card(phrase, sample_card)
+        got_key = opt["key"] if opt else None
+        assert act == exp_act and got_key == exp_key, f"FAIL {phrase!r}: got ({act}, {got_key}) want ({exp_act}, {exp_key})"
+    assert "Eigh-therium" in clean_for_speech("Aitherium https://example.com /app/foo/bar")
+    assert "https" not in clean_for_speech("Alert https://example.com/abc")
+    assert infer_spirit("Hera News", "Breaking alert") == "hera"
+    assert infer_spirit("Atlas Ops", "Node online") == "atlas"
+    assert infer_spirit("Discord", "General alert") == "aither"
+    print("awnix-fairy-voice --self-test: PASS (8/8 voice-to-fairy + speech hygiene + spirit routing verified)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if "--self-test" in argv:
+        return _self_test()
+
+    if "--say" in argv:
+        idx = argv.index("--say")
+        text = " ".join(argv[idx + 1:]).strip()
+        agent = "aither"
+        if "--agent" in argv:
+            ai = argv.index("--agent")
+            if ai + 1 < len(argv):
+                agent = argv[ai + 1].strip().lower()
+                text = " ".join(a for i, a in enumerate(argv[1:], 1) if i not in (idx, ai, ai + 1)).strip()
+        return 0 if speak_as_fairy(text, agent=agent) else 1
+
+    if "--read-now" in argv:
+        cards = _fetch_open_cards()
+        if not cards:
+            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither")
+            return 0
+        top = cards[0]
+        extra = f" Plus {len(cards) - 1} more waiting." if len(cards) > 1 else ""
+        speak_as_fairy(_format_card_announcement(top) + extra, agent=infer_spirit("", str(top.get("title") or "")))
+        return 0
+
+    if "--read-card" in argv:
+        idx = argv.index("--read-card")
+        wanted = argv[idx + 1] if idx + 1 < len(argv) else ""
+        cards = _fetch_open_cards()
+        card = next((c for c in cards if str(c.get("id") or "") == wanted), cards[0] if cards else None)
+        if card:
+            speak_as_fairy(_format_card_announcement(card), agent=infer_spirit("", str(card.get("title") or "")))
+        return 0
+
+    stop = {"flag": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("flag", True))
+    signal.signal(signal.SIGINT, lambda *_: stop.__setitem__("flag", True))
+
+    speech_q: "queue.Queue[Tuple[str, str]]" = queue.Queue(maxsize=8)
+
+    def _speech_worker() -> None:
+        while not stop["flag"]:
+            try:
+                agent, line = speech_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                speak_as_fairy(line, agent=agent)
+            except Exception as exc:
+                print(f"[awnix-fairy-voice] speech worker error: {exc}", flush=True)
+            finally:
+                speech_q.task_done()
+
+    threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
+    threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
+
+    # Seed already-open backlog so startup never blurts 10 old alerts at once; announce every NEW card cleanly!
+    announced_ids = {str(c.get("id") or "") for c in _fetch_open_cards() if c.get("id")}
+    print(f"[awnix-fairy-voice] ready (Chatterbox-Turbo + fairy /swarm/speak + D-Bus alerts; seeded {len(announced_ids)} existing cards)", flush=True)
+
+    paused_until = 0.0
+    skipped_ids: Dict[str, float] = {}
+
+    while not stop["flag"]:
+        now = time.monotonic()
+        if now < paused_until:
+            time.sleep(1.5)
+            continue
+
+        skipped_ids = {k: v for k, v in skipped_ids.items() if v > now}
+        cards = [c for c in _fetch_open_cards() if str(c.get("id") or "") not in skipped_ids]
+
+        # Announce any brand-new Decision Card once via the fairy's Chatterbox-Turbo voice!
+        if _alerts_enabled():
+            for c in cards:
+                cid = str(c.get("id") or "")
+                if cid and cid not in announced_ids:
+                    announced_ids.add(cid)
+                    ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
+                    try:
+                        speech_q.put_nowait((ag, _format_card_announcement(c)))
+                    except queue.Full:
+                        pass
+
+        if not cards or _is_mic_muted():
+            time.sleep(1.8)
+            continue
+
+        top = cards[0]
+        cid = str(top.get("id") or "")
+        txt = _listen_one_utterance(max_wait_s=10.0)
+        if not txt:
+            continue
+        print(f"[awnix-fairy-voice] heard: {txt!r}", flush=True)
+        act, opt = match_voice_to_card(txt, top)
+        if act == "pause":
+            paused_until = time.monotonic() + 60.0
+            _osd("🔇 Fairy Voice Paused", "Paused listening for 60s")
+            continue
+        if act == "skip":
+            skipped_ids[cid] = time.monotonic() + 300.0
+            continue
+        if act == "read":
+            try:
+                speech_q.put_nowait(("aither", _format_card_announcement(top)))
+            except queue.Full:
+                pass
+            continue
+        if act == "answer" and opt:
+            ok = _submit_answer(cid, str(opt["key"]), txt)
+            if ok:
+                lbl = clean_for_speech(str(opt.get("label") or opt["key"]), max_chars=70)
+                try:
+                    speech_q.put_nowait(("aither", f"Got it — {lbl}."))
+                except queue.Full:
+                    pass
+                time.sleep(1.0)
+            else:
+                time.sleep(2.0)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -50,10 +50,10 @@ SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
-MIDDLE_X = 250
-MIDDLE_W = 1182  # spans x=250..1432 — cleanly covers clipped pills between Rocket (227) and node-online (1450)
+MIDDLE_X = 224
+MIDDLE_W = 1256  # spans x=224..1480 — cleanly covers ALL middle pills between Rocket (204) and node-online (1498)
 POD_W = 118
-SLOTS_X0 = MIDDLE_X + POD_W + 10  # ~378..1426
+SLOTS_X0 = MIDDLE_X + POD_W + 10  # ~352..1474
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
@@ -119,23 +119,23 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
 }
 
-# Real AitherVeil taskbar action bridges (pixel-measured from live 2560x74 grim capture at 1.333x DPI).
-# Left clusters:  Ai=16..38 | Chat=79..95 | Heart=123..140 | Layers=166..183 | Rocket=211..227
-# Right clusters: node=1450..1551 | Mic=1579..1588 | Audio=1613..1625 | Bell=1650..1661 | DAVID=1688..1738 | Chat=1764..1813 | Clock=1838..1898 (native pass-through!)
+# Real AitherVeil taskbar action bridges (live pixel-measured on eDP-1 2560x1600@1.33 -> 1920x56).
+# Left clusters:  Ai=18..32 | Chat=72..86 | Heart=111..125 | Layers=150..164 | Rocket=190..204
+# Right clusters: node=1498..1587 | Mic=1614..1621 | Audio=1645..1655 | Bell=1677..1686 | DAVID=1711..1755 | Chat=1780..1822 | Clock=1846..1900 (pass-through!)
 TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
     # Left icons
-    (8, 40, "Aither Command Center · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
-    (68, 38, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (112, 38, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
-    (156, 38, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-mission-control"),
-    (200, 38, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
-    # Right tray (Clock 1830..1920 intentionally left pass-through so native AitherVeil Calendar opens!)
-    (1442, 118, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1568, 32, "Toggle Mic Mute (Super+Shift+M) · Right-click: Voice Talk", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "/home/wzns/.local/bin/awnix-voice toggle"),
-    (1604, 32, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (1640, 32, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
-    (1680, 68, "Toggle User & Agent Rail (David) · Right-click: awconnect Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
-    (1756, 68, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (10, 36, "Aither Command Center · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
+    (64, 32, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (103, 32, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
+    (142, 32, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-mission-control"),
+    (182, 32, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
+    # Right tray (Clock 1840..1920 intentionally left outside input region so native AitherVeil Calendar opens!)
+    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1602, 30, "Toggle Mic Mute (Super+Shift+M) · Right-click: Voice Talk", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "/home/wzns/.local/bin/awnix-voice toggle"),
+    (1635, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+    (1667, 30, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
+    (1703, 62, "Toggle User & Agent Rail (David) · Right-click: awconnect Rail", "/home/wzns/.local/bin/awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1772, 58, "AitherChat · Right-click: awconnect Sidebar", "/home/wzns/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
 ]
 
 CSS = b"""
@@ -593,6 +593,8 @@ def _run_daemon() -> int:
     state: Dict[str, Any] = {
         "layer": 1,  # 1..6 across ALL scrollable levels
         "selected": 0,
+        "hovered_idx": -1,
+        "hover_ts": 0.0,
         "docked": [],
         "live_clients": [],
         "taskbar_open": False,
@@ -901,6 +903,8 @@ def _run_daemon() -> int:
                     b.set_tooltip_text(f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}\n{it.get('cmd', '')}\nRight-click to pin active app here")
 
         def _hover_select(idx: int) -> None:
+            state["hovered_idx"] = idx
+            state["hover_ts"] = time.monotonic()
             if state["selected"] != idx:
                 state["selected"] = idx
                 _render()
@@ -1103,15 +1107,41 @@ def _run_daemon() -> int:
             return True
 
         def _summon_hovered_or_selected(cx: Optional[int] = None) -> Dict[str, Any]:
-            if cx is not None and SLOTS_X0 <= cx <= (MIDDLE_X + MIDDLE_W):
-                slot_idx = max(0, min(9, int((cx - SLOTS_X0) * 10 / max(1, (MIDDLE_X + MIDDLE_W - SLOTS_X0)))))
-                state["selected"] = slot_idx
+            picked: Optional[int] = None
+            # 1) Exact GTK widget bounds check against real cursor X
+            if cx is not None:
+                for i, sw in enumerate(slot_widgets):
+                    try:
+                        ok, rect = sw["btn"].compute_bounds(fixed)
+                        if ok and rect.origin.x - 4 <= cx <= rect.origin.x + rect.size.width + 4:
+                            picked = i
+                            break
+                    except Exception:
+                        pass
+            # 2) Recent pointer hover fallback (within 4s)
+            if picked is None and state.get("hovered_idx", -1) >= 0 and (time.monotonic() - float(state.get("hover_ts") or 0.0)) <= 4.0:
+                picked = int(state["hovered_idx"])
+            # 3) Fallback: proportional inside slots_box
+            if picked is None and cx is not None and MIDDLE_X <= cx <= (MIDDLE_X + MIDDLE_W):
+                try:
+                    ok, srect = slots_box.compute_bounds(fixed)
+                    sx0 = float(srect.origin.x) if ok else float(SLOTS_X0)
+                    sw0 = float(srect.size.width) if ok and srect.size.width > 100 else float(MIDDLE_X + MIDDLE_W - SLOTS_X0)
+                except Exception:
+                    sx0, sw0 = float(SLOTS_X0), float(MIDDLE_X + MIDDLE_W - SLOTS_X0)
+                if cx >= sx0 - 12:
+                    picked = max(0, min(9, int((cx - sx0) * 10 / max(1.0, sw0))))
+            if picked is not None:
+                state["selected"] = picked
             idx = state["selected"]
             _flash_slot(idx)
             meta = LEVEL_META[state["layer"] - 1]
             if meta["kind"] == "dock":
                 entries = _get_dock_page(state["layer"])
                 ent = entries[idx]
+                if ent and ent.get("kind") == "workspace":
+                    _hyprctl("dispatch", "workspace", str(ent["ws"]))
+                    return {"ok": True, "workspace": ent["ws"], "slot": idx + 1}
                 if ent and ent.get("address"):
                     addr = ent["address"]
                     active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
@@ -1123,11 +1153,13 @@ def _run_daemon() -> int:
                     _hyprctl("--batch", ";".join(cmds))
                     _refresh_clients()
                     lbl = _short_label(ent["class"], ent["title"])
-                    _osd("⬆ Sent Up to Desktop", f"{lbl} → Desktop {active_ws}")
+                    _osd("⬆ Brought Up", f"{lbl} → Desktop {active_ws}")
                     return {"ok": True, "summoned": lbl, "slot": idx + 1, "ws": active_ws}
                 return {"ok": False, "error": "empty slot", "slot": idx + 1}
             _activate_slot(idx)
-            return {"ok": True, "activated": idx + 1}
+            lbl = cfg[meta["key"]][idx].get("label", f"F{idx + 1}")
+            _osd("⬆ Opened", f"{lbl} ({meta['code']})")
+            return {"ok": True, "activated": idx + 1, "label": lbl}
 
         def _handle_ipc_cmd(cmd: Dict[str, Any]) -> Dict[str, Any]:
             act = str(cmd.get("action") or "")
