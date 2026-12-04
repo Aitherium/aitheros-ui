@@ -1107,47 +1107,43 @@ def _run_left_rail() -> int:
         grip.set_size_request(6, -1)
         grip.set_cursor(Gdk.Cursor.new_from_name("ew-resize", None))
 
-        st["slide_cur"] = 0.0
-        st["slide_tgt"] = 0.0
+        # Smooth GPU-composited slide via Gtk.Revealer (ZERO negative-margin configure storms,
+        # ZERO Hyprland surface stretching/smearing — fixed child width glides cleanly!).
+        rev = Gtk.Revealer()
+        rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_RIGHT)
+        rev.set_transition_duration(150)
+        rev.set_reveal_child(True)
+        rev.set_vexpand(True)
+        rev.set_hexpand(False)
+        rev_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        rev.set_child(rev_box)
+
         st["anim_id"] = 0
         strip.set_visible(False)
 
-        def _slide_tick() -> bool:
-            cur = st["slide_cur"]
-            tgt = st["slide_tgt"]
-            diff = tgt - cur
-            if abs(diff) < 1.5:
-                st["slide_cur"] = tgt
+        def _finish_collapse() -> bool:
+            st["anim_id"] = 0
+            if not st["expanded"]:
+                rev.set_visible(False)
+                strip.set_visible(True)
+                win.set_size_request(EDGE_STRIP_W, -1)
+                win.set_default_size(EDGE_STRIP_W, 900)
                 if ls is not None and ls.is_supported():
-                    if not st["expanded"]:
-                        # Collapse cleanly to ONLY the 8px edge strip — impossible to leak over windows!
-                        root.set_visible(False)
-                        grip.set_visible(False)
-                        strip.set_visible(True)
-                        win.set_size_request(EDGE_STRIP_W, -1)
-                        win.set_default_size(EDGE_STRIP_W, 900)
-                        ls.set_margin(win, ls.Edge.LEFT, 0)
-                        st["slide_cur"] = 0.0
-                    else:
-                        ls.set_margin(win, ls.Edge.LEFT, int(round(tgt)))
-                st["anim_id"] = 0
-                return False
-            # Smooth exponential ease-out (~60fps butter GPU slide)
-            st["slide_cur"] = cur + diff * 0.32
-            if ls is not None and ls.is_supported():
-                ls.set_margin(win, ls.Edge.LEFT, int(round(st["slide_cur"])))
-            return True
-
-        def _animate_slide(target_margin: float):
-            st["slide_tgt"] = float(target_margin)
-            if not st["anim_id"]:
-                st["anim_id"] = GLib.timeout_add(16, _slide_tick)
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
+            return False
 
         def _apply_geometry():
             w = max(180, min(360, int(st["width"])))
+            if st["anim_id"]:
+                try:
+                    GLib.source_remove(st["anim_id"])
+                except Exception:
+                    pass
+                st["anim_id"] = 0
             if st["expanded"]:
-                was_collapsed = not root.get_visible()
+                was_collapsed = not rev.get_visible()
                 if ls is not None and ls.is_supported():
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
                     if st["pinned"]:
                         ls.set_layer(win, ls.Layer.TOP)
                         ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
@@ -1156,35 +1152,31 @@ def _run_left_rail() -> int:
                         ls.set_layer(win, ls.Layer.OVERLAY)
                         ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
                         ls.set_exclusive_zone(win, EDGE_STRIP_W)
-                    if was_collapsed:
-                        # Start tucked off-screen so expanding ALWAYS plays the smooth 60fps slide-in!
-                        st["slide_cur"] = float(-(w - EDGE_STRIP_W))
-                        ls.set_margin(win, ls.Edge.LEFT, int(round(st["slide_cur"])))
                 strip.set_visible(False)
                 root.set_visible(True)
                 grip.set_visible(True)
                 root.set_size_request(max(174, w - 6), -1)
                 win.set_size_request(w, -1)
                 win.set_default_size(w, 900)
-                if ls is not None and ls.is_supported():
-                    _animate_slide(0.0)
+                if was_collapsed:
+                    rev.set_reveal_child(False)
+                    rev.set_visible(True)
+                    GLib.idle_add(lambda: (rev.set_reveal_child(True), False)[1])
+                else:
+                    rev.set_visible(True)
+                    rev.set_reveal_child(True)
             else:
-                # Immediately drop keyboard focus & smoothly slide out into the 8px glowing strip (ZERO overhang!)
+                # Immediately drop keyboard focus & glide shut cleanly via Gtk.Revealer (no stretch!)
                 if ls is not None and ls.is_supported():
+                    ls.set_margin(win, ls.Edge.LEFT, 0)
                     ls.set_layer(win, ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
                     ls.set_exclusive_zone(win, EDGE_STRIP_W)
-                    actual_w = max(w, win.get_width() or w)
-                    if root.get_visible():
-                        _animate_slide(-(actual_w - EDGE_STRIP_W))
-                    else:
-                        root.set_visible(False)
-                        grip.set_visible(False)
-                        strip.set_visible(True)
-                        win.set_size_request(EDGE_STRIP_W, -1)
-                        win.set_default_size(EDGE_STRIP_W, 900)
-                        ls.set_margin(win, ls.Edge.LEFT, 0)
-                        st["slide_cur"] = 0.0
+                if rev.get_visible():
+                    rev.set_reveal_child(False)
+                    st["anim_id"] = GLib.timeout_add(165, _finish_collapse)
+                else:
+                    _finish_collapse()
             if st["pinned"]:
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_tooltip_text("Pinned (click to enable Auto-Hide tray)")
@@ -1776,7 +1768,7 @@ def _run_left_rail() -> int:
                 today_list_box.append(hlbl)
                 hist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 for h in history[:3]:
-                    ht = str(h.get("title") or "").strip()[:96]
+                    ht = str(h.get("title") or "").strip()[:240]
                     icon = "✓" if h.get("kind") == "answered" else "✦"
                     hb = Gtk.Button()
                     hb.add_css_class("nav-btn")
@@ -1908,9 +1900,10 @@ def _run_left_rail() -> int:
         grid.attach(b_desk, 1, 1, 1, 1)
         root.append(grid)
 
+        rev_box.append(root)
+        rev_box.append(grip)
         outer.append(strip)
-        outer.append(root)
-        outer.append(grip)
+        outer.append(rev)
 
         def _refresh_tiles() -> bool:
             def _bg():
@@ -2110,7 +2103,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
 
         WIDTH_STEPS = [416, 480, 560]
         st = {
-            "pinned": bool(start_open),
+            "pinned": False,
             "visible": bool(start_open),
             "width_idx": 0,
             "width": DEFAULT_RIGHT_W,
@@ -2213,10 +2206,11 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         edge_win.set_visible(False)
 
         eclick = Gtk.GestureClick.new()
-        eclick.connect("pressed", lambda *_: (st.__setitem__("visible", True), st.__setitem__("pinned", True), _sync_handle()))
+        eclick.connect("pressed", lambda *_: (st.__setitem__("visible", True), st.__setitem__("pinned", False), st.__setitem__("entered_once", False), st.__setitem__("opened_at", time.monotonic()), _sync_handle()))
         edge_strip.add_controller(eclick)
 
-        # Auto-hide cursor watchdog when unpinned — NEVER snaps shut right after opening from Radial/hotkey!
+        # Auto-hide cursor watchdog when unpinned — stays open while you move into it, then
+        # cleanly auto-hides ~450ms after your pointer leaves! Click 📌 only if you want it locked.
         def _watch_autohide() -> bool:
             if st["pinned"] or not st["visible"]:
                 st["outside_ticks"] = 0
@@ -2226,13 +2220,13 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 if "," in pos:
                     cx = int(pos.split(",")[0].strip())
                     _, mw, _ = _get_monitor_logical()
-                    inside = cx >= (mw - st["width"] - 20)
+                    inside = cx >= (mw - st["width"] - 24)
                     if inside:
                         st["entered_once"] = True
                         st["outside_ticks"] = 0
-                    elif st.get("entered_once") or (time.monotonic() - float(st.get("opened_at") or 0.0)) > 12.0:
+                    elif st.get("entered_once") or (time.monotonic() - float(st.get("opened_at") or 0.0)) > 4.0:
                         st["outside_ticks"] += 1
-                        if st["outside_ticks"] >= 4:
+                        if st["outside_ticks"] >= 2:
                             st["visible"] = False
                             st["outside_ticks"] = 0
                             _sync_handle()
@@ -2240,16 +2234,17 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 pass
             return True
 
-        GLib.timeout_add(280, _watch_autohide)
+        GLib.timeout_add(240, _watch_autohide)
 
         def _sig_toggle(_sn, _fr):
             def _do():
                 if not st["visible"]:
                     st["visible"] = True
-                    # Open pinned when explicitly summoned via Radial/hotkey so it NEVER vanishes after 0.8s;
-                    # user can click 📌 to switch to Auto-Hide or — / Super+Shift+C to hide!
-                    st["pinned"] = True
+                    # Summon in Auto-Hide mode (pinned=False) with a 4s entry grace so it never
+                    # vanishes instantly AND cleanly auto-hides once your mouse leaves!
+                    st["pinned"] = False
                     st["entered_once"] = False
+                    st["outside_ticks"] = 0
                     st["opened_at"] = time.monotonic()
                 else:
                     st["pinned"] = False
@@ -2470,6 +2465,7 @@ def _run_bottom_dock() -> int:
         last_open: Optional[bool] = None
         last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
         last_wb_sweep = 0.0
+        open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
 
         while not stop_flag["stop"]:
             now_mono = time.monotonic()
@@ -2479,7 +2475,7 @@ def _run_bottom_dock() -> int:
             info = _taskbar_client_info()
             if not info:
                 subprocess.Popen(
-                    [*_chromium_base_cmd(for_awconnect=False), f"--app={TASKBAR_URL}"],
+                    [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={TASKBAR_URL}"],
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -2494,17 +2490,44 @@ def _run_bottom_dock() -> int:
 
             is_open = (title == "Aither taskbar · open")
             top_h = _get_top_reserved()
-            h = min(680, mh - top_h - 40) if is_open else BOTTOM_DOCK_H
-            y = mh - h
-            want_geom = (0, y, mw, h)
+            if is_open:
+                if not last_open or open_box[2] == 0:
+                    # Anchor popover ONLY to the clicked corner — never expand opaque Chromium across 1920px!
+                    cx = mw - 80
+                    try:
+                        pos = _hyprctl("cursorpos").strip()
+                        if "," in pos:
+                            cx = int(pos.split(",")[0].strip())
+                    except Exception:
+                        pass
+                    if cx >= int(mw * 0.62):
+                        # Bottom-right: Calendar / Tray / Notifications / User menu
+                        pw = min(360, mw)
+                        ph = min(460, mh - top_h - 40)
+                        px = max(0, mw - pw)
+                    elif cx <= int(mw * 0.35):
+                        # Bottom-left: Start / App menu / Quick actions
+                        pw = min(480, mw)
+                        ph = min(640, mh - top_h - 40)
+                        px = 0
+                    else:
+                        pw = min(560, mw)
+                        ph = min(520, mh - top_h - 40)
+                        px = max(0, min(mw - pw, cx - pw // 2))
+                    open_box = (px, mh - ph, pw, ph)
+                wx, wy, ww, wh = open_box
+            else:
+                open_box = (0, 0, 0, 0)
+                wx, wy, ww, wh = (0, mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
+            want_geom = (wx, wy, ww, wh)
 
             at = info.get("at") or [0, 0]
             sz = info.get("size") or [0, 0]
             drifted = (
-                abs(int(at[0]) - 0) > 2
-                or abs(int(at[1]) - y) > 2
-                or abs(int(sz[0]) - mw) > 4
-                or abs(int(sz[1]) - h) > 4
+                abs(int(at[0]) - wx) > 2
+                or abs(int(at[1]) - wy) > 2
+                or abs(int(sz[0]) - ww) > 4
+                or abs(int(sz[1]) - wh) > 4
             )
             need_pin = not info.get("pinned")
             need_float = not info.get("floating")
@@ -2515,8 +2538,8 @@ def _run_bottom_dock() -> int:
                     cmds.append(f"dispatch setfloating address:{addr}")
                 if need_pin:
                     cmds.append(f"dispatch pin address:{addr}")
-                cmds.append(f"dispatch resizewindowpixel exact {mw} {h},address:{addr}")
-                cmds.append(f"dispatch movewindowpixel exact 0 {y},address:{addr}")
+                cmds.append(f"dispatch resizewindowpixel exact {ww} {wh},address:{addr}")
+                cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
                 if is_open:
                     cmds.append(f"dispatch alterzorder top,address:{addr}")
                 _hyprctl("--batch", ";".join(cmds))
