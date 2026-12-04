@@ -1239,6 +1239,18 @@ def _run_daemon() -> int:
                 _launch(it.get("cmd", ""), match_hint=m)
             _render()
 
+        def _close_special_hotbar_if_open() -> bool:
+            try:
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+            except Exception:
+                mons = []
+            for m in mons if isinstance(mons, list) else []:
+                sp = (m.get("specialWorkspace") or {}).get("name") or ""
+                if sp == "special:hotbar":
+                    _hyprctl("dispatch", "togglespecialworkspace", "hotbar")
+                    return True
+            return False
+
         def _send_active_to_dock() -> None:
             try:
                 aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
@@ -1247,9 +1259,13 @@ def _run_daemon() -> int:
             addr = str(aw.get("address") or "")
             cls = str(aw.get("class") or "")
             title = str(aw.get("title") or cls or "window")
+            ws_name = str((aw.get("workspace") or {}).get("name") or "")
             if not addr or cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                _close_special_hotbar_if_open()
                 return
-            _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+            if ws_name != "special:hotbar":
+                _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+            _close_special_hotbar_if_open()
             state["docked"] = [d for d in state["docked"] if d["address"] != addr]
             state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
             state["docked"] = state["docked"][:20]
@@ -1313,6 +1329,7 @@ def _run_daemon() -> int:
             if last_addr:
                 cmds.append(f"dispatch focuswindow address:{last_addr}")
             _hyprctl("--batch", ";".join(cmds))
+            _close_special_hotbar_if_open()
             _refresh_clients()
             _osd("⬆ Restored & Tiled", f"Brought back {len(docked_clients)} app{'s' if len(docked_clients)!=1 else ''}")
             return len(docked_clients)

@@ -670,6 +670,15 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
 
     if fingers == 3:
         if d in ("L", "R"):
+            # If special:hotbar got opened accidentally (e.g. external URL focus),
+            # dismiss it so native 3F horizontal workspace swipe is never trapped behind it.
+            mons = _hypr_json(["monitors"]) or []
+            for m in mons if isinstance(mons, list) else []:
+                sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+                if sp.startswith("special:"):
+                    hypr_dispatch("togglespecialworkspace", sp.split(":", 1)[1])
+                    hypr_dispatch("workspace", "r+1" if d == "L" else "r-1")
+                    return
             # Native Hyprland 3F horizontal workspace swipe handles this smoothly 1:1
             return
         if d == "U":
@@ -701,6 +710,11 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 return
             aw = _hypr_json(["activewindow"]) or {}
             addr = str(aw.get("address") or "")
+            ws_name = str((aw.get("workspace") or {}).get("name") or "")
+            if ws_name.startswith("special:"):
+                hypr_dispatch("togglespecialworkspace", ws_name.split(":", 1)[1])
+                _osd("⬇ Dismissed Dock Overlay")
+                return
             if addr and int(aw.get("fullscreen") or 0) > 0:
                 hypr_dispatch("fullscreen", "1")
                 _osd("⬇ Exit Full Screen")
