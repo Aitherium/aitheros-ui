@@ -836,7 +836,7 @@ def _run_daemon() -> int:
 
         ls.init_for_window(win)
         ls.set_namespace(win, "awnix-mmo-hotbar")
-        ls.set_layer(win, ls.Layer.OVERLAY)
+        ls.set_layer(win, ls.Layer.TOP)
         ls.set_anchor(win, ls.Edge.BOTTOM, True)
         ls.set_anchor(win, ls.Edge.LEFT, True)
         ls.set_anchor(win, ls.Edge.RIGHT, True)
@@ -846,6 +846,18 @@ def _run_daemon() -> int:
         fixed = Gtk.Fixed()
         fixed.set_size_request(1920, BAR_H)
         bridge_rects: List[Tuple[int, int, int, int]] = []
+
+        # 0. Sleek 3px dark Obsidian hairline across full 1920px top edge (masks Chromium --app white top seam)
+        seam_css = Gtk.CssProvider()
+        seam_css.load_from_data(b".top-seam { background-color: #07080B; border-top: 1px solid #232A3B; min-height: 3px; }")
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), seam_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
+        )
+        top_seam = Gtk.Box()
+        top_seam.add_css_class("top-seam")
+        top_seam.set_size_request(1920, 3)
+        top_seam.set_can_target(False)
+        fixed.put(top_seam, 0, 0)
 
         # 1. Transparent hover-glow button bridges over left/right AitherVeil taskbar buttons
         for bx, bw, tip, lcmd, rcmd in TASKBAR_BRIDGES:

@@ -2485,13 +2485,78 @@ def _run_bottom_dock() -> int:
         last_open: Optional[bool] = None
         last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
         last_wb_sweep = 0.0
+        last_nudge_snap = 0.0
         open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
+
+        def _snap_nudge_to_fairy(mw: int, mh: int, left_r: int, top_h: int) -> None:
+            """Keep Desk's 'Aither nudge' decision card docked directly beneath the fairy / speech bubble."""
+            try:
+                clients = json.loads(_hyprctl("clients", "-j") or "[]")
+            except Exception:
+                return
+            nudges = []
+            fairy_rect = None
+            for c in clients:
+                cls = str(c.get("class") or "")
+                ttl = str(c.get("title") or "").lower()
+                if cls not in ("Desk", "desk"):
+                    continue
+                if "nudge" in ttl:
+                    nudges.append(c)
+                elif any(k in ttl for k in ("pinned fairy", "aither spirit", "aither orb", "aither")):
+                    at = c.get("at") or [0, 0]
+                    sz = c.get("size") or [0, 0]
+                    if int(sz[0]) > 0 and int(sz[1]) > 0:
+                        fairy_rect = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+            if not nudges:
+                return
+            # Also check live fairy speech bubble layer so the card attaches directly below it
+            bubble_rect = None
+            try:
+                layers = json.loads(_hyprctl("layers", "-j") or "{}")
+                for _mon, v in layers.items():
+                    for _lvl, arr in (v.get("levels") or {}).items():
+                        for l in arr or []:
+                            if "fairy-bubble" in str(l.get("namespace") or ""):
+                                bubble_rect = (int(l.get("x", 0)), int(l.get("y", 0)), int(l.get("w", 0)), int(l.get("h", 0)))
+                                break
+            except Exception:
+                pass
+            for nc in nudges:
+                n_addr = str(nc.get("address") or "")
+                nat = nc.get("at") or [0, 0]
+                nsz = nc.get("size") or [340, 320]
+                nw, nh = max(240, int(nsz[0])), max(160, int(nsz[1]))
+                if bubble_rect and bubble_rect[2] > 0:
+                    bx, by, bw, bh = bubble_rect
+                    want_x = bx + bw - nw
+                    want_y = by + bh + 8
+                elif fairy_rect:
+                    fx, fy, fw, fh = fairy_rect
+                    want_x = fx - nw - 12 if fx > mw // 2 else fx + fw + 12
+                    want_y = fy + 24
+                else:
+                    want_x = mw - nw - 24
+                    want_y = top_h + 16
+                want_x = max(left_r + 12, min(mw - nw - 12, want_x))
+                want_y = max(top_h + 12, min(mh - BOTTOM_DOCK_H - nh - 12, want_y))
+                if abs(int(nat[0]) - want_x) > 12 or abs(int(nat[1]) - want_y) > 12:
+                    _hyprctl(
+                        "--batch",
+                        f"dispatch movewindowpixel exact {want_x} {want_y},address:{n_addr};"
+                        f"dispatch alterzorder top,address:{n_addr}",
+                    )
 
         while not stop_flag["stop"]:
             now_mono = time.monotonic()
             if (now_mono - last_wb_sweep) >= 5.0:
                 last_wb_sweep = now_mono
                 _toggle_plain_bottom_waybar(False)
+            if (now_mono - last_nudge_snap) >= 0.45:
+                last_nudge_snap = now_mono
+                _, _mw, _mh = _get_monitor_logical()
+                _lr, _th, _, _ = _get_monitor_reserved()
+                _snap_nudge_to_fairy(_mw, _mh, _lr, _th)
             info = _taskbar_client_info()
             if not info:
                 subprocess.Popen(
