@@ -1,0 +1,1102 @@
+#!/usr/bin/env python3
+"""awnix-mmo-hotbar — 3-Layer RuneScape/MMO Action Bar + Real AitherVeil Taskbar Button Bridge.
+
+Sits transparently aligned with the real AitherVeil Chromium taskbar ([0, 1144] 1920x56):
+  - Middle zone (x=562..1336): Solid Obsidian 3-Layer MMO Hotbar replacing ONLY the
+    marketing link strip ("AITHERIUM Home Workspaces ... Aionyn Vault"):
+      * Layer 1 (APPS):   10 favorite apps/studios (Super+F1..F10; right-click to pin active app)
+      * Layer 2 (DOCK):   Windows sent down via arrow keys (Super+Shift+Down) + live windows
+      * Layer 3 (SKILLS): 10 OS power macros (Voice, Draw-to-Type, Vision, Record, HUD, Rails...)
+      * Touchpad scrollable directly on the bar to cycle Layers 1 <-> 2 <-> 3!
+      * Full keyboard navigation: Super+F1..F10 (activate slot), Super+F11/F12 or
+        Super+Ctrl+Up/Down (cycle layer), Super+Ctrl+Left/Right (move gold cursor),
+        Super+Ctrl+Return (trigger cursor), Super+Shift+Down (send active window down),
+        Super+Shift+Up (recall last docked window).
+  - Left & Right broken buttons on the real AitherVeil taskbar: transparent hover-glow
+    action bridges letting the real AitherVeil icons/text show through while making
+    Chat (full Aither Chat), Mic, Sound, Bell/Decisions, Support, Clock, and all 11
+    left app icons actually work!
+  - Ai orb, find my node, and DAVID remain pass-through via Wayland input-region holes
+    so native AitherVeil menus still work untouched.
+
+CLI / IPC commands:
+  awnix-mmo-hotbar                # run the overlay daemon
+  awnix-mmo-hotbar cycle-next     # next MMO layer (1 -> 2 -> 3 -> 1)
+  awnix-mmo-hotbar cycle-prev     # prev MMO layer
+  awnix-mmo-hotbar layer <1|2|3>  # jump directly to layer
+  awnix-mmo-hotbar slot <1..10>   # activate slot N on active layer
+  awnix-mmo-hotbar select-left    # move gold MMO selector left
+  awnix-mmo-hotbar select-right   # move gold MMO selector right
+  awnix-mmo-hotbar activate       # trigger selected slot
+  awnix-mmo-hotbar send-active    # dock active Hyprland window into Layer 2
+  awnix-mmo-hotbar recall         # recall most recently docked window
+  awnix-mmo-hotbar pin-active     # pin active app into selected Layer 1 slot
+  awnix-mmo-hotbar status         # print live JSON status
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
+SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
+CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar.json"
+
+BAR_H = 56
+MIDDLE_X = 566
+MIDDLE_W = 768  # spans x=566..1334 — covers ONLY the marketing strip (634..1287)!
+
+AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
+TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
+
+DEFAULT_LAYER1: List[Dict[str, str]] = [
+    {"key": "F1", "icon": "\uf120", "color": "#4ADE80", "label": "Term", "cmd": "foot", "match": "foot"},
+    {"key": "F2", "icon": "\uf544", "color": "#22D3EE", "label": "awsh", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh", "match": "awnix-awsh"},
+    {"key": "F3", "icon": "\uf0ac", "color": "#60A5FA", "label": "Web", "cmd": "chromium-browser", "match": "chromium-browser"},
+    {"key": "F4", "icon": "\uf07c", "color": "#38BDF8", "label": "Strata", "cmd": "/home/wzns/.local/bin/awnix-strata-files", "match": "strata"},
+    {"key": "F5", "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr", "cmd": "/home/wzns/.local/bin/awnix-mission-control", "match": "command center"},
+    {"key": "F6", "icon": "\uf008", "color": "#F472B6", "label": "Iris", "cmd": "/home/wzns/.local/bin/awnix-media-director", "match": "media-director"},
+    {"key": "F7", "icon": "\uf0e7", "color": "#FACC15", "label": "AGY", "cmd": "antigravity", "match": "antigravity"},
+    {"key": "F8", "icon": "\uf303", "color": "#FBBF24", "label": "Draw", "cmd": "awnix-draw-type", "match": "awnix-draw-type"},
+    {"key": "F9", "icon": "\uf0c4", "color": "#F87171", "label": "Snip", "cmd": "awnix-screenshot region", "match": "swappy"},
+    {"key": "F10", "icon": "\uf192", "color": "#C084FC", "label": "Radial", "cmd": "awnix-radial", "match": "awnix-radial"},
+]
+
+DEFAULT_LAYER3: List[Dict[str, str]] = [
+    {"key": "F1", "icon": "\uf130", "color": "#22D3EE", "label": "Voice", "cmd": "awnix-voice toggle", "match": ""},
+    {"key": "F2", "icon": "\uf303", "color": "#FBBF24", "label": "Draw", "cmd": "awnix-draw-type", "match": ""},
+    {"key": "F3", "icon": "\uf008", "color": "#F472B6", "label": "Media", "cmd": "awnix-media-director", "match": ""},
+    {"key": "F4", "icon": "\uf03d", "color": "#EF4444", "label": "Record", "cmd": "awnix-record", "match": ""},
+    {"key": "F5", "icon": "\uf1de", "color": "#94A3B8", "label": "CtrlCtr", "cmd": "awnix-console-app", "match": ""},
+    {"key": "F6", "icon": "\uf21e", "color": "#FB7185", "label": "Pulse", "cmd": "chromium-browser --app=https://pulse.aitherium.com/", "match": ""},
+    {"key": "F7", "icon": "\uf0db", "color": "#38BDF8", "label": "L-Rail", "cmd": "awnix-mmo-hotbar --toggle-left", "match": ""},
+    {"key": "F8", "icon": "\uf0db", "color": "#A78BFA", "label": "R-Rail", "cmd": "awnix-shell-mode copilot", "match": ""},
+    {"key": "F9", "icon": "\uf009", "color": "#60A5FA", "label": "Stage", "cmd": "awnix-stage", "match": ""},
+    {"key": "F10", "icon": "\uf328", "color": "#A3E635", "label": "Clip", "cmd": "awnix-palette --clipboard", "match": ""},
+]
+
+# Real AitherVeil taskbar action bridges (pixel-measured logical X coordinates on 1920px bar).
+# Exact icon centers measured at 1.333x DPI: Ai=28, Chat=87, Heart=131, Layers=174, Rocket=220.
+TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
+    # (x, w, tooltip, left_click_cmd, right_click_cmd)
+    # Left icons: Ai | Chat | Heart/Pulse | Layers/Files | Rocket/Studio
+    (6, 44, "Aither Command Center (Multi-Agent Room) · Right-click: Radial Constellation", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-radial"),
+    (67, 40, "awconnect Live Sidebar · Right-click: Aither Command Center", "/home/wzns/.local/bin/awnix-shell-mode copilot", "/home/wzns/.local/bin/awnix-mission-control"),
+    (111, 40, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "/home/wzns/.local/bin/awnix-console-app", "chromium-browser --app=https://pulse.aitherium.com/"),
+    (154, 40, "AitherStrata Mesh Files (:9445) · Right-click: Stage Manager", "/home/wzns/.local/bin/awnix-strata-files", "/home/wzns/.local/bin/awnix-stage"),
+    (200, 40, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "/home/wzns/.local/bin/awnix-media-director", "chromium-browser --app=http://127.0.0.1:8765/eusyra-studio"),
+    # Right tray: node online | Mic | Sound | Bell | DAVID | Chat | Support | Clock
+    (1350, 118, "Local Node (awnix0) — Control Center · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1474, 34, "Voice Talk (Alt+V) · Right-click: Draw-to-Type", "awnix-voice toggle", "awnix-draw-type"),
+    (1510, 34, "Sound Mixer · Right-click: Mute Toggle", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+    (1546, 36, "Decisions & Notifications · Right-click: Command Center", "chromium-browser --app=https://app.aitherium.com/decide", "/home/wzns/.local/bin/awnix-mission-control"),
+    (1586, 68, "Toggle User & Agent Rail (David) · Right-click: Toggle awconnect Rail", "awnix-mmo-hotbar --toggle-left", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1658, 74, "Aither Command Center (Multi-Agent Room) · Right-click: awconnect", "/home/wzns/.local/bin/awnix-mission-control", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1736, 86, "AitherOS Control Center (:9444) · Right-click: awconnect", "/home/wzns/.local/bin/awnix-console-app", "/home/wzns/.local/bin/awnix-shell-mode copilot"),
+    (1828, 88, "Notes & Quick Palette · Right-click: Radial Menu", "awnix-palette --notes", "/home/wzns/.local/bin/awnix-radial"),
+]
+
+CSS = b"""
+window, .background {
+    background-color: transparent;
+    color: #E8F0F8;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+}
+.mmo-frame {
+    background: linear-gradient(180deg, #0D111C 0%, #07090F 100%);
+    border-top: 1px solid rgba(0, 229, 255, 0.35);
+    border-left: 1px solid #1E273B;
+    border-right: 1px solid #1E273B;
+    border-radius: 9px 9px 0 0;
+    padding: 3px 6px;
+}
+.mmo-frame.layer-2 {
+    border-top-color: rgba(250, 204, 21, 0.55);
+}
+.mmo-frame.layer-3 {
+    border-top-color: rgba(168, 85, 247, 0.62);
+}
+.layer-ctrl {
+    background-color: #090C14;
+    border: 1px solid #1F293D;
+    border-radius: 7px;
+    padding: 2px 5px;
+    margin-right: 4px;
+}
+button.layer-arrow {
+    background: transparent;
+    border: none;
+    padding: 0 3px;
+    min-width: 14px;
+    min-height: 16px;
+    color: #7D8BA8;
+    font-size: 10px;
+}
+button.layer-arrow:hover {
+    color: #00E5FF;
+}
+.layer-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    color: #00E5FF;
+}
+.layer-badge.l2 { color: #FACC15; }
+.layer-badge.l3 { color: #C084FC; }
+.layer-dots {
+    font-size: 8px;
+    color: #475569;
+}
+button.mmo-slot {
+    background: linear-gradient(180deg, #131929 0%, #0A0E17 100%);
+    border: 1px solid #222D44;
+    border-bottom: 2px solid #161D2E;
+    border-radius: 7px;
+    padding: 1px 2px;
+    min-width: 48px;
+    min-height: 44px;
+    color: #DCE6F2;
+    transition: all 100ms ease;
+}
+button.mmo-slot:hover {
+    background: linear-gradient(180deg, #1A243B 0%, #0F1524 100%);
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #FFFFFF;
+}
+button.mmo-slot.running {
+    border-bottom: 2px solid #00E5FF;
+    background: linear-gradient(180deg, #142133 0%, #0A101B 100%);
+}
+button.mmo-slot.docked {
+    border-color: rgba(250, 204, 21, 0.55);
+    border-bottom: 2px solid #FACC15;
+    background: linear-gradient(180deg, #211D10 0%, #100E08 100%);
+}
+button.mmo-slot.selected {
+    border: 1.5px solid #FACC15;
+    box-shadow: 0 0 6px rgba(250, 204, 21, 0.55);
+}
+button.mmo-slot.flash {
+    background: linear-gradient(180deg, rgba(0, 229, 255, 0.38), rgba(124, 77, 255, 0.30));
+    border-color: #00E5FF;
+    color: #FFFFFF;
+}
+.slot-key {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 800;
+    color: #FACC15;
+}
+.slot-ico {
+    font-family: "Font Awesome 6 Free Solid", "Font Awesome 6 Free", "JetBrains Mono", sans-serif;
+    font-size: 15px;
+    font-weight: 900;
+    color: #E2E8F0;
+}
+.slot-lbl {
+    font-family: "Inter", sans-serif;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: #B6C5DC;
+}
+.slot-empty {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    color: #475569;
+}
+button.bridge-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px;
+    padding: 0;
+    min-width: 10px;
+    min-height: 44px;
+}
+button.bridge-btn:hover {
+    background-color: rgba(0, 229, 255, 0.14);
+    border-bottom: 2px solid rgba(0, 229, 255, 0.78);
+}
+button.bridge-btn:active {
+    background-color: rgba(0, 229, 255, 0.28);
+}
+"""
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        env["WAYLAND_DISPLAY"] = "wayland-1"
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hd = Path(rt) / "hypr"
+        if hd.is_dir():
+            entries = sorted(hd.iterdir())
+            if entries:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
+    lb = str(Path.home() / ".local/bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def _hyprctl(*args: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.5
+        )
+    except Exception:
+        return ""
+
+
+def _launch(cmd: str) -> None:
+    if not cmd:
+        return
+    if cmd == "awnix-mmo-hotbar --toggle-left":
+        pf = RT_DIR / "awnix-shell-left.pid"
+        if pf.is_file():
+            try:
+                os.kill(int(pf.read_text().strip()), signal.SIGUSR1)
+            except Exception:
+                pass
+        return
+    parts = cmd.strip().split(None, 1)
+    local = Path.home() / ".local/bin" / parts[0]
+    resolved = (f"{local} {parts[1]}" if len(parts) > 1 else str(local)) if local.exists() else cmd
+    subprocess.Popen(
+        ["/bin/sh", "-c", resolved],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _osd(title: str, body: str) -> None:
+    try:
+        subprocess.Popen(
+            [
+                "notify-send",
+                "-a", "awnix-hotbar",
+                "-t", "1200",
+                "-h", "string:x-canonical-private-synchronous:mmo-hotbar",
+                title, body,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _load_cfg() -> Dict[str, Any]:
+    try:
+        if CFG_PATH.is_file():
+            d = json.loads(CFG_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and isinstance(d.get("layer1"), list) and len(d["layer1"]) == 10:
+                return d
+    except Exception:
+        pass
+    return {"layer1": [dict(x) for x in DEFAULT_LAYER1], "layer3": [dict(x) for x in DEFAULT_LAYER3]}
+
+
+def _save_cfg(cfg: Dict[str, Any]) -> None:
+    try:
+        CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CFG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
+    c = (cls_name + " " + title).lower()
+    if "antigravity" in c:
+        return ("\uf0e7", "#FACC15")
+    if "awconnect" in c or "sidepanel" in c:
+        return ("\uf1e6", "#22D3EE")
+    if "strata" in c or "thunar" in c or "files" in c:
+        return ("\uf07c", "#38BDF8")
+    if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c:
+        return ("\uf008", "#F472B6")
+    if "command center" in c or "mission" in c:
+        return ("\uf14e", "#00E5FF")
+    if "control center" in c:
+        return ("\uf1de", "#94A3B8")
+    if "workspace_chats" in c or "chat" in c or "engine of creation" in c:
+        return ("\uf086", "#A78BFA")
+    if "pavucontrol" in c or "volume" in c or "audio" in c:
+        return ("\uf028", "#34D399")
+    if "imv" in c or "image" in c or "swappy" in c:
+        return ("\uf03e", "#FB923C")
+    if "portal" in c or "open file" in c or "save file" in c:
+        return ("\uf15b", "#CBD5E1")
+    if "awsh" in c:
+        return ("\uf544", "#22D3EE")
+    if "foot" in c or "term" in c or "kitty" in c:
+        return ("\uf120", "#4ADE80")
+    if "code" in c or "nvim" in c or "cursor" in c:
+        return ("\uf121", "#818CF8")
+    if "discord" in c:
+        return ("\uf075", "#818CF8")
+    if "draw" in c:
+        return ("\uf303", "#FBBF24")
+    if "chrom" in c or "firefox" in c:
+        return ("\uf0ac", "#60A5FA")
+    return ("\uf2d0", "#94A3B8")
+
+
+def _icon_for_class(cls_name: str, title: str) -> str:
+    return _icon_styled(cls_name, title)[0]
+
+
+def _short_label(cls_name: str, title: str) -> str:
+    t = title.strip()
+    cl = cls_name.strip().lower()
+    tl = t.lower()
+    if "antigravity" in cl or "antigravity" in tl:
+        return "AGY"
+    if "awconnect" in cl or "awconnect" in tl or "sidepanel" in cl:
+        return "Connect"
+    if "strata" in tl:
+        return "Strata"
+    if "mediadirector" in cl or "media director" in tl:
+        return "Iris"
+    if "command center" in tl:
+        return "CmdCtr"
+    if "control center" in tl:
+        return "CtrlCtr"
+    if "workspace_chats" in cl or "engine of creation" in tl:
+        return "Chat"
+    if "pavucontrol" in cl or "volume control" in tl:
+        return "Audio"
+    if cl == "imv" or tl.startswith("imv"):
+        return "Image"
+    if "portal" in cl or tl in ("open file", "save file"):
+        return "Picker"
+    if "thunar" in cl:
+        return "Files"
+    if "awsh" in cl:
+        return "awsh"
+    if "foot" in cl:
+        return t[:7] if t and tl != "foot" else "Term"
+    if "chromium" in cl or "chrome" in cl:
+        if "kaggle" in tl:
+            return "Kaggle"
+        if "github" in tl:
+            return "GitHub"
+        if "linkedin" in tl:
+            return "LinkedIn"
+        if "openaw" in tl:
+            return "openAW"
+        clean = t.replace(" - Chromium", "").strip()
+        if not clean:
+            if "127.0.0.1" in cl:
+                return "Local"
+            if "aitherium" in cl:
+                return "Aither"
+            return "Web"
+        return (clean[:7] or "Web")
+    return (t.split()[0][:7] if t else cls_name[:7]) or "Win"
+
+
+def _list_hypr_clients() -> List[Dict[str, Any]]:
+    try:
+        clients = json.loads(_hyprctl("clients", "-j") or "[]")
+        out = []
+        for c in clients:
+            cls = str(c.get("class") or "")
+            if cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                continue
+            out.append(c)
+        return out
+    except Exception:
+        return []
+
+
+def _send_ipc(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not SOCK_PATH.exists():
+        return None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.5)
+        s.connect(str(SOCK_PATH))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = s.recv(8192).decode("utf-8", errors="replace").strip()
+        s.close()
+        return json.loads(data) if data else {"ok": True}
+    except Exception:
+        return None
+
+
+def _run_daemon() -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    import cairo
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    from gi.repository import Gtk4LayerShell as ls  # type: ignore
+
+    # Kill any prior instance cleanly
+    if PID_FILE.is_file():
+        try:
+            old = int(PID_FILE.read_text().strip())
+            if old != os.getpid():
+                os.kill(old, signal.SIGTERM)
+                time.sleep(0.15)
+        except Exception:
+            pass
+    PID_FILE.write_text(str(os.getpid()))
+    if SOCK_PATH.exists():
+        SOCK_PATH.unlink(missing_ok=True)
+
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    cfg = _load_cfg()
+    state: Dict[str, Any] = {
+        "layer": 1,         # 1=APPS, 2=DOCK, 3=SKILLS
+        "selected": 0,      # 0..9 gold cursor
+        "docked": [],       # list of dicts: {address, class, title, workspace}
+        "live_clients": [], # cached Hyprland clients
+        "scroll_acc": 0.0,
+        "last_scroll": 0.0,
+        "taskbar_open": False,
+    }
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.mmohotbar.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither MMO Hotbar")
+        win.set_decorated(False)
+        win.set_default_size(1920, BAR_H)
+        win.set_size_request(1920, BAR_H)
+
+        ls.init_for_window(win)
+        ls.set_namespace(win, "awnix-mmo-hotbar")
+        ls.set_layer(win, ls.Layer.OVERLAY)
+        ls.set_anchor(win, ls.Edge.BOTTOM, True)
+        ls.set_anchor(win, ls.Edge.LEFT, True)
+        ls.set_anchor(win, ls.Edge.RIGHT, True)
+        ls.set_margin(win, ls.Edge.BOTTOM, 0)
+        ls.set_exclusive_zone(win, -1)
+        ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        fixed = Gtk.Fixed()
+        fixed.set_size_request(1920, BAR_H)
+
+        # ---- 1. Transparent hover-glow button bridges over broken AitherVeil left/right buttons ----
+        bridge_rects: List[Tuple[int, int, int, int]] = []
+        for bx, bw, btip, lcmd, rcmd in TASKBAR_BRIDGES:
+            bb = Gtk.Button()
+            bb.add_css_class("bridge-btn")
+            bb.set_size_request(bw, BAR_H - 4)
+            # No GTK4 Wayland tooltips on 56px bottom layer-shell (tooltips overlap and eat clicks!)
+            bb.connect("clicked", lambda *_, c=lcmd: _launch(c))
+            if rcmd:
+                rc = Gtk.GestureClick.new()
+                rc.set_button(3)
+                rc.connect("pressed", lambda _g, _n, _x, _y, c=rcmd: _launch(c))
+                bb.add_controller(rc)
+            fixed.put(bb, bx, 2)
+            bridge_rects.append((bx, 0, bw, BAR_H))
+
+        # ---- 2. Middle 3-Layer RuneScape / MMO Action Bar (replaces ONLY marketing strip!) ----
+        mmo_frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        mmo_frame.add_css_class("mmo-frame")
+        mmo_frame.set_size_request(MIDDLE_W, BAR_H)
+
+        # Layer control pod on the left of the MMO bar
+        lpod = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        lpod.add_css_class("layer-ctrl")
+        lpod.set_valign(Gtk.Align.CENTER)
+        lpod.set_size_request(76, 44)
+
+        ltop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        ltop.set_halign(Gtk.Align.CENTER)
+        prev_btn = Gtk.Button(label="◀")
+        prev_btn.add_css_class("layer-arrow")
+        prev_btn.set_tooltip_text("Previous bar layer (Super+F11 or Scroll Up)")
+        layer_lbl = Gtk.Label(label="1 APPS")
+        layer_lbl.add_css_class("layer-badge")
+        next_btn = Gtk.Button(label="▶")
+        next_btn.add_css_class("layer-arrow")
+        next_btn.set_tooltip_text("Next bar layer (Super+F12 or Scroll Down)")
+        ltop.append(prev_btn)
+        ltop.append(layer_lbl)
+        ltop.append(next_btn)
+
+        dots_lbl = Gtk.Label(label="● ○ ○")
+        dots_lbl.add_css_class("layer-dots")
+        dots_lbl.set_halign(Gtk.Align.CENTER)
+
+        lpod.append(ltop)
+        lpod.append(dots_lbl)
+        mmo_frame.append(lpod)
+
+        # 10 MMO Hotkey Slots (F1..F10)
+        slots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        slots_box.set_hexpand(True)
+        slots_box.set_homogeneous(True)
+
+        slot_widgets: List[Dict[str, Any]] = []
+        for idx in range(10):
+            sb = Gtk.Button()
+            sb.add_css_class("mmo-slot")
+            sb.set_hexpand(True)
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            vb.set_valign(Gtk.Align.CENTER)
+
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+            k_lbl = Gtk.Label(label=f"F{idx + 1}")
+            k_lbl.add_css_class("slot-key")
+            k_lbl.set_xalign(0.0)
+            ico_lbl = Gtk.Label(label="")
+            ico_lbl.add_css_class("slot-ico")
+            ico_lbl.set_hexpand(True)
+            ico_lbl.set_xalign(0.5)
+            top_row.append(k_lbl)
+            top_row.append(ico_lbl)
+
+            txt_lbl = Gtk.Label(label="")
+            txt_lbl.add_css_class("slot-lbl")
+            txt_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            txt_lbl.set_max_width_chars(8)
+            txt_lbl.set_halign(Gtk.Align.CENTER)
+
+            vb.append(top_row)
+            vb.append(txt_lbl)
+            sb.set_child(vb)
+
+            sb.connect("clicked", lambda *_, i=idx: _activate_slot(i))
+            # Hovering any slot moves the gold MMO selector there immediately
+            # (so 3-finger swipe Up while hovering flicks/launches that slot!)
+            hm = Gtk.EventControllerMotion.new()
+            hm.connect("enter", lambda _c, _x, _y, i=idx: _hover_select(i))
+            sb.add_controller(hm)
+            # Right-click on Layer 1 pins active app; on Layer 2 closes/undocks!
+            rc = Gtk.GestureClick.new()
+            rc.set_button(3)
+            rc.connect("pressed", lambda _g, _n, _x, _y, i=idx: _right_click_slot(i))
+            sb.add_controller(rc)
+
+            slots_box.append(sb)
+            slot_widgets.append({"btn": sb, "key": k_lbl, "ico": ico_lbl, "lbl": txt_lbl})
+
+        mmo_frame.append(slots_box)
+        fixed.put(mmo_frame, MIDDLE_X, 0)
+        bridge_rects.append((MIDDLE_X, 0, MIDDLE_W, BAR_H))
+
+        # ---- Touchpad scrolling directly on the MMO bar to cycle Layers 1 <-> 2 <-> 3! ----
+        scroll_ctrl = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.BOTH_AXES
+        )
+
+        def _on_scroll(_ctrl, dx: float, dy: float) -> bool:
+            now = time.monotonic()
+            delta = dy if abs(dy) >= abs(dx) else dx
+            if now - state["last_scroll"] < 0.22:
+                return True
+            state["scroll_acc"] += delta
+            if abs(state["scroll_acc"]) >= 0.45:
+                step = 1 if state["scroll_acc"] > 0 else -1
+                state["scroll_acc"] = 0.0
+                state["last_scroll"] = now
+                _set_layer(((state["layer"] - 1 + step) % 3) + 1)
+            return True
+
+        scroll_ctrl.connect("scroll", _on_scroll)
+        mmo_frame.add_controller(scroll_ctrl)
+
+        def _flash_slot(idx: int) -> None:
+            if 0 <= idx < 10:
+                b = slot_widgets[idx]["btn"]
+                b.add_css_class("flash")
+                GLib.timeout_add(190, lambda: (b.remove_css_class("flash"), False)[1])
+
+        def _get_layer2_entries() -> List[Optional[Dict[str, Any]]]:
+            clients = state["live_clients"]
+            by_addr = {str(c.get("address") or ""): c for c in clients}
+            # Prune dead docked windows
+            state["docked"] = [d for d in state["docked"] if d["address"] in by_addr]
+            entries: List[Optional[Dict[str, Any]]] = []
+            seen = set()
+            # Docked (sent-down) windows first with gold badge!
+            for d in state["docked"]:
+                c = by_addr[d["address"]]
+                seen.add(d["address"])
+                ws_id = (c.get("workspace") or {}).get("id", 1)
+                entries.append({
+                    "address": d["address"],
+                    "class": str(c.get("class") or ""),
+                    "title": str(c.get("title") or ""),
+                    "docked": ws_id < 0,
+                    "running": True,
+                })
+            # Fill remaining slots with live Hyprland windows
+            for c in clients:
+                addr = str(c.get("address") or "")
+                if addr in seen:
+                    continue
+                ws_id = (c.get("workspace") or {}).get("id", 1)
+                entries.append({
+                    "address": addr,
+                    "class": str(c.get("class") or ""),
+                    "title": str(c.get("title") or ""),
+                    "docked": ws_id < 0,
+                    "running": True,
+                })
+                if len(entries) >= 10:
+                    break
+            while len(entries) < 10:
+                entries.append(None)
+            return entries[:10]
+
+        def _render() -> None:
+            layer = state["layer"]
+            mmo_frame.remove_css_class("layer-2")
+            mmo_frame.remove_css_class("layer-3")
+            layer_lbl.remove_css_class("l2")
+            layer_lbl.remove_css_class("l3")
+            if layer == 1:
+                layer_lbl.set_text("1 APPS")
+                dots_lbl.set_markup("<span foreground='#00E5FF'>●</span> ○ ○")
+            elif layer == 2:
+                mmo_frame.add_css_class("layer-2")
+                layer_lbl.add_css_class("l2")
+                layer_lbl.set_text("2 DOCK")
+                dots_lbl.set_markup("○ <span foreground='#FACC15'>●</span> ○")
+            else:
+                mmo_frame.add_css_class("layer-3")
+                layer_lbl.add_css_class("l3")
+                layer_lbl.set_text("3 SKILL")
+                dots_lbl.set_markup("○ ○ <span foreground='#C084FC'>●</span>")
+
+            live_classes = " ".join(
+                (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
+                for c in state["live_clients"]
+            )
+
+            if layer == 1:
+                items = cfg["layer1"]
+                for i, sw in enumerate(slot_widgets):
+                    it = items[i]
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    m = (it.get("match") or "").lower()
+                    if m and m in live_classes:
+                        b.add_css_class("running")
+                    col = it.get("color", "#E2E8F0")
+                    ico = GLib.markup_escape_text(it.get("icon", "✦"))
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(it.get("label", ""))
+                    b.set_tooltip_text(f"{it.get('key', '')} · {it.get('label', '')}\n{it.get('cmd', '')}")
+            elif layer == 2:
+                entries = _get_layer2_entries()
+                for i, sw in enumerate(slot_widgets):
+                    ent = entries[i]
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    if ent is None:
+                        sw["ico"].set_text("·")
+                        sw["lbl"].set_text("empty")
+                        b.set_tooltip_text("Empty dock slot")
+                    else:
+                        if ent["docked"]:
+                            b.add_css_class("docked")
+                        else:
+                            b.add_css_class("running")
+                        ico_raw, col = _icon_styled(ent["class"], ent["title"])
+                        sw["ico"].set_markup(f"<span foreground='{col}'>{GLib.markup_escape_text(ico_raw)}</span>")
+                        sw["lbl"].set_text(_short_label(ent["class"], ent["title"]))
+                        b.set_tooltip_text(f"{ent['title'] or ent['class']}\nClick to focus/recall · Right-click to close")
+            else:
+                items = cfg["layer3"]
+                for i, sw in enumerate(slot_widgets):
+                    it = items[i]
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    col = it.get("color", "#C084FC")
+                    ico = GLib.markup_escape_text(it.get("icon", "✦"))
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(it.get("label", ""))
+                    b.set_tooltip_text(f"{it.get('key', '')} · {it.get('label', '')}\n{it.get('cmd', '')}")
+
+        def _hover_select(idx: int) -> None:
+            if state["selected"] != idx:
+                state["selected"] = idx
+                _render()
+
+        def _set_layer(n: int) -> None:
+            state["layer"] = max(1, min(3, int(n)))
+            _render()
+
+        def _activate_slot(idx: int) -> None:
+            idx = max(0, min(9, int(idx)))
+            state["selected"] = idx
+            _flash_slot(idx)
+            layer = state["layer"]
+            if layer == 1:
+                it = cfg["layer1"][idx]
+                m = (it.get("match") or "").lower()
+                # If already running (single-instance apps like AGY/Chat/Iris), focus it unless Term/Web!
+                if m and m not in ("foot", "chromium-browser", "swappy", "awnix-radial"):
+                    for c in state["live_clients"]:
+                        hay = (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
+                        if m in hay and c.get("address"):
+                            ws_id = (c.get("workspace") or {}).get("id", 1)
+                            if ws_id < 0:
+                                active_ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id", 1)
+                                _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{c['address']}")
+                            sz = c.get("size") or [999, 999]
+                            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+                                _hyprctl("dispatch", "settiled", f"address:{c['address']}")
+                            _hyprctl("dispatch", "focuswindow", f"address:{c['address']}")
+                            _render()
+                            return
+                _launch(it.get("cmd", ""))
+            elif layer == 2:
+                entries = _get_layer2_entries()
+                ent = entries[idx]
+                if ent and ent.get("address"):
+                    addr = ent["address"]
+                    active_ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id", 1)
+                    if ent["docked"]:
+                        _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
+                    # Never leave a recalled/clicked window stuck tiny (e.g. 452x300)
+                    for c in state["live_clients"]:
+                        if c.get("address") == addr:
+                            sz = c.get("size") or [999, 999]
+                            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+                                _hyprctl("dispatch", "settiled", f"address:{addr}")
+                            break
+                    _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+                    _refresh_clients()
+            else:
+                it = cfg["layer3"][idx]
+                _launch(it.get("cmd", ""))
+            _render()
+
+        def _send_active_to_dock() -> None:
+            try:
+                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+            except Exception:
+                aw = {}
+            addr = str(aw.get("address") or "")
+            cls = str(aw.get("class") or "")
+            title = str(aw.get("title") or cls or "window")
+            if not addr or cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                return
+            _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+            state["docked"] = [d for d in state["docked"] if d["address"] != addr]
+            state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
+            state["docked"] = state["docked"][:10]
+            state["layer"] = 2
+            state["selected"] = 0
+            _refresh_clients()
+            _flash_slot(0)
+            _osd("⬇ Docked to MMO Bar", f"{_short_label(cls, title)} → Layer 2 [Super+F1]")
+
+        def _send_all_to_dock() -> int:
+            try:
+                active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                active_ws = 1
+            clients = _list_hypr_clients()
+            ws_clients = [c for c in clients if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+            if not ws_clients:
+                return 0
+            cmds = []
+            for c in ws_clients:
+                addr = str(c.get("address") or "")
+                cls = str(c.get("class") or "")
+                title = str(c.get("title") or cls or "window")
+                if not addr:
+                    continue
+                cmds.append(f"dispatch movetoworkspacesilent special:hotbar,address:{addr}")
+                state["docked"] = [d for d in state["docked"] if d["address"] != addr]
+                state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
+            if cmds:
+                _hyprctl("--batch", ";".join(cmds))
+            state["docked"] = state["docked"][:10]
+            state["layer"] = 2
+            state["selected"] = 0
+            _refresh_clients()
+            _flash_slot(0)
+            _osd("⬇ Shelved to MMO Bar", f"{len(cmds)} app{'s' if len(cmds)!=1 else ''} → Layer 2 [3F Up to restore]")
+            return len(cmds)
+
+        def _recall_all_docked() -> int:
+            try:
+                active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                active_ws = 1
+            clients = _list_hypr_clients()
+            docked_clients = [
+                c for c in clients
+                if str((c.get("workspace") or {}).get("name") or "") == "special:hotbar"
+            ]
+            if not docked_clients:
+                return 0
+            cmds = []
+            last_addr = ""
+            for c in docked_clients:
+                addr = str(c.get("address") or "")
+                if not addr:
+                    continue
+                last_addr = addr
+                cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+                if c.get("floating"):
+                    cmds.append(f"dispatch settiled address:{addr}")
+            if last_addr:
+                cmds.append(f"dispatch focuswindow address:{last_addr}")
+            _hyprctl("--batch", ";".join(cmds))
+            _refresh_clients()
+            _osd("⬆ Restored & Tiled", f"Brought back {len(docked_clients)} app{'s' if len(docked_clients)!=1 else ''}")
+            return len(docked_clients)
+
+        def _recall_last_docked() -> None:
+            _refresh_clients()
+            entries = _get_layer2_entries()
+            for idx, ent in enumerate(entries):
+                if ent and ent.get("docked"):
+                    state["layer"] = 2
+                    _activate_slot(idx)
+                    _osd("⬆ Recalled from MMO Bar", ent["title"][:48])
+                    return
+
+        def _pin_active_to_slot(idx: int) -> None:
+            try:
+                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+            except Exception:
+                aw = {}
+            cls = str(aw.get("class") or "")
+            title = str(aw.get("title") or cls)
+            if not cls or cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                return
+            cmd = cls
+            if cls == "chromium-browser":
+                cmd = "chromium-browser"
+            elif cls.startswith("chrome-"):
+                cmd = "chromium-browser"
+            elif cls == "awnix-awsh":
+                cmd = "foot --app-id=awnix-awsh --title=awsh -e awsh"
+            cfg["layer1"][idx] = {
+                "key": f"F{idx + 1}",
+                "icon": _icon_for_class(cls, title),
+                "label": _short_label(cls, title),
+                "cmd": cmd,
+                "match": cls,
+            }
+            _save_cfg(cfg)
+            state["layer"] = 1
+            state["selected"] = idx
+            _render()
+            _flash_slot(idx)
+            _osd("★ Pinned Favorite", f"{cfg['layer1'][idx]['label']} → Slot F{idx + 1}")
+
+        def _right_click_slot(idx: int) -> None:
+            if state["layer"] == 1:
+                _pin_active_to_slot(idx)
+            elif state["layer"] == 2:
+                entries = _get_layer2_entries()
+                ent = entries[idx]
+                if ent and ent.get("address"):
+                    _hyprctl("dispatch", "closewindow", f"address:{ent['address']}")
+                    _refresh_clients()
+
+        prev_btn.connect("clicked", lambda *_: _set_layer(((state["layer"] - 2) % 3) + 1))
+        next_btn.connect("clicked", lambda *_: _set_layer((state["layer"] % 3) + 1))
+
+        def _refresh_clients() -> bool:
+            state["live_clients"] = _list_hypr_clients()
+            # Keep out of the way when native AitherVeil launcher popup is open
+            try:
+                all_c = json.loads(_hyprctl("clients", "-j") or "[]")
+                tb_open = any(
+                    c.get("class") == TASKBAR_CLASS and str(c.get("title") or "").strip() == "Aither taskbar · open"
+                    for c in all_c
+                )
+                if tb_open != state["taskbar_open"]:
+                    state["taskbar_open"] = tb_open
+                    win.set_visible(not tb_open)
+            except Exception:
+                pass
+            _render()
+            return True
+
+        def _apply_input_region() -> bool:
+            surf = win.get_surface()
+            if surf is not None:
+                reg = cairo.Region()
+                for rx, ry, rw, rh in bridge_rects:
+                    reg.union(cairo.RectangleInt(rx, ry, rw, rh))
+                surf.set_input_region(reg)
+                return False
+            return True
+
+        def _summon_hovered_or_selected(cx: Optional[int] = None) -> Dict[str, Any]:
+            # Map cursor X directly to slot 0..9 if cursor is over the 10-slot MMO strip (x=648..1332)
+            if cx is not None and 648 <= cx <= 1334:
+                slot_idx = max(0, min(9, int((cx - 648) * 10 / (1332 - 648))))
+                state["selected"] = slot_idx
+            idx = state["selected"]
+            _flash_slot(idx)
+            if state["layer"] == 2:
+                entries = _get_layer2_entries()
+                ent = entries[idx]
+                if ent and ent.get("address"):
+                    addr = ent["address"]
+                    active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+                    cmds = [
+                        f"dispatch movetoworkspacesilent {active_ws},address:{addr}",
+                        f"dispatch settiled address:{addr}",
+                        f"dispatch focuswindow address:{addr}",
+                    ]
+                    _hyprctl("--batch", ";".join(cmds))
+                    _refresh_clients()
+                    lbl = _short_label(ent["class"], ent["title"])
+                    _osd("⬆ Sent Up to Desktop", f"{lbl} → Desktop {active_ws}")
+                    return {"ok": True, "summoned": lbl, "slot": idx + 1, "ws": active_ws}
+                return {"ok": False, "error": "empty slot", "slot": idx + 1}
+            _activate_slot(idx)
+            return {"ok": True, "activated": idx + 1}
+
+        def _handle_ipc_cmd(cmd: Dict[str, Any]) -> Dict[str, Any]:
+            act = str(cmd.get("action") or "")
+            if act == "cycle-next":
+                _set_layer((state["layer"] % 3) + 1)
+            elif act == "cycle-prev":
+                _set_layer(((state["layer"] - 2) % 3) + 1)
+            elif act == "layer":
+                _set_layer(int(cmd.get("value") or 1))
+            elif act == "slot":
+                _activate_slot(int(cmd.get("value") or 1) - 1)
+            elif act == "select-left":
+                state["selected"] = (state["selected"] - 1) % 10
+                _render()
+            elif act == "select-right":
+                state["selected"] = (state["selected"] + 1) % 10
+                _render()
+            elif act == "activate":
+                _activate_slot(state["selected"])
+            elif act == "summon":
+                cx = int(cmd["value"]) if cmd.get("value") is not None else None
+                return _summon_hovered_or_selected(cx)
+            elif act == "send-active":
+                _send_active_to_dock()
+            elif act == "send-all":
+                cnt = _send_all_to_dock()
+                return {"ok": True, "shelved": cnt, "layer": state["layer"], "docked_count": len(state["docked"])}
+            elif act == "recall":
+                _recall_last_docked()
+            elif act == "recall-all":
+                cnt = _recall_all_docked()
+                return {"ok": True, "restored": cnt, "layer": state["layer"], "docked_count": len(state["docked"])}
+            elif act == "pin-active":
+                _pin_active_to_slot(state["selected"])
+            return {
+                "ok": True,
+                "layer": state["layer"],
+                "selected": state["selected"] + 1,
+                "docked_count": len(state["docked"]),
+            }
+
+        def _ipc_server() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(SOCK_PATH))
+            srv.listen(8)
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                    cmd = json.loads(raw) if raw else {}
+                    done = threading.Event()
+                    res_box: Dict[str, Any] = {}
+
+                    def _on_main():
+                        res_box["res"] = _handle_ipc_cmd(cmd)
+                        done.set()
+                        return False
+
+                    GLib.idle_add(_on_main)
+                    done.wait(timeout=1.5)
+                    conn.sendall((json.dumps(res_box.get("res", {"ok": True})) + "\n").encode("utf-8"))
+                    conn.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_ipc_server, daemon=True).start()
+
+        win.set_child(fixed)
+        _refresh_clients()
+        win.present()
+        GLib.timeout_add(120, _apply_input_region)
+        GLib.timeout_add(900, _refresh_clients)
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+            PID_FILE.unlink(missing_ok=True)
+        SOCK_PATH.unlink(missing_ok=True)
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if len(argv) == 1:
+        return _run_daemon()
+    act = argv[1]
+    if act == "--toggle-left":
+        _launch("awnix-mmo-hotbar --toggle-left")
+        return 0
+    payload: Dict[str, Any] = {"action": act}
+    if len(argv) >= 3:
+        payload["value"] = argv[2]
+    res = _send_ipc(payload)
+    if res is None:
+        print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))
+        return 1
+    print(json.dumps(res))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
