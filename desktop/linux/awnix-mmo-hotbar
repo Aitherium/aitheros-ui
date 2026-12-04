@@ -344,7 +344,49 @@ def _osd(title: str, body: str = "") -> None:
         pass
 
 
-def _launch(cmd: str) -> None:
+SINGLE_INSTANCE_CMD_MATCH: List[Tuple[str, str]] = [
+    ("awnix-console-app", "control center"),
+    ("awnix-mission-control", "command center"),
+    ("awnix-strata-files", "aitherstrata"),
+    ("awnix-media-director", "media director"),
+    ("pavucontrol", "volume control"),
+    ("pulse.aitherium.com", "pulse"),
+    ("eusyra-studio", "eusyra"),
+    ("127.0.0.1:8200", "media forge"),
+    ("openaw.org", "openaw"),
+    ("workspace/chats", "workspace_chats"),
+    ("app.aitherium.com/decide", "decide"),
+    ("app.aitherium.com/atlas", "atlas"),
+    ("artcraft", "artcraft"),
+    ("antigravity", "antigravity"),
+    ("awnix-awsh", "awnix-awsh"),
+]
+
+
+def _focus_existing_window(match_needle: str) -> bool:
+    needle = (match_needle or "").strip().lower()
+    if not needle:
+        return False
+    clients = _list_hypr_clients()
+    for c in clients:
+        hay = (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
+        addr = str(c.get("address") or "")
+        if needle in hay and addr:
+            ws_id = int((c.get("workspace") or {}).get("id") or 1)
+            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            cmds: List[str] = []
+            if ws_id != active_ws:
+                cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+            sz = c.get("size") or [999, 999]
+            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+                cmds.append(f"dispatch settiled address:{addr}")
+            cmds.append(f"dispatch focuswindow address:{addr}")
+            _hyprctl("--batch", ";".join(cmds))
+            return True
+    return False
+
+
+def _launch(cmd: str, match_hint: str = "") -> None:
     cmd = (cmd or "").strip()
     if not cmd:
         return
@@ -357,6 +399,17 @@ def _launch(cmd: str) -> None:
     if cmd.startswith("hyprctl "):
         subprocess.Popen(["bash", "-lc", cmd], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return
+    # Single-instance guard: focus/summon existing window instead of spawning duplicates!
+    clow = cmd.lower()
+    if clow not in ("foot", "chromium-browser") and "awnix-screenshot" not in clow:
+        needle = match_hint.strip().lower()
+        if not needle:
+            for pat, m in SINGLE_INSTANCE_CMD_MATCH:
+                if pat in clow:
+                    needle = m
+                    break
+        if needle and _focus_existing_window(needle):
+            return
     _hyprctl("dispatch", "exec", cmd)
 
 
@@ -883,21 +936,11 @@ def _run_daemon() -> int:
             else:
                 it = cfg[meta["key"]][idx]
                 m = (it.get("match") or "").lower()
-                if meta["kind"] == "apps" and m and m not in ("foot", "chromium-browser", "swappy", "awnix-radial"):
-                    for c in state["live_clients"]:
-                        hay = (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
-                        if m in hay and c.get("address"):
-                            ws_id = (c.get("workspace") or {}).get("id", 1)
-                            if ws_id < 0:
-                                active_ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id", 1)
-                                _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{c['address']}")
-                            sz = c.get("size") or [999, 999]
-                            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
-                                _hyprctl("dispatch", "settiled", f"address:{c['address']}")
-                            _hyprctl("dispatch", "focuswindow", f"address:{c['address']}")
-                            _render()
-                            return
-                _launch(it.get("cmd", ""))
+                if m and m not in ("foot", "chromium-browser", "swappy", "awnix-radial"):
+                    if _focus_existing_window(m):
+                        _refresh_clients()
+                        return
+                _launch(it.get("cmd", ""), match_hint=m)
             _render()
 
         def _send_active_to_dock() -> None:

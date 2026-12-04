@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Single-instance launcher for AitherOS Obsidian Control Center (:9444).
+# Focuses/summons the existing window if already open instead of spawning duplicates.
+set -euo pipefail
+
+if ! curl -fsS --max-time 1 http://127.0.0.1:9444/health >/dev/null 2>&1; then
+    systemctl --user start awnix-console-ui.service >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+        curl -fsS --max-time 1 http://127.0.0.1:9444/health >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+fi
+
+if [ "${1:-}" != "--new" ] && command -v hyprctl >/dev/null 2>&1; then
+    ADDR=$(hyprctl clients -j 2>/dev/null | python3 -c '
+import sys, json
+for c in json.load(sys.stdin):
+    if "control center" in str(c.get("title") or "").lower():
+        print(c.get("address") or "")
+        break
+' 2>/dev/null || true)
+    if [ -n "$ADDR" ]; then
+        WS=$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id", 1))' 2>/dev/null || echo 1)
+        hyprctl --batch "dispatch movetoworkspacesilent ${WS},address:${ADDR} ; dispatch focuswindow address:${ADDR}" >/dev/null 2>&1 || true
+        exit 0
+    fi
+fi
+
+exec chromium-browser --disable-pinch --window-size=1280,820 --app=http://127.0.0.1:9444
