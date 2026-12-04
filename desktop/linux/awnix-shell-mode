@@ -2605,12 +2605,23 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-shell-hud")
             ls.set_layer(win, ls.Layer.OVERLAY)
-            # Pull-down popout anchored ONLY to top-right (never a full-height sidebar!)
+            # True top-bar dropdown: ignore exclusive zones (-1) and sit FLUSH at y=30px
+            # directly beneath the clicked top-bar telemetry pill (zero floating gap!).
+            ls.set_exclusive_zone(win, -1)
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, _get_top_reserved() + 8)
-            ls.set_margin(win, ls.Edge.RIGHT, 12)
-            ls.set_exclusive_zone(win, 0)
+            ls.set_margin(win, ls.Edge.TOP, 30)
+            # Center dropdown directly beneath the clicked top-bar pill (fallback right=180)
+            drop_right = 180
+            try:
+                _, mw, _ = _get_monitor_logical()
+                pos = _hyprctl("cursorpos").strip()
+                if "," in pos and mw > 420:
+                    cx = int(pos.split(",")[0].strip())
+                    drop_right = max(12, min(mw - 400, mw - cx - 190))
+            except Exception:
+                pass
+            ls.set_margin(win, ls.Edge.RIGHT, drop_right)
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         # Escape closes the pull-down popout immediately
@@ -2676,18 +2687,38 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         hw_card.append(hw_lbl)
         sys_box.append(hw_card)
 
-        # Quick controls: Local Model Swapper + Desktop/Minimal Layout Toggle
-        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Quick System Tray controls (moved off top-bar text bloat into this flush dropdown)
+        tray_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        tray_row1.set_homogeneous(True)
+        for lbl, tip, cmd in (
+            ("❯ Ask", "Quick Ask / Command Palette", "awnix-palette"),
+            ("📋 Clip", "Clipboard History", "awnix-clipboard"),
+            ("👁 Vision", "Screen Region Vision", "/home/wzns/.local/bin/awnix-vision region"),
+            ("🎨 Theme", "DarkGlass Theme Picker", "awnix-theme"),
+        ):
+            tb = Gtk.Button(label=lbl)
+            tb.add_css_class("nav-btn")
+            tb.set_tooltip_text(tip)
+            tb.connect("clicked", lambda *_, c=cmd: _launch(c))
+            tray_row1.append(tb)
+        sys_box.append(tray_row1)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         act_row.set_homogeneous(True)
         btn_model = Gtk.Button(label="⚡ Model Lane")
         btn_model.add_css_class("nav-btn")
         btn_model.set_tooltip_text("Open Local Model Engine Swapper (:9444)")
         btn_model.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9444/"))
-        btn_layout = Gtk.Button(label="⇄ Minimal / Desk")
+        btn_pulse = Gtk.Button(label="♥ Full Pulse")
+        btn_pulse.add_css_class("nav-btn")
+        btn_pulse.set_tooltip_text("Drop down live pulse.aitherium.com metrics")
+        btn_pulse.connect("clicked", lambda *_: (win.close(), _launch("/home/wzns/.local/bin/awnix-shell-mode fleet-drop")))
+        btn_layout = Gtk.Button(label="⇄ Minimal/Desk")
         btn_layout.add_css_class("nav-btn")
         btn_layout.set_tooltip_text("Toggle Full Desktop / Minimal Mode (Super+Shift+A)")
         btn_layout.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/aither-desktop toggle-layout"))
         act_row.append(btn_model)
+        act_row.append(btn_pulse)
         act_row.append(btn_layout)
         sys_box.append(act_row)
 
@@ -2791,6 +2822,52 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
     finally:
         if RIGHT_PID_FILE.is_file() and RIGHT_PID_FILE.read_text().strip() == str(os.getpid()):
             RIGHT_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def _toggle_pulse_dropdown() -> int:
+    """Toggle Fleet Pulse (pulse.aitherium.com) as a flush top-bar dropdown directly under the top Waybar (y=30)."""
+    PULSE_CLS = "chrome-pulse.aitherium.com__-Default"
+    existing = _find_client_by_class(PULSE_CLS)
+    if existing:
+        addr = str(existing.get("address") or "")
+        if addr:
+            _hyprctl("dispatch", "closewindow", f"address:{addr}")
+        return 0
+    _, mw, mh = _get_monitor_logical()
+    pw = min(560, max(420, mw - 300))
+    ph = min(720, max(420, mh - 110))
+    px = max(256, mw - pw - 16)
+    try:
+        pos = _hyprctl("cursorpos").strip()
+        if "," in pos:
+            cx = int(pos.split(",")[0].strip())
+            px = max(256, min(mw - pw - 12, cx - pw // 2))
+    except Exception:
+        pass
+    py = 30  # Flush directly beneath the 30px top Waybar
+    subprocess.Popen(
+        [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=https://pulse.aitherium.com/"],
+        env=_hypr_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(40):
+        time.sleep(0.12)
+        c = _find_client_by_class(PULSE_CLS)
+        if c and c.get("address"):
+            addr = str(c["address"])
+            _hyprctl(
+                "--batch",
+                f"dispatch setfloating address:{addr};"
+                f"dispatch pin address:{addr};"
+                f"dispatch movewindowpixel exact {px} {py},address:{addr};"
+                f"dispatch resizewindowpixel exact {pw} {ph},address:{addr};"
+                f"dispatch movewindowpixel exact {px} {py},address:{addr};"
+                f"dispatch alterzorder top,address:{addr}",
+            )
+            return 0
     return 0
 
 
@@ -2906,6 +2983,8 @@ def main(argv: List[str]) -> int:
             return 0
         _spawn_self(f"--hud={cmd}")
         return 0
+    if cmd in ("fleet", "fleet-drop", "pulse"):
+        return _toggle_pulse_dropdown()
     if cmd == "status":
         print(json.dumps({
             "mode": "shell" if (_pid_alive(LEFT_PID_FILE) or _pid_alive(DOCK_PID_FILE)) else "desktop",
