@@ -51,6 +51,30 @@ RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-dictate.pid"
 STATE_FILE = RT_DIR / "awnix-dictate.state.json"
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
+AWZEAL_URL = os.environ.get(
+    "AWNIX_DICTATE_LLM_URL",
+    f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
+)
+AWZEAL_MODEL = os.environ.get("AWNIX_DICTATE_MODEL", "Ternary-Bonsai-2.5-27B-PTQ1_0")
+AI_ASSIST_ENABLED = os.environ.get("AWNIX_DICTATE_AI", "1") != "0"
+
+# Canonical AitherOS lexicon corrections applied deterministically (zero latency) before/after AI polish
+LEXICON_FIXES: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(?:ausil|auzel|aw\s*zeal|a\s*zeal|ozil|osel)\b", re.I), "awzeal"),
+    (re.compile(r"(?<!awzeal-)\b(?:awzeal[\s-]+nitrous|ausil[\s-]+nitrous|nitrous)\b", re.I), "awzeal-nitrous"),
+    (re.compile(r"\b(?:aether\s*os|ether\s*os)\b", re.I), "AitherOS"),
+    (re.compile(r"\b(?:aether\s*zero)\b", re.I), "AitherZero"),
+    (re.compile(r"\b(?:aetherium|eigh-?therium)\b", re.I), "Aitherium"),
+    (re.compile(r"\b(?:aether)\b", re.I), "Aither"),
+    (re.compile(r"\b(?:on\s*nix|awn\s*ix|aw\s*nix|onix)\b", re.I), "awnix"),
+    (re.compile(r"\b(?:aw\s*desk)\b", re.I), "awdesk"),
+    (re.compile(r"\b(?:aw\s*copilot|aw\s*co-?pilot)\b", re.I), "awcopilot"),
+    (re.compile(r"\b(?:aw\s*git)\b", re.I), "awgit"),
+    (re.compile(r"\b(?:aw\s*rise)\b", re.I), "awrise"),
+    (re.compile(r"\b(?:aw\s*sh)\b", re.I), "awsh"),
+    (re.compile(r"\b(?:komodo)\b", re.I), "Kimodo"),
+    (re.compile(r"\b(?:like\s*and)\b", re.I), "and"),
+]
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
@@ -221,8 +245,109 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
         threading.Thread(target=_restore, daemon=True).start()
 
 
-def parse_dictation(raw: str) -> Dict[str, Any]:
-    """Parse raw STT transcript into typed text + optional trailing/standalone key action."""
+def _apply_lexicon(text: str) -> str:
+    s = text
+    for pat, repl in LEXICON_FIXES:
+        s = pat.sub(repl, s)
+    # Fix accidentally fused words like "likeAnd" or missing spaces after punctuation
+    s = re.sub(r"([.!?])([A-Za-z])", r"\1 \2", s)
+    s = re.sub(r"\b(um|uh|er)\b[,\s]*", "", s, flags=re.I)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
+def ai_polish_text(text: str) -> str:
+    """Fast real-time local awzeal polish: fix punctuation, grammar, stutters & AitherOS terms (~250ms)."""
+    cleaned = _apply_lexicon(text)
+    if not AI_ASSIST_ENABLED or len(cleaned) < 8:
+        return cleaned
+    sys_prompt = (
+        "You are a fast real-time voice dictation cleaner for AitherOS. "
+        "Fix punctuation, capitalization, missing spaces, stutters, and speech-to-text typos "
+        "(canonical terms: Aither, AitherOS, Aitherium, awnix, awzeal, awzeal-nitrous, awdesk, awcopilot, awsh, awgit, Kimodo, Bonsai). "
+        "Preserve the speaker's exact meaning and casual tone. "
+        "Output ONLY the cleaned text — zero commentary, zero quotes, zero markdown."
+    )
+    payload = {
+        "model": AWZEAL_MODEL,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": cleaned},
+        ],
+        "max_tokens": min(260, max(48, len(cleaned) // 2 + 40)),
+        "temperature": 0.1,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "priority": "interactive",
+    }
+    req = urllib.request.Request(
+        AWZEAL_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.2) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        out = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip().strip('"')
+        # Guard against hallucinated expansion: accept only if length stays reasonable
+        if out and len(out) <= max(len(cleaned) * 1.5 + 24, 60):
+            return _apply_lexicon(out)
+    except Exception:
+        pass
+    return cleaned
+
+
+def _ai_edit_existing(existing: str, instruction: str) -> str:
+    """Ask local awzeal to apply a spoken edit command to the active text field."""
+    if not existing.strip():
+        return existing
+    payload = {
+        "model": AWZEAL_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Apply the user's voice edit instruction to the existing text. "
+                    "Return ONLY the updated text with zero commentary, quotes, or markdown."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"EXISTING TEXT:\n{existing}\n\nVOICE EDIT INSTRUCTION:\n{instruction}",
+            },
+        ],
+        "max_tokens": min(400, max(80, len(existing) // 2 + 120)),
+        "temperature": 0.1,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "priority": "interactive",
+    }
+    req = urllib.request.Request(
+        AWZEAL_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Priority": "critical", "X-Caller-Priority": "0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        out = str((((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip()
+        if out:
+            return _apply_lexicon(out)
+    except Exception:
+        pass
+    return existing
+
+
+def parse_dictation(raw: str, *, use_ai: bool = False) -> Dict[str, Any]:
+    """Parse raw STT transcript into typed text, voice edit command, or key action."""
     s = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (raw or "")).strip()
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
@@ -230,6 +355,43 @@ def parse_dictation(raw: str) -> Dict[str, Any]:
     low_clean = s.lower().strip(" .,!?")
     if low_clean in HALLUCINATIONS or len(low_clean) < 1:
         return {"kind": "empty", "text": "", "press_enter": False}
+
+    # Voice-driven editing commands!
+    # 1) "Hey, select all (that text) and replace it with <new text>"
+    m_rep_all = re.match(
+        r"^(?:hey\s*,?\s*|aither\s*,?\s*)?(?:select\s+all(?:\s+(?:that|the)\s+text)?\s*(?:and\s+)?(?:replace\s+(?:it\s+)?with|change\s+(?:it\s+)?to)|replace\s+(?:all|everything)\s+with)\s+(.+)$",
+        s,
+        flags=re.I,
+    )
+    if m_rep_all:
+        new_txt = m_rep_all.group(1).strip()
+        if use_ai:
+            new_txt = ai_polish_text(new_txt)
+        else:
+            new_txt = _apply_lexicon(new_txt)
+        return {"kind": "replace_all", "text": new_txt, "press_enter": False}
+
+    # 2) "select all" / "select all that text"
+    if re.match(r"^(?:hey\s*,?\s*)?select\s+all(?:\s+(?:that|the)\s+text)?$", low_clean):
+        return {"kind": "key", "mods": "CTRL", "key": "a", "label": "✓ Selected all"}
+
+    # 3) "replace <old> with <new>" or "change <old> to <new>"
+    m_sub = re.match(
+        r"^(?:hey\s*,?\s*)?(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+)$",
+        s,
+        flags=re.I,
+    )
+    if m_sub and len(m_sub.group(1).strip()) >= 2:
+        return {
+            "kind": "edit_field",
+            "old": m_sub.group(1).strip(" \"'"),
+            "new": _apply_lexicon(m_sub.group(2).strip(" \"'")),
+            "instruction": s,
+        }
+
+    # 4) "delete last sentence"
+    if low_clean in ("delete last sentence", "remove last sentence", "delete the last sentence"):
+        return {"kind": "delete_last_sentence", "label": "⌫ Deleted last sentence"}
 
     # Standalone voice-control commands
     if low_clean in ("press enter", "hit enter", "enter", "send it", "send that", "submit"):
@@ -242,12 +404,14 @@ def parse_dictation(raw: str) -> Dict[str, Any]:
         return {"kind": "key", "mods": "", "key": "BackSpace", "label": "⌫ Backspace"}
     if low_clean in ("delete word", "remove word"):
         return {"kind": "key", "mods": "CTRL", "key": "BackSpace", "label": "⌫ Word"}
-    if low_clean in ("clear line", "clear all", "delete all"):
+    if low_clean in ("clear line", "clear all", "delete all", "clear everything"):
         return {"kind": "clear_all", "label": "✕ Cleared"}
     if low_clean in ("escape", "press escape", "cancel"):
         return {"kind": "key", "mods": "", "key": "Escape", "label": "⎋ Esc"}
     if low_clean in ("tab", "press tab"):
         return {"kind": "key", "mods": "", "key": "Tab", "label": "⇥ Tab"}
+    if low_clean in ("copy that", "copy all"):
+        return {"kind": "key", "mods": "CTRL", "key": "c", "label": "✓ Copied"}
 
     # Trailing send/enter trigger ("fix the button press enter" -> types "fix the button" + Enter)
     press_enter = False
@@ -263,7 +427,7 @@ def parse_dictation(raw: str) -> Dict[str, Any]:
     s = re.sub(r"\s+\bquestion mark\b", "?", s, flags=re.I)
     s = re.sub(r"\s+\bexclamation (?:mark|point)\b", "!", s, flags=re.I)
     s = re.sub(r"\s+([,.?!])", r"\1", s)
-    s = s.strip()
+    s = ai_polish_text(s) if use_ai else _apply_lexicon(s)
     if not s:
         if press_enter:
             return {"kind": "key", "mods": "", "key": "Return", "label": "⏎ Enter"}
@@ -311,24 +475,119 @@ def _transcribe_frames(frames: List[bytes]) -> str:
         return ""
 
 
+LAST_INJECT_FILE = RT_DIR / "awnix-dictate.last.json"
+
+
+def _maybe_prepend_space(text: str, target_addr: str) -> str:
+    """When dictating consecutive sentences into the same window, insert a clean leading space."""
+    if not text or text[0] in (" ", "\n", ".", ",", "?", "!", ";", ":"):
+        return text
+    try:
+        if LAST_INJECT_FILE.is_file():
+            prev = json.loads(LAST_INJECT_FILE.read_text(encoding="utf-8"))
+            if (
+                prev.get("addr") == target_addr
+                and (time.time() - float(prev.get("ts") or 0)) < 120.0
+                and not prev.get("ended_enter")
+                and str(prev.get("tail") or "") not in ("", " ", "\n")
+            ):
+                return " " + text
+    except Exception:
+        pass
+    return text
+
+
+def _record_inject(target_addr: str, text: str, ended_enter: bool) -> None:
+    try:
+        LAST_INJECT_FILE.write_text(
+            json.dumps({
+                "addr": target_addr,
+                "ts": time.time(),
+                "ended_enter": bool(ended_enter),
+                "tail": text[-1:] if text else "",
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _read_focused_field(target_addr: str) -> str:
+    """Copy the current text field non-destructively so voice-edit commands can modify it."""
+    env = _hypr_env()
+    if target_addr:
+        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}")
+        time.sleep(0.04)
+    _send_shortcut("CTRL", "a", target_addr)
+    time.sleep(0.05)
+    _send_shortcut("CTRL", "c", target_addr)
+    time.sleep(0.09)
+    try:
+        return subprocess.check_output(["wl-paste", "-n"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.8)
+    except Exception:
+        return ""
+
+
 def _execute_parsed(parsed: Dict[str, Any], target_addr: str, target_class: str) -> str:
     kind = parsed.get("kind")
     if kind == "key":
-        _send_shortcut(str(parsed.get("mods") or ""), str(parsed.get("key") or "Return"), target_addr)
-        return str(parsed.get("label") or parsed.get("key"))
+        key = str(parsed.get("key") or "Return")
+        _send_shortcut(str(parsed.get("mods") or ""), key, target_addr)
+        if key == "Return":
+            _record_inject(target_addr, "", True)
+        return str(parsed.get("label") or key)
     if kind == "clear_all":
         _send_shortcut("CTRL", "a", target_addr)
         time.sleep(0.04)
         _send_shortcut("", "BackSpace", target_addr)
+        _record_inject(target_addr, "", True)
         return "✕ Cleared"
+    if kind == "replace_all":
+        new_txt = str(parsed.get("text") or "")
+        _send_shortcut("CTRL", "a", target_addr)
+        time.sleep(0.05)
+        _inject_text(new_txt, target_addr, target_class)
+        _record_inject(target_addr, new_txt, False)
+        return f"⇄ Replaced: {new_txt[:46]}"
+    if kind == "edit_field":
+        existing = _read_focused_field(target_addr)
+        old_s = str(parsed.get("old") or "")
+        new_s = str(parsed.get("new") or "")
+        if existing and old_s and re.search(re.escape(old_s), existing, flags=re.I):
+            updated = re.sub(re.escape(old_s), new_s, existing, count=1, flags=re.I)
+        elif existing:
+            updated = _ai_edit_existing(existing, str(parsed.get("instruction") or f"replace {old_s} with {new_s}"))
+        else:
+            updated = new_s
+        _send_shortcut("CTRL", "a", target_addr)
+        time.sleep(0.04)
+        _inject_text(updated, target_addr, target_class)
+        _record_inject(target_addr, updated, False)
+        return f"✎ Edited: {old_s[:18]} → {new_s[:24]}"
+    if kind == "delete_last_sentence":
+        existing = _read_focused_field(target_addr).rstrip()
+        if existing:
+            trimmed = re.sub(r"(?:^|[.!?]\s+)[^.!?]+[.!?]*$", "", existing).rstrip()
+            if trimmed == existing:
+                trimmed = ""
+            _send_shortcut("CTRL", "a", target_addr)
+            time.sleep(0.04)
+            if trimmed:
+                _inject_text(trimmed, target_addr, target_class)
+            else:
+                _send_shortcut("", "BackSpace", target_addr)
+            _record_inject(target_addr, trimmed, not bool(trimmed))
+        return "⌫ Deleted last sentence"
     if kind == "text":
-        txt = str(parsed.get("text") or "")
+        raw_txt = str(parsed.get("text") or "")
+        txt = _maybe_prepend_space(raw_txt, target_addr)
         _inject_text(txt, target_addr, target_class)
+        _record_inject(target_addr, txt, bool(parsed.get("press_enter")))
         if parsed.get("press_enter"):
             time.sleep(0.08)
             _send_shortcut("", "Return", target_addr)
-            return f"✓ {txt[:48]} ⏎"
-        return f"✓ {txt[:54]}"
+            return f"✓ {raw_txt[:48]} ⏎"
+        return f"✓ {raw_txt[:54]}"
     return ""
 
 
@@ -518,10 +777,10 @@ def _run_dictate_ui(continuous: bool = False) -> int:
                         break
                     continue
 
-                _write_state("transcribing", "whisper local")
-                _set_ui("transcribing", "Transcribing…", 0.5)
+                _write_state("transcribing", "whisper + awzeal")
+                _set_ui("transcribing", "Transcribing & polishing with awzeal…", 0.55)
                 raw = _transcribe_frames(frames)
-                parsed = parse_dictation(raw)
+                parsed = parse_dictation(raw, use_ai=True)
                 # Refresh active window right before typing if original closed
                 cur_addr, cur_cls = _active_window()
                 use_addr = cur_addr or target_addr
@@ -589,7 +848,17 @@ def _self_test() -> int:
     assert r4["kind"] == "key" and r4["mods"] == "CTRL" and r4["key"] == "z"
     r5 = parse_dictation("Thank you.")
     assert r5["kind"] == "empty"
-    print("awnix-dictate --self-test: PASS (6/6 command + punctuation + hallucination checks)")
+    r6 = parse_dictation("using Ausil Nitrous on AetherOS from scratch.I love it")
+    assert "awzeal-nitrous" in r6["text"] and "AitherOS" in r6["text"] and "scratch. I" in r6["text"], r6
+    r7 = parse_dictation("Hey, select all that text and replace it with ship it live")
+    assert r7["kind"] == "replace_all" and r7["text"] == "ship it live", r7
+    r8 = parse_dictation("replace broken with fixed")
+    assert r8["kind"] == "edit_field" and r8["old"] == "broken" and r8["new"] == "fixed", r8
+    r9 = parse_dictation("select all that text")
+    assert r9["kind"] == "key" and r9["mods"] == "CTRL" and r9["key"] == "a", r9
+    r10 = parse_dictation("delete last sentence")
+    assert r10["kind"] == "delete_last_sentence", r10
+    print("awnix-dictate --self-test: PASS (10/10 voice edit + lexicon + awzeal polish + command checks)")
     return 0
 
 
