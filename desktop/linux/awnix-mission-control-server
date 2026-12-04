@@ -1819,6 +1819,7 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   <div class="top">
     <div class="title"><span style="color:var(--cyan)">✦</span> Decision Center <span id="cnt" class="badge mono">loading…</span></div>
     <div class="bar">
+      <button id="layoutBtn" class="btn" onclick="toggleLayout()" title="Switch between Minimal Mode and Full Desktop (Super+Shift+A)">⇄ Full Desktop</button>
       <button class="btn pri" onclick="readTop()">🔊 Read Top Aloud</button>
       <button class="btn warn" onclick="parkStale()">✓ Clear Stale Watchdogs</button>
       <button class="btn" onclick="loadCards()">↻ Refresh</button>
@@ -1926,8 +1927,38 @@ async function loadCards() {
     document.getElementById("list").innerHTML = `<div class="empty">Failed to fetch decisions: ${e}</div>`;
   }
 }
+async function syncLayoutBtn() {
+  try {
+    const d = await fetch("/api/layout/state").then(r => r.json());
+    const btn = document.getElementById("layoutBtn");
+    if (!btn || !d.ok) return;
+    if (d.layout === "minimal") {
+      btn.textContent = "⇄ Exit Minimal · Full Desktop";
+      btn.className = "btn pri";
+    } else {
+      btn.textContent = "⇄ Minimal Mode";
+      btn.className = "btn";
+    }
+  } catch (_) {}
+}
+async function toggleLayout() {
+  toast("Switching desktop layout…");
+  try {
+    const d = await fetch("/api/layout/toggle", { method: "POST" }).then(r => r.json());
+    if (d.ok) {
+      toast(d.layout === "desktop" ? "Restored Full Desktop" : "Switched to Minimal Mode");
+      syncLayoutBtn();
+    } else {
+      toast("Layout switch failed: " + (d.error || "unknown"));
+    }
+  } catch (e) {
+    toast("Layout switch failed: " + e);
+  }
+}
 loadCards();
+syncLayoutBtn();
 setInterval(loadCards, 15000);
+setInterval(syncLayoutBtn, 15000);
 </script>
 </body>
 </html>
@@ -2120,6 +2151,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/windows":
             self._json(200, _get_windows())
             return
+        if p == "/api/layout/state":
+            cfg_path = Path.home() / ".config/awnix/desktop.json"
+            layout = "desktop"
+            try:
+                if cfg_path.is_file():
+                    mods = json.loads(cfg_path.read_text(encoding="utf-8")).get("modules") or {}
+                    if not any(bool(mods.get(k, False)) for k in ("left_rail", "bottom_dock", "mmo_hotbar")):
+                        layout = "minimal"
+            except Exception:
+                pass
+            self._json(200, {"ok": True, "layout": layout})
+            return
         self._send(404, b"Not found", "text/plain")
 
     def do_POST(self) -> None:
@@ -2182,6 +2225,34 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
+            return
+
+        if p == "/api/layout/toggle":
+            try:
+                tool = "/home/wzns/.local/bin/aither-desktop"
+                if not os.path.isfile(tool):
+                    tool = "aither-desktop"
+                out = subprocess.check_output(
+                    [tool, "toggle-layout"],
+                    env=_hypr_env(),
+                    text=True,
+                    stderr=subprocess.STDOUT,
+                    timeout=10,
+                )
+                layout = "desktop"
+                try:
+                    parsed = json.loads(out.strip().splitlines()[-1])
+                    if isinstance(parsed, dict) and parsed.get("layout"):
+                        layout = str(parsed["layout"])
+                except Exception:
+                    cfg_path = Path.home() / ".config/awnix/desktop.json"
+                    if cfg_path.is_file():
+                        mods = json.loads(cfg_path.read_text(encoding="utf-8")).get("modules") or {}
+                        if not any(bool(mods.get(k, False)) for k in ("left_rail", "bottom_dock", "mmo_hotbar")):
+                            layout = "minimal"
+                self._json(200, {"ok": True, "layout": layout})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
             return
 
         if p == "/a2a":

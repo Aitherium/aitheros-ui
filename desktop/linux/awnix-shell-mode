@@ -711,8 +711,44 @@ def _awconnect_client_info() -> Optional[Dict[str, Any]]:
     return _find_client_by_class(AWCONNECT_CLASS)
 
 
+def _taskbar_clients() -> List[Dict[str, Any]]:
+    """Return all Hyprland clients belonging to the Aither taskbar embed (including auth-redirected clones)."""
+    found: List[Dict[str, Any]] = []
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            cls_name = str(c.get("class") or "")
+            title = str(c.get("title") or "").strip()
+            if cls_name == TASKBAR_CLASS or (
+                title.startswith("Aither taskbar")
+                and ("local-handoff" in cls_name or "embed_taskbar" in cls_name or "aitherium.com" in cls_name)
+            ):
+                found.append(c)
+    except Exception:
+        pass
+    # Prefer the canonical TASKBAR_CLASS window first so duplicates close cleanly.
+    found.sort(key=lambda c: (0 if c.get("class") == TASKBAR_CLASS else 1, str(c.get("address") or "")))
+    return found
+
+
 def _taskbar_client_info() -> Optional[Dict[str, Any]]:
-    return _find_client_by_class(TASKBAR_CLASS)
+    clients = _taskbar_clients()
+    if len(clients) > 1:
+        for extra in clients[1:]:
+            extra_addr = str(extra.get("address") or "")
+            if extra_addr:
+                _hyprctl("dispatch", "closewindow", f"address:{extra_addr}")
+    return clients[0] if clients else None
+
+
+def _get_monitor_reserved() -> Tuple[int, int, int, int]:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        if mons and isinstance(mons[0].get("reserved"), list) and len(mons[0]["reserved"]) >= 4:
+            r = mons[0]["reserved"]
+            return (max(0, int(r[0] or 0)), max(0, int(r[1] or 0)), max(0, int(r[2] or 0)), max(0, int(r[3] or 0)))
+    except Exception:
+        pass
+    return (0, 0, 0, 0)
 
 
 def _active_workspace_id() -> int:
@@ -1928,25 +1964,27 @@ def _run_left_rail() -> int:
                         gb_u = snap["vram_used_mb"] / 1024.0
                         gb_t = snap["vram_tot_mb"] / 1024.0
                         temp_s = f" {snap['gpu_temp']}°" if snap["gpu_temp"] else ""
-                        hw_text = f"◈ 5070 {gb_u:.1f}/{gb_t:.0f}G{temp_s} · RAM {snap['ram_pct']}%"
+                        hw_text = f"◈ {gb_u:.1f}G{temp_s} · {snap['ram_pct']}%"
+                        hw_tip = f"RTX 5070 {gb_u:.1f}/{gb_t:.0f} GiB{temp_s} · RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
                     else:
-                        hw_text = f"RAM {snap['ram_pct']}% · load {snap['load']}"
+                        hw_text = f"RAM {snap['ram_pct']}%"
+                        hw_tip = f"Host RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
                     (st_dir / "top-hw.json").write_text(json.dumps({
                         "text": hw_text,
-                        "tooltip": f"RTX 5070 VRAM & Host RAM (load {snap['load']}) — Click: System HUD",
+                        "tooltip": hw_tip,
                         "class": "ok",
                     }))
                     hosts = [h for h in (pulse.get("hosts") or []) if isinstance(h, dict)]
                     if hosts:
                         live_n = sum(1 for h in hosts if not h.get("stale"))
-                        tip_lines = [f"{'●' if not h.get('stale') else '○'} {h.get('host')} {h.get('units_active','?')}/{h.get('units_total','?')}" for h in hosts]
-                        fl_text = f"♥ Fleet {live_n}/{len(hosts)}"
+                        tip_lines = [telem_text] + [f"{'●' if not h.get('stale') else '○'} {h.get('host')} {h.get('units_active','?')}/{h.get('units_total','?')}" for h in hosts]
+                        fl_text = f"♥ {live_n}/{len(hosts)}"
                         fl_tip = "\n".join(tip_lines) + "\nClick: pulse.aitherium.com"
-                        fl_cls = "ok" if live_n == len(hosts) else "warn"
+                        fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
                     else:
-                        fl_text = f"♥ awnix0"
-                        fl_tip = f"awnix0 · load {snap['load']} — Click: pulse.aitherium.com"
-                        fl_cls = "ok"
+                        fl_text = "♥ 1/1"
+                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: pulse.aitherium.com"
+                        fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
                         "tooltip": fl_tip,
@@ -2471,10 +2509,13 @@ def _run_bottom_dock() -> int:
             _, mw, mh = _get_monitor_logical()
 
             is_open = (title == "Aither taskbar · open")
-            top_h = _get_top_reserved()
+            left_r, top_h, _right_r, _bot_r = _get_monitor_reserved()
+            # Keep popovers cleanly ABOVE the bottom dock/MMO hotbar and RIGHT of the left rail
+            # so neither Layer.TOP bar clips the Ai Apps sheet or pushes it off the bottom edge!
+            usable_h = max(320, mh - top_h - BOTTOM_DOCK_H - 18)
+            min_x = left_r + 8 if left_r > 0 else 8
             if is_open:
                 if not last_open or open_box[2] == 0:
-                    # Anchor popover ONLY to the clicked corner — never expand opaque Chromium across 1920px!
                     cx = mw - 80
                     try:
                         pos = _hyprctl("cursorpos").strip()
@@ -2484,19 +2525,20 @@ def _run_bottom_dock() -> int:
                         pass
                     if cx >= int(mw * 0.62):
                         # Bottom-right: Calendar / Tray / Notifications / User menu
-                        pw = min(360, mw)
-                        ph = min(460, mh - top_h - 40)
-                        px = max(0, mw - pw)
-                    elif cx <= int(mw * 0.35):
-                        # Bottom-left: Start / App menu / Quick actions
-                        pw = min(480, mw)
-                        ph = min(640, mh - top_h - 40)
-                        px = 0
+                        pw = min(380, max(280, mw - min_x - 16))
+                        ph = min(520, usable_h)
+                        px = max(min_x, mw - pw - 8)
+                    elif cx <= int(mw * 0.42):
+                        # Bottom-left: Ai Start / App Launcher opens UPWARD above the dock & clear of left rail
+                        pw = min(560, max(360, mw - min_x - 24))
+                        ph = min(680, usable_h)
+                        px = min_x
                     else:
-                        pw = min(560, mw)
-                        ph = min(520, mh - top_h - 40)
-                        px = max(0, min(mw - pw, cx - pw // 2))
-                    open_box = (px, mh - ph, pw, ph)
+                        pw = min(560, max(360, mw - min_x - 24))
+                        ph = min(560, usable_h)
+                        px = max(min_x, min(mw - pw - 8, cx - pw // 2))
+                    py = max(top_h + 8, mh - BOTTOM_DOCK_H - ph - 8)
+                    open_box = (px, py, pw, ph)
                 wx, wy, ww, wh = open_box
             else:
                 open_box = (0, 0, 0, 0)
@@ -2520,6 +2562,8 @@ def _run_bottom_dock() -> int:
                     cmds.append(f"dispatch setfloating address:{addr}")
                 if need_pin:
                     cmds.append(f"dispatch pin address:{addr}")
+                # Move UP first, then resize, then re-pin coordinates so Hyprland never expands downward off-screen!
+                cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
                 cmds.append(f"dispatch resizewindowpixel exact {ww} {wh},address:{addr}")
                 cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{addr}")
                 if is_open:
@@ -2540,7 +2584,7 @@ def _run_bottom_dock() -> int:
 
 
 # =============================================================================
-# 4. ON-DEMAND LINUX SYSTEM / SPIRITS / NOTES HUD DRAWER (Zero fake Chat/Inbox!)
+# 4. TOP-RIGHT PULL-DOWN HEALTH METRICS POPOUT (Compact Card, Zero Redundant Spirits Sidebar!)
 # =============================================================================
 def _run_hud_drawer(initial_tab: str = "system") -> int:
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
@@ -2553,33 +2597,44 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
     def _on_activate(a):
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Linux HUD")
+        win.set_title("Aither Health Popout")
         win.set_decorated(False)
-        win.set_default_size(340, 820)
+        win.set_default_size(380, 500)
 
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-shell-hud")
             ls.set_layer(win, ls.Layer.OVERLAY)
-            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            # Pull-down popout anchored ONLY to top-right (never a full-height sidebar!)
             ls.set_anchor(win, ls.Edge.TOP, True)
-            ls.set_anchor(win, ls.Edge.BOTTOM, True)
-            ls.set_margin(win, ls.Edge.TOP, TOP_BAR_H)
-            ls.set_margin(win, ls.Edge.BOTTOM, BOTTOM_DOCK_H)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, _get_top_reserved() + 8)
+            ls.set_margin(win, ls.Edge.RIGHT, 12)
             ls.set_exclusive_zone(win, 0)
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
+        # Escape closes the pull-down popout immediately
+        key_ctrl = Gtk.EventControllerKey()
+        def _on_key(_ctrl, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        key_ctrl.connect("key-pressed", _on_key)
+        win.add_controller(key_ctrl)
+
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         root.add_css_class("rail-right")
-        root.set_size_request(340, -1)
+        root.set_size_request(380, 480)
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_lbl = Gtk.Label()
-        hdr_lbl.set_markup("<b>✦ Aither HUD</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        hdr_lbl.set_markup("<b>✦ Health &amp; Telemetry</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
         hdr_lbl.set_xalign(0.0)
         hdr_lbl.set_hexpand(True)
         x_btn = Gtk.Button(label="✕")
         x_btn.add_css_class("nav-btn")
+        x_btn.set_tooltip_text("Close (Esc)")
         x_btn.connect("clicked", lambda *_: win.close())
         top.append(hdr_lbl)
         top.append(x_btn)
@@ -2599,7 +2654,8 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                 else:
                     b.remove_css_class("active")
 
-        for tid, tlabel in (("system", "System"), ("spirits", "Spirits"), ("notes", "Notes")):
+        # Consolidated Health Metrics + Scratch Notes only (redundant Spirits tab removed)
+        for tid, tlabel in (("system", "Health Metrics"), ("notes", "Notes")):
             b = Gtk.Button(label=tlabel)
             b.add_css_class("tab-btn")
             b.connect("clicked", lambda *_, t=tid: _select_tab(t))
@@ -2607,8 +2663,9 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
             tab_btns[tid] = b
         root.append(tabs_box)
 
-        # ---- SYSTEM TAB ----
+        # ---- HEALTH METRICS TAB ----
         sys_scroll = Gtk.ScrolledWindow()
+        sys_scroll.set_vexpand(True)
         sys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         hw_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         hw_card.add_css_class("card")
@@ -2619,6 +2676,21 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         hw_card.append(hw_lbl)
         sys_box.append(hw_card)
 
+        # Quick controls: Local Model Swapper + Desktop/Minimal Layout Toggle
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        act_row.set_homogeneous(True)
+        btn_model = Gtk.Button(label="⚡ Model Lane")
+        btn_model.add_css_class("nav-btn")
+        btn_model.set_tooltip_text("Open Local Model Engine Swapper (:9444)")
+        btn_model.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9444/"))
+        btn_layout = Gtk.Button(label="⇄ Minimal / Desk")
+        btn_layout.add_css_class("nav-btn")
+        btn_layout.set_tooltip_text("Toggle Full Desktop / Minimal Mode (Super+Shift+A)")
+        btn_layout.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/aither-desktop toggle-layout"))
+        act_row.append(btn_model)
+        act_row.append(btn_layout)
+        sys_box.append(act_row)
+
         fleet_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         fleet_card.add_css_class("card")
         fleet_lbl = Gtk.Label(label="Querying pulse.aitherium.com…")
@@ -2628,7 +2700,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         fleet_card.append(fleet_lbl)
         sys_box.append(fleet_card)
 
-        proc_hdr = Gtk.Label(label="TOP LINUX PROCESSES (/proc)")
+        proc_hdr = Gtk.Label(label="TOP PROCESSES (/proc)")
         proc_hdr.set_xalign(0.0)
         proc_hdr.add_css_class("section-hdr")
         sys_box.append(proc_hdr)
@@ -2642,15 +2714,25 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                 GLib.idle_add(_paint, snap, pulse)
 
             def _paint(snap, pulse):
+                def _dot(ok: bool, name: str) -> str:
+                    c = "#4ADE80" if ok else "#64748B"
+                    return f"<span foreground='{c}'>●</span>{name}"
+                svc_line = "  ".join([
+                    _dot(snap["node_ok"], "Node"),
+                    _dot(snap["model_ok"], "LLM"),
+                    _dot(snap["voice_ok"], "Voice"),
+                    _dot(snap["rc_ok"], "RC"),
+                    _dot(snap["awsh_ok"], "awsh"),
+                ])
                 hw_lbl.set_markup(
-                    f"<b>LINUX HOST · awnix0</b>\n"
-                    f"Load: <span foreground='#00E5FF'>{snap['load']}</span>   RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)\n"
+                    f"<b>HOST HEALTH · awnix0</b>\n"
                     f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
-                    f"Power: {snap['bat_pct'] or 'AC'}   awsh: {'UP' if snap['awsh_ok'] else 'standby'}"
+                    f"RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)   Load: <span foreground='#00E5FF'>{snap['load']}</span>\n"
+                    f"Power: {snap['bat_pct'] or 'AC'}   Services: {svc_line}"
                 )
                 hosts = pulse.get("hosts") or []
                 if hosts:
-                    lines = ["<b>FLEET PULSE (LIVE · NO WSL)</b>"]
+                    lines = ["<b>FLEET PULSE (LIVE)</b>"]
                     for h in hosts:
                         if not isinstance(h, dict):
                             continue
@@ -2668,7 +2750,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                     nxt = ch.get_next_sibling()
                     proc_list.remove(ch)
                     ch = nxt
-                for p in snap["procs"][:14]:
+                for p in snap["procs"][:10]:
                     pl = Gtk.Label(label=f"{p['pid']:>6}  {p['cpu']:>4}%  {p['mb']:>4}M  {p['comm']}")
                     pl.set_xalign(0.0)
                     pl.add_css_class("mono")
@@ -2682,33 +2764,6 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         GLib.timeout_add_seconds(5, _refresh_sys)
         sys_scroll.set_child(sys_box)
         stack.add_named(sys_scroll, "system")
-
-        # ---- SPIRITS TAB ----
-        sp_scroll = Gtk.ScrolledWindow()
-        sp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        for _ag_id, name, role, hexcol, cmd in SPIRITS:
-            row_btn = Gtk.Button()
-            row_btn.add_css_class("card")
-            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            orb = Gtk.Label()
-            orb.set_markup(f"<span foreground='{hexcol}' size='large'>✦</span>")
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            vb.set_hexpand(True)
-            nl = Gtk.Label()
-            nl.set_xalign(0.0)
-            nl.set_markup(f"<b>{name}</b>")
-            rl = Gtk.Label(label=role)
-            rl.set_xalign(0.0)
-            rl.add_css_class("muted")
-            vb.append(nl)
-            vb.append(rl)
-            hb.append(orb)
-            hb.append(vb)
-            row_btn.set_child(hb)
-            row_btn.connect("clicked", lambda *_, c=cmd: _launch(c))
-            sp_box.append(row_btn)
-        sp_scroll.set_child(sp_box)
-        stack.add_named(sp_scroll, "spirits")
 
         # ---- NOTES TAB ----
         notes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -2726,7 +2781,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         stack.add_named(notes_box, "notes")
 
         root.append(stack)
-        _select_tab(initial_tab if initial_tab in tab_btns else "system")
+        _select_tab("notes" if initial_tab == "notes" else "system")
         win.set_child(root)
         win.present()
 
