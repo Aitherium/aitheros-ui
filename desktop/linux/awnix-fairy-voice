@@ -789,28 +789,39 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         win.set_child(revealer)
 
         st = {"idx": 0, "hovered": False, "close_id": 0}
-        def _fly_out_and_quit():
+        def _fly_out_and_quit(force: bool = False):
+            st["close_id"] = 0
+            if not force and st["hovered"]:
+                return False
             revealer.set_reveal_child(False)
             GLib.timeout_add(250, lambda: (a.quit(), False)[1])
             return False
 
         click = Gtk.GestureClick.new()
-        click.connect("pressed", lambda *_: _fly_out_and_quit())
-        row.add_controller(click)
+        click.connect("pressed", lambda *_: _fly_out_and_quit(force=True))
+        win.add_controller(click)
 
         mot = Gtk.EventControllerMotion.new()
-        def _enter(*_):
+        def _hold_hover(*_):
+            was = st["hovered"]
             st["hovered"] = True
             if st["close_id"]:
                 GLib.source_remove(st["close_id"])
                 st["close_id"] = 0
+            if not was:
+                status_l.set_text("● pinned while hovered · click to dismiss")
         def _leave(*_):
             st["hovered"] = False
-            if st["idx"] >= len(words) and not st["close_id"]:
-                st["close_id"] = GLib.timeout_add(2400, _fly_out_and_quit)
-        mot.connect("enter", _enter)
+            if st["idx"] >= len(words):
+                status_l.set_text("click to dismiss")
+                if not st["close_id"]:
+                    st["close_id"] = GLib.timeout_add(2400, _fly_out_and_quit)
+            else:
+                status_l.set_text("● speaking")
+        mot.connect("enter", _hold_hover)
+        mot.connect("motion", _hold_hover)
         mot.connect("leave", _leave)
-        row.add_controller(mot)
+        win.add_controller(mot)
 
         # Animate fairy wings + hover bob at ~30 fps
         def _anim_tick() -> bool:
@@ -829,9 +840,12 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 body_l.set_text(shown + cursor)
                 return True
             anim["speaking"] = False
-            status_l.set_text("click to dismiss")
-            if not st["hovered"] and not st["close_id"]:
-                st["close_id"] = GLib.timeout_add(linger_ms, _fly_out_and_quit)
+            if st["hovered"]:
+                status_l.set_text("● pinned while hovered · click to dismiss")
+            else:
+                status_l.set_text("click to dismiss")
+                if not st["close_id"]:
+                    st["close_id"] = GLib.timeout_add(linger_ms, _fly_out_and_quit)
             return False
 
         _tick()
