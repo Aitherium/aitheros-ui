@@ -3158,6 +3158,8 @@ def _run_topbar_pulldown(kind: str) -> int:
     margin_right_map = {
         "theme": 22,
         "power": 56,
+        "wifi": 100,
+        "bluetooth": 128,
         "agent": 165,
         "posture": 200,
         "audio": 240,
@@ -3165,6 +3167,8 @@ def _run_topbar_pulldown(kind: str) -> int:
     width_map = {
         "power": 300,
         "audio": 320,
+        "wifi": 320,
+        "bluetooth": 310,
         "theme": 260,
         "agent": 340,
         "posture": 340,
@@ -3435,6 +3439,85 @@ def _run_topbar_pulldown(kind: str) -> int:
             arow.append(b2)
             card.append(arow)
 
+        elif kind == "wifi":
+            wifi_on = True
+            try:
+                wifi_on = subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip().lower() == "enabled"
+            except Exception:
+                pass
+            _hdr("Wi-Fi & Network", f"<span foreground='{'#34D399' if wifi_on else '#64748B'}' size='small'>{'ON' if wifi_on else 'OFF'}</span>")
+            tbtn = Gtk.Button(label="Turn Wi-Fi OFF" if wifi_on else "Turn Wi-Fi ON")
+            tbtn.add_css_class("user-action-btn")
+            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["nmcli", "radio", "wifi", "off" if wifi_on else "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+            card.append(tbtn)
+            if wifi_on:
+                _sub("NETWORKS")
+                nets: List[Tuple[str, str, bool]] = []
+                seen_ssids = set()
+                try:
+                    raw = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+                    )
+                    for ln in raw.splitlines():
+                        parts = ln.split(":")
+                        if len(parts) >= 3:
+                            in_use = parts[0].strip() == "*"
+                            ssid = parts[1].strip()
+                            sig = parts[2].strip()
+                            if ssid and ssid not in seen_ssids:
+                                seen_ssids.add(ssid)
+                                nets.append((ssid, sig, in_use))
+                except Exception:
+                    pass
+                for ssid, sig, in_use in nets[:6]:
+                    nb = Gtk.Button(label=f"{'● ' if in_use else '○ '}{ssid[:26]}  ({sig}%)")
+                    nb.add_css_class("primary-pill" if in_use else "user-action-btn")
+                    nb.connect("clicked", lambda *_, _s=ssid: (subprocess.Popen(["nmcli", "dev", "wifi", "connect", _s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(nb)
+            adv = Gtk.Button(label="Network Connections…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("nm-connection-editor"), a.quit()))
+            card.append(adv)
+
+        elif kind == "bluetooth":
+            bt_on = False
+            try:
+                out = subprocess.check_output(["bluetoothctl", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                bt_on = "Powered: yes" in out
+            except Exception:
+                pass
+            _hdr("Bluetooth", f"<span foreground='{'#34D399' if bt_on else '#64748B'}' size='small'>{'ON' if bt_on else 'OFF'}</span>")
+            tbtn = Gtk.Button(label="Turn Bluetooth OFF" if bt_on else "Turn Bluetooth ON")
+            tbtn.add_css_class("user-action-btn")
+            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["bluetoothctl", "power", "off" if bt_on else "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+            card.append(tbtn)
+            if bt_on:
+                _sub("PAIRED DEVICES")
+                devs: List[Tuple[str, str, bool]] = []
+                try:
+                    raw = subprocess.check_output(["bluetoothctl", "devices", "Paired"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                    conn_raw = subprocess.check_output(["bluetoothctl", "devices", "Connected"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                    for ln in raw.splitlines():
+                        parts = ln.strip().split(None, 2)
+                        if len(parts) >= 3 and parts[0] == "Device":
+                            mac, name = parts[1], parts[2]
+                            devs.append((mac, name, mac in conn_raw))
+                except Exception:
+                    pass
+                if not devs:
+                    _sub("No paired devices")
+                for mac, name, is_conn in devs[:6]:
+                    db = Gtk.Button(label=f"{'● ' if is_conn else '○ '}{name[:28]}")
+                    db.add_css_class("primary-pill" if is_conn else "user-action-btn")
+                    act_bt = "disconnect" if is_conn else "connect"
+                    db.connect("clicked", lambda *_, _a=act_bt, _m=mac: (subprocess.Popen(["bluetoothctl", _a, _m], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(db)
+            adv = Gtk.Button(label="Bluetooth Manager…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("blueman-manager"), a.quit()))
+            card.append(adv)
+
         elif kind == "theme":
             cur_file = Path.home() / ".config/awnix/theme/current"
             cur_theme = cur_file.read_text(encoding="utf-8").strip() if cur_file.is_file() else "aitherium-dark-glass"
@@ -3561,7 +3644,7 @@ def main(argv: List[str]) -> int:
         return _run_user_hub_popup()
     if cmd.startswith("--pulldown="):
         return _run_topbar_pulldown(cmd.split("=", 1)[1])
-    if cmd in ("pulldown", "power", "audio", "agent", "posture", "theme"):
+    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
         if _pid_alive(PULLDOWN_PID_FILE):

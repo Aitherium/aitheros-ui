@@ -1222,9 +1222,8 @@ def _run_daemon() -> int:
                     it = chunk[i]
                     if it.get("domain_match") and meta["kind"] == "adaptive_skills":
                         b.add_css_class("running")
-                    col = it.get("color", meta["color"])
                     ico = GLib.markup_escape_text(it.get("icon", "\uf0e7"))
-                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
                     sw["lbl"].set_text(it.get("label", ""))
                     why = f"Adapted for {dom_now} context (score {it.get('score')})" if it.get("domain_match") else f"Global skill (score {it.get('score')})"
                     b.set_tooltip_text(f"{it.get('label', '')} — {it.get('desc', '')}\n{why}")
@@ -1247,9 +1246,8 @@ def _run_daemon() -> int:
                         sw["lbl"].add_css_class("muted")
                         b.set_tooltip_text("Empty dock slot · 3F Swipe Down or Super+Shift+Down docks active window here")
                     elif ent.get("kind") == "workspace":
-                        col = ent["color"]
                         ico = GLib.markup_escape_text(ent["icon"])
-                        sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
                         sw["lbl"].set_text(ent["label"])
                         b.set_tooltip_text(f"Switch to Desktop {ent['ws']}")
                     else:
@@ -1257,8 +1255,8 @@ def _run_daemon() -> int:
                             b.add_css_class("docked")
                         else:
                             b.add_css_class("running")
-                        ico_raw, col = _icon_styled(ent["class"], ent["title"])
-                        sw["ico"].set_markup(f"<span foreground='{col}'>{GLib.markup_escape_text(ico_raw)}</span>")
+                        ico_raw, _col = _icon_styled(ent["class"], ent["title"])
+                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{GLib.markup_escape_text(ico_raw)}</span>")
                         sw["lbl"].set_text(_short_label(ent["class"], ent["title"]))
                         b.set_tooltip_text(f"{ent['title'] or ent['class']}\nClick to focus/recall · Right-click to close")
             else:
@@ -1276,9 +1274,8 @@ def _run_daemon() -> int:
                     m = (it.get("match") or "").lower()
                     if m and m in live_classes:
                         b.add_css_class("running")
-                    col = it.get("color", meta["color"])
                     ico = GLib.markup_escape_text(it.get("icon", "\uf005"))
-                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
                     sw["lbl"].set_text(it.get("label", ""))
                     b.set_tooltip_text(f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}\n{it.get('cmd', '')}\nRight-click to pin active app here")
 
