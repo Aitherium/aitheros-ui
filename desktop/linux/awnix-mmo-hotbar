@@ -859,20 +859,75 @@ def _run_daemon() -> int:
         top_seam.set_can_target(False)
         fixed.put(top_seam, 0, 0)
 
-        # 1. Transparent hover-glow button bridges over left/right AitherVeil taskbar buttons
-        for bx, bw, tip, lcmd, rcmd in TASKBAR_BRIDGES:
-            btn = Gtk.Button()
-            btn.add_css_class("bridge-btn")
-            btn.set_size_request(bw, BAR_H - 8)
-            btn.set_tooltip_text(tip)
-            btn.connect("clicked", lambda *_, c=lcmd: _launch(c))
-            if rcmd:
-                rc = Gtk.GestureClick.new()
-                rc.set_button(3)
-                rc.connect("pressed", lambda _g, _n, _x, _y, c=rcmd: _launch(c))
-                btn.add_controller(rc)
-            fixed.put(btn, bx, 4)
-            bridge_rects.append((bx, 0, bw, BAR_H))
+        # 1. Context-Adaptive Left Wing (x=8..216, 208px) & Right Wing (x=1488..1912, 424px)
+        #    Dynamically swaps tools/skills as you switch active Hyprland windows (code/web/chat/media/ops)!
+        LEFT_WING_X, LEFT_WING_W = 8, 208
+        RIGHT_WING_X, RIGHT_WING_W = 1488, 424
+
+        left_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        left_wing.add_css_class("mmo-frame")
+        left_wing.add_css_class("lvl-5")
+        left_wing.set_size_request(LEFT_WING_W, BAR_H)
+
+        right_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        right_wing.add_css_class("mmo-frame")
+        right_wing.add_css_class("lvl-7")
+        right_wing.set_size_request(RIGHT_WING_W, BAR_H)
+
+        wing_dom_lbl = Gtk.Label(label="WEB")
+        wing_dom_lbl.add_css_class("layer-badge")
+        wing_dom_lbl.set_size_request(40, -1)
+        wing_dom_lbl.set_valign(Gtk.Align.CENTER)
+        right_wing.append(wing_dom_lbl)
+
+        wing_slots: List[Dict[str, Any]] = []  # 0..1 on left wing, 2..5 on right wing (6 live contextual slots)
+
+        def _make_wing_slot(w_idx: int) -> Dict[str, Any]:
+            b = Gtk.Button()
+            b.add_css_class("slot-btn")
+            b.set_hexpand(True)
+            b.set_valign(Gtk.Align.CENTER)
+            b.set_size_request(62, 46)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            col.set_halign(Gtk.Align.CENTER)
+            col.set_valign(Gtk.Align.CENTER)
+            ico = Gtk.Label()
+            ico.add_css_class("slot-icon")
+            ico.set_halign(Gtk.Align.CENTER)
+            lbl = Gtk.Label()
+            lbl.add_css_class("slot-lbl")
+            lbl.set_halign(Gtk.Align.CENTER)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(8)
+            col.append(ico)
+            col.append(lbl)
+            b.set_child(col)
+            def _on_wclick(_btn, _wi=w_idx):
+                items = state.get("wing_items") or []
+                if 0 <= _wi < len(items):
+                    it = items[_wi]
+                    b.add_css_class("flash")
+                    GLib.timeout_add(190, lambda: (b.remove_css_class("flash"), False)[1])
+                    if it.get("id"):
+                        _record_skill_use(str(it["id"]), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
+                        state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
+                    _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
+            b.connect("clicked", _on_wclick)
+            return {"btn": b, "ico": ico, "lbl": lbl}
+
+        for wi in range(2):
+            ws_w = _make_wing_slot(wi)
+            wing_slots.append(ws_w)
+            left_wing.append(ws_w["btn"])
+        for wi in range(2, 6):
+            ws_w = _make_wing_slot(wi)
+            wing_slots.append(ws_w)
+            right_wing.append(ws_w["btn"])
+
+        fixed.put(left_wing, LEFT_WING_X, 0)
+        fixed.put(right_wing, RIGHT_WING_X, 0)
+        bridge_rects.append((LEFT_WING_X, 0, LEFT_WING_W, BAR_H))
+        bridge_rects.append((RIGHT_WING_X, 0, RIGHT_WING_W, BAR_H))
 
         # 2. Center 6-Level Scrollable MMO Action Bar (x=290..1334, 1044px wide)
         mmo_frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -1114,6 +1169,33 @@ def _run_daemon() -> int:
                 (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
                 for c in state["live_clients"]
             )
+
+            # Update Context-Adaptive Left & Right Wing Slots from active window domain
+            dom_now_w = str(state.get("active_domain") or "web").upper()[:5]
+            wing_dom_lbl.set_text(dom_now_w)
+            ranked_w = list(state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web")))
+            wing_items = ranked_w[:5] + [{
+                "id": "wing-copilot",
+                "icon": "\uf0e6",
+                "color": "#38BDF8",
+                "label": "Copilot",
+                "desc": "Toggle live awcopilot rail",
+                "cmd": "/home/wzns/.local/bin/awnix-shell-mode copilot",
+                "domain_match": True,
+            }]
+            state["wing_items"] = wing_items[:6]
+            for wi, wsw in enumerate(wing_slots):
+                wb = wsw["btn"]
+                wb.remove_css_class("running")
+                if wi < len(state["wing_items"]):
+                    wit = state["wing_items"][wi]
+                    if wit.get("domain_match"):
+                        wb.add_css_class("running")
+                    wcol = wit.get("color", "#38BDF8")
+                    wico = GLib.markup_escape_text(wit.get("icon", "\uf0e7"))
+                    wsw["ico"].set_markup(f"<span foreground='{wcol}'>{wico}</span>")
+                    wsw["lbl"].set_text(str(wit.get("label") or "")[:9])
+                    wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}")
 
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
