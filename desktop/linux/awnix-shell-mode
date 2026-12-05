@@ -377,36 +377,36 @@ button.tier-btn:hover {
     color: #00E5FF;
 }
 .card {
-    background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    background-color: rgba(12, 14, 19, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 8px;
 }
 .avatar-card {
-    background: linear-gradient(180deg, #101522 0%, #090B10 100%);
-    border: 1px solid rgba(0, 229, 255, 0.30);
-    border-radius: 12px;
+    background: rgba(12, 14, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 11px;
     padding: 8px;
 }
 .user-card {
-    background: linear-gradient(180deg, #0E1320 0%, #090B10 100%);
-    border: 1px solid rgba(74, 222, 128, 0.28);
+    background: rgba(11, 13, 18, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 11px;
-    padding: 7px;
+    padding: 8px;
 }
 button.user-action-btn {
-    background: #101522;
-    border: 1px solid #1E273B;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 7px;
-    padding: 4px 6px;
+    padding: 5px 7px;
     min-width: 0;
-    color: #DCE6F2;
+    color: #CBD5E1;
     font-size: 10.5px;
-    font-weight: 600;
+    font-weight: 500;
 }
 button.user-action-btn:hover {
-    background: rgba(0, 229, 255, 0.14);
-    border-color: rgba(0, 229, 255, 0.50);
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.22);
     color: #FFFFFF;
 }
 button.user-status-bar {
@@ -3021,7 +3021,7 @@ def _run_user_hub_popup() -> int:
 
         ugrid.attach(
             _hub_btn(
-                "👤 Profile",
+                "Profile",
                 "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/settings?embed=1",
                 "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/decisions",
                 "Left-click: Profile & Account · Right-click: Decisions Inbox",
@@ -3030,7 +3030,7 @@ def _run_user_hub_popup() -> int:
         )
         ugrid.attach(
             _hub_btn(
-                "⚙ Settings",
+                "Settings",
                 "/home/wzns/.local/bin/awnix-console-app",
                 "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
                 "Left-click: Control Center (:9444) · Right-click: awSettings CLI",
@@ -3039,7 +3039,7 @@ def _run_user_hub_popup() -> int:
         )
         ugrid.attach(
             _hub_btn(
-                "📊 Telemetry",
+                "Telemetry",
                 "/home/wzns/.local/bin/awnix-shell-mode system",
                 "chromium-browser --ozone-platform=wayland --app=https://pulse.aitherium.com/",
                 "Left-click: Local GPU/VRAM HUD · Right-click: Fleet Pulse",
@@ -3048,7 +3048,7 @@ def _run_user_hub_popup() -> int:
         )
         ugrid.attach(
             _hub_btn(
-                "◈ Command",
+                "Command",
                 "/home/wzns/.local/bin/awnix-mission-control",
                 "/home/wzns/.local/bin/awnix-shell-mode copilot",
                 "Left-click: Command Center (:9446) · Right-click: Toggle awcopilot",
@@ -3240,8 +3240,8 @@ def _run_topbar_pulldown(kind: str) -> int:
             except Exception:
                 cur_br = 80
             br_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            br_lbl = Gtk.Label(label=f"☀ {cur_br}%")
-            br_lbl.set_width_chars(6)
+            br_lbl = Gtk.Label(label=f"BR {cur_br}%")
+            br_lbl.set_width_chars(7)
             br_lbl.set_xalign(0.0)
             br_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
             br_scale.set_value(cur_br)
@@ -3249,7 +3249,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             br_scale.set_hexpand(True)
             def _on_br(sc):
                 v = int(sc.get_value())
-                br_lbl.set_text(f"☀ {v}%")
+                br_lbl.set_text(f"BR {v}%")
                 subprocess.Popen(["brightnessctl", "set", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             br_scale.connect("value-changed", _on_br)
             br_row.append(br_lbl)
@@ -3281,12 +3281,12 @@ def _run_topbar_pulldown(kind: str) -> int:
             # Stay awake (inhibit sleep) toggle
             _sub("SLEEP & SESSION")
             caf_alive = _pid_alive(CAFFEINE_PID_FILE) is not None
-            caf_btn = Gtk.Button(label="☕ Stay Awake: ON (click to allow sleep)" if caf_alive else "☕ Stay Awake: OFF (prevent sleep)")
+            caf_btn = Gtk.Button(label="Stay Awake: ON (click to allow sleep)" if caf_alive else "Stay Awake: OFF (prevent sleep)")
             caf_btn.add_css_class("primary-pill" if caf_alive else "user-action-btn")
             def _toggle_caf(_b):
                 if _pid_alive(CAFFEINE_PID_FILE) is not None:
                     _kill_pidfile(CAFFEINE_PID_FILE)
-                    caf_btn.set_label("☕ Stay Awake: OFF (prevent sleep)")
+                    caf_btn.set_label("Stay Awake: OFF (prevent sleep)")
                     caf_btn.remove_css_class("primary-pill")
                     caf_btn.add_css_class("user-action-btn")
                 else:
@@ -3295,7 +3295,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
                     CAFFEINE_PID_FILE.write_text(str(p.pid))
-                    caf_btn.set_label("☕ Stay Awake: ON (click to allow sleep)")
+                    caf_btn.set_label("Stay Awake: ON (click to allow sleep)")
                     caf_btn.add_css_class("primary-pill")
                     caf_btn.remove_css_class("user-action-btn")
             caf_btn.connect("clicked", _toggle_caf)
@@ -3304,10 +3304,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             sgrid = Gtk.Grid(column_spacing=5, row_spacing=5)
             sgrid.set_column_homogeneous(True)
             for idx, (lbl, cmd) in enumerate([
-                ("⏾ Sleep", "systemctl suspend"),
-                ("🔒 Lock", "loginctl lock-session"),
-                ("↻ Reboot", "systemctl reboot"),
-                ("⏻ Power Off", "systemctl poweroff"),
+                ("Sleep", "systemctl suspend"),
+                ("Lock", "loginctl lock-session"),
+                ("Reboot", "systemctl reboot"),
+                ("Power Off", "systemctl poweroff"),
             ]):
                 b = Gtk.Button(label=lbl)
                 b.add_css_class("user-action-btn")
@@ -3318,11 +3318,11 @@ def _run_topbar_pulldown(kind: str) -> int:
         elif kind == "audio":
             out_vol, out_muted = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
             mic_vol, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
-            _hdr("Sound & Devices", f"<span foreground='#38BDF8' size='small'>{'Muted' if out_muted else str(out_vol) + '%'}</span>")
+            _hdr("Sound & Devices", f"<span foreground='#CBD5E1' size='small'>{'Muted' if out_muted else str(out_vol) + '%'}</span>")
 
             # Output slider + mute
             orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            omute = Gtk.Button(label="🔇" if out_muted else "🔊")
+            omute = Gtk.Button(label="MUTE" if out_muted else "OUT")
             omute.add_css_class("user-action-btn")
             olbl = Gtk.Label(label=f"{out_vol}%")
             olbl.set_width_chars(4)
@@ -3338,7 +3338,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _on_omute(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 _, m = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
-                omute.set_label("🔇" if m else "🔊")
+                omute.set_label("MUTE" if m else "OUT")
             omute.connect("clicked", _on_omute)
             orow.append(omute)
             orow.append(oscale)
@@ -3347,7 +3347,7 @@ def _run_topbar_pulldown(kind: str) -> int:
 
             # Mic slider + mute
             mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            mmute = Gtk.Button(label="🎙✕" if mic_muted else "🎙")
+            mmute = Gtk.Button(label="OFF" if mic_muted else "MIC")
             mmute.add_css_class("user-action-btn")
             mlbl = Gtk.Label(label=f"{mic_vol}%")
             mlbl.set_width_chars(4)
@@ -3363,7 +3363,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _on_mmute(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 _, m = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
-                mmute.set_label("🎙✕" if m else "🎙")
+                mmute.set_label("OFF" if m else "MIC")
             mmute.connect("clicked", _on_mmute)
             mrow.append(mmute)
             mrow.append(mscale)
@@ -3436,39 +3436,34 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(arow)
 
         elif kind == "theme":
-            cur_theme = "aither-dark"
-            try:
-                cur_theme = subprocess.check_output(["awnix-theme", "current"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip() or cur_theme
-            except Exception:
-                pass
-            themes: List[Tuple[str, str]] = []
-            try:
-                out = subprocess.check_output(["awnix-theme", "list"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-                for ln in out.splitlines():
-                    s = ln.lstrip("* ").strip()
-                    if not s:
-                        continue
-                    parts = s.split(None, 1)
-                    tid = parts[0]
-                    tlabel = parts[1].strip() if len(parts) > 1 else tid
-                    themes.append((tid, tlabel))
-            except Exception:
-                themes = [
-                    ("aither-dark", "Aither Dark"),
-                    ("catppuccin-mocha", "Catppuccin Mocha"),
-                    ("gruvbox", "Gruvbox Dark"),
-                    ("tokyo-night", "Tokyo Night"),
-                ]
-            _hdr("Desktop Theme", f"<span foreground='#38BDF8' size='small'>{GLib.markup_escape_text(cur_theme)}</span>")
+            cur_file = Path.home() / ".config/awnix/theme/current"
+            cur_theme = cur_file.read_text(encoding="utf-8").strip() if cur_file.is_file() else "aitherium-dark-glass"
+            themes: List[Tuple[str, str]] = [
+                ("aitherium-dark-glass", "Aitherium Dark Glass"),
+                ("aither-dark", "Aither Neon (Classic)"),
+                ("catppuccin-mocha", "Catppuccin Mocha"),
+                ("gruvbox", "Gruvbox Dark"),
+                ("tokyo-night", "Tokyo Night"),
+            ]
+            _hdr("Desktop Theme", f"<span foreground='#CBD5E1' size='small'>{GLib.markup_escape_text(cur_theme)}</span>")
             for tid, tlabel in themes:
                 is_act = (tid == cur_theme)
                 tb = Gtk.Button(label=("● " if is_act else "○ ") + tlabel)
                 tb.add_css_class("primary-pill" if is_act else "user-action-btn")
                 def _apply_t(_b, _tid=tid):
-                    subprocess.Popen(
-                        ["sh", "-c", f"awnix-theme set {_tid} >/dev/null 2>&1 || awnix-theme apply {_tid} >/dev/null 2>&1"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                    )
+                    if _tid == "aitherium-dark-glass":
+                        cmd_s = (
+                            "printf 'aitherium-dark-glass\\n' > ~/.config/awnix/theme/current; "
+                            "hyprctl keyword general:col.active_border 'rgba(ffffff38)' >/dev/null 2>&1; "
+                            "hyprctl keyword general:col.inactive_border 'rgba(ffffff12)' >/dev/null 2>&1; "
+                            "pkill -SIGUSR2 waybar 2>/dev/null || true"
+                        )
+                    else:
+                        cmd_s = (
+                            f"awnix-theme set {_tid} >/dev/null 2>&1 || awnix-theme apply {_tid} >/dev/null 2>&1; "
+                            "pkill -SIGUSR2 waybar 2>/dev/null || true"
+                        )
+                    subprocess.Popen(["sh", "-c", cmd_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                     a.quit()
                 tb.connect("clicked", _apply_t)
                 card.append(tb)
