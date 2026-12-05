@@ -2040,6 +2040,8 @@ HTML_PAGE = r"""<!doctype html>
       <button class="mode-btn mono active" id="btn-mode-mesh" onclick="setMode('a2a_mesh')">3-Node A2A Mesh</button>
     </div>
     <span style="flex:1"></span>
+    <a class="btn" style="text-decoration:none" href="/chat">✦ AitherChat DMs</a>
+    <a class="btn" style="text-decoration:none" href="/aeon">⌘ Aeon Ops</a>
     <a class="btn" style="text-decoration:none" href="/brain">◈ 6-Pillars</a>
     <a class="btn" style="text-decoration:none" href="/tasks">⚙ Processes</a>
     <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
@@ -3287,6 +3289,367 @@ CALENDAR_HTML = r"""<!doctype html>
 """
 
 
+DM_STORE_PATH = Path.home() / ".local/state/awnix/command-center-dms.json"
+DM_AGENTS = [
+    {"id": "aither", "name": "Aither", "role": "Prime Orchestrator", "kind": "agent", "color": "#00E5FF"},
+    {"id": "atlas", "name": "Atlas", "role": "Planner & Ops", "kind": "agent", "color": "#38BDF8"},
+    {"id": "demiurge", "name": "Demiurge", "role": "Code Forge", "kind": "agent", "color": "#F59E0B"},
+    {"id": "lyra", "name": "Lyra", "role": "Deep Research", "kind": "agent", "color": "#A78BFA"},
+    {"id": "iris", "name": "Iris", "role": "Visual & Media", "kind": "agent", "color": "#F472B6"},
+    {"id": "vera", "name": "Vera", "role": "Specs & Docs", "kind": "agent", "color": "#4ADE80"},
+    {"id": "saga", "name": "Saga", "role": "World & Story", "kind": "agent", "color": "#FB923C"},
+    {"id": "hera", "name": "Hera", "role": "News & Comms", "kind": "agent", "color": "#F87171"},
+    {"id": "athena", "name": "Athena", "role": "Security Audit", "kind": "agent", "color": "#38BDF8"},
+    {"id": "prometheus", "name": "Prometheus", "role": "Infrastructure", "kind": "agent", "color": "#FB923C"},
+    {"id": "genesis", "name": "Genesis", "role": "System Architect", "kind": "agent", "color": "#22D3EE"},
+    {"id": "scribe", "name": "Scribe", "role": "Technical Writer", "kind": "agent", "color": "#C084FC"},
+]
+_DM_LOCK = threading.Lock()
+
+
+def _dm_load() -> Dict[str, Any]:
+    try:
+        if DM_STORE_PATH.is_file():
+            d = json.loads(DM_STORE_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"threads": {}, "people": []}
+
+
+def _dm_save(data: Dict[str, Any]) -> None:
+    try:
+        DM_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DM_STORE_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _dm_get_state(peer: str) -> Dict[str, Any]:
+    with _DM_LOCK:
+        st = _dm_load()
+        threads = st.get("threads") or {}
+        people = st.get("people") or []
+    return {
+        "ok": True,
+        "peer": peer,
+        "agents": DM_AGENTS,
+        "people": people,
+        "messages": list(threads.get(peer) or [])[-60:],
+    }
+
+
+def _dm_send_message(peer: str, text: str) -> Dict[str, Any]:
+    ts = time.strftime("%I:%M %p")
+    is_agent = any(a["id"] == peer for a in DM_AGENTS)
+    with _DM_LOCK:
+        st = _dm_load()
+        threads = st.setdefault("threads", {})
+        people = st.setdefault("people", [])
+        if not is_agent and peer and not any(p.get("id") == peer for p in people):
+            people.append({"id": peer, "name": peer, "role": "Person · Relay DM", "kind": "person", "color": "#E2E8F0"})
+        arr = threads.setdefault(peer, [])
+        arr.append({"sender": "david", "name": "David", "text": text, "ts": ts, "meta": ""})
+        _dm_save(st)
+
+    if is_agent:
+        sp = SPIRIT_BY_ID.get(peer) or {"id": peer, "name": peer.title(), "role": "AitherOS Specialist", "sys": f"You are {peer.title()}, a specialist agent in AitherOS."}
+        now_str = time.strftime("%A, %B %d, %Y at %I:%M %p %Z")
+        awdk_res = _call_awdk_agent_room(sp, text, [], "", now_str, timeout=95.0)
+        if awdk_res and awdk_res.get("reply"):
+            reply_txt = str(awdk_res["reply"])
+            meta = str(awdk_res.get("tag") or "awdk · live")
+        else:
+            reply_txt = "(awsh-agent :10001 did not respond — check systemctl --user status awsh-agent.service)"
+            meta = "offline"
+        with _DM_LOCK:
+            st = _dm_load()
+            arr = st.setdefault("threads", {}).setdefault(peer, [])
+            arr.append({"sender": peer, "name": sp["name"], "text": reply_txt, "ts": time.strftime("%I:%M %p"), "meta": meta})
+            if len(arr) > 80:
+                del arr[:-80]
+            _dm_save(st)
+        return {"ok": True, "peer": peer, "reply": reply_txt, "meta": meta}
+
+    # Person DM: attempt relay send if awrelay CLI is installed, otherwise persist locally
+    sent_note = "Saved to DM thread"
+    try:
+        r = subprocess.run(["awrelay", "dm", peer, text], capture_output=True, text=True, timeout=6.0, check=False)
+        if r.returncode == 0:
+            sent_note = "Delivered via AitherRelay"
+    except Exception:
+        pass
+    with _DM_LOCK:
+        st = _dm_load()
+        arr = st.setdefault("threads", {}).setdefault(peer, [])
+        arr[-1]["meta"] = sent_note
+        _dm_save(st)
+    return {"ok": True, "peer": peer, "meta": sent_note}
+
+
+def _aeon_get_state() -> Dict[str, Any]:
+    agent_health: Dict[str, Any] = {}
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:10001/health", timeout=2.0) as r:
+            agent_health = json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    sessions: List[Dict[str, Any]] = []
+    htok = ""
+    try:
+        htok = (Path.home() / ".aither/harness_token").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    for port in (10002, 8362):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/sessions",
+                headers={"Authorization": f"Bearer {htok}"} if htok else {},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                sd = json.loads(r.read().decode("utf-8", errors="replace"))
+                if isinstance(sd, list):
+                    sessions = sd
+                    break
+                if isinstance(sd, dict) and isinstance(sd.get("sessions"), list):
+                    sessions = sd["sessions"]
+                    break
+        except Exception:
+            continue
+    wakes_txt = ""
+    try:
+        wakes_txt = subprocess.check_output(["awrise", "list"], text=True, stderr=subprocess.DEVNULL, timeout=3.0).strip()
+    except Exception:
+        wakes_txt = "awrise CLI not available or no wakes scheduled."
+    decisions = _fetch_all_open_decisions()
+    return {
+        "ok": True,
+        "agent": {
+            "status": agent_health.get("status", "offline"),
+            "version": agent_health.get("version", ""),
+            "mcp_connected": bool(agent_health.get("gateway_mcp_connected")),
+            "tools": agent_health.get("tools") or {},
+        },
+        "sessions": sessions[:20],
+        "wakes_text": wakes_txt[:2400],
+        "open_decisions": len(decisions),
+        "ts": time.strftime("%I:%M:%S %p"),
+    }
+
+
+AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aither Command Center · AitherChat DMs</title>
+<style>
+  :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --cyan:#00E5FF; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
+  .mono { font-family:"JetBrains Mono",monospace; }
+  .shell { display:grid; grid-template-rows:48px 1fr; height:100vh; }
+  .topbar { display:flex; align-items:center; gap:8px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+  .brand { font-size:12px; font-weight:700; letter-spacing:0.06em; color:#E2E8F0; }
+  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; }
+  .btn:hover, .btn.active { border-color:rgba(255,255,255,0.3); background:rgba(255,255,255,0.09); color:#FFF; }
+  .main { display:grid; grid-template-columns:260px 1fr; min-height:0; }
+  .rail { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; overflow-y:auto; padding:10px; gap:4px; }
+  .sec { font-size:10px; font-weight:700; letter-spacing:0.1em; color:var(--muted); margin:10px 4px 4px; text-transform:uppercase; }
+  .peer { display:flex; align-items:center; gap:8px; padding:7px 9px; border-radius:7px; cursor:pointer; border:1px solid transparent; }
+  .peer:hover { background:rgba(255,255,255,0.04); }
+  .peer.on { background:rgba(255,255,255,0.07); border-color:rgba(255,255,255,0.16); }
+  .dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+  .pname { font-size:12.5px; font-weight:600; }
+  .prole { font-size:10.5px; color:var(--muted); }
+  .thread { display:flex; flex-direction:column; min-height:0; }
+  .thead { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:center; justify-content:space-between; }
+  .msgs { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:78%; padding:10px 13px; border-radius:9px; border:1px solid var(--line); background:var(--card); }
+  .msg.me { align-self:flex-end; background:#141925; border-color:rgba(255,255,255,0.14); }
+  .mhead { font-size:11px; color:var(--muted); margin-bottom:4px; display:flex; gap:8px; }
+  .mbody { font-size:13.5px; line-height:1.5; white-space:pre-wrap; }
+  .comp { padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); display:flex; gap:8px; }
+  input { flex:1; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:9px 12px; font-size:13px; outline:none; }
+  input:focus { border-color:rgba(255,255,255,0.28); }
+  .add-row { display:flex; gap:4px; margin-top:6px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <span class="brand mono">✦ AITHER COMMAND CENTER · AITHERCHAT DMs</span>
+    <span style="flex:1"></span>
+    <a class="btn" href="/">🎙 Voice Room</a>
+    <a class="btn active" href="/chat">✦ AitherChat DMs</a>
+    <a class="btn" href="/aeon">⌘ Aeon Ops</a>
+    <a class="btn" href="/brain">◈ 6-Pillars</a>
+    <a class="btn" href="/tasks">⚙ Processes</a>
+    <a class="btn" href="/decisions">✓ Decisions</a>
+  </div>
+  <div class="main">
+    <aside class="rail">
+      <div class="sec">Agents &amp; Spirits (:10001/chat)</div>
+      <div id="agent-list"></div>
+      <div class="sec">People · Direct Messages</div>
+      <div id="people-list"></div>
+      <div class="add-row">
+        <input id="new-person" placeholder="@person handle…" style="padding:5px 8px;font-size:11.5px" />
+        <button class="btn" onclick="addPerson()">+</button>
+      </div>
+    </aside>
+    <section class="thread">
+      <div class="thead">
+        <div><strong id="cur-name">Aither</strong> <span id="cur-role" class="mono" style="font-size:11px;color:var(--muted);margin-left:8px">Prime Orchestrator</span></div>
+        <span id="dm-status" class="mono" style="font-size:11px;color:var(--muted)">2,060 MCP tools · persistent session</span>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <div class="comp">
+        <input id="dm-input" placeholder="Direct message agent or person…" onkeydown="if(event.key==='Enter')sendDm()" />
+        <button class="btn active" onclick="sendDm()">Send</button>
+      </div>
+    </section>
+  </div>
+</div>
+<script>
+let curPeer = "aither", lastState = null;
+function esc(s){ return String(s||"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+async function loadDm(){
+  const d = await fetch("/api/dm/state?peer="+encodeURIComponent(curPeer)).then(r=>r.json());
+  lastState = d;
+  const renderList = (elId, items) => {
+    document.getElementById(elId).innerHTML = (items||[]).map(p =>
+      `<div class="peer ${p.id===curPeer?'on':''}" onclick="selectPeer('${esc(p.id)}')">
+        <span class="dot" style="background:${esc(p.color||'#94A3B8')}"></span>
+        <div><div class="pname">${esc(p.name)}</div><div class="prole">${esc(p.role||'')}</div></div>
+      </div>`
+    ).join("");
+  };
+  renderList("agent-list", d.agents);
+  renderList("people-list", d.people);
+  const all = [...(d.agents||[]), ...(d.people||[])];
+  const p = all.find(x=>x.id===curPeer) || {name:curPeer, role:"Direct Message"};
+  document.getElementById("cur-name").textContent = p.name;
+  document.getElementById("cur-role").textContent = p.role || "";
+  const box = document.getElementById("msgs");
+  box.innerHTML = (d.messages||[]).length ? d.messages.map(m =>
+    `<div class="msg ${m.sender==='david'?'me':''}">
+      <div class="mhead mono"><strong>${esc(m.name)}</strong><span>${esc(m.ts||'')}</span>${m.meta?`<span>· ${esc(m.meta)}</span>`:''}</div>
+      <div class="mbody">${esc(m.text)}</div>
+    </div>`
+  ).join("") : `<div style="color:var(--muted);font-size:13px;margin:auto">Start a direct conversation with ${esc(p.name)}.</div>`;
+  box.scrollTop = box.scrollHeight;
+}
+function selectPeer(id){ curPeer = id; loadDm(); }
+function addPerson(){
+  const inp = document.getElementById("new-person");
+  const v = inp.value.trim().replace(/^@+/,"").toLowerCase();
+  if(!v) return;
+  inp.value = "";
+  curPeer = v;
+  loadDm();
+}
+async function sendDm(){
+  const inp = document.getElementById("dm-input");
+  const txt = inp.value.trim();
+  if(!txt) return;
+  inp.value = "";
+  document.getElementById("dm-status").textContent = "Working with live tools…";
+  await fetch("/api/dm/send", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({peer:curPeer, text:txt})});
+  document.getElementById("dm-status").textContent = "2,060 MCP tools · persistent session";
+  await loadDm();
+}
+loadDm();
+</script>
+</body>
+</html>
+"""
+
+AEON_OPS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Aither Command Center · Aeon Ops</title>
+<style>
+  :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --green:#34D399; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; }
+  .mono { font-family:"JetBrains Mono",monospace; }
+  .shell { display:grid; grid-template-rows:48px 1fr; height:100vh; }
+  .topbar { display:flex; align-items:center; gap:8px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+  .brand { font-size:12px; font-weight:700; letter-spacing:0.06em; color:#E2E8F0; }
+  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; }
+  .btn:hover, .btn.active { border-color:rgba(255,255,255,0.3); background:rgba(255,255,255,0.09); color:#FFF; }
+  .grid { padding:16px; display:grid; grid-template-columns:1fr 1fr; gap:14px; overflow-y:auto; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .ctitle { font-size:11px; font-weight:700; letter-spacing:0.09em; color:var(--muted); text-transform:uppercase; display:flex; justify-content:space-between; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; grid-column:1 / -1; }
+  .kpi { background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:12px; }
+  .kval { font-size:20px; font-weight:700; margin-top:4px; }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:10px; font-size:11.5px; color:#CBD5E1; overflow:auto; max-height:280px; white-space:pre-wrap; }
+  .spawns { display:flex; flex-wrap:wrap; gap:6px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <span class="brand mono">✦ AITHER COMMAND CENTER · AEON ORCHESTRATION DECK</span>
+    <span style="flex:1"></span>
+    <a class="btn" href="/">🎙 Voice Room</a>
+    <a class="btn" href="/chat">✦ AitherChat DMs</a>
+    <a class="btn active" href="/aeon">⌘ Aeon Ops</a>
+    <a class="btn" href="/brain">◈ 6-Pillars</a>
+    <a class="btn" href="/tasks">⚙ Processes</a>
+    <a class="btn" href="/decisions">✓ Decisions</a>
+    <button class="btn" onclick="loadAeon()">Refresh</button>
+  </div>
+  <div class="grid">
+    <div class="kpis">
+      <div class="kpi"><div class="ctitle">awsh-agent (:10001)</div><div class="kval mono" id="k-status">—</div></div>
+      <div class="kpi"><div class="ctitle">MCP Gateway</div><div class="kval mono" id="k-mcp">—</div></div>
+      <div class="kpi"><div class="ctitle">Active Sessions</div><div class="kval mono" id="k-sess">0</div></div>
+      <div class="kpi"><div class="ctitle">Open Decisions</div><div class="kval mono" id="k-dec">0</div></div>
+    </div>
+    <div class="card">
+      <div class="ctitle"><span>Live Harness Sessions (awsh)</span><span class="mono" id="ts-lbl"></span></div>
+      <div class="spawns">
+        <button class="btn" onclick="spawn('aither')">+ awsh Aither</button>
+        <button class="btn" onclick="spawn('demiurge')">+ awsh Demiurge</button>
+        <button class="btn" onclick="spawn('atlas')">+ awsh Atlas</button>
+        <button class="btn" onclick="spawn('lyra')">+ awsh Lyra</button>
+        <button class="btn" onclick="spawn('athena')">+ awsh Athena</button>
+        <button class="btn" onclick="spawn('genesis')">+ awsh Genesis</button>
+      </div>
+      <pre class="mono" id="sess-pre">Loading…</pre>
+    </div>
+    <div class="card">
+      <div class="ctitle"><span>Autonomous Wakes (awrise)</span></div>
+      <pre class="mono" id="wakes-pre">Loading…</pre>
+    </div>
+  </div>
+</div>
+<script>
+async function loadAeon(){
+  const d = await fetch("/api/aeon/state").then(r=>r.json());
+  document.getElementById("k-status").textContent = (d.agent?.status || "offline") + (d.agent?.version ? " v"+d.agent.version : "");
+  document.getElementById("k-mcp").textContent = d.agent?.mcp_connected ? "Connected (2,060 tools)" : "Disconnected";
+  document.getElementById("k-sess").textContent = String((d.sessions||[]).length);
+  document.getElementById("k-dec").textContent = String(d.open_decisions || 0);
+  document.getElementById("ts-lbl").textContent = d.ts || "";
+  document.getElementById("sess-pre").textContent = (d.sessions||[]).length ? JSON.stringify(d.sessions, null, 2) : "No active harness sessions. Use the buttons above to spawn one.";
+  document.getElementById("wakes-pre").textContent = d.wakes_text || "No wakes.";
+}
+async function spawn(agent){
+  await fetch("/api/aeon/spawn", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agent})});
+}
+loadAeon();
+setInterval(loadAeon, 12000);
+</script>
+</body>
+</html>
+"""
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -3309,6 +3672,20 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p in ("/brain", "/tasks"):
             self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/chat":
+            self._send(200, AITHERCHAT_DM_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/aeon":
+            self._send(200, AEON_OPS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/dm/state":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            peer = (qs.get("peer") or ["aither"])[0].strip().lower()
+            self._json(200, _dm_get_state(peer))
+            return
+        if p == "/api/aeon/state":
+            self._json(200, _aeon_get_state())
             return
         if p == "/api/cognitive/state":
             self._json(200, _cog.build_cognitive_state(ROOM, _a2a_mesh, LLM_PORT))
@@ -3541,6 +3918,25 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
+            return
+
+        if p == "/api/dm/send":
+            peer = str(data.get("peer") or "aither").strip().lower()
+            text = str(data.get("text") or "").strip()
+            if not text:
+                self._json(400, {"ok": False, "error": "text required"})
+                return
+            res = _dm_send_message(peer, text)
+            self._json(200 if res.get("ok") else 500, res)
+            return
+
+        if p == "/api/aeon/spawn":
+            agent = str(data.get("agent") or "aither").strip().lower()
+            if not re.match(r"^[a-z0-9_-]{1,32}$", agent):
+                self._json(400, {"ok": False, "error": "invalid agent name"})
+                return
+            _spawn(["foot", f"--title=awsh · {agent}", "-e", "awsh", "--agent", agent])
+            self._json(200, {"ok": True, "agent": agent})
             return
 
         if p.startswith("/api/expeditions/") and p.count("/") == 4:

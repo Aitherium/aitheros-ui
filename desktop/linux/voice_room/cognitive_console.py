@@ -896,6 +896,8 @@ BRAIN_HTML = r"""<!DOCTYPE html>
     <div class="brand"><span>✦</span> AITHEROS SIX PILLARS COGNITIVE SPINE <span id="model-badge" class="mono" style="font-size:11px;color:var(--green);font-weight:600">loading…</span></div>
     <nav class="nav">
       <a href="/">🎙 Voice Room</a>
+      <a href="/chat">✦ AitherChat DMs</a>
+      <a href="/aeon">⌘ Aeon Ops</a>
       <a href="/brain" id="nav-brain" class="active">◈ 6-Pillars & Flame Graph</a>
       <a href="/tasks" id="nav-tasks">⚙ Processes & Agents</a>
       <a href="/decisions">✓ Decisions</a>
