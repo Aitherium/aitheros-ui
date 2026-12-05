@@ -1463,6 +1463,70 @@ def _run_left_rail() -> int:
         today_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         today_card.append(today_list_box)
 
+        exp_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        exp_hdr.set_margin_top(6)
+        exp_title_btn = Gtk.Button()
+        exp_title_btn.add_css_class("nav-btn")
+        exp_title_btn.set_hexpand(True)
+        exp_tlbl = Gtk.Label()
+        exp_tlbl.set_xalign(0.0)
+        exp_tlbl.set_markup("<span foreground='#00E5FF'>✦</span> <b>EXPEDITIONS · RUNS ↗</b>")
+        exp_title_btn.set_child(exp_tlbl)
+        exp_title_btn.connect("clicked", lambda *_: _launch("xdg-open https://app.aitherium.com/expeditions"))
+        exp_badge = Gtk.Label()
+        exp_badge.set_markup("<span foreground='#4ADE80' size='x-small'>checking…</span>")
+        exp_hdr.append(exp_title_btn)
+        exp_hdr.append(exp_badge)
+        today_card.append(exp_hdr)
+
+        exp_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        today_card.append(exp_list_box)
+
+        def _fetch_expeditions() -> List[Dict[str, Any]]:
+            try:
+                req = urllib.request.Request("http://127.0.0.1:9446/api/expeditions", headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                rows = data.get("expeditions") if isinstance(data, dict) else []
+                return rows if isinstance(rows, list) else []
+            except Exception:
+                return []
+
+        def _render_expeditions(exps: List[Dict[str, Any]]) -> None:
+            child = exp_list_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                exp_list_box.remove(child)
+                child = nxt
+            if not exps:
+                exp_badge.set_markup("<span foreground='#64748B' size='x-small'>idle</span>")
+                lbl = Gtk.Label()
+                lbl.set_xalign(0.0)
+                lbl.set_markup("<span foreground='#64748B' size='x-small'>Approved runs &amp; expeditions track here.</span>")
+                exp_list_box.append(lbl)
+                return
+            exp_badge.set_markup(f"<span foreground='#4ADE80' size='x-small'>{len(exps)} tracked</span>")
+            for item in exps[:6]:
+                eb = Gtk.Button()
+                eb.add_css_class("nav-btn")
+                eb.set_size_request(0, -1)
+                eb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                t_lbl = Gtk.Label()
+                t_lbl.set_xalign(0.0)
+                t_lbl.set_wrap(True)
+                t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                t_lbl.set_max_width_chars(28)
+                t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(str(item.get('title') or 'Expedition')[:72])}</b>")
+                s_lbl = Gtk.Label()
+                s_lbl.set_xalign(0.0)
+                s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(str(item.get('id') or ''))}</span>")
+                eb_box.append(t_lbl)
+                eb_box.append(s_lbl)
+                eb.set_child(eb_box)
+                eurl = str(item.get("url") or "https://app.aitherium.com/expeditions")
+                eb.connect("clicked", lambda *_, _u=eurl: _launch(f"xdg-open {shlex.quote(_u)}"))
+                exp_list_box.append(eb)
+
         today_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         today_actions.set_homogeneous(True)
         btn_fairy_read = Gtk.Button(label="🔊 Read")
@@ -1873,10 +1937,12 @@ def _run_left_rail() -> int:
                 pulse = _fetch_fleet_pulse()
                 live_ids = _fetch_live_swarm_ids()
                 needs_you = _fetch_open_needs_you()
-                GLib.idle_add(_apply, snap, pulse, live_ids, needs_you)
+                exps = _fetch_expeditions()
+                GLib.idle_add(_apply, snap, pulse, live_ids, needs_you, exps)
 
-            def _apply(snap, pulse, live_ids, needs_you):
+            def _apply(snap, pulse, live_ids, needs_you, exps):
                 _render_needs_you(needs_you)
+                _render_expeditions(exps)
                 try:
                     telem_path = Path.home() / ".local/state/awnix/top-telemetry.json"
                     telem_path.parent.mkdir(parents=True, exist_ok=True)

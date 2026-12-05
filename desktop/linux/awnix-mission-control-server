@@ -2573,6 +2573,41 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/platform/status":
             self._json(200, _PLATFORM_BRAIN.status_dict())
             return
+        if p == "/api/expeditions":
+            exps = []
+            try:
+                _PLATFORM_BRAIN.ensure_tools()
+                res = _PLATFORM_BRAIN._rpc("tools/call", {"name": "expedition_list", "arguments": {"status": "active", "limit": 15}}, timeout=12.0)
+                content = (res.get("result") or {}).get("content") or []
+                raw_txt = "\n".join(str(it.get("text") or "") for it in content if isinstance(it, dict) and it.get("text"))
+                parsed = json.loads(raw_txt, strict=False) if raw_txt.strip().startswith("{") else {}
+                rows = parsed.get("expeditions") if isinstance(parsed, dict) else []
+                if not isinstance(rows, list):
+                    rows = []
+                def _is_noise(e: dict) -> int:
+                    own = str(e.get("owner") or "").lower()
+                    ttl = str(e.get("title") or "")
+                    return 1 if (own == "discord:capture" or ttl.startswith("atlas:task_")) else 0
+                owner_rows = [e for e in rows if _is_noise(e) == 0]
+                noise_rows = [e for e in rows if _is_noise(e) == 1]
+                owner_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
+                noise_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
+                for e in (owner_rows + noise_rows)[:8]:
+                    fid = str(e.get("id") or "").strip()
+                    gates = int(e.get("pending_gates") or 0)
+                    st = str(e.get("status") or "active")
+                    exps.append({
+                        "id": fid[:8],
+                        "full_id": fid,
+                        "title": str(e.get("title") or fid or "Expedition")[:76],
+                        "status": f"{st} · {gates} gate{'s' if gates > 1 else ''}" if gates > 0 else st,
+                        "url": f"https://app.aitherium.com/expeditions/{fid}" if fid else "https://app.aitherium.com/expeditions",
+                    })
+            except Exception as exc:
+                self._json(200, {"ok": False, "count": 0, "expeditions": [], "error": str(exc)[:160]})
+                return
+            self._json(200, {"ok": True, "count": len(exps), "expeditions": exps})
+            return
         if p == "/api/layout/state":
             cfg_path = Path.home() / ".config/awnix/desktop.json"
             layout = "desktop"
