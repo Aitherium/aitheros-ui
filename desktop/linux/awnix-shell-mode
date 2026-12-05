@@ -51,6 +51,9 @@ RIGHT_PID_FILE = RT_DIR / "awnix-shell-right.pid"
 RIGHT_HANDLE_PID_FILE = RT_DIR / "awnix-shell-right-handle.pid"
 DOCK_PID_FILE = RT_DIR / "awnix-shell-dock.pid"
 USER_HUB_PID_FILE = RT_DIR / "awnix-shell-user-hub.pid"
+PULLDOWN_PID_FILE = RT_DIR / "awnix-shell-pulldown.pid"
+PULLDOWN_KIND_FILE = RT_DIR / "awnix-shell-pulldown.kind"
+CAFFEINE_PID_FILE = RT_DIR / "awnix-caffeine.pid"
 
 AVATAR_PNG = Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
 NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
@@ -3077,6 +3080,423 @@ def _run_user_hub_popup() -> int:
     return 0
 
 
+def _wpctl_list_devices() -> Tuple[List[Tuple[str, str, bool]], List[Tuple[str, str, bool]]]:
+    """Parse PipeWire sinks and sources from `wpctl status` -> [(id, name, is_default)]."""
+    sinks: List[Tuple[str, str, bool]] = []
+    sources: List[Tuple[str, str, bool]] = []
+    try:
+        out = subprocess.check_output(["wpctl", "status"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+        section = ""
+        in_audio = False
+        for raw in out.splitlines():
+            s = raw.strip()
+            if s.startswith("Audio"):
+                in_audio = True
+                continue
+            if s.startswith("Video") or s.startswith("Settings"):
+                in_audio = False
+                continue
+            if not in_audio:
+                continue
+            if "Sinks:" in s:
+                section = "sinks"
+                continue
+            if "Sources:" in s:
+                section = "sources"
+                continue
+            if s.endswith(":") and any(k in s for k in ("Devices:", "Filters:", "Streams:", "Endpoints:")):
+                section = ""
+                continue
+            if section in ("sinks", "sources"):
+                cleaned = s.lstrip("│├└─ ").strip()
+                is_def = cleaned.startswith("*")
+                cleaned = cleaned.lstrip("* ").strip()
+                if "." in cleaned:
+                    dev_id, rest = cleaned.split(".", 1)
+                    dev_id = dev_id.strip()
+                    if dev_id.isdigit():
+                        name = rest.split("[vol:", 1)[0].strip()
+                        if section == "sinks":
+                            sinks.append((dev_id, name, is_def))
+                        else:
+                            sources.append((dev_id, name, is_def))
+    except Exception:
+        pass
+    return sinks, sources
+
+
+def _wpctl_vol(target: str) -> Tuple[int, bool]:
+    try:
+        out = subprocess.check_output(["wpctl", "get-volume", target], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+        muted = "MUTED" in out.upper()
+        parts = out.split()
+        pct = int(round(float(parts[1]) * 100)) if len(parts) >= 2 else 50
+        return max(0, min(150, pct)), muted
+    except Exception:
+        return 50, False
+
+
+def _run_topbar_pulldown(kind: str) -> int:
+    """Unified AitherOS Obsidian DarkGlass pull-down menu anchored under top-right Waybar icons."""
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    PULLDOWN_PID_FILE.write_text(str(os.getpid()))
+    PULLDOWN_KIND_FILE.write_text(kind)
+
+    margin_right_map = {
+        "power": 14,
+        "audio": 120,
+        "agent": 235,
+        "posture": 270,
+    }
+    width_map = {
+        "power": 300,
+        "audio": 320,
+        "agent": 340,
+        "posture": 340,
+    }
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.pd.{kind}.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title(f"Aither {kind.capitalize()}")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, f"awnix-pd-{kind}")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, 34)
+            ls.set_margin(win, ls.Edge.RIGHT, margin_right_map.get(kind, 20))
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("user-card")
+        card.set_size_request(width_map.get(kind, 310), -1)
+        card.set_margin_top(2)
+        card.set_margin_bottom(2)
+        card.set_margin_start(2)
+        card.set_margin_end(2)
+
+        def _hdr(title: str, badge_markup: str = ""):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            l = Gtk.Label()
+            l.set_xalign(0.0)
+            l.set_hexpand(True)
+            l.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            r.append(l)
+            if badge_markup:
+                b = Gtk.Label()
+                b.set_markup(badge_markup)
+                r.append(b)
+            card.append(r)
+
+        def _sub(text: str):
+            l = Gtk.Label()
+            l.set_xalign(0.0)
+            l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
+            card.append(l)
+
+        if kind == "power":
+            bat_pct, bat_st = "—", "AC"
+            try:
+                for bat in Path("/sys/class/power_supply").glob("BAT*"):
+                    bat_pct = (bat / "capacity").read_text().strip() + "%"
+                    bat_st = (bat / "status").read_text().strip()
+                    break
+            except Exception:
+                pass
+            cur_prof = "balanced"
+            try:
+                cur_prof = subprocess.check_output(["powerprofilesctl", "get"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip() or "balanced"
+            except Exception:
+                pass
+            _hdr("Power & Performance", f"<span foreground='#34D399' size='small'>{bat_pct} · {GLib.markup_escape_text(bat_st)}</span>")
+
+            # Brightness slider
+            try:
+                bm = subprocess.check_output(["brightnessctl", "-m"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip().split(",")
+                cur_br = int(bm[3].rstrip("%")) if len(bm) >= 4 else 80
+            except Exception:
+                cur_br = 80
+            br_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            br_lbl = Gtk.Label(label=f"☀ {cur_br}%")
+            br_lbl.set_width_chars(6)
+            br_lbl.set_xalign(0.0)
+            br_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+            br_scale.set_value(cur_br)
+            br_scale.set_draw_value(False)
+            br_scale.set_hexpand(True)
+            def _on_br(sc):
+                v = int(sc.get_value())
+                br_lbl.set_text(f"☀ {v}%")
+                subprocess.Popen(["brightnessctl", "set", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            br_scale.connect("value-changed", _on_br)
+            br_row.append(br_lbl)
+            br_row.append(br_scale)
+            card.append(br_row)
+
+            # Performance profile buttons
+            _sub("POWER PROFILE")
+            prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            prow.set_homogeneous(True)
+            prof_btns: Dict[str, Any] = {}
+            def _set_prof(pid: str):
+                subprocess.Popen(["powerprofilesctl", "set", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for k, btn in prof_btns.items():
+                    if k == pid:
+                        btn.add_css_class("primary-pill")
+                        btn.remove_css_class("user-action-btn")
+                    else:
+                        btn.remove_css_class("primary-pill")
+                        btn.add_css_class("user-action-btn")
+            for pid, plbl in (("power-saver", "Saver"), ("balanced", "Balanced"), ("performance", "Perf")):
+                pb = Gtk.Button(label=plbl)
+                pb.add_css_class("primary-pill" if pid == cur_prof else "user-action-btn")
+                pb.connect("clicked", lambda *_, _p=pid: _set_prof(_p))
+                prof_btns[pid] = pb
+                prow.append(pb)
+            card.append(prow)
+
+            # Stay awake (inhibit sleep) toggle
+            _sub("SLEEP & SESSION")
+            caf_alive = _pid_alive(CAFFEINE_PID_FILE) is not None
+            caf_btn = Gtk.Button(label="☕ Stay Awake: ON (click to allow sleep)" if caf_alive else "☕ Stay Awake: OFF (prevent sleep)")
+            caf_btn.add_css_class("primary-pill" if caf_alive else "user-action-btn")
+            def _toggle_caf(_b):
+                if _pid_alive(CAFFEINE_PID_FILE) is not None:
+                    _kill_pidfile(CAFFEINE_PID_FILE)
+                    caf_btn.set_label("☕ Stay Awake: OFF (prevent sleep)")
+                    caf_btn.remove_css_class("primary-pill")
+                    caf_btn.add_css_class("user-action-btn")
+                else:
+                    p = subprocess.Popen(
+                        ["systemd-inhibit", "--what=idle:sleep", "--who=AitherOS", "--why=Stay Awake toggle", "sleep", "infinity"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    CAFFEINE_PID_FILE.write_text(str(p.pid))
+                    caf_btn.set_label("☕ Stay Awake: ON (click to allow sleep)")
+                    caf_btn.add_css_class("primary-pill")
+                    caf_btn.remove_css_class("user-action-btn")
+            caf_btn.connect("clicked", _toggle_caf)
+            card.append(caf_btn)
+
+            sgrid = Gtk.Grid(column_spacing=5, row_spacing=5)
+            sgrid.set_column_homogeneous(True)
+            for idx, (lbl, cmd) in enumerate([
+                ("⏾ Sleep", "systemctl suspend"),
+                ("🔒 Lock", "loginctl lock-session"),
+                ("↻ Reboot", "systemctl reboot"),
+                ("⏻ Power Off", "systemctl poweroff"),
+            ]):
+                b = Gtk.Button(label=lbl)
+                b.add_css_class("user-action-btn")
+                b.connect("clicked", lambda *_, _c=cmd: (_launch(_c), a.quit()))
+                sgrid.attach(b, idx % 2, idx // 2, 1, 1)
+            card.append(sgrid)
+
+        elif kind == "audio":
+            out_vol, out_muted = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
+            mic_vol, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+            _hdr("Sound & Devices", f"<span foreground='#38BDF8' size='small'>{'Muted' if out_muted else str(out_vol) + '%'}</span>")
+
+            # Output slider + mute
+            orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            omute = Gtk.Button(label="🔇" if out_muted else "🔊")
+            omute.add_css_class("user-action-btn")
+            olbl = Gtk.Label(label=f"{out_vol}%")
+            olbl.set_width_chars(4)
+            oscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            oscale.set_value(min(100, out_vol))
+            oscale.set_draw_value(False)
+            oscale.set_hexpand(True)
+            def _on_ovol(sc):
+                v = int(sc.get_value())
+                olbl.set_text(f"{v}%")
+                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            oscale.connect("value-changed", _on_ovol)
+            def _on_omute(_b):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _, m = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
+                omute.set_label("🔇" if m else "🔊")
+            omute.connect("clicked", _on_omute)
+            orow.append(omute)
+            orow.append(oscale)
+            orow.append(olbl)
+            card.append(orow)
+
+            # Mic slider + mute
+            mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            mmute = Gtk.Button(label="🎙✕" if mic_muted else "🎙")
+            mmute.add_css_class("user-action-btn")
+            mlbl = Gtk.Label(label=f"{mic_vol}%")
+            mlbl.set_width_chars(4)
+            mscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            mscale.set_value(min(100, mic_vol))
+            mscale.set_draw_value(False)
+            mscale.set_hexpand(True)
+            def _on_mvol(sc):
+                v = int(sc.get_value())
+                mlbl.set_text(f"{v}%")
+                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            mscale.connect("value-changed", _on_mvol)
+            def _on_mmute(_b):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _, m = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+                mmute.set_label("🎙✕" if m else "🎙")
+            mmute.connect("clicked", _on_mmute)
+            mrow.append(mmute)
+            mrow.append(mscale)
+            mrow.append(mlbl)
+            card.append(mrow)
+
+            sinks, sources = _wpctl_list_devices()
+            if sinks:
+                _sub("OUTPUT DEVICE")
+                for sid, sname, sdef in sinks[:4]:
+                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:36])
+                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(sb)
+            if sources:
+                _sub("INPUT DEVICE")
+                for sid, sname, sdef in sources[:3]:
+                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:36])
+                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(sb)
+
+            adv = Gtk.Button(label="Advanced Mixer (pavucontrol)…")
+            adv.add_css_class("user-action-btn")
+            adv.connect("clicked", lambda *_: (_launch("pavucontrol"), a.quit()))
+            card.append(adv)
+
+        elif kind == "agent":
+            _hdr("Local Agent Stack", "<span foreground='#34D399' size='small'>● loopback</span>")
+            checks = [
+                ("Local LLM", 10000),
+                ("Agent Daemon", 10001),
+                ("Harness Daemon", 10002),
+                ("MCP Hub", 10003),
+                ("Voice STT", 10004),
+                ("awdesk Fairies", 47931),
+            ]
+            for label_s, port in checks:
+                up = False
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                        up = True
+                except OSError:
+                    pass
+                r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                l = Gtk.Label()
+                l.set_xalign(0.0)
+                l.set_hexpand(True)
+                l.set_markup(f"<span foreground='{'#34D399' if up else '#F87171'}'>●</span> {label_s}")
+                p = Gtk.Label()
+                p.set_markup(f"<span foreground='#64748B' size='small'>127.0.0.1:{port}</span>")
+                r.append(l)
+                r.append(p)
+                card.append(r)
+
+            tok_ok = (Path.home() / ".aither/harness_token").is_file()
+            auth_ok = (Path.home() / ".aither/auth.json").is_file()
+            _sub(f"Account: {'signed in' if auth_ok else 'signed out'} · Harness token: {'present' if tok_ok else 'missing'}")
+
+            arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            arow.set_homogeneous(True)
+            b1 = Gtk.Button(label="Open awsh")
+            b1.add_css_class("primary-pill")
+            b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e awsh"), a.quit()))
+            b2 = Gtk.Button(label="Control Center")
+            b2.add_css_class("user-action-btn")
+            b2.connect("clicked", lambda *_: (_launch("/home/wzns/.local/bin/awnix-console-app"), a.quit()))
+            arow.append(b1)
+            arow.append(b2)
+            card.append(arow)
+
+        elif kind == "posture":
+            cur_posture = "dual-spirit"
+            try:
+                pf = Path.home() / ".config/aither/active-posture.json"
+                if pf.is_file():
+                    cur_posture = str(json.loads(pf.read_text(encoding="utf-8")).get("posture") or cur_posture)
+            except Exception:
+                pass
+            postures: List[Dict[str, Any]] = []
+            try:
+                raw = subprocess.check_output(["awnix-posture", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=2.0)
+                postures = (json.loads(raw) or {}).get("postures") or []
+            except Exception:
+                postures = [
+                    {"id": "dual-spirit", "label": "Dual Spirit", "summary": "Host 5090 (:8092 protected) + Spark/local"},
+                    {"id": "fleet-multi", "label": "Fleet Multi", "summary": "Hot Bonsai 2.5 + Spark specialists"},
+                    {"id": "heavy-moe", "label": "Heavy MoE", "summary": "DeepSeek-V4-Flash across Spark + RPC"},
+                    {"id": "creator", "label": "Creator", "summary": "Media/image/voice headroom + Bonsai"},
+                    {"id": "quiet", "label": "Quiet", "summary": "Park local model (leaves :8092 protected)"},
+                ]
+            _hdr("Mesh Model Posture", f"<span foreground='#38BDF8' size='small'>{GLib.markup_escape_text(cur_posture)}</span>")
+            _sub(":8092 protected · click a posture to apply")
+            for pitem in postures:
+                pid = str(pitem.get("id") or "")
+                plbl = str(pitem.get("label") or pid)
+                psum = str(pitem.get("summary") or "")
+                is_act = (pid == cur_posture)
+                pb = Gtk.Button()
+                pb.add_css_class("primary-pill" if is_act else "user-action-btn")
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                t = Gtk.Label()
+                t.set_xalign(0.0)
+                t.set_markup(f"<b>{'● ' if is_act else ''}{GLib.markup_escape_text(plbl)}</b> <span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(pid)}</span>")
+                s = Gtk.Label()
+                s.set_xalign(0.0)
+                s.set_wrap(True)
+                s.set_max_width_chars(38)
+                s.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(psum)}</span>")
+                col.append(t)
+                col.append(s)
+                pb.set_child(col)
+                def _apply_p(_b, _pid=pid):
+                    subprocess.Popen(
+                        ["sh", "-c", f"awnix-posture apply {_pid} --json >/dev/null 2>&1; pkill -RTMIN+9 waybar 2>/dev/null || true"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    a.quit()
+                pb.connect("clicked", _apply_p)
+                card.append(pb)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        opened_at = time.monotonic()
+        def _on_active_changed(_w, _pspec):
+            if not win.is_active() and (time.monotonic() - opened_at) > 0.35:
+                a.quit()
+        win.connect("notify::is-active", _on_active_changed)
+
+        win.set_child(card)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if PULLDOWN_PID_FILE.is_file() and PULLDOWN_PID_FILE.read_text().strip() == str(os.getpid()):
+            PULLDOWN_PID_FILE.unlink(missing_ok=True)
+            PULLDOWN_KIND_FILE.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
@@ -3085,6 +3505,18 @@ def main(argv: List[str]) -> int:
         return _run_left_rail()
     if cmd == "--user-hub":
         return _run_user_hub_popup()
+    if cmd.startswith("--pulldown="):
+        return _run_topbar_pulldown(cmd.split("=", 1)[1])
+    if cmd in ("pulldown", "power", "audio", "agent", "posture"):
+        kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
+        prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
+        if _pid_alive(PULLDOWN_PID_FILE):
+            _kill_pidfile(PULLDOWN_PID_FILE)
+            PULLDOWN_KIND_FILE.unlink(missing_ok=True)
+            if prev_kind == kind:
+                return 0
+        _spawn_self(f"--pulldown={kind}")
+        return 0
     if cmd in ("user-hub", "profile", "account"):
         if _pid_alive(USER_HUB_PID_FILE):
             _kill_pidfile(USER_HUB_PID_FILE)
