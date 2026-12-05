@@ -2977,17 +2977,10 @@ def _run_user_hub_popup() -> int:
 
         user_email = _signed_in_email()
         user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
-        posture_name = "dual-spirit"
-        try:
-            pf = Path.home() / ".config/aither/active-posture.json"
-            if pf.is_file():
-                posture_name = str(json.loads(pf.read_text(encoding="utf-8")).get("posture") or posture_name)
-        except Exception:
-            pass
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("user-card")
-        card.set_size_request(290, -1)
+        card.set_size_request(280, -1)
         card.set_margin_top(2)
         card.set_margin_bottom(2)
         card.set_margin_start(2)
@@ -3002,12 +2995,7 @@ def _run_user_hub_popup() -> int:
             f"<span foreground='#34D399'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
             f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email)}</span>"
         )
-        posture_btn = Gtk.Button(label=posture_name[:14])
-        posture_btn.add_css_class("posture-pill")
-        posture_btn.set_tooltip_text("Click to open Control Center & switch posture")
-        posture_btn.connect("clicked", lambda *_: (_launch("/home/wzns/.local/bin/awnix-console-app"), a.quit()))
         acct_row.append(acct_lbl)
-        acct_row.append(posture_btn)
         card.append(acct_row)
 
         ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
