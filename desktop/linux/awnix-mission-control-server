@@ -43,13 +43,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # Import real voice_room router & 3-node A2A mesh module if installed on host
-VR_LIB = "/home/wzns/.local/lib/awnix-voice-room"
+VR_LIB = str(Path.home() / ".local/lib/awnix-voice-room")
 if os.path.isdir(VR_LIB) and VR_LIB not in sys.path:
     sys.path.insert(0, VR_LIB)
 
-from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
-from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
-_a2a_mesh._load_mesh_env()
+try:
+    from voice_room import a2a_mesh as _a2a_mesh  # type: ignore[import-not-found]
+    from voice_room import cognitive_console as _cog  # type: ignore[import-not-found]
+    _a2a_mesh._load_mesh_env()
+except Exception:
+    _a2a_mesh = None
+    _cog = None
 
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
 ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
