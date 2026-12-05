@@ -113,11 +113,145 @@ LOCAL_LLM_URL = os.environ.get(
     f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
 )
 LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "bonsai-selfhost")
-AGENT_CHAT_URL = os.environ.get(
-    "AWNIX_AGENT_CHAT_URL",
-    f"http://127.0.0.1:{os.environ.get('AWNIX_AGENT_PORT', '10001')}/chat",
-)
+_ENV_AGENT_CHAT_URL = os.environ.get("AWNIX_AGENT_CHAT_URL", "").strip()
+_ENV_AGENT_PORT = os.environ.get("AWNIX_AGENT_PORT", "").strip()
+AGENT_CHAT_URL = _ENV_AGENT_CHAT_URL or f"http://127.0.0.1:{_ENV_AGENT_PORT or '10001'}/chat"
 DAEMON_TOKEN_FILE = Path.home() / ".aither/daemon-token"
+ROOM_EAR_PORT = int(os.environ.get("AWNIX_ROOM_EAR_PORT", "47942"))
+ROOM_NODE_NAME = os.environ.get("AWNIX_NODE_NAME", "").strip() or socket.gethostname()
+
+_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|hey\s+fairy)\b", re.IGNORECASE)
+
+
+def _resolve_agent_chat_url() -> str:
+    """Auto-discover live local adk.server / awsh-agent port (10001, 10005, 10009) so multi-user boxes never mismatch."""
+    if _ENV_AGENT_CHAT_URL:
+        return _ENV_AGENT_CHAT_URL
+    ports = [int(_ENV_AGENT_PORT)] if _ENV_AGENT_PORT.isdigit() else [10001, 10005, 10009]
+    for port in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+                return f"http://127.0.0.1:{port}/chat"
+        except OSError:
+            continue
+    return AGENT_CHAT_URL
+
+
+class _RoomEarArbiter:
+    """LAN UDP room-ear election (port 47942): ensures ONLY ONE machine in a room answers each utterance."""
+
+    def __init__(self, node: str = ROOM_NODE_NAME, port: int = ROOM_EAR_PORT) -> None:
+        self.node = node
+        self.port = port
+        self._lock = threading.Lock()
+        self._peers: Dict[str, Dict[str, Any]] = {}
+        self._last_cursor: Optional[str] = None
+        self._last_input_ts: float = time.time()
+        self._started = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._recv_loop, daemon=True, name="room-ear-rx").start()
+        threading.Thread(target=self._cursor_loop, daemon=True, name="room-ear-idle").start()
+
+    def _cursor_loop(self) -> None:
+        while True:
+            try:
+                out = subprocess.check_output(["hyprctl", "cursorpos"], text=True, timeout=0.6, stderr=subprocess.DEVNULL).strip()
+                if out and out != self._last_cursor:
+                    self._last_cursor = out
+                    self._last_input_ts = time.time()
+            except Exception:
+                pass
+            time.sleep(0.8)
+
+    def idle_seconds(self) -> float:
+        return max(0.0, time.time() - self._last_input_ts)
+
+    def _recv_loop(self) -> None:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except Exception:
+                pass
+            sock.bind(("", self.port))
+            sock.settimeout(1.0)
+        except Exception:
+            return
+        while True:
+            try:
+                data, _ = sock.recvfrom(1024)
+                msg = json.loads(data.decode("utf-8", errors="replace"))
+                peer = str(msg.get("node") or "")
+                if not peer or peer == self.node:
+                    continue
+                with self._lock:
+                    self._peers[peer] = {
+                        "node": peer,
+                        "idle_s": float(msg.get("idle_s", 999.0)),
+                        "rms": float(msg.get("rms", -60.0)),
+                        "claiming": bool(msg.get("claiming", False)),
+                        "ts": time.time(),
+                    }
+            except socket.timeout:
+                continue
+            except Exception:
+                continue
+
+    def _broadcast(self, claiming: bool, rms: float = -30.0) -> None:
+        payload = json.dumps({
+            "node": self.node,
+            "idle_s": round(self.idle_seconds(), 2),
+            "rms": round(rms, 1),
+            "claiming": claiming,
+            "ts": time.time(),
+        }).encode("utf-8")
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.sendto(payload, ("255.255.255.255", self.port))
+            s.close()
+        except Exception:
+            pass
+
+    def try_claim(self, rms: float = -30.0, wait_s: float = 0.08) -> Tuple[bool, str]:
+        """Broadcast a room claim, wait 80ms for peers, and elect 1 deterministic winner."""
+        my_idle = self.idle_seconds()
+        self._broadcast(claiming=True, rms=rms)
+        time.sleep(wait_s)
+        now = time.time()
+        cands = [(0 if my_idle < 15.0 else 1, my_idle, -rms, self.node)]
+        with self._lock:
+            for p in list(self._peers.values()):
+                if now - p["ts"] <= 1.2 and p.get("claiming"):
+                    pi = float(p.get("idle_s", 999.0))
+                    pr = float(p.get("rms", -60.0))
+                    cands.append((0 if pi < 15.0 else 1, pi, -pr, str(p["node"])))
+        cands.sort()
+        winner = cands[0][3]
+        return (winner == self.node), winner
+
+
+_ROOM_EAR = _RoomEarArbiter()
+
+
+def _fairy_hud(state: str, title: str, body: str) -> None:
+    """Instant visual feedback on wake/transcript/action so the user never wonders if Aither heard them."""
+    _osd(title, body[:180])
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:47931/fairy/state",
+            data=json.dumps({"state": state, "title": title, "body": body[:240], "node": ROOM_NODE_NAME}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=0.25).close()
+    except Exception:
+        pass
 
 _PASSIVE_DEFLECTION_RE = re.compile(
     r"(?:don'?t have (?:a )?(?:memory|visibility|access)|no visibility|cannot (?:check|inspect|access|verify)|"
@@ -168,18 +302,19 @@ def _ask_aither_agent(
     tok = _read_daemon_token()
     if not tok:
         return None
-    parts = [f"[Voice mode on awnix0 — reply in 1-3 crisp spoken sentences, zero markdown.]"]
+    parts = [f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown.]"]
     if card_ctx:
         parts.append(f"Active card: {card_ctx.get('title', '')} — {card_ctx.get('summary', '')[:260]}")
     if recalled:
         parts.append(f"Recalled memory: {recalled[:260]}")
     parts.append(user_text)
     msg = "\n".join(parts)
+    chat_url = _resolve_agent_chat_url()
 
     def _post(m: str) -> Optional[Dict[str, Any]]:
         payload = json.dumps({"message": m, "session_id": session_id}).encode("utf-8")
         req = urllib.request.Request(
-            AGENT_CHAT_URL,
+            chat_url,
             data=payload,
             headers={
                 "Content-Type": "application/json",
@@ -2035,6 +2170,7 @@ def main(argv: List[str]) -> int:
 
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
+    _ROOM_EAR.start()
     threading.Thread(target=_ambient_sentinel_worker, args=(stop,), daemon=True, name="fairy-ambient").start()
 
     # Seed already-open backlog so startup never blurts 10 old alerts at once; announce every NEW card cleanly!
@@ -2079,15 +2215,20 @@ def main(argv: List[str]) -> int:
             continue
 
         # Even when no Decision Card is open, allow wake-word voice queries ("Hey Aither ...")
-        # to invoke the full persistent :10001/chat agent directly.
+        # to invoke the full persistent agent directly — arbitrated across the room via _ROOM_EAR.
         if not cards:
             txt = _listen_one_utterance(max_wait_s=8.0, active_convo=(time.monotonic() < convo_until))
             if not txt:
                 continue
-            low_free = txt.lower()
-            if any(w in low_free for w in ("aither", "hey fairy")) or time.monotonic() < convo_until:
-                print(f"[awnix-fairy-voice] direct wake heard: {txt!r}", flush=True)
+            if _WAKE_RE.search(txt) or time.monotonic() < convo_until:
+                won, winner = _ROOM_EAR.try_claim()
+                if not won:
+                    print(f"[awnix-fairy-voice] room-ear yielded to {winner}: {txt!r}", flush=True)
+                    continue
+                print(f"[awnix-fairy-voice] direct wake heard (won room-ear): {txt!r}", flush=True)
+                _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"“{txt}”")
                 recalled = _awm_recall_snippet(txt)
+                _fairy_hud("acting", "⚡ Aither acting…", txt)
                 agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", recalled=recalled)
                 if agent_res and agent_res.get("reply"):
                     reply = clean_for_speech(agent_res["reply"], max_chars=420)
@@ -2097,6 +2238,7 @@ def main(argv: List[str]) -> int:
                     if len(hist) > 10:
                         del hist[:-10]
                     _save_convo_memory(convo_history)
+                    _fairy_hud("speaking", "✦ Aither", reply)
                     try:
                         speech_q.put_nowait(("aither", reply))
                     except queue.Full:
