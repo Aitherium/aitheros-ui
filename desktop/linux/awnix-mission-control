@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1; then
+    systemctl --user start awnix-mission-control.service >/dev/null 2>&1 || \
+        nohup /home/wzns/.local/bin/awnix-mission-control-server >/tmp/awnix-mc.log 2>&1 &
+    for _ in $(seq 1 20); do
+        curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+fi
+
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    HYPRLAND_INSTANCE_SIGNATURE="$(ls -1t "/run/user/$(id -u)/hypr/" 2>/dev/null | head -n 1 || true)"
+    export HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+# Focus existing Command Center / Mission Control window if already open; clear any fullscreen occlusion first!
+ADDR=$(hyprctl clients -j 2>/dev/null | python3 -c 'import sys,json; cs=json.load(sys.stdin); m=[c["address"] for c in cs if "127.0.0.1__9446" in str(c.get("class","")) or "Command Center" in str(c.get("title","")) or "Mission Control" in str(c.get("title",""))]; print(m[0] if m else "")' || true)
+if [ -n "$ADDR" ]; then
+    WS_INFO=$(hyprctl activeworkspace -j 2>/dev/null || echo '{}')
+    CUR_WS=$(printf '%s' "$WS_INFO" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' || true)
+    HAS_FS=$(printf '%s' "$WS_INFO" | python3 -c 'import sys,json; print("1" if json.load(sys.stdin).get("hasfullscreen") else "0")' || echo 0)
+    if [ -n "$CUR_WS" ] && [ "$HAS_FS" = "1" ]; then
+        FS_ADDR=$(hyprctl clients -j 2>/dev/null | python3 -c "import sys,json; cs=json.load(sys.stdin); m=[c['address'] for c in cs if (c.get('workspace') or {}).get('id')==${CUR_WS} and c.get('fullscreen')]; print(m[0] if m else '')" || true)
+        if [ -n "$FS_ADDR" ] && [ "$FS_ADDR" != "$ADDR" ]; then
+            hyprctl --batch "dispatch focuswindow address:${FS_ADDR} ; dispatch fullscreen 1" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -n "$CUR_WS" ]; then
+        exec hyprctl --batch "dispatch movetoworkspace ${CUR_WS},address:${ADDR} ; dispatch focuswindow address:${ADDR} ; dispatch alterzorder top,address:${ADDR}" >/dev/null
+    fi
+    exec hyprctl --batch "dispatch focuswindow address:${ADDR} ; dispatch alterzorder top,address:${ADDR}" >/dev/null
+fi
+
+exec chromium-browser --disable-pinch --app="http://127.0.0.1:9446/"
