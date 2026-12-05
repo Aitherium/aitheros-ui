@@ -35,8 +35,17 @@
     width: 28px; height: 28px; border-radius: 7px; color: #7C8CA3; border: 1px solid transparent;
   }
   .q-ic:hover { color: #F1F5F9; background: #111725; border-color: #222D44; }
+  .wing {
+    display: flex; align-items: center; gap: 5px; padding: 3px 6px; border-radius: 10px;
+    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08); flex: none;
+  }
+  .wing .slot { min-width: 72px; max-width: 86px; flex: 0 0 76px; }
+  .wing-badge {
+    font: 700 9px/1 var(--font-mono, "JetBrains Mono", monospace);
+    letter-spacing: 0.8px; color: #94A3B8; padding: 0 6px; text-transform: uppercase;
+  }
   .deck {
-    display: flex; align-items: center; gap: 5px; flex: 1; max-width: 1480px; margin: 0 auto;
+    display: flex; align-items: center; gap: 5px; flex: 1; max-width: 1260px; margin: 0 auto;
     padding: 3px 6px; border-radius: 10px;
     background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08);
   }
@@ -99,10 +108,7 @@
 </head>
 <body>
 <div class="bar" id="bar">
-  <div class="left-dock" style="gap:5px;padding-right:8px;border-right:1px solid rgba(255,255,255,0.08)">
-    <button class="q-ic" data-qcmd="input.dictate" title="Voice Dictate" id="icMic"></button>
-    <button class="q-ic" data-qcmd="terminal.open" title="awsh Terminal" id="icTerm"></button>
-  </div>
+  <div class="wing" id="leftWing" title="Context-Adaptive Left Skill Wing"></div>
 
   <div class="deck">
     <div class="pager" title="Wheel or ◄/► = Levels · Click label / Shift+Wheel / Right+Wheel = Category">
@@ -117,11 +123,7 @@
     <div class="slots" id="slots"></div>
   </div>
 
-  <div class="right-dock" style="gap:5px;padding-left:8px;border-left:1px solid rgba(255,255,255,0.08)">
-    <button class="q-ic" data-qcmd="inbox.open" title="Decisions Inbox" id="icBell"></button>
-    <button class="q-ic" data-qcmd="shell.sidecar" title="Toggle awcopilot" id="icSideChat"></button>
-    <button class="user-btn" data-qcmd="app.profile" title="David User Hub &amp; Settings" id="icUser"><span>DAVID</span></button>
-  </div>
+  <div class="wing" id="rightWing" title="Context-Adaptive Right Skill Wing"></div>
 </div>
 <script>
 (() => {
@@ -160,17 +162,25 @@
     share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><line x1="8.3" y1="13.2" x2="15.7" y2="17.8"/><line x1="15.7" y1="6.2" x2="8.3" y2="10.8"/></svg>',
   };
 
-  const setSvg = (id, html, prepend = false) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    if (prepend) el.insertAdjacentHTML("afterbegin", html);
-    else el.innerHTML = html;
-  };
-  setSvg("icMic", SVG.mic);
-  setSvg("icTerm", SVG.term);
-  setSvg("icBell", SVG.bell);
-  setSvg("icSideChat", SVG.chat);
-  setSvg("icUser", SVG.user, true);
+  // Context-Adaptive Skill Pool (1:1 parity with awnix0 Left 2 + Right 4 Skill Wings)
+  const ADAPTIVE_POOL = [
+    { id: "dictate",   ic: "mic",      lb: "Dictate",   cmd: "input.dictate",   domains: ["code", "web", "comms", "media", "ops"], base: 92 },
+    { id: "awgit",     ic: "git",      lb: "awGit",     cmd: "terminal.open",   domains: ["code"],                                 base: 88 },
+    { id: "pillars",   ic: "brain",    lb: "6-Pillars", cmd: "app.aitherone",   domains: ["code", "web", "comms", "ops"],          base: 86 },
+    { id: "touchkeys", ic: "keyboard", lb: "TouchKeys", cmd: "input.qwerty",    domains: ["code", "web", "comms", "media", "ops"], base: 84 },
+    { id: "codefix",   ic: "code",     lb: "CodeFix",   cmd: "spirit.demiurge", domains: ["code", "ops"],                          base: 83 },
+    { id: "research",  ic: "search",   lb: "Research",  cmd: "spirit.lyra",     domains: ["web", "code", "comms"],                 base: 85 },
+    { id: "screenai",  ic: "eye",      lb: "ScreenAI",  cmd: "snip.region",     domains: ["web", "media", "code"],                 base: 81 },
+    { id: "decisions", ic: "check",    lb: "Decisions", cmd: "inbox.open",      domains: ["comms", "ops", "web"],                  base: 84 },
+    { id: "readcard",  ic: "volume",   lb: "ReadCard",  cmd: "talk.toggle",     domains: ["comms", "ops", "web"],                  base: 82 },
+    { id: "council",   ic: "users",    lb: "Council",   cmd: "spirit.aither",   domains: ["comms", "ops"],                         base: 80 },
+    { id: "studio",    ic: "image",    lb: "Studio",    cmd: "spirit.iris",     domains: ["media", "web"],                         base: 87 },
+    { id: "music",     ic: "music",    lb: "Music",     cmd: "app.music",       domains: ["media"],                                base: 86 },
+    { id: "pulse",     ic: "heart",    lb: "Pulse",     cmd: "app.pulse",       domains: ["ops"],                                  base: 83 },
+    { id: "flame",     ic: "flame",    lb: "FlameGraph",cmd: "shell.system",    domains: ["ops", "code"],                          base: 79 },
+  ];
+  const COPILOT_WING_SLOT = { id: "copilot", ic: "chat", lb: "Copilot", cmd: "shell.sidecar" };
+  let activeDomain = "code";
 
   const CATEGORIES = [
     { id: "apps",    levels: [0, 1] },
@@ -328,28 +338,68 @@
     setIdx(nextCat.levels[0], true);
   }
 
-  // Progressive context-aware skill discovery: adapts SKL layer to active foreground app
+  // Progressive context-aware skill discovery: adapts Left & Right Skill Wings (+ SKL layer) to active foreground app
   let lastCtx = "";
   async function syncContextSkills() {
-    if (Date.now() < manualLockUntil) return;
-    if (ROWS[idx].cat !== "skills") return;
     try {
       const wins = await api.listWindows?.();
       const fg = Array.isArray(wins) ? wins.find((w) => w && w.active) : null;
       const t = String(fg?.title || "").toLowerCase();
       if (!t) return;
       let ctx = "web";
-      if (/(youtube music|spotify|obs|blender|davinci|premiere|mediaforge|iris|discord|vlc|audacity)/.test(t)) ctx = "media";
+      if (/(youtube music|spotify|obs|blender|davinci|premiere|studio|iris|vlc|audacity)/.test(t)) ctx = "media";
       else if (/(antigravity|visual studio|code|cursor|powershell|terminal|wsl|git|cmd|neovim|jetbrains|pycharm)/.test(t)) ctx = "code";
-      if (ctx !== lastCtx) {
+      else if (/(discord|mail|slack|messenger|relay|command center|decisions|chat)/.test(t)) ctx = "comms";
+      else if (/(pulse|task manager|docker|podman|monitor|six pillars|console|ops)/.test(t)) ctx = "ops";
+      if (ctx !== activeDomain) {
+        activeDomain = ctx;
+        renderWings();
+      }
+      if (Date.now() >= manualLockUntil && ROWS[idx].cat === "skills" && ctx !== lastCtx) {
         lastCtx = ctx;
-        const targetIdx = ROWS.findIndex((r) => r.ctx === ctx);
+        const skillCtx = ctx === "comms" || ctx === "ops" ? "web" : ctx;
+        const targetIdx = ROWS.findIndex((r) => r.ctx === skillCtx);
         if (targetIdx >= 0 && targetIdx !== idx) setIdx(targetIdx, false);
       }
     } catch {}
   }
-  setInterval(syncContextSkills, 2500);
-  setTimeout(syncContextSkills, 1200);
+  setInterval(syncContextSkills, 2000);
+  setTimeout(syncContextSkills, 900);
+
+  function makeWingBtn(it) {
+    const b = document.createElement("button");
+    b.className = "slot";
+    b.title = it.lb;
+    b.innerHTML = `<span class="ic">${SVG[it.ic] || SVG.sparkles}</span><span class="lb">${it.lb}</span>`;
+    b.addEventListener("click", () => api.run?.(it.cmd));
+    return b;
+  }
+
+  function renderWings() {
+    const row = ROWS[idx];
+    const activeLabels = new Set(row.items.map((it) => String(it.lb || "").toLowerCase()));
+    const ranked = ADAPTIVE_POOL
+      .filter((s) => !activeLabels.has(s.lb.toLowerCase()))
+      .map((s) => ({ s, score: s.base + (s.domains.includes(activeDomain) ? 25 : 0) }))
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.s);
+
+    const leftEl = document.getElementById("leftWing");
+    if (leftEl) {
+      leftEl.innerHTML = "";
+      ranked.slice(0, 2).forEach((s) => leftEl.appendChild(makeWingBtn(s)));
+    }
+    const rightEl = document.getElementById("rightWing");
+    if (rightEl) {
+      rightEl.innerHTML = "";
+      const badge = document.createElement("span");
+      badge.className = "wing-badge";
+      badge.textContent = activeDomain.toUpperCase();
+      rightEl.appendChild(badge);
+      ranked.slice(2, 5).forEach((s) => rightEl.appendChild(makeWingBtn(s)));
+      rightEl.appendChild(makeWingBtn(COPILOT_WING_SLOT));
+    }
+  }
 
   function render() {
     const row = ROWS[idx];
@@ -372,13 +422,12 @@
     row.items.forEach((it) => {
       const b = document.createElement("button");
       b.className = "slot" + (it.hi ? " hi" : "");
-      b.style.setProperty("--slot-ic", it.c || "#38BDF8");
-      b.style.setProperty("--slot-rim", it.hi ? "#FACC15" : (it.c || "#22D3EE"));
       b.title = `${it.k} · ${it.lb}`;
       b.innerHTML = `<span class="k">${it.k}</span><span class="ic">${SVG[it.ic] || SVG.sparkles}</span><span class="lb">${it.lb}</span>`;
       b.addEventListener("click", () => api.run?.(it.cmd));
       el.appendChild(b);
     });
+    renderWings();
   }
 
   document.getElementById("prev")?.addEventListener("click", () => stepLevelInCategory(-1));
