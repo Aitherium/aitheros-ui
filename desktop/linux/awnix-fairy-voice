@@ -2132,6 +2132,11 @@ def main(argv: List[str]) -> int:
                 pass
             continue
         if act == "answer" and opt:
+            low_ans = txt.lower()
+            explicit_ans = any(w in low_ans for w in ("aither", "fairy", "option", "choice", "answer", "pick", "select", "approve card", "deny card"))
+            if not explicit_ans and time.monotonic() >= convo_until:
+                print(f"[awnix-fairy-voice] ignored ambient non-addressed answer {txt!r} (outside convo window)", flush=True)
+                continue
             ok = _submit_answer(cid, str(opt["key"]), txt)
             subj = clean_for_speech(str(top.get("title") or cid), max_chars=44)
             if ok:
