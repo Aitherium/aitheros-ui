@@ -829,7 +829,7 @@ def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -
     mon, mw, mh = _get_monitor_logical()
     w = max(360, min(600, int(width_px)))
     top_h = _get_top_reserved()
-    ry = top_h + RIGHT_HDR_H
+    ry = top_h
     rh = max(400, mh - ry - BOTTOM_DOCK_H)
     info = _awconnect_client_info()
     addr = str(info.get("address") or "") if info else ""
@@ -2096,6 +2096,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
     )
 
     def _on_activate(a):
+        a.hold()
         top_reserved = _get_top_reserved()
         # 1) Top 30px control header directly ABOVE awcopilot (Pin / Auto-Hide / Hide / Width!)
         win = Gtk.ApplicationWindow(application=a)
@@ -2136,9 +2137,12 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         edge_win.set_default_size(5, 900)
 
         WIDTH_STEPS = [416, 480, 560]
+        # Sync initial visibility with any already-open awconnect window so auto-hide works immediately.
+        _init_info = _awconnect_client_info()
+        _init_open = bool(_init_info and int((_init_info.get("workspace") or {}).get("id", -1)) >= 0)
         st = {
             "pinned": False,
-            "visible": bool(start_open),
+            "visible": bool(start_open or _init_open),
             "width_idx": 0,
             "width": DEFAULT_RIGHT_W,
             "outside_ticks": 0,
@@ -2186,22 +2190,18 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 actual_w = _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
                 if actual_w >= 280:
                     st["width"] = actual_w
-                    hdr.set_size_request(st["width"], RIGHT_HDR_H)
-                    win.set_default_size(st["width"], RIGHT_HDR_H)
-                    if ls is not None and ls.is_supported():
-                        ls.set_layer(win, ls.Layer.OVERLAY)
-                    win.set_visible(True)
+                    # Flush awconnect all the way up to top_h (no redundant 30px header gap).
+                    win.set_visible(False)
                     edge_win.set_visible(False)
                 else:
-                    # Never leave an orphaned floating 'awconnect live ext' bar over empty desktop!
                     st["visible"] = False
                     st["pinned"] = False
                     win.set_visible(False)
-                    edge_win.set_visible(False)
+                    edge_win.set_visible(True)
             else:
                 _place_awconnect(st["width"], visible=False, pinned=False)
                 win.set_visible(False)
-                edge_win.set_visible(False)
+                edge_win.set_visible(True)
             if st["pinned"]:
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_tooltip_text("Pinned (click for Auto-Hide)")
@@ -2235,13 +2235,26 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
             ),
         )
 
-        # Disable broken chrome-extension auto-hover (awconnect extension is not installed locally)
         win.set_visible(False)
-        edge_win.set_visible(False)
+        edge_win.set_visible(not st["visible"])
+        if st["visible"]:
+            _sync_handle()
+
+        def _reveal_from_edge(*_):
+            if not st["visible"]:
+                st["visible"] = True
+                st["pinned"] = False
+                st["entered_once"] = False
+                st["outside_ticks"] = 0
+                st["opened_at"] = time.monotonic()
+                _sync_handle()
 
         eclick = Gtk.GestureClick.new()
-        eclick.connect("pressed", lambda *_: (st.__setitem__("visible", True), st.__setitem__("pinned", False), st.__setitem__("entered_once", False), st.__setitem__("opened_at", time.monotonic()), _sync_handle()))
+        eclick.connect("pressed", _reveal_from_edge)
         edge_strip.add_controller(eclick)
+        emotion = Gtk.EventControllerMotion.new()
+        emotion.connect("enter", _reveal_from_edge)
+        edge_strip.add_controller(emotion)
 
         # Auto-hide cursor watchdog when unpinned — stays open while you move into it, then
         # cleanly auto-hides ~450ms after your pointer leaves! Click 📌 only if you want it locked.
@@ -2306,7 +2319,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                     clients = json.loads(_hyprctl("clients", "-j") or "[]")
                     _, mw, mh = _get_monitor_logical()
                     top_h = _get_top_reserved()
-                    ry = top_h + RIGHT_HDR_H
+                    ry = top_h
                     rh = max(400, mh - ry - BOTTOM_DOCK_H)
                     want_x = max(0, mw - st["width"])
                     for c in clients:
