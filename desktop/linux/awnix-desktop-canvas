@@ -358,12 +358,17 @@ class DesktopCanvasApp(Gtk.Application):
         da.add_controller(click)
 
         # 2. Fixed container for draggable, flingable Sticky Notes & Pinned Cards
-        #    Keep targetable when not drawing, and attach double-click on fixed (BUBBLE phase)
-        #    so clicking notes/buttons works AND double-clicking empty canvas drops a note!
+        #    ALWAYS keep targetable so note `x` delete buttons & editing NEVER get blocked by Drawing ON!
         fixed = Gtk.Fixed()
         fixed.set_hexpand(True)
         fixed.set_vexpand(True)
         fixed.set_can_target(True)
+        fixed_drag = Gtk.GestureDrag()
+        fixed_drag.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        fixed_drag.connect("drag-begin", self._on_ink_begin)
+        fixed_drag.connect("drag-update", self._on_ink_update)
+        fixed_drag.connect("drag-end", self._on_ink_end)
+        fixed.add_controller(fixed_drag)
         fixed_click = Gtk.GestureClick()
         fixed_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
         fixed_click.connect("pressed", self._on_canvas_click)
@@ -416,6 +421,8 @@ class DesktopCanvasApp(Gtk.Application):
         mk_btn("+ Note", lambda: self._add_note(random.randint(360, 820), random.randint(120, 360), pop=True))
         mk_btn("+ Pin Clip", self._pin_clipboard)
         mk_btn("+ Pin Snip", self._pin_latest_snip)
+        mk_btn("Notes → List", self._archive_notes_to_list)
+        mk_btn("Clear Notes", self._clear_all_notes)
         mk_btn("Undo", self._undo_stroke)
         mk_btn("Clear Ink", self._clear_ink)
 
@@ -440,8 +447,6 @@ class DesktopCanvasApp(Gtk.Application):
 
     def _toggle_draw(self) -> None:
         self.draw_mode = not self.draw_mode
-        if hasattr(self, "fixed"):
-            self.fixed.set_can_target(not self.draw_mode)
         if self.draw_mode:
             self.btn_draw.add_css_class("active")
             self.btn_draw.set_label("Drawing ON")
@@ -472,8 +477,48 @@ class DesktopCanvasApp(Gtk.Application):
         self._schedule_save()
         self.da.queue_draw()
 
+    def _clear_all_notes(self) -> None:
+        notes = list(self.state.get("notes") or [])
+        for n in notes:
+            nid = str(n.get("id") or "")
+            w = self.note_widgets.pop(nid, None)
+            if w is not None:
+                try:
+                    self.fixed.remove(w)
+                except Exception:
+                    pass
+            self.bodies.pop(f"note:{nid}", None)
+        self.state["notes"] = []
+        self._do_save()
+        self.da.queue_draw()
+
+    def _archive_notes_to_list(self) -> None:
+        notes = list(self.state.get("notes") or [])
+        saved_lines = []
+        ts = time.strftime("%Y-%m-%d %H:%M")
+        for n in notes:
+            txt = str(n.get("text") or "").strip()
+            if txt:
+                saved_lines.append(f"- [{ts}] {txt.replace(chr(10), ' / ')}")
+        if saved_lines:
+            arch = Path.home() / ".local/share/awnix/notes-archive.md"
+            arch.parent.mkdir(parents=True, exist_ok=True)
+            with arch.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(saved_lines) + "\n")
+            try:
+                subprocess.Popen(
+                    ["notify-send", "-a", "awnix", "Notes Archived", f"Saved {len(saved_lines)} note(s) → ~/.local/share/awnix/notes-archive.md"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+        self._clear_all_notes()
+
     def _on_canvas_click(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
         if self.draw_mode or n_press != 2:
+            return
+        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and picked is not self.fixed:
             return
         # Only spawn a new note when double-clicking empty canvas (not inside an existing note/pin)
         for b in self.bodies.values():
@@ -483,6 +528,9 @@ class DesktopCanvasApp(Gtk.Application):
 
     def _on_ink_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
         if not self.draw_mode:
+            return
+        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and picked is not self.fixed:
             return
         _, _, rgb = INK_COLORS[self.ink_idx]
         self.active_stroke = {"rgb": list(rgb), "w": 2.8, "pts": [[round(x, 1), round(y, 1)]]}
