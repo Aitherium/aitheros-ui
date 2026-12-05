@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Enforce canonical icon-only top bar (y=0) + 2nd-from-top taskbar (y=30) on every boot.
+set -euo pipefail
+sleep 1.2
+killall waybar 2>/dev/null || true
+sleep 0.3
+TOP_CFG="$HOME/.config/waybar/config.jsonc"
+TOP_CSS="$HOME/.config/awnix/theme/waybar.css"
+TASK_CFG="$HOME/.config/waybar/waybar-taskbar-top.jsonc"
+TASK_CSS="$HOME/.config/waybar/waybar-taskbar-top.css"
+setsid -f /usr/bin/waybar -c "$TOP_CFG" -s "$TOP_CSS" >/tmp/waybar-main.log 2>&1 </dev/null
+sleep 0.8
+setsid -f /usr/bin/waybar -c "$TASK_CFG" -s "$TASK_CSS" >/tmp/waybar-taskbar-top.log 2>&1 </dev/null
