@@ -649,10 +649,21 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 _osd("→ Carry Window Next Desktop")
                 hypr_dispatch("movetoworkspace", "r+1")
             elif d == "U":
-                _osd("👁 OmniVision Region (5090 Mesh)")
-                hypr_dispatch("exec", f"{_bin('awnix-vision')} region")
+                _osd("↗ Mesh Send to Desktop (5090)")
+                hypr_dispatch(
+                    "exec",
+                    "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
+                    "if [ -n \"$txt\" ]; then "
+                    "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
+                    "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
+                    "  notify-send -a awnix \"Mesh Send → desktop-wsl\" \"${txt:0:120}\"; "
+                    "else "
+                    "  /home/wzns/.local/bin/awnix-strata-files; "
+                    "fi'",
+                )
             elif d == "D":
-                _toggle_sticky_pip()
+                _osd("✕ Close Active Window")
+                hypr_dispatch("killactive", "")
             return
         if fingers >= 4:
             if d == "L":
@@ -665,8 +676,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 _osd("⚡ Model Posture Picker")
                 hypr_dispatch("exec", f"{_bin('awnix-posture')} pick")
             elif d == "D":
-                _osd("◫ Toggle Shell ↔ Clean Desktop")
-                hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} toggle")
+                _toggle_sticky_pip()
             return
 
     if fingers == 3:
@@ -678,9 +688,15 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 sp = str((m.get("specialWorkspace") or {}).get("name") or "")
                 if sp.startswith("special:"):
                     hypr_dispatch("togglespecialworkspace", sp.split(":", 1)[1])
-                    hypr_dispatch("workspace", "r+1" if d == "L" else "r-1")
+                    hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
                     return
-            # Native Hyprland 3F horizontal workspace swipe handles this smoothly 1:1
+            # Allow 3F Swipe Right to advance to a fresh new desktop even when current workspace is empty
+            if d == "R":
+                aw = _hypr_json(["activeworkspace"]) or {}
+                if isinstance(aw, dict) and int(aw.get("windows", 1) or 0) == 0:
+                    hypr_dispatch("workspace", "r+1")
+                    return
+            # Native Hyprland 3F horizontal workspace swipe handles non-empty workspaces smoothly 1:1
             return
         if d == "U":
             # 1) Hovering bottom MMO Hotbar + 3F Up -> bring up THAT exact hovered app/slot!
