@@ -2971,12 +2971,12 @@ def _run_user_hub_popup() -> int:
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-user-hub")
             ls.set_layer(win, ls.Layer.OVERLAY)
-            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.BOTTOM, True)
-            ls.set_margin(win, ls.Edge.BOTTOM, BOTTOM_DOCK_H + 8)
-            ls.set_margin(win, ls.Edge.RIGHT, 88)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
             ls.set_exclusive_zone(win, -1)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
 
         user_email = _signed_in_email()
         user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
@@ -3061,14 +3061,23 @@ def _run_user_hub_popup() -> int:
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
-        # Auto-dismiss when clicking outside (after a short grace window so initial map doesn't close it)
-        opened_at = time.monotonic()
-        def _on_active_changed(_w, _pspec):
-            if not win.is_active() and (time.monotonic() - opened_at) > 0.35:
-                a.quit()
-        win.connect("notify::is-active", _on_active_changed)
-
-        win.set_child(card)
+        # Auto-dismiss when clicking anywhere outside the User Hub card
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(34)
+        card.set_margin_end(48)
+        card_click = Gtk.GestureClick.new()
+        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(card_click)
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", lambda *_: a.quit())
+        backdrop.add_controller(bg_click)
+        backdrop.append(card)
+        win.set_child(backdrop)
         win.present()
 
     app.connect("activate", _on_activate)
@@ -3175,11 +3184,11 @@ def _run_topbar_pulldown(kind: str) -> int:
             ls.set_namespace(win, f"awnix-pd-{kind}")
             ls.set_layer(win, ls.Layer.OVERLAY)
             ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, 34)
-            ls.set_margin(win, ls.Edge.RIGHT, margin_right_map.get(kind, 20))
             ls.set_exclusive_zone(win, -1)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("user-card")
@@ -3518,13 +3527,23 @@ def _run_topbar_pulldown(kind: str) -> int:
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
-        opened_at = time.monotonic()
-        def _on_active_changed(_w, _pspec):
-            if not win.is_active() and (time.monotonic() - opened_at) > 0.35:
-                a.quit()
-        win.connect("notify::is-active", _on_active_changed)
-
-        win.set_child(card)
+        # Transparent full-screen backdrop catches any click outside the pull-down card to close immediately
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(34)
+        card.set_margin_end(margin_right_map.get(kind, 20))
+        card_click = Gtk.GestureClick.new()
+        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(card_click)
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", lambda *_: a.quit())
+        backdrop.add_controller(bg_click)
+        backdrop.append(card)
+        win.set_child(backdrop)
         win.present()
 
     app.connect("activate", _on_activate)
