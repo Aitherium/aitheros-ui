@@ -358,11 +358,16 @@ class DesktopCanvasApp(Gtk.Application):
         da.add_controller(click)
 
         # 2. Fixed container for draggable, flingable Sticky Notes & Pinned Cards
-        #    MUST be targetable (True) by default so users can click, drag, type, and interact!
+        #    Keep targetable when not drawing, and attach double-click on fixed (BUBBLE phase)
+        #    so clicking notes/buttons works AND double-clicking empty canvas drops a note!
         fixed = Gtk.Fixed()
         fixed.set_hexpand(True)
         fixed.set_vexpand(True)
         fixed.set_can_target(True)
+        fixed_click = Gtk.GestureClick()
+        fixed_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        fixed_click.connect("pressed", self._on_canvas_click)
+        fixed.add_controller(fixed_click)
         self.fixed = fixed
         overlay.add_overlay(fixed)
         overlay.set_measure_overlay(fixed, False)
@@ -467,9 +472,14 @@ class DesktopCanvasApp(Gtk.Application):
         self._schedule_save()
         self.da.queue_draw()
 
-    def _on_canvas_click(self, _gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
-        if n_press == 2 and not self.draw_mode:
-            self._add_note(int(x) - 120, int(y) - 30, pop=True)
+    def _on_canvas_click(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        if self.draw_mode or n_press != 2:
+            return
+        # Only spawn a new note when double-clicking empty canvas (not inside an existing note/pin)
+        for b in self.bodies.values():
+            if b["x"] <= x <= (b["x"] + b["w"]) and b["y"] <= y <= (b["y"] + b["h"]):
+                return
+        self._add_note(int(x) - 120, int(y) - 30, pop=True)
 
     def _on_ink_begin(self, _g: Gtk.GestureDrag, x: float, y: float) -> None:
         if not self.draw_mode:
@@ -857,14 +867,18 @@ class DesktopCanvasApp(Gtk.Application):
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr.add_css_class("sticky-hdr")
+        drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        drag_zone.set_hexpand(True)
         lbl = Gtk.Label(label=note.get("title") or "NOTE")
         lbl.add_css_class("sticky-title")
         lbl.set_halign(Gtk.Align.START)
         lbl.set_hexpand(True)
-        hdr.append(lbl)
+        drag_zone.append(lbl)
+        hdr.append(drag_zone)
 
         btn_del = Gtk.Button(label="x")
         btn_del.add_css_class("sticky-mini")
+        btn_del.set_tooltip_text("Delete note")
         btn_del.connect("clicked", lambda *_: self._delete_note(note["id"]))
         hdr.append(btn_del)
         card.append(hdr)
@@ -875,11 +889,18 @@ class DesktopCanvasApp(Gtk.Application):
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         tv = Gtk.TextView()
         tv.add_css_class("sticky-tv")
+        tv.set_editable(True)
+        tv.set_cursor_visible(True)
+        tv.set_focusable(True)
+        tv.set_can_focus(True)
         tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         tv.set_left_margin(10)
         tv.set_right_margin(10)
         tv.set_top_margin(8)
         tv.set_bottom_margin(8)
+        tv_click = Gtk.GestureClick()
+        tv_click.connect("pressed", lambda *_: (self.win.present(), tv.grab_focus()))
+        tv.add_controller(tv_click)
         buf = tv.get_buffer()
         buf.set_text(note.get("text") or "")
         buf.place_cursor(buf.get_end_iter())
@@ -894,7 +915,7 @@ class DesktopCanvasApp(Gtk.Application):
 
         self.fixed.put(card, int(note["x"]), int(note["y"]))
         self.note_widgets[note["id"]] = card
-        self._attach_physics_drag(f"note:{note['id']}", hdr, card, note, w, h, pop=pop)
+        self._attach_physics_drag(f"note:{note['id']}", drag_zone, card, note, w, h, pop=pop)
 
     def _delete_note(self, nid: str) -> None:
         w = self.note_widgets.pop(nid, None)
@@ -949,11 +970,14 @@ class DesktopCanvasApp(Gtk.Application):
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr.add_css_class("sticky-hdr")
+        drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        drag_zone.set_hexpand(True)
         lbl = Gtk.Label(label=f"PIN · {pin.get('name', 'Item')[:22]}")
         lbl.add_css_class("sticky-title")
         lbl.set_halign(Gtk.Align.START)
         lbl.set_hexpand(True)
-        hdr.append(lbl)
+        drag_zone.append(lbl)
+        hdr.append(drag_zone)
 
         if kind == "image":
             b_open = Gtk.Button(label="Iris")
@@ -989,7 +1013,7 @@ class DesktopCanvasApp(Gtk.Application):
 
         self.fixed.put(card, int(pin["x"]), int(pin["y"]))
         self.pin_widgets[pin["id"]] = card
-        self._attach_physics_drag(f"pin:{pin['id']}", hdr, card, pin, w, h, pop=pop)
+        self._attach_physics_drag(f"pin:{pin['id']}", drag_zone, card, pin, w, h, pop=pop)
 
     def _delete_pin(self, pid: str) -> None:
         w = self.pin_widgets.pop(pid, None)
