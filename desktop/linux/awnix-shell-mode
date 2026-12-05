@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1473,7 +1474,7 @@ def _run_left_rail() -> int:
         exp_tlbl.set_xalign(0.0)
         exp_tlbl.set_markup("<span foreground='#00E5FF'>✦</span> <b>EXPEDITIONS · RUNS ↗</b>")
         exp_title_btn.set_child(exp_tlbl)
-        exp_title_btn.connect("clicked", lambda *_: _launch("xdg-open https://app.aitherium.com/expeditions"))
+        exp_title_btn.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/expeditions"))
         exp_badge = Gtk.Label()
         exp_badge.set_markup("<span foreground='#4ADE80' size='x-small'>checking…</span>")
         exp_hdr.append(exp_title_btn)
@@ -1524,8 +1525,13 @@ def _run_left_rail() -> int:
                 eb_box.append(t_lbl)
                 eb_box.append(s_lbl)
                 eb.set_child(eb_box)
-                eurl = str(item.get("url") or "https://app.aitherium.com/expeditions")
-                eb.connect("clicked", lambda *_, _u=eurl: _launch(f"xdg-open {shlex.quote(_u)}"))
+                eid = str(item.get("full_id") or item.get("id") or "").strip()
+                eurl = (
+                    f"http://127.0.0.1:9446/expeditions?id={urllib.parse.quote(eid, safe='')}"
+                    if eid
+                    else "http://127.0.0.1:9446/expeditions"
+                )
+                eb.connect("clicked", lambda *_, _u=eurl: _launch(f"chromium-browser --app={shlex.quote(_u)}"))
                 exp_list_box.append(eb)
 
         today_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)

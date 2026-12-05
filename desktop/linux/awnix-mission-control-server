@@ -2497,6 +2497,486 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _mcp_call_raw(tool_name: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> tuple[bool, Any, str]:
+    """Call an Aitherium Platform MCP tool via _PLATFORM_BRAIN._rpc without truncation."""
+    try:
+        _PLATFORM_BRAIN.ensure_tools()
+        res = _PLATFORM_BRAIN._rpc("tools/call", {"name": tool_name, "arguments": arguments or {}}, timeout=timeout)
+        if "error" in res and res["error"]:
+            return False, {}, str(res["error"])
+        result = res.get("result") or {}
+        if result.get("isError"):
+            content = result.get("content") or []
+            err_txt = "\n".join(str(it.get("text") or "") for it in content if isinstance(it, dict) and it.get("text")).strip()
+            return False, {}, err_txt or f"{tool_name} returned error"
+        content = result.get("content") or []
+        raw_txt = "\n".join(str(it.get("text") or "") for it in content if isinstance(it, dict) and it.get("text")).strip()
+        if raw_txt.startswith("{") or raw_txt.startswith("["):
+            try:
+                return True, json.loads(raw_txt, strict=False), ""
+            except Exception:
+                return True, raw_txt, ""
+        return True, (raw_txt if raw_txt else result), ""
+    except Exception as exc:
+        return False, {}, str(exc)
+
+
+EXPEDITIONS_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AitherOS Expeditions</title>
+<style>
+  :root {
+    --bg: #06080E;
+    --panel: #0A0E18;
+    --card: #0F1524;
+    --card-h: #151E33;
+    --line: rgba(148,163,184,0.16);
+    --line-hi: rgba(0,229,255,0.45);
+    --text: #E8F0F8;
+    --muted: #8B9BB4;
+    --cyan: #00E5FF;
+    --violet: #8B5CF6;
+    --green: #34D399;
+    --amber: #F59E0B;
+    --red: #FB7185;
+  }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: #06080E; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 4px; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.45 "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; }
+  .app {
+    display: grid; grid-template-columns: 290px 1fr; grid-template-rows: 46px 1fr;
+    height: 100vh; border: 1px solid #1E293B;
+  }
+  .topbar {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+    background: linear-gradient(180deg, #0D1322 0%, #090D17 100%);
+    border-bottom: 1px solid var(--line); user-select: none;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .dot-glow { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px rgba(0,229,255,0.75); }
+  .brand-title { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; color: #F8FAFC; }
+  .brand-sub { font-size: 10px; color: var(--cyan); letter-spacing: 0.14em; text-transform: uppercase; }
+  .sp { flex: 1; }
+  .btn {
+    background: rgba(255,255,255,0.04); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; transition: all .12s ease; white-space: nowrap;
+  }
+  .btn:hover { background: rgba(0,229,255,0.12); border-color: var(--line-hi); color: #FFF; }
+  .btn.pri { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.48); color: var(--cyan); }
+  .btn.ok { background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.48); color: var(--green); }
+  .btn.warn { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.5); color: var(--amber); }
+  .btn.danger { border-color: rgba(251,113,133,0.4); color: var(--red); }
+  .btn.danger:hover { background: rgba(251,113,133,0.18); border-color: var(--red); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+
+  .sidebar {
+    background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .side-top { padding: 10px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; }
+  .search-in {
+    width: 100%; background: #060911; border: 1px solid var(--line); border-radius: 7px;
+    color: var(--text); padding: 6px 9px; font-size: 12px; outline: none;
+  }
+  .search-in:focus { border-color: var(--cyan); }
+  .filter-row { display: flex; gap: 5px; }
+  .ftab {
+    flex: 1; background: #0B101D; border: 1px solid var(--line); border-radius: 6px;
+    color: var(--muted); font-size: 10.5px; font-weight: 600; padding: 4px 6px; cursor: pointer; text-align: center;
+  }
+  .ftab.on { color: var(--cyan); border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.12); }
+  .exp-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .exp-item {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 9px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+    transition: all .12s ease;
+  }
+  .exp-item:hover { background: var(--card-h); border-color: rgba(0,229,255,0.35); }
+  .exp-item.sel { background: rgba(0,229,255,0.11); border-color: var(--cyan); }
+  .exp-item-t { font-weight: 650; font-size: 12px; color: #F1F5F9; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .exp-item-m { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--muted); }
+  .pill {
+    font: 700 9.5px/1 "JetBrains Mono", monospace; padding: 2px 6px; border-radius: 99px;
+    text-transform: uppercase; letter-spacing: 0.05em; border: 1px solid var(--line);
+  }
+  .pill.active { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.12); }
+  .pill.blocked, .pill.review { color: var(--amber); border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.14); }
+  .pill.completed { color: var(--cyan); border-color: rgba(0,229,255,0.4); background: rgba(0,229,255,0.12); }
+  .pill.failed, .pill.cancelled { color: var(--red); border-color: rgba(251,113,133,0.4); background: rgba(251,113,133,0.12); }
+
+  .main {
+    display: flex; flex-direction: column; min-width: 0; min-height: 0;
+    background: radial-gradient(circle at 18% 0%, rgba(0,229,255,0.045), transparent 48%), var(--bg);
+  }
+  .detail-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
+  .hero {
+    background: var(--card); border: 1px solid var(--line); border-radius: 11px;
+    padding: 15px 18px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .hero-top { display: flex; align-items: flex-start; gap: 10px; }
+  .hero-title { font-size: 17px; font-weight: 750; color: #F8FAFC; flex: 1; line-height: 1.3; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); }
+  .goal-box { font-size: 12.5px; color: #CBD5E1; white-space: pre-wrap; background: #070A12; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-height: 140px; overflow-y: auto; }
+  .prog-wrap { display: flex; flex-direction: column; gap: 5px; }
+  .prog-bar { height: 7px; background: #141D30; border-radius: 99px; overflow: hidden; }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--green)); transition: width .25s ease; }
+  .prog-stats { display: flex; gap: 14px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+
+  .sec-hdr {
+    font: 700 10.5px/1 "JetBrains Mono", monospace; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+  }
+  .phases { display: flex; flex-wrap: wrap; gap: 8px; }
+  .phase {
+    flex: 1 1 170px; background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .phase.completed { border-color: rgba(52,211,153,0.42); background: rgba(52,211,153,0.06); }
+  .phase.in_progress { border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.08); }
+  .phase-n { font-size: 12px; font-weight: 650; color: #F1F5F9; }
+  .phase-s { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
+
+  .gate-card {
+    background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.48);
+    border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .gate-acts { display: flex; gap: 8px; align-items: center; }
+
+  .tasks { display: flex; flex-direction: column; gap: 7px; }
+  .task {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .task-top { display: flex; align-items: center; gap: 8px; }
+  .task-title { font-weight: 650; font-size: 12.5px; color: #F1F5F9; flex: 1; }
+  .task-desc { font-size: 11.5px; color: var(--muted); white-space: pre-wrap; max-height: 92px; overflow-y: auto; }
+
+  .steer-bar {
+    border-top: 1px solid var(--line); background: var(--panel); padding: 10px 16px;
+    display: flex; gap: 8px; align-items: center;
+  }
+  .steer-in {
+    flex: 1; background: #060911; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--text); padding: 8px 11px; font-size: 12.5px; outline: none;
+  }
+  .steer-in:focus { border-color: var(--cyan); }
+  .toast {
+    position: fixed; bottom: 64px; right: 20px; background: #0F172A; border: 1px solid var(--cyan);
+    color: #F8FAFC; padding: 8px 14px; border-radius: 8px; font-size: 12px; display: none; z-index: 99;
+  }
+  .empty { padding: 42px 20px; text-align: center; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="dot-glow"></div>
+      <div>
+        <div class="brand-title">AitherOS Expeditions</div>
+        <div class="brand-sub mono">Native Mission Inspector · awnix0</div>
+      </div>
+    </div>
+    <span class="sp"></span>
+    <button class="btn" id="btnRefresh">↻ Refresh</button>
+    <button class="btn danger" id="btnClose" title="Close (Esc)">✕</button>
+  </div>
+
+  <aside class="sidebar">
+    <div class="side-top">
+      <input class="search-in" id="filterIn" placeholder="Filter expeditions…" />
+      <div class="filter-row">
+        <button class="ftab on" data-st="active">Active</button>
+        <button class="ftab" data-st="all">All</button>
+      </div>
+    </div>
+    <div class="exp-list" id="expList"><div class="empty">Loading expeditions…</div></div>
+  </aside>
+
+  <main class="main">
+    <div class="detail-scroll" id="detail">
+      <div class="empty">Select an expedition on the left to inspect phases, gates, and live tasks.</div>
+    </div>
+    <div class="steer-bar">
+      <input class="steer-in" id="steerIn" placeholder="Steer this expedition (instruction sent directly to live agent swarm)…" />
+      <button class="btn pri" id="btnSteer">Steer</button>
+      <button class="btn ok" id="btnExec" title="Trigger execution on pending tasks">▶ Run</button>
+      <button class="btn danger" id="btnCancel" title="Cancel this expedition">Stop</button>
+    </div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  const state = { list: [], selectedId: "", filter: "", statusMode: "active", detail: null };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+  }
+  function toast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.style.display = "block";
+    clearTimeout(window._et);
+    window._et = setTimeout(() => { t.style.display = "none"; }, 2800);
+  }
+  function pillClass(st) {
+    const s = String(st || "").toLowerCase();
+    if (s.includes("active") || s.includes("progress") || s.includes("running")) return "active";
+    if (s.includes("block") || s.includes("review") || s.includes("gate") || s.includes("wait")) return "blocked";
+    if (s.includes("comp") || s.includes("done")) return "completed";
+    if (s.includes("fail") || s.includes("cancel")) return "failed";
+    return "";
+  }
+  async function apiJson(url, opts) {
+    try {
+      const r = await fetch(url, Object.assign({ headers: { "Content-Type": "application/json", "Accept": "application/json" } }, opts || {}));
+      return await r.json();
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  }
+
+  function renderSidebar() {
+    const el = document.getElementById("expList");
+    const q = state.filter.trim().toLowerCase();
+    const rows = state.list.filter((e) => {
+      if (state.statusMode === "active" && /\[TRAINING DATA PIPELINE/i.test(String(e.title || ""))) return false;
+      if (!q) return true;
+      return (String(e.title || "") + " " + String(e.full_id || e.id || "") + " " + String(e.owner || "")).toLowerCase().includes(q);
+    });
+    if (!rows.length) {
+      el.innerHTML = `<div class="empty">No matching expeditions.</div>`;
+      return;
+    }
+    el.innerHTML = "";
+    for (const item of rows) {
+      const id = item.full_id || item.fullId || item.id || "";
+      const gates = Number(item.pending_gates || 0);
+      const st = item.status_raw || item.status || "active";
+      const card = document.createElement("div");
+      card.className = "exp-item" + (id === state.selectedId ? " sel" : "");
+      card.innerHTML = `
+        <div class="exp-item-t">${esc(item.title || id)}</div>
+        <div class="exp-item-m mono">
+          <span class="pill ${pillClass(st)}">${esc(st)}</span>
+          <span>${esc(String(id).slice(0, 8))}</span>
+          ${gates > 0 ? `<span style="color:var(--amber)">● ${gates} gate${gates > 1 ? "s" : ""}</span>` : ""}
+        </div>`;
+      card.addEventListener("click", () => selectExpedition(id));
+      el.appendChild(card);
+    }
+  }
+
+  function renderDetail(d) {
+    const box = document.getElementById("detail");
+    if (!d || !d.ok) {
+      box.innerHTML = `<div class="empty">${esc((d && d.error) || "Could not load expedition details.")}</div>`;
+      return;
+    }
+    const exp = (d.status && d.status.expedition) || {};
+    const prog = (d.status && d.status.progress) || {};
+    const phases = Array.isArray(d.status && d.status.phases) ? d.status.phases : [];
+    const cur = (d.status && d.status.current_phase) || null;
+    const tasks = Array.isArray(d.tasks && d.tasks.tasks) ? d.tasks.tasks : [];
+    const gates = Array.isArray(d.gates) ? d.gates : [];
+    const pct = Math.max(0, Math.min(100, Math.round(Number(prog.percentage || 0))));
+
+    let html = `
+      <div class="hero">
+        <div class="hero-top">
+          <div class="hero-title">${esc(exp.title || state.selectedId)}</div>
+          <span class="pill ${pillClass(exp.status)}">${esc(exp.status || "active")}</span>
+        </div>
+        <div class="meta-row mono">
+          <span>ID: ${esc(String(exp.id || state.selectedId).slice(0, 12))}</span>
+          <span>OWNER: ${esc(exp.owner || "david")}</span>
+          ${exp.created_at ? `<span>CREATED: ${esc(String(exp.created_at).slice(0, 16).replace("T", " "))}</span>` : ""}
+          ${exp.repo_url ? `<span>REPO: ${esc(exp.repo_url)}</span>` : ""}
+        </div>
+        ${exp.tech_stack ? `<div style="font-size:11.5px;color:var(--cyan)" class="mono">${esc(exp.tech_stack)}</div>` : ""}
+        ${cur && cur.description ? `<div class="goal-box"><strong style="color:var(--cyan)">Current Phase · ${esc(cur.name || "")}</strong>\n${esc(cur.description)}</div>` : ""}
+        <div class="prog-wrap">
+          <div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>
+          <div class="prog-stats mono">
+            <span style="color:var(--cyan)">${pct}% complete</span>
+            <span>✓ ${prog.completed || 0} done</span>
+            <span style="color:var(--green)">● ${prog.in_progress || 0} running</span>
+            <span>○ ${prog.pending || 0} pending</span>
+            ${prog.failed ? `<span style="color:var(--red)">✕ ${prog.failed} failed</span>` : ""}
+            <span>(${prog.total_tasks || tasks.length} tasks)</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    if (gates.length) {
+      html += `<div class="sec-hdr"><span>PENDING APPROVAL GATES (${gates.length})</span></div>`;
+      for (const g of gates) {
+        const gid = g.id || g.gate_id || "";
+        html += `
+          <div class="gate-card" data-gate="${esc(gid)}">
+            <div style="font-weight:700;color:var(--amber)">${esc(g.title || g.gate_type || "Approval Gate")}</div>
+            <div style="font-size:12px;color:#E2E8F0;white-space:pre-wrap">${esc(g.description || g.summary || g.reason || "")}</div>
+            <div class="gate-acts">
+              <button class="btn ok" data-approve="${esc(gid)}">✓ Approve</button>
+              <button class="btn danger" data-reject="${esc(gid)}">✕ Reject</button>
+            </div>
+          </div>`;
+      }
+    }
+
+    if (phases.length) {
+      html += `<div class="sec-hdr"><span>PHASES (${phases.length})</span></div><div class="phases">`;
+      for (const p of phases) {
+        html += `
+          <div class="phase ${esc(p.status || "")}">
+            <div class="phase-n">${esc(p.name || "Phase")}</div>
+            <div class="phase-s mono"><span>${esc(p.status || "pending")}</span><span>${Number(p.task_count || 0)} tasks</span></div>
+          </div>`;
+      }
+      html += `</div>`;
+    }
+
+    html += `<div class="sec-hdr"><span>TASKS (${tasks.length})</span></div><div class="tasks">`;
+    if (!tasks.length) {
+      html += `<div class="empty" style="padding:18px">No tasks recorded yet.</div>`;
+    } else {
+      for (const t of tasks) {
+        html += `
+          <div class="task">
+            <div class="task-top">
+              <span class="pill ${pillClass(t.status)}">${esc(t.status || "pending")}</span>
+              <span class="task-title">${esc(t.title || t.id)}</span>
+              ${t.agent ? `<span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(t.agent)}</span>` : ""}
+            </div>
+            ${t.description ? `<div class="task-desc">${esc(t.description)}</div>` : ""}
+          </div>`;
+      }
+    }
+    html += `</div>`;
+    box.innerHTML = html;
+
+    box.querySelectorAll("[data-approve]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
+          method: "POST",
+          body: JSON.stringify({ gate_id: b.dataset.approve, approved: true, note: "Approved from awnix0 desktop" }),
+        });
+        toast(r && r.ok ? "Gate approved" : ((r && r.error) || "Approve failed"));
+        await refreshAll();
+      });
+    });
+    box.querySelectorAll("[data-reject]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/gate`, {
+          method: "POST",
+          body: JSON.stringify({ gate_id: b.dataset.reject, approved: false, note: "Rejected from awnix0 desktop" }),
+        });
+        toast(r && r.ok ? "Gate rejected" : ((r && r.error) || "Reject failed"));
+        await refreshAll();
+      });
+    });
+  }
+
+  async function selectExpedition(id) {
+    if (!id) return;
+    state.selectedId = id;
+    renderSidebar();
+    document.getElementById("detail").innerHTML = `<div class="empty">Loading ${esc(String(id).slice(0, 12))}…</div>`;
+    const d = await apiJson(`/api/expeditions/${encodeURIComponent(id)}`);
+    state.detail = d;
+    renderDetail(d);
+  }
+
+  async function refreshAll() {
+    const qs = state.statusMode === "all" ? "?status=all" : "";
+    const resp = await apiJson(`/api/expeditions${qs}`);
+    state.list = (resp && Array.isArray(resp.expeditions)) ? resp.expeditions : [];
+    renderSidebar();
+    const visible = state.list.filter((e) => state.statusMode !== "active" || !/\[TRAINING DATA PIPELINE/i.test(String(e.title || "")));
+    if (!state.selectedId && visible.length) {
+      await selectExpedition(visible[0].full_id || visible[0].id);
+    } else if (!state.selectedId && state.list.length) {
+      await selectExpedition(state.list[0].full_id || state.list[0].id);
+    } else if (state.selectedId) {
+      await selectExpedition(state.selectedId);
+    }
+  }
+
+  document.getElementById("filterIn").addEventListener("input", (e) => { state.filter = e.target.value; renderSidebar(); });
+  document.querySelectorAll(".ftab").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.statusMode = b.dataset.st;
+      document.querySelectorAll(".ftab").forEach((x) => x.classList.toggle("on", x === b));
+      void refreshAll();
+    });
+  });
+  document.getElementById("btnRefresh").addEventListener("click", () => void refreshAll());
+  document.getElementById("btnClose").addEventListener("click", () => window.close());
+  document.getElementById("btnSteer").addEventListener("click", async () => {
+    const inp = document.getElementById("steerIn");
+    const txt = inp.value.trim();
+    if (!txt || !state.selectedId) return;
+    inp.value = "";
+    toast("Sending steering instruction…");
+    const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ instruction: txt }),
+    });
+    toast(r && r.ok ? "Steered expedition" : ((r && r.error) || "Steer failed"));
+    await selectExpedition(state.selectedId);
+  });
+  document.getElementById("steerIn").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("btnSteer").click();
+  });
+  document.getElementById("btnExec").addEventListener("click", async () => {
+    if (!state.selectedId) return;
+    toast("Triggering expedition execution…");
+    const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/action`, {
+      method: "POST",
+      body: JSON.stringify({ action: "execute" }),
+    });
+    toast(r && r.ok ? "Execution triggered" : ((r && r.error) || "Execute failed"));
+    await selectExpedition(state.selectedId);
+  });
+  document.getElementById("btnCancel").addEventListener("click", async () => {
+    if (!state.selectedId) return;
+    if (!confirm("Cancel this expedition?")) return;
+    const r = await apiJson(`/api/expeditions/${encodeURIComponent(state.selectedId)}/action`, {
+      method: "POST",
+      body: JSON.stringify({ action: "cancel" }),
+    });
+    toast(r && r.ok ? "Expedition cancelled" : ((r && r.error) || "Cancel failed"));
+    await refreshAll();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") window.close();
+  });
+
+  const initId = new URLSearchParams(location.search).get("id") || "";
+  if (initId) state.selectedId = initId;
+  void refreshAll();
+})();
+</script>
+</body>
+</html>
+"""
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -2528,6 +3008,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/decisions":
             self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/expeditions":
+            self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/api/decisions":
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
@@ -2576,37 +3059,74 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/expeditions":
             exps = []
             try:
-                _PLATFORM_BRAIN.ensure_tools()
-                res = _PLATFORM_BRAIN._rpc("tools/call", {"name": "expedition_list", "arguments": {"status": "active", "limit": 15}}, timeout=12.0)
-                content = (res.get("result") or {}).get("content") or []
-                raw_txt = "\n".join(str(it.get("text") or "") for it in content if isinstance(it, dict) and it.get("text"))
-                parsed = json.loads(raw_txt, strict=False) if raw_txt.strip().startswith("{") else {}
-                rows = parsed.get("expeditions") if isinstance(parsed, dict) else []
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                st_mode = (qs.get("status") or ["active"])[0].strip().lower()
+                args: Dict[str, Any] = {"limit": 25} if st_mode == "all" else {"status": "active", "limit": 20}
+                ok, parsed, err = _mcp_call_raw("expedition_list", args, timeout=12.0)
+                if not ok:
+                    self._json(200, {"ok": False, "count": 0, "expeditions": [], "error": err[:160]})
+                    return
+                rows = parsed.get("expeditions") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                 if not isinstance(rows, list):
                     rows = []
                 def _is_noise(e: dict) -> int:
                     own = str(e.get("owner") or "").lower()
                     ttl = str(e.get("title") or "")
-                    return 1 if (own == "discord:capture" or ttl.startswith("atlas:task_")) else 0
+                    return 1 if (own == "discord:capture" or ttl.startswith("atlas:task_") or "[TRAINING DATA PIPELINE" in ttl.upper()) else 0
                 owner_rows = [e for e in rows if _is_noise(e) == 0]
                 noise_rows = [e for e in rows if _is_noise(e) == 1]
                 owner_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
                 noise_rows.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
-                for e in (owner_rows + noise_rows)[:8]:
+                for e in (owner_rows + noise_rows)[:20]:
                     fid = str(e.get("id") or "").strip()
                     gates = int(e.get("pending_gates") or 0)
                     st = str(e.get("status") or "active")
                     exps.append({
                         "id": fid[:8],
                         "full_id": fid,
-                        "title": str(e.get("title") or fid or "Expedition")[:76],
+                        "title": str(e.get("title") or fid or "Expedition")[:96],
+                        "owner": str(e.get("owner") or ""),
+                        "pending_gates": gates,
+                        "status_raw": st,
                         "status": f"{st} · {gates} gate{'s' if gates > 1 else ''}" if gates > 0 else st,
-                        "url": f"https://app.aitherium.com/expeditions/{fid}" if fid else "https://app.aitherium.com/expeditions",
+                        "url": f"http://127.0.0.1:{PORT}/expeditions?id={urllib.parse.quote(fid, safe='')}" if fid else f"http://127.0.0.1:{PORT}/expeditions",
                     })
             except Exception as exc:
                 self._json(200, {"ok": False, "count": 0, "expeditions": [], "error": str(exc)[:160]})
                 return
             self._json(200, {"ok": True, "count": len(exps), "expeditions": exps})
+            return
+        if p.startswith("/api/expeditions/") and p.count("/") == 3:
+            exp_id = urllib.parse.unquote(p[len("/api/expeditions/"):]).strip()
+            if not exp_id:
+                self._json(400, {"ok": False, "error": "missing expedition id"})
+                return
+            ok_st, st_obj, err_st = _mcp_call_raw("expedition_status", {"expedition_id": exp_id}, timeout=15.0)
+            ok_tk, tk_obj, _ = _mcp_call_raw("expedition_tasks", {"expedition_id": exp_id}, timeout=15.0)
+            ok_dc, dc_obj, _ = _mcp_call_raw("expedition_decisions", {"expedition_id": exp_id}, timeout=15.0)
+            if not ok_st and not ok_tk and not ok_dc:
+                self._json(502, {"ok": False, "id": exp_id, "error": err_st or "failed to fetch expedition"})
+                return
+            st_dict = st_obj if isinstance(st_obj, dict) else {}
+            tk_dict = tk_obj if isinstance(tk_obj, dict) else ({"tasks": tk_obj} if isinstance(tk_obj, list) else {})
+            dc_dict = dc_obj if isinstance(dc_obj, dict) else {}
+            gates: List[Any] = []
+            if isinstance(st_dict.get("pending_gates"), list):
+                gates = st_dict["pending_gates"]
+            elif isinstance(st_dict.get("gates"), list):
+                gates = [g for g in st_dict["gates"] if isinstance(g, dict) and str(g.get("status") or "").lower() == "pending"]
+            elif isinstance(dc_dict.get("gates"), list):
+                gates = [g for g in dc_dict["gates"] if isinstance(g, dict) and str(g.get("status") or "").lower() == "pending"]
+            elif isinstance(dc_dict.get("decisions"), list):
+                gates = [g for g in dc_dict["decisions"] if isinstance(g, dict) and str(g.get("status") or "").lower() == "pending"]
+            self._json(200, {
+                "ok": True,
+                "id": exp_id,
+                "status": st_dict,
+                "tasks": tk_dict,
+                "decisions": dc_dict,
+                "gates": gates,
+            })
             return
         if p == "/api/layout/state":
             cfg_path = Path.home() / ".config/awnix/desktop.json"
@@ -2683,6 +3203,38 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             _spawn(cmd)
             self._json(200, {"ok": True})
             return
+
+        if p.startswith("/api/expeditions/") and p.count("/") == 4:
+            parts = p.split("/")
+            exp_id = urllib.parse.unquote(parts[3]).strip()
+            sub = parts[4].strip()
+            if not exp_id:
+                self._json(400, {"ok": False, "error": "missing expedition id"})
+                return
+            if sub == "gate":
+                gate_id = str(data.get("gate_id") or data.get("gateId") or "").strip()
+                if not gate_id:
+                    self._json(400, {"ok": False, "error": "gate_id required"})
+                    return
+                approved = bool(data.get("approved", True))
+                note = str(data.get("note") or "")
+                ok, res, err = _mcp_call_raw("expedition_gate_respond", {"gate_id": gate_id, "approved": approved, "note": note}, timeout=15.0)
+                self._json(200 if ok else 502, {"ok": ok, "result": res, "error": err})
+                return
+            if sub == "steer":
+                instruction = str(data.get("instruction") or data.get("text") or "").strip()
+                if not instruction:
+                    self._json(400, {"ok": False, "error": "instruction required"})
+                    return
+                ok, res, err = _mcp_call_raw("expedition_steer", {"expedition_id": exp_id, "instruction": instruction}, timeout=15.0)
+                self._json(200 if ok else 502, {"ok": ok, "result": res, "error": err})
+                return
+            if sub == "action":
+                act = str(data.get("action") or "execute").strip().lower()
+                tool = "expedition_cancel" if act == "cancel" else "expedition_execute"
+                ok, res, err = _mcp_call_raw(tool, {"expedition_id": exp_id}, timeout=15.0)
+                self._json(200 if ok else 502, {"ok": ok, "action": act, "result": res, "error": err})
+                return
 
         if p == "/api/layout/toggle":
             try:
