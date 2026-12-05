@@ -111,18 +111,10 @@ def _call_awdk_agent_room(
     tok = _read_daemon_token()
     if not tok:
         return None
-    recent_lines = "\n".join(f"[{m.get('name', '')}]: {str(m.get('text', ''))[:200]}" for m in recent[-6:])
     prompt = (
-        f"You are {sp['name']} ({sp['role']}) in David's AitherOS Command Center on awnix0. Local time: {now_str}.\n"
-        f"Persona: {sp['sys']}\n"
-        "PROGRESSIVE SOLVER DOCTRINE (Local-First Black Box):\n"
-        "1. Local first: use shell_exec, read_file, or recall on awnix0.\n"
-        "2. Platform discovery: use aither_find_tools + aither_call across the 2,000+ live AitherOS MCP tools.\n"
-        "3. Escalate: use web_search / delegate if needed. NEVER claim 'no visibility', 'no memory', or 'working in the dark' without calling a tool first.\n"
-        "Keep your final reply concise, direct, and grounded strictly in live tool output (1-3 spoken sentences, zero markdown unless listing exact diagnostics).\n"
-        f"LIVE TELEMETRY SNAPSHOT: {telem[:700]}\n"
-        f"RECENT ROOM CONTEXT:\n{recent_lines}\n\n"
-        f"David says: {raw_text}"
+        f"[Command Center on awnix0 | {now_str} | Speaking as {sp['name']} ({sp['role']}) — "
+        f"answer concisely in 1-3 spoken sentences grounded in live tool output, zero markdown.]\n"
+        f"{raw_text}"
     )
     sess_id = f"mission-control-{sp['id']}"
 

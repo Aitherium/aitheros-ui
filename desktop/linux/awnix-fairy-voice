@@ -168,18 +168,13 @@ def _ask_aither_agent(
     tok = _read_daemon_token()
     if not tok:
         return None
-    parts = [
-        "PROGRESSIVE SOLVER MODE (Voice reply — keep final answer to 1-3 crisp, complete spoken sentences, zero markdown):\n"
-        "1. Local first: use shell_exec, read_file, or recall to check live state on awnix0.\n"
-        "2. Platform discovery: use aither_find_tools + aither_call across the 2,000+ AitherOS MCP tools.\n"
-        "3. Escalate: use web_search or delegate if needed. NEVER claim 'no visibility' or 'no memory' without calling a tool first."
-    ]
+    parts = [f"[Voice mode on awnix0 — reply in 1-3 crisp spoken sentences, zero markdown.]"]
     if card_ctx:
-        parts.append(f"ACTIVE DECISION CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}")
+        parts.append(f"Active card: {card_ctx.get('title', '')} — {card_ctx.get('summary', '')[:260]}")
     if recalled:
-        parts.append(f"RECALLED MEMORY (awm):\n{recalled}")
-    parts.append(f"David asked aloud: {user_text}")
-    msg = "\n\n".join(parts)
+        parts.append(f"Recalled memory: {recalled[:260]}")
+    parts.append(user_text)
+    msg = "\n".join(parts)
 
     def _post(m: str) -> Optional[Dict[str, Any]]:
         payload = json.dumps({"message": m, "session_id": session_id}).encode("utf-8")
