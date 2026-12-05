@@ -55,7 +55,11 @@ PULLDOWN_PID_FILE = RT_DIR / "awnix-shell-pulldown.pid"
 PULLDOWN_KIND_FILE = RT_DIR / "awnix-shell-pulldown.kind"
 CAFFEINE_PID_FILE = RT_DIR / "awnix-caffeine.pid"
 
-AVATAR_PNG = Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
+AVATAR_PNG = (
+    Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
+    if (Path.home() / ".local/share/awnix/avatars/aither-portrait.png").is_file()
+    else Path("/usr/share/awnix/avatars/aither-portrait.png")
+)
 NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
 
 AWCONNECT_CLASS = "chrome-127.0.0.1__copilot_sidepanel.html-Default"
@@ -203,7 +207,7 @@ SHELL_CSS = b"""
 window, .background {
     background-color: #07080B;
     color: #E8F0F8;
-    font-family: "Inter", "Noto Sans", sans-serif;
+    font-family: "Inter", "Symbols Nerd Font Mono", "Noto Sans", sans-serif;
     font-size: 12px;
 }
 .rail-left {
@@ -1128,6 +1132,7 @@ def _run_left_rail() -> int:
             "expanded": True,
             "width": DEFAULT_LEFT_W,
             "hide_timer": 0,
+            "hover_open_timer": 0,
             "drag_start_w": DEFAULT_LEFT_W,
         }
 
@@ -1253,20 +1258,54 @@ def _run_left_rail() -> int:
 
             st["hide_timer"] = GLib.timeout_add(480, _do_hide)
 
-        # Hover onto 8px edge strip expands immediately!
+        # Hover onto 8px edge strip expands smoothly — NEVER while a mouse button is held (click-and-drag)!
+        _BTN_MASK = (
+            Gdk.ModifierType.BUTTON1_MASK
+            | Gdk.ModifierType.BUTTON2_MASK
+            | Gdk.ModifierType.BUTTON3_MASK
+            | Gdk.ModifierType.BUTTON4_MASK
+            | Gdk.ModifierType.BUTTON5_MASK
+        )
+
+        def _pointer_dragging(ctrl) -> bool:
+            try:
+                return bool(ctrl.get_current_event_state() & _BTN_MASK)
+            except Exception:
+                return False
+
+        def _cancel_hover_open():
+            if st["hover_open_timer"]:
+                GLib.source_remove(st["hover_open_timer"])
+                st["hover_open_timer"] = 0
+
         hover = Gtk.EventControllerMotion.new()
 
         def _on_enter(_c, _x, _y):
+            if _pointer_dragging(_c):
+                _cancel_hover_open()
+                return
             _cancel_hide()
-            if not st["expanded"]:
-                st["expanded"] = True
-                _apply_geometry()
+            if not st["expanded"] and not st["hover_open_timer"]:
+                def _do_open():
+                    st["hover_open_timer"] = 0
+                    if not st["expanded"]:
+                        st["expanded"] = True
+                        _apply_geometry()
+                    return False
+
+                st["hover_open_timer"] = GLib.timeout_add(140, _do_open)
+
+        def _on_motion(_c, _x, _y):
+            if _pointer_dragging(_c):
+                _cancel_hover_open()
 
         def _on_leave(_c):
+            _cancel_hover_open()
             if not st["pinned"] and st["expanded"]:
                 _schedule_hide()
 
         hover.connect("enter", _on_enter)
+        hover.connect("motion", _on_motion)
         hover.connect("leave", _on_leave)
         outer.add_controller(hover)
 
@@ -2168,7 +2207,27 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         if st["visible"]:
             _sync_handle()
 
+        _R_BTN_MASK = (
+            Gdk.ModifierType.BUTTON1_MASK
+            | Gdk.ModifierType.BUTTON2_MASK
+            | Gdk.ModifierType.BUTTON3_MASK
+            | Gdk.ModifierType.BUTTON4_MASK
+            | Gdk.ModifierType.BUTTON5_MASK
+        )
+
+        def _r_pointer_dragging(ctrl) -> bool:
+            try:
+                return bool(ctrl.get_current_event_state() & _R_BTN_MASK)
+            except Exception:
+                return False
+
+        def _cancel_right_hover_open():
+            if st.get("hover_open_timer"):
+                GLib.source_remove(st["hover_open_timer"])
+                st["hover_open_timer"] = 0
+
         def _reveal_from_edge(*_):
+            _cancel_right_hover_open()
             if not st["visible"]:
                 st["visible"] = True
                 st["pinned"] = False
@@ -2177,11 +2236,32 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 st["opened_at"] = time.monotonic()
                 _sync_handle()
 
+        def _on_edge_enter(ctrl, _x, _y):
+            if _r_pointer_dragging(ctrl):
+                _cancel_right_hover_open()
+                return
+            if not st["visible"] and not st.get("hover_open_timer"):
+                def _do_reveal():
+                    st["hover_open_timer"] = 0
+                    _reveal_from_edge()
+                    return False
+
+                st["hover_open_timer"] = GLib.timeout_add(140, _do_reveal)
+
+        def _on_edge_motion(ctrl, _x, _y):
+            if _r_pointer_dragging(ctrl):
+                _cancel_right_hover_open()
+
+        def _on_edge_leave(_ctrl):
+            _cancel_right_hover_open()
+
         eclick = Gtk.GestureClick.new()
         eclick.connect("pressed", _reveal_from_edge)
         edge_strip.add_controller(eclick)
         emotion = Gtk.EventControllerMotion.new()
-        emotion.connect("enter", _reveal_from_edge)
+        emotion.connect("enter", _on_edge_enter)
+        emotion.connect("motion", _on_edge_motion)
+        emotion.connect("leave", _on_edge_leave)
         edge_strip.add_controller(emotion)
 
         # Auto-hide cursor watchdog when unpinned — stays open while you move into it, then

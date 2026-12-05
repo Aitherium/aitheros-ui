@@ -1226,7 +1226,12 @@ def _humanize_option_label(opt: Dict[str, Any]) -> str:
 
 def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = True) -> str:
     """Deterministic natural-English card summary when the local LLM is busy or offline."""
-    raw = str(card.get("title") or card.get("summary") or "a decision is waiting on you").strip()
+    title_raw = str(card.get("title") or "").strip()
+    summary_raw = str(card.get("summary") or "").strip()
+    if title_raw and summary_raw and summary_raw.lower() != title_raw.lower() and len(title_raw) < 48:
+        raw = f"{title_raw} — {summary_raw}"
+    else:
+        raw = (title_raw or summary_raw or "a decision is waiting on you").strip()
     # Strip noisy agent boilerplate, mtimes, issue IDs, drive paths, filenames, and raw code identifiers
     s = re.sub(r"^An issue agent asks:\s*", "", raw, flags=re.I)
     s = re.sub(r"\((?:mtime|B[123]|#?\d+)[^)]*\)", " ", s, flags=re.I)
@@ -1242,7 +1247,7 @@ def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = T
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
     s = s.replace("_", " ").replace("-", " ")
     # Take first complete sentence if the title is a multi-sentence wall of text
-    s = clean_for_speech(s, max_chars=140)
+    s = clean_for_speech(s, max_chars=185)
     first_sent = re.split(r"(?<=[.!?])\s+", s)[0].strip()
     if len(first_sent) >= 24:
         s = first_sent
@@ -1254,7 +1259,11 @@ def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = T
         return clean_for_speech(f"Hey David — {s}. Want to {o1}, or {o2}?", max_chars=210)
     if include_options and len(opts) == 1:
         o1 = _humanize_option_label(opts[0])
-        return clean_for_speech(f"Hey David — {s}. Say {o1} to go ahead.", max_chars=200)
+        o1_key = str(opts[0].get("key") or "").strip().lower()
+        o1_cons = str(opts[0].get("consequence") or "").strip().lower()
+        if o1_key in ("ack", "dismiss", "ok", "noted") or "closes this card" in o1_cons:
+            return clean_for_speech(f"Hey David — {s}. Say {o1} to dismiss.", max_chars=240)
+        return clean_for_speech(f"Hey David — {s}. Say {o1} to go ahead.", max_chars=240)
     return clean_for_speech(f"Hey David — {s}.", max_chars=180)
 
 
