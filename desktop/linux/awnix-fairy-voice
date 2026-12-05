@@ -1313,13 +1313,46 @@ def _open_chat_handoff(card: Dict[str, Any], history: List[Dict[str, str]], tran
         pass
 
 
-def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dict[str, str]]) -> Dict[str, Any]:
-    """Use the live local LLM (:10000) to judge and naturally converse about an open decision card.
+FAIRY_MEMORY_PATH = Path.home() / ".local/share/awnix/fairy-memory.json"
 
-    Zero hardcoded phrase lists: distinguishes ambient room/call chatter (`ignore`) from real
-    owner follow-ups (`discuss`, `steer`, `answer`, `open_chat`) with full card context and
-    multi-turn memory.
-    """
+
+def _load_convo_memory() -> Dict[str, List[Dict[str, str]]]:
+    try:
+        if FAIRY_MEMORY_PATH.is_file():
+            d = json.loads(FAIRY_MEMORY_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def _save_convo_memory(mem: Dict[str, List[Dict[str, str]]]) -> None:
+    try:
+        FAIRY_MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # Keep only the 12 most recent card threads, 10 turns each
+        trimmed = {k: v[-10:] for k, v in list(mem.items())[-12:] if isinstance(v, list)}
+        FAIRY_MEMORY_PATH.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _awm_recall_snippet(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["awm", "recall", "--query", q[:140]],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.4,
+        ).strip()
+        return out[:520]
+    except Exception:
+        return ""
+
+
+def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dict[str, str]]) -> Dict[str, Any]:
+    """Use the live local LLM (:10000) + persistent memory + awm recall to converse naturally about an open card."""
     cid = str(card.get("id") or "")
     opts = [
         {"key": str(o.get("key") or ""), "label": str(o.get("label") or o.get("key") or ""), "recommended": bool(o.get("recommended"))}
@@ -1336,34 +1369,39 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
         "options": opts,
         "source": str(card.get("source") or ""),
     }
+    recalled = _awm_recall_snippet(f"{card_ctx['title']} {transcript}")
     sys_prompt = (
-        "You are Aither, the live voice companion on the owner's desktop, currently discussing an open Decision Card.\n"
-        "The microphone is open-mic and sometimes overhears unrelated phone/Zoom calls or background room speech.\n"
+        "You are Aither (Prime Spirit of AitherOS), David's direct, sharp desktop voice companion.\n"
+        "Voice rules: NEVER use corporate filler ('I'm here and ready to help', 'Could you clarify'). NEVER claim 'I don't have a memory of past conversations' — use the conversation history and recalled memory below.\n"
+        "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' if David is clearly not talking to you about this card.\n"
         "Respond ONLY with a single JSON object (no markdown fences):\n"
-        '{"intent":"ignore|discuss|steer|answer|open_chat","reply":"concise spoken reply (1-3 punchy sentences, plain speech, no markdown)","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
+        '{"intent":"ignore|discuss|steer|answer|open_chat","reply":"1-2 complete, punchy spoken sentences — never cut off mid-sentence","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
         "Rules:\n"
-        "- intent='ignore': clearly unrelated background chatter or talking to another person (e.g. a phone/Zoom call).\n"
-        "- intent='discuss': owner is asking about the ticket/card ('what ticket?', 'what is going on?', 'get me more info', 'why did it fail?', pushing back, or continuing our back-and-forth). Give concrete details from the card (ticket/card id, agent, facts, options) and invite their next reply.\n"
-        "- intent='steer': owner rejects closing/defaulting or gives a new instruction (e.g. 'no, I want that fixed — investigate and get me more info'). Put their directive in `note`, confirm in `reply` that you're keeping it open and relaying the instruction, and share what the card currently says.\n"
-        "- intent='answer': owner unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
-        "- intent='open_chat': owner asks to move to proper chat / open chat / type about this. Confirm you're opening Chat with the context copied."
+        "- intent='ignore': unrelated background speech, phone/Zoom calls, or dictation directed at another app.\n"
+        "- intent='discuss': David is asking about this card/issue, pushing back, or continuing our thread. Give concrete facts from the card and recalled memory.\n"
+        "- intent='steer': David gives a directive or rejects closing (e.g. 'investigate', 'dig in', 'fix it', 'don't close'). Put his directive in `note`, confirm in `reply` you are keeping the card open and relaying it.\n"
+        "- intent='answer': David unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
+        "- intent='open_chat': David asks to move to chat / type about this."
     )
+    ctx_block = f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"
+    if recalled:
+        ctx_block += f"\n\nRECALLED MEMORY (awm):\n{recalled}"
     msgs: List[Dict[str, str]] = [
         {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"},
+        {"role": "user", "content": ctx_block},
     ]
-    for turn in history[-6:]:
+    for turn in history[-8:]:
         if turn.get("user"):
-            msgs.append({"role": "user", "content": f"Owner said: {turn['user']}"})
+            msgs.append({"role": "user", "content": f"David said: {turn['user']}"})
         if turn.get("assistant"):
             msgs.append({"role": "assistant", "content": json.dumps({"intent": "discuss", "reply": turn["assistant"]})})
-    msgs.append({"role": "user", "content": f"Owner just said aloud: {transcript}"})
+    msgs.append({"role": "user", "content": f"David just said aloud: {transcript}"})
 
     payload = json.dumps({
         "model": LOCAL_LLM_MODEL,
         "messages": msgs,
         "temperature": 0.2,
-        "max_tokens": 240,
+        "max_tokens": 520,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }).encode("utf-8")
@@ -1502,12 +1540,23 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
 
 
 def _voice_room_active() -> bool:
-    """Yield the mic whenever Command Center's explicit Voice Room mic is active (prevents two-AI echo loops)."""
+    """Yield the mic whenever Command Center Voice Room OR awnix-dictate is active."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     try:
-        p = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-voice-room-active.ts"
+        p = rt / "awnix-voice-room-active.ts"
         if p.is_file():
             ts = float(p.read_text(encoding="utf-8").strip() or "0")
             if (time.time() - ts) < 6.0:
+                return True
+    except Exception:
+        pass
+    try:
+        dp = rt / "awnix-dictate.state.json"
+        if dp.is_file():
+            if (time.time() - dp.stat().st_mtime) < 4.5:
+                return True
+            ds = json.loads(dp.read_text(encoding="utf-8"))
+            if isinstance(ds, dict) and (ds.get("active") or ds.get("recording") or ds.get("listening")):
                 return True
     except Exception:
         pass
@@ -1857,7 +1906,7 @@ def main(argv: List[str]) -> int:
     skipped_ids: Dict[str, float] = {}
     active_card_id = ""
     convo_until = 0.0
-    convo_history: Dict[str, List[Dict[str, str]]] = {}
+    convo_history: Dict[str, List[Dict[str, str]]] = _load_convo_memory()
 
     while not stop["flag"]:
         now = time.monotonic()
@@ -1981,8 +2030,9 @@ def main(argv: List[str]) -> int:
                 convo_until = time.monotonic() + 120.0
                 msg = reply or ("Keeping it open and relaying that instruction now." if sent else "Got it — keeping this open. Tell me if you want to open Chat for a deeper look.")
                 hist.append({"user": txt, "assistant": msg})
-                if len(hist) > 8:
-                    del hist[:-8]
+                if len(hist) > 10:
+                    del hist[:-10]
+                _save_convo_memory(convo_history)
                 try:
                     speech_q.put_nowait(("aither", msg))
                 except queue.Full:
@@ -1991,8 +2041,9 @@ def main(argv: List[str]) -> int:
             if intent == "discuss" and reply:
                 convo_until = time.monotonic() + 120.0
                 hist.append({"user": txt, "assistant": reply})
-                if len(hist) > 8:
-                    del hist[:-8]
+                if len(hist) > 10:
+                    del hist[:-10]
+                _save_convo_memory(convo_history)
                 try:
                     speech_q.put_nowait(("aither", reply))
                 except queue.Full:
