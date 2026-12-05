@@ -884,7 +884,7 @@ def _run_daemon() -> int:
 
         def _make_wing_slot(w_idx: int) -> Dict[str, Any]:
             b = Gtk.Button()
-            b.add_css_class("slot-btn")
+            b.add_css_class("mmo-slot")
             b.set_hexpand(True)
             b.set_valign(Gtk.Align.CENTER)
             b.set_size_request(62, 46)
@@ -1170,19 +1170,41 @@ def _run_daemon() -> int:
                 for c in state["live_clients"]
             )
 
-            # Update Context-Adaptive Left & Right Wing Slots from active window domain
+            # Update Context-Adaptive Left & Right Wing Slots from active window domain,
+            # strictly deduped against every label/cmd currently visible on the active main F1..F10 level.
             dom_now_w = str(state.get("active_domain") or "web").upper()[:5]
             wing_dom_lbl.set_text(dom_now_w)
-            ranked_w = list(state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web")))
-            wing_items = ranked_w[:5] + [{
-                "id": "wing-copilot",
-                "icon": "\uf0e6",
-                "color": "#38BDF8",
-                "label": "Copilot",
-                "desc": "Toggle live awcopilot rail",
-                "cmd": "/home/wzns/.local/bin/awnix-shell-mode copilot",
-                "domain_match": True,
-            }]
+            main_labels = set()
+            main_cmds = set()
+            if meta["kind"] in ("apps", "cmd"):
+                for it_m in (cfg.get(meta["key"]) or []):
+                    if isinstance(it_m, dict):
+                        main_labels.add(str(it_m.get("label") or "").strip().lower())
+                        main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
+                r_main = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                chunk_m = r_main[:10] if meta["kind"] == "adaptive_skills" else r_main[10:20]
+                for it_m in chunk_m:
+                    main_labels.add(str(it_m.get("label") or "").strip().lower())
+                    main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
+            ranked_w = [
+                sk for sk in (state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web")))
+                if str(sk.get("label") or "").strip().lower() not in main_labels
+                and str(sk.get("cmd") or "").strip().lower() not in main_cmds
+            ]
+            wing_items = ranked_w[:5]
+            if "copilot" not in main_labels and "awcopilot" not in main_labels:
+                wing_items.append({
+                    "id": "wing-copilot",
+                    "icon": "\uf0e6",
+                    "color": "#38BDF8",
+                    "label": "Copilot",
+                    "desc": "Toggle live awcopilot rail",
+                    "cmd": "/home/wzns/.local/bin/awnix-shell-mode copilot",
+                    "domain_match": True,
+                })
+            elif len(ranked_w) >= 6:
+                wing_items.append(ranked_w[5])
             state["wing_items"] = wing_items[:6]
             for wi, wsw in enumerate(wing_slots):
                 wb = wsw["btn"]
