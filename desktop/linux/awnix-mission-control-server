@@ -3184,6 +3184,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/calendar":
             self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/api/copilot-session":
+            tok = None
+            try:
+                af = Path.home() / ".aither" / "auth.json"
+                if af.is_file():
+                    ad = json.loads(af.read_text(encoding="utf-8"))
+                    prof = ad.get("active_profile") or "default"
+                    profs = ad.get("profiles") or {}
+                    entry = profs.get(prof) or (next(iter(profs.values()), {}) if isinstance(profs, dict) else {})
+                    if isinstance(entry, dict):
+                        tok = entry.get("access_token") or entry.get("token") or entry.get("id_token")
+            except Exception:
+                tok = None
+            self._json(200, {"token": tok})
+            return
         if p == "/copilot" or p.startswith("/copilot/"):
             import mimetypes
             rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
