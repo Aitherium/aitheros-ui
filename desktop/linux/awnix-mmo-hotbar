@@ -50,10 +50,30 @@ SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
-MIDDLE_X = 224
-MIDDLE_W = 1256  # spans x=224..1480 — cleanly covers ALL middle pills between Rocket (204) and node-online (1498)
+
+
+def _detect_bar_width() -> int:
+    try:
+        raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=2.0, stderr=subprocess.DEVNULL)
+        mons = json.loads(raw or "[]")
+        if mons:
+            mon = next((m for m in mons if m.get("focused")), mons[0])
+            w = float(mon.get("width") or 1920)
+            sc = float(mon.get("scale") or 1.0) or 1.0
+            return max(1280, min(5120, int(round(w / sc))))
+    except Exception:
+        pass
+    return 1920
+
+
+BAR_W = _detect_bar_width()
+LEFT_WING_X, LEFT_WING_W = 8, 208
+RIGHT_WING_W = 424
+RIGHT_WING_X = max(LEFT_WING_X + LEFT_WING_W + 916, BAR_W - RIGHT_WING_W - 8)
+MIDDLE_X = LEFT_WING_X + LEFT_WING_W + 8
+MIDDLE_W = max(900, RIGHT_WING_X - MIDDLE_X - 8)
 POD_W = 118
-SLOTS_X0 = MIDDLE_X + POD_W + 10  # ~352..1474
+SLOTS_X0 = MIDDLE_X + POD_W + 10
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
@@ -865,8 +885,8 @@ def _run_daemon() -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("AitherOS MMO Hotbar")
         win.set_decorated(False)
-        win.set_default_size(1920, BAR_H)
-        win.set_size_request(1920, BAR_H)
+        win.set_default_size(BAR_W, BAR_H)
+        win.set_size_request(BAR_W, BAR_H)
 
         ls.init_for_window(win)
         ls.set_namespace(win, "awnix-mmo-hotbar")
@@ -878,10 +898,10 @@ def _run_daemon() -> int:
         ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
         fixed = Gtk.Fixed()
-        fixed.set_size_request(1920, BAR_H)
+        fixed.set_size_request(BAR_W, BAR_H)
         bridge_rects: List[Tuple[int, int, int, int]] = []
 
-        # 0. Sleek 3px dark Obsidian hairline across full 1920px top edge (masks Chromium --app white top seam)
+        # 0. Sleek 3px dark Obsidian hairline across full BAR_W top edge (masks Chromium --app white top seam)
         seam_css = Gtk.CssProvider()
         seam_css.load_from_data(b".top-seam { background-color: #07080B; border-top: 1px solid #232A3B; min-height: 3px; }")
         Gtk.StyleContext.add_provider_for_display(
@@ -889,14 +909,12 @@ def _run_daemon() -> int:
         )
         top_seam = Gtk.Box()
         top_seam.add_css_class("top-seam")
-        top_seam.set_size_request(1920, 3)
+        top_seam.set_size_request(BAR_W, 3)
         top_seam.set_can_target(False)
         fixed.put(top_seam, 0, 0)
 
-        # 1. Context-Adaptive Left Wing (x=8..216, 208px) & Right Wing (x=1488..1912, 424px)
+        # 1. Context-Adaptive Left Wing & Right Wing (pinned dynamically to BAR_W)
         #    Dynamically swaps tools/skills as you switch active Hyprland windows (code/web/chat/media/ops)!
-        LEFT_WING_X, LEFT_WING_W = 8, 208
-        RIGHT_WING_X, RIGHT_WING_W = 1488, 424
 
         left_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         left_wing.add_css_class("mmo-frame")
