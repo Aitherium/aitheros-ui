@@ -50,6 +50,7 @@ LEFT_PID_FILE = RT_DIR / "awnix-shell-left.pid"
 RIGHT_PID_FILE = RT_DIR / "awnix-shell-right.pid"
 RIGHT_HANDLE_PID_FILE = RT_DIR / "awnix-shell-right-handle.pid"
 DOCK_PID_FILE = RT_DIR / "awnix-shell-dock.pid"
+USER_HUB_PID_FILE = RT_DIR / "awnix-shell-user-hub.pid"
 
 AVATAR_PNG = Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
 NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
@@ -1353,91 +1354,7 @@ def _run_left_rail() -> int:
         av_card.append(btn_row)
         root.append(av_card)
 
-        # ---- 2. User Hub (David Profile · Settings · awSettings · Live Statuses) + Sovereign Agent Roster ----
-        user_email = _signed_in_email()
-        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
-        user_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        user_card.add_css_class("user-card")
-
-        acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-        acct_lbl = Gtk.Label()
-        acct_lbl.set_xalign(0.0)
-        acct_lbl.set_hexpand(True)
-        acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        acct_lbl.set_max_width_chars(18)
-        acct_lbl.set_markup(
-            f"<span foreground='#4ADE80'>●</span> <b>{user_name}</b> <span foreground='#64748B' size='x-small'>{user_email}</span>"
-        )
-        posture_btn = Gtk.Button(label="creator")
-        posture_btn.add_css_class("posture-pill")
-        posture_btn.set_tooltip_text("Current model posture · Click: Control Center · Right-click: Cycle posture")
-        posture_btn.connect("clicked", lambda *_: _launch("/home/wzns/.local/bin/awnix-console-app"))
-        posture_rc = Gtk.GestureClick.new()
-        posture_rc.set_button(3)
-        posture_rc.connect("pressed", lambda *_: _launch("foot --app-id=awnix-posture --title='Model Posture' -e bash -lc '/usr/bin/awnix-posture status; echo \"\"; echo \"Switch: awnix-posture set <creator|dual-spirit|fleet-multi|heavy-moe|quiet>\"; exec bash'"))
-        posture_btn.add_controller(posture_rc)
-        acct_row.append(acct_lbl)
-        acct_row.append(posture_btn)
-        user_card.append(acct_row)
-
-        ugrid = Gtk.Grid(column_spacing=4, row_spacing=4)
-        ugrid.set_column_homogeneous(True)
-        ugrid.set_hexpand(True)
-
-        def _make_user_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = ""):
-            ub = Gtk.Button(label=label_s)
-            ub.set_hexpand(True)
-            ub.set_size_request(0, -1)
-            ub.add_css_class("user-action-btn")
-            if tip:
-                ub.set_tooltip_text(tip)
-            ub.connect("clicked", lambda *_, c=lcmd: _launch(c))
-            if rcmd:
-                urc = Gtk.GestureClick.new()
-                urc.set_button(3)
-                urc.connect("pressed", lambda _g, _n, _x, _y, c=rcmd: _launch(c))
-                ub.add_controller(urc)
-            return ub
-
-        ugrid.attach(
-            _make_user_btn(
-                "👤 Profile",
-                "chromium-browser --app=https://app.aitherium.com/workspace/settings?embed=1",
-                "chromium-browser --app=http://127.0.0.1:9446/decisions",
-                "Left-click: Profile & Account · Right-click: Decisions Inbox",
-            ),
-            0, 0, 1, 1,
-        )
-        ugrid.attach(
-            _make_user_btn(
-                "⚙ Settings",
-                "/home/wzns/.local/bin/awnix-console-app",
-                "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; echo \"\"; /usr/local/bin/awsettings domains; echo \"\"; echo \"Commands: awsettings pull | push | preset | network\"; exec bash'",
-                "Left-click: Control Center & Settings (:9444) · Right-click: awSettings CLI",
-            ),
-            1, 0, 1, 1,
-        )
-        ugrid.attach(
-            _make_user_btn(
-                "📊 Telemetry",
-                "/home/wzns/.local/bin/awnix-shell-mode system",
-                "chromium-browser --app=https://pulse.aitherium.com/",
-                "Left-click: Local GPU/VRAM & Fleet Telemetry HUD · Right-click: Fleet Pulse",
-            ),
-            0, 1, 1, 1,
-        )
-        ugrid.attach(
-            _make_user_btn(
-                "◈ Command",
-                "/home/wzns/.local/bin/awnix-mission-control",
-                "/home/wzns/.local/bin/awnix-shell-mode copilot",
-                "Left-click: Aither Command Center (:9446) · Right-click: Toggle awconnect",
-            ),
-            1, 1, 1, 1,
-        )
-        user_card.append(ugrid)
-        # Live Node/LLM/RC/Mic telemetry belongs in the top Waybar (not cramped inside the left-rail profile card).
-        root.append(user_card)
+        # User Hub (David · Posture · Profile/Settings/Telemetry/Command) now lives as a popup above the bottom-right DAVID taskbar button (`awnix-shell-mode user-hub`).
 
         # ---- 2b. Full-Space TODAY · NEEDS YOU + COGNITIVE PULSE (replaces redundant 44-agent roster) ----
         scroll = Gtk.ScrolledWindow()
@@ -1967,7 +1884,6 @@ def _run_left_rail() -> int:
                     }))
                 except Exception:
                     pass
-                posture_btn.set_label(str(snap.get("posture") or "creator")[:12])
                 lbl_awsh.set_text("● ready" if snap["awsh_ok"] else "○ idle")
                 try:
                     st_dir = Path.home() / ".local/state/awnix"
@@ -3031,12 +2947,162 @@ def _self_test() -> int:
     return 0
 
 
+def _run_user_hub_popup() -> int:
+    """Obsidian DarkGlass popup anchored above the bottom-right DAVID taskbar button."""
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    USER_HUB_PID_FILE.write_text(str(os.getpid()))
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.userhub.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aither User Hub")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-user-hub")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_margin(win, ls.Edge.BOTTOM, BOTTOM_DOCK_H + 8)
+            ls.set_margin(win, ls.Edge.RIGHT, 88)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        user_email = _signed_in_email()
+        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
+        posture_name = "dual-spirit"
+        try:
+            pf = Path.home() / ".config/aither/active-posture.json"
+            if pf.is_file():
+                posture_name = str(json.loads(pf.read_text(encoding="utf-8")).get("posture") or posture_name)
+        except Exception:
+            pass
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("user-card")
+        card.set_size_request(290, -1)
+        card.set_margin_top(2)
+        card.set_margin_bottom(2)
+        card.set_margin_start(2)
+        card.set_margin_end(2)
+
+        acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        acct_lbl = Gtk.Label()
+        acct_lbl.set_xalign(0.0)
+        acct_lbl.set_hexpand(True)
+        acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        acct_lbl.set_markup(
+            f"<span foreground='#34D399'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
+            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email)}</span>"
+        )
+        posture_btn = Gtk.Button(label=posture_name[:14])
+        posture_btn.add_css_class("posture-pill")
+        posture_btn.set_tooltip_text("Click to open Control Center & switch posture")
+        posture_btn.connect("clicked", lambda *_: (_launch("/home/wzns/.local/bin/awnix-console-app"), a.quit()))
+        acct_row.append(acct_lbl)
+        acct_row.append(posture_btn)
+        card.append(acct_row)
+
+        ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        ugrid.set_column_homogeneous(True)
+        ugrid.set_hexpand(True)
+
+        def _hub_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = ""):
+            ub = Gtk.Button(label=label_s)
+            ub.set_hexpand(True)
+            ub.add_css_class("user-action-btn")
+            if tip:
+                ub.set_tooltip_text(tip)
+            ub.connect("clicked", lambda *_, c=lcmd: (_launch(c), a.quit()))
+            if rcmd:
+                urc = Gtk.GestureClick.new()
+                urc.set_button(3)
+                urc.connect("pressed", lambda _g, _n, _x, _y, c=rcmd: (_launch(c), a.quit()))
+                ub.add_controller(urc)
+            return ub
+
+        ugrid.attach(
+            _hub_btn(
+                "👤 Profile",
+                "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/settings?embed=1",
+                "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/decisions",
+                "Left-click: Profile & Account · Right-click: Decisions Inbox",
+            ),
+            0, 0, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "⚙ Settings",
+                "/home/wzns/.local/bin/awnix-console-app",
+                "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
+                "Left-click: Control Center (:9444) · Right-click: awSettings CLI",
+            ),
+            1, 0, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "📊 Telemetry",
+                "/home/wzns/.local/bin/awnix-shell-mode system",
+                "chromium-browser --ozone-platform=wayland --app=https://pulse.aitherium.com/",
+                "Left-click: Local GPU/VRAM HUD · Right-click: Fleet Pulse",
+            ),
+            0, 1, 1, 1,
+        )
+        ugrid.attach(
+            _hub_btn(
+                "◈ Command",
+                "/home/wzns/.local/bin/awnix-mission-control",
+                "/home/wzns/.local/bin/awnix-shell-mode copilot",
+                "Left-click: Command Center (:9446) · Right-click: Toggle awcopilot",
+            ),
+            1, 1, 1, 1,
+        )
+        card.append(ugrid)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        # Auto-dismiss when clicking outside (after a short grace window so initial map doesn't close it)
+        opened_at = time.monotonic()
+        def _on_active_changed(_w, _pspec):
+            if not win.is_active() and (time.monotonic() - opened_at) > 0.35:
+                a.quit()
+        win.connect("notify::is-active", _on_active_changed)
+
+        win.set_child(card)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if USER_HUB_PID_FILE.is_file() and USER_HUB_PID_FILE.read_text().strip() == str(os.getpid()):
+            USER_HUB_PID_FILE.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
         return _self_test()
     if cmd == "--left-rail":
         return _run_left_rail()
+    if cmd == "--user-hub":
+        return _run_user_hub_popup()
+    if cmd in ("user-hub", "profile", "account"):
+        if _pid_alive(USER_HUB_PID_FILE):
+            _kill_pidfile(USER_HUB_PID_FILE)
+            return 0
+        _spawn_self("--user-hub")
+        return 0
     if cmd == "--right-handle":
         return _run_right_awconnect_handle(start_open="--open" in argv)
     if cmd == "--right-handle-open":
