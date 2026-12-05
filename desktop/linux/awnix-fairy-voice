@@ -1501,8 +1501,21 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
                 pass
 
 
+def _voice_room_active() -> bool:
+    """Yield the mic whenever Command Center's explicit Voice Room mic is active (prevents two-AI echo loops)."""
+    try:
+        p = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-voice-room-active.ts"
+        if p.is_file():
+            ts = float(p.read_text(encoding="utf-8").strip() or "0")
+            if (time.time() - ts) < 6.0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) -> Optional[str]:
-    if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+    if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _voice_room_active():
         time.sleep(0.5)
         return None
     proc = subprocess.Popen(

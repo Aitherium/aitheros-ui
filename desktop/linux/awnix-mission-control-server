@@ -1676,8 +1676,16 @@ class LiveVoiceRoom:
                 break
             # Never capture audio while Spirits are thinking/speaking!
             if self.turn_lock.locked():
+                try:
+                    (Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-voice-room-active.ts").write_text(str(time.time()))
+                except Exception:
+                    pass
                 time.sleep(0.12)
                 continue
+            try:
+                (Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-voice-room-active.ts").write_text(str(time.time()))
+            except Exception:
+                pass
 
             with self.lock:
                 self.phase = "listening"
@@ -1945,7 +1953,7 @@ HTML_PAGE = r"""<!doctype html>
 <script>
 let spiritsMeta = [];
 let lastMsgCount = 0;
-let roomState = {mic_enabled: true, tts_enabled: true, active_spirits: [], phase: "listening", current_speaker: ""};
+let roomState = {mic_enabled: false, tts_enabled: true, active_spirits: [], phase: "idle", current_speaker: ""};
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
@@ -2139,11 +2147,10 @@ async function loadWindows() {
 
 document.getElementById("prompt").addEventListener("keydown", e => { if (e.key === "Enter") sendText(); });
 
-// Boot: load spirits, auto-arm Live Room Mic immediately so you can just speak naturally!
+// Boot: load spirits (keep Live Room Mic OFF by default so it never fights awnix-fairy-voice; click Live Room Mic to opt in)
 (async () => {
   const meta = await api("/api/spirits");
   spiritsMeta = meta.spirits || [];
-  await api("/api/room/config", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mic_enabled: true})});
   pollRoom();
   loadFleet();
   loadWindows();
