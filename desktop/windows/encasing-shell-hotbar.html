@@ -99,12 +99,9 @@
 </head>
 <body>
 <div class="bar" id="bar">
-  <div class="left-dock">
-    <button class="ai-logo" data-qcmd="radial.open" title="AitherOS Radial Constellation (Alt+Space)">Ai</button>
-    <button class="q-ic" data-qcmd="spirit.aither" title="Aither Chat" id="icChat"></button>
-    <button class="q-ic" data-qcmd="app.pulse" title="Fleet Pulse" id="icPulse"></button>
-    <button class="q-ic" data-qcmd="shell.autohide-left" title="Toggle Left Rail" id="icRail"></button>
-    <button class="q-ic" data-qcmd="search.universal" title="Command Launcher" id="icLaunch"></button>
+  <div class="left-dock" style="gap:5px;padding-right:8px;border-right:1px solid rgba(255,255,255,0.08)">
+    <button class="q-ic" data-qcmd="input.dictate" title="Voice Dictate" id="icMic"></button>
+    <button class="q-ic" data-qcmd="terminal.open" title="awsh Terminal" id="icTerm"></button>
   </div>
 
   <div class="deck">
@@ -120,14 +117,10 @@
     <div class="slots" id="slots"></div>
   </div>
 
-  <div class="right-dock">
-    <button class="node-pill" data-qcmd="app.pulse" title="AitherNode Online"><span class="node-dot"></span>node online</button>
-    <button class="q-ic" data-qcmd="input.dictate" title="Voice Dictate" id="icMic"></button>
-    <button class="q-ic" data-qcmd="app.music" title="Music Player (YouTube Music — right-click Play/Pause)" id="icMusic"></button>
+  <div class="right-dock" style="gap:5px;padding-left:8px;border-left:1px solid rgba(255,255,255,0.08)">
     <button class="q-ic" data-qcmd="inbox.open" title="Decisions Inbox" id="icBell"></button>
-    <button class="user-btn" data-qcmd="app.profile" title="David Profile &amp; Account Settings" id="icUser"><span>DAVID</span></button>
-    <button class="user-btn" data-qcmd="shell.sidecar" title="Toggle awcopilot Chat" id="icSideChat"><span>Chat</span></button>
-    <button class="clock-box" id="barClock" data-qcmd="app.calendar" title="Open Calendar" style="cursor:pointer;background:none;border:none">--</button>
+    <button class="q-ic" data-qcmd="shell.sidecar" title="Toggle awcopilot" id="icSideChat"></button>
+    <button class="user-btn" data-qcmd="app.profile" title="David User Hub &amp; Settings" id="icUser"><span>DAVID</span></button>
   </div>
 </div>
 <script>
@@ -167,19 +160,17 @@
     share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><line x1="8.3" y1="13.2" x2="15.7" y2="17.8"/><line x1="15.7" y1="6.2" x2="8.3" y2="10.8"/></svg>',
   };
 
-  document.getElementById("icChat").innerHTML = SVG.chat;
-  document.getElementById("icPulse").innerHTML = SVG.heart;
-  document.getElementById("icRail").innerHTML = SVG.layers;
-  document.getElementById("icLaunch").innerHTML = SVG.rocket;
-  document.getElementById("icMic").innerHTML = SVG.mic;
-  document.getElementById("icMusic").innerHTML = SVG.music;
-  document.getElementById("icBell").innerHTML = SVG.bell;
-  document.getElementById("icUser").insertAdjacentHTML("afterbegin", SVG.user);
-  document.getElementById("icSideChat").insertAdjacentHTML("afterbegin", SVG.chat);
-  document.getElementById("icMusic")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    api.run?.("media.playpause");
-  });
+  const setSvg = (id, html, prepend = false) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (prepend) el.insertAdjacentHTML("afterbegin", html);
+    else el.innerHTML = html;
+  };
+  setSvg("icMic", SVG.mic);
+  setSvg("icTerm", SVG.term);
+  setSvg("icBell", SVG.bell);
+  setSvg("icSideChat", SVG.chat);
+  setSvg("icUser", SVG.user, true);
 
   const CATEGORIES = [
     { id: "apps",    levels: [0, 1] },
