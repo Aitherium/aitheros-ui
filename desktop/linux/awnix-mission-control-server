@@ -3184,6 +3184,17 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/calendar":
             self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/copilot" or p.startswith("/copilot/"):
+            import mimetypes
+            rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
+            root = (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
+            target = (root / rel).resolve()
+            if not str(target).startswith(str(root)) or not target.is_file():
+                self._send(404, b"Not Found", "text/plain; charset=utf-8")
+                return
+            ctype, _ = mimetypes.guess_type(str(target))
+            self._send(200, target.read_bytes(), ctype or "application/octet-stream")
+            return
         if p == "/api/decisions":
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
             return
