@@ -3,170 +3,456 @@
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
-<title>Aither MMO Hotbar</title>
+<title>AitherOS 2D MMO Hotbar</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   * { box-sizing: border-box; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden;
-    background: transparent; color: var(--text-primary); user-select: none;
-    font: 11px/1.2 var(--font-sans);
+    background: #06080D; color: #E2E8F0; user-select: none;
+    font: 11px/1.2 var(--font-sans, "Inter", "Segoe UI", system-ui, sans-serif);
   }
   .bar {
-    height: 100%; display: flex; align-items: center; gap: 5px;
-    padding: 4px 8px;
-    background: var(--dg-glass-bg);
-    border: 1px solid var(--dg-accent-border);
-    border-radius: 10px;
+    height: 100%; width: 100%; display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 12px; gap: 10px;
+    background: linear-gradient(180deg, #090C12 0%, #05070B 100%);
+    border-top: 1px solid #1B2333;
   }
   button {
     all: unset; box-sizing: border-box; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center;
-    transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+    transition: background 90ms ease, border-color 90ms ease, color 90ms ease, transform 80ms ease;
+  }
+  button svg { width: 15px; height: 15px; display: block; flex: none; }
+  .left-dock { display: flex; align-items: center; gap: 6px; padding-right: 10px; border-right: 1px solid #182030; flex: none; }
+  .ai-logo {
+    width: 30px; height: 30px; border-radius: 8px; font-weight: 800; font-size: 12px; letter-spacing: -0.3px;
+    color: #22D3EE; background: radial-gradient(circle at 30% 30%, rgba(34,211,238,0.22), rgba(12,18,30,0.95));
+    border: 1px solid rgba(34,211,238,0.45);
+  }
+  .ai-logo:hover { border-color: #67E8F9; color: #ECFEFF; }
+  .q-ic {
+    width: 28px; height: 28px; border-radius: 7px; color: #7C8CA3; border: 1px solid transparent;
+  }
+  .q-ic:hover { color: #F1F5F9; background: #111725; border-color: #222D44; }
+  .deck {
+    display: flex; align-items: center; gap: 5px; flex: 1; max-width: 1480px; margin: 0 auto;
+    padding: 3px 6px; border-radius: 10px;
+    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08);
   }
   .pager {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 2px; height: 42px; min-width: 78px; padding: 0 6px;
-    border-radius: 7px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    gap: 4px; height: 40px; min-width: 154px; padding: 0 10px;
+    border-radius: 8px; background: #0C101A; border: 1px solid #1D2638; flex: none;
   }
-  .pager-row { display: flex; align-items: center; gap: 5px; }
+  .pager-row { display: flex; align-items: center; gap: 6px; }
   .pager-lbl {
-    font: 700 9.5px/1 var(--font-mono);
-    letter-spacing: 0.7px; color: var(--accent-primary);
+    font: 700 10px/1 var(--font-mono, "JetBrains Mono", monospace);
+    letter-spacing: 0.7px; color: #C084FC; min-width: 82px; text-align: center; cursor: pointer;
   }
-  .arr { color: var(--text-muted); font-size: 9px; padding: 1px 3px; }
-  .arr:hover { color: var(--accent-primary); }
-  .dots { display: flex; gap: 4px; }
-  .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--border-default); }
-  .dot.on { background: var(--accent-primary); box-shadow: 0 0 6px var(--dg-accent-border); }
-  .slots { display: flex; flex: 1; gap: 4px; overflow: hidden; }
+  .pager-lbl.apps { color: #38BDF8; }
+  .pager-lbl.input { color: #FB7185; }
+  .pager-lbl.spirits { color: #34D399; }
+  .arr { color: #64748B; font-size: 9px; padding: 2px 4px; border-radius: 4px; }
+  .arr:hover { color: #F8FAFC; background: #182133; }
+  .axis-tag {
+    font: 700 9px/1 var(--font-mono, monospace); color: #64748B;
+    padding: 2px 4px; border-radius: 4px; border: 1px solid #1E2738; cursor: pointer;
+  }
+  .axis-tag.horiz { color: #FACC15; border-color: rgba(250,204,21,0.5); background: rgba(250,204,21,0.1); }
+  .dots { display: flex; gap: 4px; align-items: center; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; background: #2A344B; cursor: pointer; transition: width 120ms ease; }
+  .dot.on { width: 14px; border-radius: 999px; background: #A855F7; box-shadow: 0 0 8px rgba(168,85,247,0.65); }
+  .dot.apps.on { background: #38BDF8; box-shadow: 0 0 8px rgba(56,189,248,0.65); }
+  .dot.input.on { background: #FB7185; box-shadow: 0 0 8px rgba(251,113,133,0.65); }
+  .dot.spirits.on { background: #34D399; box-shadow: 0 0 8px rgba(52,211,153,0.65); }
+  .slots { display: flex; flex: 1; gap: 5px; min-width: 0; }
   .slot {
-    flex: 1; min-width: 0; height: 42px; padding: 3px 5px;
-    border-radius: 7px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+    flex: 1; min-width: 0; height: 40px; padding: 4px 6px 3px;
+    border-radius: 8px; background: #0C0E13;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     flex-direction: column; gap: 2px; position: relative;
   }
-  .slot:hover { background: var(--bg-elevated); border-color: var(--dg-accent-border); }
-  .slot.hi { border-color: rgba(250, 204, 21, 0.55); }
+  .slot:hover { background: #141822; border-color: rgba(255, 255, 255, 0.22); transform: translateY(-1px); }
+  .slot.hi { border-color: rgba(255, 255, 255, 0.28); background: #121620; }
   .slot .k {
-    position: absolute; top: 3px; left: 5px;
-    font: 700 8.5px/1 var(--font-mono); color: #FACC15;
+    position: absolute; top: 3px; left: 4px;
+    font: 700 8px/1 var(--font-mono, monospace); color: #94A3B8;
+    background: rgba(255,255,255,0.06); padding: 1px 3px; border-radius: 3px;
   }
-  .slot .ic { font-size: 13px; color: var(--accent-primary); margin-top: 2px; }
-  .slot .lb { font-size: 10px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-  .close-btn {
-    width: 24px; height: 42px; border-radius: 7px;
-    background: var(--bg-surface); border: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 12px;
+  .slot .ic { display: flex; align-items: center; justify-content: center; color: #CBD5E1; margin-top: 1px; }
+  .slot .ic svg { width: 16px; height: 16px; }
+  .slot .lb { font-size: 10px; font-weight: 600; color: #E2E8F0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .right-dock {
+    display: flex; align-items: center; gap: 7px; padding-left: 10px;
+    border-left: 1px solid #182030; flex: none;
+    font: 600 10.5px/1.15 var(--font-mono, "JetBrains Mono", monospace); color: #8B9BB2;
   }
-  .close-btn:hover { color: #FFF; border-color: rgba(239,68,68,0.5); }
+  .node-pill { color: #34D399; display: inline-flex; align-items: center; gap: 5px; font-weight: 700; white-space: nowrap; padding: 4px 6px; border-radius: 6px; }
+  .node-pill:hover { background: rgba(52,211,153,0.1); }
+  .node-dot { width: 6px; height: 6px; border-radius: 50%; background: #34D399; box-shadow: 0 0 6px #34D399; }
+  .user-btn { padding: 4px 6px; border-radius: 6px; color: #CBD5E1; gap: 5px; font-size: 10.5px; }
+  .user-btn:hover { background: #111725; color: #FFF; }
+  .user-btn svg { width: 13px; height: 13px; color: #38BDF8; }
+  .clock-box { text-align: right; font-size: 10px; line-height: 1.25; color: #CBD5E1; min-width: 58px; }
 </style>
 </head>
 <body>
 <div class="bar" id="bar">
-  <div class="pager" title="Scroll wheel or click arrows to cycle hotbar rows (1: APPS · 2: SPIRITS · 3: MEDIA)">
-    <div class="pager-row">
-      <button class="arr" id="prev">◄</button>
-      <span class="pager-lbl" id="rowLbl">1 APPS</span>
-      <button class="arr" id="next">►</button>
-    </div>
-    <div class="dots">
-      <span class="dot on" data-d="0"></span>
-      <span class="dot" data-d="1"></span>
-      <span class="dot" data-d="2"></span>
-    </div>
+  <div class="left-dock">
+    <button class="ai-logo" data-qcmd="radial.open" title="AitherOS Radial Constellation (Alt+Space)">Ai</button>
+    <button class="q-ic" data-qcmd="spirit.aither" title="Aither Chat" id="icChat"></button>
+    <button class="q-ic" data-qcmd="app.pulse" title="Fleet Pulse" id="icPulse"></button>
+    <button class="q-ic" data-qcmd="shell.autohide-left" title="Toggle Left Rail" id="icRail"></button>
+    <button class="q-ic" data-qcmd="search.universal" title="Command Launcher" id="icLaunch"></button>
   </div>
-  <div class="slots" id="slots"></div>
-  <button class="close-btn" id="hideBtn" title="Hide Hotbar">×</button>
+
+  <div class="deck">
+    <div class="pager" title="Wheel or ◄/► = Levels · Click label / Shift+Wheel / Right+Wheel = Category">
+      <div class="pager-row">
+        <button class="arr" id="prev" title="Previous level in category">◄</button>
+        <span class="pager-lbl" id="rowLbl">APPS 1/2</span>
+        <button class="arr" id="next" title="Next level in category">►</button>
+        <span class="axis-tag" id="axisTag" title="Middle-click bar to toggle scroll axis (↕ Level / ↔ Category)">↕</span>
+      </div>
+      <div class="dots" id="dots"></div>
+    </div>
+    <div class="slots" id="slots"></div>
+  </div>
+
+  <div class="right-dock">
+    <button class="node-pill" data-qcmd="app.pulse" title="AitherNode Online"><span class="node-dot"></span>node online</button>
+    <button class="q-ic" data-qcmd="input.dictate" title="Voice Dictate" id="icMic"></button>
+    <button class="q-ic" data-qcmd="app.music" title="Music Player (YouTube Music — right-click Play/Pause)" id="icMusic"></button>
+    <button class="q-ic" data-qcmd="inbox.open" title="Decisions Inbox" id="icBell"></button>
+    <button class="user-btn" data-qcmd="app.profile" title="David Profile &amp; Account Settings" id="icUser"><span>DAVID</span></button>
+    <button class="user-btn" data-qcmd="shell.sidecar" title="Toggle awcopilot Chat" id="icSideChat"><span>Chat</span></button>
+    <button class="clock-box" id="barClock" data-qcmd="app.calendar" title="Open Calendar" style="cursor:pointer;background:none;border:none">--</button>
+  </div>
 </div>
 <script>
 (() => {
   const api = window.aitherShell || {};
+  const SVG = {
+    chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    heart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M8 11h2l1.5-2.5L13 13l1.5-2H16"/></svg>',
+    layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    rocket: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>',
+    music: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+    bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+    user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 1 0-16 0"/></svg>',
+    term: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    sparkles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 3v4M17 5h4"/></svg>',
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+    eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    keyboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6"/></svg>',
+    brain: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3a3.5 3.5 0 0 0-3.4 4.3A3.5 3.5 0 0 0 5 14a3.5 3.5 0 0 0 4.5 5.4V3z"/><path d="M14.5 3a3.5 3.5 0 0 1 3.4 4.3A3.5 3.5 0 0 1 19 14a3.5 3.5 0 0 1-4.5 5.4V3z"/></svg>',
+    git: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5c0 4-3 5.5-9.5 5.5"/></svg>',
+    code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+    flame: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c2 4 6 5.5 6 11a6 6 0 1 1-12 0c0-3 1.5-5.5 3-7 0 2 1.2 3 2.5 3 .5-2.5-.5-5 .5-7Z"/></svg>',
+    zap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 16 9.5"/></svg>',
+    users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a3.5 3.5 0 0 1 0 6.75"/></svg>',
+    image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-7 7"/></svg>',
+    volume: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></svg>',
+    mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>',
+    compass: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="16.2 7.8 14.1 14.1 7.8 16.2 9.9 9.9 16.2 7.8"/></svg>',
+    scissors: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>',
+    arrow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+    share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><line x1="8.3" y1="13.2" x2="15.7" y2="17.8"/><line x1="15.7" y1="6.2" x2="8.3" y2="10.8"/></svg>',
+  };
+
+  document.getElementById("icChat").innerHTML = SVG.chat;
+  document.getElementById("icPulse").innerHTML = SVG.heart;
+  document.getElementById("icRail").innerHTML = SVG.layers;
+  document.getElementById("icLaunch").innerHTML = SVG.rocket;
+  document.getElementById("icMic").innerHTML = SVG.mic;
+  document.getElementById("icMusic").innerHTML = SVG.music;
+  document.getElementById("icBell").innerHTML = SVG.bell;
+  document.getElementById("icUser").insertAdjacentHTML("afterbegin", SVG.user);
+  document.getElementById("icSideChat").insertAdjacentHTML("afterbegin", SVG.chat);
+  document.getElementById("icMusic")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("media.playpause");
+  });
+
+  const CATEGORIES = [
+    { id: "apps",    levels: [0, 1] },
+    { id: "skills",  levels: [2, 3, 4] },
+    { id: "input",   levels: [5, 6] },
+    { id: "spirits", levels: [7] },
+  ];
+
   const ROWS = [
     {
-      label: "1 APPS",
+      cat: "apps", label: "APPS 1/2",
       items: [
-        { k: "F1", ic: ">_", lb: "Term", cmd: "terminal.open", hi: true },
-        { k: "F2", ic: "✦", lb: "awsh", cmd: "terminal.open" },
-        { k: "F3", ic: "◎", lb: "Web", cmd: "console.open" },
-        { k: "F4", ic: "▤", lb: "Files", cmd: "files.open" },
-        { k: "F5", ic: "◉", lb: "Chat", cmd: "spirit.aither" },
-        { k: "F6", ic: "✧", lb: "Iris", cmd: "spirit.iris" },
-        { k: "F7", ic: "◆", lb: "One", cmd: "app.aitherone" },
-        { k: "F8", ic: "◈", lb: "Draw", cmd: "app.artcraft" },
-        { k: "F9", ic: "✂", lb: "Snip", cmd: "snip.region" },
-        { k: "F10", ic: "✦", lb: "Radial", cmd: "radial.open" },
+        { k: "F1", ic: "term", lb: "Term", cmd: "terminal.open", c: "#38BDF8", hi: true },
+        { k: "F2", ic: "sparkles", lb: "awsh", cmd: "terminal.open", c: "#A855F7" },
+        { k: "F3", ic: "globe", lb: "Browser", cmd: "console.open", c: "#22D3EE" },
+        { k: "F4", ic: "folder", lb: "Strata", cmd: "files.open", c: "#F59E0B" },
+        { k: "F5", ic: "chat", lb: "AitherChat", cmd: "spirit.aither", c: "#38BDF8" },
+        { k: "F6", ic: "image", lb: "Iris", cmd: "spirit.iris", c: "#EC4899" },
+        { k: "F7", ic: "layers", lb: "AitherOne", cmd: "app.aitherone", c: "#8B5CF6" },
+        { k: "F8", ic: "music", lb: "Music", cmd: "app.music", c: "#F43F5E" },
+        { k: "F9", ic: "scissors", lb: "Snip/Vis", cmd: "snip.region", c: "#22D3EE" },
+        { k: "F10", ic: "compass", lb: "Radial", cmd: "radial.open", c: "#34D399" },
       ],
     },
     {
-      label: "2 SPIRITS",
+      cat: "apps", label: "APPS 2/2",
       items: [
-        { k: "F1", ic: "✦", lb: "Aither", cmd: "spirit.aither", hi: true },
-        { k: "F2", ic: "◈", lb: "Atlas", cmd: "spirit.atlas" },
-        { k: "F3", ic: "⚙", lb: "Demi", cmd: "spirit.demiurge" },
-        { k: "F4", ic: "◎", lb: "Lyra", cmd: "spirit.lyra" },
-        { k: "F5", ic: "✧", lb: "Iris", cmd: "spirit.iris" },
-        { k: "F6", ic: "▤", lb: "Vera", cmd: "spirit.vera" },
-        { k: "F7", ic: "✎", lb: "Saga", cmd: "spirit.saga" },
-        { k: "F8", ic: "◉", lb: "Hera", cmd: "spirit.hera" },
-        { k: "F9", ic: "♥", lb: "Pulse", cmd: "app.pulse" },
-        { k: "F10", ic: "◨", lb: "Connect", cmd: "shell.sidecar" },
+        { k: "F1", ic: "mail", lb: "AitherMail", cmd: "app.mail", c: "#CBD5E1", hi: true },
+        { k: "F2", ic: "chat", lb: "Copilot", cmd: "shell.sidecar", c: "#CBD5E1" },
+        { k: "F3", ic: "eye", lb: "Vision", cmd: "snip.region", c: "#CBD5E1" },
+        { k: "F4", ic: "image", lb: "Studio", cmd: "spirit.iris", c: "#CBD5E1" },
+        { k: "F5", ic: "compass", lb: "Expeditions", cmd: "app.expeditions", c: "#CBD5E1" },
+        { k: "F6", ic: "heart", lb: "Pulse", cmd: "app.pulse", c: "#CBD5E1" },
+        { k: "F7", ic: "globe", lb: "openAW", cmd: "app.aitherone", c: "#CBD5E1" },
+        { k: "F8", ic: "sparkles", lb: "GargBot", cmd: "app.gargbot", c: "#CBD5E1" },
+        { k: "F9", ic: "edit", lb: "Notes", cmd: "note.new", c: "#CBD5E1" },
+        { k: "F10", ic: "check", lb: "Decisions", cmd: "inbox.open", c: "#CBD5E1" },
       ],
     },
     {
-      label: "3 MEDIA",
+      cat: "skills", label: "SKL·WEB 1/3", ctx: "web",
       items: [
-        { k: "F1", ic: "◈", lb: "Forge", cmd: "app.mediaforge", hi: true },
-        { k: "F2", ic: "◎", lb: "Eusyra", cmd: "app.eusyra" },
-        { k: "F3", ic: "✦", lb: "GargBot", cmd: "app.gargbot" },
-        { k: "F4", ic: "◈", lb: "ArtCraft", cmd: "app.artcraft" },
-        { k: "F5", ic: "◉", lb: "Talk", cmd: "talk.toggle" },
-        { k: "F6", ic: "♪", lb: "Audio", cmd: "audio.settings" },
-        { k: "F7", ic: "✎", lb: "Note", cmd: "note.new" },
-        { k: "F8", ic: "▦", lb: "HUD", cmd: "shell.system" },
-        { k: "F9", ic: "✧", lb: "Overlay", cmd: "desktop.overlay.toggle" },
-        { k: "F10", ic: "⇄", lb: "Desktop", cmd: "shell.off" },
+        { k: "F1", ic: "search", lb: "Research", cmd: "spirit.lyra", c: "#CBD5E1" },
+        { k: "F2", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#CBD5E1" },
+        { k: "F3", ic: "eye", lb: "ScreenAI", cmd: "snip.region", c: "#CBD5E1" },
+        { k: "F4", ic: "keyboard", lb: "TouchKeys", cmd: "input.qwerty", c: "#CBD5E1" },
+        { k: "F5", ic: "brain", lb: "6-Pillars", cmd: "app.aitherone", c: "#CBD5E1" },
+        { k: "F6", ic: "users", lb: "Council", cmd: "spirit.aither", c: "#CBD5E1", hi: true },
+        { k: "F7", ic: "share", lb: "SkillHub", cmd: "app.expeditions", c: "#CBD5E1" },
+        { k: "F8", ic: "image", lb: "Studio", cmd: "spirit.iris", c: "#CBD5E1" },
+        { k: "F9", ic: "volume", lb: "ReadCard", cmd: "talk.toggle", c: "#CBD5E1" },
+        { k: "F10", ic: "check", lb: "VeraSpec", cmd: "spirit.vera", c: "#CBD5E1" },
+      ],
+    },
+    {
+      cat: "skills", label: "SKL·CODE 2/3", ctx: "code",
+      items: [
+        { k: "F1", ic: "git", lb: "awGit", cmd: "terminal.open", c: "#F97316" },
+        { k: "F2", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#FB7185" },
+        { k: "F3", ic: "keyboard", lb: "TouchKeys", cmd: "input.qwerty", c: "#22D3EE" },
+        { k: "F4", ic: "brain", lb: "6-Pillars", cmd: "app.aitherone", c: "#34D399" },
+        { k: "F5", ic: "code", lb: "CodeFix", cmd: "spirit.demiurge", c: "#A855F7" },
+        { k: "F6", ic: "flame", lb: "FlameGraph", cmd: "shell.system", c: "#F59E0B", hi: true },
+        { k: "F7", ic: "zap", lb: "WarmKV", cmd: "app.pulse", c: "#22D3EE" },
+        { k: "F8", ic: "grid", lb: "Compact", cmd: "shell.autohide-left", c: "#8B5CF6" },
+        { k: "F9", ic: "check", lb: "VeraSpec", cmd: "spirit.vera", c: "#34D399" },
+        { k: "F10", ic: "search", lb: "Research", cmd: "spirit.lyra", c: "#38BDF8" },
+      ],
+    },
+    {
+      cat: "skills", label: "SKL·MEDIA 3/3", ctx: "media",
+      items: [
+        { k: "F1", ic: "music", lb: "Music", cmd: "app.music", c: "#F43F5E", hi: true },
+        { k: "F2", ic: "volume", lb: "Play/Pause", cmd: "media.playpause", c: "#38BDF8" },
+        { k: "F3", ic: "image", lb: "Studio", cmd: "spirit.iris", c: "#CBD5E1" },
+        { k: "F4", ic: "sparkles", lb: "Iris", cmd: "spirit.iris", c: "#C084FC" },
+        { k: "F5", ic: "scissors", lb: "Snip/Vis", cmd: "snip.region", c: "#22D3EE" },
+        { k: "F6", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#FB7185" },
+        { k: "F7", ic: "chat", lb: "Talk", cmd: "talk.toggle", c: "#34D399" },
+        { k: "F8", ic: "compass", lb: "Expeditions", cmd: "app.expeditions", c: "#FACC15" },
+        { k: "F9", ic: "edit", lb: "Notes", cmd: "note.new", c: "#F59E0B" },
+        { k: "F10", ic: "check", lb: "Decisions", cmd: "inbox.open", c: "#34D399" },
+      ],
+    },
+    {
+      cat: "input", label: "INPUT 1/2",
+      items: [
+        { k: "F1", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#FB7185", hi: true },
+        { k: "F2", ic: "volume", lb: "LoopMic", cmd: "input.dictate-loop", c: "#FB7185" },
+        { k: "F3", ic: "arrow", lb: "Enter", cmd: "input.key.enter", c: "#38BDF8" },
+        { k: "F4", ic: "arrow", lb: "Back", cmd: "input.key.backspace", c: "#94A3B8" },
+        { k: "F5", ic: "arrow", lb: "Esc", cmd: "input.key.escape", c: "#94A3B8" },
+        { k: "F6", ic: "arrow", lb: "Tab", cmd: "input.key.tab", c: "#94A3B8" },
+        { k: "F7", ic: "layers", lb: "Copy", cmd: "input.key.copy", c: "#38BDF8" },
+        { k: "F8", ic: "edit", lb: "Paste", cmd: "input.key.paste", c: "#38BDF8" },
+        { k: "F9", ic: "arrow", lb: "Undo", cmd: "input.key.undo", c: "#F59E0B" },
+        { k: "F10", ic: "keyboard", lb: "QWERTY", cmd: "input.qwerty", c: "#22D3EE" },
+      ],
+    },
+    {
+      cat: "input", label: "NAV 2/2",
+      items: [
+        { k: "F1", ic: "arrow", lb: "Left", cmd: "input.key.left", c: "#38BDF8" },
+        { k: "F2", ic: "arrow", lb: "Up", cmd: "input.key.up", c: "#38BDF8" },
+        { k: "F3", ic: "arrow", lb: "Down", cmd: "input.key.down", c: "#38BDF8" },
+        { k: "F4", ic: "arrow", lb: "Right", cmd: "input.key.right", c: "#38BDF8" },
+        { k: "F5", ic: "keyboard", lb: "Space", cmd: "input.key.space", c: "#94A3B8" },
+        { k: "F6", ic: "grid", lb: "SelAll", cmd: "input.key.select_all", c: "#A855F7" },
+        { k: "F7", ic: "scissors", lb: "Cut", cmd: "input.key.cut", c: "#F59E0B" },
+        { k: "F8", ic: "arrow", lb: "Home", cmd: "input.key.home", c: "#94A3B8" },
+        { k: "F9", ic: "arrow", lb: "End", cmd: "input.key.end", c: "#94A3B8" },
+        { k: "F10", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#FB7185" },
+      ],
+    },
+    {
+      cat: "spirits", label: "SPIRITS 1/1",
+      items: [
+        { k: "F1", ic: "sparkles", lb: "Aither", cmd: "spirit.aither", c: "#22D3EE", hi: true },
+        { k: "F2", ic: "compass", lb: "Atlas", cmd: "spirit.atlas", c: "#38BDF8" },
+        { k: "F3", ic: "code", lb: "Demi", cmd: "spirit.demiurge", c: "#F59E0B" },
+        { k: "F4", ic: "search", lb: "Lyra", cmd: "spirit.lyra", c: "#A855F7" },
+        { k: "F5", ic: "image", lb: "Iris", cmd: "spirit.iris", c: "#EC4899" },
+        { k: "F6", ic: "check", lb: "Vera", cmd: "spirit.vera", c: "#34D399" },
+        { k: "F7", ic: "edit", lb: "Saga", cmd: "spirit.saga", c: "#C084FC" },
+        { k: "F8", ic: "bell", lb: "Hera", cmd: "spirit.hera", c: "#FB7185" },
+        { k: "F9", ic: "heart", lb: "Pulse", cmd: "app.pulse", c: "#22C55E" },
+        { k: "F10", ic: "chat", lb: "Copilot", cmd: "shell.sidecar", c: "#38BDF8" },
       ],
     },
   ];
-  let idx = Number(localStorage.getItem("awdesk-hotbar-row") || "0") || 0;
-  idx = ((idx % ROWS.length) + ROWS.length) % ROWS.length;
+
+  let idx = Number(localStorage.getItem("aitheros-hotbar-row") || "2");
+  if (!Number.isFinite(idx) || idx < 0 || idx >= ROWS.length) idx = 2;
+
+  let manualLockUntil = 0;
+  function setIdx(nextIdx, manual = false) {
+    if (manual) manualLockUntil = Date.now() + 25000;
+    idx = ((nextIdx % ROWS.length) + ROWS.length) % ROWS.length;
+    try { localStorage.setItem("aitheros-hotbar-row", String(idx)); } catch {}
+    render();
+  }
+
+  function stepLevelInCategory(delta) {
+    const curCat = ROWS[idx].cat;
+    const cat = CATEGORIES.find((c) => c.id === curCat);
+    if (!cat || cat.levels.length <= 1) { setIdx(idx + delta, true); return; }
+    const pos = cat.levels.indexOf(idx);
+    setIdx(cat.levels[(pos + delta + cat.levels.length) % cat.levels.length], true);
+  }
+
+  function stepCategory(delta) {
+    const curCat = ROWS[idx].cat;
+    const ci = CATEGORIES.findIndex((c) => c.id === curCat);
+    const nextCat = CATEGORIES[(ci + delta + CATEGORIES.length) % CATEGORIES.length];
+    setIdx(nextCat.levels[0], true);
+  }
+
+  // Progressive context-aware skill discovery: adapts SKL layer to active foreground app
+  let lastCtx = "";
+  async function syncContextSkills() {
+    if (Date.now() < manualLockUntil) return;
+    if (ROWS[idx].cat !== "skills") return;
+    try {
+      const wins = await api.listWindows?.();
+      const fg = Array.isArray(wins) ? wins.find((w) => w && w.active) : null;
+      const t = String(fg?.title || "").toLowerCase();
+      if (!t) return;
+      let ctx = "web";
+      if (/(youtube music|spotify|obs|blender|davinci|premiere|mediaforge|iris|discord|vlc|audacity)/.test(t)) ctx = "media";
+      else if (/(antigravity|visual studio|code|cursor|powershell|terminal|wsl|git|cmd|neovim|jetbrains|pycharm)/.test(t)) ctx = "code";
+      if (ctx !== lastCtx) {
+        lastCtx = ctx;
+        const targetIdx = ROWS.findIndex((r) => r.ctx === ctx);
+        if (targetIdx >= 0 && targetIdx !== idx) setIdx(targetIdx, false);
+      }
+    } catch {}
+  }
+  setInterval(syncContextSkills, 2500);
+  setTimeout(syncContextSkills, 1200);
 
   function render() {
     const row = ROWS[idx];
-    document.getElementById("rowLbl").textContent = row.label;
-    document.querySelectorAll(".dot").forEach((d, i) => d.classList.toggle("on", i === idx));
+    const lbl = document.getElementById("rowLbl");
+    lbl.textContent = row.label;
+    lbl.className = "pager-lbl " + row.cat;
+
+    const dots = document.getElementById("dots");
+    dots.innerHTML = "";
+    ROWS.forEach((r, i) => {
+      const d = document.createElement("span");
+      d.className = "dot " + r.cat + (i === idx ? " on" : "");
+      d.title = r.label;
+      d.addEventListener("click", () => setIdx(i));
+      dots.appendChild(d);
+    });
+
     const el = document.getElementById("slots");
     el.innerHTML = "";
     row.items.forEach((it) => {
       const b = document.createElement("button");
       b.className = "slot" + (it.hi ? " hi" : "");
+      b.style.setProperty("--slot-ic", it.c || "#38BDF8");
+      b.style.setProperty("--slot-rim", it.hi ? "#FACC15" : (it.c || "#22D3EE"));
       b.title = `${it.k} · ${it.lb}`;
-      b.innerHTML = `<span class="k">${it.k}</span><span class="ic">${it.ic}</span><span class="lb">${it.lb}</span>`;
+      b.innerHTML = `<span class="k">${it.k}</span><span class="ic">${SVG[it.ic] || SVG.sparkles}</span><span class="lb">${it.lb}</span>`;
       b.addEventListener("click", () => api.run?.(it.cmd));
       el.appendChild(b);
     });
   }
-  function step(delta) {
-    idx = (idx + delta + ROWS.length) % ROWS.length;
-    try { localStorage.setItem("awdesk-hotbar-row", String(idx)); } catch {}
-    render();
+
+  document.getElementById("prev")?.addEventListener("click", () => stepLevelInCategory(-1));
+  document.getElementById("next")?.addEventListener("click", () => stepLevelInCategory(1));
+  document.getElementById("rowLbl")?.addEventListener("click", () => stepCategory(1));
+  document.querySelectorAll("[data-qcmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-qcmd")));
+  });
+
+  let wheelLock = 0;
+  let horizMode = false;
+  let rightDown = false;
+  let rightUsed = false;
+
+  function renderAxisTag() {
+    const tag = document.getElementById("axisTag");
+    if (!tag) return;
+    tag.textContent = horizMode ? "↔" : "↕";
+    tag.className = "axis-tag" + (horizMode ? " horiz" : "");
   }
-  document.getElementById("prev").addEventListener("click", () => step(-1));
-  document.getElementById("next").addEventListener("click", () => step(1));
-  document.getElementById("hideBtn").addEventListener("click", () => api.run?.("shell.hotbar"));
-  document.getElementById("bar").addEventListener("wheel", (e) => {
-    if (Math.abs(e.deltaY) < 4) return;
+  function toggleAxis() { horizMode = !horizMode; renderAxisTag(); }
+  document.getElementById("axisTag")?.addEventListener("click", (e) => { e.stopPropagation(); toggleAxis(); });
+  renderAxisTag();
+
+  const barEl = document.getElementById("bar");
+  barEl.addEventListener("mousedown", (e) => {
+    if (e.button === 1) { e.preventDefault(); toggleAxis(); }
+    else if (e.button === 2) { rightDown = true; rightUsed = false; }
+    else if (e.button === 3) { e.preventDefault(); stepCategory(-1); }
+    else if (e.button === 4) { e.preventDefault(); stepCategory(1); }
+  });
+  window.addEventListener("mouseup", (e) => { if (e.button === 2) rightDown = false; });
+  barEl.addEventListener("auxclick", (e) => { if (e.button === 1 || e.button === 3 || e.button === 4) e.preventDefault(); });
+  barEl.addEventListener("contextmenu", (e) => { if (rightUsed) { e.preventDefault(); rightUsed = false; } });
+  barEl.addEventListener("wheel", (e) => {
+    const now = Date.now();
+    if (now - wheelLock < 110) return;
+    const ax = Math.abs(e.deltaX), ay = Math.abs(e.deltaY);
+    if (ax < 6 && ay < 6) return;
     e.preventDefault();
-    step(e.deltaY > 0 ? 1 : -1);
+    wheelLock = now;
+    if (rightDown) rightUsed = true;
+    if (ax > ay || e.shiftKey || horizMode || rightDown) stepCategory((ax > ay ? e.deltaX : e.deltaY) > 0 ? 1 : -1);
+    else setIdx(idx + (e.deltaY > 0 ? 1 : -1), true);
   }, { passive: false });
-  function applyPalette(p) {
-    if (!p || typeof p !== "object") return;
-    const r = document.documentElement.style;
-    for (const [k, v] of Object.entries(p)) {
-      if (v) r.setProperty("--" + k.replace(/_/g, "-"), String(v));
-    }
+
+  api.onHotbarLayer?.((name) => {
+    const n = String(name || "").toLowerCase();
+    if (n === "__cat_next") stepCategory(1);
+    else if (n === "__cat_prev") stepCategory(-1);
+    else if (n === "apps") setIdx(0, true);
+    else if (n === "skills") setIdx(2, true);
+    else if (n === "input") setIdx(5, true);
+    else if (n === "nav") setIdx(6, true);
+    else if (n === "spirits") setIdx(7, true);
+  });
+
+  function tickClock() {
+    const el = document.getElementById("barClock");
+    if (!el) return;
+    const d = new Date();
+    el.innerHTML = `${d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}<br>${d.toLocaleDateString("en-US")}`;
   }
-  api.getTheme?.().then(applyPalette).catch(() => {});
-  api.onTheme?.(applyPalette);
+  tickClock();
+  setInterval(tickClock, 15000);
   render();
 })();
 </script>
