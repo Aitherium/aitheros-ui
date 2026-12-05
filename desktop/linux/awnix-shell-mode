@@ -789,20 +789,25 @@ def _chromium_has_awconnect() -> bool:
 
 
 def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
-    cmd = ["chromium-browser"]
+    cmd = ["chromium-browser", "--ozone-platform=wayland"]
     if AWCONNECT_EXT_DIR.joinpath("manifest.json").is_file():
         cmd.append(f"--load-extension={AWCONNECT_EXT_DIR}")
-        # Always host awconnect in its own persistent profile (~/.config/chromium-awconnect)
-        # so its 90-day awsh/awdk pairing tokens persist across reboots and never collide
-        # with or get blocked by the main Chromium session!
-        if for_awconnect:
-            AWCONNECT_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            cmd.extend([
-                f"--user-data-dir={AWCONNECT_PROFILE_DIR}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--force-dark-mode",
-            ])
+    if for_awconnect:
+        AWCONNECT_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        # Clear stale SingletonLock if no chromium-awconnect process is alive
+        try:
+            ps_out = subprocess.check_output(["ps", "-eo", "args"], text=True, stderr=subprocess.DEVNULL)
+            if "chromium-awconnect" not in ps_out:
+                for lk in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                    (AWCONNECT_PROFILE_DIR / lk).unlink(missing_ok=True)
+        except Exception:
+            pass
+        cmd.extend([
+            f"--user-data-dir={AWCONNECT_PROFILE_DIR}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--force-dark-mode",
+        ])
     return cmd
 
 
