@@ -3147,14 +3147,16 @@ def _run_topbar_pulldown(kind: str) -> int:
     PULLDOWN_KIND_FILE.write_text(kind)
 
     margin_right_map = {
-        "power": 14,
-        "audio": 120,
-        "agent": 235,
-        "posture": 270,
+        "theme": 22,
+        "power": 56,
+        "agent": 165,
+        "posture": 200,
+        "audio": 240,
     }
     width_map = {
         "power": 300,
         "audio": 320,
+        "theme": 260,
         "agent": 340,
         "posture": 340,
     }
@@ -3424,6 +3426,44 @@ def _run_topbar_pulldown(kind: str) -> int:
             arow.append(b2)
             card.append(arow)
 
+        elif kind == "theme":
+            cur_theme = "aither-dark"
+            try:
+                cur_theme = subprocess.check_output(["awnix-theme", "current"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip() or cur_theme
+            except Exception:
+                pass
+            themes: List[Tuple[str, str]] = []
+            try:
+                out = subprocess.check_output(["awnix-theme", "list"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                for ln in out.splitlines():
+                    s = ln.lstrip("* ").strip()
+                    if not s:
+                        continue
+                    parts = s.split(None, 1)
+                    tid = parts[0]
+                    tlabel = parts[1].strip() if len(parts) > 1 else tid
+                    themes.append((tid, tlabel))
+            except Exception:
+                themes = [
+                    ("aither-dark", "Aither Dark"),
+                    ("catppuccin-mocha", "Catppuccin Mocha"),
+                    ("gruvbox", "Gruvbox Dark"),
+                    ("tokyo-night", "Tokyo Night"),
+                ]
+            _hdr("Desktop Theme", f"<span foreground='#38BDF8' size='small'>{GLib.markup_escape_text(cur_theme)}</span>")
+            for tid, tlabel in themes:
+                is_act = (tid == cur_theme)
+                tb = Gtk.Button(label=("● " if is_act else "○ ") + tlabel)
+                tb.add_css_class("primary-pill" if is_act else "user-action-btn")
+                def _apply_t(_b, _tid=tid):
+                    subprocess.Popen(
+                        ["sh", "-c", f"awnix-theme set {_tid} >/dev/null 2>&1 || awnix-theme apply {_tid} >/dev/null 2>&1"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    a.quit()
+                tb.connect("clicked", _apply_t)
+                card.append(tb)
+
         elif kind == "posture":
             cur_posture = "dual-spirit"
             try:
@@ -3507,7 +3547,7 @@ def main(argv: List[str]) -> int:
         return _run_user_hub_popup()
     if cmd.startswith("--pulldown="):
         return _run_topbar_pulldown(cmd.split("=", 1)[1])
-    if cmd in ("pulldown", "power", "audio", "agent", "posture"):
+    if cmd in ("pulldown", "power", "audio", "agent", "posture", "theme"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
         if _pid_alive(PULLDOWN_PID_FILE):
