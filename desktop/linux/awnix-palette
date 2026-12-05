@@ -1428,14 +1428,21 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         card.set_size_request(540, 480)
         card.set_hexpand(True)
 
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        top.add_css_class("obsidian-top")
+        top_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top_wrap.add_css_class("obsidian-top")
+
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         chip = Gtk.Label(label=PREFIX_LABELS["all"])
         chip.add_css_class("obsidian-chip")
         entry = Gtk.Entry()
         entry.add_css_class("obsidian-entry")
         entry.set_hexpand(True)
-        entry.set_placeholder_text("Search Files, Terminal (bash/pwsh), apps, keys — > cmd · ? ask · @ spirit")
+        entry.set_size_request(380, 36)
+        entry.set_placeholder_text("Search apps, files, commands — > cmd · ? ask · @ spirit")
+        search_row.append(chip)
+        search_row.append(entry)
+
+        nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         radial_btn = Gtk.Button(label="Radial (Tab)")
         radial_btn.add_css_class("obsidian-mode-btn")
         rolodex_nav_btn = Gtk.Button(label="◈ Rolodex")
@@ -1447,14 +1454,15 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         notes_nav_btn.add_css_class("obsidian-mode-btn")
         voice_nav_btn = Gtk.Button(label="Voice")
         voice_nav_btn.add_css_class("obsidian-mode-btn")
-        top.append(chip)
-        top.append(entry)
-        top.append(rolodex_nav_btn)
-        top.append(clip_nav_btn)
-        top.append(notes_nav_btn)
-        top.append(voice_nav_btn)
-        top.append(radial_btn)
-        card.append(top)
+        nav_row.append(rolodex_nav_btn)
+        nav_row.append(clip_nav_btn)
+        nav_row.append(notes_nav_btn)
+        nav_row.append(voice_nav_btn)
+        nav_row.append(radial_btn)
+
+        top_wrap.append(search_row)
+        top_wrap.append(nav_row)
+        card.append(top_wrap)
 
         def _internal_mode_for_cmd(cmd: str) -> Optional[str]:
             s = (cmd or "").strip()
@@ -3152,6 +3160,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search") -> int:
         win.set_child(outer)
         win.present()
         switch_page(initial_page)
+        if initial_page == "search":
+            entry.grab_focus()
+            GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
+            GLib.timeout_add(80, lambda: (entry.grab_focus(), False)[1])
 
     app.connect("activate", on_activate)
     try:
