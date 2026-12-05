@@ -318,11 +318,15 @@ def _post_ambient_telemetry(
         return None
 
 
-def _verify_speaker_biometrics(pcm_frames: List[bytes]) -> Tuple[bool, str]:
+def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = False) -> Tuple[bool, str]:
     """Verify live owner voice (rejecting phone-speaker playback / fake TTS) before executing spoken replies."""
     raw = b"".join(pcm_frames)
     if len(raw) < SAMPLE_RATE // 2:
         return True, "short_pass"
+    # During an active card Q&A window right after Aither just asked the owner a question,
+    # never drop the owner's reply on laptop MEMS mic spectral roll-off (REJECT_PHONE_PLAYBACK).
+    if active_convo and not _is_media_playing_local():
+        return True, "active_convo_pass"
     # Local fast anti-spoof pre-check using numpy if installed (catches phone-speaker bass roll-off offline)
     try:
         import numpy as np
@@ -348,10 +352,11 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes]) -> Tuple[bool, str]:
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(raw)
+        media_now = _is_media_playing_local()
         body = json.dumps({
             "audio_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
             "sample_rate": SAMPLE_RATE,
-            "media_playing": _is_media_playing_local(),
+            "media_playing": media_now,
             "device_label": NODE_ID,
             "mark_home_on_pass": True,
         }).encode("utf-8")
@@ -369,7 +374,13 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes]) -> Tuple[bool, str]:
         with urllib.request.urlopen(req, timeout=3.5) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
         if isinstance(d, dict) and "allow_listen" in d:
-            return bool(d["allow_listen"]), str(d.get("verdict") or "ok")
+            verdict = str(d.get("verdict") or "ok")
+            allow = bool(d["allow_listen"])
+            # Framework 16 MEMS mic has natural <260Hz bass roll-off that trips REJECT_PHONE_PLAYBACK
+            # even when no media is playing; never silently drop the owner's live voice when idle.
+            if not allow and verdict == "REJECT_PHONE_PLAYBACK" and not media_now:
+                return True, "mems_mic_pass_no_media"
+            return allow, verdict
     except Exception:
         pass
     return True, "offline_fallback"
@@ -1490,7 +1501,7 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
                 pass
 
 
-def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
+def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) -> Optional[str]:
     if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
         time.sleep(0.5)
         return None
@@ -1543,7 +1554,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0) -> Optional[str]:
                 if silent_frames >= 42 or len(speech_frames) >= 350:
                     break
         if speaking and len(speech_frames) >= 18:
-            ok_bio, verdict = _verify_speaker_biometrics(speech_frames)
+            ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo)
             if not ok_bio:
                 print(f"[awnix-fairy-voice] ignored utterance (biometric/anti-spoof={verdict})", flush=True)
                 return None
@@ -1872,7 +1883,7 @@ def main(argv: List[str]) -> int:
             top = sorted(cards, key=lambda c: float(c.get("created_at") or 0.0), reverse=True)[0]
             active_card_id = str(top.get("id") or "")
         cid = str(top.get("id") or "")
-        txt = _listen_one_utterance(max_wait_s=10.0)
+        txt = _listen_one_utterance(max_wait_s=10.0, active_convo=(time.monotonic() < convo_until))
         if not txt:
             continue
         print(f"[awnix-fairy-voice] heard: {txt!r}", flush=True)
