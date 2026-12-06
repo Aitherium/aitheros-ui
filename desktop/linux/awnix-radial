@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""awnix-radial — Borderless Multi-Ring, Tiered Radial Constellation with Orbiting Spirit Fairies.
+"""awnix-radial — Cursor-Centered 6-Wedge Radial Menu (1:1 parity with Windows awdesk).
 
 Replaces giant vertical taskbar/tray menus with a fluid, transparent GTK4 Layer-Shell
-radial constellation rendered in Cairo + PangoCairo:
-  - Center Orb: Aither Prime core (live GPU/CPU/Shell HUD; click to toggle Encasing Shell <-> Desktop)
+cursor-centered radial menu rendered in Cairo + PangoCairo:
+  - Cursor-Centered Origin: spawns directly at the active Hyprland cursor position (clamped
+    safely inside the monitor bounds so wedges never clip off-screen)
+  - Center Orb: Aither Prime core (live GPU/Shell HUD; click to toggle Encasing Shell <-> Desktop)
   - Inner Orbital Ring: 8 animated Spirit Fairies (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera)
     orbiting smoothly at 60 FPS with stardust trails; hover to inspect, click to summon
-  - Tier 1 Ring (6 sculpted arc petals): Snip · Voice · Apps · Shell · Spirits · System
+  - 6 Primary Wedges (1:1 parity with Windows awdesk):
+      1. Ask Aither · 2. Apps · 3. Files · 4. Media · 5. Decisions · 6. Settings
   - Tier 2 Outer Bloom Ring: Contextual concentric sub-petals smoothly bloom around the active
-    Tier 1 sector on hover, scroll, or number key (1-6)
+    wedge on hover, scroll, or number key (1-6)
   - Zero square window chrome, zero titlebar — pure floating Aitherium Obsidian radial geometry
   - Start typing any letter to seamlessly jump into instant command search (awnix-palette)
 
 Usage:
-  awnix-radial [--tier snip|voice|apps|shell|spirits|system] [--self-test]
+  awnix-radial [--tier ask-aither|apps|files|media|decisions|settings] [--self-test]
 """
 
 from __future__ import annotations
@@ -43,100 +46,103 @@ SPIRIT_FAIRIES: List[Dict[str, Any]] = [
 ]
 
 
-# Tier-1 sectors (collapsed from 30+ menu items into 6 crisp radial realms)
-# Each sector blooms its own concentric Tier-2 sub-petals!
+# 6 Primary Wedges (1:1 parity with Windows awdesk: Ask Aither, Apps, Files, Media, Decisions, Settings)
+# Each wedge blooms its own concentric Tier-2 sub-petals!
 RADIAL_TIERS: List[Dict[str, Any]] = [
     {
-        "id": "snip",
-        "label": "Snip",
-        "sub": "Capture & Rec",
-        "icon": "✂",
+        "id": "ask-aither",
+        "label": "Ask Aither",
+        "sub": "Voice & Chat",
+        "icon": "✦",
         "color": (0.00, 0.90, 1.00),
-        "default_cmd": "awnix-screenshot region",
+        "default_cmd": "awnix-mission-control",
         "children": [
-            {"id": "snip-region", "label": "Freeze Snip", "hint": "Super+Shift+S", "icon": "✂", "cmd": "awnix-screenshot region"},
-            {"id": "snip-record", "label": "Record Screen", "hint": "Super+Shift+R", "icon": "●", "cmd": "awnix-record"},
-            {"id": "snip-full", "label": "Full Screen", "hint": "Super+Ctrl+S", "icon": "▣", "cmd": "awnix-screenshot full"},
-            {"id": "snip-edit", "label": "Annotate", "hint": "Super+Alt+S", "icon": "✎", "cmd": "awnix-screenshot edit"},
-            {"id": "snip-ocr", "label": "OCR Text", "hint": "Copy Text", "icon": "T", "cmd": "awnix-screenshot text"},
-            {"id": "snip-vision", "label": "Ask Vision", "hint": "Bonsai 2.5", "icon": "✦", "cmd": "awnix-screenshot vision"},
-        ],
-    },
-    {
-        "id": "voice",
-        "label": "Voice",
-        "sub": "Chatterbox",
-        "icon": "◉",
-        "color": (0.55, 0.36, 0.96),
-        "default_cmd": "awnix-voice toggle",
-        "children": [
-            {"id": "voice-talk", "label": "Talk Now", "hint": "Alt+V", "icon": "◉", "cmd": "awnix-voice toggle"},
-            {"id": "voice-studio", "label": "Voice Studio", "hint": "Super+Alt+V", "icon": "♪", "cmd": "awnix-palette --voice"},
-            {"id": "voice-pick", "label": "Pick Spirit", "hint": "Switch Voice", "icon": "◈", "cmd": "awnix-voice pick-voice"},
-            {"id": "voice-mute", "label": "Mute Audio", "hint": "Toggle Mute", "icon": "⊘", "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+            {"id": "ask-room", "label": "Voice Room", "hint": "Command :9446", "icon": "◉", "cmd": "awnix-mission-control"},
+            {"id": "ask-chat", "label": "AitherChat", "hint": "Direct DMs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/chat"},
+            {"id": "ask-talk", "label": "Talk Now", "hint": "Alt+V", "icon": "♪", "cmd": "awnix-voice toggle"},
+            {"id": "ask-search", "label": "Quick Search", "hint": "Palette", "icon": "⌘", "cmd": "awnix-palette"},
+            {"id": "ask-brain", "label": "6-Pillars", "hint": "Cognitive HUD", "icon": "◈", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
+            {"id": "ask-vision", "label": "Ask Vision", "hint": "Screen Snip", "icon": "✂", "cmd": "awnix-screenshot vision"},
         ],
     },
     {
         "id": "apps",
         "label": "Apps",
-        "sub": "Rolodex & Create",
+        "sub": "Rolodex & Draw",
         "icon": "❖",
         "color": (0.22, 0.74, 0.97),
         "default_cmd": "awnix-palette --rolodex",
         "children": [
-            {"id": "app-rolodex", "label": "Rolodex", "hint": "Synced App Deck", "icon": "◈", "cmd": "awnix-palette --rolodex"},
-            {"id": "app-darkmatters", "label": "Dark Matters", "hint": "RPG & 3D World", "icon": "✧", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"},
-            {"id": "app-media", "label": "Iris Studio", "hint": "Media :8786", "icon": "◆", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
+            {"id": "app-rolodex", "label": "Rolodex", "hint": "Synced Deck", "icon": "◈", "cmd": "awnix-palette --rolodex"},
+            {"id": "app-kids-draw", "label": "Kids Draw", "hint": "Stylus Magic", "icon": "✎", "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"id": "app-darkmatters", "label": "Dark Matters", "hint": "RPG & 3D", "icon": "✧", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"},
             {"id": "app-one", "label": "AitherOne", "hint": "Office Suite", "icon": "▤", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/one?embed=1&host=os'"},
-            {"id": "app-art", "label": "ArtCraft", "hint": "2D/3D Studio", "icon": "✦", "cmd": "artcraft"},
             {"id": "app-gobbo", "label": "GobboNet", "hint": "World Hub", "icon": "◎", "cmd": "~/.local/bin/awnix-gobbonet"},
-            {"id": "app-fusion", "label": "Fusion", "hint": "Router Tiers", "icon": "⚡", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/settings/fusion"},
             {"id": "app-os", "label": "Living OS", "hint": "aitherium.com", "icon": "⌘", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/"},
         ],
     },
     {
-        "id": "shell",
-        "label": "Shell",
-        "sub": "Frame & Stage",
-        "icon": "◫",
+        "id": "files",
+        "label": "Files",
+        "sub": "Strata & Vault",
+        "icon": "▤",
         "color": (0.29, 0.87, 0.50),
-        "default_cmd": "awnix-shell-mode toggle",
+        "default_cmd": "awnix-strata-files",
         "children": [
-            {"id": "shell-toggle", "label": "Shell ⇄ Desk", "hint": "Super+Shift+A", "icon": "◫", "cmd": "awnix-shell-mode toggle"},
-            {"id": "shell-copilot", "label": "Copilot Rail", "hint": "Super+Shift+C", "icon": "◨", "cmd": "awnix-shell-mode copilot"},
-            {"id": "shell-stage", "label": "Stage View", "hint": "Super+O", "icon": "⊞", "cmd": "awnix-stage"},
-            {"id": "shell-clip", "label": "Clipboard", "hint": "Super+V", "icon": "⎘", "cmd": "awnix-palette --clipboard"},
-            {"id": "shell-notes", "label": "Notes", "hint": "Super+Shift+N", "icon": "✎", "cmd": "awnix-palette --notes"},
-            {"id": "shell-snap-l", "label": "Snap Left", "hint": "Super+Alt+←", "icon": "◧", "cmd": "awnix-stage --snap left"},
-            {"id": "shell-snap-r", "label": "Snap Right", "hint": "Super+Alt+→", "icon": "◨", "cmd": "awnix-stage --snap right"},
+            {"id": "files-strata", "label": "Strata Files", "hint": "Cloud + Local", "icon": "▤", "cmd": "awnix-strata-files"},
+            {"id": "files-home", "label": "Home Folder", "hint": "File Manager", "icon": "▣", "cmd": "xdg-open ~"},
+            {"id": "files-dl", "label": "Downloads", "hint": "~/Downloads", "icon": "↓", "cmd": "xdg-open ~/Downloads"},
+            {"id": "files-notes", "label": "Notes", "hint": "Super+Shift+N", "icon": "✎", "cmd": "awnix-palette --notes"},
+            {"id": "files-clip", "label": "Clipboard", "hint": "Super+V", "icon": "⎘", "cmd": "awnix-palette --clipboard"},
+            {"id": "files-snip", "label": "Freeze Snip", "hint": "Super+Shift+S", "icon": "✂", "cmd": "awnix-screenshot region"},
         ],
     },
     {
-        "id": "spirits",
-        "label": "Spirits",
-        "sub": "8-Spirit Fleet",
-        "icon": "✦",
+        "id": "media",
+        "label": "Media",
+        "sub": "Iris & Capture",
+        "icon": "◆",
+        "color": (0.93, 0.29, 0.60),
+        "default_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
+        "children": [
+            {"id": "media-iris", "label": "Iris Studio", "hint": "Media :8786", "icon": "◆", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
+            {"id": "media-draw", "label": "Bring to Life", "hint": "Kids Draw", "icon": "✦", "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"id": "media-record", "label": "Record Screen", "hint": "Super+Shift+R", "icon": "●", "cmd": "awnix-record"},
+            {"id": "media-snip", "label": "Annotate Snip", "hint": "Super+Alt+S", "icon": "✎", "cmd": "awnix-screenshot edit"},
+            {"id": "media-voice", "label": "Voice Studio", "hint": "Chatterbox", "icon": "♪", "cmd": "awnix-palette --voice"},
+            {"id": "media-mute", "label": "Mute Audio", "hint": "Toggle Sink", "icon": "⊘", "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+        ],
+    },
+    {
+        "id": "decisions",
+        "label": "Decisions",
+        "sub": "Cards & Ops",
+        "icon": "✓",
         "color": (0.98, 0.80, 0.08),
-        "default_cmd": "awnix-shell-mode spirits",
+        "default_cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions",
         "children": [
-            {"id": f"sp-{s['id']}", "label": s["name"], "hint": s["role"], "icon": "✦", "cmd": s["cmd"], "color": s["color"]}
-            for s in SPIRIT_FAIRIES[:6]
+            {"id": "dec-center", "label": "Decision Cards", "hint": "Pending Queue", "icon": "✓", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+            {"id": "dec-aeon", "label": "Aeon Ops", "hint": "Sessions & Wakes", "icon": "⌘", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/aeon"},
+            {"id": "dec-exp", "label": "Expeditions", "hint": "Mission Runs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/expeditions"},
+            {"id": "dec-cal", "label": "Calendar", "hint": "Schedule", "icon": "▦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
+            {"id": "dec-pulse", "label": "Fleet Pulse", "hint": "pulse.aitherium", "icon": "♥", "cmd": "~/.local/bin/awnix-open-app https://pulse.aitherium.com/"},
+            {"id": "dec-tasks", "label": "Processes", "hint": "Live Tasks", "icon": "⚙", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks"},
         ],
     },
     {
-        "id": "system",
-        "label": "System",
-        "sub": "Linux & Fleet",
+        "id": "settings",
+        "label": "Settings",
+        "sub": "System & Shell",
         "icon": "⚙",
         "color": (0.96, 0.62, 0.04),
-        "default_cmd": "awnix-shell-mode system",
+        "default_cmd": "awnix-settings",
         "children": [
-            {"id": "sys-hud", "label": "System HUD", "hint": "Linux + GPU", "icon": "▦", "cmd": "awnix-shell-mode system"},
-            {"id": "sys-pulse", "label": "Fleet Pulse", "hint": "pulse.aitherium", "icon": "♥", "cmd": "~/.local/bin/awnix-open-app https://pulse.aitherium.com/"},
-            {"id": "sys-posture", "label": "GPU Posture", "hint": "Switch Model", "icon": "⚡", "cmd": "awnix-posture pick"},
-            {"id": "sys-display", "label": "Display", "hint": "Scale / Hz", "icon": "▣", "cmd": "awnix-display"},
-            {"id": "sys-settings", "label": "Settings", "hint": ":9443", "icon": "⚙", "cmd": "awnix-settings"},
-            {"id": "sys-lock", "label": "Lock Screen", "hint": "Super+L", "icon": "⚿", "cmd": "awnix-lock"},
+            {"id": "set-main", "label": "Aither Settings", "hint": ":9443", "icon": "⚙", "cmd": "awnix-settings"},
+            {"id": "set-display", "label": "Display", "hint": "Scale / Hz", "icon": "▣", "cmd": "awnix-display"},
+            {"id": "set-posture", "label": "GPU Posture", "hint": "Switch Model", "icon": "⚡", "cmd": "awnix-posture pick"},
+            {"id": "set-shell", "label": "Shell ⇄ Desk", "hint": "Super+Shift+A", "icon": "◫", "cmd": "awnix-shell-mode toggle"},
+            {"id": "set-hud", "label": "System HUD", "hint": "Linux + GPU", "icon": "▦", "cmd": "awnix-shell-mode system"},
+            {"id": "set-lock", "label": "Lock Screen", "hint": "Super+L", "icon": "⚿", "cmd": "awnix-lock"},
         ],
     },
 ]
@@ -205,6 +211,60 @@ def _angle_diff(a: float, b: float) -> float:
     return d
 
 
+def _read_cursor_local_pos() -> Optional[Tuple[float, float]]:
+    """Query Hyprland cursor position relative to the focused monitor (logical coords)."""
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        raw_c = subprocess.check_output(
+            ["hyprctl", "cursorpos", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+        )
+        c = json.loads(raw_c)
+        gx, gy = float(c["x"]), float(c["y"])
+    except Exception:
+        return None
+    try:
+        raw_m = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+        )
+        mons = json.loads(raw_m)
+        if isinstance(mons, list):
+            for m in mons:
+                if m.get("focused"):
+                    mx = float(m.get("x", 0))
+                    my = float(m.get("y", 0))
+                    return (gx - mx, gy - my)
+            for m in mons:
+                mx = float(m.get("x", 0))
+                my = float(m.get("y", 0))
+                scale = max(0.5, float(m.get("scale", 1.0)))
+                mw = float(m.get("width", 1920)) / scale
+                mh = float(m.get("height", 1080)) / scale
+                if mx <= gx <= mx + mw and my <= gy <= my + mh:
+                    return (gx - mx, gy - my)
+    except Exception:
+        pass
+    return (gx, gy)
+
+
+def _clamp_center(
+    pos: Optional[Tuple[float, float]], width: float, height: float, margin: float
+) -> Tuple[float, float]:
+    """Clamp cursor-centered origin safely inside the monitor viewport."""
+    if pos is None:
+        return (width / 2.0, height / 2.0)
+    cx, cy = pos
+    if width <= 2.0 * margin:
+        cx = width / 2.0
+    else:
+        cx = max(margin, min(width - margin, cx))
+    if height <= 2.0 * margin:
+        cy = height / 2.0
+    else:
+        cy = max(margin, min(height - margin, cy))
+    return (cx, cy)
+
+
 def _run_radial(initial_tier: Optional[str] = None) -> int:
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -242,11 +302,13 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
     pid_file.write_text(str(os.getpid()))
 
     telemetry = _read_quick_telemetry()
+    cursor_origin = _read_cursor_local_pos()
 
     init_idx = -1
     if initial_tier:
+        norm_t = initial_tier.strip().lower().replace("_", "-")
         for i, t in enumerate(RADIAL_TIERS):
-            if t["id"] == initial_tier:
+            if t["id"] == norm_t or t["label"].lower().replace(" ", "-") == norm_t:
                 init_idx = i
                 break
 
@@ -261,6 +323,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
         "open_anim": 0.0,
         "mx": -1.0,
         "my": -1.0,
+        "cursor_origin": cursor_origin,
         "fairy_pos": [],  # list of (idx, x, y, r)
         "child_arcs": [],  # list of (child_idx, a0, a1, r_in, r_out, cmd, label, hint)
     }
@@ -272,6 +335,10 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
     R_T1_OUT = 192.0
     R_T2_IN = 204.0
     R_T2_OUT = 286.0
+    CLAMP_MARGIN = R_T1_OUT + 28.0
+
+    def _get_center(width: float, height: float) -> Tuple[float, float]:
+        return _clamp_center(state["cursor_origin"], width, height, CLAMP_MARGIN)
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.radial.p{os.getpid()}",
@@ -351,8 +418,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
             cr.paint()
             cr.set_operator(cairo.OPERATOR_OVER)
 
-            cx = width / 2.0
-            cy = height / 2.0
+            cx, cy = _get_center(float(width), float(height))
             now = time.monotonic() - state["t0"]
             oa = state["open_anim"]
             s_open = 0.86 + 0.14 * oa
@@ -649,7 +715,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
         def _hit_test(x: float, y: float) -> None:
             w = float(max(1, area.get_width()))
             h = float(max(1, area.get_height()))
-            cx, cy = w / 2.0, h / 2.0
+            cx, cy = _get_center(w, h)
             dx, dy = x - cx, y - cy
             dist = math.hypot(dx, dy)
             ang = math.atan2(dy, dx)
@@ -847,15 +913,24 @@ def _self_test() -> int:
 
     assert len(SPIRIT_FAIRIES) == 8
     assert len(RADIAL_TIERS) == 6
+    expected_labels = ["Ask Aither", "Apps", "Files", "Media", "Decisions", "Settings"]
+    actual_labels = [t["label"] for t in RADIAL_TIERS]
+    assert actual_labels == expected_labels, f"wedge mismatch: {actual_labels} != {expected_labels}"
     for t in RADIAL_TIERS:
         assert len(t["children"]) >= 4, f"tier {t['id']} needs >=4 sub-petals"
+    # Verify cursor-centered clamping stays inside viewport
+    assert _clamp_center((50.0, 50.0), 1920.0, 1080.0, 220.0) == (220.0, 220.0)
+    assert _clamp_center((900.0, 500.0), 1920.0, 1080.0, 220.0) == (900.0, 500.0)
+    assert _clamp_center((1900.0, 1070.0), 1920.0, 1080.0, 220.0) == (1700.0, 860.0)
+    assert _clamp_center(None, 1920.0, 1080.0, 220.0) == (960.0, 540.0)
     # Verify headless Cairo draw of arcs + fairies succeeds cleanly
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 640, 640)
     cr = cairo.Context(surf)
     cr.arc(320, 320, 62, 0, math.tau)
     cr.fill()
     assert Gtk4LayerShell is not None
-    print("awnix-radial --self-test: PASS (8 fairies, 6 tiers, 34 sub-petals, Gtk4LayerShell + Cairo verified)")
+    total_sub = sum(len(t["children"]) for t in RADIAL_TIERS)
+    print(f"awnix-radial --self-test: PASS (6 cursor-centered wedges: {', '.join(actual_labels)}; 8 fairies; {total_sub} sub-petals; Gtk4LayerShell + Cairo verified)")
     return 0
 
 

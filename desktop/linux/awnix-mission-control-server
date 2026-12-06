@@ -29,6 +29,7 @@ import queue
 import re
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ import urllib.request
 import uuid
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Import real voice_room router & 3-node A2A mesh module if installed on host
 VR_LIB = str(Path.home() / ".local/lib/awnix-voice-room")
@@ -2364,7 +2365,12 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   .btn:hover { border-color:var(--cyan); color:var(--cyan); }
   .btn.pri { background:rgba(0,229,255,.14); border-color:rgba(0,229,255,.5); color:var(--cyan); }
   .btn.warn { background:rgba(245,158,11,.12); border-color:rgba(245,158,11,.45); color:var(--amber); }
-  .wrap { max-width:920px; width:100%; margin:0 auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
+  .wrap { max-width:920px; width:100%; margin:0 auto; padding:18px; display:flex; flex-direction:column; gap:14px; }
+  .sec-bar { display:flex; align-items:center; justify-content:space-between; font-size:11px; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; color:var(--muted); margin-bottom:2px; }
+  .sec-stack { display:flex; flex-direction:column; gap:12px; }
+  .sess-box { background:var(--panel); border:1px solid var(--line); border-radius:11px; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
+  .sess-empty { font-size:12px; color:var(--muted); opacity:.8; }
+  .sess-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; padding:6px 9px; border-radius:8px; background:#0B0E17; border:1px solid var(--line); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
   .card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
   .pill { padding:2px 7px; border-radius:6px; border:1px solid var(--line); background:#0B0E17; }
@@ -2391,7 +2397,16 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
       <button class="btn" onclick="loadCards()">↻ Refresh</button>
     </div>
   </div>
-  <div id="list" class="wrap"><div class="empty">Loading open decisions from local + cloud…</div></div>
+  <div class="wrap">
+    <section id="pending-decisions-section" class="sec-stack" aria-label="Pending Decision Cards">
+      <div class="sec-bar mono"><span>Pending Decision Cards</span><span id="pending-sub">prioritized above running sessions</span></div>
+      <div id="list" class="sec-stack"><div class="empty">Loading open decisions from local + cloud…</div></div>
+    </section>
+    <section id="running-sessions-section" class="sess-box" aria-label="Running Sessions">
+      <div class="sec-bar mono"><span>Running Sessions</span><span id="sess-cnt">0 active</span></div>
+      <div id="sessions-list" class="sess-empty mono">No active running sessions.</div>
+    </section>
+  </div>
   <div id="toast" class="toast"></div>
 <script>
 let cards = [];
@@ -2521,9 +2536,36 @@ async function toggleLayout() {
     toast("Layout switch failed: " + e);
   }
 }
+async function loadSessions() {
+  const el = document.getElementById("sessions-list");
+  const cnt = document.getElementById("sess-cnt");
+  if (!el) return;
+  try {
+    const d = await fetch("/api/aeon/state").then(r => r.json());
+    const sess = Array.isArray(d.sessions) ? d.sessions : [];
+    if (cnt) cnt.textContent = `${sess.length} active`;
+    if (!sess.length) {
+      el.className = "sess-empty mono";
+      el.textContent = "No active running sessions.";
+      return;
+    }
+    el.className = "sec-stack";
+    el.innerHTML = "";
+    sess.forEach(s => {
+      const row = document.createElement("div");
+      row.className = "sess-row mono";
+      const sid = s.session_id || s.id || s.name || "session";
+      const st = s.status || s.state || "running";
+      row.innerHTML = `<span>${String(sid).replace(/</g,"&lt;")}</span><span class="pill">${String(st).replace(/</g,"&lt;")}</span>`;
+      el.appendChild(row);
+    });
+  } catch (_) {}
+}
 loadCards();
+loadSessions();
 syncLayoutBtn();
 setInterval(loadCards, 15000);
+setInterval(loadSessions, 15000);
 setInterval(syncLayoutBtn, 15000);
 </script>
 </body>
@@ -3437,6 +3479,7 @@ def _aeon_get_state() -> Dict[str, Any]:
         },
         "sessions": sessions[:20],
         "wakes_text": wakes_txt[:2400],
+        "decisions": decisions[:20],
         "open_decisions": len(decisions),
         "ts": time.strftime("%I:%M:%S %p"),
     }
@@ -3614,8 +3657,12 @@ AEON_OPS_HTML = r"""<!DOCTYPE html>
       <div class="kpi"><div class="ctitle">Active Sessions</div><div class="kval mono" id="k-sess">0</div></div>
       <div class="kpi"><div class="ctitle">Open Decisions</div><div class="kval mono" id="k-dec">0</div></div>
     </div>
-    <div class="card">
-      <div class="ctitle"><span>Live Harness Sessions (awsh)</span><span class="mono" id="ts-lbl"></span></div>
+    <div class="card" id="aeon-decisions-card" style="grid-column:1 / -1">
+      <div class="ctitle"><span>Pending Decision Cards</span><span class="mono" id="dec-sub">0 open</span></div>
+      <div id="aeon-dec-list" style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--muted)">Loading pending decisions…</div>
+    </div>
+    <div class="card" id="aeon-sessions-card">
+      <div class="ctitle"><span>Running Sessions (awsh)</span><span class="mono" id="ts-lbl"></span></div>
       <div class="spawns">
         <button class="btn" onclick="spawn('aither')">+ awsh Aither</button>
         <button class="btn" onclick="spawn('demiurge')">+ awsh Demiurge</button>
@@ -3640,6 +3687,39 @@ async function loadAeon(){
   document.getElementById("k-sess").textContent = String((d.sessions||[]).length);
   document.getElementById("k-dec").textContent = String(d.open_decisions || 0);
   document.getElementById("ts-lbl").textContent = d.ts || "";
+  const decs = Array.isArray(d.decisions) ? d.decisions : [];
+  const decSub = document.getElementById("dec-sub");
+  if (decSub) decSub.textContent = `${decs.length} open`;
+  const decEl = document.getElementById("aeon-dec-list");
+  if (decEl) {
+    if (!decs.length) {
+      decEl.textContent = "All clear — zero pending decision cards.";
+    } else {
+      decEl.innerHTML = "";
+      decs.forEach(c => {
+        const row = document.createElement("div");
+        row.style.cssText = "background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:8px";
+        const title = document.createElement("div");
+        title.style.cssText = "font-weight:600;color:#F8FAFC;font-size:13px";
+        title.textContent = c.human_summary || c.title || c.summary || "Decision waiting";
+        row.appendChild(title);
+        const opts = document.createElement("div");
+        opts.style.cssText = "display:flex;flex-wrap:wrap;gap:6px";
+        (c.options || []).forEach(o => {
+          const b = document.createElement("button");
+          b.className = "btn";
+          b.textContent = o.label || o.key || "Select";
+          b.onclick = async () => {
+            await fetch("/api/decisions/answer", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({id: c.id, choice: o.key})});
+            loadAeon();
+          };
+          opts.appendChild(b);
+        });
+        row.appendChild(opts);
+        decEl.appendChild(row);
+      });
+    }
+  }
   document.getElementById("sess-pre").textContent = (d.sessions||[]).length ? JSON.stringify(d.sessions, null, 2) : "No active harness sessions. Use the buttons above to spawn one.";
   document.getElementById("wakes-pre").textContent = d.wakes_text || "No wakes.";
 }
@@ -3648,6 +3728,885 @@ async function spawn(agent){
 }
 loadAeon();
 setInterval(loadAeon, 12000);
+</script>
+</body>
+</html>
+"""
+
+
+_KIDS_DRAW_DIR = Path.home() / ".local/share/awnix-kids-draw"
+_KIDS_DRAW_STYLES: Dict[str, str] = {
+    "pixar": "vibrant 3D animated Pixar movie character, magical lighting, colorful, joyful, kid-friendly, high detail",
+    "storybook": "whimsical children's picture book watercolor illustration, soft warm colors, magical storybook art",
+    "anime": "bright cheerful Studio Ghibli anime adventure illustration, vibrant sky, magical sparkles, kid-friendly",
+    "plush": "adorable soft handmade plush stuffed toy photographed in a sunny cozy room, tactile felt and yarn",
+    "lego": "colorful brick-built LEGO diorama scene, shiny plastic bricks, playful miniature world, bright studio lighting",
+    "photo": "magical photorealistic fantasy scene, vivid natural colors, friendly and whimsical, crisp detail",
+}
+
+
+def _kids_draw_ssl_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _kids_draw_iris_candidates() -> List[str]:
+    env_url = os.environ.get("AITHER_IRIS_URL", "").strip().rstrip("/")
+    cands = [
+        env_url,
+        "https://aitheros-iris:8786",
+        "http://aitheros-iris:8786",
+        "https://127.0.0.1:8786",
+        "http://127.0.0.1:8786",
+        "https://100.64.0.2:8786",
+    ]
+    out: List[str] = []
+    for u in cands:
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _kids_draw_comfy_candidates() -> List[str]:
+    env_url = os.environ.get("AITHER_COMFYUI_URL", "").strip().rstrip("/")
+    cands = [
+        env_url,
+        "http://127.0.0.1:8188",
+        "http://aitheros-comfyui:8188",
+        "http://100.64.0.2:8188",
+    ]
+    out: List[str] = []
+    for u in cands:
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _kids_draw_probe_url(url: str, timeout: float = 1.4) -> bool:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-kids-draw/1.0"})
+        ctx = _kids_draw_ssl_ctx() if url.startswith("https://") else None
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return 200 <= int(r.status) < 500
+    except urllib.error.HTTPError as e:
+        return 200 <= int(e.code) < 500
+    except Exception:
+        return False
+
+
+def _kids_draw_status() -> Dict[str, Any]:
+    iris_url = ""
+    for base in _kids_draw_iris_candidates():
+        if _kids_draw_probe_url(f"{base}/status") or _kids_draw_probe_url(f"{base}/health"):
+            iris_url = base
+            break
+    comfy_url = ""
+    for base in _kids_draw_comfy_candidates():
+        if _kids_draw_probe_url(f"{base}/system_stats"):
+            comfy_url = base
+            break
+    return {
+        "ok": True,
+        "iris": {"online": bool(iris_url), "url": iris_url, "endpoint": "/api/canvas/agent-generate"},
+        "comfyui": {"online": bool(comfy_url), "url": comfy_url},
+    }
+
+
+def _kids_draw_extract_b64(obj: Any, base_url: str = "") -> Optional[str]:
+    if not isinstance(obj, dict):
+        return None
+    candidates: List[Any] = []
+    res = obj.get("result")
+    if isinstance(res, dict):
+        if isinstance(res.get("images"), list) and res["images"]:
+            candidates.append(res["images"][0])
+        if res.get("image"):
+            candidates.append(res["image"])
+    if isinstance(obj.get("images"), list) and obj["images"]:
+        candidates.append(obj["images"][0])
+    if obj.get("image"):
+        candidates.append(obj["image"])
+    if obj.get("data_url"):
+        candidates.append(obj["data_url"])
+    for item in candidates:
+        if isinstance(item, str) and len(item) > 80:
+            if item.startswith("data:image/"):
+                return item.split(",", 1)[1]
+            return item
+    rel_url = ""
+    if isinstance(res, dict) and isinstance(res.get("url"), str):
+        rel_url = res["url"]
+    elif isinstance(obj.get("url"), str):
+        rel_url = obj["url"]
+    if rel_url and base_url:
+        full = rel_url if rel_url.startswith("http") else f"{base_url.rstrip('/')}/{rel_url.lstrip('/')}"
+        try:
+            ctx = _kids_draw_ssl_ctx() if full.startswith("https://") else None
+            with urllib.request.urlopen(full, timeout=15.0, context=ctx) as r:
+                raw = r.read()
+                if raw:
+                    return base64.b64encode(raw).decode("ascii")
+        except Exception:
+            pass
+    return None
+
+
+def _kids_draw_call_iris(image_b64: str, prompt: str, style_key: str, strength: float) -> Tuple[Optional[str], str]:
+    last_err = "aitheros-iris (:8786) unreachable"
+    data_uri = f"data:image/png;base64,{image_b64}"
+    headers = {"Content-Type": "application/json", "User-Agent": "awnix-kids-draw/1.0"}
+    tok = _read_cloud_auth_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    endpoints = [
+        (
+            "/api/canvas/agent-generate",
+            {
+                "prompt": prompt,
+                "image": data_uri,
+                "source_image": data_uri,
+                "mode": "img2img",
+                "style": style_key,
+                "strength": strength,
+                "denoise": strength,
+                "tier": "fast",
+                "kids_safe": True,
+            },
+        ),
+        (
+            "/img2img",
+            {
+                "prompt": prompt,
+                "image": data_uri,
+                "denoise": strength,
+                "strength": strength,
+                "style": style_key,
+                "tier": "fast",
+            },
+        ),
+        (
+            "/generate",
+            {
+                "prompt": prompt,
+                "tier": "fast",
+                "style": style_key,
+            },
+        ),
+    ]
+
+    for base in _kids_draw_iris_candidates():
+        ctx = _kids_draw_ssl_ctx() if base.startswith("https://") else None
+        for ep, payload in endpoints:
+            url = f"{base}{ep}"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=90.0, context=ctx) as r:
+                    body = json.loads(r.read().decode("utf-8", errors="replace"))
+                    b64 = _kids_draw_extract_b64(body, base_url=base)
+                    if b64:
+                        return b64, f"iris:{base}{ep}"
+                    last_err = str(body.get("error") or f"no image from {ep}")
+            except urllib.error.HTTPError as e:
+                last_err = f"iris {ep} HTTP {e.code}"
+                if e.code == 404:
+                    continue
+            except Exception as e:
+                last_err = f"iris {base}: {e}"
+                break
+    return None, last_err
+
+
+def _kids_draw_call_comfyui(image_b64: str, prompt: str, strength: float) -> Tuple[Optional[str], str]:
+    last_err = "local aither-comfyui (:8188) unreachable"
+    raw_png = base64.b64decode(image_b64)
+    for base in _kids_draw_comfy_candidates():
+        try:
+            with urllib.request.urlopen(f"{base}/object_info/CheckpointLoaderSimple", timeout=4.0) as r:
+                info = json.loads(r.read().decode("utf-8", errors="replace"))
+            ckpts = info.get("CheckpointLoaderSimple", {}).get("input", {}).get("required", {}).get("ckpt_name", [[]])[0]
+            if not ckpts:
+                last_err = f"comfyui {base}: no checkpoints installed"
+                continue
+            ckpt_name = str(ckpts[0])
+
+            boundary = f"----AwnixKidsDraw{uuid.uuid4().hex[:12]}"
+            fname = f"kids_sketch_{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="image"; filename="{fname}"\r\n'
+                f"Content-Type: image/png\r\n\r\n"
+            ).encode("utf-8") + raw_png + (
+                f"\r\n--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+            up_req = urllib.request.Request(
+                f"{base}/upload/image",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(up_req, timeout=15.0) as r:
+                up_resp = json.loads(r.read().decode("utf-8", errors="replace"))
+            uploaded_name = str(up_resp.get("name") or fname)
+
+            seed = int(time.time() * 1000) % 2147483647
+            workflow = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+                "2": {"class_type": "LoadImage", "inputs": {"image": uploaded_name}},
+                "3": {"class_type": "VAEEncode", "inputs": {"pixels": ["2", 0], "vae": ["1", 2]}},
+                "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+                "5": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": "scary, dark, violent, blurry, ugly, deformed, text, watermark, nsfw",
+                        "clip": ["1", 1],
+                    },
+                },
+                "6": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "seed": seed,
+                        "steps": 18,
+                        "cfg": 7.0,
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "denoise": max(0.35, min(0.85, float(strength))),
+                        "model": ["1", 0],
+                        "positive": ["4", 0],
+                        "negative": ["5", 0],
+                        "latent_image": ["3", 0],
+                    },
+                },
+                "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+                "8": {"class_type": "SaveImage", "inputs": {"filename_prefix": "awnix_kids_draw", "images": ["7", 0]}},
+            }
+            pr_req = urllib.request.Request(
+                f"{base}/prompt",
+                data=json.dumps({"prompt": workflow}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(pr_req, timeout=15.0) as r:
+                pr_resp = json.loads(r.read().decode("utf-8", errors="replace"))
+            pid = str(pr_resp.get("prompt_id") or "")
+            if not pid:
+                last_err = f"comfyui {base}: missing prompt_id"
+                continue
+
+            deadline = time.monotonic() + 65.0
+            while time.monotonic() < deadline:
+                time.sleep(1.0)
+                with urllib.request.urlopen(f"{base}/history/{urllib.parse.quote(pid)}", timeout=6.0) as r:
+                    hist = json.loads(r.read().decode("utf-8", errors="replace"))
+                entry = hist.get(pid) or {}
+                outputs = entry.get("outputs") or {}
+                for node_out in outputs.values():
+                    imgs = node_out.get("images") or []
+                    if imgs:
+                        im = imgs[0]
+                        qs = urllib.parse.urlencode({
+                            "filename": im.get("filename", ""),
+                            "subfolder": im.get("subfolder", ""),
+                            "type": im.get("type", "output"),
+                        })
+                        with urllib.request.urlopen(f"{base}/view?{qs}", timeout=15.0) as vr:
+                            img_bytes = vr.read()
+                            if img_bytes:
+                                return base64.b64encode(img_bytes).decode("ascii"), f"comfyui:{base} ({ckpt_name})"
+            last_err = f"comfyui {base}: timed out waiting for render"
+        except Exception as e:
+            last_err = f"comfyui {base}: {e}"
+            continue
+    return None, last_err
+
+
+def _kids_draw_bring_to_life(data: Dict[str, Any]) -> Dict[str, Any]:
+    raw_img = str(data.get("image") or "").strip()
+    if not raw_img:
+        return {"ok": False, "error": "Please draw something first!"}
+    image_b64 = raw_img.split(",", 1)[1] if raw_img.startswith("data:") else raw_img
+    user_desc = str(data.get("prompt") or "").strip()[:240]
+    style_key = str(data.get("style") or "pixar").strip().lower()
+    style_desc = _KIDS_DRAW_STYLES.get(style_key, _KIDS_DRAW_STYLES["pixar"])
+    try:
+        strength = max(0.35, min(0.85, float(data.get("strength") or 0.62)))
+    except Exception:
+        strength = 0.62
+
+    subject = user_desc if user_desc else "a cheerful magical creature from a child's colorful drawing"
+    full_prompt = (
+        f"Bring this child's drawing to life: {subject}. "
+        f"{style_desc}, bright cheerful colors, family-friendly, no text, no watermark."
+    )
+
+    out_b64, backend_info = _kids_draw_call_iris(image_b64, full_prompt, style_key, strength)
+    if not out_b64:
+        comfy_b64, comfy_info = _kids_draw_call_comfyui(image_b64, full_prompt, strength)
+        if comfy_b64:
+            out_b64 = comfy_b64
+            backend_info = comfy_info
+        else:
+            return {
+                "ok": False,
+                "error": f"Magic studio is sleeping right now ({backend_info}; {comfy_info}).",
+            }
+
+    sketch_url = ""
+    result_url = ""
+    try:
+        _KIDS_DRAW_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        sk_name = f"{stamp}_sketch.png"
+        rs_name = f"{stamp}_magic.png"
+        (_KIDS_DRAW_DIR / sk_name).write_bytes(base64.b64decode(image_b64))
+        (_KIDS_DRAW_DIR / rs_name).write_bytes(base64.b64decode(out_b64))
+        sketch_url = f"/api/draw/image/{sk_name}"
+        result_url = f"/api/draw/image/{rs_name}"
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "backend": backend_info,
+        "style": style_key,
+        "prompt_used": full_prompt,
+        "image_data_url": f"data:image/png;base64,{out_b64}",
+        "sketch_url": sketch_url,
+        "result_url": result_url,
+    }
+
+
+def _kids_draw_gallery() -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    try:
+        if not _KIDS_DRAW_DIR.is_dir():
+            return items
+        magic_files = sorted(
+            _KIDS_DRAW_DIR.glob("*_magic.png"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:16]
+        for mp in magic_files:
+            sk = _KIDS_DRAW_DIR / mp.name.replace("_magic.png", "_sketch.png")
+            items.append({
+                "name": mp.name,
+                "magic_url": f"/api/draw/image/{mp.name}",
+                "sketch_url": f"/api/draw/image/{sk.name}" if sk.is_file() else "",
+            })
+    except Exception:
+        pass
+    return items
+
+
+KIDS_DRAW_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Bring My Drawing to Life! — Aither Kids Studio</title>
+<style>
+  :root {
+    --bg:#0E1220; --panel:#161C31; --card:#1D2540; --line:rgba(255,255,255,0.12);
+    --ink:#F8FAFC; --muted:#9FB0D0; --cyan:#22D3EE; --pink:#F472B6; --yellow:#FACC15; --green:#4ADE80;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; user-select:none; }
+  html, body { height:100%; overflow:hidden; background:var(--bg); color:var(--ink); font-family:Inter,system-ui,sans-serif; }
+  .app { display:grid; grid-template-rows:58px 1fr 78px; height:100vh; }
+  .top {
+    display:flex; align-items:center; gap:10px; padding:0 14px;
+    background:linear-gradient(90deg, #161C31, #1F1838); border-bottom:2px solid var(--line);
+  }
+  .logo { font-size:17px; font-weight:800; letter-spacing:.01em; display:flex; align-items:center; gap:8px; }
+  .pill { font-size:11px; font-weight:700; padding:4px 10px; border-radius:999px; border:1px solid var(--line); background:#0F1526; color:var(--muted); }
+  .pill.on { border-color:rgba(74,222,128,.55); color:var(--green); background:rgba(74,222,128,.12); }
+  .tbtn {
+    border:2px solid var(--line); background:#1D2540; color:var(--ink); border-radius:12px;
+    padding:7px 12px; font-size:13px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:6px;
+  }
+  .tbtn:hover, .tbtn.active { border-color:var(--cyan); background:rgba(34,211,238,.18); color:#FFF; }
+  .main { display:grid; grid-template-columns:84px 1fr 330px; gap:10px; padding:10px; min-height:0; }
+  .tools {
+    background:var(--panel); border:2px solid var(--line); border-radius:16px; padding:8px;
+    display:flex; flex-direction:column; gap:8px; align-items:center; overflow-y:auto;
+  }
+  .tool-btn {
+    width:62px; height:52px; border-radius:14px; border:2px solid var(--line); background:var(--card);
+    color:var(--ink); font-size:11px; font-weight:800; cursor:pointer;
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
+  }
+  .tool-btn .ic { font-size:20px; line-height:1; }
+  .tool-btn.active { border-color:var(--yellow); background:rgba(250,204,21,.2); color:#FFF; transform:scale(1.04); }
+  .sizes { display:flex; flex-direction:column; gap:6px; width:100%; align-items:center; padding-top:4px; border-top:1px solid var(--line); }
+  .sz-btn {
+    width:58px; height:32px; border-radius:10px; border:2px solid var(--line); background:var(--card);
+    color:var(--ink); cursor:pointer; display:flex; align-items:center; justify-content:center;
+  }
+  .sz-btn.active { border-color:var(--cyan); background:rgba(34,211,238,.2); }
+  .dot-sz { border-radius:50%; background:#FFF; display:inline-block; }
+  .stage {
+    position:relative; background:#FFFFFF; border-radius:18px; border:3px solid rgba(255,255,255,0.22);
+    overflow:hidden; box-shadow:0 12px 32px rgba(0,0,0,0.45);
+  }
+  canvas#pad { width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  .pen-badge {
+    position:absolute; top:10px; left:12px; pointer-events:none;
+    background:rgba(14,18,32,.78); color:#E2E8F0; border:1px solid rgba(255,255,255,.18);
+    padding:4px 10px; border-radius:999px; font-size:11px; font-weight:700;
+  }
+  .side {
+    background:var(--panel); border:2px solid var(--line); border-radius:16px; padding:12px;
+    display:flex; flex-direction:column; gap:10px; overflow-y:auto;
+  }
+  .sec-h { font-size:11px; font-weight:800; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); }
+  .styles { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
+  .st-btn {
+    border:2px solid var(--line); background:var(--card); color:var(--ink); border-radius:12px;
+    padding:9px 8px; font-size:12px; font-weight:800; cursor:pointer; text-align:center;
+  }
+  .st-btn.active { border-color:var(--pink); background:rgba(244,114,182,.22); color:#FFF; }
+  .prompt-in {
+    width:100%; background:#0E1324; border:2px solid var(--line); border-radius:12px;
+    color:#FFF; padding:10px 12px; font-size:13.5px; outline:none; user-select:text;
+  }
+  .prompt-in:focus { border-color:var(--cyan); }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip {
+    border:1px solid var(--line); background:#1D2540; color:#E2E8F0; border-radius:999px;
+    padding:4px 10px; font-size:11.5px; font-weight:700; cursor:pointer;
+  }
+  .chip:hover { border-color:var(--yellow); color:#FFF; }
+  .magic-btn {
+    width:100%; border:none; border-radius:16px; padding:14px 12px; font-size:16px; font-weight:900;
+    color:#0B0F1A; cursor:pointer; letter-spacing:.01em;
+    background:linear-gradient(135deg, #22D3EE, #F472B6, #FACC15);
+    box-shadow:0 8px 24px rgba(244,114,182,.38); transition:transform .12s ease;
+  }
+  .magic-btn:active { transform:scale(.97); }
+  .magic-btn:disabled { opacity:.6; cursor:wait; }
+  .result-box {
+    background:#0B0F1D; border:2px solid var(--line); border-radius:14px; padding:8px;
+    display:flex; flex-direction:column; gap:8px; align-items:center; min-height:200px; justify-content:center;
+  }
+  .result-box img { width:100%; border-radius:10px; display:block; background:#070A12; }
+  .result-msg { font-size:12.5px; color:var(--muted); text-align:center; padding:10px; line-height:1.45; }
+  .palette {
+    display:flex; align-items:center; justify-content:center; gap:10px; padding:0 14px;
+    background:var(--panel); border-top:2px solid var(--line); overflow-x:auto;
+  }
+  .swatch {
+    width:46px; height:46px; border-radius:50%; border:3px solid rgba(255,255,255,.35);
+    cursor:pointer; flex:0 0 auto; transition:transform .12s ease;
+  }
+  .swatch.active { transform:scale(1.18); border-color:#FFF; box-shadow:0 0 0 3px var(--cyan); }
+  .swatch.rainbow { background:conic-gradient(#FF3B30,#FF9500,#FFCC00,#34C759,#00C7BE,#007AFF,#AF52DE,#FF2D55,#FF3B30); }
+  .gal-row { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
+  .gal-row img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:8px; border:1px solid var(--line); cursor:pointer; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="logo"><span style="color:var(--yellow)">✦</span> Bring My Drawing to Life!</div>
+    <span id="p-iris" class="pill">Iris :8786</span>
+    <span id="p-comfy" class="pill">ComfyUI :8188</span>
+    <span style="flex:1"></span>
+    <button id="palmBtn" class="tbtn" onclick="togglePalmReject()" title="Ignore finger touches while drawing with ELAN stylus">✎ Palm Reject: AUTO</button>
+    <button class="tbtn" onclick="undo()">↩ Undo</button>
+    <button class="tbtn" onclick="redo()">↪ Redo</button>
+    <button class="tbtn" onclick="clearCanvas()">🗑 Clear</button>
+    <button class="tbtn" onclick="downloadSketch()">💾 Save Sketch</button>
+  </header>
+
+  <main class="main">
+    <aside class="tools" aria-label="Drawing Tools">
+      <button class="tool-btn active" data-tool="brush" onclick="setTool('brush')"><span class="ic">✎</span>Brush</button>
+      <button class="tool-btn" data-tool="marker" onclick="setTool('marker')"><span class="ic">🖍</span>Marker</button>
+      <button class="tool-btn" data-tool="sparkle" onclick="setTool('sparkle')"><span class="ic">✦</span>Sparkle</button>
+      <button class="tool-btn" data-tool="fill" onclick="setTool('fill')"><span class="ic">🪣</span>Fill</button>
+      <button class="tool-btn" data-tool="eraser" onclick="setTool('eraser')"><span class="ic">⌫</span>Eraser</button>
+      <div class="sizes">
+        <button class="sz-btn" data-sz="5" onclick="setSize(5)"><span class="dot-sz" style="width:6px;height:6px"></span></button>
+        <button class="sz-btn active" data-sz="12" onclick="setSize(12)"><span class="dot-sz" style="width:12px;height:12px"></span></button>
+        <button class="sz-btn" data-sz="24" onclick="setSize(24)"><span class="dot-sz" style="width:18px;height:18px"></span></button>
+        <button class="sz-btn" data-sz="40" onclick="setSize(40)"><span class="dot-sz" style="width:24px;height:24px"></span></button>
+      </div>
+    </aside>
+
+    <section class="stage">
+      <canvas id="pad"></canvas>
+      <div id="penBadge" class="pen-badge">Touch + ELAN Stylus Ready</div>
+    </section>
+
+    <aside class="side">
+      <div class="sec-h">1. Pick a Magic Style</div>
+      <div class="styles" id="styleGrid">
+        <button class="st-btn active" data-style="pixar" onclick="setStyle('pixar')">3D Cartoon</button>
+        <button class="st-btn" data-style="storybook" onclick="setStyle('storybook')">Storybook</button>
+        <button class="st-btn" data-style="anime" onclick="setStyle('anime')">Anime World</button>
+        <button class="st-btn" data-style="plush" onclick="setStyle('plush')">Plush Toy</button>
+        <button class="st-btn" data-style="lego" onclick="setStyle('lego')">LEGO Bricks</button>
+        <button class="st-btn" data-style="photo" onclick="setStyle('photo')">Real Life</button>
+      </div>
+
+      <div class="sec-h">2. What did you draw? (Optional)</div>
+      <input id="promptIn" class="prompt-in" placeholder="e.g. a happy dragon in space…" />
+      <div class="chips">
+        <button class="chip" onclick="addIdea('a friendly dragon')">Dragon</button>
+        <button class="chip" onclick="addIdea('a space rocket')">Rocket</button>
+        <button class="chip" onclick="addIdea('a cute kitty cat')">Cat</button>
+        <button class="chip" onclick="addIdea('a magic castle')">Castle</button>
+        <button class="chip" onclick="addIdea('a helpful robot')">Robot</button>
+        <button class="chip" onclick="addIdea('a smiling dinosaur')">Dino</button>
+      </div>
+
+      <button id="magicBtn" class="magic-btn" onclick="bringToLife()">✦ Bring My Drawing to Life!</button>
+
+      <div class="sec-h">Magic Result</div>
+      <div class="result-box" id="resultBox">
+        <div class="result-msg">Draw anything with your finger or ELAN pen, then tap <b>Bring My Drawing to Life!</b></div>
+      </div>
+
+      <div class="sec-h">My Magic Gallery</div>
+      <div class="gal-row" id="gallery"></div>
+    </aside>
+  </main>
+
+  <footer class="palette" id="palette" aria-label="Colors"></footer>
+</div>
+
+<script>
+const COLORS = [
+  "#111827", "#EF4444", "#F97316", "#FACC15", "#22C55E",
+  "#06B6D4", "#3B82F6", "#8B5CF6", "#EC4899", "#A16207",
+  "#94A3B8", "#FFFFFF", "RAINBOW"
+];
+let curColor = "#3B82F6";
+let curTool = "brush";
+let curSize = 12;
+let curStyle = "pixar";
+let rainbowHue = 0;
+let palmMode = "auto";
+let lastPenTs = 0;
+let drawing = false;
+let activePointerId = null;
+let lastPt = null;
+const undoStack = [];
+const redoStack = [];
+
+const canvas = document.getElementById("pad");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+function initCanvas() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const w = Math.max(640, Math.floor(rect.width));
+  const h = Math.max(480, Math.floor(rect.height));
+  let prev = null;
+  if (canvas.width > 0 && canvas.height > 0) {
+    prev = document.createElement("canvas");
+    prev.width = canvas.width; prev.height = canvas.height;
+    prev.getContext("2d").drawImage(canvas, 0, 0);
+  }
+  canvas.width = w;
+  canvas.height = h;
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, w, h);
+  if (prev) ctx.drawImage(prev, 0, 0, w, h);
+  if (!undoStack.length) pushUndo();
+}
+
+function pushUndo() {
+  undoStack.push(canvas.toDataURL("image/png"));
+  if (undoStack.length > 25) undoStack.shift();
+  redoStack.length = 0;
+}
+
+function restoreDataUrl(url) {
+  const img = new Image();
+  img.onload = () => {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  };
+  img.src = url;
+}
+
+function undo() {
+  if (undoStack.length <= 1) return;
+  redoStack.push(undoStack.pop());
+  restoreDataUrl(undoStack[undoStack.length - 1]);
+}
+
+function redo() {
+  if (!redoStack.length) return;
+  const u = redoStack.pop();
+  undoStack.push(u);
+  restoreDataUrl(u);
+}
+
+function clearCanvas() {
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  pushUndo();
+}
+
+function setTool(t) {
+  curTool = t;
+  document.querySelectorAll(".tool-btn").forEach(b => b.classList.toggle("active", b.dataset.tool === t));
+}
+
+function setSize(sz) {
+  curSize = sz;
+  document.querySelectorAll(".sz-btn").forEach(b => b.classList.toggle("active", Number(b.dataset.sz) === sz));
+}
+
+function setStyle(st) {
+  curStyle = st;
+  document.querySelectorAll(".st-btn").forEach(b => b.classList.toggle("active", b.dataset.style === st));
+}
+
+function addIdea(txt) {
+  document.getElementById("promptIn").value = txt;
+}
+
+function togglePalmReject() {
+  const btn = document.getElementById("palmBtn");
+  if (palmMode === "auto") { palmMode = "stylus_only"; btn.textContent = "✎ Stylus Only: ON"; btn.classList.add("active"); }
+  else if (palmMode === "stylus_only") { palmMode = "all"; btn.textContent = "🖐 Touch + Pen: ALL"; btn.classList.remove("active"); }
+  else { palmMode = "auto"; btn.textContent = "✎ Palm Reject: AUTO"; btn.classList.remove("active"); }
+}
+
+function buildPalette() {
+  const el = document.getElementById("palette");
+  COLORS.forEach(c => {
+    const b = document.createElement("button");
+    b.className = "swatch" + (c === "RAINBOW" ? " rainbow" : "") + (c === curColor ? " active" : "");
+    if (c !== "RAINBOW") b.style.background = c;
+    b.title = c === "RAINBOW" ? "Rainbow Magic" : c;
+    b.onclick = () => {
+      curColor = c;
+      if (curTool === "eraser") setTool("brush");
+      document.querySelectorAll(".swatch").forEach(s => s.classList.remove("active"));
+      b.classList.add("active");
+    };
+    el.appendChild(b);
+  });
+}
+
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * (canvas.width / r.width),
+    y: (e.clientY - r.top) * (canvas.height / r.height),
+    p: (e.pointerType === "pen" && e.pressure > 0) ? e.pressure : 0.55,
+  };
+}
+
+function strokeColor() {
+  if (curTool === "eraser") return "#FFFFFF";
+  if (curColor === "RAINBOW") {
+    rainbowHue = (rainbowHue + 5) % 360;
+    return `hsl(${rainbowHue}, 95%, 55%)`;
+  }
+  return curColor;
+}
+
+function drawSeg(a, b) {
+  const w = Math.max(2, curSize * (0.45 + b.p * 1.1));
+  if (curTool === "sparkle") {
+    for (let i = 0; i < 6; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = Math.random() * w * 1.4;
+      ctx.fillStyle = strokeColor();
+      ctx.beginPath();
+      ctx.arc(b.x + Math.cos(ang) * rad, b.y + Math.sin(ang) * rad, 1.8 + Math.random() * 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    return;
+  }
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = strokeColor();
+  ctx.globalAlpha = curTool === "marker" ? 0.35 : 1.0;
+  ctx.lineWidth = curTool === "marker" ? w * 1.65 : w;
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function floodFill(sx, sy) {
+  const x0 = Math.floor(sx), y0 = Math.floor(sy);
+  if (x0 < 0 || y0 < 0 || x0 >= canvas.width || y0 >= canvas.height) return;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
+  const idx0 = (y0 * canvas.width + x0) * 4;
+  const tr = d[idx0], tg = d[idx0+1], tb = d[idx0+2];
+  const tmp = document.createElement("canvas");
+  tmp.width = 1; tmp.height = 1;
+  const tctx = tmp.getContext("2d");
+  tctx.fillStyle = curColor === "RAINBOW" ? `hsl(${(rainbowHue+40)%360},90%,55%)` : curColor;
+  tctx.fillRect(0, 0, 1, 1);
+  const fc = tctx.getImageData(0, 0, 1, 1).data;
+  if (Math.abs(tr-fc[0]) < 8 && Math.abs(tg-fc[1]) < 8 && Math.abs(tb-fc[2]) < 8) return;
+  const stack = [[x0, y0]];
+  const seen = new Uint8Array(canvas.width * canvas.height);
+  let steps = 0;
+  while (stack.length && steps < 420000) {
+    steps++;
+    const [x, y] = stack.pop();
+    const pos = y * canvas.width + x;
+    if (seen[pos]) continue;
+    const i = pos * 4;
+    if (Math.abs(d[i]-tr) > 36 || Math.abs(d[i+1]-tg) > 36 || Math.abs(d[i+2]-tb) > 36) continue;
+    seen[pos] = 1;
+    d[i] = fc[0]; d[i+1] = fc[1]; d[i+2] = fc[2]; d[i+3] = 255;
+    if (x > 0) stack.push([x-1, y]);
+    if (x + 1 < canvas.width) stack.push([x+1, y]);
+    if (y > 0) stack.push([x, y-1]);
+    if (y + 1 < canvas.height) stack.push([x, y+1]);
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+canvas.addEventListener("pointerdown", e => {
+  if (e.pointerType === "pen") {
+    lastPenTs = performance.now();
+    document.getElementById("penBadge").textContent = "✎ ELAN Stylus Active (Pressure ON)";
+  } else if (e.pointerType === "touch") {
+    if (palmMode === "stylus_only") return;
+    if (palmMode === "auto" && (performance.now() - lastPenTs) < 1800) return;
+    document.getElementById("penBadge").textContent = "🖐 Touch Drawing";
+  }
+  if (e.pointerType === "pen" && (e.buttons & 32)) {
+    setTool("eraser");
+  }
+  const pt = canvasPoint(e);
+  if (curTool === "fill") {
+    floodFill(pt.x, pt.y);
+    pushUndo();
+    return;
+  }
+  drawing = true;
+  activePointerId = e.pointerId;
+  canvas.setPointerCapture(e.pointerId);
+  lastPt = pt;
+  drawSeg(pt, { x: pt.x + 0.1, y: pt.y + 0.1, p: pt.p });
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (!drawing || e.pointerId !== activePointerId) return;
+  const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [e];
+  for (const ce of evs) {
+    const pt = canvasPoint(ce);
+    drawSeg(lastPt, pt);
+    lastPt = pt;
+  }
+});
+
+function endStroke(e) {
+  if (!drawing || e.pointerId !== activePointerId) return;
+  drawing = false;
+  activePointerId = null;
+  lastPt = null;
+  pushUndo();
+}
+canvas.addEventListener("pointerup", endStroke);
+canvas.addEventListener("pointercancel", endStroke);
+
+function downloadSketch() {
+  const a = document.createElement("a");
+  a.download = `my-drawing-${Date.now()}.png`;
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+}
+
+async function bringToLife() {
+  const btn = document.getElementById("magicBtn");
+  const box = document.getElementById("resultBox");
+  btn.disabled = true;
+  btn.textContent = "✨ Casting Magic…";
+  box.innerHTML = `<div class="result-msg">✨ Iris & ComfyUI are bringing your drawing to life…</div>`;
+  try {
+    const r = await fetch("/api/draw/bring-to-life", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        image: canvas.toDataURL("image/png"),
+        prompt: document.getElementById("promptIn").value.trim(),
+        style: curStyle,
+        strength: 0.62,
+      }),
+    }).then(x => x.json());
+    if (r.ok && r.image_data_url) {
+      box.innerHTML = `
+        <img src="${r.image_data_url}" alt="Brought to life!" />
+        <div style="display:flex;gap:8px;width:100%">
+          <a class="tbtn" style="flex:1;justify-content:center;text-decoration:none" download="magic-art-${Date.now()}.png" href="${r.image_data_url}">💾 Save Magic Art</a>
+        </div>
+        <div style="font-size:10.5px;color:var(--muted)">Engine: ${String(r.backend || "iris").replace(/</g,"&lt;")}</div>
+      `;
+      loadGallery();
+    } else {
+      box.innerHTML = `<div class="result-msg" style="color:#FCA5A5">${String(r.error || "Could not generate right now.").replace(/</g,"&lt;")}</div>`;
+    }
+  } catch (err) {
+    box.innerHTML = `<div class="result-msg" style="color:#FCA5A5">Connection error: ${String(err).replace(/</g,"&lt;")}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✦ Bring My Drawing to Life!";
+  }
+}
+
+async function loadStatus() {
+  try {
+    const d = await fetch("/api/draw/status").then(r => r.json());
+    const pi = document.getElementById("p-iris");
+    const pc = document.getElementById("p-comfy");
+    if (pi) {
+      pi.className = "pill" + (d.iris?.online ? " on" : "");
+      pi.textContent = d.iris?.online ? "● Iris :8786" : "○ Iris :8786";
+    }
+    if (pc) {
+      pc.className = "pill" + (d.comfyui?.online ? " on" : "");
+      pc.textContent = d.comfyui?.online ? "● ComfyUI :8188" : "○ ComfyUI :8188";
+    }
+  } catch (_) {}
+}
+
+async function loadGallery() {
+  try {
+    const d = await fetch("/api/draw/gallery").then(r => r.json());
+    const el = document.getElementById("gallery");
+    el.innerHTML = "";
+    (d.items || []).slice(0, 9).forEach(it => {
+      const img = document.createElement("img");
+      img.src = it.magic_url;
+      img.title = it.name;
+      img.onclick = () => {
+        document.getElementById("resultBox").innerHTML = `<img src="${it.magic_url}" alt="Saved magic art" />`;
+      };
+      el.appendChild(img);
+    });
+  } catch (_) {}
+}
+
+buildPalette();
+window.addEventListener("resize", initCanvas);
+initCanvas();
+loadStatus();
+loadGallery();
+setInterval(loadStatus, 20000);
 </script>
 </body>
 </html>
@@ -3705,6 +4664,23 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/calendar":
             self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/draw":
+            self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/draw/status":
+            self._json(200, _kids_draw_status())
+            return
+        if p == "/api/draw/gallery":
+            self._json(200, {"ok": True, "items": _kids_draw_gallery()})
+            return
+        if p.startswith("/api/draw/image/"):
+            fname = os.path.basename(urllib.parse.unquote(p[len("/api/draw/image/"):]))
+            target = (_KIDS_DRAW_DIR / fname).resolve()
+            if fname.endswith(".png") and str(target).startswith(str(_KIDS_DRAW_DIR.resolve())) and target.is_file():
+                self._send(200, target.read_bytes(), "image/png")
+            else:
+                self._send(404, b"Not found", "text/plain")
             return
         if p == "/api/copilot-session":
             tok = None
@@ -3922,6 +4898,11 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
+            return
+
+        if p == "/api/draw/bring-to-life":
+            res = _kids_draw_bring_to_life(data if isinstance(data, dict) else {})
+            self._json(200 if res.get("ok") else 502, res)
             return
 
         if p == "/api/dm/send":
