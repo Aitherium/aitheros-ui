@@ -815,6 +815,72 @@ def _resolve_cloner_voice_id(agent: str = "aither") -> str:
     return "local:73b68f1ac386c19c"
 
 
+CLONER_HEALTH_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-voice-health.json"
+_CLONER_HEALTH_STATE: Dict[str, Any] = {"ok": None, "detail": "", "last_log": 0.0}
+
+
+def _check_cloner_health(url: str = CLONER_URL, timeout: float = 2.0) -> Tuple[bool, str]:
+    """Lightweight liveness probe against local VoiceCloner (:8768) /health."""
+    target = url.rstrip("/") + "/health"
+    req = urllib.request.Request(target, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            code = getattr(resp, "status", 200)
+        if code != 200:
+            return False, f"HTTP {code} from {target} (check: systemctl --user status aitheros-addon-voice-cloner.service)"
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {}
+        status = str(data.get("status") or "ok")
+        if status.lower() not in ("healthy", "ok", "ready"):
+            return False, f"status={status} from {target} (check: systemctl --user status aitheros-addon-voice-cloner.service)"
+        device = str(data.get("device") or "unknown")
+        engines = ",".join(str(e) for e in (data.get("loaded_engines") or [])) or "none"
+        return True, f"status={status} device={device} engines={engines}"
+    except Exception as exc:
+        return False, f"{exc} (check: systemctl --user status aitheros-addon-voice-cloner.service)"
+
+
+def _report_cloner_health(force: bool = False, reason: str = "") -> bool:
+    """Probe :8768 liveness, write runtime health JSON, and emit a clear warning on state change."""
+    ok, detail = _check_cloner_health()
+    now = time.monotonic()
+    prev_ok = _CLONER_HEALTH_STATE.get("ok")
+    should_log = force or (prev_ok is not ok) or (not ok and (now - float(_CLONER_HEALTH_STATE.get("last_log") or 0.0)) >= 60.0)
+    _CLONER_HEALTH_STATE["ok"] = ok
+    _CLONER_HEALTH_STATE["detail"] = detail
+    if should_log:
+        _CLONER_HEALTH_STATE["last_log"] = now
+        if ok:
+            tag = "recovered" if prev_ok is False else "healthy"
+            print(f"[awnix-fairy-voice] voice-cloner :8768 {tag} ({detail})", flush=True)
+        else:
+            extra = f" [{reason}]" if reason else ""
+            print(
+                f"[awnix-fairy-voice] WARNING: local voice-cloner :8768 unavailable{extra}: {detail} — using :10004 fallback",
+                flush=True,
+            )
+    try:
+        CLONER_HEALTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CLONER_HEALTH_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({
+                "cloner_url": CLONER_URL,
+                "cloner_ok": ok,
+                "cloner_detail": detail,
+                "fallback_url": LOCAL_TTS_FALLBACK_URL,
+                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, CLONER_HEALTH_FILE)
+    except Exception:
+        pass
+    return ok
+
+
 def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
     """Synthesize real Chatterbox-Turbo WAV directly from local CUDA VoiceCloner (:8768)."""
     sec = _read_cloner_secret()
@@ -835,15 +901,20 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
             ctype = (r.headers.get("Content-Type") or "").lower()
             raw = r.read()
         if "audio/" in ctype and raw[:4] == b"RIFF":
+            if _CLONER_HEALTH_STATE.get("ok") is False:
+                _report_cloner_health(force=True, reason="recovered")
             return raw
         d = json.loads(raw.decode("utf-8"))
         b64 = d.get("audio_b64") or d.get("audio_base64") or d.get("audio") or ""
         if b64:
             wav = base64.b64decode(b64)
             if wav[:4] == b"RIFF":
+                if _CLONER_HEALTH_STATE.get("ok") is False:
+                    _report_cloner_health(force=True, reason="recovered")
                 return wav
     except Exception as exc:
         print(f"[awnix-fairy-voice] chatterbox :8768 synth error: {exc}", flush=True)
+        _report_cloner_health(reason=str(exc))
     # Fast local fallback WAV (:10004) so audio STILL streams through the visual desktop fairy (/swarm/speak)!
     try:
         req2 = urllib.request.Request(
@@ -2938,7 +3009,9 @@ def _self_test() -> int:
     assert _should_persist_bubble({**prov, "text": "The media service is still unhealthy."}) is True
     assert _should_persist_bubble({"text": "Do you want me to dispatch a fix agent?"}) is True
     assert _should_persist_bubble({"text": "Backup completed cleanly.", "source": "awrise"}) is False
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing verified)")
+    ok_dead, detail_dead = _check_cloner_health("http://127.0.0.1:1", timeout=0.5)
+    assert ok_dead is False and "aitheros-addon-voice-cloner.service" in detail_dead, f"bad cloner health: {detail_dead}"
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness verified)")
     return 0
 
 
@@ -3089,6 +3162,7 @@ def main(argv: List[str]) -> int:
 
     # Seed already-open backlog so startup never blurts 10 old alerts at once; announce every NEW card cleanly!
     announced_ids = {str(c.get("id") or "") for c in _fetch_open_cards() if c.get("id")}
+    _report_cloner_health(force=True, reason="startup")
     print(f"[awnix-fairy-voice] ready (fly-in fairies + mako suppressed when active + home-aware away mute + ambient sentinel; seeded {len(announced_ids)} existing cards)", flush=True)
 
     paused_until = 0.0
