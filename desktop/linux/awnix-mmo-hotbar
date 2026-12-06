@@ -15,7 +15,7 @@ bottom taskbar (x=290..1334, between left Rocket and right node-online pill) wit
   - Right-click any app/skill slot to pin the active window; right-click any dock slot to close it.
 
 CLI IPC:
-  awnix-mmo-hotbar                # run overlay daemon
+  awnix-mmo-hotbar [--monitor <name>]  # run overlay daemon (default: focused/primary monitor)
   awnix-mmo-hotbar slot <1..10>   # activate F1..F10 on current level
   awnix-mmo-hotbar cycle-next     # next level (1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 1)
   awnix-mmo-hotbar cycle-prev     # prev level (1 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1)
@@ -50,30 +50,159 @@ SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
+_RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
+    (4, 3),
+    (5, 3),
+    (5, 4),
+    (3, 2),
+    (7, 4),
+    (7, 6),
+    (8, 5),
+)
 
 
-def _detect_bar_width() -> int:
+def _snap_scale(scale: float) -> float:
+    """Snap Hyprland 2-decimal fractional scales (e.g. 1.33 -> 4/3) to exact rationals."""
+    sc = float(scale or 1.0)
+    if sc <= 0:
+        return 1.0
+    for num, den in _RATIONAL_SCALES:
+        if abs(sc - (num / den)) < 0.006:
+            return num / den
+    return sc
+
+
+def _select_hypr_monitor(
+    mons: List[Dict[str, Any]], monitor_name: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Select target monitor from `hyprctl monitors -j`: explicit name > focused > primary."""
+    if not mons:
+        return None
+    want = (monitor_name or "").strip()
+    if want:
+        for m in mons:
+            if str(m.get("name") or "") == want:
+                return m
+        want_low = want.lower()
+        for m in mons:
+            if str(m.get("name") or "").lower() == want_low:
+                return m
+    return next((m for m in mons if m.get("focused")), mons[0])
+
+
+def _monitor_logical_width(mon: Optional[Dict[str, Any]], default: int = 1920) -> int:
+    if not mon:
+        return default
+    transform = int(mon.get("transform") or 0)
+    raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+    w = float(raw_w or default)
+    sc = _snap_scale(float(mon.get("scale") or 1.0))
+    return max(1280, min(5120, int(round(w / sc))))
+
+
+def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) -> Any:
+    """Resolve the Gdk.Monitor matching `target_name` connector, falling back to item 0."""
+    if gdk_monitors is None:
+        return None
     try:
-        raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=2.0, stderr=subprocess.DEVNULL)
-        mons = json.loads(raw or "[]")
-        if mons:
-            mon = next((m for m in mons if m.get("focused")), mons[0])
-            w = float(mon.get("width") or 1920)
-            sc = float(mon.get("scale") or 1.0) or 1.0
-            return max(1280, min(5120, int(round(w / sc))))
+        n = int(gdk_monitors.get_n_items())
     except Exception:
-        pass
-    return 1920
+        return None
+    if n <= 0:
+        return None
+    want = (target_name or "").strip()
+    if want:
+        for i in range(n):
+            m = gdk_monitors.get_item(i)
+            conn = str(m.get_connector() or "") if m is not None and hasattr(m, "get_connector") else ""
+            if conn == want:
+                return m
+        want_low = want.lower()
+        for i in range(n):
+            m = gdk_monitors.get_item(i)
+            conn = str(m.get_connector() or "") if m is not None and hasattr(m, "get_connector") else ""
+            if conn.lower() == want_low:
+                return m
+    return gdk_monitors.get_item(0)
 
 
-BAR_W = _detect_bar_width()
+def _compute_bar_layout(bar_w: int) -> Dict[str, int]:
+    bw = max(1280, min(5120, int(bar_w)))
+    left_wing_x, left_wing_w = 8, 208
+    right_wing_w = 424
+    right_wing_x = max(left_wing_x + left_wing_w + 916, bw - right_wing_w - 8)
+    middle_x = left_wing_x + left_wing_w + 8
+    middle_w = max(900, right_wing_x - middle_x - 8)
+    pod_w = 118
+    slots_x0 = middle_x + pod_w + 10
+    return {
+        "BAR_W": bw,
+        "LEFT_WING_X": left_wing_x,
+        "LEFT_WING_W": left_wing_w,
+        "RIGHT_WING_W": right_wing_w,
+        "RIGHT_WING_X": right_wing_x,
+        "MIDDLE_X": middle_x,
+        "MIDDLE_W": middle_w,
+        "POD_W": pod_w,
+        "SLOTS_X0": slots_x0,
+    }
+
+
+def _resolve_target_monitor(
+    monitor_name: Optional[str] = None, mons: Optional[List[Dict[str, Any]]] = None
+) -> Tuple[Optional[str], int, int]:
+    """Return (monitor_name, logical_width, origin_x) for requested or focused/primary monitor."""
+    if mons is None:
+        try:
+            raw = subprocess.check_output(
+                ["hyprctl", "monitors", "-j"],
+                env=_hypr_env() if "_hypr_env" in globals() else None,
+                text=True,
+                timeout=2.0,
+                stderr=subprocess.DEVNULL,
+            )
+            mons = json.loads(raw or "[]")
+        except Exception:
+            mons = []
+    mon = _select_hypr_monitor(mons, monitor_name)
+    if mon:
+        return (
+            str(mon.get("name") or monitor_name or ""),
+            _monitor_logical_width(mon),
+            int(mon.get("x") or 0),
+        )
+    return (monitor_name or None, 1920, 0)
+
+
+def _detect_bar_width(monitor_name: Optional[str] = None) -> int:
+    _, bar_w, _ = _resolve_target_monitor(monitor_name)
+    return bar_w
+
+
+def _apply_bar_layout(bar_w: int) -> Dict[str, int]:
+    global BAR_W, LEFT_WING_X, LEFT_WING_W, RIGHT_WING_W, RIGHT_WING_X, MIDDLE_X, MIDDLE_W, POD_W, SLOTS_X0
+    lay = _compute_bar_layout(bar_w)
+    BAR_W = lay["BAR_W"]
+    LEFT_WING_X = lay["LEFT_WING_X"]
+    LEFT_WING_W = lay["LEFT_WING_W"]
+    RIGHT_WING_W = lay["RIGHT_WING_W"]
+    RIGHT_WING_X = lay["RIGHT_WING_X"]
+    MIDDLE_X = lay["MIDDLE_X"]
+    MIDDLE_W = lay["MIDDLE_W"]
+    POD_W = lay["POD_W"]
+    SLOTS_X0 = lay["SLOTS_X0"]
+    return lay
+
+
+BAR_W = 1920
 LEFT_WING_X, LEFT_WING_W = 8, 208
 RIGHT_WING_W = 424
-RIGHT_WING_X = max(LEFT_WING_X + LEFT_WING_W + 916, BAR_W - RIGHT_WING_W - 8)
-MIDDLE_X = LEFT_WING_X + LEFT_WING_W + 8
-MIDDLE_W = max(900, RIGHT_WING_X - MIDDLE_X - 8)
+RIGHT_WING_X = 1488
+MIDDLE_X = 224
+MIDDLE_W = 1256
 POD_W = 118
-SLOTS_X0 = MIDDLE_X + POD_W + 10
+SLOTS_X0 = 352
+_apply_bar_layout(_detect_bar_width())
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
@@ -822,7 +951,11 @@ def _send_ipc(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _run_daemon() -> int:
+def _run_daemon(monitor_name: Optional[str] = None) -> int:
+    req_mon = (monitor_name or os.environ.get("AWNIX_HOTBAR_MONITOR") or "").strip() or None
+    target_mon_name, target_bar_w, target_mon_x = _resolve_target_monitor(req_mon)
+    _apply_bar_layout(target_bar_w)
+
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -892,8 +1025,18 @@ def _run_daemon() -> int:
         try:
             _disp = Gdk.Display.get_default()
             _mons = _disp.get_monitors() if _disp else None
-            if _mons and _mons.get_n_items() > 0:
-                ls.set_monitor(win, _mons.get_item(0))
+            _target_gdk_mon = _select_gdk_monitor(_mons, target_mon_name)
+            if _target_gdk_mon is not None:
+                ls.set_monitor(win, _target_gdk_mon)
+                if not target_mon_name:
+                    try:
+                        _geom = _target_gdk_mon.get_geometry()
+                        if _geom and int(_geom.width) >= 1280 and int(_geom.width) != BAR_W:
+                            _apply_bar_layout(int(_geom.width))
+                            win.set_default_size(BAR_W, BAR_H)
+                            win.set_size_request(BAR_W, BAR_H)
+                    except Exception:
+                        pass
         except Exception:
             pass
         ls.set_namespace(win, "awnix-mmo-hotbar")
@@ -1716,6 +1859,8 @@ def _run_daemon() -> int:
                 _activate_slot(state["selected"])
             elif act == "summon":
                 cx = int(cmd["value"]) if cmd.get("value") is not None else None
+                if cx is not None and target_mon_x > 0 and cx >= target_mon_x:
+                    cx = cx - target_mon_x
                 return _summon_hovered_or_selected(cx)
             elif act == "send-active":
                 _send_active_to_dock()
@@ -1736,6 +1881,8 @@ def _run_daemon() -> int:
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,
                 "docked_count": len(state["docked"]),
+                "monitor": target_mon_name,
+                "bar_width": BAR_W,
             }
 
         def _ipc_server() -> None:
@@ -1780,16 +1927,37 @@ def _run_daemon() -> int:
     return 0
 
 
+def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
+    """Extract optional `--monitor <name>` / `--monitor=<name>` flag from CLI args."""
+    monitor_name: Optional[str] = None
+    rest: List[str] = [argv[0]] if argv else []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--monitor" and i + 1 < len(argv):
+            monitor_name = argv[i + 1].strip() or None
+            i += 2
+            continue
+        if tok.startswith("--monitor="):
+            monitor_name = tok.split("=", 1)[1].strip() or None
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return monitor_name, rest
+
+
 def main(argv: List[str]) -> int:
-    if len(argv) == 1:
-        return _run_daemon()
-    act = argv[1]
+    monitor_name, clean_argv = _parse_monitor_arg(argv)
+    if len(clean_argv) == 1:
+        return _run_daemon(monitor_name=monitor_name)
+    act = clean_argv[1]
     if act == "--toggle-left":
         _launch("awnix-mmo-hotbar --toggle-left")
         return 0
     payload: Dict[str, Any] = {"action": act}
-    if len(argv) >= 3:
-        payload["value"] = argv[2]
+    if len(clean_argv) >= 3:
+        payload["value"] = clean_argv[2]
     res = _send_ipc(payload)
     if res is None:
         print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))

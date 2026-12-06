@@ -668,22 +668,93 @@ def _hyprctl(*args: str) -> str:
         return ""
 
 
-def _get_monitor_logical() -> Tuple[str, int, int]:
+_RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
+    (4, 3),
+    (5, 3),
+    (5, 4),
+    (3, 2),
+    (7, 4),
+    (7, 6),
+    (8, 5),
+)
+
+
+def _snap_scale(scale: float) -> float:
+    """Snap Hyprland 2-decimal fractional scales (e.g. 4/3 -> 1.33, 5/3 -> 1.67) to exact rationals."""
+    sc = float(scale or 1.0)
+    if sc <= 0:
+        return 1.0
+    for num, den in _RATIONAL_SCALES:
+        if abs(sc - (num / den)) < 0.006:
+            return num / den
+    return sc
+
+
+def _select_monitor(
+    mons: List[Dict[str, Any]], monitor_name: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Select monitor from `hyprctl monitors -j`: explicit name > focused > primary."""
+    if not mons:
+        return None
+    want = (monitor_name or "").strip()
+    if want:
+        for m in mons:
+            if str(m.get("name") or "") == want:
+                return m
+        want_low = want.lower()
+        for m in mons:
+            if str(m.get("name") or "").lower() == want_low:
+                return m
+    return next((m for m in mons if m.get("focused")), mons[0])
+
+
+def _get_monitor_rect(
+    monitor_name: Optional[str] = None, mons: Optional[List[Dict[str, Any]]] = None
+) -> Tuple[str, int, int, int, int]:
+    """Return (name, origin_x, origin_y, logical_w, logical_h) for target/focused monitor."""
     try:
-        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
-        if mons:
-            m = mons[0]
-            sc = float(m.get("scale") or 1.0)
-            # Hyprland JSON rounds fractional scales to 2 decimals (e.g., 4/3 -> 1.33, 5/3 -> 1.67).
-            # Snap to exact rational scale so 2560x1600 @ 1.33 yields exact 1920x1200 (never 1925!).
-            for num, den in ((4, 3), (5, 3), (5, 4), (3, 2), (7, 4), (7, 6), (8, 5)):
-                if abs(sc - (num / den)) < 0.006:
-                    sc = num / den
-                    break
-            return str(m.get("name") or "eDP-1"), int(round(m["width"] / sc)), int(round(m["height"] / sc))
+        if mons is None:
+            mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        m = _select_monitor(mons, monitor_name)
+        if m:
+            sc = _snap_scale(float(m.get("scale") or 1.0))
+            transform = int(m.get("transform") or 0)
+            raw_w = m["height"] if (transform % 2 == 1) else m["width"]
+            raw_h = m["width"] if (transform % 2 == 1) else m["height"]
+            return (
+                str(m.get("name") or "eDP-1"),
+                int(m.get("x") or 0),
+                int(m.get("y") or 0),
+                int(round(raw_w / sc)),
+                int(round(raw_h / sc)),
+            )
     except Exception:
         pass
-    return "eDP-1", 1920, 1200
+    return "eDP-1", 0, 0, 1920, 1200
+
+
+def _get_monitor_logical(monitor_name: Optional[str] = None) -> Tuple[str, int, int]:
+    name, _mx, _my, mw, mh = _get_monitor_rect(monitor_name)
+    return name, mw, mh
+
+
+def _compute_right_panel_geometry(
+    mon_x: int,
+    mon_y: int,
+    mon_w: int,
+    mon_h: int,
+    panel_w: int,
+    top_reserved: int = 0,
+    bottom_reserved: int = BOTTOM_DOCK_H,
+) -> Tuple[int, int, int, int]:
+    """Compute (x, y, w, h) for a right-docked sidebar on a monitor at (mon_x, mon_y)."""
+    w = max(360, min(600, int(panel_w)))
+    top_r = max(0, int(top_reserved))
+    bot_r = max(0, int(bottom_reserved))
+    rx = int(mon_x) + max(0, int(mon_w) - w)
+    ry = int(mon_y) + top_r
+    rh = max(400, int(mon_h) - top_r - bot_r)
+    return (rx, ry, w, rh)
 
 
 def _find_awconnect_addr() -> Optional[str]:
@@ -696,14 +767,16 @@ def _find_awconnect_addr() -> Optional[str]:
     return None
 
 
-def _set_edges_reserve(right_px: int, bottom_px: int = BOTTOM_DOCK_H) -> None:
-    mon, _, _ = _get_monitor_logical()
+def _set_edges_reserve(
+    right_px: int, bottom_px: int = BOTTOM_DOCK_H, monitor_name: Optional[str] = None
+) -> None:
+    mon, _, _, _, _ = _get_monitor_rect(monitor_name)
     _hyprctl("keyword", "monitor", f"{mon},addreserved,0,{max(0, int(bottom_px))},0,{max(0, int(right_px))}")
 
 
-def _set_right_reserve(width_px: int) -> None:
+def _set_right_reserve(width_px: int, monitor_name: Optional[str] = None) -> None:
     bot = BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0
-    _set_edges_reserve(width_px, bot)
+    _set_edges_reserve(width_px, bot, monitor_name=monitor_name)
 
 
 def _find_client_by_class(cls_name: str) -> Optional[Dict[str, Any]]:
@@ -749,11 +822,12 @@ def _taskbar_client_info() -> Optional[Dict[str, Any]]:
     return clients[0] if clients else None
 
 
-def _get_monitor_reserved() -> Tuple[int, int, int, int]:
+def _get_monitor_reserved(monitor_name: Optional[str] = None) -> Tuple[int, int, int, int]:
     try:
         mons = json.loads(_hyprctl("monitors", "-j") or "[]")
-        if mons and isinstance(mons[0].get("reserved"), list) and len(mons[0]["reserved"]) >= 4:
-            r = mons[0]["reserved"]
+        m = _select_monitor(mons, monitor_name)
+        if m and isinstance(m.get("reserved"), list) and len(m["reserved"]) >= 4:
+            r = m["reserved"]
             return (max(0, int(r[0] or 0)), max(0, int(r[1] or 0)), max(0, int(r[2] or 0)), max(0, int(r[3] or 0)))
     except Exception:
         pass
@@ -769,11 +843,12 @@ def _active_workspace_id() -> int:
         return 1
 
 
-def _get_top_reserved() -> int:
+def _get_top_reserved(monitor_name: Optional[str] = None) -> int:
     try:
         mons = json.loads(_hyprctl("monitors", "-j") or "[]")
-        if mons and isinstance(mons[0].get("reserved"), list) and len(mons[0]["reserved"]) >= 2:
-            return max(0, int(mons[0]["reserved"][1] or 0))
+        m = _select_monitor(mons, monitor_name)
+        if m and isinstance(m.get("reserved"), list) and len(m["reserved"]) >= 2:
+            return max(0, int(m["reserved"][1] or 0))
     except Exception:
         pass
     return 0
@@ -838,12 +913,12 @@ def _heal_blocked_awconnect(old_addr: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -> int:
-    mon, mw, mh = _get_monitor_logical()
-    w = max(360, min(600, int(width_px)))
-    top_h = _get_top_reserved()
-    ry = top_h
-    rh = max(400, mh - ry - BOTTOM_DOCK_H)
+def _place_awconnect(
+    width_px: int, visible: bool = True, pinned: bool = True, monitor_name: Optional[str] = None
+) -> int:
+    mon, mx, my, mw, mh = _get_monitor_rect(monitor_name)
+    top_h = _get_top_reserved(mon)
+    rx, ry, w, rh = _compute_right_panel_geometry(mx, my, mw, mh, width_px, top_h, BOTTOM_DOCK_H)
     info = _awconnect_client_info()
     addr = str(info.get("address") or "") if info else ""
 
@@ -889,7 +964,6 @@ def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -
                 _hyprctl("dispatch", "setfloating", f"address:{addr}")
             if not info.get("pinned"):
                 _hyprctl("dispatch", "pin", f"address:{addr}")
-            rx = max(0, mw - w)
             _hyprctl(
                 "--batch",
                 f"dispatch resizewindowpixel exact {w} {rh},address:{addr};"
@@ -901,8 +975,9 @@ def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -
                 if aw >= 280:
                     actual_w = aw
                     if actual_w != w:
-                        _hyprctl("dispatch", "movewindowpixel", f"exact {max(0, mw - actual_w)} {ry},address:{addr}")
-        _set_right_reserve(actual_w if pinned else 0)
+                        actual_rx = mx + max(0, mw - actual_w)
+                        _hyprctl("dispatch", "movewindowpixel", f"exact {actual_rx} {ry},address:{addr}")
+        _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
         return actual_w
     else:
         if addr and info:
@@ -910,7 +985,7 @@ def _place_awconnect(width_px: int, visible: bool = True, pinned: bool = True) -
             if info.get("pinned"):
                 _hyprctl("dispatch", "pin", f"address:{addr}")
             _hyprctl("dispatch", "movetoworkspacesilent", f"special:awnix-right,address:{addr}")
-        _set_right_reserve(0)
+        _set_right_reserve(0, monitor_name=mon)
         return 0
 
 
@@ -2274,8 +2349,8 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 pos = _hyprctl("cursorpos").strip()
                 if "," in pos:
                     cx = int(pos.split(",")[0].strip())
-                    _, mw, _ = _get_monitor_logical()
-                    inside = cx >= (mw - st["width"] - 24)
+                    _, mx, _my, mw, _mh = _get_monitor_rect()
+                    inside = (mx + mw - st["width"] - 24) <= cx <= (mx + mw)
                     if inside:
                         st["entered_once"] = True
                         st["outside_ticks"] = 0
@@ -2325,33 +2400,33 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
             if st["visible"]:
                 try:
                     clients = json.loads(_hyprctl("clients", "-j") or "[]")
-                    _, mw, mh = _get_monitor_logical()
-                    top_h = _get_top_reserved()
-                    ry = top_h
-                    rh = max(400, mh - ry - BOTTOM_DOCK_H)
-                    want_x = max(0, mw - st["width"])
+                    mon_name, mx, my, mw, mh = _get_monitor_rect()
+                    top_h = _get_top_reserved(mon_name)
+                    want_x, ry, _, rh = _compute_right_panel_geometry(
+                        mx, my, mw, mh, st["width"], top_h, BOTTOM_DOCK_H
+                    )
                     for c in clients:
                         cls = str(c.get("class") or "")
                         title = str(c.get("title") or "")
                         addr = str(c.get("address") or "")
                         if cls == AWCONNECT_CLASS:
                             if title.startswith("chrome-extension://"):
-                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
+                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
                                 continue
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
                             if abs(int(at[0]) - want_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
-                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"])
+                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
                         elif cls == "Desk" and "nudge" in title.lower():
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
                             cx, cy = int(at[0]), int(at[1])
                             cw = int(sz[0])
-                            max_x = max(260, want_x - cw - 14)
+                            max_x = max(mx + 260, want_x - cw - 14)
                             if cx > max_x:
                                 _hyprctl(
                                     "--batch",
-                                    f"dispatch movewindowpixel exact {max_x} {max(top_h + 12, cy)},address:{addr};"
+                                    f"dispatch movewindowpixel exact {max_x} {max(my + top_h + 12, cy)},address:{addr};"
                                     f"dispatch alterzorder top,address:{addr}",
                                 )
                             else:
