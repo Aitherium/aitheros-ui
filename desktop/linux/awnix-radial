@@ -162,6 +162,17 @@ def _resolve_cmd(cmd: str) -> str:
     return cmd
 
 
+def _record_radial_habit(item_id: str, label: str) -> None:
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_habit_graph as _hg  # type: ignore[import-not-found]
+        _hg.record_event(item_id, kind="radial", label=label)
+    except Exception:
+        pass
+
+
 def _launch(cmd: str) -> None:
     resolved = _resolve_cmd(cmd)
     env = dict(os.environ)
@@ -811,16 +822,20 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
                 win.close()
                 return
             if state["hover_fairy"] >= 0:
-                _launch(SPIRIT_FAIRIES[state["hover_fairy"]]["cmd"])
+                sp = SPIRIT_FAIRIES[state["hover_fairy"]]
+                _record_radial_habit(f"slot_{sp['id']}", sp["name"])
+                _launch(sp["cmd"])
                 win.close()
                 return
             if state["hover_child"] >= 0 and state["active_tier"] >= 0:
                 ch = RADIAL_TIERS[state["active_tier"]]["children"][state["hover_child"]]
+                _record_radial_habit(ch["id"], ch["label"])
                 _launch(ch["cmd"])
                 win.close()
                 return
             if state["hover_tier"] >= 0:
                 t = RADIAL_TIERS[state["hover_tier"]]
+                _record_radial_habit(t["id"], t["label"])
                 _launch(t["default_cmd"])
                 win.close()
                 return

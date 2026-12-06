@@ -697,6 +697,33 @@ def build_catalog(
     return items
 
 
+def _habit_graph_mod() -> Any:
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_habit_graph as _hg  # type: ignore[import-not-found]
+        return _hg
+    except Exception:
+        return None
+
+
+def _habit_scores_map() -> Dict[str, float]:
+    hg = _habit_graph_mod()
+    if hg is None:
+        return {}
+    try:
+        top = hg.top_ranked(limit=40)
+        out: Dict[str, float] = {}
+        for it in top:
+            sc = float(it.get("score") or 0.0)
+            out[str(it.get("slot_id") or "").lower()] = sc
+            out[str(it.get("label") or "").lower()] = max(out.get(str(it.get("label") or "").lower(), 0.0), sc)
+        return out
+    except Exception:
+        return {}
+
+
 def search_grouped(
     query: str,
     catalog: Sequence[Dict[str, str]],
@@ -706,6 +733,7 @@ def search_grouped(
     mode, term = parse_query(query)
     if mode in ("command", "ask", "spirit"):
         return mode, term, []
+    h_scores = _habit_scores_map() if not term else {}
     buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
     order = ("Rolodex", "Quick Controls", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
@@ -721,8 +749,15 @@ def search_grouped(
         if not rows:
             continue
         if not term:
-            # Preserve curated priority order (favorites first, never alphabetical junk)
-            rows.sort(key=lambda tup: (0 if tup[2].get("favorite") else 1, tup[1]))
+            # Blend curated favorites with shared SQLite habit-graph frequency+recency scores
+            def _habit_key(tup: Tuple[int, int, Dict[str, str]]) -> Tuple[int, float, int]:
+                it = tup[2]
+                hs = max(
+                    h_scores.get(str(it.get("id") or "").lower(), 0.0),
+                    h_scores.get(str(it.get("title") or "").lower(), 0.0),
+                )
+                return (0 if it.get("favorite") else 1, -hs, tup[1])
+            rows.sort(key=_habit_key)
         else:
             rows.sort(key=lambda tup: (-tup[0], 0 if tup[2].get("favorite") else 1, tup[2]["title"].lower()))
         raw_groups.append({
@@ -734,6 +769,14 @@ def search_grouped(
 
 
 def run_item(item: Dict[str, str]) -> int:
+    hg = _habit_graph_mod()
+    if hg is not None:
+        try:
+            sid = str(item.get("id") or item.get("title") or "").strip().lower()
+            if sid:
+                hg.record_event(sid, kind="launcher", label=str(item.get("title") or sid))
+        except Exception:
+            pass
     dispatch = item.get("dispatch", "exec")
     cmd = item.get("cmd", "")
     if dispatch == "exec":

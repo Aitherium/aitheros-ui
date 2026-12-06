@@ -1011,7 +1011,26 @@ def _decayed_score(entry: Optional[Dict[str, Any]], now: Optional[float] = None)
     return round(count * decay * recency_boost, 4)
 
 
+def _habit_graph_mod() -> Any:
+    """Lazy import of sibling awnix_habit_graph.py with graceful fallback."""
+    try:
+        sib = str(Path(__file__).resolve().parent)
+        if sib not in sys.path:
+            sys.path.insert(0, sib)
+        import awnix_habit_graph as _hg  # type: ignore[import-not-found]
+        return _hg
+    except Exception:
+        return None
+
+
 def _load_hotbar_usage(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    if path is None:
+        hg = _habit_graph_mod()
+        if hg is not None:
+            try:
+                return hg.export_flat_usage()
+            except Exception:
+                pass
     target = path or HOTBAR_USAGE_FILE
     try:
         if target.is_file():
@@ -1049,11 +1068,20 @@ def _record_hotbar_use(
     *,
     now: Optional[float] = None,
     path: Optional[Path] = None,
+    active_app: str = "",
 ) -> Dict[str, Dict[str, Any]]:
     sid = str(slot_id or "").strip().lower()
     if not sid:
         return _load_hotbar_usage(path)
     ts_now = time.time() if now is None else float(now)
+    if path is None:
+        hg = _habit_graph_mod()
+        if hg is not None:
+            try:
+                hg.record_event(sid, kind="hotbar", label=label or sid, active_app=active_app, weight=weight, now=ts_now)
+                return hg.export_flat_usage(active_app=active_app, now=ts_now)
+            except Exception:
+                pass
     usage = _load_hotbar_usage(path)
     cur = usage.get(sid) or {"count": 0.0, "last_ts": 0.0, "label": label or sid}
     prev_last = float(cur.get("last_ts") or 0.0)
@@ -2082,6 +2110,12 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if v == "reset":
                 state["hotbar_usage"] = {}
                 _save_hotbar_usage({})
+                hg = _habit_graph_mod()
+                if hg is not None:
+                    try:
+                        hg.reset()
+                    except Exception:
+                        pass
                 state["smart_layer1"] = _rank_adaptive_layer1(cfg, {}, adaptive_mode=bool(state["adaptive_mode"]))
                 _render()
                 if announce:
