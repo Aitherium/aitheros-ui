@@ -20,15 +20,19 @@ from __future__ import annotations
 import array
 import base64
 import concurrent.futures
+import hmac
 import http.server
 import io
+import ipaddress
 import json
 import math
 import os
 import queue
 import re
+import secrets
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,8 +59,136 @@ except Exception:
     _a2a_mesh = None
     _cog = None
 
-ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
-ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+def _awnix_runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if base and os.path.isdir(base):
+        d = Path(base) / "awnix"
+    else:
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        d = (Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")) / "awnix"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _init_session_token() -> str:
+    """Create or load the per-boot 0600 bearer token for Mission Control (:9446)."""
+    explicit = os.environ.get("AWNIX_MC_TOKEN", "").strip()
+    tok = explicit or secrets.token_urlsafe(32)
+    tpath_env = os.environ.get("AWNIX_MC_TOKEN_FILE", "").strip()
+    tpath = Path(tpath_env).expanduser() if tpath_env else (_awnix_runtime_dir() / "mission-control.token")
+    tpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(tpath.parent, 0o700)
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tpath), flags, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tpath, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+SESSION_TOKEN: str = _init_session_token()
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+_HYPR_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,20}$")
+
+# Fixed allowlist of permitted preset actions (replaces arbitrary `cmd` execution).
+ALLOWED_ACTION_COMMANDS: Dict[str, List[str]] = {
+    "open_strata": [str(Path.home() / ".local/bin/awnix-strata-files")],
+    "open_terminal": ["foot"],
+    "open_console": [str(Path.home() / ".local/bin/awnix-console-ui")],
+}
+
+
+def _is_valid_loopback_host(host_header: str, expected_port: Optional[int] = None) -> bool:
+    """Reject missing or non-loopback Host headers to prevent DNS rebinding."""
+    raw = (host_header or "").strip()
+    if not raw or any(c in raw for c in " \t\r\n/@\\"):
+        return False
+    host_only = raw
+    port_num: Optional[int] = None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        host_only = raw[1:end]
+        rest = raw[end + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port_num = int(rest[1:])
+    elif ":" in raw:
+        h_part, p_part = raw.rsplit(":", 1)
+        if not p_part.isdigit():
+            return False
+        host_only = h_part
+        port_num = int(p_part)
+    host_l = host_only.lower()
+    if host_l != "localhost":
+        try:
+            if not ipaddress.ip_address(host_l).is_loopback:
+                return False
+        except ValueError:
+            return False
+    if expected_port is not None and port_num is not None and port_num != expected_port:
+        return False
+    return True
+
+
+def _is_valid_loopback_origin(origin_header: str, expected_port: Optional[int] = None) -> bool:
+    """Allow Origin only when it strictly matches this loopback HTTP origin."""
+    raw = (origin_header or "").strip()
+    if not raw:
+        return True
+    try:
+        u = urllib.parse.urlparse(raw)
+    except Exception:
+        return False
+    if u.scheme != "http" or not u.hostname or u.path not in ("", "/") or u.params or u.query or u.fragment:
+        return False
+    h = u.hostname.lower()
+    if h != "localhost":
+        try:
+            if not ipaddress.ip_address(h).is_loopback:
+                return False
+        except ValueError:
+            return False
+    if expected_port is not None and u.port is not None and u.port != expected_port:
+        return False
+    return True
+
+
+def _inject_token_bootstrap(html_doc: str, token: str) -> bytes:
+    """Inject same-origin fetch auth bootstrap into served HTML pages."""
+    snippet = (
+        "<script>(function(){const t="
+        + json.dumps(token)
+        + ";window.__AWNIX_TOKEN__=t;const orig=window.fetch;"
+        "window.fetch=function(u,o){o=Object.assign({},o);"
+        "const h=new Headers(o.headers||{});"
+        "if(typeof u==='string'&&(u.startsWith('/api/')||u==='/a2a')){"
+        "if(!h.has('X-Awnix-Token')&&!h.has('Authorization'))h.set('X-Awnix-Token',t);}"
+        "o.headers=h;return orig.call(this,u,o);};})();</script>"
+    )
+    if "</head>" in html_doc:
+        return html_doc.replace("</head>", snippet + "</head>", 1).encode("utf-8")
+    return (snippet + html_doc).encode("utf-8")
+
+
+ROOM_IMAGE_DIR = _awnix_runtime_dir() / "room-images"
+ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_MC_PORT", "9446"))
@@ -2084,7 +2216,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div style="display:flex;gap:6px">
         <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'/home/wzns/.local/bin/awnix-strata-files'})">Strata</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('preset',{id:'open_strata'})">Strata</button>
       </div>
     </div>
   </aside>
@@ -3658,30 +3790,74 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if ctype.startswith("text/html"):
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, code: int, obj: Any) -> None:
-        self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+    def _json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
+
+    def _check_request_security(self, *, require_auth: bool = True, require_json_ct: bool = False) -> bool:
+        srv_port = getattr(self.server, "server_port", PORT)
+        if not _is_valid_loopback_host(self.headers.get("Host", ""), expected_port=srv_port):
+            self._json(403, {"ok": False, "error": "forbidden host header"})
+            return False
+        origin = self.headers.get("Origin", "")
+        if origin and not _is_valid_loopback_origin(origin, expected_port=srv_port):
+            self._json(403, {"ok": False, "error": "cross-origin request blocked"})
+            return False
+        if require_auth:
+            auth = self.headers.get("Authorization", "")
+            provided = ""
+            if len(auth) >= 8 and auth[:7].lower() == "bearer ":
+                provided = auth[7:].strip()
+            if not provided:
+                provided = self.headers.get("X-Awnix-Token", "").strip()
+            expected = SESSION_TOKEN
+            if not expected or not provided or not hmac.compare_digest(provided, expected):
+                self._json(
+                    401,
+                    {"ok": False, "error": "unauthorized: valid bearer or X-Awnix-Token required"},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+        if require_json_ct:
+            cl = int(self.headers.get("Content-Length", "0") or "0")
+            if cl > 0:
+                ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ct != "application/json":
+                    self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return False
+        return True
 
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
+        html_pages = ("/", "/index.html", "/brain", "/tasks", "/chat", "/aeon", "/decisions", "/expeditions", "/calendar")
+        is_public_ui_or_health = p in html_pages or p == "/health" or p == "/copilot" or p.startswith("/copilot/")
+        if not self._check_request_security(require_auth=not is_public_ui_or_health):
+            return
         if p in ("/", "/index.html"):
-            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(HTML_PAGE, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p in ("/brain", "/tasks"):
-            self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(_cog.BRAIN_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/chat":
-            self._send(200, AITHERCHAT_DM_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(AITHERCHAT_DM_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/aeon":
-            self._send(200, AEON_OPS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(AEON_OPS_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/api/dm/state":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -3698,16 +3874,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, _cog.build_tasks_snapshot(ROOM, _a2a_mesh, HOST_5090, HOST_SPARK))
             return
         if p == "/decisions":
-            self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(DECISIONS_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/expeditions":
-            self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(EXPEDITIONS_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/calendar":
-            self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _inject_token_bootstrap(CALENDAR_HTML, SESSION_TOKEN), "text/html; charset=utf-8")
             return
         if p == "/api/copilot-session":
-            tok = None
+            # Never expose raw bearer/access/id tokens from ~/.aither/auth.json over HTTP.
+            authenticated = False
+            prof = None
             try:
                 af = Path.home() / ".aither" / "auth.json"
                 if af.is_file():
@@ -3716,17 +3894,31 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                     profs = ad.get("profiles") or {}
                     entry = profs.get(prof) or (next(iter(profs.values()), {}) if isinstance(profs, dict) else {})
                     if isinstance(entry, dict):
-                        tok = entry.get("access_token") or entry.get("token") or entry.get("id_token")
+                        authenticated = bool(
+                            entry.get("access_token") or entry.get("token") or entry.get("id_token")
+                        )
             except Exception:
-                tok = None
-            self._json(200, {"token": tok})
+                authenticated = False
+            self._json(200, {"ok": True, "authenticated": authenticated, "profile": prof})
             return
         if p == "/copilot" or p.startswith("/copilot/"):
             import mimetypes
-            rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
-            root = (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
+            raw_rel = urllib.parse.unquote(p[len("/copilot"):])
+            if "\x00" in raw_rel:
+                self._send(400, b"Bad Request", "text/plain; charset=utf-8")
+                return
+            rel = raw_rel.lstrip("/") or "sidepanel.html"
+            copilot_root_env = os.environ.get("AWNIX_COPILOT_ROOT", "").strip()
+            root = (
+                Path(copilot_root_env).expanduser().resolve()
+                if copilot_root_env
+                else (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
+            )
             target = (root / rel).resolve()
-            if not str(target).startswith(str(root)) or not target.is_file():
+            if not target.is_relative_to(root):
+                self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                return
+            if not target.is_file():
                 self._send(404, b"Not Found", "text/plain; charset=utf-8")
                 return
             ctype, _ = mimetypes.guess_type(str(target))
@@ -3863,9 +4055,25 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, b"Not found", "text/plain")
 
     def do_POST(self) -> None:
+        if not self._check_request_security(require_auth=True, require_json_ct=True):
+            return
         p = urllib.parse.urlparse(self.path).path
-        n = int(self.headers.get("Content-Length", "0"))
-        data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid Content-Length"})
+            return
+        if n < 0 or n > MAX_JSON_BODY_BYTES:
+            self._json(413, {"ok": False, "error": "request body too large"})
+            return
+        try:
+            data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+        except Exception:
+            self._json(400, {"ok": False, "error": "invalid JSON body"})
+            return
+        if not isinstance(data, dict):
+            self._json(400, {"ok": False, "error": "JSON body must be an object"})
+            return
 
         if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
             env = _hypr_env()
@@ -4074,33 +4282,52 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             act = str(data.get("action") or "")
             addr = str(data.get("addr") or "")
             if act == "focus" and addr:
+                if not _HYPR_ADDR_RE.fullmatch(addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
                 ws = int(data.get("ws") or 0)
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
-                    _spawn(["/home/wzns/.local/bin/awnix-mmo-hotbar", "recall"])
+                    _spawn([str(Path.home() / ".local/bin/awnix-mmo-hotbar"), "recall"])
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
+                if not _HYPR_ADDR_RE.fullmatch(addr):
+                    self._json(400, {"ok": False, "error": "invalid window address"})
+                    return
                 _spawn(["hyprctl", "dispatch", "closewindow", f"address:{addr}"])
                 self._json(200, {"ok": True})
                 return
             if act == "launch":
-                url = str(data.get("url") or "")
-                if url:
-                    _spawn(["/home/wzns/.local/bin/awnix-open-app", url, "aitherchat"])
+                url = str(data.get("url") or "").strip()
+                parsed_u = urllib.parse.urlparse(url)
+                if parsed_u.scheme not in ("http", "https") or not parsed_u.netloc:
+                    self._json(400, {"ok": False, "error": "launch url must be http or https"})
+                    return
+                _spawn([str(Path.home() / ".local/bin/awnix-open-app"), url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":
-                cmd = str(data.get("cmd") or "")
-                if cmd:
-                    _spawn(["hyprctl", "dispatch", "exec", cmd])
-                self._json(200, {"ok": True})
+                # Arbitrary command execution is permanently disabled (AUI-P0-01).
+                self._json(403, {"ok": False, "error": "arbitrary cmd execution is disabled; use allowlisted action preset"})
+                return
+            if act == "preset" or act in ALLOWED_ACTION_COMMANDS:
+                preset_id = str(data.get("id") or "") if act == "preset" else act
+                argv = ALLOWED_ACTION_COMMANDS.get(preset_id)
+                if not argv:
+                    self._json(403, {"ok": False, "error": f"action id not allowlisted: {preset_id!r}"})
+                    return
+                _spawn(list(argv))
+                self._json(200, {"ok": True, "id": preset_id})
                 return
             if act == "ssh":
-                host = str(data.get("host") or "")
-                label = str(data.get("label") or host)
-                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", host])
+                host = str(data.get("host") or "").strip()
+                if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
+                    self._json(400, {"ok": False, "error": "invalid ssh host"})
+                    return
+                label = re.sub(r"[^A-Za-z0-9._:@ -]", "", str(data.get("label") or host))[:64] or host
+                _spawn(["foot", "--title", f"SSH {label}", "-e", "ssh", "--", host])
                 self._json(200, {"ok": True})
                 return
 
