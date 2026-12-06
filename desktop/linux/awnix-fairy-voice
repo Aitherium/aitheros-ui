@@ -138,8 +138,31 @@ def _resolve_agent_chat_url() -> str:
     return AGENT_CHAT_URL
 
 
+def _hearth_estimate_distance(
+    rms_db: float,
+    noise_floor_db: float = -55.0,
+    mic_gain_offset_db: float = 0.0,
+) -> Tuple[float, float]:
+    """Hearth World Model inverse-square indoor acoustic distance: (snr_db, est_distance_m)."""
+    snr_db = max(0.0, (float(rms_db) + float(mic_gain_offset_db)) - float(noise_floor_db))
+    raw_d = 0.50 * (10.0 ** ((28.0 - snr_db) / (20.0 * 1.80)))
+    est_d = max(0.15, min(12.0, raw_d))
+    return round(snr_db, 2), round(est_d, 3)
+
+
+_LAST_ACOUSTIC: Dict[str, Any] = {
+    "rms_db": -30.0,
+    "noise_floor_db": -55.0,
+    "snr_db": 25.0,
+    "est_distance_m": 0.6,
+    "arrival_ts_ms": 0.0,
+    "bio_verified": False,
+    "bio_verdict": "unknown",
+}
+
+
 class _RoomEarArbiter:
-    """LAN UDP room-ear election (port 47942): ensures ONLY ONE machine in a room answers each utterance."""
+    """Hearth World Model LAN UDP room-ear election (port 47942): elects the physically closest device."""
 
     def __init__(self, node: str = ROOM_NODE_NAME, port: int = ROOM_EAR_PORT) -> None:
         self.node = node
@@ -149,6 +172,7 @@ class _RoomEarArbiter:
         self._last_cursor: Optional[str] = None
         self._last_input_ts: float = time.time()
         self._started = False
+        self._mic_gain_offset_db = float(os.environ.get("AWNIX_MIC_GAIN_OFFSET_DB", "0.0") or "0.0")
 
     def start(self) -> None:
         if self._started:
@@ -160,7 +184,7 @@ class _RoomEarArbiter:
 
     def _heartbeat_loop(self) -> None:
         while True:
-            self._broadcast(claiming=False, rms=-60.0)
+            self._broadcast(claiming=False, rms=-60.0, noise_floor=-55.0)
             time.sleep(1.5)
 
     def _cursor_loop(self) -> None:
@@ -196,11 +220,18 @@ class _RoomEarArbiter:
                 peer = str(msg.get("node") or "")
                 if not peer or peer == self.node:
                     continue
+                prms = float(msg.get("rms_db", msg.get("rms", -60.0)))
+                pfloor = float(msg.get("noise_floor_db", -55.0))
+                psnr, pd = _hearth_estimate_distance(prms, pfloor)
                 with self._lock:
                     self._peers[peer] = {
                         "node": peer,
                         "idle_s": float(msg.get("idle_s", 999.0)),
-                        "rms": float(msg.get("rms", -60.0)),
+                        "rms": prms,
+                        "snr_db": float(msg.get("snr_db", psnr)),
+                        "est_distance_m": float(msg.get("est_distance_m", pd)),
+                        "arrival_ts_ms": float(msg.get("arrival_ts_ms", 0.0)),
+                        "bio_verified": bool(msg.get("bio_verified", False)),
                         "claiming": bool(msg.get("claiming", False)),
                         "ts": time.time(),
                     }
@@ -209,11 +240,26 @@ class _RoomEarArbiter:
             except Exception:
                 continue
 
-    def _broadcast(self, claiming: bool, rms: float = -30.0) -> None:
+    def _broadcast(
+        self,
+        claiming: bool,
+        rms: float = -30.0,
+        noise_floor: float = -55.0,
+        arrival_ts_ms: float = 0.0,
+        bio_verified: bool = False,
+    ) -> Tuple[float, float]:
+        snr_db, est_d = _hearth_estimate_distance(rms, noise_floor, self._mic_gain_offset_db)
         payload = json.dumps({
+            "type": "hearth_acoustic_bid",
             "node": self.node,
             "idle_s": round(self.idle_seconds(), 2),
             "rms": round(rms, 1),
+            "rms_db": round(rms, 2),
+            "noise_floor_db": round(noise_floor, 2),
+            "snr_db": snr_db,
+            "est_distance_m": est_d,
+            "arrival_ts_ms": round(arrival_ts_ms, 2),
+            "bio_verified": bool(bio_verified),
             "claiming": claiming,
             "ts": time.time(),
         }).encode("utf-8")
@@ -224,25 +270,73 @@ class _RoomEarArbiter:
             s.close()
         except Exception:
             pass
+        return snr_db, est_d
 
-    def try_claim(self, rms: float = -30.0, wait_s: float = 0.08, include_presence: bool = True) -> Tuple[bool, str]:
-        """Broadcast a room claim, wait 80ms for peers, and elect 1 deterministic winner.
-        If another machine in the room is actively being used (idle_s < 15s) and we are not,
-        yield to that active machine automatically so only ONE machine speaks in the room."""
+    def try_claim(
+        self,
+        rms: float = -30.0,
+        wait_s: float = 0.08,
+        include_presence: bool = True,
+        noise_floor: float = -55.0,
+        arrival_ts_ms: float = 0.0,
+        bio_verified: bool = False,
+    ) -> Tuple[bool, str]:
+        """Hearth acoustic responder election: bio_verified -> closest effective distance (0.20m active bonus) -> TDoA."""
         my_idle = self.idle_seconds()
-        self._broadcast(claiming=True, rms=rms)
+        my_snr, my_d = self._broadcast(
+            claiming=True, rms=rms, noise_floor=noise_floor,
+            arrival_ts_ms=arrival_ts_ms, bio_verified=bio_verified,
+        )
         time.sleep(wait_s)
         now = time.time()
-        cands = [(0 if my_idle < 15.0 else 1, my_idle, -rms, self.node)]
+        cands = [{
+            "node": self.node,
+            "idle_s": my_idle,
+            "snr_db": my_snr,
+            "est_d": my_d,
+            "eff_d": max(0.15, my_d - (0.20 if my_idle < 45.0 else 0.0)),
+            "arrival_ts_ms": arrival_ts_ms,
+            "bio": bool(bio_verified),
+        }]
         with self._lock:
             for p in list(self._peers.values()):
                 age = now - p["ts"]
-                if (age <= 1.2 and p.get("claiming")) or (include_presence and age <= 4.5):
+                if age <= 1.2 and p.get("claiming"):
                     pi = float(p.get("idle_s", 999.0))
-                    pr = float(p.get("rms", -60.0))
-                    cands.append((0 if pi < 15.0 else 1, pi, -pr, str(p["node"])))
-        cands.sort()
-        winner = cands[0][3]
+                    pd = float(p.get("est_distance_m", 3.0))
+                    cands.append({
+                        "node": str(p["node"]),
+                        "idle_s": pi,
+                        "snr_db": float(p.get("snr_db", 0.0)),
+                        "est_d": pd,
+                        "eff_d": max(0.15, pd - (0.20 if pi < 45.0 else 0.0)),
+                        "arrival_ts_ms": float(p.get("arrival_ts_ms", 0.0)),
+                        "bio": bool(p.get("bio_verified", False)),
+                    })
+                elif include_presence and age <= 4.5 and float(p.get("idle_s", 999.0)) < 15.0 and my_idle >= 15.0:
+                    # Active peer machine in the room wins card announcements when this laptop is idle
+                    pi = float(p.get("idle_s", 999.0))
+                    cands.append({
+                        "node": str(p["node"]),
+                        "idle_s": pi,
+                        "snr_db": my_snr + 1.0,
+                        "est_d": max(0.15, my_d - 0.30),
+                        "eff_d": max(0.15, my_d - 0.50),
+                        "arrival_ts_ms": 0.0,
+                        "bio": bool(bio_verified),
+                    })
+        min_eff = min(c["eff_d"] for c in cands)
+        def _k(c: Dict[str, Any]) -> Tuple[int, float, float, float, str]:
+            in_tie = (c["eff_d"] - min_eff) <= 0.25
+            return (
+                0 if c["bio"] else 1,
+                0.0 if in_tie else round(c["eff_d"], 3),
+                c["arrival_ts_ms"] if (in_tie and c["arrival_ts_ms"] > 0.0) else 0.0,
+                -c["snr_db"],
+                c["node"],
+            )
+        cands.sort(key=_k)
+        winner = cands[0]["node"]
         return (winner == self.node), winner
 
 
@@ -1927,8 +2021,8 @@ def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True)
 
     sys_prompt = (
         "You are Aither speaking aloud to David through his desktop fairy. "
-        "Summarize this decision card into 1 or 2 short, natural, conversational spoken sentences (under 34 words total). "
-        "Explain the real-world point plainly and end by asking the simple choice in everyday English. "
+        "Summarize this decision card into 1 or 2 short, natural, conversational spoken sentences (under 48 words total). "
+        "Explain the real-world point plainly, end by asking the simple choice in everyday English, and ALWAYS finish your final sentence completely. "
         "NEVER read filenames, .py extensions, file paths, drive letters, timestamps, mtime, issue numbers, hashes, "
         "markdown, backticks, or code function names aloud."
     )
@@ -1938,7 +2032,7 @@ def _summarize_card_with_llm(card: Dict[str, Any], include_options: bool = True)
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_blob},
         ],
-        "max_tokens": 75,
+        "max_tokens": 140,
         "temperature": 0.25,
         "presence_penalty": 0.6,
         "reasoning_budget": 0,
@@ -2536,10 +2630,35 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 if silent_frames >= 42 or len(speech_frames) >= 350:
                     break
         if speaking and len(speech_frames) >= 18:
+            import math as _m
+            raw_pcm = b"".join(speech_frames)
+            vals = struct.unpack(f"<{len(raw_pcm)//2}h", raw_pcm[:len(raw_pcm) - (len(raw_pcm) % 2)])
+            rms_lin = _m.sqrt(sum(v * v for v in vals) / max(1, len(vals))) / 32768.0
+            rms_db = round(20.0 * _m.log10(max(rms_lin, 1e-6)), 2)
+            floor_lin = max(1e-5, (thresh / 2.2) / 32768.0)
+            floor_db = round(20.0 * _m.log10(floor_lin), 2)
+            snr_db, est_d = _hearth_estimate_distance(rms_db, floor_db, _ROOM_EAR._mic_gain_offset_db)
+            arrival_ms = round(time.time() * 1000.0, 2)
             ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo)
+            bio_strong = ok_bio and verdict not in ("offline_fallback", "no_cloud_token", "short_pass")
+            _LAST_ACOUSTIC.update({
+                "rms_db": rms_db,
+                "noise_floor_db": floor_db,
+                "snr_db": snr_db,
+                "est_distance_m": est_d,
+                "arrival_ts_ms": arrival_ms,
+                "bio_verified": bio_strong,
+                "bio_verdict": verdict,
+            })
             if not ok_bio:
-                print(f"[awnix-fairy-voice] ignored utterance (biometric/anti-spoof={verdict})", flush=True)
+                print(f"[awnix-fairy-voice] ignored utterance (biometric/anti-spoof={verdict}, snr={snr_db}dB, d={est_d}m)", flush=True)
                 return None
+            # Hearth far-field TV/ambient gate: during open convo windows, drop faint/far-field room audio
+            # (or unverified fallback audio below 13.5 dB SNR) BEFORE transcription so TV never loops Aither!
+            if active_convo and ((snr_db < 9.0 or est_d > 2.2) or (not bio_strong and snr_db < 13.5)):
+                print(f"[awnix-fairy-voice] ignored far-field ambient (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
+                return None
+            print(f"[awnix-fairy-voice] acoustic pass (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
             return _transcribe_pcm(speech_frames)
         return None
     finally:
@@ -3012,7 +3131,13 @@ def main(argv: List[str]) -> int:
         is_card_topic = bool(_CARD_TOPIC_RE.search(txt))
         use_free = (not cards) or (is_wake and not is_card_topic) or (in_window and convo_mode == "free" and not is_card_topic)
         if use_free:
-            won, winner = _ROOM_EAR.try_claim(include_presence=True)
+            won, winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
             if not won:
                 print(f"[awnix-fairy-voice] room-ear yielded to {winner}: {txt!r}", flush=True)
                 continue
@@ -3027,7 +3152,13 @@ def main(argv: List[str]) -> int:
             top = sorted(cards, key=lambda c: float(c.get("created_at") or 0.0), reverse=True)[0]
             active_card_id = str(top.get("id") or "")
         cid = str(top.get("id") or "")
-        won_card_room, card_winner = _ROOM_EAR.try_claim(include_presence=True)
+        won_card_room, card_winner = _ROOM_EAR.try_claim(
+            rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+            noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+            arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+            bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+            include_presence=True,
+        )
         if not won_card_room:
             print(f"[awnix-fairy-voice] card utterance yielded to {card_winner}: {txt!r}", flush=True)
             continue
