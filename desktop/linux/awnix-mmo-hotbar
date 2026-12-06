@@ -28,7 +28,9 @@ CLI IPC:
   awnix-mmo-hotbar recall         # recall most recently docked window
   awnix-mmo-hotbar recall-all     # restore all docked windows to active workspace
   awnix-mmo-hotbar pin-active     # pin active app into selected slot
-  awnix-mmo-hotbar status         # print live JSON status
+  awnix-mmo-hotbar dock <auto|bottom|top|left|right>  # set dynamic edge dock mode
+  awnix-mmo-hotbar adaptive <on|off|reset>            # toggle or reset adaptive ranking
+  awnix-mmo-hotbar status         # print live JSON status (incl. adaptive_mode, dock_mode, current_edge, top_used)
 """
 from __future__ import annotations
 
@@ -231,6 +233,11 @@ CATEGORY_LAYERS: List[List[int]] = [
 ]
 NUM_LEVELS = len(LEVEL_META)
 SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
+HOTBAR_USAGE_FILE = Path.home() / ".local/state/awnix/hotbar-usage.json"
+USAGE_HALF_LIFE_SEC = 72.0 * 3600.0
+DOCK_MODES: Tuple[str, ...] = ("auto", "bottom", "top", "left", "right")
+DOCK_HYSTERESIS_SEC = 2.0
+SIDE_RAIL_W = 76
 
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
@@ -524,6 +531,67 @@ button.mmo-slot.flash {
     background: linear-gradient(180deg, rgba(0, 229, 255, 0.42), rgba(124, 77, 255, 0.34));
     border-color: #00E5FF;
     color: #FFFFFF;
+}
+button.mmo-slot.heat-hot {
+    background: rgba(18, 24, 34, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.72);
+    border-bottom: 2px solid #00E5FF;
+    color: #FFFFFF;
+}
+button.mmo-slot.heat-hot .slot-lbl {
+    color: #FFFFFF;
+    font-weight: 800;
+}
+button.mmo-slot.heat-warm {
+    background: rgba(18, 20, 28, 0.94);
+    border: 1px solid rgba(245, 158, 11, 0.58);
+    border-bottom: 2px solid #F59E0B;
+    color: #F8FAFC;
+}
+button.mmo-slot.heat-warm .slot-lbl {
+    color: #F8FAFC;
+    font-weight: 700;
+}
+button.mmo-slot.heat-cold {
+    opacity: 0.65;
+}
+.mmo-frame.edge-top {
+    border-radius: 0 0 10px 10px;
+    border-top: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.65);
+}
+.mmo-frame.edge-left {
+    border-radius: 0 10px 10px 0;
+    border-left: none;
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 6px 4px;
+}
+.mmo-frame.edge-right {
+    border-radius: 10px 0 0 10px;
+    border-right: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 6px 4px;
+}
+button.dock-handle {
+    background: rgba(14, 18, 28, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 2px 5px;
+    min-width: 34px;
+    min-height: 22px;
+    color: #94A3B8;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+}
+button.dock-handle:hover {
+    border-color: #00E5FF;
+    color: #00E5FF;
+}
+button.dock-handle.adaptive-on {
+    border-color: rgba(0, 229, 255, 0.42);
+    color: #E2E8F0;
 }
 
 .slot-key {
@@ -914,6 +982,278 @@ def _detect_window_domain(cls_name: str, title: str) -> str:
     return "web"
 
 
+def _slot_usage_id(slot: Dict[str, Any]) -> str:
+    """Stable canonical ID for universal frequency+recency tracking across all layers."""
+    sid = str(slot.get("id") or "").strip().lower()
+    if sid:
+        return sid
+    lbl = str(slot.get("label") or "").strip().lower()
+    cmd = str(slot.get("cmd") or "").strip().lower()
+    if lbl:
+        slug = "".join(ch if ch.isalnum() else "_" for ch in lbl).strip("_")
+        if slug:
+            return f"slot_{slug}"
+    return f"cmd_{abs(hash(cmd)) % 100000}"
+
+
+def _decayed_score(entry: Optional[Dict[str, Any]], now: Optional[float] = None) -> float:
+    """Time-decayed frequency+recency score (3-day half-life + recency boost)."""
+    if not isinstance(entry, dict):
+        return 0.0
+    count = float(entry.get("count") or 0.0)
+    if count <= 0.0:
+        return 0.0
+    ts_now = time.time() if now is None else float(now)
+    last_ts = float(entry.get("last_ts") or 0.0)
+    age = max(0.0, ts_now - last_ts) if last_ts > 0.0 else USAGE_HALF_LIFE_SEC * 2.0
+    decay = 0.5 ** (age / USAGE_HALF_LIFE_SEC)
+    recency_boost = 1.8 if age < 3600.0 else (1.25 if age < 86400.0 else 1.0)
+    return round(count * decay * recency_boost, 4)
+
+
+def _load_hotbar_usage(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    target = path or HOTBAR_USAGE_FILE
+    try:
+        if target.is_file():
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                out: Dict[str, Dict[str, Any]] = {}
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        out[str(k)] = {
+                            "count": float(v.get("count") or 0.0),
+                            "last_ts": float(v.get("last_ts") or 0.0),
+                            "label": str(v.get("label") or k),
+                        }
+                return out
+    except Exception:
+        pass
+    return {}
+
+
+def _save_hotbar_usage(usage: Dict[str, Dict[str, Any]], path: Optional[Path] = None) -> None:
+    target = path or HOTBAR_USAGE_FILE
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def _record_hotbar_use(
+    slot_id: str,
+    label: str = "",
+    weight: float = 1.0,
+    *,
+    now: Optional[float] = None,
+    path: Optional[Path] = None,
+) -> Dict[str, Dict[str, Any]]:
+    sid = str(slot_id or "").strip().lower()
+    if not sid:
+        return _load_hotbar_usage(path)
+    ts_now = time.time() if now is None else float(now)
+    usage = _load_hotbar_usage(path)
+    cur = usage.get(sid) or {"count": 0.0, "last_ts": 0.0, "label": label or sid}
+    prev_last = float(cur.get("last_ts") or 0.0)
+    prev_cnt = float(cur.get("count") or 0.0)
+    if prev_last > 0.0 and prev_cnt > 0.0:
+        age = max(0.0, ts_now - prev_last)
+        prev_cnt = prev_cnt * (0.5 ** (age / USAGE_HALF_LIFE_SEC))
+    usage[sid] = {
+        "count": round(prev_cnt + float(weight), 4),
+        "last_ts": ts_now,
+        "label": str(label or cur.get("label") or sid),
+    }
+    _save_hotbar_usage(usage, path)
+    return usage
+
+
+def _classify_heat_tier(score: float, max_score: float) -> str:
+    """Classify slot usage into visual heat tier: hot | warm | normal | cold."""
+    if max_score <= 0.05:
+        return "normal"
+    if score <= 0.05:
+        return "cold"
+    if score >= max_score * 0.65 and score >= 1.5:
+        return "hot"
+    if score >= max_score * 0.28 and score >= 0.6:
+        return "warm"
+    return "normal"
+
+
+def _build_universal_pool(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Collect deduplicated slots across all layers (apps, controls, skills, spirits)."""
+    seen: set[str] = set()
+    pool: List[Dict[str, Any]] = []
+    for key in ("apps1", "apps2", "input1", "input2", "pillars", "spirits", "crew"):
+        items = cfg.get(key)
+        if not isinstance(items, list):
+            continue
+        for pos, it in enumerate(items):
+            if not isinstance(it, dict):
+                continue
+            sid = _slot_usage_id(it)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            cp = dict(it)
+            cp["_usage_id"] = sid
+            cp["_default_rank"] = pos if key == "apps1" else (100 + len(pool))
+            pool.append(cp)
+    for sk in ADAPTIVE_SKILL_POOL:
+        sid = _slot_usage_id(sk)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        cp = dict(sk)
+        cp["_usage_id"] = sid
+        cp["_default_rank"] = 200 + len(pool)
+        pool.append(cp)
+    return pool
+
+
+def _rank_adaptive_layer1(
+    cfg: Dict[str, Any],
+    usage: Dict[str, Dict[str, Any]],
+    *,
+    adaptive_mode: bool = True,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Rank Layer 1 (SMART / APPS 1/2) by decayed frequency+recency while preserving pinned slots."""
+    ts_now = time.time() if now is None else float(now)
+    base_slots = [dict(it) for it in (cfg.get("apps1") or [])[:10]]
+    all_scores = {k: _decayed_score(v, now=ts_now) for k, v in (usage or {}).items()}
+    max_score = max(all_scores.values(), default=0.0)
+
+    if not adaptive_mode:
+        out: List[Dict[str, Any]] = []
+        for idx, it in enumerate(base_slots):
+            sid = _slot_usage_id(it)
+            sc = all_scores.get(sid, 0.0)
+            it["key"] = f"F{idx + 1}"
+            it["_usage_id"] = sid
+            it["usage_score"] = round(sc, 2)
+            it["heat_tier"] = _classify_heat_tier(sc, max_score)
+            out.append(it)
+        return out
+
+    pinned_by_idx: Dict[int, Dict[str, Any]] = {}
+    pinned_ids: set[str] = set()
+    for idx, it in enumerate(base_slots):
+        if it.get("pinned"):
+            sid = _slot_usage_id(it)
+            cp = dict(it)
+            cp["_usage_id"] = sid
+            pinned_by_idx[idx] = cp
+            pinned_ids.add(sid)
+
+    pool = [it for it in _build_universal_pool(cfg) if it["_usage_id"] not in pinned_ids]
+    pool.sort(key=lambda it: (-all_scores.get(it["_usage_id"], 0.0), int(it.get("_default_rank") or 999)))
+
+    result: List[Dict[str, Any]] = []
+    pool_iter = iter(pool)
+    for idx in range(10):
+        if idx in pinned_by_idx:
+            chosen = dict(pinned_by_idx[idx])
+        else:
+            chosen = next(pool_iter, None)
+            if chosen is None:
+                break
+            chosen = dict(chosen)
+        sid = chosen.get("_usage_id") or _slot_usage_id(chosen)
+        sc = all_scores.get(sid, 0.0)
+        chosen["key"] = f"F{idx + 1}"
+        chosen["_usage_id"] = sid
+        chosen["usage_score"] = round(sc, 2)
+        chosen["heat_tier"] = "hot" if chosen.get("pinned") and sc >= 0.6 else _classify_heat_tier(sc, max_score)
+        result.append(chosen)
+    return result
+
+
+def _top_used_summary(
+    usage: Dict[str, Dict[str, Any]],
+    limit: int = 6,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    ts_now = time.time() if now is None else float(now)
+    ranked = [
+        (
+            _decayed_score(v, now=ts_now),
+            k,
+            str(v.get("label") or k),
+            round(float(v.get("count") or 0.0), 2),
+        )
+        for k, v in (usage or {}).items()
+    ]
+    ranked = [r for r in ranked if r[0] > 0.0]
+    ranked.sort(key=lambda x: -x[0])
+    return [
+        {"id": k, "label": lbl, "score": round(sc, 2), "count": cnt}
+        for sc, k, lbl, cnt in ranked[:limit]
+    ]
+
+
+def _match_window_to_slot(
+    cls_name: str, title: str, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Match a focused Hyprland window to a known hotbar slot for passive usage learning."""
+    hay = f"{cls_name} {title}".lower()
+    if not hay.strip():
+        return None
+    for it in _build_universal_pool(cfg):
+        m = str(it.get("match") or "").strip().lower()
+        if m and m in hay:
+            return it
+    return None
+
+
+def _choose_dynamic_edge(
+    dock_mode: str,
+    active_win: Optional[Dict[str, Any]],
+    monitor_geom: Tuple[int, int],
+    current_edge: str,
+    last_switch_ts: float,
+    now: float,
+    *,
+    bottom_occluded: bool = False,
+    hysteresis_sec: float = DOCK_HYSTERESIS_SEC,
+) -> Tuple[str, float, bool]:
+    """Choose target LayerShell edge with >=2.0s anti-ping-pong hysteresis in `auto` mode.
+    Returns (next_edge, next_switch_ts, changed).
+    """
+    mode = str(dock_mode or "auto").strip().lower()
+    cur = current_edge if current_edge in ("bottom", "top", "left", "right") else "bottom"
+    if mode in ("bottom", "top", "left", "right"):
+        changed = mode != cur
+        return mode, (now if changed else last_switch_ts), changed
+
+    mw, mh = max(800, int(monitor_geom[0] or 1920)), max(600, int(monitor_geom[1] or 1080))
+    aw = active_win if isinstance(active_win, dict) else {}
+    fs = int(aw.get("fullscreen") or 0)
+    at = aw.get("at") or [0, 0]
+    sz = aw.get("size") or [0, 0]
+    ay = int(at[1]) if len(at) >= 2 else 0
+    ah = int(sz[1]) if len(sz) >= 2 else 0
+
+    desired = "bottom"
+    if bottom_occluded:
+        desired = "top"
+    elif fs >= 2:
+        desired = "right"
+    elif fs == 1 and (ah <= 0 or (ay + ah) >= (mh - 64)):
+        desired = "top"
+    elif ah > 0 and (ay + ah) >= (mh - 40) and ay >= 64:
+        desired = "top"
+
+    if desired == cur:
+        return cur, last_switch_ts, False
+    if last_switch_ts > 0.0 and (now - last_switch_ts) < hysteresis_sec:
+        return cur, last_switch_ts, False
+    return desired, now, True
+
+
 def _load_skill_usage() -> Dict[str, int]:
     try:
         if SKILL_USAGE_FILE.is_file():
@@ -1073,6 +1413,12 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             pass
 
     cfg = _load_cfg()
+    _init_usage = _load_hotbar_usage()
+    _init_dock_mode = str(cfg.get("dock_mode") or "auto").strip().lower()
+    if _init_dock_mode not in DOCK_MODES:
+        _init_dock_mode = "auto"
+    _init_edge = _init_dock_mode if _init_dock_mode in ("bottom", "top", "left", "right") else "bottom"
+    _init_adaptive = bool(cfg.get("adaptive_mode", True))
     state: Dict[str, Any] = {
         "layer": 1,  # 1..11 across 6 Categories x Pages
         "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 9, 5: 10},
@@ -1085,6 +1431,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         "active_win_title": "",
         "active_win_class": "",
         "adaptive_skills": _ranked_adaptive_skills("web"),
+        "adaptive_mode": _init_adaptive,
+        "dock_mode": _init_dock_mode,
+        "current_edge": _init_edge,
+        "last_edge_switch_ts": 0.0,
+        "monitor_geom": (BAR_W, 1080),
+        "hotbar_usage": _init_usage,
+        "smart_layer1": _rank_adaptive_layer1(cfg, _init_usage, adaptive_mode=_init_adaptive),
+        "last_passive_win": "",
         "taskbar_open": False,
         "scroll_acc_x": 0.0,
         "scroll_acc_y": 0.0,
@@ -1124,6 +1478,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 if not target_mon_name:
                     try:
                         _geom = _target_gdk_mon.get_geometry()
+                        if _geom and int(_geom.width) >= 1280:
+                            state["monitor_geom"] = (int(_geom.width), max(600, int(_geom.height)))
                         if _geom and int(_geom.width) >= 1280 and int(_geom.width) != BAR_W:
                             _apply_bar_layout(int(_geom.width))
                             win.set_default_size(BAR_W, BAR_H)
@@ -1453,6 +1809,15 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         lpod.append(pips_row)
         mmo_frame.append(lpod)
 
+        # Compact edge-anchor handle (Left-click: Auto->Bottom->Top->Left->Right; Right-click: Adaptive ON/OFF)
+        dock_btn = Gtk.Button(label="AUTO")
+        dock_btn.add_css_class("dock-handle")
+        dock_btn.set_valign(Gtk.Align.CENTER)
+        dock_btn.set_tooltip_text(
+            "Panel Edge & Adaptive Mode · Left-click: cycle Auto/Bottom/Top/Left/Right · Right-click: toggle Adaptive ranking"
+        )
+        mmo_frame.append(dock_btn)
+
         # 10 MMO Hotkey Slots (F1..F10) using Gtk.Overlay so F1-F10 sits cleanly top-left & icon is centered!
         slots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         slots_box.set_hexpand(True)
@@ -1634,6 +1999,115 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         }
             return chunk[:10]
 
+        def _update_dock_handle() -> None:
+            dm = str(state.get("dock_mode") or "auto").upper()
+            ed = str(state.get("current_edge") or "bottom")[0].upper()
+            ad = bool(state.get("adaptive_mode", True))
+            tag = f"A·{ed}" if dm == "AUTO" else dm[:3]
+            dock_btn.set_label(tag)
+            if ad:
+                dock_btn.add_css_class("adaptive-on")
+            else:
+                dock_btn.remove_css_class("adaptive-on")
+            dock_btn.set_tooltip_text(
+                f"Dock: {dm} (edge: {state['current_edge']}) · Adaptive: {'ON' if ad else 'OFF'}\n"
+                "Left-click: cycle Auto→Bottom→Top→Left→Right · Right-click: toggle Adaptive"
+            )
+
+        def _apply_dock_edge(edge: str) -> None:
+            e = edge if edge in ("bottom", "top", "left", "right") else "bottom"
+            state["current_edge"] = e
+            for cls_e in ("edge-bottom", "edge-top", "edge-left", "edge-right"):
+                mmo_frame.remove_css_class(cls_e)
+            mmo_frame.add_css_class(f"edge-{e}")
+
+            ls.set_anchor(win, ls.Edge.BOTTOM, e in ("bottom", "left", "right"))
+            ls.set_anchor(win, ls.Edge.TOP, e in ("top", "left", "right"))
+            ls.set_anchor(win, ls.Edge.LEFT, e in ("bottom", "top", "left"))
+            ls.set_anchor(win, ls.Edge.RIGHT, e in ("bottom", "top", "right"))
+
+            mw, mh = state.get("monitor_geom") or (BAR_W, 1080)
+            bridge_rects.clear()
+            if e in ("bottom", "top"):
+                mmo_frame.set_orientation(Gtk.Orientation.HORIZONTAL)
+                slots_box.set_orientation(Gtk.Orientation.HORIZONTAL)
+                left_wing.set_visible(True)
+                right_wing.set_visible(True)
+                top_seam.set_visible(e == "bottom")
+                win.set_default_size(BAR_W, BAR_H)
+                win.set_size_request(BAR_W, BAR_H)
+                fixed.set_size_request(BAR_W, BAR_H)
+                mmo_frame.set_size_request(MIDDLE_W, BAR_H)
+                fixed.move(left_wing, LEFT_WING_X, 0)
+                fixed.move(mmo_frame, MIDDLE_X, 0)
+                fixed.move(right_wing, RIGHT_WING_X, 0)
+                bridge_rects.extend([
+                    (LEFT_WING_X, 0, LEFT_WING_W, BAR_H),
+                    (MIDDLE_X, 0, MIDDLE_W, BAR_H),
+                    (RIGHT_WING_X, 0, RIGHT_WING_W, BAR_H),
+                ])
+            else:
+                rail_h = max(620, min(mh - 96, 760))
+                rail_y = max(48, (mh - rail_h) // 2)
+                mmo_frame.set_orientation(Gtk.Orientation.VERTICAL)
+                slots_box.set_orientation(Gtk.Orientation.VERTICAL)
+                left_wing.set_visible(False)
+                right_wing.set_visible(False)
+                top_seam.set_visible(False)
+                win.set_default_size(SIDE_RAIL_W, mh)
+                win.set_size_request(SIDE_RAIL_W, mh)
+                fixed.set_size_request(SIDE_RAIL_W, mh)
+                mmo_frame.set_size_request(SIDE_RAIL_W, rail_h)
+                fixed.move(mmo_frame, 0, rail_y)
+                bridge_rects.append((0, rail_y, SIDE_RAIL_W, rail_h))
+
+            _update_dock_handle()
+            GLib.idle_add(_apply_input_region)
+
+        def _set_dock_mode(mode: str, announce: bool = True) -> None:
+            m = str(mode or "auto").strip().lower()
+            if m not in DOCK_MODES:
+                m = "auto"
+            state["dock_mode"] = m
+            cfg["dock_mode"] = m
+            _save_cfg(cfg)
+            target_e = m if m in ("bottom", "top", "left", "right") else "bottom"
+            state["last_edge_switch_ts"] = time.monotonic()
+            _apply_dock_edge(target_e)
+            if announce:
+                _osd("◫ Hotbar Dock", f"Mode: {m.upper()} (edge: {state['current_edge']})")
+
+        def _set_adaptive_mode(val: str, announce: bool = True) -> None:
+            v = str(val or "on").strip().lower()
+            if v == "reset":
+                state["hotbar_usage"] = {}
+                _save_hotbar_usage({})
+                state["smart_layer1"] = _rank_adaptive_layer1(cfg, {}, adaptive_mode=bool(state["adaptive_mode"]))
+                _render()
+                if announce:
+                    _osd("↺ Adaptive Reset", "Cleared hotbar usage history")
+                return
+            enabled = v in ("on", "true", "1", "yes")
+            state["adaptive_mode"] = enabled
+            cfg["adaptive_mode"] = enabled
+            _save_cfg(cfg)
+            state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=enabled)
+            _update_dock_handle()
+            _render()
+            if announce:
+                _osd("✦ Adaptive Hotbar", "ON — pushing most-used items forward" if enabled else "OFF — fixed slot order")
+
+        def _cycle_dock_mode(*_a: Any) -> None:
+            cur = str(state.get("dock_mode") or "auto")
+            idx_m = DOCK_MODES.index(cur) if cur in DOCK_MODES else 0
+            _set_dock_mode(DOCK_MODES[(idx_m + 1) % len(DOCK_MODES)], announce=True)
+
+        dock_btn.connect("clicked", _cycle_dock_mode)
+        dock_rc = Gtk.GestureClick.new()
+        dock_rc.set_button(3)
+        dock_rc.connect("pressed", lambda *_: _set_adaptive_mode("off" if state.get("adaptive_mode", True) else "on", announce=True))
+        dock_btn.add_controller(dock_rc)
+
         def _render() -> None:
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
@@ -1645,8 +2119,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if meta["kind"] == "adaptive_skills":
                 dom_tag = str(state.get("active_domain") or "web").upper()[:4]
                 layer_lbl.set_text(f"SKL·{dom_tag} 1/2")
+            elif layer == 1 and state.get("adaptive_mode", True):
+                layer_lbl.set_text("SMART 1/2")
             else:
                 layer_lbl.set_text(meta["code"])
+            _update_dock_handle()
             for i_pip, pb in enumerate(pip_btns, start=1):
                 if i_pip == layer:
                     pb.add_css_class("active")
@@ -1797,7 +2274,15 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         sw["lbl"].set_text(_short_label(ent["class"], ent["title"]))
                         b.set_tooltip_text(f"{ent['title'] or ent['class']}\nClick to focus/recall · Right-click to close")
             else:
-                items = cfg[meta["key"]]
+                if layer == 1:
+                    items = state.get("smart_layer1") or _rank_adaptive_layer1(
+                        cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
+                    )
+                else:
+                    items = cfg[meta["key"]]
+                usage_now = state.get("hotbar_usage") or {}
+                scores_now = {k: _decayed_score(v) for k, v in usage_now.items()}
+                max_sc = max(scores_now.values(), default=0.0)
                 for i, sw in enumerate(slot_widgets):
                     it = items[i]
                     b = sw["btn"]
@@ -1805,16 +2290,29 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     b.remove_css_class("running")
                     b.remove_css_class("selected")
                     b.remove_css_class("empty-slot")
+                    b.remove_css_class("heat-hot")
+                    b.remove_css_class("heat-warm")
+                    b.remove_css_class("heat-cold")
                     sw["lbl"].remove_css_class("muted")
                     if i == state["selected"]:
                         b.add_css_class("selected")
                     m = (it.get("match") or "").lower()
                     if m and m in live_classes:
                         b.add_css_class("running")
+                    sid = it.get("_usage_id") or _slot_usage_id(it)
+                    sc = float(it.get("usage_score") if it.get("usage_score") is not None else scores_now.get(sid, 0.0))
+                    tier = str(it.get("heat_tier") or _classify_heat_tier(sc, max_sc))
+                    if tier in ("hot", "warm", "cold"):
+                        b.add_css_class(f"heat-{tier}")
                     ico = GLib.markup_escape_text(it.get("icon", "\uf005"))
-                    sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
-                    sw["lbl"].set_text(it.get("label", ""))
-                    b.set_tooltip_text(f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}\n{it.get('cmd', '')}\nRight-click to pin active app here")
+                    ico_fg = "#00E5FF" if tier == "hot" else ("#F59E0B" if tier == "warm" else "#CBD5E1")
+                    sw["ico"].set_markup(f"<span foreground='{ico_fg}'>{ico}</span>")
+                    lbl_txt = str(it.get("label", ""))
+                    if it.get("pinned"):
+                        lbl_txt = f"★{lbl_txt}"
+                    sw["lbl"].set_text(lbl_txt)
+                    heat_note = f" · heat={tier} (score {sc:.1f})" if sc > 0 else ""
+                    b.set_tooltip_text(f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}{heat_note}\n{it.get('cmd', '')}\nRight-click to pin active app here")
 
         def _hover_select(idx: int) -> None:
             state["hovered_idx"] = idx
@@ -1838,6 +2336,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
                     it = chunk[idx]
+                    sid = _slot_usage_id(it)
+                    state["hotbar_usage"] = _record_hotbar_use(sid, str(it.get("label") or ""), 1.0)
+                    state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=bool(state["adaptive_mode"]))
                     _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
                     state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
@@ -1860,7 +2361,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _hyprctl("dispatch", "focuswindow", f"address:{addr}")
                     _refresh_clients()
             else:
-                it = cfg[meta["key"]][idx]
+                if layer == 1:
+                    items_l1 = state.get("smart_layer1") or _rank_adaptive_layer1(
+                        cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
+                    )
+                    it = items_l1[idx]
+                else:
+                    it = cfg[meta["key"]][idx]
+                sid = it.get("_usage_id") or _slot_usage_id(it)
+                state["hotbar_usage"] = _record_hotbar_use(sid, str(it.get("label") or ""), 1.0)
+                state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=bool(state["adaptive_mode"]))
                 m = (it.get("match") or "").lower()
                 if m and m not in ("foot", "chromium-browser", "swappy", "awnix-radial"):
                     if _focus_existing_window(m):
@@ -1998,8 +2508,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 "label": _short_label(cls, title),
                 "cmd": cmd,
                 "match": cls,
+                "pinned": True,
             }
             _save_cfg(cfg)
+            state["smart_layer1"] = _rank_adaptive_layer1(cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True)))
             state["selected"] = idx
             _render()
             _flash_slot(idx)
@@ -2012,6 +2524,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
                     it = chunk[idx]
+                    sid = _slot_usage_id(it)
+                    state["hotbar_usage"] = _record_hotbar_use(sid, str(it.get("label") or ""), 1.0)
+                    state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=bool(state["adaptive_mode"]))
                     _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
                     state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
@@ -2048,6 +2563,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         state["active_domain"] = dom
                         state["adaptive_skills"] = _ranked_adaptive_skills(dom)
                     if changed:
+                        win_sig = f"{acls}:{atitle[:40]}"
+                        if win_sig != state.get("last_passive_win"):
+                            state["last_passive_win"] = win_sig
+                            matched = _match_window_to_slot(acls, atitle, cfg)
+                            if matched is not None:
+                                state["hotbar_usage"] = _record_hotbar_use(
+                                    matched.get("_usage_id") or _slot_usage_id(matched),
+                                    str(matched.get("label") or acls),
+                                    0.35,
+                                )
+                                state["smart_layer1"] = _rank_adaptive_layer1(
+                                    cfg, state["hotbar_usage"], adaptive_mode=bool(state.get("adaptive_mode", True))
+                                )
                         top_names = [s["label"] for s in (state["adaptive_skills"] or [])[:5]]
                         _emit_cognitive_event("window_context", {
                             "domain": dom,
@@ -2055,6 +2583,27 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                             "window_title": atitle[:90],
                             "top_skills": top_names,
                         })
+                # Dynamic auto-edge relocation with >=2.0s anti-ping-pong hysteresis
+                if state.get("dock_mode") == "auto":
+                    dict_active = False
+                    try:
+                        dp = RT_DIR / "awnix-dictate.state.json"
+                        if dp.is_file():
+                            dict_active = bool(json.loads(dp.read_text(encoding="utf-8")).get("active"))
+                    except Exception:
+                        pass
+                    nxt_edge, nxt_ts, edge_changed = _choose_dynamic_edge(
+                        "auto",
+                        aw,
+                        state.get("monitor_geom") or (BAR_W, 1080),
+                        str(state.get("current_edge") or "bottom"),
+                        float(state.get("last_edge_switch_ts") or 0.0),
+                        time.monotonic(),
+                        bottom_occluded=dict_active,
+                    )
+                    if edge_changed:
+                        state["last_edge_switch_ts"] = nxt_ts
+                        _apply_dock_edge(nxt_edge)
             except Exception:
                 pass
             try:
@@ -2116,6 +2665,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
                     it = chunk[idx]
+                    sid = _slot_usage_id(it)
+                    state["hotbar_usage"] = _record_hotbar_use(sid, str(it.get("label") or ""), 1.0)
+                    state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=bool(state["adaptive_mode"]))
                     _record_skill_use(str(it.get("id") or it.get("label")), str(it.get("label") or ""), str(state.get("active_domain") or "web"))
                     state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(it.get("cmd", ""), match_hint=str(it.get("match") or ""))
@@ -2220,15 +2772,23 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         pass
             elif act == "wing-reset":
                 _reset_wings(str(cmd.get("value") or "all").strip().lower())
+            elif act == "dock":
+                _set_dock_mode(str(cmd.get("value") or "auto"), announce=True)
+            elif act == "adaptive":
+                _set_adaptive_mode(str(cmd.get("value") or "on"), announce=True)
             return {
                 "ok": True,
                 "layer": state["layer"],
-                "level_code": LEVEL_META[state["layer"] - 1]["code"],
+                "level_code": "SMART 1/2" if (state["layer"] == 1 and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"],
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,
                 "docked_count": len(state["docked"]),
                 "monitor": target_mon_name,
                 "bar_width": BAR_W,
+                "dock_mode": state.get("dock_mode", "auto"),
+                "current_edge": state.get("current_edge", "bottom"),
+                "adaptive_mode": bool(state.get("adaptive_mode", True)),
+                "top_used": _top_used_summary(state.get("hotbar_usage") or {}, limit=6),
                 "left_wing_page": int(state.get("left_wing_page") or 0) + 1,
                 "right_wing_page": int(state.get("right_wing_page") or 0) + 1,
                 "right_domain": state.get("right_domain_override") or state.get("active_domain") or "web",
@@ -2261,6 +2821,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         threading.Thread(target=_ipc_server, daemon=True).start()
 
         win.set_child(fixed)
+        _apply_dock_edge(state["current_edge"])
         _refresh_clients()
         win.present()
         GLib.timeout_add(120, _apply_input_region)
