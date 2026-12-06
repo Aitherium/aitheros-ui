@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""awnix-window-strip — Spatial Hyprland window bar helper for Waybar.
+
+Lists open windows in exact physical order: (workspace_id, x, y) so left-to-right
+window placement on every workspace matches the top bar 1:1.
+
+Usage:
+  awnix-window-strip slot <0..11>      # print Waybar JSON for slot i
+  awnix-window-strip focus <0..11>     # focus window in slot i
+  awnix-window-strip minimize <0..11>  # move window in slot i to special:minimized
+  awnix-window-strip close <0..11>     # close window in slot i
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List
+
+IGNORE_TITLES = {
+    "Aither spirit",
+    "Aither spirit trail",
+    "Aither taskbar",
+    "Aither pinned fairy",
+    "Aither swarm",
+    "awconnect",
+}
+
+ICON_MAP = (
+    ("antigravity", "⚡"),
+    ("chromium", "󰊯"),
+    ("chrome", "󰊯"),
+    ("foot", "󰆍"),
+    ("code", "󰨞"),
+    ("thunar", "󰉋"),
+    ("strata", "󰉋"),
+    ("desk", "✦"),
+    ("mpv", "󰐌"),
+    ("pavucontrol", "󰕾"),
+)
+
+
+def _hypr_json(cmd: str) -> Any:
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        out = subprocess.check_output(["hyprctl", cmd, "-j"], text=True, timeout=1.5)
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def _clean_title(cls: str, title: str) -> str:
+    t = (title or "").strip()
+    t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
+    t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
+    t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
+    if t.lower() == "aither — aither browser":
+        t = "Aither"
+    if not t:
+        t = cls or "Window"
+    return t[:32] + ("…" if len(t) > 32 else "")
+
+
+def _icon_for(cls: str, title: str) -> str:
+    s = f"{cls} {title}".lower()
+    for key, ico in ICON_MAP:
+        if key in s:
+            return ico
+    return "󰖯"
+
+
+def _sorted_windows() -> List[Dict[str, Any]]:
+    clients = _hypr_json("clients") or []
+    visible: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        title = str(c.get("title") or "").strip()
+        cls = str(c.get("class") or "").strip()
+        ws = c.get("workspace") or {}
+        ws_name = str(ws.get("name") or "")
+        ws_id = int(ws.get("id") or 0)
+        if title in IGNORE_TITLES or cls in IGNORE_TITLES:
+            continue
+        if ws_name == "special:minimized" or c.get("mapped") is False:
+            continue
+        at = c.get("at") or [0, 0]
+        x = int(at[0]) if len(at) > 0 else 0
+        y = int(at[1]) if len(at) > 1 else 0
+        visible.append({
+            "address": str(c.get("address") or ""),
+            "ws_id": ws_id,
+            "ws_name": ws_name,
+            "x": x,
+            "y": y,
+            "class": cls,
+            "title": title,
+            "sort_key": (ws_id if ws_id > 0 else 999, x, y, str(c.get("address") or "")),
+        })
+    visible.sort(key=lambda w: w["sort_key"])
+    return visible
+
+
+def main(argv: List[str]) -> int:
+    if len(argv) < 3:
+        print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+    action = argv[1]
+    try:
+        idx = int(argv[2])
+    except ValueError:
+        print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+
+    wins = _sorted_windows()
+    if idx < 0 or idx >= len(wins):
+        if action == "slot":
+            print(json.dumps({"text": "", "class": "empty"}))
+        return 0
+
+    w = wins[idx]
+    addr = w["address"]
+
+    if action == "slot":
+        aw = _hypr_json("activewindow") or {}
+        aws = _hypr_json("activeworkspace") or {}
+        active_addr = str(aw.get("address") or "")
+        active_ws = int(aws.get("id") or 0)
+        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else "✦"
+        ico = _icon_for(w["class"], w["title"])
+        short = _clean_title(w["class"], w["title"])
+        cls_list = ["win"]
+        if addr and addr == active_addr:
+            cls_list.append("active")
+        elif w["ws_id"] == active_ws:
+            cls_list.append("same-ws")
+        else:
+            cls_list.append("other-ws")
+        print(json.dumps({
+            "text": f"{ws_badge} · {ico} {short}",
+            "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']})\nLeft: focus · Right: minimize · Middle: close",
+            "class": cls_list,
+        }))
+        return 0
+
+    if action == "focus" and addr:
+        if w["ws_id"] > 0:
+            subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
+        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
+    elif action == "minimize" and addr:
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
+    elif action == "close" and addr:
+        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

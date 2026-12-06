@@ -1316,7 +1316,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     "docked": ws_id < 0,
                     "running": True,
                 })
-            for c in clients:
+            def _spatial_key(c: Dict[str, Any]) -> Tuple[int, int, int, str]:
+                ws_id = int((c.get("workspace") or {}).get("id") or 0)
+                at = c.get("at") or [0, 0]
+                x = int(at[0]) if len(at) > 0 else 0
+                y = int(at[1]) if len(at) > 1 else 0
+                return (ws_id if ws_id > 0 else 999, x, y, str(c.get("address") or ""))
+
+            for c in sorted(clients, key=_spatial_key):
                 addr = str(c.get("address") or "")
                 if addr in seen:
                     continue
