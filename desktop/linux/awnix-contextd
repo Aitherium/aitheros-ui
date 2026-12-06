@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""awnix-contextd — OS Sensor & Event Bus + Attention Governor (:9448 + Unix socket).
+"""awnix-contextd — OS Sensor & Event Bus + Attention Governor (:9447 + Unix socket).
 
 Lightweight local-first daemon exposing:
-  - HTTP/SSE on 127.0.0.1:9448 (configurable via AWNIX_CONTEXTD_PORT)
+  - HTTP/SSE on 127.0.0.1:9447 (configurable via AWNIX_CONTEXTD_PORT; 9448 is reserved by awnix-voice-remote)
       * GET  /health     -> service health, uptime, SSE subscriber count
       * GET  /context    -> active app/title/workspace/fullscreen, dwell, idle_s, audio/mic busy, recent events, attention
       * GET  /attention  -> {can_interrupt, reason, budget_remaining, urgency}
@@ -37,7 +37,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9448"))
+PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9447"))
 HOST = os.environ.get("AWNIX_CONTEXTD_HOST", "127.0.0.1")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-contextd.sock"
