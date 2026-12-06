@@ -312,9 +312,19 @@ tooltip {{
 #taskbar button.minimized {{ color: {muted}; font-style: italic; }}
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
 #custom-voice, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
-#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent {{
+#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout {{
     padding: 0 10px;
     color: {fg_dim};
+}}
+#custom-layout.desktop {{ color: {fg_dim}; }}
+#custom-layout.minimal {{
+    color: {accent};
+    background: {_rgba(accent, 0.16)};
+    border: 1px solid {_rgba(accent, 0.55)};
+    border-radius: 6px;
+    padding: 0 10px;
+    margin: 3px 4px;
+    font-weight: bold;
 }}
 #custom-awsh {{ color: {accent}; font-weight: bold; }}
 #custom-menu {{ color: {accent_alt}; font-weight: bold; }}
@@ -381,7 +391,11 @@ def _hypr_env() -> Dict[str, str]:
     return env
 
 
-def apply_theme(theme: Dict[str, Any], sync_live_file: bool = True) -> None:
+_LAST_WAYBAR_RELOAD_TS = 0.0
+
+
+def apply_theme(theme: Dict[str, Any], sync_live_file: bool = True, reload_waybar: bool = True) -> None:
+    global _LAST_WAYBAR_RELOAD_TS
     THEME_DIR.mkdir(parents=True, exist_ok=True)
     dg_css = render_darkglass_css(theme)
     DARKGLASS_CSS.write_text(dg_css, encoding="utf-8")
@@ -393,8 +407,11 @@ def apply_theme(theme: Dict[str, Any], sync_live_file: bool = True) -> None:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(DARKGLASS_LIVE_JSON)
 
-    # Live-reload Waybar CSS
-    subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False)
+    # Live-reload Waybar CSS (debounced >= 1.2s so back-to-back SIGUSR2 never hits GLib-GIO abort)
+    now = time.monotonic()
+    if reload_waybar and (now - _LAST_WAYBAR_RELOAD_TS) >= 1.2:
+        _LAST_WAYBAR_RELOAD_TS = now
+        subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False)
 
     # Live-update Hyprland active/inactive border colors to match DarkGlass accent
     env = _hypr_env()
@@ -658,7 +675,13 @@ def run_daemon() -> int:
                 self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": IPC_PORT}).encode())
             elif path == "/status":
                 with lock:
-                    body = {"ok": True, "modules": state["modules"], "theme": state["config"]["theme"], "presets": sorted(PRESETS.keys())}
+                    body = {
+                        "ok": True,
+                        "layout_mode": state["config"].get("layout_mode", "desktop"),
+                        "modules": state["modules"],
+                        "theme": state["config"]["theme"],
+                        "presets": sorted(PRESETS.keys()),
+                    }
                 self._send(200, json.dumps(body).encode())
             elif path == "/config":
                 with lock:
@@ -743,17 +766,22 @@ def run_daemon() -> int:
                     state["last_theme_sync"] = time.time()
                     self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
                 elif path == "/config":
+                    if isinstance(data.get("layout_mode"), str) and data["layout_mode"] in ("desktop", "minimal"):
+                        state["config"]["layout_mode"] = data["layout_mode"]
                     if isinstance(data.get("modules"), dict):
                         for k, v in data["modules"].items():
                             if k in state["config"]["modules"]:
                                 state["config"]["modules"][k] = bool(v)
-                    if isinstance(data.get("theme"), dict):
+                    theme_changed = isinstance(data.get("theme"), dict)
+                    if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
                     save_config(state["config"])
-                    apply_theme(state["config"]["theme"], sync_live_file=True)
+                    if theme_changed:
+                        apply_theme(state["config"]["theme"], sync_live_file=True)
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                    watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                    if DARKGLASS_LIVE_JSON.is_file():
+                        watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                     self._send(200, json.dumps({"ok": True, "config": state["config"], "modules": state["modules"]}).encode())
                 elif path == "/reload":
                     state["config"] = load_config()
@@ -871,7 +899,9 @@ def main(argv: List[str]) -> int:
         return 0
     if args.cmd in ("set-layout", "toggle-layout"):
         cfg = load_config()
-        cur = str(cfg.get("layout_mode") or "desktop")
+        cur = str(cfg.get("layout_mode") or (
+            "minimal" if not cfg["modules"].get("left_rail", True) and not cfg["modules"].get("mmo_hotbar", True) else "desktop"
+        ))
         target = args.layout if args.cmd == "set-layout" else ("minimal" if cur == "desktop" else "desktop")
         cfg["layout_mode"] = target
         if target == "minimal":
@@ -889,8 +919,9 @@ def main(argv: List[str]) -> int:
             cfg["modules"]["canvas"] = True
             _merge_theme_patch(cfg, PRESETS["aither-dark"])
         save_config(cfg)
-        apply_theme(cfg["theme"], sync_live_file=True)
-        # Apply live top taskbar & daemon module state
+        # Keep top system status bar (Row 1) alive in both Desktop and Minimal modes
+        subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Apply live top taskbar & daemon module state (single IPC call — avoids double SIGUSR2 crashing Waybar)
         if target == "minimal":
             subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
@@ -900,13 +931,15 @@ def main(argv: List[str]) -> int:
                         os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
                     except Exception:
                         pass
-            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Minimal AitherOS Online", "Clean obsidian shell · Super+Shift+A to return to Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2200", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Minimal AitherOS Online", "Click '✦ Exit Minimal' in the top bar to return to Full Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            _api("POST", "/reload", {})
-            subprocess.Popen(["systemd-run", "--user", "--no-block", "/home/wzns/.local/bin/awnix-mmo-hotbar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["systemd-run", "--user", "--no-block", str(HOME / ".local/bin/awnix-mmo-hotbar")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ AitherOS Desktop Mode", "Full sidebar + top window strip + 6-level MMO hotbar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _api("POST", "/config", {"modules": cfg["modules"], "theme": cfg["theme"]})
+        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"], "theme": cfg["theme"]})
+        if res is None:
+            apply_theme(cfg["theme"], sync_live_file=True)
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(json.dumps({"ok": True, "layout": target, "theme": cfg["theme"]["preset"]}, indent=2))
         return 0
     if args.cmd == "cycle-theme":
