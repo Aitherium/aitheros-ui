@@ -42,6 +42,7 @@ IGNORED_CLASSES = {
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
+    "awnix-desktop-scrubber",
     "awnix-palette",
     "xdg-desktop-portal-gtk",
     "Xdg-desktop-portal-gtk",
@@ -406,10 +407,107 @@ def watch_loop() -> int:
     return 0
 
 
+def plan_fullscreen_isolate(
+    active_win: Optional[Dict[str, Any]],
+    clients: List[Dict[str, Any]],
+    workspaces: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Pure planner for fullscreen-isolate:
+    - If active window is already fullscreen (>0), toggle fullscreen off without moving anything.
+    - Otherwise, move all other mapped user windows on the current workspace to the next free
+      desktop (>= cur_ws + 1) via movetoworkspacesilent, then fullscreen 1 the active window.
+    """
+    if not isinstance(active_win, dict) or not active_win.get("address"):
+        return {"action": "noop", "cmds": [], "moved": [], "target_ws": None}
+    addr = str(active_win["address"])
+    cls = str(active_win.get("class") or "")
+    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+        return {"action": "noop", "cmds": [], "moved": [], "target_ws": None}
+
+    if int(active_win.get("fullscreen") or 0) > 0:
+        return {
+            "action": "unfullscreen",
+            "cmds": ["dispatch fullscreen 1"],
+            "moved": [],
+            "target_ws": None,
+        }
+
+    cur_ws = int((active_win.get("workspace") or {}).get("id") or 1)
+    others = [
+        c
+        for c in (clients or [])
+        if _is_user_win(c, cur_ws) and str(c.get("address") or "") != addr
+    ]
+
+    occupied_ws = set()
+    for c in (clients or []):
+        if not c.get("mapped", True):
+            continue
+        wid = int((c.get("workspace") or {}).get("id") or 0)
+        if wid > 0:
+            c_cls = str(c.get("class") or "")
+            if c_cls not in IGNORED_CLASSES and not c_cls.startswith("com.aitherium.awnix.osd"):
+                occupied_ws.add(wid)
+    for ws in (workspaces or []):
+        wid = int(ws.get("id") or 0)
+        if wid > 0 and int(ws.get("windows") or 0) > 0:
+            occupied_ws.add(wid)
+
+    cmds: List[str] = []
+    target_ws: int | None = None
+    moved: List[str] = []
+    if others:
+        cand = max(1, cur_ws + 1)
+        while cand in occupied_ws:
+            cand += 1
+        target_ws = cand
+        for c in others:
+            oaddr = str(c["address"])
+            cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{oaddr}")
+            moved.append(oaddr)
+
+    if active_win.get("floating"):
+        cmds.append(f"dispatch settiled address:{addr}")
+    cmds.append("dispatch fullscreen 1")
+
+    return {
+        "action": "fullscreen_isolate",
+        "cmds": cmds,
+        "moved": moved,
+        "target_ws": target_ws,
+    }
+
+
+def apply_fullscreen_isolate() -> Dict[str, Any]:
+    """Execute fullscreen-isolate on the active Hyprland workspace."""
+    _touch_self()
+    aw = hypr_json(["activewindow"]) or {}
+    clients = hypr_json(["clients"]) or []
+    workspaces = hypr_json(["workspaces"]) or []
+    plan = plan_fullscreen_isolate(aw, clients, workspaces)
+    if plan["cmds"]:
+        hypr_batch(plan["cmds"])
+        _touch_self()
+    if plan["action"] == "unfullscreen":
+        _osd("◫ Normal Tile", "Exited fullscreen")
+    elif plan["action"] == "fullscreen_isolate":
+        if plan["moved"] and plan["target_ws"] is not None:
+            _osd(
+                "⬆ Full Screen (Isolated)",
+                f"Moved {len(plan['moved'])} app(s) → Desktop {plan['target_ws']} (swipe right)",
+            )
+        else:
+            _osd("⬆ Full Screen")
+    return plan
+
+
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "cycle"
     if cmd == "watch":
         return watch_loop()
+    if cmd == "fullscreen-isolate":
+        print(json.dumps(apply_fullscreen_isolate()))
+        return 0
     if cmd == "cycle":
         print(json.dumps(cycle_mode()))
         return 0
