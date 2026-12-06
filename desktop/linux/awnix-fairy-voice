@@ -571,10 +571,9 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
     raw = b"".join(pcm_frames)
     if len(raw) < SAMPLE_RATE // 2:
         return True, "short_pass"
-    # During an active card Q&A window right after Aither just asked the owner a question,
-    # never drop the owner's reply on laptop MEMS mic spectral roll-off (REJECT_PHONE_PLAYBACK).
-    if active_convo and not _is_media_playing_local():
-        return True, "active_convo_pass"
+    # Always verify speaker biometrics (never bypass during active_convo — otherwise TV/room
+    # speakers lock Aither into an infinite conversation loop!). Laptop MEMS mic roll-off
+    # is handled cleanly below via the REJECT_PHONE_PLAYBACK check when no local media plays.
     # Local fast anti-spoof pre-check using numpy if installed (catches phone-speaker bass roll-off offline)
     try:
         import numpy as np
@@ -2200,7 +2199,51 @@ def main(argv: List[str]) -> int:
     skipped_ids: Dict[str, float] = {}
     active_card_id = ""
     convo_until = 0.0
+    convo_mode = "free"  # "free" = natural back-and-forth Aither discussion; "card" = active Decision Card Q&A
+    consec_ignores = 0
     convo_history: Dict[str, List[Dict[str, str]]] = _load_convo_memory()
+    _CONVO_END_RE = re.compile(
+        r"\b(never\s*mind|that'?s\s+all|we'?re\s+done|i'?m\s+done|stop\s+talking|bye\s+aither|go\s+to\s+sleep|end\s+conversation)\b",
+        re.I,
+    )
+    _CARD_TOPIC_RE = re.compile(
+        r"\b(card|ticket|decision|approve|deny|reject|option|choice|skip|snooze|read\s+it|read\s+the\s+card|what'?s\s+waiting|inbox)\b",
+        re.I,
+    )
+
+    def _run_free_convo_turn(txt: str) -> None:
+        nonlocal convo_until, convo_mode, consec_ignores
+        convo_mode = "free"
+        consec_ignores = 0
+        print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {txt!r}", flush=True)
+        _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"“{txt}”")
+        recalled = _awm_recall_snippet(txt)
+        _fairy_hud("acting", "⚡ Aither thinking…", txt)
+        agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", recalled=recalled)
+        if agent_res and agent_res.get("reply"):
+            reply = clean_for_speech(agent_res["reply"], max_chars=480)
+            # Give a full 45s follow-up window (plus estimated speech duration so speaking never eats your turn)
+            est_speak_s = min(25.0, max(3.0, len(reply) / 14.0))
+            convo_until = time.monotonic() + est_speak_s + 45.0
+            hist = convo_history.setdefault("_desktop", [])
+            hist.append({"user": txt, "assistant": reply})
+            if len(hist) > 12:
+                del hist[:-12]
+            _save_convo_memory(convo_history)
+            _fairy_hud("speaking", "✦ Aither", reply)
+            try:
+                speech_q.put_nowait(("aither", reply))
+            except queue.Full:
+                pass
+        else:
+            # Don't silently kill the conversation on a transient timeout
+            convo_until = time.monotonic() + 30.0
+            fallback = "Sorry, that request timed out — say that again and I'll stay with you."
+            _fairy_hud("speaking", "✦ Aither", fallback)
+            try:
+                speech_q.put_nowait(("aither", fallback))
+            except queue.Full:
+                pass
 
     while not stop["flag"]:
         now = time.monotonic()
@@ -2226,7 +2269,9 @@ def main(argv: List[str]) -> int:
                     if not won_room:
                         print(f"[awnix-fairy-voice] card {cid} announcement yielded to active room device {room_winner}", flush=True)
                         continue
-                    convo_until = time.monotonic() + 120.0
+                    convo_mode = "card"
+                    consec_ignores = 0
+                    convo_until = time.monotonic() + 35.0
                     ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                     try:
                         speech_q.put_nowait((ag, _format_card_announcement(c)))
@@ -2237,49 +2282,42 @@ def main(argv: List[str]) -> int:
             time.sleep(1.8)
             continue
 
-        # Even when no Decision Card is open, allow wake-word voice queries ("Hey Aither ...")
-        # to invoke the full persistent agent directly — arbitrated across the room via _ROOM_EAR.
-        if not cards:
-            txt = _listen_one_utterance(max_wait_s=8.0, active_convo=(time.monotonic() < convo_until))
-            if not txt:
-                continue
-            if _WAKE_RE.search(txt) or time.monotonic() < convo_until:
-                won, winner = _ROOM_EAR.try_claim()
-                if not won:
-                    print(f"[awnix-fairy-voice] room-ear yielded to {winner}: {txt!r}", flush=True)
-                    continue
-                print(f"[awnix-fairy-voice] direct wake heard (won room-ear): {txt!r}", flush=True)
-                _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"“{txt}”")
-                recalled = _awm_recall_snippet(txt)
-                _fairy_hud("acting", "⚡ Aither acting…", txt)
-                agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", recalled=recalled)
-                if agent_res and agent_res.get("reply"):
-                    reply = clean_for_speech(agent_res["reply"], max_chars=420)
-                    convo_until = time.monotonic() + 90.0
-                    hist = convo_history.setdefault("_desktop", [])
-                    hist.append({"user": txt, "assistant": reply})
-                    if len(hist) > 10:
-                        del hist[:-10]
-                    _save_convo_memory(convo_history)
-                    _fairy_hud("speaking", "✦ Aither", reply)
-                    try:
-                        speech_q.put_nowait(("aither", reply))
-                    except queue.Full:
-                        pass
+        # Unified listen loop: biometrics ALWAYS runs (blocking TV/room speakers).
+        # Wake word without card keywords enters full multi-turn "free" conversation mode
+        # instead of hijacking your discussion into an old Decision Card!
+        in_window = time.monotonic() < convo_until
+        txt = _listen_one_utterance(max_wait_s=8.0 if not cards else 10.0, active_convo=in_window)
+        if not txt:
+            continue
+        is_wake = bool(_WAKE_RE.search(txt))
+        if not is_wake and not in_window:
+            continue
+        if in_window and _CONVO_END_RE.search(txt):
+            convo_until = 0.0
+            consec_ignores = 0
+            try:
+                speech_q.put_nowait(("aither", "Got it — talk soon."))
+            except queue.Full:
+                pass
             continue
 
-        # Target the most recently announced/read card if still open, else newest open card (not a 5h-old buried card)
+        is_card_topic = bool(_CARD_TOPIC_RE.search(txt))
+        use_free = (not cards) or (is_wake and not is_card_topic) or (in_window and convo_mode == "free" and not is_card_topic)
+        if use_free:
+            won, winner = _ROOM_EAR.try_claim(include_presence=True)
+            if not won:
+                print(f"[awnix-fairy-voice] room-ear yielded to {winner}: {txt!r}", flush=True)
+                continue
+            _run_free_convo_turn(txt)
+            continue
+
+        # Card Q&A path (only when explicitly about a card or immediately after a card announcement)
+        convo_mode = "card"
         top = next((c for c in cards if str(c.get("id") or "") == active_card_id), None)
         if top is None:
             top = sorted(cards, key=lambda c: float(c.get("created_at") or 0.0), reverse=True)[0]
             active_card_id = str(top.get("id") or "")
         cid = str(top.get("id") or "")
-        txt = _listen_one_utterance(max_wait_s=10.0, active_convo=(time.monotonic() < convo_until))
-        if not txt:
-            continue
-        # Never hijack ambient room rants when nobody addressed Aither (unless inside active convo window)
-        if not _WAKE_RE.search(txt) and time.monotonic() >= convo_until:
-            continue
         won_card_room, card_winner = _ROOM_EAR.try_claim(include_presence=True)
         if not won_card_room:
             print(f"[awnix-fairy-voice] card utterance yielded to {card_winner}: {txt!r}", flush=True)
@@ -2297,7 +2335,7 @@ def main(argv: List[str]) -> int:
             convo_until = 0.0
             continue
         if act == "read":
-            convo_until = time.monotonic() + 120.0
+            convo_until = time.monotonic() + 45.0
             try:
                 speech_q.put_nowait(("aither", _format_card_announcement(top)))
             except queue.Full:
@@ -2329,8 +2367,7 @@ def main(argv: List[str]) -> int:
                 time.sleep(2.0)
             continue
 
-        # Live multi-turn back-and-forth via local LLM (:10000) — zero hardcoded phrase lists.
-        # Runs while inside an active card discussion window (120s) OR when explicitly addressed.
+        # Live multi-turn back-and-forth on the active Decision Card
         low_txt = txt.lower()
         addressed = any(w in low_txt for w in ("aither", "fairy", "ticket", "card", "fix", "close", "chat", "what's going on", "more info", "why"))
         if time.monotonic() < convo_until or addressed:
@@ -2340,7 +2377,12 @@ def main(argv: List[str]) -> int:
             reply = clean_for_speech(str(turn.get("reply") or ""), max_chars=360)
             print(f"[awnix-fairy-voice] converse intent={intent!r} reply={reply[:90]!r}", flush=True)
             if intent == "ignore":
+                consec_ignores += 1
+                if consec_ignores >= 2:
+                    convo_until = 0.0
+                    consec_ignores = 0
                 continue
+            consec_ignores = 0
             if intent == "answer" and turn.get("choice_key"):
                 ck = str(turn["choice_key"])
                 ok = _submit_answer(cid, ck, txt)
@@ -2358,7 +2400,7 @@ def main(argv: List[str]) -> int:
                 continue
             if intent == "open_chat":
                 _open_chat_handoff(top, hist, txt)
-                convo_until = time.monotonic() + 60.0
+                convo_until = time.monotonic() + 35.0
                 msg = reply or "Opening Chat with this ticket and our conversation copied to your clipboard."
                 try:
                     speech_q.put_nowait(("aither", msg))
@@ -2368,7 +2410,7 @@ def main(argv: List[str]) -> int:
             if intent == "steer":
                 note = str(turn.get("note") or txt).strip()
                 sent = _submit_steer(cid, note)
-                convo_until = time.monotonic() + 120.0
+                convo_until = time.monotonic() + 35.0
                 msg = reply or ("Keeping it open and relaying that instruction now." if sent else "Got it — keeping this open. Tell me if you want to open Chat for a deeper look.")
                 hist.append({"user": txt, "assistant": msg})
                 if len(hist) > 10:
@@ -2380,7 +2422,7 @@ def main(argv: List[str]) -> int:
                     pass
                 continue
             if intent == "discuss" and reply:
-                convo_until = time.monotonic() + 120.0
+                convo_until = time.monotonic() + 35.0
                 hist.append({"user": txt, "assistant": reply})
                 if len(hist) > 10:
                     del hist[:-10]
