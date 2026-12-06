@@ -56,6 +56,8 @@ PID_FILE = RT_DIR / "awnix-dictate.pid"
 STATE_FILE = RT_DIR / "awnix-dictate.state.json"
 CONFIG_FILE = Path.home() / ".config/awnix/dictate.json"
 LAST_DICTATION_FILE = Path.home() / ".cache/awnix/last-dictation.txt"
+DICTATE_LOG_FILE = Path.home() / ".cache/awnix/dictate.log"
+TRANSCRIBE_WATCHDOG_S = max(35.0, float(os.environ.get("AWNIX_DICTATE_WATCHDOG_S", "75.0")))
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL", "http://127.0.0.1:47931").rstrip("/")
 AWZEAL_URL = os.environ.get(
@@ -453,6 +455,16 @@ def _send_shortcut(mods: str, key: str, target_addr: str = "") -> None:
     _hyprctl("dispatch", "sendshortcut", f"{mods}, {key}, {target}")
 
 
+def _log_dictate(msg: str) -> None:
+    try:
+        DICTATE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(DICTATE_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> None:
     if not text:
         return
@@ -464,13 +476,21 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
         prev_clip = None
 
     try:
-        p = subprocess.Popen(["wl-copy", "--type", "text/plain;charset=utf-8"], stdin=subprocess.PIPE, env=env)
+        p = subprocess.Popen(
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
         p.communicate(text.encode("utf-8"), timeout=1.5)
-    except Exception:
+    except Exception as exc:
+        _log_dictate(f"wl-copy error: {exc}")
         return
 
     if target_addr:
-        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}")
+        _hyprctl("dispatch", "focuswindow", f"address:{target_addr}", timeout=1.0)
         time.sleep(0.05)
 
     is_term = any(k in (target_class or "").lower() for k in TERM_CLASSES)
@@ -481,7 +501,14 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
         def _restore() -> None:
             time.sleep(0.45)
             try:
-                rp = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, env=env)
+                rp = subprocess.Popen(
+                    ["wl-copy"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=env,
+                )
                 rp.communicate(prev_clip, timeout=1.5)
             except Exception:
                 pass
@@ -941,6 +968,7 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
         lvl.set_fraction(0.08)
 
         active_proc: Dict[str, Any] = {"proc": None}
+        transcribe_started_at: Dict[str, float] = {"ts": 0.0}
 
         def _stop_active_proc() -> None:
             p = active_proc.get("proc")
@@ -950,10 +978,27 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
                 except Exception:
                     pass
 
-        def _trigger_finish_now(*_) -> None:
+        def _trigger_finish_now(*_) -> bool:
             finish_now_ev.set()
+            if transcribe_started_at["ts"] == 0.0:
+                transcribe_started_at["ts"] = time.monotonic()
             _stop_active_proc()
             _set_ui("transcribing", "Stopping capture & transcribing…", 0.35)
+            return True
+
+        def _watchdog_tick() -> bool:
+            t_st = transcribe_started_at["ts"]
+            if t_st > 0.0 and (time.monotonic() - t_st) > TRANSCRIBE_WATCHDOG_S:
+                _log_dictate(f"watchdog fired after {TRANSCRIBE_WATCHDOG_S}s in transcribing phase; forcing clean exit")
+                cont_flag["on"] = False
+                stop_ev.set()
+                finish_now_ev.set()
+                _stop_active_proc()
+                a.quit()
+                return False
+            return True
+
+        GLib.timeout_add(1000, _watchdog_tick)
 
         btn_send = Gtk.Button(label="✓ Type Now")
         btn_send.add_css_class("dp-btn")
@@ -1016,134 +1061,160 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
             GLib.idle_add(_do)
 
         def _worker() -> None:
-            while not stop_ev.is_set():
-                finish_now_ev.clear()
-                _write_state("listening", "speak now")
-                _set_ui("listening", "Listening — speak to type…", 0.08)
+            try:
+                while not stop_ev.is_set():
+                    finish_now_ev.clear()
+                    transcribe_started_at["ts"] = 0.0
+                    _write_state("listening", "speak now")
+                    _set_ui("listening", "Listening — speak to type…", 0.08)
 
-                proc = subprocess.Popen(
-                    ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                )
-                active_proc["proc"] = proc
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                raw_buf = bytearray()
-                frames: List[bytes] = []
-                calib: List[float] = []
-                pre_buf: List[bytes] = []
-                speaking = False
-                hot = 0
-                silent = 0
-                thresh = 420.0
-                t0 = time.monotonic()
-                last_audio_ts = t0
-                try:
-                    while not stop_ev.is_set() and not finish_now_ev.is_set():
-                        now_m = time.monotonic()
-                        if not speaking and (now_m - t0) >= MAX_IDLE_WAIT_S:
-                            break
-                        if speaking and (now_m - last_audio_ts) >= PIPE_STALL_TIMEOUT_S:
-                            break
-                        ready, _, _ = select.select([fd], [], [], 0.25)
-                        if not ready:
-                            continue
-                        try:
-                            data = os.read(fd, FRAME_BYTES * 8)
-                        except OSError:
-                            break
-                        if not data:
-                            break
-                        last_audio_ts = time.monotonic()
-                        raw_buf.extend(data)
-                        while len(raw_buf) >= FRAME_BYTES:
-                            chunk = bytes(raw_buf[:FRAME_BYTES])
-                            del raw_buf[:FRAME_BYTES]
-                            rms = _frame_rms(chunk)
-                            if len(calib) < 12:
-                                calib.append(rms)
-                                pre_buf.append(chunk)
-                                if len(calib) == 12:
-                                    floor = sorted(calib)[len(calib) // 2]
-                                    thresh = max(380.0, min(2200.0, floor * 2.5 + 150.0))
-                                continue
-                            norm_lvl = min(1.0, rms / max(1200.0, thresh * 3.0))
-                            if not speaking:
-                                pre_buf.append(chunk)
-                                if len(pre_buf) > 15:
-                                    pre_buf.pop(0)
-                                if rms >= thresh:
-                                    hot += 1
-                                    if hot >= 3:
-                                        speaking = True
-                                        frames = list(pre_buf)
-                                        silent = 0
-                                        _set_ui("listening", "Recording voice…", max(0.3, norm_lvl))
-                                else:
-                                    hot = 0
-                            else:
-                                frames.append(chunk)
-                                if len(frames) % 5 == 0:
-                                    _set_ui("listening", f"Recording ({len(frames)*0.02:.1f}s)…", max(0.15, norm_lvl))
-                                if rms < thresh * 0.72:
-                                    silent += 1
-                                else:
-                                    silent = 0
-                                # Auto-stop only after a sustained pause (default 2.6s) so natural 1.5-2.5s
-                                # mid-sentence thinking pauses never cut off or split with '...'
-                                if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
-                                    finish_now_ev.set()
-                                    break
-                finally:
-                    active_proc["proc"] = None
-                    proc.terminate()
+                    proc = subprocess.Popen(
+                        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                    active_proc["proc"] = proc
+                    assert proc.stdout is not None
+                    fd = proc.stdout.fileno()
+                    raw_buf = bytearray()
+                    frames: List[bytes] = []
+                    calib: List[float] = []
+                    pre_buf: List[bytes] = []
+                    speaking = False
+                    hot = 0
+                    silent = 0
+                    thresh = 420.0
+                    t0 = time.monotonic()
+                    last_audio_ts = t0
                     try:
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        proc.kill()
+                        while not stop_ev.is_set() and not finish_now_ev.is_set():
+                            now_m = time.monotonic()
+                            if not speaking and (now_m - t0) >= MAX_IDLE_WAIT_S:
+                                break
+                            if speaking and (now_m - last_audio_ts) >= PIPE_STALL_TIMEOUT_S:
+                                _log_dictate(f"pipe stall detected after {PIPE_STALL_TIMEOUT_S}s ({len(frames)} frames captured)")
+                                break
+                            try:
+                                ready, _, _ = select.select([fd], [], [], 0.25)
+                            except (OSError, ValueError):
+                                break
+                            if not ready:
+                                continue
+                            try:
+                                data = os.read(fd, FRAME_BYTES * 8)
+                            except OSError:
+                                break
+                            if not data:
+                                break
+                            last_audio_ts = time.monotonic()
+                            raw_buf.extend(data)
+                            while len(raw_buf) >= FRAME_BYTES:
+                                chunk = bytes(raw_buf[:FRAME_BYTES])
+                                del raw_buf[:FRAME_BYTES]
+                                rms = _frame_rms(chunk)
+                                if len(calib) < 12:
+                                    calib.append(rms)
+                                    pre_buf.append(chunk)
+                                    if len(calib) == 12:
+                                        floor = sorted(calib)[len(calib) // 2]
+                                        thresh = max(380.0, min(2200.0, floor * 2.5 + 150.0))
+                                    continue
+                                norm_lvl = min(1.0, rms / max(1200.0, thresh * 3.0))
+                                if not speaking:
+                                    pre_buf.append(chunk)
+                                    if len(pre_buf) > 15:
+                                        pre_buf.pop(0)
+                                    if rms >= thresh:
+                                        hot += 1
+                                        if hot >= 3:
+                                            speaking = True
+                                            frames = list(pre_buf)
+                                            silent = 0
+                                            _set_ui("listening", "Recording voice…", max(0.3, norm_lvl))
+                                    else:
+                                        hot = 0
+                                else:
+                                    frames.append(chunk)
+                                    if len(frames) % 5 == 0:
+                                        _set_ui("listening", f"Recording ({len(frames)*0.02:.1f}s)…", max(0.15, norm_lvl))
+                                    if rms < thresh * 0.72:
+                                        silent += 1
+                                    else:
+                                        silent = 0
+                                    if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
+                                        finish_now_ev.set()
+                                        break
+                    finally:
+                        active_proc["proc"] = None
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=0.5)
+                            except Exception:
+                                pass
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
 
-                if stop_ev.is_set():
-                    break
-                # If user clicked "Type Now" before VAD tripped, transcribe pre_buf if non-empty
-                if not speaking and finish_now_ev.is_set() and pre_buf:
-                    frames = list(pre_buf)
-                if len(frames) < 12:
-                    if not cont_flag["on"]:
-                        _set_ui("done", "No speech detected", 0.05)
-                        time.sleep(1.1)
+                    if stop_ev.is_set():
                         break
-                    continue
+                    # If user clicked "Type Now" before VAD tripped, transcribe pre_buf if non-empty
+                    if not speaking and finish_now_ev.is_set() and pre_buf:
+                        frames = list(pre_buf)
+                    if len(frames) < 12:
+                        if not cont_flag["on"]:
+                            _set_ui("done", "No speech detected", 0.05)
+                            time.sleep(0.9)
+                            break
+                        continue
 
-                ctx_on = bool(ctx_flag["on"])
-                ctx_data = _harvest_system_context(target_class, target_title) if ctx_on else None
-                _write_state("transcribing", "whisper + context" if ctx_on else "whisper")
-                _set_ui("transcribing", "Transcribing + context auto-correct…" if ctx_on else "Transcribing…", 0.55)
-                raw = _transcribe_frames(frames, prompt=(ctx_data or {}).get("prompt", "") if ctx_on else "")
-                parsed = parse_dictation(raw, use_ai=ctx_on, context_enabled=ctx_on, context=ctx_data)
-                # Refresh active window right before typing if original closed
-                cur_addr, cur_cls, cur_title = _active_window_info(timeout=0.3)
-                use_addr = cur_addr or target_addr
-                use_cls = cur_cls or target_class
-                if cur_title:
-                    target_title = cur_title
-                if cur_cls:
-                    target_class = cur_cls
-                summary = _execute_parsed(parsed, use_addr, use_cls)
-                if summary:
-                    _write_state("done", summary)
-                    _set_ui("done", summary, 1.0)
-                    time.sleep(1.6 if not cont_flag["on"] else 0.7)
-                else:
-                    _set_ui("done", "Heard silence — skipped", 0.1)
-                    time.sleep(1.0)
+                    transcribe_started_at["ts"] = time.monotonic()
+                    ctx_on = bool(ctx_flag["on"])
+                    ctx_data = _harvest_system_context(target_class, target_title) if ctx_on else None
+                    _write_state("transcribing", "whisper + context" if ctx_on else "whisper")
+                    _set_ui("transcribing", "Transcribing + context auto-correct…" if ctx_on else "Transcribing…", 0.55)
+                    raw = _transcribe_frames(frames, prompt=(ctx_data or {}).get("prompt", "") if ctx_on else "")
+                    _log_dictate(f"stt_done frames={len(frames)} chars={len(raw)}")
+                    parsed = parse_dictation(raw, use_ai=ctx_on, context_enabled=ctx_on, context=ctx_data)
+                    cur_addr, cur_cls, cur_title = _active_window_info(timeout=0.3)
+                    use_addr = cur_addr or target_addr
+                    use_cls = cur_cls or target_class
+                    if cur_title:
+                        target_title = cur_title
+                    if cur_cls:
+                        target_class = cur_cls
+                    summary = _execute_parsed(parsed, use_addr, use_cls)
+                    transcribe_started_at["ts"] = 0.0
+                    if summary:
+                        _write_state("done", summary)
+                        _set_ui("done", summary, 1.0)
+                        time.sleep(1.4 if not cont_flag["on"] else 0.7)
+                    else:
+                        _set_ui("done", "Heard silence — skipped", 0.1)
+                        time.sleep(0.9)
 
-                if not cont_flag["on"]:
-                    break
+                    if not cont_flag["on"]:
+                        break
+            except Exception as exc:
+                _log_dictate(f"worker_error: {type(exc).__name__}: {exc}")
+                _set_ui("done", f"Dictation error: {exc}"[:56], 0.1)
+                time.sleep(1.2)
+            finally:
+                _stop_active_proc()
+                GLib.idle_add(a.quit)
 
-            GLib.idle_add(a.quit)
-
-        signal.signal(signal.SIGUSR1, lambda *_: _trigger_finish_now())
-        signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), finish_now_ev.set(), _stop_active_proc(), GLib.idle_add(a.quit)))
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _trigger_finish_now)
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (_cancel(), False)[1])
+        except Exception:
+            signal.signal(signal.SIGUSR1, lambda *_: (finish_now_ev.set(), _stop_active_proc()))
+            signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), finish_now_ev.set(), _stop_active_proc()))
         threading.Thread(target=_worker, daemon=True, name="dictate-rec").start()
 
     app.connect("activate", _on_activate)
