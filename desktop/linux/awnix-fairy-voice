@@ -360,17 +360,47 @@ def _fairy_hud(state: str, title: str, body: str) -> None:
         pass
 
 _PASSIVE_DEFLECTION_RE = re.compile(
-    r"(?:don'?t have (?:a )?(?:memory|visibility|access)|no visibility|cannot (?:check|inspect|access|verify)|"
-    r"can'?t (?:check|inspect|access|verify)|unable to (?:check|inspect|access)|working in the dark|"
+    r"(?:don'?t have (?:a )?(?:memory|visibility|access|(?:live )?tool)|no (?:visibility|live tool|tool)|"
+    r"cannot (?:check|inspect|access|verify)|can'?t (?:check|inspect|access|verify)|"
+    r"unable to (?:check|inspect|access|verify)|working in the dark|"
     r"don'?t recall past conversations)",
     re.IGNORECASE,
 )
 _ACTION_OR_DIAG_RE = re.compile(
     r"\b(?:check|status|why|down|broken|fix|restart|logs?|inspect|diagnose|investigate|search|find|"
     r"look up|what'?s running|service|container|port|mediaforge|waybar|gpu|memory|disk|cpu|network|"
-    r"fleet|agent|pack|tool|run|start|stop|open|create|delete|help me|figure out)\b",
+    r"fleet|agent|pack|tool|run|start|stop|open|create|delete|help me|figure out|relay|verify|integration)\b",
     re.IGNORECASE,
 )
+REQUIRE_WAKEWORD = os.environ.get("AWNIX_FAIRY_REQUIRE_WAKEWORD", "1") != "0"
+FOLLOWUP_WINDOW_S = max(5.0, min(20.0, float(os.environ.get("AWNIX_FAIRY_FOLLOWUP_S", "12.0"))))
+
+
+def _normalize_aither_brand(text: str) -> str:
+    """Enforce canonical Aither brand spelling on heard transcripts and spoken/displayed replies."""
+    s = text or ""
+    s = re.sub(r"\b(?:aether|ether)\s*relay\b", "AitherRelay", s, flags=re.I)
+    s = re.sub(r"\b(?:aether|ether)\s*os\b", "AitherOS", s, flags=re.I)
+    s = re.sub(r"\b(?:aether|ether)\s*zero\b", "AitherZero", s, flags=re.I)
+    s = re.sub(r"\b(?:aether|ether)\s*mesh\b", "AitherMesh", s, flags=re.I)
+    s = re.sub(r"\baetherium\b", "Aitherium", s, flags=re.I)
+    s = re.sub(r"\baether\b", "Aither", s, flags=re.I)
+    return s
+
+
+def _is_dictate_active() -> bool:
+    """Yield immediately whenever awnix-dictate is actively listening or transcribing."""
+    try:
+        st_p = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-dictate.state.json"
+        if st_p.is_file():
+            d = json.loads(st_p.read_text(encoding="utf-8"))
+            phase = str(d.get("phase") or "")
+            ts = float(d.get("ts") or 0.0)
+            if phase in ("listening", "transcribing") and (time.time() - ts) < 65.0:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _read_daemon_token() -> str:
@@ -418,6 +448,10 @@ def _ask_aither_agent(
         facts_list = card_ctx.get("facts") or []
         if facts_list:
             parts.append("Facts: " + " | ".join(str(x)[:200] for x in facts_list[:6]))
+    if _ACTION_OR_DIAG_RE.search(user_text or ""):
+        win_summary = _hypr_windows_summary(limit=8)
+        if win_summary:
+            parts.append(f"Open desktop windows on {ROOM_NODE_NAME}: {win_summary}")
     if recalled:
         parts.append(f"Recalled memory: {recalled[:260]}")
     parts.append(user_text)
@@ -966,6 +1000,359 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Hands-free zero-click voice desktop control (dictation, window focus, nav, prompt)
+# ---------------------------------------------------------------------------
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?|yo)\s+)?(?:aither|aether|ether)\b[\s,.:;-]*(?:please\s+)?",
+    re.I,
+)
+_DIRECT_DICTATE_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?)\s+)?(?:(?:aither|aether|ether)[\s,.:;-]+)?(?:please\s+)?"
+    r"(?:start|begin|turn\s+on|launch|open)?\s*(?:voice\s+)?dictat(?:ion|e)"
+    r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
+    re.I,
+)
+_DICTATE_ACTION_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:start|begin|turn\s+on|launch)\s+(?:voice\s+)?dictation|dictate)"
+    r"(?:\s+(?:and\s+)?(?P<send>send|submit|press\s+enter))?\s*[.!?]*$",
+    re.I,
+)
+_OPEN_AND_NAV_RE = re.compile(
+    r"^(?:please\s+)?(?:open(?:\s+up)?|focus|switch\s+to|go\s+to|bring\s+up|show(?:\s+me)?)\s+"
+    r"(?:the\s+)?(?P<target>[a-z0-9 ._-]{2,48}?)"
+    r"(?:\s*,\s*|\s+and\s+)(?:navigate\s+to|go\s+to|open|select|switch\s+to)\s+(?:the\s+)?(?P<session>.+?)"
+    r"(?:(?:\s*,\s*|\s+and\s+)(?:(?P<dictate>(?:start\s+(?:voice\s+)?dictation|let\s+me\s+prompt|dictate))|"
+    r"(?:prompt|put\s+in\s+(?:the\s+)?prompt|type|send)\s+(?P<prompt>.+)))?[.!?]*$",
+    re.I,
+)
+_NAV_ONLY_RE = re.compile(
+    r"^(?:please\s+)?navigate\s+to\s+(?:the\s+)?(?P<session>.+?)"
+    r"(?:(?:\s*,\s*|\s+and\s+)(?:(?P<dictate>(?:start\s+(?:voice\s+)?dictation|let\s+me\s+prompt|dictate))|"
+    r"(?:prompt|put\s+in\s+(?:the\s+)?prompt|type|send)\s+(?P<prompt>.+)))?[.!?]*$",
+    re.I,
+)
+_TELL_APP_RE = re.compile(
+    r"^(?:please\s+)?(?:tell|ask|prompt)\s+(?:the\s+)?(?P<target>antigravity|chromium|chrome|browser|terminal|foot|claude|codex|cursor|awsh)\s+"
+    r"(?:to\s+)?(?P<text>.+?)[.!?]*$",
+    re.I,
+)
+_PUT_PROMPT_RE = re.compile(
+    r"^(?:please\s+)?(?:put\s+in\s+(?:the\s+)?prompt|enter\s+(?:the\s+)?prompt|type\s+and\s+send|type)\s+(?P<text>.+?)[.!?]*$",
+    re.I,
+)
+_FOCUS_APP_RE = re.compile(
+    r"^(?:please\s+)?(?:open(?:\s+up)?|focus|switch\s+to|bring\s+up)\s+(?:the\s+)?"
+    r"(?P<target>(?:antigravity(?:\s+page|\s+window|\s+app)?|google\s+antigravity|chromium|chrome|browser|terminal|foot|decision\s+center|mission\s+control|media\s+forge|dark\s*matter|eusyra))\s*[.!?]*$",
+    re.I,
+)
+
+
+def _strip_wake_prefix(text: str) -> Tuple[str, bool]:
+    s = (text or "").strip()
+    m = _WAKE_PREFIX_RE.match(s)
+    if m:
+        return s[m.end():].strip(), True
+    return s, False
+
+
+def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
+    """Parse hands-free desktop voice actions; return None for normal conversational chat."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    # 1) Direct dictation trigger (works with OR without wake word)
+    m_dir = _DIRECT_DICTATE_RE.match(raw)
+    if m_dir:
+        return {"action": "dictate", "auto_send": bool(m_dir.group("send"))}
+
+    body, had_wake = _strip_wake_prefix(raw)
+    if not body:
+        return None
+
+    m_dict = _DICTATE_ACTION_RE.match(body)
+    if m_dict:
+        return {"action": "dictate", "auto_send": bool(m_dict.group("send"))}
+
+    # 2) Multi-step open/focus + navigate to session (+ optional dictate/prompt)
+    m_on = _OPEN_AND_NAV_RE.match(body)
+    if m_on:
+        return {
+            "action": "focus_and_navigate",
+            "target": m_on.group("target").strip(" ,."),
+            "session": m_on.group("session").strip(" ,."),
+            "then_dictate": bool(m_on.group("dictate")),
+            "prompt": (m_on.group("prompt") or "").strip(),
+        }
+
+    m_nav = _NAV_ONLY_RE.match(body)
+    if m_nav:
+        return {
+            "action": "focus_and_navigate",
+            "target": "",
+            "session": m_nav.group("session").strip(" ,."),
+            "then_dictate": bool(m_nav.group("dictate")),
+            "prompt": (m_nav.group("prompt") or "").strip(),
+        }
+
+    # 3) Direct prompt/type into app or focused window
+    m_tell = _TELL_APP_RE.match(body)
+    if m_tell:
+        return {
+            "action": "prompt_app",
+            "target": m_tell.group("target").strip().lower(),
+            "text": m_tell.group("text").strip(),
+            "submit": True,
+        }
+
+    m_put = _PUT_PROMPT_RE.match(body)
+    if m_put:
+        low_b = body.lower()
+        submit = ("prompt" in low_b) or ("and send" in low_b)
+        return {
+            "action": "prompt_app",
+            "target": "",
+            "text": m_put.group("text").strip(),
+            "submit": submit,
+        }
+
+    # 4) Explicit app/window focus
+    m_foc = _FOCUS_APP_RE.match(body)
+    if m_foc and (had_wake or body.lower().startswith(("switch to", "focus", "open up"))):
+        return {
+            "action": "focus_app",
+            "target": m_foc.group("target").strip(),
+        }
+
+    return None
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = Path(rt) / "hypr"
+        if hdir.is_dir():
+            cands = sorted(hdir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _hyprctl(*args: str, timeout: float = 1.5) -> str:
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=timeout
+        )
+    except Exception:
+        return ""
+
+
+def _hypr_clients() -> List[Dict[str, Any]]:
+    try:
+        raw = _hyprctl("clients", "-j", timeout=1.5)
+        data = json.loads(raw or "[]")
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _hypr_windows_summary(limit: int = 8) -> str:
+    out: List[str] = []
+    for c in _hypr_clients():
+        cls = str(c.get("class") or "")
+        title = str(c.get("title") or "")
+        if cls.lower() == "desk":
+            continue
+        out.append(f"{cls}: {title[:42]}")
+        if len(out) >= limit:
+            break
+    return "; ".join(out)
+
+
+def _match_hypr_window(target: str, clients: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    t = re.sub(r"\b(?:the|up|page|window|app|tab)\b", " ", (target or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return None
+    want_browser = any(w in (target or "").lower() for w in ("page", "browser", "chrome", "chromium", "tab"))
+    items = clients if clients is not None else _hypr_clients()
+    best: Optional[Tuple[int, Dict[str, Any]]] = None
+    for c in items:
+        cls = str(c.get("class") or "").lower()
+        title = str(c.get("title") or "").lower()
+        if cls == "desk":
+            continue
+        score = 0
+        if t in cls:
+            score += 6
+        if t in title:
+            score += 5
+        if t == "terminal" and cls in ("foot", "kitty", "alacritty", "wezterm", "ghostty", "awnix-awsh"):
+            score += 8
+        if t in ("chrome", "chromium", "browser") and ("chrom" in cls or "browser" in cls):
+            score += 8
+        if "antigravity" in t:
+            if want_browser and "chrom" in cls and "antigravity" in title:
+                score += 12
+            elif cls == "antigravity":
+                score += 10
+            elif "antigravity" in title:
+                score += 9
+        # Token overlap fallback for session titles (e.g. "dgx spark outage voice")
+        toks = [w for w in re.findall(r"[a-z0-9]{3,}", t) if w not in ("the", "and", "for", "session")]
+        if toks:
+            hits = sum(1 for w in toks if w in title or w in cls)
+            if hits >= max(1, (len(toks) + 1) // 2):
+                score += hits * 2
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, c)
+    return best[1] if best else None
+
+
+def _cdp_activate_tab(query: str) -> Optional[str]:
+    """If Chromium CDP (:9222/:9223) is open, switch to a matching tab by title/URL."""
+    toks = [w for w in re.findall(r"[a-z0-9]{3,}", (query or "").lower()) if w not in ("the", "and", "session", "page")]
+    if not toks:
+        return None
+    for port in (9222, 9223):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=0.3) as r:
+                tabs = json.loads(r.read().decode("utf-8", errors="ignore"))
+            best_tab = None
+            best_hits = 0
+            for tab in tabs:
+                if tab.get("type") != "page":
+                    continue
+                hay = f"{tab.get('title', '')} {tab.get('url', '')}".lower()
+                hits = sum(1 for w in toks if w in hay)
+                if hits > best_hits:
+                    best_hits = hits
+                    best_tab = tab
+            if best_tab and best_tab.get("id"):
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/json/activate/{best_tab['id']}", timeout=0.3).close()
+                return str(best_tab.get("title") or best_tab.get("id"))
+        except Exception:
+            continue
+    return None
+
+
+def _inject_prompt_to_window(text: str, target_addr: str = "", *, submit: bool = True) -> bool:
+    """Clipboard-preserving paste + optional Return into Hyprland window (no wtype/ydotool needed)."""
+    if not text:
+        return False
+    env = _hypr_env()
+    prev_clip: Optional[bytes] = None
+    try:
+        prev_clip = subprocess.check_output(["wl-paste", "-n"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+    except Exception:
+        prev_clip = None
+    try:
+        p = subprocess.Popen(["wl-copy", "--type", "text/plain;charset=utf-8"], stdin=subprocess.PIPE, env=env)
+        p.communicate(text.encode("utf-8"), timeout=1.5)
+    except Exception:
+        return False
+
+    target = f"address:{target_addr}" if target_addr else "activewindow"
+    if target_addr:
+        _hyprctl("dispatch", "focuswindow", target)
+        time.sleep(0.08)
+    _hyprctl("dispatch", "sendshortcut", f"CTRL, V, {target}")
+    if submit:
+        time.sleep(0.10)
+        _hyprctl("dispatch", "sendshortcut", f", Return, {target}")
+    if prev_clip is not None:
+        def _restore() -> None:
+            time.sleep(0.45)
+            try:
+                rp = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, env=env)
+                rp.communicate(prev_clip, timeout=1.5)
+            except Exception:
+                pass
+        threading.Thread(target=_restore, daemon=True).start()
+    return True
+
+
+def _launch_dictate_handsfree(*, auto_send: bool = False) -> bool:
+    """Invoke ~/.local/bin/awnix-dictate synchronously so fairy mic yields cleanly while dictating."""
+    dictate_bin = str(Path.home() / ".local/bin/awnix-dictate")
+    if not os.path.isfile(dictate_bin):
+        dictate_bin = "awnix-dictate"
+    try:
+        res = subprocess.run([dictate_bin, "toggle"], env=_hypr_env(), timeout=90, check=False)
+        if auto_send and res.returncode == 0:
+            time.sleep(0.12)
+            _hyprctl("dispatch", "sendshortcut", ", Return, activewindow")
+        return res.returncode == 0
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] hands-free dictate launch error: {exc}", flush=True)
+        return False
+
+
+def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
+    """Execute a parsed voice desktop intent and return (ok, spoken_confirmation)."""
+    act = intent.get("action")
+
+    if act == "dictate":
+        auto_send = bool(intent.get("auto_send"))
+        _fairy_hud("acting", "Voice Dictation", "Listening to type into focused window...")
+        ok = _launch_dictate_handsfree(auto_send=auto_send)
+        if ok:
+            return True, ("Dictation sent." if auto_send else "Dictation done.")
+        return False, "Could not start voice dictation."
+
+    if act == "focus_app":
+        target = str(intent.get("target") or "")
+        win = _match_hypr_window(target)
+        if win and win.get("address"):
+            _hyprctl("dispatch", "focuswindow", f"address:{win['address']}")
+            return True, f"Switched to {win.get('title') or target}."
+        return False, f"I didn't see an open {target} window."
+
+    if act == "focus_and_navigate":
+        target = str(intent.get("target") or "")
+        session = str(intent.get("session") or "")
+        win = _match_hypr_window(target) if target else None
+        if win is None and session:
+            win = _match_hypr_window(session)
+        addr = str((win or {}).get("address") or "")
+        if addr:
+            _hyprctl("dispatch", "focuswindow", f"address:{addr}")
+            time.sleep(0.12)
+        tab_title = _cdp_activate_tab(session) if session else None
+        prompt_txt = str(intent.get("prompt") or "")
+        if prompt_txt:
+            _inject_prompt_to_window(prompt_txt, addr, submit=True)
+            return True, f"Navigated and sent your prompt to {target or 'the active window'}."
+        if intent.get("then_dictate"):
+            _launch_dictate_handsfree(auto_send=False)
+            return True, f"Focused {tab_title or (win or {}).get('title') or target} and ran dictation."
+        if tab_title:
+            return True, f"Opened {tab_title} — ready for your prompt."
+        if addr:
+            return True, f"Focused {(win or {}).get('title') or target}. Ready for {session or 'your prompt'}."
+        return False, f"Could not find {target or session} open on the desktop."
+
+    if act == "prompt_app":
+        target = str(intent.get("target") or "")
+        text = str(intent.get("text") or "")
+        submit = bool(intent.get("submit", True))
+        win = _match_hypr_window(target) if target else None
+        addr = str((win or {}).get("address") or "")
+        ok = _inject_prompt_to_window(text, addr, submit=submit)
+        if ok:
+            verb = "Sent" if submit else "Typed"
+            dest = f" to {target}" if target else ""
+            return True, f"{verb} your prompt{dest}."
+        return False, "Could not inject your prompt into the window."
+
+    return False, ""
 
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
@@ -3011,7 +3398,36 @@ def _self_test() -> int:
     assert _should_persist_bubble({"text": "Backup completed cleanly.", "source": "awrise"}) is False
     ok_dead, detail_dead = _check_cloner_health("http://127.0.0.1:1", timeout=0.5)
     assert ok_dead is False and "aitheros-addon-voice-cloner.service" in detail_dead, f"bad cloner health: {detail_dead}"
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness verified)")
+
+    # Hands-free voice desktop action intent tests
+    i1 = parse_voice_desktop_intent("start voice dictation")
+    assert i1 == {"action": "dictate", "auto_send": False}, i1
+    i2 = parse_voice_desktop_intent("Aither, start voice dictation")
+    assert i2 == {"action": "dictate", "auto_send": False}, i2
+    i3 = parse_voice_desktop_intent("Aither, dictate and send")
+    assert i3 == {"action": "dictate", "auto_send": True}, i3
+    i4 = parse_voice_desktop_intent("Aither, open up the antigravity page, navigate to the DGX Spark outage voice session")
+    assert i4 and i4["action"] == "focus_and_navigate" and "antigravity" in i4["target"].lower() and "dgx spark" in i4["session"].lower(), i4
+    i5 = parse_voice_desktop_intent("Aither, tell antigravity check the fleet status")
+    assert i5 == {"action": "prompt_app", "target": "antigravity", "text": "check the fleet status", "submit": True}, i5
+    # Normal conversational speech must NOT false-trigger desktop actions
+    assert parse_voice_desktop_intent("Aither, how is the weather today?") is None
+    assert parse_voice_desktop_intent("Aither, explain how awpack works") is None
+    assert parse_voice_desktop_intent("I was talking about starting a project") is None
+    # Hyprland window matcher test (prefers Chromium Antigravity when 'page' is asked)
+    mock_wins = [
+        {"address": "0x1", "class": "antigravity", "title": "Full Platform Audit"},
+        {"address": "0x2", "class": "chromium-browser", "title": "Google Antigravity - Chromium"},
+        {"address": "0x3", "class": "Desk", "title": "Aither spirit"},
+    ]
+    assert (_match_hypr_window("antigravity page", mock_wins) or {}).get("address") == "0x2"
+    assert (_match_hypr_window("antigravity", mock_wins) or {}).get("address") == "0x1"
+    # Brand spelling normalization + wake-word & deflection stop-gate checks (#92)
+    assert _normalize_aither_brand("I can't verify the Aether relay integration on AetherOS") == "I can't verify the AitherRelay integration on AitherOS"
+    assert _normalize_aither_brand("Hey Aether") == "Hey Aither"
+    assert REQUIRE_WAKEWORD is True and FOLLOWUP_WINDOW_S <= 15.0
+    assert _PASSIVE_DEFLECTION_RE.search("I don't have a live tool for that in this session.") is not None
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/brand verified)")
     return 0
 
 
@@ -3185,33 +3601,40 @@ def main(argv: List[str]) -> int:
         nonlocal convo_until, convo_mode, consec_ignores
         convo_mode = "free"
         consec_ignores = 0
-        print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {txt!r}", flush=True)
-        _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"“{txt}”")
-        recalled = _awm_recall_snippet(txt)
-        _fairy_hud("acting", "⚡ Aither thinking…", txt)
-        agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", card_ctx=active_card, recalled=recalled)
+        norm_txt = _normalize_aither_brand(txt)
+        print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {norm_txt!r}", flush=True)
+        _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"You said: “{norm_txt}”")
+        recalled = _awm_recall_snippet(norm_txt)
+        _fairy_hud("acting", "⚡ Aither thinking…", f"You said: {norm_txt}")
+        agent_res = _ask_aither_agent(norm_txt, session_id="fairy-desktop", card_ctx=active_card, recalled=recalled)
+        card_meta = {
+            "kind": "voice_reply",
+            "source": "awnix-fairy-voice",
+            "host": ROOM_NODE_NAME,
+            "title": f'You said: "{norm_txt[:140]}"',
+            "heard": norm_txt,
+        }
         if agent_res and agent_res.get("reply"):
-            reply = clean_for_speech(agent_res["reply"], max_chars=480)
-            # Give a full 45s follow-up window (plus estimated speech duration so speaking never eats your turn)
-            est_speak_s = min(25.0, max(3.0, len(reply) / 14.0))
-            convo_until = time.monotonic() + est_speak_s + 45.0
+            reply = _normalize_aither_brand(clean_for_speech(agent_res["reply"], max_chars=480))
+            # Short ~12s follow-up window after Aither finishes speaking so ambient dictation is never eavesdropped
+            est_speak_s = min(20.0, max(2.5, len(reply) / 14.0))
+            convo_until = time.monotonic() + est_speak_s + FOLLOWUP_WINDOW_S
             hist = convo_history.setdefault("_desktop", [])
-            hist.append({"user": txt, "assistant": reply})
+            hist.append({"user": norm_txt, "assistant": reply})
             if len(hist) > 12:
                 del hist[:-12]
             _save_convo_memory(convo_history)
             _fairy_hud("speaking", "✦ Aither", reply)
             try:
-                speech_q.put_nowait(("aither", reply))
+                speech_q.put_nowait(("aither", reply, card_meta))
             except queue.Full:
                 pass
         else:
-            # Don't silently kill the conversation on a transient timeout
-            convo_until = time.monotonic() + 30.0
-            fallback = "Sorry, that request timed out — say that again and I'll stay with you."
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S
+            fallback = "Sorry, that request timed out — say Aither and try again."
             _fairy_hud("speaking", "✦ Aither", fallback)
             try:
-                speech_q.put_nowait(("aither", fallback))
+                speech_q.put_nowait(("aither", fallback, card_meta))
             except queue.Full:
                 pass
 
@@ -3252,19 +3675,21 @@ def main(argv: List[str]) -> int:
                     except queue.Full:
                         pass
 
-        if _is_mic_muted():
-            time.sleep(1.8)
+        if _is_mic_muted() or _is_dictate_active():
+            time.sleep(1.2)
             continue
 
         # Unified listen loop: biometrics ALWAYS runs (blocking TV/room speakers).
-        # Wake word without card keywords enters full multi-turn "free" conversation mode
-        # instead of hijacking your discussion into an old Decision Card!
+        # Wake word required by default (AWNIX_FAIRY_REQUIRE_WAKEWORD=1) with short ~12s follow-up window
+        # so ambient room speech or Antigravity dictation is never eavesdropped.
         in_window = time.monotonic() < convo_until
         txt = _listen_one_utterance(max_wait_s=8.0 if not cards else 10.0, active_convo=in_window)
-        if not txt:
+        if not txt or _is_dictate_active():
             continue
+        txt = _normalize_aither_brand(txt)
         is_wake = bool(_WAKE_RE.search(txt))
-        if not is_wake and not in_window:
+        is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt))
+        if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
         if in_window and _CONVO_END_RE.search(txt):
             convo_until = 0.0
@@ -3273,6 +3698,37 @@ def main(argv: List[str]) -> int:
                 speech_q.put_nowait(("aither", "Got it — talk soon."))
             except queue.Full:
                 pass
+            continue
+
+        # Fast-path hands-free desktop voice action router (dictation, focus/nav, direct prompting)
+        desktop_intent = parse_voice_desktop_intent(txt)
+        if desktop_intent is not None:
+            won_act, act_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_act:
+                print(f"[awnix-fairy-voice] desktop action yielded to {act_winner}: {txt!r}", flush=True)
+                continue
+            print(f"[awnix-fairy-voice] desktop voice action: {desktop_intent!r} from {txt!r}", flush=True)
+            _fairy_hud("acting", f"Aither action ({desktop_intent['action']})", f"You said: {txt}")
+            ok_act, spoken_act = _execute_voice_desktop_intent(desktop_intent)
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S if is_wake else 0.0
+            if spoken_act:
+                act_meta = {
+                    "kind": "voice_action",
+                    "source": "awnix-fairy-voice",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'You said: "{txt[:140]}"',
+                    "heard": txt,
+                }
+                try:
+                    speech_q.put_nowait(("aither", _normalize_aither_brand(spoken_act), act_meta))
+                except queue.Full:
+                    pass
             continue
 
         is_card_topic = bool(_CARD_TOPIC_RE.search(txt))
