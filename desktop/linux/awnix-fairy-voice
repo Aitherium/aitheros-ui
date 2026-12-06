@@ -156,6 +156,12 @@ class _RoomEarArbiter:
         self._started = True
         threading.Thread(target=self._recv_loop, daemon=True, name="room-ear-rx").start()
         threading.Thread(target=self._cursor_loop, daemon=True, name="room-ear-idle").start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True, name="room-ear-hb").start()
+
+    def _heartbeat_loop(self) -> None:
+        while True:
+            self._broadcast(claiming=False, rms=-60.0)
+            time.sleep(1.5)
 
     def _cursor_loop(self) -> None:
         while True:
@@ -219,8 +225,10 @@ class _RoomEarArbiter:
         except Exception:
             pass
 
-    def try_claim(self, rms: float = -30.0, wait_s: float = 0.08) -> Tuple[bool, str]:
-        """Broadcast a room claim, wait 80ms for peers, and elect 1 deterministic winner."""
+    def try_claim(self, rms: float = -30.0, wait_s: float = 0.08, include_presence: bool = True) -> Tuple[bool, str]:
+        """Broadcast a room claim, wait 80ms for peers, and elect 1 deterministic winner.
+        If another machine in the room is actively being used (idle_s < 15s) and we are not,
+        yield to that active machine automatically so only ONE machine speaks in the room."""
         my_idle = self.idle_seconds()
         self._broadcast(claiming=True, rms=rms)
         time.sleep(wait_s)
@@ -228,7 +236,8 @@ class _RoomEarArbiter:
         cands = [(0 if my_idle < 15.0 else 1, my_idle, -rms, self.node)]
         with self._lock:
             for p in list(self._peers.values()):
-                if now - p["ts"] <= 1.2 and p.get("claiming"):
+                age = now - p["ts"]
+                if (age <= 1.2 and p.get("claiming")) or (include_presence and age <= 4.5):
                     pi = float(p.get("idle_s", 999.0))
                     pr = float(p.get("rms", -60.0))
                     cands.append((0 if pi < 15.0 else 1, pi, -pr, str(p["node"])))
@@ -2213,6 +2222,10 @@ def main(argv: List[str]) -> int:
                 if cid and cid not in announced_ids:
                     announced_ids.add(cid)
                     active_card_id = cid
+                    won_room, room_winner = _ROOM_EAR.try_claim(rms=-25.0, wait_s=0.06, include_presence=True)
+                    if not won_room:
+                        print(f"[awnix-fairy-voice] card {cid} announcement yielded to active room device {room_winner}", flush=True)
+                        continue
                     convo_until = time.monotonic() + 120.0
                     ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                     try:
