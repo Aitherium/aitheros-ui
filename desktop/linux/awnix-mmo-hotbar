@@ -233,30 +233,56 @@ NUM_LEVELS = len(LEVEL_META)
 SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
 
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
-    {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 85, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
-    {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 86, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle"},
+    {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
+    {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
+    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "AgentDo",    "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
+    {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "ReadAloud",  "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Read selected/clipboard text aloud via Chatterbox Fairy (Accessibility)", "cmd": "~/.local/bin/awnix-agent-do --read-clipboard"},
     {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
-    {"id": "brain_pillars", "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "domains": ["code", "web", "files", "comms", "ops"], "base": 82, "desc": "Full 6 Pillars Cognitive Spine + Active Neurons + Flame Graph", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
-    {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["code", "comms", "ops"],                 "base": 80, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame"},
-    {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 78, "desc": "Demiurge Code Forge — AST audit, diff & refactor", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"},
-    {"id": "awgit_status",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "domains": ["code"],                                 "base": 76, "desc": "Semantic awgit status, leases & attribution ledger", "cmd": "foot --title='awGit Status' -e bash -lc 'awgit --help | head -n 30; echo \"\"; exec bash'"},
+    {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "code", "files", "comms", "ops"], "base": 84, "desc": "Capture screen region & ask local vision agent to explain or act", "cmd": "~/.local/bin/awnix-vision region"},
+    {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 78, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
+    {"id": "brain_pillars", "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "domains": ["ops", "code", "web", "files", "comms"], "base": 79, "desc": "Full 6 Pillars Cognitive Spine + Active Neurons + Flame Graph", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
+    {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["ops", "code", "comms"],                 "base": 74, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame"},
+    {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 82, "desc": "Demiurge Code Forge — AST audit, diff & refactor", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"},
+    {"id": "awgit_status",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "domains": ["code"],                                 "base": 58, "desc": "Semantic awgit status, leases & attribution ledger", "cmd": "foot --title='awGit Status' -e bash -lc 'awgit --help | head -n 30; echo \"\"; exec bash'"},
     {"id": "deep_research", "icon": "\uf002", "color": "#38BDF8", "label": "Research",   "domains": ["web", "code", "comms"],                 "base": 79, "desc": "Lyra Evidence-Grounded Research Studio", "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"},
-    {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "files", "comms", "code"],        "base": 77, "desc": "Capture screen region & ask local vision model", "cmd": "~/.local/bin/awnix-vision region"},
-    {"id": "voice_council", "icon": "\uf0c0", "color": "#00E5FF", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 78, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "~/.local/bin/awnix-mission-control"},
-    {"id": "read_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "domains": ["comms", "ops", "web"],                  "base": 74, "desc": "Aither Fairy summarizes & reads top Decision Card aloud", "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
-    {"id": "decisions_hub", "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "domains": ["comms", "ops"],                         "base": 75, "desc": "Local Obsidian Decision Center (1-click answer & clear)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
-    {"id": "media_gen",     "icon": "\uf03e", "color": "#EC4899", "label": "MediaGen",   "domains": ["files", "web"],                         "base": 75, "desc": "Iris Media Director & SANA local image/video forge", "cmd": "~/.local/bin/awnix-media-director"},
-    {"id": "strata_files",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "domains": ["files", "ops"],                         "base": 76, "desc": "AitherStrata Mesh File Manager (drag-drop & Taildrop)", "cmd": "~/.local/bin/awnix-strata-files"},
-    {"id": "adk_doctor",    "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "domains": ["ops", "code"],                          "base": 74, "desc": "Run adk doctor + GPU/VRAM/mesh diagnostics", "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; echo \"\"; read -n1 -r -p \"Press any key...\"'"},
-    {"id": "awrise_wakes",  "icon": "\uf017", "color": "#FBBF24", "label": "awRise",     "domains": ["ops", "code"],                          "base": 70, "desc": "Inspect & schedule awrise autonomous wakes", "cmd": "foot --title='awRise Wakes' -e bash -lc 'awrise list; echo \"\"; exec bash'"},
+    {"id": "voice_council", "icon": "\uf0c0", "color": "#00E5FF", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 81, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "~/.local/bin/awnix-mission-control"},
+    {"id": "read_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "domains": ["comms", "ops", "web"],                  "base": 80, "desc": "Aither Fairy summarizes & reads top Decision Card aloud", "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
+    {"id": "decisions_hub", "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "domains": ["comms", "ops"],                         "base": 79, "desc": "Local Obsidian Decision Center (1-click answer & clear)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+    {"id": "media_gen",     "icon": "\uf03e", "color": "#EC4899", "label": "MediaGen",   "domains": ["files", "web"],                         "base": 78, "desc": "Iris Media Director & SANA local image/video forge", "cmd": "~/.local/bin/awnix-media-director"},
+    {"id": "strata_files",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "domains": ["files", "ops"],                         "base": 78, "desc": "AitherStrata Mesh File Manager (drag-drop & Taildrop)", "cmd": "~/.local/bin/awnix-strata-files"},
+    {"id": "adk_doctor",    "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "domains": ["ops", "code"],                          "base": 78, "desc": "Run adk doctor + GPU/VRAM/mesh diagnostics", "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; echo \"\"; read -n1 -r -p \"Press any key...\"'"},
+    {"id": "awrise_wakes",  "icon": "\uf017", "color": "#FBBF24", "label": "awRise",     "domains": ["ops", "code"],                          "base": 68, "desc": "Inspect & schedule awrise autonomous wakes", "cmd": "foot --title='awRise Wakes' -e bash -lc 'awrise list; echo \"\"; exec bash'"},
     {"id": "atlas_ops",     "icon": "\uf57d", "color": "#38BDF8", "label": "AtlasOps",   "domains": ["ops", "files"],                         "base": 73, "desc": "Atlas Fleet Ops Bridge & GPU telemetry", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'"},
-    {"id": "vera_specs",    "icon": "\uf058", "color": "#4ADE80", "label": "VeraSpec",   "domains": ["code", "web"],                          "base": 68, "desc": "Vera API Contract & Spec Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"},
-    {"id": "hera_comms",    "icon": "\uf1ea", "color": "#F87171", "label": "HeraWire",   "domains": ["comms", "web"],                         "base": 68, "desc": "Hera Newsroom & Launch Broadcast Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"},
-    {"id": "warm_kv",       "icon": "\uf0e7", "color": "#00E5FF", "label": "WarmKV",     "domains": ["code", "comms", "ops"],                 "base": 71, "desc": "Pre-warm shared room prefix in GPU KV+DeltaNet slot", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
-    {"id": "compact_ctx",   "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "domains": ["code", "comms"],                        "base": 69, "desc": "Surgically compact older unpinned context turns", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
+    {"id": "vera_specs",    "icon": "\uf058", "color": "#4ADE80", "label": "VeraSpec",   "domains": ["code", "web"],                          "base": 66, "desc": "Vera API Contract & Spec Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"},
+    {"id": "hera_comms",    "icon": "\uf1ea", "color": "#F87171", "label": "HeraWire",   "domains": ["comms", "web"],                         "base": 66, "desc": "Hera Newsroom & Launch Broadcast Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"},
+    {"id": "warm_kv",       "icon": "\uf0e7", "color": "#00E5FF", "label": "WarmKV",     "domains": ["ops", "code", "comms"],                 "base": 69, "desc": "Pre-warm shared room prefix in GPU KV+DeltaNet slot", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
+    {"id": "compact_ctx",   "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "domains": ["ops", "code", "comms"],                 "base": 67, "desc": "Surgically compact older unpinned context turns", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
     {"id": "fleet_pulse",   "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "domains": ["ops"],                                  "base": 67, "desc": "Live AitherOS Fleet Pulse across all nodes", "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"},
     {"id": "skills_hub",    "icon": "\uf542", "color": "#FACC15", "label": "SkillHub",   "domains": ["web", "code", "files", "comms", "ops"], "base": 64, "desc": "Browse & install AitherOS Agent Skills", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/skills?embed=1&host=os'"},
 ]
+
+# Dynamic Right-Wing Context Profiles: accessibility + agentic computer-use first!
+# Each domain prioritizes actions where agents act FOR you + zero-friction A11y.
+DOMAIN_WING_ORDER: Dict[str, List[str]] = {
+    "code":  ["agent_do", "code_forge", "screen_ai", "touch_keys"],
+    "web":   ["agent_do", "read_aloud", "screen_ai", "deep_research"],
+    "comms": ["agent_do", "read_card", "voice_council", "decisions_hub"],
+    "files": ["agent_do", "screen_ai", "media_gen", "strata_files"],
+    "ops":   ["agent_do", "adk_doctor", "brain_pillars", "decisions_hub"],
+}
+
+MAGNIFY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-magnify.state.json"
+
+
+def _read_magnify_state() -> Dict[str, Any]:
+    try:
+        if MAGNIFY_STATE_FILE.is_file():
+            d = json.loads(MAGNIFY_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"active": False, "zoom": 1.0, "mode": "zoom"}
 
 DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps1": [
@@ -1120,6 +1146,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
             b.connect("clicked", _on_wclick)
+            rc = Gtk.GestureClick.new()
+            rc.set_button(3)
+            def _on_wrclick(_g, _n, _x, _y, _wi=w_idx):
+                items = state.get("wing_items") or []
+                if 0 <= _wi < len(items):
+                    it = items[_wi]
+                    rcmd = str(it.get("rclick_cmd") or "").strip()
+                    if rcmd:
+                        b.add_css_class("flash")
+                        GLib.timeout_add(190, lambda: (b.remove_css_class("flash"), False)[1])
+                        _launch(rcmd)
+            rc.connect("pressed", _on_wrclick)
+            b.add_controller(rc)
             return {"btn": b, "ico": ico, "lbl": lbl}
 
         for wi in range(2):
@@ -1384,9 +1423,13 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 for c in state["live_clients"]
             )
 
-            # Update Context-Adaptive Left & Right Wing Slots from active window domain,
-            # strictly deduped against every label/cmd currently visible on the active main F1..F10 level.
-            dom_now_w = str(state.get("active_domain") or "web").upper()[:5]
+            # Update Context-Adaptive Left & Right Wing Slots:
+            #   Left Wing (0..1): Always-accessible Input & Accessibility pair [Dictate] [Magnify]
+            #                     (Magnify dynamically displays live zoom state e.g. 2x / Loupe!)
+            #   Right Wing (2..5): Context-shifting Agentic Computer-Use & Accessibility actions
+            #                      tailored to active window domain + live pending signals.
+            dom_key = str(state.get("active_domain") or "web").lower()
+            dom_now_w = dom_key.upper()[:5]
             wing_dom_lbl.set_text(dom_now_w)
             main_labels = set()
             main_cmds = set()
@@ -1396,30 +1439,80 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         main_labels.add(str(it_m.get("label") or "").strip().lower())
                         main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
             elif meta["kind"] in ("adaptive_skills", "skills_packs"):
-                r_main = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
+                r_main = state.get("adaptive_skills") or _ranked_adaptive_skills(dom_key)
                 chunk_m = r_main[:10] if meta["kind"] == "adaptive_skills" else r_main[10:20]
                 for it_m in chunk_m:
                     main_labels.add(str(it_m.get("label") or "").strip().lower())
                     main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
-            ranked_w = [
-                sk for sk in (state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web")))
-                if str(sk.get("label") or "").strip().lower() not in main_labels
-                and str(sk.get("cmd") or "").strip().lower() not in main_cmds
-            ]
-            wing_items = ranked_w[:5]
+
+            pool_by_id = {str(sk.get("id") or ""): dict(sk) for sk in ADAPTIVE_SKILL_POOL}
+            mag_st = _read_magnify_state()
+            mag_active = bool(mag_st.get("active"))
+            mag_zoom = float(mag_st.get("zoom") or 1.0)
+            mag_mode = str(mag_st.get("mode") or "zoom")
+
+            dictate_it = dict(pool_by_id["voice_dictate"])
+            dictate_it["domain_match"] = False
+            magnify_it = dict(pool_by_id["sys_magnify"])
+            if mag_active:
+                magnify_it["label"] = "Loupe" if mag_mode == "loupe" else f"Mag {mag_zoom:.2g}×"
+                magnify_it["domain_match"] = True
+            else:
+                magnify_it["domain_match"] = False
+
+            left_items = [dictate_it, magnify_it]
+            used_ids = {"voice_dictate", "sys_magnify"}
+
+            # Build 4 Right-Wing dynamic slots: domain-specific agent/a11y actions + Copilot rail
+            right_items: List[Dict[str, Any]] = []
+            for sid in DOMAIN_WING_ORDER.get(dom_key, DOMAIN_WING_ORDER["web"]):
+                if len(right_items) >= 3:
+                    break
+                sk = pool_by_id.get(sid)
+                if not sk or sid in used_ids:
+                    continue
+                if str(sk.get("label") or "").strip().lower() in main_labels:
+                    continue
+                item_copy = dict(sk)
+                item_copy["domain_match"] = True
+                right_items.append(item_copy)
+                used_ids.add(sid)
+
+            # Fill any remaining Right-Wing slots (up to 3 before Copilot) from ranked adaptive skills
+            if len(right_items) < 3:
+                for sk in (state.get("adaptive_skills") or _ranked_adaptive_skills(dom_key)):
+                    if len(right_items) >= 3:
+                        break
+                    sid = str(sk.get("id") or "")
+                    if sid in used_ids:
+                        continue
+                    if str(sk.get("label") or "").strip().lower() in main_labels:
+                        continue
+                    if str(sk.get("cmd") or "").strip().lower() in main_cmds:
+                        continue
+                    right_items.append(dict(sk))
+                    used_ids.add(sid)
+
+            # Slot 5 (far right): live Copilot agent rail (or 4th domain action if Copilot already on main bar)
             if "copilot" not in main_labels and "awcopilot" not in main_labels:
-                wing_items.append({
+                right_items.append({
                     "id": "wing-copilot",
                     "icon": "\uf0e6",
                     "color": "#38BDF8",
                     "label": "Copilot",
-                    "desc": "Toggle live awcopilot rail",
+                    "desc": "Toggle live awcopilot browser & desktop agent rail",
                     "cmd": "~/.local/bin/awnix-shell-mode copilot",
                     "domain_match": True,
                 })
-            elif len(ranked_w) >= 6:
-                wing_items.append(ranked_w[5])
-            state["wing_items"] = wing_items[:6]
+            else:
+                for sid in DOMAIN_WING_ORDER.get(dom_key, []):
+                    if sid not in used_ids and sid in pool_by_id:
+                        it_extra = dict(pool_by_id[sid])
+                        it_extra["domain_match"] = True
+                        right_items.append(it_extra)
+                        break
+
+            state["wing_items"] = (left_items + right_items)[:6]
             for wi, wsw in enumerate(wing_slots):
                 wb = wsw["btn"]
                 wb.remove_css_class("running")
@@ -1428,7 +1521,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     if wit.get("domain_match"):
                         wb.add_css_class("running")
                     wico = GLib.markup_escape_text(wit.get("icon", "\uf0e7"))
-                    wsw["ico"].set_markup(f"<span foreground='#CBD5E1'>{wico}</span>")
+                    ico_col = "#00E5FF" if (wit.get("id") == "sys_magnify" and mag_active) else "#CBD5E1"
+                    wsw["ico"].set_markup(f"<span foreground='{ico_col}'>{wico}</span>")
                     wsw["lbl"].set_text(str(wit.get("label") or "")[:9])
                     wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}")
 
