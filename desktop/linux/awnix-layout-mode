@@ -121,8 +121,8 @@ def _work_area() -> Tuple[int, int, int, int]:
     sc = float(mon.get("scale") or 1.0)
     mw = int(round(int(mon.get("width", 2560)) / sc))
     mh = int(round(int(mon.get("height", 1600)) / sc))
-    res = mon.get("reserved") or [8, 30, 0, 56]
-    rx0, ry0, rx1, ry1 = int(res[0]), max(30, int(res[1])), int(res[2]), max(56, int(res[3]))
+    res = mon.get("reserved") or [8, 60, 0, 56]
+    rx0, ry0, rx1, ry1 = int(res[0]), max(60, int(res[1])), int(res[2]), max(56, int(res[3]))
     return (rx0, ry0, max(640, mw - rx0 - rx1), max(420, mh - ry0 - ry1))
 
 
@@ -355,14 +355,61 @@ def apply_click_in_cascade(addr: str) -> None:
     if not target:
         return
     sz = target.get("size") or [999, 999]
-    if int(sz[0]) <= 540 and int(sz[1]) <= 360:
+    _, _, ww, wh = _work_area()
+    is_staged_card = (int(sz[0]) <= max(680, int(ww * 0.45)) and int(sz[1]) <= max(560, int(wh * 0.62)))
+    if is_staged_card:
         apply_cascade(focus_addr=addr, collapse_active=False)
     else:
         hypr_batch([f"dispatch alterzorder top,address:{addr}"])
 
 
+def watch_loop() -> int:
+    """Listen to Hyprland socket2 activewindowv2 events and swap clicked side cards in cascade mode."""
+    import socket as _sock
+    env = _hypr_env()
+    sig = env.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock_path = Path(rt) / "hypr" / sig / ".socket2.sock"
+    last_addr = ""
+    while True:
+        try:
+            s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            s.connect(str(sock_path))
+            buf = ""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if not line.startswith("activewindowv2>>"):
+                        continue
+                    raw = line.split(">>", 1)[1].strip()
+                    if not raw or raw == "0":
+                        continue
+                    addr = raw if raw.startswith("0x") else f"0x{raw}"
+                    if addr == last_addr:
+                        continue
+                    # Ignore our own layout move burst for 0.45s
+                    try:
+                        if STAMP_FILE.exists() and (time.time() - float(STAMP_FILE.read_text().strip() or 0)) < 0.45:
+                            last_addr = addr
+                            continue
+                    except Exception:
+                        pass
+                    last_addr = addr
+                    if _load_mode() == "cascade":
+                        apply_click_in_cascade(addr)
+        except Exception:
+            time.sleep(1.5)
+    return 0
+
+
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "cycle"
+    if cmd == "watch":
+        return watch_loop()
     if cmd == "cycle":
         print(json.dumps(cycle_mode()))
         return 0
