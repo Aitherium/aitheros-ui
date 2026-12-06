@@ -36,7 +36,9 @@ import sys
 import tempfile
 import threading
 import time
+import shutil
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
@@ -2144,60 +2146,131 @@ def _fetch_open_cards() -> List[Dict[str, Any]]:
     return _fetch_cloud_cards()
 
 
+def _resolve_adk_bin() -> str:
+    local = Path.home() / ".local/bin/adk"
+    if local.is_file():
+        return str(local)
+    return shutil.which("adk") or "adk"
+
+
 def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
+    cid = str(card_id or "").strip()
+    ck = str(choice_key or "").strip()
+    if not cid or not ck:
+        return False
+    q_cid = urllib.parse.quote(cid, safe="")
+    note = f"answered hands-free by voice: {transcript}" if transcript else "answered via fairy bubble"
+    local_body = json.dumps({"choice": ck, "answer": ck, "note": note}).encode("utf-8")
+    cloud_body = json.dumps({"choice": ck, "note": note}).encode("utf-8")
+
+    # 1. Local harness ports (:8362, :10002)
     tok = _read_token()
-    body = json.dumps({
-        "choice": choice_key,
-        "answer": choice_key,
-        "note": f"answered hands-free by voice: {transcript}",
-    }).encode("utf-8")
     if tok:
         for port in HARNESS_PORTS:
             try:
                 req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/decisions/{card_id}/answer",
-                    data=body,
+                    f"http://127.0.0.1:{port}/decisions/{q_cid}/answer",
+                    data=local_body,
                     headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=2.5) as r:
                     if 200 <= r.status < 300:
+                        _CLOUD_CACHE["ts"] = 0.0
                         return True
-            except Exception:
-                continue
-    ctok = _read_cloud_token()
-    if ctok:
-        try:
-            origin = CLOUD_DECISIONS_URL.split("/api/")[0]
-            req = urllib.request.Request(
-                f"{CLOUD_DECISIONS_URL}/{card_id}/answer",
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {ctok}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": CLOUD_UA,
-                    "Origin": origin,
-                    "Referer": f"{origin}/",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=20.0) as r:
-                if 200 <= r.status < 300:
+            except urllib.error.HTTPError as e:
+                err_txt = ""
+                try:
+                    err_txt = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if e.code == 409 and "already answered" in err_txt.lower():
                     _CLOUD_CACHE["ts"] = 0.0
                     return True
-        except Exception as exc:
-            print(f"[awnix-fairy-voice] cloud answer failed for {card_id}: {exc}", flush=True)
+            except Exception:
+                continue
+
+    # 2. Cloud API (https://app.aitherium.com/api/decisions/<id>/answer)
+    ctok = _read_cloud_token()
+    if ctok:
+        origin = CLOUD_DECISIONS_URL.split("/api/")[0]
+        headers = {
+            "Authorization": f"Bearer {ctok}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": CLOUD_UA,
+            "Origin": origin,
+            "Referer": f"{origin}/",
+        }
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    f"{CLOUD_DECISIONS_URL}/{q_cid}/answer",
+                    data=cloud_body,
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as r:
+                    if 200 <= r.status < 300:
+                        _CLOUD_CACHE["ts"] = 0.0
+                        return True
+            except urllib.error.HTTPError as e:
+                err_txt = ""
+                try:
+                    err_txt = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if e.code == 409 and "already answered" in err_txt.lower():
+                    print(f"[awnix-fairy-voice] card {cid} already answered (409 idempotent ok)", flush=True)
+                    _CLOUD_CACHE["ts"] = 0.0
+                    return True
+                print(f"[awnix-fairy-voice] cloud answer HTTP {e.code} for {cid}: {err_txt[:180]}", flush=True)
+                if e.code < 500:
+                    break
+            except Exception as exc:
+                print(f"[awnix-fairy-voice] cloud answer attempt {attempt + 1} failed for {cid}: {exc}", flush=True)
+                if attempt == 0:
+                    time.sleep(0.35)
+
+    # 3. Local Mission Control fallback (:9446/api/decisions/answer)
     try:
-        res = subprocess.run(
-            ["adk", "decide", "answer", str(card_id), str(choice_key)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25, check=False,
+        mc_body = json.dumps({"id": cid, "choice": ck}).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:9446/api/decisions/answer",
+            data=mc_body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
         )
-        if res.returncode == 0:
+        with urllib.request.urlopen(req, timeout=12.0) as r:
+            if 200 <= r.status < 300:
+                res_obj = json.loads(r.read().decode("utf-8", errors="ignore") or "{}")
+                if res_obj.get("ok"):
+                    _CLOUD_CACHE["ts"] = 0.0
+                    return True
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] local :9446 answer fallback failed for {cid}: {exc}", flush=True)
+
+    # 4. Resolved ~/.local/bin/adk CLI fallback (systemd --user PATH lacks ~/.local/bin)
+    try:
+        env = dict(os.environ)
+        local_bin = str(Path.home() / ".local/bin")
+        if local_bin not in env.get("PATH", ""):
+            env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+        res = subprocess.run(
+            [_resolve_adk_bin(), "decide", "answer", cid, ck, "--note", note],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        out_low = f"{res.stdout}\n{res.stderr}".lower()
+        if res.returncode == 0 or "already answered" in out_low:
             _CLOUD_CACHE["ts"] = 0.0
             return True
-    except Exception:
-        pass
+        print(f"[awnix-fairy-voice] adk decide answer rc={res.returncode} for {cid}: {out_low.strip()[:180]}", flush=True)
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] adk decide answer exception for {cid}: {exc}", flush=True)
     return False
 
 

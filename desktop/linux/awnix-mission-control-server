@@ -2667,19 +2667,29 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
     if ctok:
         try:
             req = urllib.request.Request(
-                f"https://app.aitherium.com/api/decisions/{urllib.parse.quote(card_id)}/answer",
+                f"https://app.aitherium.com/api/decisions/{urllib.parse.quote(card_id, safe='')}/answer",
                 data=body,
                 headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awdk/1.0"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=6.0) as r:
+            with urllib.request.urlopen(req, timeout=10.0) as r:
                 if 200 <= r.status < 300:
                     return True, "answered via cloud"
+        except urllib.error.HTTPError as e:
+            err_txt = ""
+            try:
+                err_txt = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            if e.code == 409 and "already answered" in err_txt.lower():
+                return True, "already answered"
         except Exception:
             pass
     try:
-        res = subprocess.run(["adk", "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
-        if res.returncode == 0:
+        adk_bin = str(Path.home() / ".local/bin/adk") if (Path.home() / ".local/bin/adk").is_file() else "adk"
+        res = subprocess.run([adk_bin, "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
+        out_low = f"{res.stdout}\n{res.stderr}".lower()
+        if res.returncode == 0 or "already answered" in out_low:
             return True, "answered via adk"
         return False, (res.stderr or res.stdout or "adk decide failed")[:160]
     except Exception as exc:
@@ -3784,7 +3794,10 @@ def _kids_draw_comfy_candidates() -> List[str]:
     return out
 
 
-def _kids_draw_probe_url(url: str, timeout: float = 1.4) -> bool:
+_KIDS_DRAW_STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _kids_draw_probe_url(url: str, timeout: float = 0.7) -> bool:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "awnix-kids-draw/1.0"})
         ctx = _kids_draw_ssl_ctx() if url.startswith("https://") else None
@@ -3797,21 +3810,54 @@ def _kids_draw_probe_url(url: str, timeout: float = 1.4) -> bool:
 
 
 def _kids_draw_status() -> Dict[str, Any]:
-    iris_url = ""
-    for base in _kids_draw_iris_candidates():
-        if _kids_draw_probe_url(f"{base}/status") or _kids_draw_probe_url(f"{base}/health"):
-            iris_url = base
-            break
-    comfy_url = ""
-    for base in _kids_draw_comfy_candidates():
-        if _kids_draw_probe_url(f"{base}/system_stats"):
-            comfy_url = base
-            break
-    return {
+    now = time.monotonic()
+    cached = _KIDS_DRAW_STATUS_CACHE.get("data")
+    if cached is not None and (now - float(_KIDS_DRAW_STATUS_CACHE.get("ts") or 0.0)) < 15.0:
+        return dict(cached)
+
+    iris_cands = _kids_draw_iris_candidates()
+    comfy_cands = _kids_draw_comfy_candidates()
+
+    def _probe_iris(base: str) -> Tuple[str, bool]:
+        return base, _kids_draw_probe_url(f"{base}/status", timeout=0.65)
+
+    def _probe_comfy(base: str) -> Tuple[str, bool]:
+        return base, _kids_draw_probe_url(f"{base}/system_stats", timeout=0.65)
+
+    iris_ok: Dict[str, bool] = {}
+    comfy_ok: Dict[str, bool] = {}
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+    try:
+        f_iris = [ex.submit(_probe_iris, b) for b in iris_cands]
+        f_comfy = [ex.submit(_probe_comfy, b) for b in comfy_cands]
+        done, _ = concurrent.futures.wait(f_iris + f_comfy, timeout=1.1)
+        for fut in f_iris:
+            if fut in done:
+                try:
+                    b, ok = fut.result()
+                    iris_ok[b] = ok
+                except Exception:
+                    pass
+        for fut in f_comfy:
+            if fut in done:
+                try:
+                    b, ok = fut.result()
+                    comfy_ok[b] = ok
+                except Exception:
+                    pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    iris_url = next((b for b in iris_cands if iris_ok.get(b)), "")
+    comfy_url = next((b for b in comfy_cands if comfy_ok.get(b)), "")
+    res = {
         "ok": True,
         "iris": {"online": bool(iris_url), "url": iris_url, "endpoint": "/api/canvas/agent-generate"},
         "comfyui": {"online": bool(comfy_url), "url": comfy_url},
     }
+    _KIDS_DRAW_STATUS_CACHE["ts"] = now
+    _KIDS_DRAW_STATUS_CACHE["data"] = res
+    return res
 
 
 def _kids_draw_extract_b64(obj: Any, base_url: str = "") -> Optional[str]:
