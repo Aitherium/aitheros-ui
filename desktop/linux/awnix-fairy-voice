@@ -314,7 +314,14 @@ def _ask_aither_agent(
         return None
     parts = [f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown.]"]
     if card_ctx:
-        parts.append(f"Active card: {card_ctx.get('title', '')} — {card_ctx.get('summary', '')[:260]}")
+        parts.append(f"Active card [{card_ctx.get('id', '')}]: {card_ctx.get('title', '')}")
+        if card_ctx.get("summary"):
+            parts.append(f"Summary: {str(card_ctx.get('summary'))[:420]}")
+        if card_ctx.get("detail"):
+            parts.append(f"Detail: {str(card_ctx.get('detail'))[:600]}")
+        facts_list = card_ctx.get("facts") or []
+        if facts_list:
+            parts.append("Facts: " + " | ".join(str(x)[:200] for x in facts_list[:6]))
     if recalled:
         parts.append(f"Recalled memory: {recalled[:260]}")
     parts.append(user_text)
@@ -795,10 +802,171 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
 
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
+BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
+BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 
 
-def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_id: str = "") -> int:
-    """Native GTK4 LayerShell fly-in visual Spirit Fairy + word-by-word streaming Obsidian speech bubble."""
+def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: str = "decision-card") -> Dict[str, Any]:
+    """Extract canonical cross-device provenance + context + options from a Decision Card."""
+    if not isinstance(card, dict):
+        return {
+            "kind": "alert",
+            "card_id": "",
+            "title": "",
+            "source": fallback_source,
+            "host": NODE_ID,
+            "summary": "",
+            "facts": [],
+            "options": [],
+            "links": [],
+        }
+    src_raw = card.get("source")
+    source_name = ""
+    host_name = ""
+    if isinstance(src_raw, dict):
+        source_name = str(
+            src_raw.get("service") or src_raw.get("app") or src_raw.get("name")
+            or src_raw.get("agent") or src_raw.get("origin") or ""
+        ).strip()
+        host_name = str(src_raw.get("host") or src_raw.get("node") or src_raw.get("machine") or "").strip()
+    elif src_raw:
+        source_name = str(src_raw).strip()
+    if not source_name:
+        source_name = str(
+            card.get("origin") or card.get("service") or card.get("app")
+            or card.get("agent") or fallback_source
+        ).strip()
+    if not host_name:
+        host_name = str(card.get("host") or card.get("node") or card.get("machine") or NODE_ID).strip()
+
+    facts_out: List[str] = []
+    for f in (card.get("facts") or []):
+        if isinstance(f, dict):
+            k = str(f.get("label") or f.get("key") or "").strip()
+            v = str(f.get("value") or f.get("text") or "").strip()
+            if k and v:
+                facts_out.append(f"{k}: {v}")
+            elif v or k:
+                facts_out.append(v or k)
+        elif f:
+            facts_out.append(str(f).strip())
+
+    opts_out: List[Dict[str, Any]] = []
+    for o in (card.get("options") or []):
+        if isinstance(o, dict) and o.get("key"):
+            opts_out.append({
+                "key": str(o.get("key") or "").strip(),
+                "label": str(o.get("label") or o.get("key") or "").strip(),
+                "recommended": bool(o.get("recommended")),
+                "consequence": str(o.get("consequence") or "").strip(),
+            })
+
+    links_out: List[str] = []
+    for lk in (card.get("links") or []):
+        if isinstance(lk, dict) and lk.get("url"):
+            links_out.append(str(lk["url"]).strip())
+        elif isinstance(lk, str) and lk.strip():
+            links_out.append(lk.strip())
+    if card.get("url") and str(card.get("url")).strip() not in links_out:
+        links_out.append(str(card.get("url")).strip())
+
+    return {
+        "kind": "decision_card",
+        "card_id": str(card.get("id") or "").strip(),
+        "title": str(card.get("title") or "").strip(),
+        "source": source_name or fallback_source,
+        "host": host_name or NODE_ID,
+        "summary": str(card.get("summary") or card.get("body") or card.get("context") or "").strip(),
+        "facts": facts_out[:8],
+        "options": opts_out[:6],
+        "links": links_out[:4],
+        "urgency": str(card.get("urgency") or card.get("severity") or "").strip().lower(),
+    }
+
+
+def _should_persist_bubble(payload: Dict[str, Any]) -> bool:
+    """Actionable bubbles (Decision Cards, options, or questions) NEVER auto-dismiss."""
+    if payload.get("persistent") is True:
+        return True
+    if payload.get("persistent") is False:
+        return False
+    if str(payload.get("card_id") or "").strip():
+        return True
+    if payload.get("options"):
+        return True
+    if str(payload.get("kind") or "").lower() == "decision_card":
+        return True
+    txt = str(payload.get("text") or "").strip()
+    if "?" in txt:
+        return True
+    return False
+
+
+def _record_bubble_history(payload: Dict[str, Any]) -> None:
+    """Persist the last 20 fairy bubbles so the user can always recall what a fairy just said."""
+    try:
+        BUBBLE_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        items: List[Dict[str, Any]] = []
+        if BUBBLE_HISTORY_FILE.is_file():
+            raw = json.loads(BUBBLE_HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = [x for x in raw if isinstance(x, dict)]
+        entry = dict(payload)
+        entry.setdefault("ts", int(time.time()))
+        items.append(entry)
+        items = items[-20:]
+        BUBBLE_HISTORY_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_bubble_history() -> List[Dict[str, Any]]:
+    try:
+        if BUBBLE_HISTORY_FILE.is_file():
+            raw = json.loads(BUBBLE_HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [x for x in raw if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _snooze_card_local(card_id: str, minutes: int = 15) -> None:
+    if not card_id:
+        return
+    try:
+        BUBBLE_SNOOZE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data: Dict[str, float] = {}
+        if BUBBLE_SNOOZE_FILE.is_file():
+            raw = json.loads(BUBBLE_SNOOZE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = {str(k): float(v) for k, v in raw.items()}
+        data[card_id] = time.time() + (minutes * 60.0)
+        BUBBLE_SNOOZE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_snoozed_cards() -> Dict[str, float]:
+    now = time.time()
+    try:
+        if BUBBLE_SNOOZE_FILE.is_file():
+            raw = json.loads(BUBBLE_SNOOZE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): float(v) for k, v in raw.items() if float(v) > now}
+    except Exception:
+        pass
+    return {}
+
+
+def _run_streaming_bubble(
+    agent: str,
+    text: str,
+    duration_s: float = 5.0,
+    card_id: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Native GTK4 LayerShell interactive Spirit Fairy + Obsidian Action Card (provenance, context, options, reply, pin, history)."""
     import ctypes
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -832,6 +1000,21 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
     except Exception:
         pass
 
+    p: Dict[str, Any] = dict(payload or {})
+    agent = str(p.get("agent") or agent or "aither").strip().lower() or "aither"
+    text = str(p.get("text") or text or "").strip()
+    card_id = str(p.get("card_id") or card_id or "").strip()
+    title = str(p.get("title") or "").strip()
+    source = str(p.get("source") or ("decision-card" if card_id else "awnix-fairy")).strip()
+    host = str(p.get("host") or NODE_ID).strip()
+    summary = str(p.get("summary") or "").strip()
+    facts: List[str] = [str(f).strip() for f in (p.get("facts") or []) if str(f).strip()]
+    options: List[Dict[str, Any]] = [o for o in (p.get("options") or []) if isinstance(o, dict) and o.get("key")]
+    links: List[str] = [str(u).strip() for u in (p.get("links") or []) if str(u).strip()]
+    dur = max(1.8, float(p.get("duration_s") or duration_s or 4.5))
+    must_persist = _should_persist_bubble({**p, "text": text, "card_id": card_id, "options": options})
+    linger_ms = 12000
+
     sp_colors = {
         "aither": ("#00E5FF", (0.00, 0.90, 1.00)),
         "atlas": ("#38BDF8", (0.22, 0.74, 0.97)),
@@ -842,13 +1025,10 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         "saga": ("#FB923C", (0.98, 0.57, 0.24)),
         "hera": ("#F87171", (0.97, 0.44, 0.44)),
     }
-    accent, rgb = sp_colors.get(agent.lower(), ("#00E5FF", (0.00, 0.90, 1.00)))
+    accent, rgb = sp_colors.get(agent, ("#00E5FF", (0.00, 0.90, 1.00)))
     sp_lbl = agent.capitalize()
     words = text.split()
-    dur = max(1.8, float(duration_s or 4.5))
-    linger_ms = 5200
 
-    # Pre-load circular portrait surface if available
     avatar_surf = None
     if FAIRY_AVATAR_PNG.is_file():
         try:
@@ -863,11 +1043,11 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
     css = f"""
     window, .background {{ background: transparent; }}
     .fairy-bubble {{
-      background: linear-gradient(180deg, rgba(11, 15, 26, 0.96) 0%, rgba(7, 10, 18, 0.98) 100%);
+      background: linear-gradient(180deg, rgba(11, 15, 26, 0.97) 0%, rgba(7, 8, 11, 0.99) 100%);
       border: 1.5px solid {accent};
       border-radius: 16px;
-      padding: 12px 16px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.75), 0 0 18px rgba({int(rgb[0]*255)}, {int(rgb[1]*255)}, {int(rgb[2]*255)}, 0.22);
+      padding: 12px 15px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.82), 0 0 18px rgba({int(rgb[0]*255)}, {int(rgb[1]*255)}, {int(rgb[2]*255)}, 0.20);
     }}
     .fb-hdr {{
       font-family: "JetBrains Mono", "Inter", sans-serif;
@@ -876,16 +1056,136 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
       letter-spacing: 0.6px;
       color: {accent};
     }}
+    .fb-origin {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 10px;
+      color: #CBD5E1;
+      background: rgba(30, 41, 59, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 6px;
+      padding: 2px 7px;
+    }}
     .fb-sub {{
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
+      color: #94A3B8;
+    }}
+    .fb-ctx-box {{
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }}
+    .fb-ctx-title {{
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      font-weight: 700;
+      color: #E2E8F0;
+    }}
+    .fb-ctx-detail {{
+      font-family: "JetBrains Mono", "Inter", sans-serif;
+      font-size: 11px;
       color: #94A3B8;
     }}
     .fb-body {{
       font-family: "Inter", sans-serif;
       font-size: 13.5px;
       line-height: 1.42;
-      color: #F1F5F9;
+      color: #F8FAFC;
+    }}
+    .fb-msg-me {{
+      font-family: "Inter", sans-serif;
+      font-size: 12.5px;
+      color: #ECFEFF;
+      background: rgba(0, 229, 255, 0.12);
+      border: 1px solid rgba(0, 229, 255, 0.35);
+      border-radius: 8px;
+      padding: 6px 9px;
+    }}
+    .fb-msg-ai {{
+      font-family: "Inter", sans-serif;
+      font-size: 12.5px;
+      color: #E2E8F0;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 8px;
+      padding: 6px 9px;
+    }}
+    .fb-hbtn {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #CBD5E1;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 6px;
+      padding: 2px 7px;
+      min-height: 22px;
+      min-width: 24px;
+    }}
+    .fb-hbtn:hover {{
+      color: {accent};
+      border-color: {accent};
+      background: rgba(0, 229, 255, 0.12);
+    }}
+    .fb-hbtn.pinned {{
+      color: #07080B;
+      background: {accent};
+      border-color: {accent};
+    }}
+    .fb-hbtn.close:hover {{
+      color: #FB7185;
+      border-color: #FB7185;
+      background: rgba(251, 113, 133, 0.16);
+    }}
+    .fb-opt {{
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      font-weight: 600;
+      color: #E2E8F0;
+      background: rgba(30, 41, 59, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.32);
+      border-radius: 8px;
+      padding: 5px 10px;
+      min-height: 28px;
+    }}
+    .fb-opt:hover {{
+      border-color: {accent};
+      color: #FFFFFF;
+      background: rgba(0, 229, 255, 0.16);
+    }}
+    .fb-opt.rec {{
+      border-color: {accent};
+      background: rgba(0, 229, 255, 0.16);
+      color: #ECFEFF;
+    }}
+    .fb-entry {{
+      background: #060911;
+      color: #F8FAFC;
+      border: 1px solid rgba(148, 163, 184, 0.30);
+      border-radius: 8px;
+      padding: 5px 9px;
+      font-family: "Inter", sans-serif;
+      font-size: 12.5px;
+      min-height: 30px;
+    }}
+    .fb-entry:focus {{
+      border-color: {accent};
+    }}
+    .fb-send {{
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      font-weight: 700;
+      color: {accent};
+      background: rgba(0, 229, 255, 0.14);
+      border: 1px solid {accent};
+      border-radius: 8px;
+      padding: 5px 11px;
+      min-height: 30px;
+    }}
+    .fb-send:hover {{
+      background: rgba(0, 229, 255, 0.28);
+      color: #FFFFFF;
     }}
     """.encode("utf-8")
 
@@ -901,9 +1201,9 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 120
         )
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Fairy Speech Bubble")
+        win.set_title("Aither Fairy Action Card")
         win.set_decorated(False)
-        win.set_default_size(510, -1)
+        win.set_default_size(580, -1)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-fairy-bubble")
@@ -913,46 +1213,381 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             ls.set_margin(win, ls.Edge.TOP, 64)
             ls.set_margin(win, ls.Edge.RIGHT, 14)
             ls.set_exclusive_zone(win, 0)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+            # ON_DEMAND: never steals focus on pop-up, but accepts typing when clicked!
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         revealer = Gtk.Revealer()
         revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
-        revealer.set_transition_duration(240)
+        revealer.set_transition_duration(220)
         revealer.set_reveal_child(False)
 
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row.set_valign(Gtk.Align.CENTER)
+        row.set_valign(Gtk.Align.START)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.add_css_class("fairy-bubble")
-        box.set_size_request(376, -1)
-        box.set_valign(Gtk.Align.CENTER)
+        box.set_size_request(448, -1)
+        box.set_valign(Gtk.Align.START)
 
+        st = {
+            "idx": 0,
+            "hovered": False,
+            "engaged": False,
+            "pinned": must_persist,
+            "busy": False,
+            "close_id": 0,
+            "hist_items": _load_bubble_history(),
+            "hist_pos": -1,
+        }
+
+        def _cancel_close():
+            if st["close_id"]:
+                GLib.source_remove(st["close_id"])
+                st["close_id"] = 0
+
+        def _fly_out_and_quit(force: bool = False):
+            st["close_id"] = 0
+            if not force and (st["hovered"] or st["engaged"] or st["pinned"] or st["busy"]):
+                return False
+            revealer.set_reveal_child(False)
+            GLib.timeout_add(230, lambda: (a.quit(), False)[1])
+            return False
+
+        def _schedule_close(ms: int = linger_ms):
+            _cancel_close()
+            if st["hovered"] or st["engaged"] or st["pinned"] or st["busy"]:
+                return
+            st["close_id"] = GLib.timeout_add(ms, _fly_out_and_quit)
+
+        # ── Row 1: Spirit + Provenance/Origin + Pin / History / Close ──
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        hl = Gtk.Label(label=f"✦ {sp_lbl.upper()}" + (f" · {card_id}" if card_id else ""))
+        hl = Gtk.Label(label=f"✦ {sp_lbl.upper()}")
         hl.add_css_class("fb-hdr")
         hl.set_xalign(0.0)
-        hl.set_hexpand(True)
-        status_l = Gtk.Label(label="● speaking")
-        status_l.add_css_class("fb-sub")
         hdr.append(hl)
-        hdr.append(status_l)
+
+        origin_parts = [source]
+        if host and host.lower() not in source.lower():
+            origin_parts.append(host)
+        if card_id:
+            origin_parts.append(card_id)
+        origin_l = Gtk.Label(label=" · ".join(origin_parts))
+        origin_l.add_css_class("fb-origin")
+        origin_l.set_ellipsize(Pango.EllipsizeMode.END)
+        origin_l.set_max_width_chars(34)
+        origin_l.set_hexpand(True)
+        origin_l.set_xalign(0.0)
+        hdr.append(origin_l)
+
+        hist_btn = Gtk.Button(label="↺")
+        hist_btn.add_css_class("fb-hbtn")
+        hist_btn.set_tooltip_text("Recall previous fairy message")
+        hdr.append(hist_btn)
+
+        pin_btn = Gtk.Button(label="PIN" if st["pinned"] else "Pin")
+        pin_btn.add_css_class("fb-hbtn")
+        if st["pinned"]:
+            pin_btn.add_css_class("pinned")
+        pin_btn.set_tooltip_text("Keep bubble pinned on screen")
+        hdr.append(pin_btn)
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("fb-hbtn")
+        close_btn.add_css_class("close")
+        close_btn.set_tooltip_text("Dismiss bubble (Esc)")
+        close_btn.connect("clicked", lambda *_: _fly_out_and_quit(force=True))
+        hdr.append(close_btn)
         box.append(hdr)
 
+        # ── Row 2: Context / Title / Facts Block (always visible when context exists) ──
+        ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        ctx_box.add_css_class("fb-ctx-box")
+        has_ctx = bool(title or (summary and summary != text) or facts or links)
+        if title:
+            tl = Gtk.Label(label=title)
+            tl.add_css_class("fb-ctx-title")
+            tl.set_xalign(0.0)
+            tl.set_wrap(True)
+            tl.set_selectable(True)
+            ctx_box.append(tl)
+        detail_lines: List[str] = []
+        if summary and summary.strip() != text.strip():
+            detail_lines.append(summary[:320])
+        for f in facts[:5]:
+            detail_lines.append(f"• {f[:180]}")
+        for lk in links[:2]:
+            detail_lines.append(f"↗ {lk}")
+        if detail_lines:
+            dl = Gtk.Label(label="\n".join(detail_lines))
+            dl.add_css_class("fb-ctx-detail")
+            dl.set_xalign(0.0)
+            dl.set_wrap(True)
+            dl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            dl.set_selectable(True)
+            ctx_box.append(dl)
+        if has_ctx:
+            box.append(ctx_box)
+
+        # ── Row 3: Scrollable Spoken Text + Live Conversation Thread ──
+        thread_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         body_l = Gtk.Label(label="")
         body_l.add_css_class("fb-body")
         body_l.set_xalign(0.0)
         body_l.set_wrap(True)
         body_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        body_l.set_max_width_chars(46)
-        body_l.set_width_chars(38)
-        box.append(body_l)
+        body_l.set_max_width_chars(52)
+        body_l.set_selectable(True)
+        thread_box.append(body_l)
 
-        # Animated Spirit Fairy sprite right beside the speech bubble (wings + glowing orb + portrait + sparkles)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_max_content_height(240)
+        scroll.set_child(thread_box)
+        box.append(scroll)
+
+        # ── Row 4: 1-Click Decision Card Option Buttons ──
+        opt_buttons: List[Gtk.Button] = []
+        if options:
+            opt_flow = Gtk.FlowBox()
+            opt_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            opt_flow.set_row_spacing(6)
+            opt_flow.set_column_spacing(6)
+            opt_flow.set_max_children_per_line(3)
+
+            def _on_option_click(_btn, opt_obj):
+                st["engaged"] = True
+                st["busy"] = True
+                _cancel_close()
+                for b in opt_buttons:
+                    b.set_sensitive(False)
+                opt_key = str(opt_obj.get("key") or "")
+                opt_lbl = str(opt_obj.get("label") or opt_key)
+                status_l.set_text(f"● submitting '{opt_lbl}'…")
+
+                def _worker():
+                    ok = _submit_answer(card_id, opt_key, f"clicked on fairy bubble: {opt_lbl}") if card_id else False
+                    def _done():
+                        st["busy"] = False
+                        if ok:
+                            status_l.set_text(f"✓ Answered: {opt_lbl}")
+                            st["pinned"] = False
+                            pin_btn.remove_css_class("pinned")
+                            pin_btn.set_label("Pin")
+                            _schedule_close(3500)
+                        else:
+                            status_l.set_text(f"! Failed to submit '{opt_key}' — reply below or Open Chat")
+                            for b in opt_buttons:
+                                b.set_sensitive(True)
+                        return False
+                    GLib.idle_add(_done)
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            for o in options:
+                lbl = str(o.get("label") or o.get("key") or "").strip()
+                if len(lbl) > 42:
+                    lbl = lbl[:39] + "…"
+                if o.get("recommended"):
+                    lbl = f"★ {lbl}"
+                ob = Gtk.Button(label=lbl)
+                ob.add_css_class("fb-opt")
+                if o.get("recommended"):
+                    ob.add_css_class("rec")
+                if o.get("consequence"):
+                    ob.set_tooltip_text(str(o["consequence"]))
+                ob.connect("clicked", _on_option_click, o)
+                opt_buttons.append(ob)
+                opt_flow.append(ob)
+            box.append(opt_flow)
+
+        # ── Row 5: Quick Reply / Steer Input ──
+        reply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        entry = Gtk.Entry()
+        entry.add_css_class("fb-entry")
+        entry.set_hexpand(True)
+        entry.set_placeholder_text("Reply, ask why, or steer… (Enter)")
+        send_btn = Gtk.Button(label="Send")
+        send_btn.add_css_class("fb-send")
+        reply_row.append(entry)
+        reply_row.append(send_btn)
+        box.append(reply_row)
+
+        # ── Row 6: Footer Status + Utility Actions (Copy / Open Chat / Snooze) ──
+        ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        status_l = Gtk.Label(label="● speaking")
+        status_l.add_css_class("fb-sub")
+        status_l.set_xalign(0.0)
+        status_l.set_hexpand(True)
+        status_l.set_ellipsize(Pango.EllipsizeMode.END)
+        ftr.append(status_l)
+
+        copy_btn = Gtk.Button(label="Copy")
+        copy_btn.add_css_class("fb-hbtn")
+        def _on_copy(*_):
+            st["engaged"] = True
+            _cancel_close()
+            blob = "\n".join(filter(None, [
+                f"[{sp_lbl.upper()} · {source} · {host}" + (f" · {card_id}]" if card_id else "]"),
+                f"Title: {title}" if title else "",
+                f"Spoken: {text}",
+                f"Summary: {summary}" if (summary and summary != text) else "",
+                ("Facts:\n" + "\n".join(f"- {f}" for f in facts)) if facts else "",
+            ]))
+            try:
+                subprocess.run(["wl-copy"], input=blob.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+                status_l.set_text("✓ copied full context")
+            except Exception:
+                status_l.set_text("! wl-copy unavailable")
+        copy_btn.connect("clicked", _on_copy)
+        ftr.append(copy_btn)
+
+        chat_btn = Gtk.Button(label="Chat")
+        chat_btn.add_css_class("fb-hbtn")
+        chat_btn.set_tooltip_text("Open full Chat with this card context copied")
+        def _on_chat(*_):
+            _open_chat_handoff(
+                {"id": card_id, "title": title or text[:80], "agent": agent, "summary": summary or text, "facts": facts, "options": options},
+                [],
+                "Opened from fairy bubble",
+            )
+            status_l.set_text("✓ opened Chat with context")
+        chat_btn.connect("clicked", _on_chat)
+        ftr.append(chat_btn)
+
+        if card_id:
+            snooze_btn = Gtk.Button(label="Snooze 15m")
+            snooze_btn.add_css_class("fb-hbtn")
+            def _on_snooze(*_):
+                _snooze_card_local(card_id, minutes=15)
+                _fly_out_and_quit(force=True)
+            snooze_btn.connect("clicked", _on_snooze)
+            ftr.append(snooze_btn)
+
+        box.append(ftr)
+
+        # Wire Pin toggle
+        def _on_pin(*_):
+            st["pinned"] = not st["pinned"]
+            if st["pinned"]:
+                _cancel_close()
+                pin_btn.add_css_class("pinned")
+                pin_btn.set_label("PIN")
+                status_l.set_text("● pinned — stays until you dismiss")
+            else:
+                pin_btn.remove_css_class("pinned")
+                pin_btn.set_label("Pin")
+                status_l.set_text("● unpinned")
+                _schedule_close(5000)
+        pin_btn.connect("clicked", _on_pin)
+
+        # Wire History recall (↺)
+        def _on_hist(*_):
+            items = st["hist_items"]
+            if not items:
+                status_l.set_text("no earlier fairy messages")
+                return
+            st["pinned"] = True
+            st["engaged"] = True
+            _cancel_close()
+            pin_btn.add_css_class("pinned")
+            pin_btn.set_label("PIN")
+            if st["hist_pos"] < 0:
+                st["hist_pos"] = max(0, len(items) - 2)
+            else:
+                st["hist_pos"] = (st["hist_pos"] - 1) % len(items)
+            prev = items[st["hist_pos"]]
+            p_src = str(prev.get("source") or "awnix-fairy")
+            p_host = str(prev.get("host") or NODE_ID)
+            p_cid = str(prev.get("card_id") or "")
+            p_title = str(prev.get("title") or "")
+            p_txt = str(prev.get("text") or "")
+            origin_l.set_text(" · ".join(x for x in (p_src, p_host, p_cid) if x))
+            body_l.set_text((f"[{p_title}]\n" if p_title else "") + p_txt)
+            status_l.set_text(f"↺ history {st['hist_pos'] + 1}/{len(items)} · pinned")
+        hist_btn.connect("clicked", _on_hist)
+
+        # Wire Reply / Steer submit
+        def _send_reply(*_):
+            msg = entry.get_text().strip()
+            if not msg or st["busy"]:
+                return
+            st["engaged"] = True
+            st["pinned"] = True
+            st["busy"] = True
+            _cancel_close()
+            pin_btn.add_css_class("pinned")
+            pin_btn.set_label("PIN")
+            entry.set_text("")
+            entry.set_sensitive(False)
+            send_btn.set_sensitive(False)
+
+            me_l = Gtk.Label(label=f"You: {msg}")
+            me_l.add_css_class("fb-msg-me")
+            me_l.set_xalign(0.0)
+            me_l.set_wrap(True)
+            me_l.set_selectable(True)
+            thread_box.append(me_l)
+
+            ai_l = Gtk.Label(label="Thinking…")
+            ai_l.add_css_class("fb-msg-ai")
+            ai_l.set_xalign(0.0)
+            ai_l.set_wrap(True)
+            ai_l.set_selectable(True)
+            thread_box.append(ai_l)
+            status_l.set_text("● asking Aither…")
+
+            def _reply_worker():
+                if card_id:
+                    _submit_steer(card_id, msg)
+                c_ctx = {
+                    "id": card_id,
+                    "title": title or text[:140],
+                    "summary": summary or text,
+                    "source": source,
+                    "host": host,
+                    "facts": facts,
+                }
+                res = _ask_aither_agent(
+                    msg,
+                    session_id=f"fairy-card-{card_id[:24] or 'desktop'}",
+                    card_ctx=c_ctx,
+                    timeout=55.0,
+                )
+                ans = str((res or {}).get("reply") or "").strip() or "Could not reach local agent (:10001/chat) — try Chat."
+                def _finish():
+                    ai_l.set_text(ans)
+                    st["busy"] = False
+                    entry.set_sensitive(True)
+                    send_btn.set_sensitive(True)
+                    entry.grab_focus()
+                    status_l.set_text("● pinned · reply below or × to close")
+                    adj = scroll.get_vadjustment()
+                    if adj is not None:
+                        GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
+                    return False
+                GLib.idle_add(_finish)
+
+            threading.Thread(target=_reply_worker, daemon=True).start()
+
+        entry.connect("activate", _send_reply)
+        send_btn.connect("clicked", _send_reply)
+
+        # Escape key closes cleanly
+        key_ctrl = Gtk.EventControllerKey.new()
+        def _on_key(_c, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                _fly_out_and_quit(force=True)
+                return True
+            return False
+        key_ctrl.connect("key-pressed", _on_key)
+        win.add_controller(key_ctrl)
+
+        # Animated Spirit Fairy sprite right beside the speech bubble
         fairy_area = Gtk.DrawingArea()
         fairy_area.set_content_width(116)
         fairy_area.set_content_height(116)
-        fairy_area.set_valign(Gtk.Align.CENTER)
+        fairy_area.set_valign(Gtk.Align.START)
         anim = {"phase": 0.0, "speaking": True}
 
         def _draw_fairy(_da, cr, w, h):
@@ -962,7 +1597,6 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             flap = math.sin(ph * (13.0 if anim["speaking"] else 5.5)) * 0.28
             r, g, b = rgb
 
-            # Outer luminous aura
             grad = cairo.RadialGradient(cx, cy, 8, cx, cy, 48)
             grad.add_color_stop_rgba(0.0, r, g, b, 0.52 if anim["speaking"] else 0.30)
             grad.add_color_stop_rgba(0.55, r, g, b, 0.16)
@@ -971,7 +1605,6 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             cr.arc(cx, cy, 48, 0, math.tau)
             cr.fill()
 
-            # Translucent luminescent fairy wings (left + right upper & lower)
             for side in (-1.0, 1.0):
                 cr.save()
                 cr.translate(cx + side * 12, cy - 2)
@@ -984,7 +1617,6 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
                 cr.set_line_width(1.1)
                 cr.stroke()
-                # Lower winglet
                 cr.set_source_rgba(r, g, b, 0.24)
                 cr.move_to(0, 4)
                 cr.curve_to(side * 24, 8, side * 26, 26, side * 10, 22)
@@ -992,7 +1624,6 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 cr.fill()
                 cr.restore()
 
-            # Speech pointer chevron connecting bubble -> fairy
             cr.set_source_rgba(r, g, b, 0.85)
             cr.move_to(4, cy - 6)
             cr.line_to(14, cy)
@@ -1000,7 +1631,6 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
             cr.close_path()
             cr.fill()
 
-            # Glowing core orb + circular clipped portrait (or luminous sigil)
             orb_r = 25.0 + (math.sin(ph * 8.0) * 1.6 if anim["speaking"] else 0.0)
             cr.save()
             cr.arc(cx, cy, orb_r, 0, math.tau)
@@ -1022,13 +1652,11 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 cr.paint()
             cr.restore()
 
-            # Crisp glowing ring around orb
             cr.set_source_rgba(r, g, b, 0.95)
             cr.set_line_width(2.2)
             cr.arc(cx, cy, orb_r, 0, math.tau)
             cr.stroke()
 
-            # Floating sparkle motes orbiting the fairy
             for idx in range(5):
                 ang = ph * 1.4 + idx * (math.tau / 5.0)
                 dist = 34.0 + math.sin(ph * 3.0 + idx) * 5.0
@@ -1046,48 +1674,24 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
         revealer.set_child(row)
         win.set_child(revealer)
 
-        st = {"idx": 0, "hovered": False, "close_id": 0}
-        def _fly_out_and_quit(force: bool = False):
-            st["close_id"] = 0
-            if not force and st["hovered"]:
-                return False
-            revealer.set_reveal_child(False)
-            GLib.timeout_add(250, lambda: (a.quit(), False)[1])
-            return False
-
-        click = Gtk.GestureClick.new()
-        click.connect("pressed", lambda *_: _fly_out_and_quit(force=True))
-        win.add_controller(click)
-
         mot = Gtk.EventControllerMotion.new()
         def _hold_hover(*_):
-            was = st["hovered"]
             st["hovered"] = True
-            if st["close_id"]:
-                GLib.source_remove(st["close_id"])
-                st["close_id"] = 0
-            if not was:
-                status_l.set_text("● pinned while hovered · click to dismiss")
+            _cancel_close()
         def _leave(*_):
             st["hovered"] = False
-            if st["idx"] >= len(words):
-                status_l.set_text("click to dismiss")
-                if not st["close_id"]:
-                    st["close_id"] = GLib.timeout_add(2400, _fly_out_and_quit)
-            else:
-                status_l.set_text("● speaking")
+            if st["idx"] >= len(words) and not st["pinned"] and not st["engaged"]:
+                _schedule_close(4500)
         mot.connect("enter", _hold_hover)
         mot.connect("motion", _hold_hover)
         mot.connect("leave", _leave)
         win.add_controller(mot)
 
-        # Animate fairy wings + hover bob at ~30 fps
         def _anim_tick() -> bool:
             anim["phase"] += 0.08
             fairy_area.queue_draw()
             return True
 
-        # Pace word-by-word reveal smoothly across 92% of the spoken WAV duration
         step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(words)))))
 
         def _tick() -> bool:
@@ -1098,12 +1702,13 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
                 body_l.set_text(shown + cursor)
                 return True
             anim["speaking"] = False
-            if st["hovered"]:
-                status_l.set_text("● pinned while hovered · click to dismiss")
+            if st["pinned"]:
+                status_l.set_text("● waiting on you · pinned (× to dismiss)")
+            elif st["hovered"] or st["engaged"]:
+                status_l.set_text("● paused while hovered")
             else:
-                status_l.set_text("click to dismiss")
-                if not st["close_id"]:
-                    st["close_id"] = GLib.timeout_add(linger_ms, _fly_out_and_quit)
+                status_l.set_text("● auto-closes in 12s · click Pin to keep")
+                _schedule_close(linger_ms)
             return False
 
         _tick()
@@ -1125,18 +1730,33 @@ def _run_streaming_bubble(agent: str, text: str, duration_s: float = 5.0, card_i
     return 0
 
 
-def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str = "", duration_s: float = 5.0) -> None:
-    """Launch fly-in visual Spirit Fairy + word-by-word Obsidian speech bubble on the live Wayland display."""
+def _surface_visual_fairy_bubble(
+    text: str,
+    agent: str = "aither",
+    card_id: str = "",
+    duration_s: float = 5.0,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Launch fly-in visual Spirit Fairy + interactive Obsidian Action Card on the live Wayland display."""
     env = _wayland_env()
+    payload: Dict[str, Any] = dict(meta or {})
+    payload["agent"] = str(payload.get("agent") or agent or "aither").strip().lower() or "aither"
+    payload["text"] = text
+    payload["duration_s"] = max(1.8, float(duration_s))
+    payload["card_id"] = str(payload.get("card_id") or card_id or "").strip()
+    payload.setdefault("source", "decision-card" if payload["card_id"] else "awnix-fairy")
+    payload.setdefault("host", NODE_ID)
+    payload["persistent"] = _should_persist_bubble(payload)
+    payload["ts"] = int(time.time())
+    _record_bubble_history(payload)
+    payload_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"awnix-fairy-bubble-payload-{os.getpid()}-{int(time.time()*1000)}.json"
     try:
+        payload_file.write_text(json.dumps(payload), encoding="utf-8")
         subprocess.Popen(
             [
                 sys.executable, str(Path(__file__).resolve()),
                 "--bubble",
-                "--agent", agent,
-                "--duration", f"{max(1.8, float(duration_s)):.2f}",
-                "--card-id", str(card_id or ""),
-                text,
+                "--payload-file", str(payload_file),
             ],
             env=env,
             stdout=subprocess.DEVNULL,
@@ -1159,19 +1779,27 @@ def _surface_visual_fairy_bubble(text: str, agent: str = "aither", card_id: str 
         pass
 
 
-def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", card_id: str = "", force: bool = False) -> bool:
+def speak_as_fairy(
+    text: str,
+    agent: str = "aither",
+    log_kind: str = "alert",
+    card_id: str = "",
+    force: bool = False,
+    meta: Optional[Dict[str, Any]] = None,
+) -> bool:
     global _LAST_SPOKE_MONO
     spoken_text = clean_for_speech(text)
     if not spoken_text:
         return False
+    eff_card_id = str((meta or {}).get("card_id") or card_id or "").strip()
     # Home-aware guard: never yap out loud to an empty house when away/sleep (unless forced via CLI --say/--read-now)
     if not force:
         hp = _home_presence_state()
         if hp.get("mute_home_speakers"):
             print(f"[awnix-fairy-voice] home state={hp.get('state')} — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
-            _log_history(f"{log_kind}_away_muted", spoken_text, agent=agent, card_id=card_id)
+            _log_history(f"{log_kind}_away_muted", spoken_text, agent=agent, card_id=eff_card_id)
             return False
-    _log_history(log_kind, spoken_text, agent=agent, card_id=card_id)
+    _log_history(log_kind, spoken_text, agent=agent, card_id=eff_card_id)
     _SPEAKING_EV.set()
     try:
         wav = _synthesize_chatterbox(spoken_text, agent=agent)
@@ -1185,13 +1813,13 @@ def speak_as_fairy(text: str, agent: str = "aither", log_kind: str = "alert", ca
                     dur_s = max(1.6, min(25.0, wf.getnframes() / float(fr)))
             except Exception:
                 pass
-            _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id, duration_s=dur_s)
+            _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=dur_s, meta=meta)
             ok = _play_via_fairy_or_local(wav, agent=agent)
             _LAST_SPOKE_MONO = time.monotonic() + dur_s + 0.6
             return ok
         # Last resort: awnix-voice CLI
         est_dur = max(2.2, len(spoken_text.split()) * 0.36)
-        _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=card_id, duration_s=est_dur)
+        _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=est_dur, meta=meta)
         vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
         try:
             subprocess.run(
@@ -2037,8 +2665,17 @@ def _dbus_alert_watcher(speech_q: "queue.Queue[Tuple[str, str]]", stop: Dict[str
                         spoken = clean_for_speech(f"{summary}. {body}" if body else summary, max_chars=170)
                         if spoken and len(spoken) >= 8:
                             print(f"[awnix-fairy-voice] alert queued ({agent}): {spoken}", flush=True)
+                            dbus_meta = {
+                                "kind": "dbus_alert",
+                                "source": f"dbus:{app_name.strip() or 'desktop'}",
+                                "host": NODE_ID,
+                                "title": summary.strip(),
+                                "summary": body.strip() if body else summary.strip(),
+                                "facts": [],
+                                "options": [],
+                            }
                             try:
-                                speech_q.put_nowait((agent, spoken))
+                                speech_q.put_nowait((agent, spoken, dbus_meta))
                             except queue.Full:
                                 pass
             proc.terminate()
@@ -2097,7 +2734,19 @@ def _self_test() -> int:
     assert infer_spirit("Hera News", "Breaking alert") == "hera"
     assert infer_spirit("Atlas Ops", "Node online") == "atlas"
     assert infer_spirit("Discord", "General alert") == "aither"
-    print("awnix-fairy-voice --self-test: PASS (8/8 voice-to-fairy + natural card summary + speech hygiene + spirit routing verified)")
+    prov = _extract_card_provenance({
+        "id": "d-media1",
+        "title": "aitheros-mediaforge unhealthy after 3 retries",
+        "source": {"service": "aitheros-watch", "host": "DESKTOP-EG38V5F"},
+        "facts": ["3 restarts failed", "port 8200 refused"],
+        "options": [{"key": "dispatch", "label": "Dispatch fix agent", "recommended": True}],
+    })
+    assert prov["source"] == "aitheros-watch" and prov["host"] == "DESKTOP-EG38V5F", f"bad prov: {prov}"
+    assert prov["card_id"] == "d-media1" and len(prov["options"]) == 1 and len(prov["facts"]) == 2
+    assert _should_persist_bubble({**prov, "text": "The media service is still unhealthy."}) is True
+    assert _should_persist_bubble({"text": "Do you want me to dispatch a fix agent?"}) is True
+    assert _should_persist_bubble({"text": "Backup completed cleanly.", "source": "awrise"}) is False
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing verified)")
     return 0
 
 
@@ -2105,16 +2754,35 @@ def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
 
+    if "--last" in argv:
+        hist = _load_bubble_history()
+        if not hist:
+            print("No recent fairy bubbles recorded yet.")
+            return 1
+        last = dict(hist[-1])
+        last["persistent"] = True
+        return _run_streaming_bubble(
+            str(last.get("agent") or "aither"),
+            str(last.get("text") or ""),
+            duration_s=1.8,
+            card_id=str(last.get("card_id") or ""),
+            payload=last,
+        )
+
     if "--bubble" in argv:
         agent = "aither"
         duration_s = 5.0
         card_id = ""
+        payload_file = ""
         rest: List[str] = []
         i = 1
         while i < len(argv):
             a = argv[i]
             if a == "--bubble":
                 i += 1
+            elif a == "--payload-file" and i + 1 < len(argv):
+                payload_file = argv[i + 1].strip()
+                i += 2
             elif a == "--agent" and i + 1 < len(argv):
                 agent = argv[i + 1].strip().lower() or "aither"
                 i += 2
@@ -2130,7 +2798,25 @@ def main(argv: List[str]) -> int:
             else:
                 rest.append(a)
                 i += 1
-        return _run_streaming_bubble(agent, " ".join(rest).strip(), duration_s=duration_s, card_id=card_id)
+        loaded_payload: Optional[Dict[str, Any]] = None
+        if payload_file:
+            pf = Path(payload_file)
+            try:
+                loaded_payload = json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                loaded_payload = None
+            finally:
+                try:
+                    pf.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        return _run_streaming_bubble(
+            agent,
+            " ".join(rest).strip(),
+            duration_s=duration_s,
+            card_id=card_id,
+            payload=loaded_payload,
+        )
 
     if "--say" in argv:
         idx = argv.index("--say")
@@ -2141,16 +2827,22 @@ def main(argv: List[str]) -> int:
             if ai + 1 < len(argv):
                 agent = argv[ai + 1].strip().lower()
                 text = " ".join(a for i, a in enumerate(argv[1:], 1) if i not in (idx, ai, ai + 1)).strip()
-        return 0 if speak_as_fairy(text, agent=agent, force=True) else 1
+        return 0 if speak_as_fairy(text, agent=agent, force=True, meta={"kind": "cli_say", "source": "cli:awnix-fairy-voice", "host": NODE_ID}) else 1
 
     if "--read-now" in argv:
         cards = _fetch_open_cards()
         if not cards:
-            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither", force=True)
+            speak_as_fairy("All clear David — no decisions waiting on you right now.", agent="aither", force=True, meta={"kind": "status", "source": "decisions-inbox", "host": NODE_ID})
             return 0
         top = cards[0]
         extra = f" Plus {len(cards) - 1} more waiting." if len(cards) > 1 else ""
-        speak_as_fairy(_format_card_announcement(top) + extra, agent=infer_spirit("", str(top.get("title") or "")), force=True)
+        speak_as_fairy(
+            _format_card_announcement(top) + extra,
+            agent=infer_spirit(str(top.get("agent") or ""), str(top.get("title") or "")),
+            card_id=str(top.get("id") or ""),
+            force=True,
+            meta=_extract_card_provenance(top),
+        )
         return 0
 
     if "--read-card" in argv:
@@ -2159,7 +2851,13 @@ def main(argv: List[str]) -> int:
         cards = _fetch_open_cards()
         card = next((c for c in cards if str(c.get("id") or "") == wanted), cards[0] if cards else None)
         if card:
-            speak_as_fairy(_format_card_announcement(card), agent=infer_spirit("", str(card.get("title") or "")), force=True)
+            speak_as_fairy(
+                _format_card_announcement(card),
+                agent=infer_spirit(str(card.get("agent") or ""), str(card.get("title") or "")),
+                card_id=str(card.get("id") or ""),
+                force=True,
+                meta=_extract_card_provenance(card),
+            )
         return 0
 
     stop = {"flag": False}
@@ -2171,16 +2869,22 @@ def main(argv: List[str]) -> int:
     _sync_mako_fairy_mode(_alerts_enabled())
     last_mako_state[0] = _alerts_enabled()
 
-    speech_q: "queue.Queue[Tuple[str, str]]" = queue.Queue(maxsize=8)
+    speech_q: "queue.Queue[Tuple[Any, ...]]" = queue.Queue(maxsize=8)
 
     def _speech_worker() -> None:
         while not stop["flag"]:
             try:
-                agent, line = speech_q.get(timeout=0.5)
+                item = speech_q.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                speak_as_fairy(line, agent=agent)
+                if isinstance(item, tuple) and len(item) >= 3:
+                    agent, line, meta = item[0], item[1], item[2]
+                else:
+                    agent, line = item[0], item[1]
+                    meta = {"kind": "voice_reply", "source": "awnix-fairy-voice", "host": NODE_ID}
+                cid = str((meta or {}).get("card_id") or "")
+                speak_as_fairy(line, agent=agent, card_id=cid, meta=meta)
             except Exception as exc:
                 print(f"[awnix-fairy-voice] speech worker error: {exc}", flush=True)
             finally:
@@ -2211,7 +2915,7 @@ def main(argv: List[str]) -> int:
         re.I,
     )
 
-    def _run_free_convo_turn(txt: str) -> None:
+    def _run_free_convo_turn(txt: str, active_card: Optional[Dict[str, Any]] = None) -> None:
         nonlocal convo_until, convo_mode, consec_ignores
         convo_mode = "free"
         consec_ignores = 0
@@ -2219,7 +2923,7 @@ def main(argv: List[str]) -> int:
         _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"“{txt}”")
         recalled = _awm_recall_snippet(txt)
         _fairy_hud("acting", "⚡ Aither thinking…", txt)
-        agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", recalled=recalled)
+        agent_res = _ask_aither_agent(txt, session_id="fairy-desktop", card_ctx=active_card, recalled=recalled)
         if agent_res and agent_res.get("reply"):
             reply = clean_for_speech(agent_res["reply"], max_chars=480)
             # Give a full 45s follow-up window (plus estimated speech duration so speaking never eats your turn)
@@ -2256,9 +2960,13 @@ def main(argv: List[str]) -> int:
             continue
 
         skipped_ids = {k: v for k, v in skipped_ids.items() if v > now}
-        cards = [c for c in _fetch_open_cards() if str(c.get("id") or "") not in skipped_ids]
+        file_snoozed = _load_snoozed_cards()
+        cards = [
+            c for c in _fetch_open_cards()
+            if str(c.get("id") or "") not in skipped_ids and str(c.get("id") or "") not in file_snoozed
+        ]
 
-        # Announce any brand-new Decision Card once via the fairy's Chatterbox-Turbo voice!
+        # Announce any brand-new Decision Card once via the fairy's Chatterbox-Turbo voice + full interactive card!
         if _alerts_enabled():
             for c in cards:
                 cid = str(c.get("id") or "")
@@ -2274,7 +2982,7 @@ def main(argv: List[str]) -> int:
                     convo_until = time.monotonic() + 35.0
                     ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                     try:
-                        speech_q.put_nowait((ag, _format_card_announcement(c)))
+                        speech_q.put_nowait((ag, _format_card_announcement(c), _extract_card_provenance(c)))
                     except queue.Full:
                         pass
 
@@ -2308,7 +3016,8 @@ def main(argv: List[str]) -> int:
             if not won:
                 print(f"[awnix-fairy-voice] room-ear yielded to {winner}: {txt!r}", flush=True)
                 continue
-            _run_free_convo_turn(txt)
+            _cur_card = next((c for c in cards if str(c.get("id") or "") == active_card_id), None) or (cards[0] if cards else None)
+            _run_free_convo_turn(txt, active_card=_cur_card)
             continue
 
         # Card Q&A path (only when explicitly about a card or immediately after a card announcement)
@@ -2337,7 +3046,7 @@ def main(argv: List[str]) -> int:
         if act == "read":
             convo_until = time.monotonic() + 45.0
             try:
-                speech_q.put_nowait(("aither", _format_card_announcement(top)))
+                speech_q.put_nowait(("aither", _format_card_announcement(top), _extract_card_provenance(top)))
             except queue.Full:
                 pass
             continue
@@ -2417,7 +3126,7 @@ def main(argv: List[str]) -> int:
                     del hist[:-10]
                 _save_convo_memory(convo_history)
                 try:
-                    speech_q.put_nowait(("aither", msg))
+                    speech_q.put_nowait(("aither", msg, _extract_card_provenance(top)))
                 except queue.Full:
                     pass
                 continue
@@ -2428,7 +3137,7 @@ def main(argv: List[str]) -> int:
                     del hist[:-10]
                 _save_convo_memory(convo_history)
                 try:
-                    speech_q.put_nowait(("aither", reply))
+                    speech_q.put_nowait(("aither", reply, _extract_card_provenance(top)))
                 except queue.Full:
                     pass
                 continue
