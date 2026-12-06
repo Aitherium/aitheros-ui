@@ -235,7 +235,7 @@ SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 85, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 86, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle"},
-    {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "TouchKeys",  "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
+    {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
     {"id": "brain_pillars", "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "domains": ["code", "web", "files", "comms", "ops"], "base": 82, "desc": "Full 6 Pillars Cognitive Spine + Active Neurons + Flame Graph", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
     {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["code", "comms", "ops"],                 "base": 80, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame"},
     {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 78, "desc": "Demiurge Code Forge — AST audit, diff & refactor", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"},
@@ -767,6 +767,11 @@ def _short_label(cls_name: str, title: str) -> str:
     cl = cls_name.strip().lower()
     tl = t.lower()
     if "antigravity" in cl or "antigravity" in tl:
+        # Distinguish multiple Antigravity windows by their project/tab title instead of repeating "AGY"
+        cleaned = re.sub(r"\s*[-—·]\s*(Google\s+Antigravity|Chromium|Google\s+Chrome)\b.*", "", t, flags=re.I)
+        cleaned = re.sub(r"^Google\s+Antigravity\s*[-—·]\s*", "", cleaned, flags=re.I).strip()
+        if cleaned and cleaned.lower() not in ("antigravity", "google antigravity", "chromium"):
+            return cleaned[:10]
         return "AGY"
     if "awconnect" in cl or "awconnect" in tl or "awcopilot" in cl or "awcopilot" in tl or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in tl:
         return "Copilot"
@@ -1436,7 +1441,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     if i >= len(chunk):
                         b.add_css_class("empty-slot")
                         sw["ico"].set_markup("<span foreground='#334155'>·</span>")
-                        sw["lbl"].set_text("empty")
+                        sw["lbl"].set_text("—")
                         sw["lbl"].add_css_class("muted")
                         b.set_tooltip_text("Install more skills in ~/.aither/skills to populate this slot")
                         continue
@@ -1463,7 +1468,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     if ent is None:
                         b.add_css_class("empty-slot")
                         sw["ico"].set_markup("<span foreground='#334155'>·</span>")
-                        sw["lbl"].set_text("empty")
+                        sw["lbl"].set_text("—")
                         sw["lbl"].add_css_class("muted")
                         b.set_tooltip_text("Empty dock slot · 3F Swipe Down or Super+Shift+Down docks active window here")
                     elif ent.get("kind") == "workspace":
