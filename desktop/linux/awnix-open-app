@@ -1,5 +1,28 @@
 #!/usr/bin/env bash
-# awnix-open-app — Wide-viewport multi-instance launcher for AitherOS web apps.
+# awnix-open-app — Standalone chromeless desktop app-window launcher for AitherOS apps.
+# Uses --app=<url> + distinct --class so Hyprland/taskbar treat each app as its own window,
+# and rewrites aitherium.com URLs through adk awconnect handoff-url when available.
 set -euo pipefail
 URL="${1:-https://app.aitherium.com/workspace/chats}"
-exec chromium-browser --ozone-platform=wayland --disable-pinch --app="$URL" --window-size=1320,860
+RAW_URL="$URL"
+
+case "$URL" in
+    https://aitherium.com|https://aitherium.com/*|https://*.aitherium.com|https://*.aitherium.com/*)
+        if command -v adk >/dev/null 2>&1; then
+            REWRITTEN=$(adk awconnect handoff-url --url "$URL" --timeout 1.5 2>/dev/null || true)
+            if [ -n "$REWRITTEN" ]; then
+                URL="$REWRITTEN"
+            fi
+        fi
+        ;;
+esac
+
+SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)
+[ -z "$SLUG" ] && SLUG="webapp"
+
+exec chromium-browser \
+    --ozone-platform=wayland \
+    --disable-pinch \
+    --class="awnix-app-${SLUG}" \
+    --app="$URL" \
+    --window-size=1320,860
