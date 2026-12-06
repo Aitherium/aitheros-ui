@@ -2277,7 +2277,14 @@ def main(argv: List[str]) -> int:
         txt = _listen_one_utterance(max_wait_s=10.0, active_convo=(time.monotonic() < convo_until))
         if not txt:
             continue
-        print(f"[awnix-fairy-voice] heard: {txt!r}", flush=True)
+        # Never hijack ambient room rants when nobody addressed Aither (unless inside active convo window)
+        if not _WAKE_RE.search(txt) and time.monotonic() >= convo_until:
+            continue
+        won_card_room, card_winner = _ROOM_EAR.try_claim(include_presence=True)
+        if not won_card_room:
+            print(f"[awnix-fairy-voice] card utterance yielded to {card_winner}: {txt!r}", flush=True)
+            continue
+        print(f"[awnix-fairy-voice] heard (won room-ear): {txt!r}", flush=True)
         act, opt = match_voice_to_card(txt, top)
         if act == "pause":
             paused_until = time.monotonic() + 60.0
