@@ -235,7 +235,7 @@ NUM_LEVELS = len(LEVEL_META)
 SKILL_USAGE_FILE = Path.home() / ".local/state/awnix/skill-usage.json"
 HOTBAR_USAGE_FILE = Path.home() / ".local/state/awnix/hotbar-usage.json"
 USAGE_HALF_LIFE_SEC = 72.0 * 3600.0
-DOCK_MODES: Tuple[str, ...] = ("auto", "bottom", "top", "left", "right")
+DOCK_MODES: Tuple[str, ...] = ("bottom", "auto", "top", "left", "right")
 DOCK_HYSTERESIS_SEC = 2.0
 SIDE_RAIL_W = 76
 
@@ -1414,9 +1414,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
     cfg = _load_cfg()
     _init_usage = _load_hotbar_usage()
-    _init_dock_mode = str(cfg.get("dock_mode") or "auto").strip().lower()
+    _init_dock_mode = str(cfg.get("dock_mode") or "bottom").strip().lower()
     if _init_dock_mode not in DOCK_MODES:
-        _init_dock_mode = "auto"
+        _init_dock_mode = "bottom"
     _init_edge = _init_dock_mode if _init_dock_mode in ("bottom", "top", "left", "right") else "bottom"
     _init_adaptive = bool(cfg.get("adaptive_mode", True))
     state: Dict[str, Any] = {
@@ -1809,12 +1809,12 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         lpod.append(pips_row)
         mmo_frame.append(lpod)
 
-        # Compact edge-anchor handle (Left-click: Auto->Bottom->Top->Left->Right; Right-click: Adaptive ON/OFF)
-        dock_btn = Gtk.Button(label="AUTO")
+        # Compact edge-anchor handle (Left-click: Bottom->Auto->Top->Left->Right; Right-click: Adaptive ON/OFF)
+        dock_btn = Gtk.Button(label="BOT")
         dock_btn.add_css_class("dock-handle")
         dock_btn.set_valign(Gtk.Align.CENTER)
         dock_btn.set_tooltip_text(
-            "Panel Edge & Adaptive Mode · Left-click: cycle Auto/Bottom/Top/Left/Right · Right-click: toggle Adaptive ranking"
+            "Panel Edge & Adaptive Mode · Left-click: cycle Bottom/Auto/Top/Left/Right · Right-click: toggle Adaptive ranking"
         )
         mmo_frame.append(dock_btn)
 
@@ -2000,7 +2000,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             return chunk[:10]
 
         def _update_dock_handle() -> None:
-            dm = str(state.get("dock_mode") or "auto").upper()
+            dm = str(state.get("dock_mode") or "bottom").upper()
             ed = str(state.get("current_edge") or "bottom")[0].upper()
             ad = bool(state.get("adaptive_mode", True))
             tag = f"A·{ed}" if dm == "AUTO" else dm[:3]
@@ -2011,7 +2011,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 dock_btn.remove_css_class("adaptive-on")
             dock_btn.set_tooltip_text(
                 f"Dock: {dm} (edge: {state['current_edge']}) · Adaptive: {'ON' if ad else 'OFF'}\n"
-                "Left-click: cycle Auto→Bottom→Top→Left→Right · Right-click: toggle Adaptive"
+                "Left-click: cycle Bottom→Auto→Top→Left→Right · Right-click: toggle Adaptive"
             )
 
         def _apply_dock_edge(edge: str) -> None:
@@ -2065,9 +2065,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             GLib.idle_add(_apply_input_region)
 
         def _set_dock_mode(mode: str, announce: bool = True) -> None:
-            m = str(mode or "auto").strip().lower()
+            m = str(mode or "bottom").strip().lower()
             if m not in DOCK_MODES:
-                m = "auto"
+                m = "bottom"
             state["dock_mode"] = m
             cfg["dock_mode"] = m
             _save_cfg(cfg)
@@ -2098,7 +2098,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _osd("✦ Adaptive Hotbar", "ON — pushing most-used items forward" if enabled else "OFF — fixed slot order")
 
         def _cycle_dock_mode(*_a: Any) -> None:
-            cur = str(state.get("dock_mode") or "auto")
+            cur = str(state.get("dock_mode") or "bottom")
             idx_m = DOCK_MODES.index(cur) if cur in DOCK_MODES else 0
             _set_dock_mode(DOCK_MODES[(idx_m + 1) % len(DOCK_MODES)], announce=True)
 
@@ -2773,7 +2773,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             elif act == "wing-reset":
                 _reset_wings(str(cmd.get("value") or "all").strip().lower())
             elif act == "dock":
-                _set_dock_mode(str(cmd.get("value") or "auto"), announce=True)
+                _set_dock_mode(str(cmd.get("value") or "bottom"), announce=True)
             elif act == "adaptive":
                 _set_adaptive_mode(str(cmd.get("value") or "on"), announce=True)
             return {
@@ -2785,7 +2785,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 "docked_count": len(state["docked"]),
                 "monitor": target_mon_name,
                 "bar_width": BAR_W,
-                "dock_mode": state.get("dock_mode", "auto"),
+                "dock_mode": state.get("dock_mode", "bottom"),
                 "current_edge": state.get("current_edge", "bottom"),
                 "adaptive_mode": bool(state.get("adaptive_mode", True)),
                 "top_used": _top_used_summary(state.get("hotbar_usage") or {}, limit=6),

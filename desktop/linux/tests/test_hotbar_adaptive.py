@@ -100,6 +100,11 @@ def test_dynamic_edge_selection_and_hysteresis():
     m = _load_hotbar_mod()
     t0 = 100.0
 
+    # Default dock mode order starts at bottom (auto/top/left/right are opt-in)
+    assert m.DOCK_MODES == ("bottom", "auto", "top", "left", "right")
+    edge0, _, ch0 = m._choose_dynamic_edge("bottom", {"fullscreen": 1, "at": [0, 0], "size": [1920, 1080]}, (1920, 1080), "bottom", t0, t0 + 5.0, bottom_occluded=True)
+    assert edge0 == "bottom" and ch0 is False
+
     # Manual dock mode overrides auto immediately
     edge, ts, ch = m._choose_dynamic_edge("left", {}, (1920, 1080), "bottom", t0, t0 + 0.1)
     assert edge == "left" and ch is True
