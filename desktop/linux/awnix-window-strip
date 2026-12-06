@@ -129,25 +129,32 @@ def main(argv: List[str]) -> int:
         aws = _hypr_json("activeworkspace") or {}
         active_addr = str(aw.get("address") or "")
         active_ws = int(aws.get("id") or 0)
-        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else "✦"
+        ws_badge = str(w["ws_id"]) if w["ws_id"] > 0 else ("⬇" if w["ws_name"].startswith("special:") else "✦")
         ico = _icon_for(w["class"], w["title"])
         short = _clean_title(w["class"], w["title"])
         cls_list = ["win"]
         if addr and addr == active_addr:
             cls_list.append("active")
+        elif w["ws_id"] < 0:
+            cls_list.append("shelved")
         elif w["ws_id"] == active_ws:
             cls_list.append("same-ws")
         else:
             cls_list.append("other-ws")
+        tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
         print(json.dumps({
             "text": f"{ws_badge} · {ico} {short}",
-            "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']})\nLeft: focus · Right: minimize · Middle: close",
+            "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\nLeft: focus/restore · Right: minimize · Middle: close",
             "class": cls_list,
         }))
         return 0
 
     if action == "focus" and addr:
-        if w["ws_id"] > 0:
+        if w["ws_id"] < 0:
+            aws = _hypr_json("activeworkspace") or {}
+            cur_ws = int(aws.get("id") or 1)
+            subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{cur_ws},address:{addr}"], check=False)
+        elif w["ws_id"] > 0:
             subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
         subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
     elif action == "minimize" and addr:
