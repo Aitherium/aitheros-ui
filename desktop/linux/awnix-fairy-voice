@@ -2630,9 +2630,9 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 if silent_frames >= 42 or len(speech_frames) >= 350:
                     break
         if speaking and len(speech_frames) >= 18:
-            import math as _m
+            import math as _m, struct as _st
             raw_pcm = b"".join(speech_frames)
-            vals = struct.unpack(f"<{len(raw_pcm)//2}h", raw_pcm[:len(raw_pcm) - (len(raw_pcm) % 2)])
+            vals = _st.unpack(f"<{len(raw_pcm)//2}h", raw_pcm[:len(raw_pcm) - (len(raw_pcm) % 2)])
             rms_lin = _m.sqrt(sum(v * v for v in vals) / max(1, len(vals))) / 32768.0
             rms_db = round(20.0 * _m.log10(max(rms_lin, 1e-6)), 2)
             floor_lin = max(1e-5, (thresh / 2.2) / 32768.0)
