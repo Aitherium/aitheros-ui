@@ -749,23 +749,45 @@ def _focus_existing_window(match_needle: str) -> bool:
     needle = (match_needle or "").strip().lower()
     if not needle:
         return False
+    is_normal_browser = needle in ("chromium-browser", "chromium", "google-chrome")
     clients = _list_hypr_clients()
+    matches: List[Dict[str, Any]] = []
     for c in clients:
-        hay = (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
+        cls = str(c.get("class") or "").strip().lower()
+        hay = (cls + " " + str(c.get("title") or "")).lower()
         addr = str(c.get("address") or "")
-        if needle in hay and addr:
-            ws_id = int((c.get("workspace") or {}).get("id") or 1)
-            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
-            cmds: List[str] = []
-            if ws_id != active_ws:
-                cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
-            sz = c.get("size") or [999, 999]
-            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
-                cmds.append(f"dispatch settiled address:{addr}")
-            cmds.append(f"dispatch focuswindow address:{addr}")
-            _hyprctl("--batch", ";".join(cmds))
-            return True
-    return False
+        if not addr:
+            continue
+        if is_normal_browser:
+            if cls in ("chromium-browser", "chromium", "google-chrome"):
+                matches.append(c)
+        elif needle in hay:
+            matches.append(c)
+    if not matches:
+        return False
+    matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    c = matches[0]
+    addr = str(c.get("address") or "")
+    ws_id = int((c.get("workspace") or {}).get("id") or 1)
+    ws_name = str((c.get("workspace") or {}).get("name") or "")
+    active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+    cmds: List[str] = []
+    if is_normal_browser:
+        if ws_name.startswith("special:"):
+            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+        elif ws_id > 0 and ws_id != active_ws:
+            cmds.append(f"dispatch workspace {ws_id}")
+        if c.get("floating"):
+            cmds.append(f"dispatch settiled address:{addr}")
+    else:
+        if ws_id != active_ws:
+            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+        sz = c.get("size") or [999, 999]
+        if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+            cmds.append(f"dispatch settiled address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    _hyprctl("--batch", ";".join(cmds))
+    return True
 
 
 def _launch(cmd: str, match_hint: str = "") -> None:
@@ -783,13 +805,16 @@ def _launch(cmd: str, match_hint: str = "") -> None:
         return
     # Single-instance guard: focus/summon existing window instead of spawning duplicates!
     clow = cmd.lower()
-    if clow not in ("foot", "chromium-browser") and "awnix-screenshot" not in clow:
+    if clow not in ("foot",) and "awnix-screenshot" not in clow and "--new-window" not in clow and "--incognito" not in clow and "--new-tab" not in clow:
         needle = match_hint.strip().lower()
         if not needle:
-            for pat, m in SINGLE_INSTANCE_CMD_MATCH:
-                if pat in clow:
-                    needle = m
-                    break
+            if clow in ("chromium-browser", "chromium", "google-chrome"):
+                needle = "chromium-browser"
+            else:
+                for pat, m in SINGLE_INSTANCE_CMD_MATCH:
+                    if pat in clow:
+                        needle = m
+                        break
         if needle and _focus_existing_window(needle):
             return
     _hyprctl("dispatch", "exec", cmd)
@@ -2406,7 +2431,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 state["hotbar_usage"] = _record_hotbar_use(sid, str(it.get("label") or ""), 1.0)
                 state["smart_layer1"] = _rank_adaptive_layer1(cfg, state["hotbar_usage"], adaptive_mode=bool(state["adaptive_mode"]))
                 m = (it.get("match") or "").lower()
-                if m and m not in ("foot", "chromium-browser", "swappy", "awnix-radial"):
+                if m and m not in ("foot", "swappy", "awnix-radial"):
                     if _focus_existing_window(m):
                         _refresh_clients()
                         return
@@ -2551,6 +2576,39 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             _flash_slot(idx)
             _osd("★ Pinned Favorite", f"{cfg[page_key][idx]['label']} → {meta['code']} F{idx + 1}")
 
+        def _open_browser_slot_menu(anchor_btn: Gtk.Widget, idx: int) -> None:
+            pop = Gtk.Popover()
+            pop.set_parent(anchor_btn)
+            pop.set_position(Gtk.PositionType.TOP if state.get("current_edge", "bottom") == "bottom" else Gtk.PositionType.BOTTOM)
+            pop.add_css_class("wing-picker")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            hdr = Gtk.Label(label="Browser Actions")
+            hdr.add_css_class("layer-badge")
+            box.append(hdr)
+            actions = [
+                ("+ New Tab", "~/.local/bin/awnix-open-browser --new-tab"),
+                ("❐ New Window", "~/.local/bin/awnix-open-browser --new-window"),
+                ("◈ New Incognito Window", "~/.local/bin/awnix-open-browser --incognito"),
+                ("⋮ Full Browser Menu", "~/.local/bin/awnix-browser-menu"),
+            ]
+            for lbl_a, cmd_a in actions:
+                rb = Gtk.Button(label=lbl_a)
+                rb.add_css_class("wing-pick-row")
+                rb.set_halign(Gtk.Align.FILL)
+                if rb.get_child():
+                    rb.get_child().set_halign(Gtk.Align.START)
+                rb.connect("clicked", lambda _b, _c=cmd_a: (pop.popdown(), _launch(_c)))
+                box.append(rb)
+            pin_b = Gtk.Button(label="★ Pin Active App Here")
+            pin_b.add_css_class("wing-pick-row")
+            pin_b.set_halign(Gtk.Align.FILL)
+            if pin_b.get_child():
+                pin_b.get_child().set_halign(Gtk.Align.START)
+            pin_b.connect("clicked", lambda _b: (pop.popdown(), _pin_active_to_slot(idx)))
+            box.append(pin_b)
+            pop.set_child(box)
+            pop.popup()
+
         def _right_click_slot(idx: int) -> None:
             meta = LEVEL_META[state["layer"] - 1]
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
@@ -2571,6 +2629,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _hyprctl("dispatch", "closewindow", f"address:{ent['address']}")
                     _refresh_clients()
             else:
+                if state["layer"] == 1:
+                    cur_items = state.get("smart_layer1") or cfg[meta["key"]]
+                else:
+                    cur_items = cfg[meta["key"]]
+                it = cur_items[idx] if idx < len(cur_items) else {}
+                m = str(it.get("match") or "").strip().lower()
+                c_str = str(it.get("cmd") or "").strip().lower()
+                if m in ("chromium-browser", "chromium", "google-chrome") or "chromium-browser" in c_str or "awnix-open-browser" in c_str:
+                    _open_browser_slot_menu(slot_widgets[idx]["btn"], idx)
+                    return
                 _pin_active_to_slot(idx)
 
         prev_btn.set_tooltip_text("Previous Category (Horizontal Swipe Left)")
