@@ -1974,8 +1974,93 @@ if AWZEAL_URL.lower() in ("0", "off", "none", "false", "disabled"):
     AWZEAL_URL = ""
 AWZEAL_COOLDOWN_S = float(os.environ.get("AWNIX_AWZEAL_COOLDOWN_S", "30.0"))
 AWZEAL_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "1.5"))
+AWZEAL_STT_OFFLOAD_MIN_BYTES = int(os.environ.get("AWNIX_STT_OFFLOAD_MIN_BYTES", "384000"))  # ~12s at 16kHz s16le
+AWZEAL_STT_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_STT_TIMEOUT_S", "8.0"))
 _awzeal_down_until = 0.0
+_awzeal_stt_down_until = 0.0
 _awzeal_lock = threading.Lock()
+
+
+def _split_wav_chunks(audio_bytes: bytes, max_chunk_s: float = 24.0) -> list[bytes]:
+    """Split a PCM WAV into <=max_chunk_s WAV chunks so 30s-window CUDA Whisper never truncates long emails."""
+    import io, wave
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            fr = wf.getframerate()
+            nframes = wf.getnframes()
+            if fr <= 0 or nframes <= 0:
+                return [audio_bytes]
+            max_frames = int(fr * max_chunk_s)
+            if nframes <= max_frames:
+                return [audio_bytes]
+            chunks: list[bytes] = []
+            while True:
+                raw = wf.readframes(max_frames)
+                if not raw:
+                    break
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as out:
+                    out.setnchannels(ch)
+                    out.setsampwidth(sw)
+                    out.setframerate(fr)
+                    out.writeframes(raw)
+                chunks.append(buf.getvalue())
+            return chunks or [audio_bytes]
+    except Exception:
+        return [audio_bytes]
+
+
+def _post_awzeal_stt_chunk(chunk_bytes: bytes, prompt: str = "") -> str:
+    boundary = "----AwnixSttOffloadBoundary"
+    tail = [f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"]
+    if prompt:
+        tail.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt[:400]}\r\n")
+    tail.append(f"--{boundary}--\r\n")
+    body = (
+        f"--{boundary}\r\n"
+        f"Content-Disposition: form-data; name=\"file\"; filename=\"dictate.wav\"\r\n"
+        f"Content-Type: audio/wav\r\n\r\n"
+    ).encode("utf-8") + chunk_bytes + "".join(tail).encode("utf-8")
+    req = urllib.request.Request(
+        f"{AWZEAL_URL}/v1/audio/transcriptions",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=AWZEAL_STT_TIMEOUT_S) as resp:
+        obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return str(obj.get("text") or "").strip()
+
+
+def _transcribe_awzeal_cuda(audio_bytes: bytes, prompt: str = "") -> str:
+    """Fast RTX 5090 CUDA Whisper offload for long clips (>12s) with 24s chunking; fail-soft to local CPU small.en."""
+    global _awzeal_stt_down_until
+    if not AWZEAL_URL or len(audio_bytes) < AWZEAL_STT_OFFLOAD_MIN_BYTES:
+        return ""
+    now = time.monotonic()
+    with _awzeal_lock:
+        if now < _awzeal_stt_down_until:
+            return ""
+    try:
+        chunks = _split_wav_chunks(audio_bytes, max_chunk_s=24.0)
+        parts: list[str] = []
+        for idx, ch_bytes in enumerate(chunks):
+            ch_prompt = prompt if idx == 0 else (parts[-1][-200:] if parts else prompt)
+            txt = _post_awzeal_stt_chunk(ch_bytes, prompt=ch_prompt)
+            if txt:
+                parts.append(txt)
+        joined = " ".join(parts).strip()
+        if joined:
+            with _awzeal_lock:
+                _awzeal_stt_down_until = 0.0
+            return joined
+    except Exception:
+        pass
+    with _awzeal_lock:
+        _awzeal_stt_down_until = time.monotonic() + AWZEAL_COOLDOWN_S
+    return ""
 
 
 def _synth_awzeal(txt: str, *, voice: str = "chatterbox:aither", speed: float = 1.0) -> tuple[bytes, str]:
@@ -2189,6 +2274,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "missing audio file"})
             return
         t_req = time.monotonic()
+        # Fast 5090 CUDA Whisper offload for long clips (>12s) with automatic fail-soft to local CPU small.en
+        offloaded_txt = _transcribe_awzeal_cuda(audio, prompt=prompt)
+        if offloaded_txt:
+            self._send_json(200, {
+                "text": offloaded_txt,
+                "elapsed_ms": int((time.monotonic() - t_req) * 1000),
+                "prompt_used": bool(prompt),
+                "backend": "awzeal_cuda_whisper",
+            })
+            return
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(prefix="awnix-stt-", suffix=".wav", delete=False) as fh:
@@ -2203,7 +2298,12 @@ class Handler(BaseHTTPRequestHandler):
                     initial_prompt=prompt or None,
                 )
                 text = " ".join(s.text.strip() for s in segs).strip()
-            self._send_json(200, {"text": text, "elapsed_ms": int((time.monotonic() - t_req) * 1000), "prompt_used": bool(prompt)})
+            self._send_json(200, {
+                "text": text,
+                "elapsed_ms": int((time.monotonic() - t_req) * 1000),
+                "prompt_used": bool(prompt),
+                "backend": "local_whisper_cpu",
+            })
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
         finally:

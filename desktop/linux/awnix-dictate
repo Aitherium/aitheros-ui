@@ -39,6 +39,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-dictate.pid"
 STATE_FILE = RT_DIR / "awnix-dictate.state.json"
 CONFIG_FILE = Path.home() / ".config/awnix/dictate.json"
+LAST_DICTATION_FILE = Path.home() / ".cache/awnix/last-dictation.txt"
 STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions"
 DESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL", "http://127.0.0.1:47931").rstrip("/")
 AWZEAL_URL = os.environ.get(
@@ -116,8 +118,9 @@ FRAME_BYTES = FRAME_SAMPLES * 2
 SILENCE_STOP_S = max(1.5, float(os.environ.get("AWNIX_DICTATE_SILENCE_S", "2.6")))
 SILENCE_STOP_FRAMES = int(round(SILENCE_STOP_S * 1000.0 / FRAME_MS))
 MAX_IDLE_WAIT_S = max(10.0, float(os.environ.get("AWNIX_DICTATE_MAX_IDLE_S", "30.0")))
-MAX_SPEECH_S = max(20.0, float(os.environ.get("AWNIX_DICTATE_MAX_SPEECH_S", "60.0")))
+MAX_SPEECH_S = max(30.0, float(os.environ.get("AWNIX_DICTATE_MAX_SPEECH_S", "180.0")))
 MAX_SPEECH_FRAMES = int(round(MAX_SPEECH_S * 1000.0 / FRAME_MS))
+PIPE_STALL_TIMEOUT_S = max(2.0, float(os.environ.get("AWNIX_DICTATE_PIPE_STALL_S", "3.5")))
 
 HALLUCINATIONS = {
     "thank you", "thank you.", "thanks.", "thanks for watching.", "thanks for watching!",
@@ -696,6 +699,24 @@ def _frame_rms(pcm: bytes) -> float:
     return math.sqrt(sum(x * x for x in arr) / len(arr))
 
 
+def _save_last_dictation(text: str, path: Path = LAST_DICTATION_FILE) -> None:
+    """Persist every transcribed dictation atomically so a long message is never lost."""
+    clean = (text or "").strip()
+    if not clean:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(clean + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _stt_timeout_for_duration(duration_s: float) -> float:
+    return max(45.0, float(duration_s) * 1.5 + 20.0)
+
+
 def _transcribe_frames(frames: List[bytes], *, prompt: str = "") -> str:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -704,6 +725,8 @@ def _transcribe_frames(frames: List[bytes], *, prompt: str = "") -> str:
         wf.setframerate(SAMPLE_RATE)
         wf.writeframes(b"".join(frames))
     wav_bytes = buf.getvalue()
+    duration_s = len(frames) * (FRAME_MS / 1000.0)
+    stt_timeout = _stt_timeout_for_duration(duration_s)
     boundary = "----AwnixDictateBoundary"
     tail_parts = [
         f"\r\n--{boundary}\r\n"
@@ -727,7 +750,7 @@ def _transcribe_frames(frames: List[bytes], *, prompt: str = "") -> str:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20.0) as r:
+        with urllib.request.urlopen(req, timeout=stt_timeout) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
         return str(d.get("text") or "").strip()
     except Exception:
@@ -839,6 +862,7 @@ def _execute_parsed(parsed: Dict[str, Any], target_addr: str, target_class: str)
         return "⌫ Deleted last sentence"
     if kind == "text":
         raw_txt = str(parsed.get("text") or "")
+        _save_last_dictation(raw_txt)
         txt = _maybe_prepend_space(raw_txt, target_addr)
         _inject_text(txt, target_addr, target_class)
         _record_inject(target_addr, txt, bool(parsed.get("press_enter")))
@@ -916,9 +940,24 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
         lvl.set_valign(Gtk.Align.CENTER)
         lvl.set_fraction(0.08)
 
+        active_proc: Dict[str, Any] = {"proc": None}
+
+        def _stop_active_proc() -> None:
+            p = active_proc.get("proc")
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+        def _trigger_finish_now(*_) -> None:
+            finish_now_ev.set()
+            _stop_active_proc()
+            _set_ui("transcribing", "Stopping capture & transcribing…", 0.35)
+
         btn_send = Gtk.Button(label="✓ Type Now")
         btn_send.add_css_class("dp-btn")
-        btn_send.connect("clicked", lambda *_: finish_now_ev.set())
+        btn_send.connect("clicked", _trigger_finish_now)
 
         btn_cont = Gtk.Button(label="∞ Loop: ON" if cont_flag["on"] else "∞ Loop")
         btn_cont.add_css_class("dp-btn")
@@ -948,6 +987,7 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
             cont_flag["on"] = False
             stop_ev.set()
             finish_now_ev.set()
+            _stop_active_proc()
             a.quit()
         btn_stop.connect("clicked", _cancel)
 
@@ -985,7 +1025,10 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
                     ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 )
+                active_proc["proc"] = proc
                 assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                raw_buf = bytearray()
                 frames: List[bytes] = []
                 calib: List[float] = []
                 pre_buf: List[bytes] = []
@@ -994,48 +1037,65 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
                 silent = 0
                 thresh = 420.0
                 t0 = time.monotonic()
+                last_audio_ts = t0
                 try:
                     while not stop_ev.is_set() and not finish_now_ev.is_set():
-                        if not speaking and (time.monotonic() - t0) >= MAX_IDLE_WAIT_S:
+                        now_m = time.monotonic()
+                        if not speaking and (now_m - t0) >= MAX_IDLE_WAIT_S:
                             break
-                        chunk = proc.stdout.read(FRAME_BYTES)
-                        if not chunk or len(chunk) < FRAME_BYTES:
+                        if speaking and (now_m - last_audio_ts) >= PIPE_STALL_TIMEOUT_S:
                             break
-                        rms = _frame_rms(chunk)
-                        if len(calib) < 12:
-                            calib.append(rms)
-                            pre_buf.append(chunk)
-                            if len(calib) == 12:
-                                floor = sorted(calib)[len(calib) // 2]
-                                thresh = max(380.0, min(2200.0, floor * 2.5 + 150.0))
+                        ready, _, _ = select.select([fd], [], [], 0.25)
+                        if not ready:
                             continue
-                        norm_lvl = min(1.0, rms / max(1200.0, thresh * 3.0))
-                        if not speaking:
-                            pre_buf.append(chunk)
-                            if len(pre_buf) > 15:
-                                pre_buf.pop(0)
-                            if rms >= thresh:
-                                hot += 1
-                                if hot >= 3:
-                                    speaking = True
-                                    frames = list(pre_buf)
+                        try:
+                            data = os.read(fd, FRAME_BYTES * 8)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        last_audio_ts = time.monotonic()
+                        raw_buf.extend(data)
+                        while len(raw_buf) >= FRAME_BYTES:
+                            chunk = bytes(raw_buf[:FRAME_BYTES])
+                            del raw_buf[:FRAME_BYTES]
+                            rms = _frame_rms(chunk)
+                            if len(calib) < 12:
+                                calib.append(rms)
+                                pre_buf.append(chunk)
+                                if len(calib) == 12:
+                                    floor = sorted(calib)[len(calib) // 2]
+                                    thresh = max(380.0, min(2200.0, floor * 2.5 + 150.0))
+                                continue
+                            norm_lvl = min(1.0, rms / max(1200.0, thresh * 3.0))
+                            if not speaking:
+                                pre_buf.append(chunk)
+                                if len(pre_buf) > 15:
+                                    pre_buf.pop(0)
+                                if rms >= thresh:
+                                    hot += 1
+                                    if hot >= 3:
+                                        speaking = True
+                                        frames = list(pre_buf)
+                                        silent = 0
+                                        _set_ui("listening", "Recording voice…", max(0.3, norm_lvl))
+                                else:
+                                    hot = 0
+                            else:
+                                frames.append(chunk)
+                                if len(frames) % 5 == 0:
+                                    _set_ui("listening", f"Recording ({len(frames)*0.02:.1f}s)…", max(0.15, norm_lvl))
+                                if rms < thresh * 0.72:
+                                    silent += 1
+                                else:
                                     silent = 0
-                                    _set_ui("listening", "Recording voice…", max(0.3, norm_lvl))
-                            else:
-                                hot = 0
-                        else:
-                            frames.append(chunk)
-                            if len(frames) % 5 == 0:
-                                _set_ui("listening", f"Recording ({len(frames)*0.02:.1f}s)…", max(0.15, norm_lvl))
-                            if rms < thresh * 0.72:
-                                silent += 1
-                            else:
-                                silent = 0
-                            # Auto-stop only after a sustained pause (default 2.6s) so natural 1.5-2.5s
-                            # mid-sentence thinking pauses never cut off or split with '...'
-                            if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
-                                break
+                                # Auto-stop only after a sustained pause (default 2.6s) so natural 1.5-2.5s
+                                # mid-sentence thinking pauses never cut off or split with '...'
+                                if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
+                                    finish_now_ev.set()
+                                    break
                 finally:
+                    active_proc["proc"] = None
                     proc.terminate()
                     try:
                         proc.wait(timeout=1.0)
@@ -1082,8 +1142,8 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
 
             GLib.idle_add(a.quit)
 
-        signal.signal(signal.SIGUSR1, lambda *_: finish_now_ev.set())
-        signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), finish_now_ev.set(), GLib.idle_add(a.quit)))
+        signal.signal(signal.SIGUSR1, lambda *_: _trigger_finish_now())
+        signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), finish_now_ev.set(), _stop_active_proc(), GLib.idle_add(a.quit)))
         threading.Thread(target=_worker, daemon=True, name="dictate-rec").start()
 
     app.connect("activate", _on_activate)
@@ -1142,7 +1202,12 @@ def _self_test() -> int:
     r10 = parse_dictation("delete last sentence")
     assert r10["kind"] == "delete_last_sentence", r10
     assert SILENCE_STOP_S >= 2.5 and SILENCE_STOP_FRAMES >= 125, (SILENCE_STOP_S, SILENCE_STOP_FRAMES)
-    assert MAX_SPEECH_S >= 45.0 and MAX_SPEECH_FRAMES >= 2250, (MAX_SPEECH_S, MAX_SPEECH_FRAMES)
+    assert MAX_SPEECH_S >= 180.0 and MAX_SPEECH_FRAMES >= 9000, (MAX_SPEECH_S, MAX_SPEECH_FRAMES)
+    assert _stt_timeout_for_duration(55.0) >= 100.0
+    with tempfile.TemporaryDirectory() as td_save:
+        save_p = Path(td_save) / "last-dictation.txt"
+        _save_last_dictation("Long 55s email dictation saved safely.", path=save_p)
+        assert save_p.read_text(encoding="utf-8").strip() == "Long 55s email dictation saved safely."
 
     # Persistent context default + per-session override + env override
     with tempfile.TemporaryDirectory() as td:
