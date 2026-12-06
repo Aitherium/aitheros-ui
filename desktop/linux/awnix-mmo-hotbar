@@ -236,7 +236,7 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
     {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
     {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "AgentDo",    "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
-    {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "ReadAloud",  "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Read selected/clipboard text aloud via Chatterbox Fairy (Accessibility)", "cmd": "~/.local/bin/awnix-agent-do --read-clipboard"},
+    {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "Read",       "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Left: Read highlighted text or screen aloud · Right: Toggle Auto-Read on highlight", "cmd": "~/.local/bin/awnix-read-aloud toggle", "rclick_cmd": "~/.local/bin/awnix-read-aloud watch-toggle"},
     {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
     {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "code", "files", "comms", "ops"], "base": 84, "desc": "Capture screen region & ask local vision agent to explain or act", "cmd": "~/.local/bin/awnix-vision region"},
     {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 78, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
@@ -1453,15 +1453,20 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
             dictate_it = dict(pool_by_id["voice_dictate"])
             dictate_it["domain_match"] = False
-            magnify_it = dict(pool_by_id["sys_magnify"])
-            if mag_active:
-                magnify_it["label"] = "Loupe" if mag_mode == "loupe" else f"Mag {mag_zoom:.2g}×"
-                magnify_it["domain_match"] = True
-            else:
-                magnify_it["domain_match"] = False
+            read_it = dict(pool_by_id["read_aloud"])
+            _ra_watch = False
+            try:
+                _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
+                if _ra_p.exists():
+                    _ra_watch = bool(json.loads(_ra_p.read_text(encoding="utf-8")).get("watch"))
+            except Exception:
+                _ra_watch = False
+            read_it["label"] = "Read ON" if _ra_watch else "Read"
+            read_it["domain_match"] = _ra_watch
 
-            left_items = [dictate_it, magnify_it]
-            used_ids = {"voice_dictate", "sys_magnify"}
+            left_items = [dictate_it, read_it]
+            # Dedupe read_aloud AND screen_ai from right wing since Read handles both highlight + screen reading!
+            used_ids = {"voice_dictate", "read_aloud", "screen_ai"}
 
             # Build 4 Right-Wing dynamic slots: domain-specific agent/a11y actions + Copilot rail
             right_items: List[Dict[str, Any]] = []
