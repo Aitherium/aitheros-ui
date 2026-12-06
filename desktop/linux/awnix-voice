@@ -2078,6 +2078,28 @@ def _extract_file_bytes(content_type: str, body: bytes) -> bytes:
     return b""
 
 
+def _extract_multipart_field(content_type: str, body: bytes, field_name: str) -> str:
+    m = re.search(r'boundary=([^;\s]+)', content_type or "", re.I)
+    if not m:
+        return ""
+    boundary = m.group(1).strip('"').encode("latin-1")
+    delim = b"--" + boundary
+    needle = f'name="{field_name}"'
+    for part in body.split(delim):
+        if b"Content-Disposition" not in part:
+            continue
+        sep = part.find(b"\r\n\r\n")
+        if sep < 0:
+            continue
+        hdr = part[:sep].decode("latin-1", errors="ignore")
+        if needle in hdr:
+            data = part[sep + 4:]
+            if data.endswith(b"\r\n"):
+                data = data[:-2]
+            return data.decode("utf-8", errors="ignore").strip()
+    return ""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
@@ -2160,7 +2182,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid content length"})
             return
         body = self.rfile.read(length)
-        audio = _extract_file_bytes(self.headers.get("Content-Type") or "", body)
+        ctype = self.headers.get("Content-Type") or ""
+        audio = _extract_file_bytes(ctype, body)
+        prompt = _extract_multipart_field(ctype, body, "prompt")[:400]
         if not audio:
             self._send_json(400, {"error": "missing audio file"})
             return
@@ -2176,9 +2200,10 @@ class Handler(BaseHTTPRequestHandler):
                     beam_size=1,
                     vad_filter=True,
                     vad_parameters={"min_silence_duration_ms": 900},
+                    initial_prompt=prompt or None,
                 )
                 text = " ".join(s.text.strip() for s in segs).strip()
-            self._send_json(200, {"text": text, "elapsed_ms": int((time.monotonic() - t_req) * 1000)})
+            self._send_json(200, {"text": text, "elapsed_ms": int((time.monotonic() - t_req) * 1000), "prompt_used": bool(prompt)})
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
         finally:
