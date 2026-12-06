@@ -128,12 +128,12 @@ def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) ->
 
 def _compute_bar_layout(bar_w: int) -> Dict[str, int]:
     bw = max(1280, min(5120, int(bar_w)))
-    left_wing_x, left_wing_w = 8, 208
+    left_wing_x, left_wing_w = 8, 286
     right_wing_w = 424
-    right_wing_x = max(left_wing_x + left_wing_w + 916, bw - right_wing_w - 8)
+    right_wing_x = max(left_wing_x + left_wing_w + 860, bw - right_wing_w - 8)
     middle_x = left_wing_x + left_wing_w + 8
-    middle_w = max(900, right_wing_x - middle_x - 8)
-    pod_w = 118
+    middle_w = max(844, right_wing_x - middle_x - 8)
+    pod_w = 114
     slots_x0 = middle_x + pod_w + 10
     return {
         "BAR_W": bw,
@@ -195,13 +195,13 @@ def _apply_bar_layout(bar_w: int) -> Dict[str, int]:
 
 
 BAR_W = 1920
-LEFT_WING_X, LEFT_WING_W = 8, 208
+LEFT_WING_X, LEFT_WING_W = 8, 286
 RIGHT_WING_W = 424
 RIGHT_WING_X = 1488
-MIDDLE_X = 224
-MIDDLE_W = 1256
-POD_W = 118
-SLOTS_X0 = 352
+MIDDLE_X = 302
+MIDDLE_W = 1178
+POD_W = 114
+SLOTS_X0 = 426
 _apply_bar_layout(_detect_bar_width())
 
 AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default"
@@ -259,16 +259,27 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "compact_ctx",   "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "domains": ["ops", "code", "comms"],                 "base": 67, "desc": "Surgically compact older unpinned context turns", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
     {"id": "fleet_pulse",   "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "domains": ["ops"],                                  "base": 67, "desc": "Live AitherOS Fleet Pulse across all nodes", "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"},
     {"id": "skills_hub",    "icon": "\uf542", "color": "#FACC15", "label": "SkillHub",   "domains": ["web", "code", "files", "comms", "ops"], "base": 64, "desc": "Browse & install AitherOS Agent Skills", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/skills?embed=1&host=os'"},
+    {"id": "snip_region",   "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "domains": ["files", "web", "code", "comms", "ops"], "base": 72, "desc": "Freeze-screen region screenshot & markup", "cmd": "~/.local/bin/awnix-screenshot region"},
+    {"id": "clipboard_hist","icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "domains": ["web", "code", "files", "comms", "ops"], "base": 72, "desc": "Clipboard history & 1-click AI text/image transform", "cmd": "~/.local/bin/awnix-palette --clipboard"},
+    {"id": "record_screen", "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "domains": ["files", "web", "ops"],                  "base": 65, "desc": "Start/stop screen recording", "cmd": "~/.local/bin/awnix-record"},
+    {"id": "wing-copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "domains": ["code", "web", "files", "comms", "ops"], "base": 83, "desc": "Toggle live awcopilot browser & desktop agent rail", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
 ]
 
-# Dynamic Right-Wing Context Profiles: accessibility + agentic computer-use first!
-# Each domain prioritizes actions where agents act FOR you + zero-friction A11y.
+# Left Wing (3 slots/page, scrollable vertically & horizontally, customizable via Middle-click / Shift+Right-click)
+DEFAULT_LEFT_WING_PAGES: List[List[str]] = [
+    ["voice_dictate", "read_aloud", "sys_magnify"],      # Page 1: Core Accessibility (Dictate, Read, Magnify)
+    ["touch_keys", "screen_ai", "snip_region"],          # Page 2: Input & Vision Capture
+    ["clipboard_hist", "rolodex_deck", "record_screen"], # Page 3: Clipboard, Rolodex & Record
+]
+
+# Right Wing Context Domains (4 slots/page x 2 pages per domain, scrollable 2D & customizable!)
+RIGHT_WING_DOMAINS: List[str] = ["auto", "code", "web", "comms", "files", "ops"]
 DOMAIN_WING_ORDER: Dict[str, List[str]] = {
-    "code":  ["agent_do", "code_forge", "screen_ai", "touch_keys"],
-    "web":   ["agent_do", "read_aloud", "screen_ai", "deep_research"],
-    "comms": ["agent_do", "read_card", "voice_council", "decisions_hub"],
-    "files": ["agent_do", "screen_ai", "media_gen", "strata_files"],
-    "ops":   ["agent_do", "adk_doctor", "brain_pillars", "decisions_hub"],
+    "code":  ["agent_do", "code_forge", "touch_keys", "wing-copilot", "awgit_status", "adk_doctor", "brain_pillars", "deep_research"],
+    "web":   ["agent_do", "deep_research", "touch_keys", "wing-copilot", "screen_ai", "rolodex_deck", "decisions_hub", "voice_council"],
+    "comms": ["agent_do", "read_card", "voice_council", "decisions_hub", "hera_comms", "wing-copilot", "touch_keys", "brain_pillars"],
+    "files": ["agent_do", "media_gen", "strata_files", "wing-copilot", "screen_ai", "snip_region", "clipboard_hist", "atlas_ops"],
+    "ops":   ["agent_do", "adk_doctor", "brain_pillars", "decisions_hub", "fleet_pulse", "atlas_ops", "warm_kv", "awrise_wakes"],
 }
 
 MAGNIFY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-magnify.state.json"
@@ -557,6 +568,49 @@ button.bridge-btn:hover {
 }
 button.bridge-btn:active {
     background-color: rgba(0, 229, 255, 0.28);
+}
+button.wing-badge-btn {
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    border-radius: 6px;
+    padding: 0 3px;
+    min-width: 22px;
+    min-height: 36px;
+    color: #94A3B8;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+}
+button.wing-badge-btn:hover {
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #00E5FF;
+    background: rgba(0, 229, 255, 0.12);
+}
+button.wing-badge-btn.pinned {
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #00E5FF;
+}
+popover.wing-picker > contents {
+    background-color: #07080B;
+    border: 1px solid rgba(0, 229, 255, 0.42);
+    border-radius: 10px;
+    padding: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.82);
+}
+button.wing-pick-row {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    color: #E2E8F0;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.wing-pick-row:hover {
+    background: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #FFFFFF;
 }
 """
 
@@ -1035,6 +1089,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         "scroll_acc_x": 0.0,
         "scroll_acc_y": 0.0,
         "last_scroll": 0.0,
+        "left_wing_page": 0,
+        "left_scroll_acc": 0.0,
+        "left_last_scroll": 0.0,
+        "right_wing_page": 0,
+        "right_domain_override": None,  # None = AUTO (follows active window)
+        "right_scroll_acc_x": 0.0,
+        "right_scroll_acc_y": 0.0,
+        "right_last_scroll": 0.0,
     }
 
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
@@ -1094,33 +1156,194 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         top_seam.set_can_target(False)
         fixed.put(top_seam, 0, 0)
 
-        # 1. Context-Adaptive Left Wing & Right Wing (pinned dynamically to BAR_W)
-        #    Dynamically swaps tools/skills as you switch active Hyprland windows (code/web/chat/media/ops)!
+        # 1. Scrollable & Customizable Left Wing (3 slots/page) & Right Wing (4 slots/page)
+        #    - Left Wing: Vertical OR Horizontal scroll switches accessibility/utility pages (1/3..3/3)
+        #    - Right Wing: Vertical scroll switches pages (1/2..2/2); Horizontal scroll switches Context Domain
+        #    - Middle-click OR Shift+Right-click ANY wing slot to customize & persist to ~/.config/awnix/mmo-hotbar.json!
 
-        left_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        def _get_left_pages() -> List[List[str]]:
+            raw = cfg.get("left_wing_pages")
+            if isinstance(raw, list) and raw:
+                out = [list(p[:3]) for p in raw if isinstance(p, list) and p]
+                if out:
+                    return out
+            return [list(p) for p in DEFAULT_LEFT_WING_PAGES]
+
+        def _get_right_domain_slots(dom_k: str) -> List[str]:
+            custom = cfg.get("right_wing_custom")
+            if isinstance(custom, dict) and isinstance(custom.get(dom_k), list) and custom[dom_k]:
+                return list(custom[dom_k])
+            return list(DOMAIN_WING_ORDER.get(dom_k, DOMAIN_WING_ORDER["web"]))
+
+        def _save_wing_slot(w_idx: int, new_skill_id: str) -> None:
+            if w_idx < 3:
+                pages = _get_left_pages()
+                pidx = int(state.get("left_wing_page") or 0) % len(pages)
+                while len(pages[pidx]) < 3:
+                    pages[pidx].append("sys_magnify")
+                pages[pidx][w_idx] = new_skill_id
+                cfg["left_wing_pages"] = pages
+            else:
+                dom_k = str(state.get("right_domain_override") or state.get("active_domain") or "web").lower()
+                rpage = int(state.get("right_wing_page") or 0) % 2
+                slots = _get_right_domain_slots(dom_k)
+                while len(slots) < 8:
+                    slots.append("agent_do")
+                slots[rpage * 4 + (w_idx - 3)] = new_skill_id
+                rcust = cfg.get("right_wing_custom") if isinstance(cfg.get("right_wing_custom"), dict) else {}
+                rcust[dom_k] = slots
+                cfg["right_wing_custom"] = rcust
+            _save_cfg(cfg)
+            _render()
+
+        def _reset_wings(which: str = "all") -> None:
+            if which in ("all", "left"):
+                cfg.pop("left_wing_pages", None)
+                state["left_wing_page"] = 0
+            if which in ("all", "right"):
+                cfg.pop("right_wing_custom", None)
+                state["right_wing_page"] = 0
+                state["right_domain_override"] = None
+            _save_cfg(cfg)
+            _render()
+            _osd("↺ Wing Reset", f"Restored {which} wing defaults")
+
+        def _open_wing_picker(anchor_btn: Gtk.Widget, w_idx: int) -> None:
+            pop = Gtk.Popover()
+            pop.set_parent(anchor_btn)
+            pop.set_position(Gtk.PositionType.TOP)
+            pop.add_css_class("wing-picker")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            hdr = Gtk.Label(label=f"Assign {'Left' if w_idx < 3 else 'Right'} Slot {(w_idx + 1) if w_idx < 3 else (w_idx - 2)}")
+            hdr.add_css_class("layer-badge")
+            box.append(hdr)
+
+            sc = Gtk.ScrolledWindow()
+            sc.set_min_content_width(210)
+            sc.set_min_content_height(260)
+            sc.set_max_content_height(320)
+            list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            all_skills = list(ADAPTIVE_SKILL_POOL) + _discover_local_skill_packs()
+            for sk in all_skills:
+                sid = str(sk.get("id") or "")
+                lbl_s = str(sk.get("label") or sid)
+                desc_s = str(sk.get("desc") or "")[:42]
+                rb = Gtk.Button(label=f"{lbl_s}  —  {desc_s}" if desc_s else lbl_s)
+                rb.add_css_class("wing-pick-row")
+                rb.set_halign(Gtk.Align.FILL)
+                if rb.get_child():
+                    rb.get_child().set_halign(Gtk.Align.START)
+                def _pick(_b, _s=sid, _l=lbl_s):
+                    pop.popdown()
+                    _save_wing_slot(w_idx, _s)
+                    _osd("★ Wing Slot Saved", f"Assigned {_l}")
+                rb.connect("clicked", _pick)
+                list_box.append(rb)
+
+            rst = Gtk.Button(label="↺ Reset Wing Defaults")
+            rst.add_css_class("wing-pick-row")
+            rst.connect("clicked", lambda *_: (pop.popdown(), _reset_wings("left" if w_idx < 3 else "right")))
+            list_box.append(rst)
+
+            sc.set_child(list_box)
+            box.append(sc)
+            pop.set_child(box)
+            pop.popup()
+
+        left_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         left_wing.add_css_class("mmo-frame")
         left_wing.add_css_class("lvl-5")
         left_wing.set_size_request(LEFT_WING_W, BAR_H)
+
+        left_page_btn = Gtk.Button(label="1/3")
+        left_page_btn.add_css_class("wing-badge-btn")
+        left_page_btn.set_valign(Gtk.Align.CENTER)
+        left_page_btn.set_size_request(24, 36)
+        left_page_btn.set_tooltip_text("Left Wing Page · Click or scroll (vertical/horizontal) · Right-click to reset")
+        def _step_left_wing(step: int) -> None:
+            pages = _get_left_pages()
+            state["left_wing_page"] = (int(state.get("left_wing_page") or 0) + step) % len(pages)
+            _render()
+        left_page_btn.connect("clicked", lambda *_: _step_left_wing(1))
+        lp_rc = Gtk.GestureClick.new()
+        lp_rc.set_button(3)
+        lp_rc.connect("pressed", lambda *_: _reset_wings("left"))
+        left_page_btn.add_controller(lp_rc)
+        left_wing.append(left_page_btn)
 
         right_wing = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         right_wing.add_css_class("mmo-frame")
         right_wing.add_css_class("lvl-7")
         right_wing.set_size_request(RIGHT_WING_W, BAR_H)
 
-        wing_dom_lbl = Gtk.Label(label="WEB")
-        wing_dom_lbl.add_css_class("layer-badge")
-        wing_dom_lbl.set_size_request(40, -1)
-        wing_dom_lbl.set_valign(Gtk.Align.CENTER)
-        right_wing.append(wing_dom_lbl)
+        wing_dom_btn = Gtk.Button(label="WEB")
+        wing_dom_btn.add_css_class("wing-badge-btn")
+        wing_dom_btn.set_size_request(42, 36)
+        wing_dom_btn.set_valign(Gtk.Align.CENTER)
+        wing_dom_btn.set_tooltip_text("Right Wing Context · Scroll V: page 1/2 · Scroll H / Click: switch domain · Right-click: AUTO")
+        def _step_right_domain(step: int) -> None:
+            cur = state.get("right_domain_override") or "auto"
+            idx_d = RIGHT_WING_DOMAINS.index(cur) if cur in RIGHT_WING_DOMAINS else 0
+            nxt = RIGHT_WING_DOMAINS[(idx_d + step) % len(RIGHT_WING_DOMAINS)]
+            state["right_domain_override"] = None if nxt == "auto" else nxt
+            state["right_wing_page"] = 0
+            _render()
+        def _step_right_page(step: int) -> None:
+            state["right_wing_page"] = (int(state.get("right_wing_page") or 0) + step) % 2
+            _render()
+        wing_dom_btn.connect("clicked", lambda *_: _step_right_domain(1))
+        rd_rc = Gtk.GestureClick.new()
+        rd_rc.set_button(3)
+        rd_rc.connect("pressed", lambda *_: (state.update({"right_domain_override": None, "right_wing_page": 0}), _render()))
+        wing_dom_btn.add_controller(rd_rc)
+        right_wing.append(wing_dom_btn)
 
-        wing_slots: List[Dict[str, Any]] = []  # 0..1 on left wing, 2..5 on right wing (6 live contextual slots)
+        # 2D Vertical + Horizontal Scroll Controllers on BOTH Left Wing and Right Wing!
+        left_scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        def _on_left_scroll(_ctrl, dx: float, dy: float) -> bool:
+            now = time.monotonic()
+            if now - float(state.get("left_last_scroll") or 0.0) > 0.35:
+                state["left_scroll_acc"] = 0.0
+            delta = dx if abs(dx) > abs(dy) else dy
+            state["left_scroll_acc"] = float(state.get("left_scroll_acc") or 0.0) + delta
+            if abs(state["left_scroll_acc"]) >= 0.75 and (now - float(state.get("left_last_scroll") or 0.0)) >= 0.16:
+                _step_left_wing(1 if state["left_scroll_acc"] > 0 else -1)
+                state["left_scroll_acc"] = 0.0
+                state["left_last_scroll"] = now
+            return True
+        left_scroll.connect("scroll", _on_left_scroll)
+        left_wing.add_controller(left_scroll)
+
+        right_scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        def _on_right_scroll(_ctrl, dx: float, dy: float) -> bool:
+            now = time.monotonic()
+            if now - float(state.get("right_last_scroll") or 0.0) > 0.35:
+                state["right_scroll_acc_x"] = 0.0
+                state["right_scroll_acc_y"] = 0.0
+            if abs(dx) > abs(dy) * 1.15:
+                state["right_scroll_acc_x"] = float(state.get("right_scroll_acc_x") or 0.0) + dx
+                if abs(state["right_scroll_acc_x"]) >= 0.75 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.18:
+                    _step_right_domain(1 if state["right_scroll_acc_x"] > 0 else -1)
+                    state["right_scroll_acc_x"] = 0.0
+                    state["right_last_scroll"] = now
+            else:
+                state["right_scroll_acc_y"] = float(state.get("right_scroll_acc_y") or 0.0) + dy
+                if abs(state["right_scroll_acc_y"]) >= 0.75 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.16:
+                    _step_right_page(1 if state["right_scroll_acc_y"] > 0 else -1)
+                    state["right_scroll_acc_y"] = 0.0
+                    state["right_last_scroll"] = now
+            return True
+        right_scroll.connect("scroll", _on_right_scroll)
+        right_wing.add_controller(right_scroll)
+
+        wing_slots: List[Dict[str, Any]] = []  # 0..2 on left wing, 3..6 on right wing (7 scrollable & customizable slots)
 
         def _make_wing_slot(w_idx: int) -> Dict[str, Any]:
             b = Gtk.Button()
             b.add_css_class("mmo-slot")
             b.set_hexpand(True)
             b.set_valign(Gtk.Align.CENTER)
-            b.set_size_request(62, 46)
+            b.set_size_request(58, 46)
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             col.set_halign(Gtk.Align.CENTER)
             col.set_valign(Gtk.Align.CENTER)
@@ -1146,9 +1369,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         state["adaptive_skills"] = _ranked_adaptive_skills(str(state.get("active_domain") or "web"))
                     _launch(str(it.get("cmd") or ""), match_hint=str(it.get("match") or ""))
             b.connect("clicked", _on_wclick)
+            # Middle-click: open Wing Slot Customizer Popover
+            mc = Gtk.GestureClick.new()
+            mc.set_button(2)
+            mc.connect("pressed", lambda _g, _n, _x, _y, _b=b, _wi=w_idx: _open_wing_picker(_b, _wi))
+            b.add_controller(mc)
+            # Right-click: run rclick_cmd if present (unless Shift held -> Customizer Popover!)
             rc = Gtk.GestureClick.new()
             rc.set_button(3)
-            def _on_wrclick(_g, _n, _x, _y, _wi=w_idx):
+            def _on_wrclick(g, _n, _x, _y, _b=b, _wi=w_idx):
+                mod = g.get_current_event_state()
+                if mod & Gdk.ModifierType.SHIFT_MASK:
+                    _open_wing_picker(_b, _wi)
+                    return
                 items = state.get("wing_items") or []
                 if 0 <= _wi < len(items):
                     it = items[_wi]
@@ -1157,15 +1390,17 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         b.add_css_class("flash")
                         GLib.timeout_add(190, lambda: (b.remove_css_class("flash"), False)[1])
                         _launch(rcmd)
+                    else:
+                        _open_wing_picker(_b, _wi)
             rc.connect("pressed", _on_wrclick)
             b.add_controller(rc)
             return {"btn": b, "ico": ico, "lbl": lbl}
 
-        for wi in range(2):
+        for wi in range(3):
             ws_w = _make_wing_slot(wi)
             wing_slots.append(ws_w)
             left_wing.append(ws_w["btn"])
-        for wi in range(2, 6):
+        for wi in range(3, 7):
             ws_w = _make_wing_slot(wi)
             wing_slots.append(ws_w)
             right_wing.append(ws_w["btn"])
@@ -1423,37 +1658,26 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 for c in state["live_clients"]
             )
 
-            # Update Context-Adaptive Left & Right Wing Slots:
-            #   Left Wing (0..1): Always-accessible Input & Accessibility pair [Dictate] [Magnify]
-            #                     (Magnify dynamically displays live zoom state e.g. 2x / Loupe!)
-            #   Right Wing (2..5): Context-shifting Agentic Computer-Use & Accessibility actions
-            #                      tailored to active window domain + live pending signals.
-            dom_key = str(state.get("active_domain") or "web").lower()
-            dom_now_w = dom_key.upper()[:5]
-            wing_dom_lbl.set_text(dom_now_w)
-            main_labels = set()
-            main_cmds = set()
-            if meta["kind"] in ("apps", "cmd"):
-                for it_m in (cfg.get(meta["key"]) or []):
-                    if isinstance(it_m, dict):
-                        main_labels.add(str(it_m.get("label") or "").strip().lower())
-                        main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
-            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
-                r_main = state.get("adaptive_skills") or _ranked_adaptive_skills(dom_key)
-                chunk_m = r_main[:10] if meta["kind"] == "adaptive_skills" else r_main[10:20]
-                for it_m in chunk_m:
-                    main_labels.add(str(it_m.get("label") or "").strip().lower())
-                    main_cmds.add(str(it_m.get("cmd") or "").strip().lower())
+            # Update Scrollable & Customizable Left Wing (0..2) & Right Wing (3..6)
+            dom_override = state.get("right_domain_override")
+            dom_key = str(dom_override or state.get("active_domain") or "web").lower()
+            rpage = int(state.get("right_wing_page") or 0) % 2
+            dom_now_w = dom_key.upper()[:4]
+            badge_txt = f"*{dom_now_w}" if dom_override else dom_now_w
+            if rpage > 0:
+                badge_txt = f"{badge_txt}·2"
+            wing_dom_btn.set_label(badge_txt)
+            if dom_override:
+                wing_dom_btn.add_css_class("pinned")
+            else:
+                wing_dom_btn.remove_css_class("pinned")
 
-            pool_by_id = {str(sk.get("id") or ""): dict(sk) for sk in ADAPTIVE_SKILL_POOL}
+            all_pool = list(ADAPTIVE_SKILL_POOL) + _discover_local_skill_packs()
+            pool_by_id = {str(sk.get("id") or ""): dict(sk) for sk in all_pool}
             mag_st = _read_magnify_state()
             mag_active = bool(mag_st.get("active"))
             mag_zoom = float(mag_st.get("zoom") or 1.0)
             mag_mode = str(mag_st.get("mode") or "zoom")
-
-            dictate_it = dict(pool_by_id["voice_dictate"])
-            dictate_it["domain_match"] = False
-            read_it = dict(pool_by_id["read_aloud"])
             _ra_watch = False
             try:
                 _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
@@ -1461,63 +1685,43 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _ra_watch = bool(json.loads(_ra_p.read_text(encoding="utf-8")).get("watch"))
             except Exception:
                 _ra_watch = False
-            read_it["label"] = "Read ON" if _ra_watch else "Read"
-            read_it["domain_match"] = _ra_watch
 
-            left_items = [dictate_it, read_it]
-            # Dedupe read_aloud AND screen_ai from right wing since Read handles both highlight + screen reading!
-            used_ids = {"voice_dictate", "read_aloud", "screen_ai"}
+            def _hydrate_wing_item(sid: str, domain_match: bool = False) -> Dict[str, Any]:
+                it = dict(pool_by_id.get(sid) or pool_by_id["agent_do"])
+                it["domain_match"] = domain_match
+                if sid == "sys_magnify":
+                    if mag_active:
+                        it["label"] = "Loupe" if mag_mode == "loupe" else f"Mag {mag_zoom:.2g}×"
+                        it["domain_match"] = True
+                    else:
+                        it["label"] = "Magnify"
+                        it["domain_match"] = False
+                elif sid == "read_aloud":
+                    it["label"] = "Read ON" if _ra_watch else "Read"
+                    it["domain_match"] = _ra_watch
+                return it
 
-            # Build 4 Right-Wing dynamic slots: domain-specific agent/a11y actions + Copilot rail
-            right_items: List[Dict[str, Any]] = []
-            for sid in DOMAIN_WING_ORDER.get(dom_key, DOMAIN_WING_ORDER["web"]):
-                if len(right_items) >= 3:
-                    break
-                sk = pool_by_id.get(sid)
-                if not sk or sid in used_ids:
-                    continue
-                if str(sk.get("label") or "").strip().lower() in main_labels:
-                    continue
-                item_copy = dict(sk)
-                item_copy["domain_match"] = True
-                right_items.append(item_copy)
-                used_ids.add(sid)
+            # Left Wing (3 slots/page, scrollable vertically & horizontally)
+            lpages = _get_left_pages()
+            lp_idx = int(state.get("left_wing_page") or 0) % len(lpages)
+            state["left_wing_page"] = lp_idx
+            left_page_btn.set_label(f"{lp_idx + 1}/{len(lpages)}")
+            left_ids = (lpages[lp_idx] + ["voice_dictate", "read_aloud", "sys_magnify"])[:3]
+            left_items = [_hydrate_wing_item(sid, domain_match=False) for sid in left_ids]
 
-            # Fill any remaining Right-Wing slots (up to 3 before Copilot) from ranked adaptive skills
-            if len(right_items) < 3:
+            # Right Wing (4 slots/page x 2 pages, scrollable vertically=page, horizontally=domain)
+            r_slots_all = _get_right_domain_slots(dom_key)
+            r_chunk = r_slots_all[rpage * 4 : rpage * 4 + 4]
+            if len(r_chunk) < 4:
                 for sk in (state.get("adaptive_skills") or _ranked_adaptive_skills(dom_key)):
-                    if len(right_items) >= 3:
-                        break
                     sid = str(sk.get("id") or "")
-                    if sid in used_ids:
-                        continue
-                    if str(sk.get("label") or "").strip().lower() in main_labels:
-                        continue
-                    if str(sk.get("cmd") or "").strip().lower() in main_cmds:
-                        continue
-                    right_items.append(dict(sk))
-                    used_ids.add(sid)
-
-            # Slot 5 (far right): live Copilot agent rail (or 4th domain action if Copilot already on main bar)
-            if "copilot" not in main_labels and "awcopilot" not in main_labels:
-                right_items.append({
-                    "id": "wing-copilot",
-                    "icon": "\uf0e6",
-                    "color": "#38BDF8",
-                    "label": "Copilot",
-                    "desc": "Toggle live awcopilot browser & desktop agent rail",
-                    "cmd": "~/.local/bin/awnix-shell-mode copilot",
-                    "domain_match": True,
-                })
-            else:
-                for sid in DOMAIN_WING_ORDER.get(dom_key, []):
-                    if sid not in used_ids and sid in pool_by_id:
-                        it_extra = dict(pool_by_id[sid])
-                        it_extra["domain_match"] = True
-                        right_items.append(it_extra)
+                    if sid and sid not in r_chunk and sid not in left_ids:
+                        r_chunk.append(sid)
+                    if len(r_chunk) >= 4:
                         break
+            right_items = [_hydrate_wing_item(sid, domain_match=True) for sid in r_chunk[:4]]
 
-            state["wing_items"] = (left_items + right_items)[:6]
+            state["wing_items"] = (left_items + right_items)[:7]
             for wi, wsw in enumerate(wing_slots):
                 wb = wsw["btn"]
                 wb.remove_css_class("running")
@@ -1529,7 +1733,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     ico_col = "#00E5FF" if (wit.get("id") == "sys_magnify" and mag_active) else "#CBD5E1"
                     wsw["ico"].set_markup(f"<span foreground='{ico_col}'>{wico}</span>")
                     wsw["lbl"].set_text(str(wit.get("label") or "")[:9])
-                    wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}")
+                    hint_cust = "Middle-click or Shift+Right-click to customize" if wit.get("rclick_cmd") else "Right-click or Middle-click to customize"
+                    wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{hint_cust}")
 
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
@@ -1985,6 +2190,36 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 return {"ok": True, "restored": cnt, "layer": state["layer"], "levels": NUM_LEVELS, "docked_count": len(state["docked"])}
             elif act == "pin-active":
                 _pin_active_to_slot(state["selected"])
+            elif act == "wing-scroll":
+                val = str(cmd.get("value") or "left:next").strip().lower()
+                side, _, direc = val.partition(":")
+                step = -1 if direc in ("prev", "up", "left", "-1") else 1
+                if side == "left":
+                    _step_left_wing(step)
+                elif side == "right-domain":
+                    _step_right_domain(step)
+                else:
+                    _step_right_page(step)
+            elif act == "wing-domain":
+                dv = str(cmd.get("value") or "auto").strip().lower()
+                state["right_domain_override"] = None if dv == "auto" else (dv if dv in DOMAIN_WING_ORDER else None)
+                state["right_wing_page"] = 0
+                _render()
+            elif act == "wing-set":
+                # value format: "left:3:sys_magnify" or "right:1:agent_do"
+                parts = str(cmd.get("value") or "").split(":")
+                if len(parts) == 3:
+                    side, slot_s, sid = parts[0].strip().lower(), parts[1].strip(), parts[2].strip()
+                    try:
+                        sn = int(slot_s) - 1
+                        if side == "left" and 0 <= sn < 3:
+                            _save_wing_slot(sn, sid)
+                        elif side == "right" and 0 <= sn < 4:
+                            _save_wing_slot(3 + sn, sid)
+                    except ValueError:
+                        pass
+            elif act == "wing-reset":
+                _reset_wings(str(cmd.get("value") or "all").strip().lower())
             return {
                 "ok": True,
                 "layer": state["layer"],
@@ -1994,6 +2229,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 "docked_count": len(state["docked"]),
                 "monitor": target_mon_name,
                 "bar_width": BAR_W,
+                "left_wing_page": int(state.get("left_wing_page") or 0) + 1,
+                "right_wing_page": int(state.get("right_wing_page") or 0) + 1,
+                "right_domain": state.get("right_domain_override") or state.get("active_domain") or "web",
             }
 
         def _ipc_server() -> None:
