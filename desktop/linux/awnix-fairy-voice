@@ -345,6 +345,51 @@ class _RoomEarArbiter:
 _ROOM_EAR = _RoomEarArbiter()
 
 
+_WAKE_CHIME_PATH = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-wake-chime.wav"
+
+
+def _ensure_wake_chime_wav(path: Path = _WAKE_CHIME_PATH) -> Optional[Path]:
+    """Generate a subtle 120ms two-tone sine chime WAV (A5 -> E6) for wake-word confirmation."""
+    import math, struct, wave
+    try:
+        if path.is_file() and path.stat().st_size > 100:
+            return path
+        sr = 24000
+        dur_s = 0.12
+        n = int(sr * dur_s)
+        samples = bytearray()
+        for i in range(n):
+            t = i / float(sr)
+            freq = 880.0 if t < 0.055 else 1318.5
+            env = min(1.0, t / 0.008) * max(0.0, 1.0 - (t / dur_s))
+            val = int(max(-32767, min(32767, math.sin(2.0 * math.pi * freq * t) * 5200.0 * env)))
+            samples.extend(struct.pack("<h", val))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(samples))
+        return path
+    except Exception:
+        return None
+
+
+def _play_wake_chime_and_hud() -> None:
+    """Crisp non-blocking chime + 1s 'Listening...' HUD flash on wake-word trigger."""
+    _fairy_hud("listening", "Aither", "Listening...")
+    chime = _ensure_wake_chime_wav()
+    if chime is not None:
+        try:
+            subprocess.Popen(
+                ["pw-play", str(chime)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
 def _fairy_hud(state: str, title: str, body: str) -> None:
     """Instant visual feedback on wake/transcript/action so the user never wonders if Aither heard them."""
     _osd(title, body[:180])
@@ -3427,7 +3472,9 @@ def _self_test() -> int:
     assert _normalize_aither_brand("Hey Aether") == "Hey Aither"
     assert REQUIRE_WAKEWORD is True and FOLLOWUP_WINDOW_S <= 15.0
     assert _PASSIVE_DEFLECTION_RE.search("I don't have a live tool for that in this session.") is not None
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/brand verified)")
+    chime_p = _ensure_wake_chime_wav()
+    assert chime_p is not None and chime_p.is_file() and chime_p.stat().st_size > 1000
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand verified)")
     return 0
 
 
@@ -3691,6 +3738,8 @@ def main(argv: List[str]) -> int:
         is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt))
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
             continue
+        if is_wake or is_direct_cmd:
+            _play_wake_chime_and_hud()
         if in_window and _CONVO_END_RE.search(txt):
             convo_until = 0.0
             consec_ignores = 0

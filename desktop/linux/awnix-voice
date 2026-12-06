@@ -1940,12 +1940,25 @@ if not model_name:
 snap_baked = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
 snap_cache = os.path.join(wcache, f"models--Systran--faster-whisper-{model_name}")
 t0 = time.monotonic()
-if os.path.isdir(snap_cache):
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=wcache, local_files_only=True)
-elif os.path.isdir(snap_baked):
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=baked, local_files_only=True)
+stt_device = "cpu"
+stt_compute = "int8"
+want_dev = os.environ.get("AWNIX_STT_DEVICE", "auto").strip().lower()
+model_root = wcache if os.path.isdir(snap_cache) else (baked if os.path.isdir(snap_baked) else wcache)
+local_only = os.path.isdir(snap_cache) or os.path.isdir(snap_baked)
+if want_dev in ("auto", "cuda"):
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            model = WhisperModel(model_name, device="cuda", compute_type="int8_float16", download_root=model_root, local_files_only=local_only)
+            stt_device = "cuda"
+            stt_compute = "int8_float16"
+        else:
+            raise RuntimeError("no cuda devices")
+    except Exception as _cuda_exc:
+        print(f"[awnix-stt] local CUDA init skipped ({_cuda_exc}); falling back to CPU int8", flush=True)
+        model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
 else:
-    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=wcache)
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=model_root, local_files_only=local_only)
 load_s = round(time.monotonic() - t0, 3)
 lock = threading.Lock()
 
@@ -2202,7 +2215,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/health"):
-            self._send_json(200, {"ok": True, "model": model_name, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S})
+            self._send_json(200, {"ok": True, "model": model_name, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S})
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2274,16 +2287,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "missing audio file"})
             return
         t_req = time.monotonic()
-        # Fast 5090 CUDA Whisper offload for long clips (>12s) with automatic fail-soft to local CPU small.en
-        offloaded_txt = _transcribe_awzeal_cuda(audio, prompt=prompt)
-        if offloaded_txt:
-            self._send_json(200, {
-                "text": offloaded_txt,
-                "elapsed_ms": int((time.monotonic() - t_req) * 1000),
-                "prompt_used": bool(prompt),
-                "backend": "awzeal_cuda_whisper",
-            })
-            return
+        # Local RTX 5070 CUDA Whisper is ALWAYS primary when active (ZERO 5090 offload!).
+        # Only consider 5090 offload if local CUDA is unavailable AND clip > 12s.
+        if stt_device != "cuda":
+            offloaded_txt = _transcribe_awzeal_cuda(audio, prompt=prompt)
+            if offloaded_txt:
+                self._send_json(200, {
+                    "text": offloaded_txt,
+                    "elapsed_ms": int((time.monotonic() - t_req) * 1000),
+                    "prompt_used": bool(prompt),
+                    "backend": "awzeal_cuda_whisper",
+                    "device": "remote_cuda",
+                })
+                return
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(prefix="awnix-stt-", suffix=".wav", delete=False) as fh:
@@ -2302,7 +2318,8 @@ class Handler(BaseHTTPRequestHandler):
                 "text": text,
                 "elapsed_ms": int((time.monotonic() - t_req) * 1000),
                 "prompt_used": bool(prompt),
-                "backend": "local_whisper_cpu",
+                "backend": "local_cuda_whisper" if stt_device == "cuda" else "local_whisper_cpu",
+                "device": stt_device,
             })
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
@@ -2314,7 +2331,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
 
-print(f"[awnix-stt] READY http://127.0.0.1:{port} stt={model_name} threads={threads} load_s={load_s} warm_tts={tts_voice is not None}", flush=True)
+print(f"[awnix-stt] READY http://127.0.0.1:{port} stt={model_name} device={stt_device} compute={stt_compute} threads={threads} load_s={load_s} warm_tts={tts_voice is not None}", flush=True)
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 PY
 }
