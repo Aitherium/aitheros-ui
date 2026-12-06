@@ -80,6 +80,11 @@ SAMPLE_RATE = 16000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 FRAME_BYTES = FRAME_SAMPLES * 2
+SILENCE_STOP_S = max(1.5, float(os.environ.get("AWNIX_DICTATE_SILENCE_S", "2.6")))
+SILENCE_STOP_FRAMES = int(round(SILENCE_STOP_S * 1000.0 / FRAME_MS))
+MAX_IDLE_WAIT_S = max(10.0, float(os.environ.get("AWNIX_DICTATE_MAX_IDLE_S", "30.0")))
+MAX_SPEECH_S = max(20.0, float(os.environ.get("AWNIX_DICTATE_MAX_SPEECH_S", "60.0")))
+MAX_SPEECH_FRAMES = int(round(MAX_SPEECH_S * 1000.0 / FRAME_MS))
 
 HALLUCINATIONS = {
     "thank you", "thank you.", "thanks.", "thanks for watching.", "thanks for watching!",
@@ -719,9 +724,10 @@ def _run_dictate_ui(continuous: bool = False) -> int:
                 silent = 0
                 thresh = 420.0
                 t0 = time.monotonic()
-                max_wait = 18.0
                 try:
-                    while not stop_ev.is_set() and not finish_now_ev.is_set() and (time.monotonic() - t0) < max_wait:
+                    while not stop_ev.is_set() and not finish_now_ev.is_set():
+                        if not speaking and (time.monotonic() - t0) >= MAX_IDLE_WAIT_S:
+                            break
                         chunk = proc.stdout.read(FRAME_BYTES)
                         if not chunk or len(chunk) < FRAME_BYTES:
                             break
@@ -755,8 +761,9 @@ def _run_dictate_ui(continuous: bool = False) -> int:
                                 silent += 1
                             else:
                                 silent = 0
-                            # Auto-stop after 1.15s of silence once speech started (or 22s hard cap)
-                            if silent >= 58 or len(frames) >= 1100:
+                            # Auto-stop only after a sustained pause (default 2.6s) so natural 1.5-2.5s
+                            # mid-sentence thinking pauses never cut off or split with '...'
+                            if silent >= SILENCE_STOP_FRAMES or len(frames) >= MAX_SPEECH_FRAMES:
                                 break
                 finally:
                     proc.terminate()
@@ -858,7 +865,9 @@ def _self_test() -> int:
     assert r9["kind"] == "key" and r9["mods"] == "CTRL" and r9["key"] == "a", r9
     r10 = parse_dictation("delete last sentence")
     assert r10["kind"] == "delete_last_sentence", r10
-    print("awnix-dictate --self-test: PASS (10/10 voice edit + lexicon + awzeal polish + command checks)")
+    assert SILENCE_STOP_S >= 2.5 and SILENCE_STOP_FRAMES >= 125, (SILENCE_STOP_S, SILENCE_STOP_FRAMES)
+    assert MAX_SPEECH_S >= 45.0 and MAX_SPEECH_FRAMES >= 2250, (MAX_SPEECH_S, MAX_SPEECH_FRAMES)
+    print(f"awnix-dictate --self-test: PASS (12/12 voice edit + lexicon + pause={SILENCE_STOP_S}s + cap={MAX_SPEECH_S}s checks)")
     return 0
 
 

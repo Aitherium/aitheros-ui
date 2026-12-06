@@ -1930,11 +1930,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from faster_whisper import WhisperModel
 
 port, wcache, baked, voice_dir = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-model_name = os.environ.get("AWNIX_STT_MODEL", "base.en")
-threads = min(6, os.cpu_count() or 4)
-snap_dir = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
+model_name = os.environ.get("AWNIX_STT_MODEL", "").strip()
+threads = min(8, os.cpu_count() or 4)
+if not model_name:
+    if os.path.isdir(os.path.join(wcache, "models--Systran--faster-whisper-small.en")):
+        model_name = "small.en"
+    else:
+        model_name = "base.en"
+snap_baked = os.path.join(baked, f"models--Systran--faster-whisper-{model_name}")
+snap_cache = os.path.join(wcache, f"models--Systran--faster-whisper-{model_name}")
 t0 = time.monotonic()
-if model_name == "base.en" and os.path.isdir(snap_dir):
+if os.path.isdir(snap_cache):
+    model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=wcache, local_files_only=True)
+elif os.path.isdir(snap_baked):
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=baked, local_files_only=True)
 else:
     model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads, download_root=wcache)
@@ -2163,7 +2171,12 @@ class Handler(BaseHTTPRequestHandler):
                 fh.write(audio)
                 tmp = fh.name
             with lock:
-                segs, _ = model.transcribe(tmp, beam_size=1, vad_filter=True)
+                segs, _ = model.transcribe(
+                    tmp,
+                    beam_size=1,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 900},
+                )
                 text = " ".join(s.text.strip() for s in segs).strip()
             self._send_json(200, {"text": text, "elapsed_ms": int((time.monotonic() - t_req) * 1000)})
         except Exception as exc:
