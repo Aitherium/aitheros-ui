@@ -372,6 +372,8 @@ def watch_loop() -> int:
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     sock_path = Path(rt) / "hypr" / sig / ".socket2.sock"
     last_addr = ""
+    last_swap_ts = 0.0
+    last_swapped_from = ""
     while True:
         try:
             s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
@@ -392,15 +394,23 @@ def watch_loop() -> int:
                     addr = raw if raw.startswith("0x") else f"0x{raw}"
                     if addr == last_addr:
                         continue
-                    # Ignore our own layout move burst for 0.45s
+                    now = time.time()
+                    # Ignore our own layout move burst for 1.2s and refuse ping-pong back to
+                    # the window we just shrunk within 2.0s!
                     try:
-                        if STAMP_FILE.exists() and (time.time() - float(STAMP_FILE.read_text().strip() or 0)) < 0.45:
+                        if STAMP_FILE.exists() and (now - float(STAMP_FILE.read_text().strip() or 0)) < 1.2:
                             last_addr = addr
                             continue
                     except Exception:
                         pass
+                    if addr == last_swapped_from and (now - last_swap_ts) < 2.0:
+                        last_addr = addr
+                        continue
+                    prev_addr = last_addr
                     last_addr = addr
                     if _load_mode() == "cascade":
+                        last_swapped_from = prev_addr
+                        last_swap_ts = now
                         apply_click_in_cascade(addr)
         except Exception:
             time.sleep(1.5)
