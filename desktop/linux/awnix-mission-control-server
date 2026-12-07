@@ -42,6 +42,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -547,11 +548,11 @@ def _call_smart_brain(
     sys_prompt: str,
     user_prompt: str,
     local_model_id: str,
-    mode: str = _a2a_mesh.DEFAULT_MODE,
+    mode: str = (_a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid"),
     raw_prompt: str = "",
     max_tokens: int = 160,
     prefer_a2a: bool = False,
-) -> _a2a_mesh.MeshChatResult:
+) -> Any:
     return _a2a_mesh.call_mesh_chat(
         spirit_id=spirit_id,
         sys_prompt=sys_prompt,
@@ -935,7 +936,7 @@ class PlatformBrainBridge:
 _PLATFORM_BRAIN = PlatformBrainBridge()
 
 
-def _run_room_tool(cmd: str, arg: str = "", mode: str = _a2a_mesh.DEFAULT_MODE) -> tuple[str, str]:
+def _run_room_tool(cmd: str, arg: str = "", mode: str = (_a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid")) -> tuple[str, str]:
     """Execute a live room tool. Returns (text_output, optional_image_url)."""
     cmd_low = (cmd or "").strip().lower()
     if cmd_low == "discover":
@@ -1025,7 +1026,7 @@ class LiveVoiceRoom:
         ]
         self.next_id = 2
         self.active_spirits: List[str] = [s["id"] for s in SPIRITS]
-        self.routing_mode: str = _a2a_mesh.DEFAULT_MODE  # "local_5070" | "a2a_mesh"
+        self.routing_mode: str = _a2a_mesh.DEFAULT_MODE if _a2a_mesh is not None else "hybrid"  # "local_5070" | "a2a_mesh"
         self.mic_enabled: bool = False
         self.tts_enabled: bool = True
         self.phase: str = "idle"  # idle | listening | hearing | transcribing | thinking | speaking
@@ -2666,6 +2667,8 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
 def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
     body = json.dumps({"choice": choice, "note": "answered via AitherOS Decision Center"}).encode("utf-8")
     ctok = _read_cloud_auth_token()
+    ok_ans = False
+    msg_ans = ""
     if ctok:
         try:
             req = urllib.request.Request(
@@ -2676,7 +2679,7 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             )
             with urllib.request.urlopen(req, timeout=10.0) as r:
                 if 200 <= r.status < 300:
-                    return True, "answered via cloud"
+                    ok_ans, msg_ans = True, "answered via cloud"
         except urllib.error.HTTPError as e:
             err_txt = ""
             try:
@@ -2684,18 +2687,495 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             except Exception:
                 pass
             if e.code == 409 and "already answered" in err_txt.lower():
-                return True, "already answered"
+                ok_ans, msg_ans = True, "already answered"
         except Exception:
             pass
+    if not ok_ans:
+        try:
+            adk_bin = str(Path.home() / ".local/bin/adk") if (Path.home() / ".local/bin/adk").is_file() else "adk"
+            res = subprocess.run([adk_bin, "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
+            out_low = f"{res.stdout}\n{res.stderr}".lower()
+            if res.returncode == 0 or "already answered" in out_low:
+                ok_ans, msg_ans = True, "answered via adk"
+            else:
+                msg_ans = (res.stderr or res.stdout or "adk decide failed")[:160]
+        except Exception as exc:
+            msg_ans = str(exc)
+    if ok_ans:
+        try:
+            _threads_interact(card_id, {"choice": choice, "actor": "david"})
+        except Exception:
+            pass
+    return ok_ans, msg_ans
+
+
+# =============================================================================
+# Tracked Decision Work Threads (Local Persistence + Local Copilot Fusion First + 4-Way Host Sync)
+# =============================================================================
+WORK_THREADS_DIR = Path.home() / ".local/state/awnix/work-threads"
+HOST_SYNC_URL = os.environ.get("AITHER_WORK_THREADS_HOST_URL", "http://100.64.0.2:8364").rstrip("/")
+_THREADS_LOCK = threading.Lock()
+
+
+def sanitize_display_text(text: str) -> str:
+    """Replace TTS phonetic spellings with clean written Aitherium/AitherOS text."""
+    s = str(text or "")
+    s = re.sub(r"\bEigh[-\s]?therium\b", "Aitherium", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bEigh[-\s]?ther\s*OS\b", "AitherOS", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bAither\s+OS\b", "AitherOS", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _safe_thread_id(card_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(card_id or "").strip()).strip("-")
+    return cleaned[:96] or "thread"
+
+
+def _thread_path(card_id: str, threads_dir: Optional[Path] = None) -> Path:
+    base = threads_dir or WORK_THREADS_DIR
+    return base / f"{_safe_thread_id(card_id)}.json"
+
+
+def _save_thread_record(rec: Dict[str, Any], threads_dir: Optional[Path] = None) -> Path:
+    base = threads_dir or WORK_THREADS_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    p = _thread_path(str(rec.get("card_id") or rec.get("id") or "thread"), base)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return p
+
+
+def _load_thread_record(card_id: str, threads_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    p = _thread_path(card_id, threads_dir)
+    if not p.is_file():
+        return None
     try:
-        adk_bin = str(Path.home() / ".local/bin/adk") if (Path.home() / ".local/bin/adk").is_file() else "adk"
-        res = subprocess.run([adk_bin, "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
-        out_low = f"{res.stdout}\n{res.stderr}".lower()
-        if res.returncode == 0 or "already answered" in out_low:
-            return True, "answered via adk"
-        return False, (res.stderr or res.stdout or "adk decide failed")[:160]
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _sync_badges_from_state(sync_state: Dict[str, Any]) -> List[str]:
+    badges: List[str] = []
+    for key, label in (("flux", "Flux"), ("relay", "Relay"), ("discord", "Discord"), ("openaw", "openAW")):
+        info = sync_state.get(key)
+        if isinstance(info, dict) and info.get("ok"):
+            badges.append(label)
+    return badges
+
+
+def _thread_summary_row(rec: Dict[str, Any]) -> Dict[str, Any]:
+    cid = str(rec.get("card_id") or rec.get("id") or "")
+    sync_state = rec.get("sync_state") or {}
+    openaw_info = sync_state.get("openaw") if isinstance(sync_state.get("openaw"), dict) else {}
+    relay_info = sync_state.get("relay") if isinstance(sync_state.get("relay"), dict) else {}
+    return {
+        "card_id": cid,
+        "id": cid,
+        "title": sanitize_display_text(str(rec.get("title") or cid)),
+        "status": str(rec.get("status") or "queued"),
+        "owner_choice": str(rec.get("owner_choice") or ""),
+        "message_count": len(rec.get("messages") or []),
+        "sync_badges": _sync_badges_from_state(sync_state),
+        "sync_state": sync_state,
+        "openaw_url": str(rec.get("openaw_url") or openaw_info.get("url") or ""),
+        "relay_channel": str(rec.get("relay_channel") or relay_info.get("channel") or f"#thread-{_safe_thread_id(cid)}"),
+        "updated_at": str(rec.get("updated_at") or ""),
+        "url": f"http://127.0.0.1:{PORT}/threads?id={urllib.parse.quote(cid, safe='')}",
+    }
+
+
+def _threads_list(threads_dir: Optional[Path] = None, include_remote: bool = True) -> List[Dict[str, Any]]:
+    base = threads_dir or WORK_THREADS_DIR
+    by_id: Dict[str, Dict[str, Any]] = {}
+    if base.is_dir():
+        for p in base.glob("*.json"):
+            if p.name.endswith(".tmp"):
+                continue
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and (rec.get("card_id") or rec.get("id")):
+                    row = _thread_summary_row(rec)
+                    by_id[row["card_id"]] = row
+            except Exception:
+                continue
+    if include_remote and HOST_SYNC_URL:
+        try:
+            req = urllib.request.Request(f"{HOST_SYNC_URL}/api/threads", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=1.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="ignore"))
+            rows = d.get("threads") if isinstance(d, dict) else (d if isinstance(d, list) else [])
+            for item in rows or []:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("card_id") or item.get("id") or "").strip()
+                if not cid:
+                    continue
+                if cid not in by_id or str(item.get("updated_at") or "") > str(by_id[cid].get("updated_at") or ""):
+                    by_id[cid] = _thread_summary_row(item)
+        except Exception:
+            pass
+    out = list(by_id.values())
+    out.sort(key=lambda r: (0 if r["status"] in ("running", "queued", "escalated") else 1, str(r.get("updated_at") or "")), reverse=False)
+    # Sort newest updated_at first within active/inactive
+    active = sorted([r for r in out if r["status"] in ("running", "queued", "escalated")], key=lambda r: r.get("updated_at") or "", reverse=True)
+    rest = sorted([r for r in out if r["status"] not in ("running", "queued", "escalated")], key=lambda r: r.get("updated_at") or "", reverse=True)
+    return active + rest
+
+
+def _threads_get(card_id: str, threads_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    rec = _load_thread_record(card_id, threads_dir)
+    if rec is None and threads_dir is None and HOST_SYNC_URL:
+        try:
+            req = urllib.request.Request(
+                f"{HOST_SYNC_URL}/api/threads/{urllib.parse.quote(card_id, safe='')}",
+                headers={"Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=1.2) as r:
+                d = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if isinstance(d, dict) and (d.get("thread") or d.get("card_id")):
+                rec = d.get("thread") if isinstance(d.get("thread"), dict) else d
+        except Exception:
+            pass
+    if rec is None:
+        return None
+    rec["sync_badges"] = _sync_badges_from_state(rec.get("sync_state") or {})
+    return rec
+
+
+def _forward_host_sync(path: str, payload: Dict[str, Any], timeout: float = 3.5) -> Dict[str, Any]:
+    if not HOST_SYNC_URL:
+        return {"ok": False, "error": "no host sync url"}
+    try:
+        req = urllib.request.Request(
+            f"{HOST_SYNC_URL}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="ignore"))
     except Exception as exc:
-        return False, str(exc)
+        return {"ok": False, "error": str(exc)[:160]}
+
+
+def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Optional[Path] = None) -> None:
+    """Run Local Copilot Fusion FIRST (:10001/chat -> :8362/sessions) and record progress into the thread."""
+    reply_txt = ""
+    backend = "local-fusion"
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:10001/chat",
+            data=json.dumps({"message": prompt, "session_id": f"thread-{_safe_thread_id(card_id)}"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="ignore"))
+        reply_txt = str(d.get("reply") or d.get("response") or d.get("text") or "").strip()
+        backend = str(d.get("model") or "aitherzeal-35b-dgx")
+    except Exception:
+        # Fallback to local harness :8362/sessions
+        try:
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            tok_p = Path.home() / ".aither/harness_token"
+            if tok_p.is_file():
+                tok = tok_p.read_text(encoding="utf-8").strip()
+                if tok:
+                    headers["Authorization"] = f"Bearer {tok}"
+            req = urllib.request.Request(
+                "http://127.0.0.1:8362/sessions",
+                data=json.dumps({"harness": "awdk", "title": f"Thread {card_id}", "initial_prompt": prompt}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="ignore"))
+            sid = str(d.get("id") or d.get("session_id") or "")
+            if sid:
+                reply_txt = f"Dispatched local harness session {sid} on :8362."
+                backend = f"awsh:{sid}"
+        except Exception:
+            pass
+
+    with _THREADS_LOCK:
+        rec = _load_thread_record(card_id, threads_dir)
+        if not rec:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if reply_txt:
+            rec.setdefault("messages", []).append({
+                "id": f"msg-{int(time.time() * 1000)}",
+                "actor": "aither",
+                "backend": backend,
+                "text": sanitize_display_text(reply_txt),
+                "ts": now_iso,
+            })
+            rec["status"] = "waiting"
+        else:
+            rec["status"] = "queued"
+        rec["updated_at"] = now_iso
+        _save_thread_record(rec, threads_dir)
+
+
+def _threads_interact(
+    card_id: str,
+    data: Dict[str, Any],
+    threads_dir: Optional[Path] = None,
+    dispatch_async: bool = True,
+) -> Dict[str, Any]:
+    cid = str(card_id or "").strip()
+    if not cid:
+        return {"ok": False, "error": "card_id required"}
+    choice = str(data.get("choice") or "").strip()
+    reply_text = str(data.get("reply_text") or data.get("text") or data.get("message") or "").strip()
+    actor = str(data.get("actor") or "david").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Pull card metadata from payload or cached _DECISIONS_LAST_GOOD
+    cached_card = next((c for c in _DECISIONS_LAST_GOOD if str(c.get("id") or "") == cid), {})
+    title = sanitize_display_text(str(data.get("title") or cached_card.get("title") or f"Decision {cid}"))
+    summary = sanitize_display_text(str(data.get("summary") or cached_card.get("summary") or cached_card.get("human_summary") or ""))
+    facts = data.get("facts") if isinstance(data.get("facts"), list) else (cached_card.get("facts") or [])
+    options = data.get("options") if isinstance(data.get("options"), list) else (cached_card.get("options") or [])
+
+    with _THREADS_LOCK:
+        rec = _load_thread_record(cid, threads_dir) or {
+            "card_id": cid,
+            "id": cid,
+            "title": title,
+            "summary": summary,
+            "facts": facts,
+            "options": options,
+            "status": "queued",
+            "owner_choice": "",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "messages": [],
+            "sync_state": {},
+            "relay_channel": f"#thread-{_safe_thread_id(cid)}",
+            "openaw_url": "",
+        }
+        if title and rec.get("title", "").startswith("Decision "):
+            rec["title"] = title
+        if summary and not rec.get("summary"):
+            rec["summary"] = summary
+        if facts and not rec.get("facts"):
+            rec["facts"] = facts
+        if options and not rec.get("options"):
+            rec["options"] = options
+        if choice:
+            rec["owner_choice"] = choice
+        msg_body = reply_text or (f"Approved / selected: {choice}" if choice else "Opened work thread")
+        rec.setdefault("messages", []).append({
+            "id": f"msg-{int(time.time() * 1000)}",
+            "actor": actor,
+            "choice": choice,
+            "text": msg_body,
+            "ts": now_iso,
+        })
+        rec["status"] = "running"
+        rec["updated_at"] = now_iso
+        _save_thread_record(rec, threads_dir)
+
+    # Best-effort 4-way host sync (Flux + Relay + Discord + private openAW)
+    sync_res: Dict[str, Any] = {}
+    if threads_dir is None:
+        sync_res = _forward_host_sync(
+            f"/api/threads/{urllib.parse.quote(cid, safe='')}/interact",
+            {
+                "card": {"id": cid, "title": rec["title"], "summary": rec["summary"], "facts": rec["facts"], "options": rec["options"]},
+                "choice": choice or None,
+                "reply_text": reply_text,
+                "actor": actor,
+            },
+            timeout=2.5,
+        )
+        if isinstance(sync_res, dict) and isinstance(sync_res.get("sync_state"), dict):
+            with _THREADS_LOCK:
+                cur = _load_thread_record(cid, threads_dir)
+                if cur:
+                    cur["sync_state"] = sync_res["sync_state"]
+                    if sync_res.get("openaw_url"):
+                        cur["openaw_url"] = str(sync_res["openaw_url"])
+                    if sync_res.get("relay_channel"):
+                        cur["relay_channel"] = str(sync_res["relay_channel"])
+                    _save_thread_record(cur, threads_dir)
+
+    # Kick off Local Copilot Fusion first
+    if dispatch_async:
+        prompt = (
+            f"[Tracked Decision Work Thread {cid}]\n"
+            f"Title: {rec['title']}\n"
+            f"Summary: {rec['summary']}\n"
+            f"Owner choice: {choice or '(none yet)'}\n"
+            f"Owner message: {msg_body}\n"
+            "Acknowledge and execute or report concrete next steps concisely."
+        )
+        threading.Thread(
+            target=_dispatch_local_fusion_for_thread,
+            args=(cid, prompt, threads_dir),
+            daemon=True,
+        ).start()
+
+    thread_url = f"http://127.0.0.1:{PORT}/threads?id={urllib.parse.quote(cid, safe='')}"
+    return {
+        "ok": True,
+        "thread_id": cid,
+        "thread_url": thread_url,
+        "copilot_url": f"http://127.0.0.1:{PORT}/copilot/sidepanel.html",
+        "sync": sync_res.get("sync_state") if isinstance(sync_res, dict) else {},
+    }
+
+
+def _threads_escalate(
+    card_id: str,
+    target: str,
+    reason: str = "",
+    threads_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    cid = str(card_id or "").strip()
+    tgt = str(target or "antigravity").strip().lower()
+    if tgt not in ("antigravity", "openrouter"):
+        return {"ok": False, "error": f"invalid escalation target: {tgt}"}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _THREADS_LOCK:
+        rec = _load_thread_record(cid, threads_dir)
+        if rec is None:
+            return {"ok": False, "error": f"thread not found: {cid}"}
+        rec["status"] = "escalated"
+        rec["escalated_to"] = tgt
+        rec.setdefault("messages", []).append({
+            "id": f"msg-{int(time.time() * 1000)}",
+            "actor": "system",
+            "text": f"Escalated to {tgt}" + (f": {reason}" if reason else ""),
+            "ts": now_iso,
+        })
+        rec["updated_at"] = now_iso
+        _save_thread_record(rec, threads_dir)
+
+    host_res: Dict[str, Any] = {}
+    if threads_dir is None:
+        host_res = _forward_host_sync(
+            f"/api/threads/{urllib.parse.quote(cid, safe='')}/escalate",
+            {"target": tgt, "reason": reason},
+            timeout=5.0,
+        )
+        if isinstance(host_res, dict) and host_res.get("reply"):
+            with _THREADS_LOCK:
+                cur = _load_thread_record(cid, threads_dir)
+                if cur:
+                    cur.setdefault("messages", []).append({
+                        "id": f"msg-{int(time.time() * 1000)}",
+                        "actor": tgt,
+                        "text": sanitize_display_text(str(host_res["reply"])),
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                    })
+                    cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    _save_thread_record(cur, threads_dir)
+    return {"ok": True, "thread_id": cid, "target": tgt, "host_sync": host_res}
+
+
+HTML_THREADS = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>AitherOS · Tracked Work Threads</title>
+<style>
+:root{--bg:#07080B;--card:#0C0E13;--line:rgba(255,255,255,.10);--fg:#E2E8F0;--muted:#94A3B8;--cyan:#00E5FF;--green:#34D399;--amber:#FBBF24;--violet:#A78BFA}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 Inter,system-ui,sans-serif;display:flex;height:100vh;overflow:hidden}
+.rail{width:310px;border-right:1px solid var(--line);background:#090B10;display:flex;flex-direction:column}
+.rail-hdr{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}
+.rail-hdr b{font-size:13px;letter-spacing:.04em}.list{flex:1;overflow:auto;padding:8px}
+.titem{width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:6px;color:var(--fg);cursor:pointer}
+.titem.active,.titem:hover{border-color:rgba(0,229,255,.55);background:#101521}
+.tmeta{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px;font-size:11px;color:var(--muted)}
+.pill{padding:1px 6px;border-radius:5px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:10px}
+.pill.ok{border-color:rgba(52,211,153,.45);color:var(--green)}.pill.run{border-color:rgba(0,229,255,.45);color:var(--cyan)}
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.top{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.top h2{margin:0;font-size:16px}.links{display:flex;gap:8px;flex-wrap:wrap}
+.btn{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 11px;cursor:pointer;font-size:12px;text-decoration:none}
+.btn:hover{border-color:var(--cyan)}.btn.accent{background:rgba(0,229,255,.14);border-color:rgba(0,229,255,.45);color:#67E8F9}
+.btn.violet{background:rgba(167,139,250,.14);border-color:rgba(167,139,250,.45);color:#DDD6FE}
+.body{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.card-box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.msg{background:#0E121B;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.msg.david{border-color:rgba(0,229,255,.35)}.msg.aither{border-color:rgba(52,211,153,.35)}
+.msg-hdr{font-size:11px;color:var(--muted);margin-bottom:4px;display:flex;justify-content:space-between}
+.composer{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;background:#090B10}
+.composer input{flex:1;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:13px}
+</style></head><body>
+<aside class="rail">
+  <div class="rail-hdr"><b>✦ TRACKED WORK THREADS</b><button class="btn" onclick="loadList()">↻</button></div>
+  <div id="list" class="list"></div>
+</aside>
+<main class="main">
+  <div class="top">
+    <div><h2 id="tTitle">Select a Tracked Thread</h2><div id="tSub" class="tmeta"></div></div>
+    <div class="links">
+      <a id="lnkOpenAW" class="btn" target="_blank" style="display:none">openAW ↗</a>
+      <a id="lnkCopilot" class="btn" href="/copilot/sidepanel.html" target="_blank">Copilot ↗</a>
+      <button class="btn accent" onclick="escalate('antigravity')">Escalate → Antigravity</button>
+      <button class="btn violet" onclick="escalate('openrouter')">Escalate → OpenRouter</button>
+      <button class="btn" onclick="syncNow()">Sync Now</button>
+    </div>
+  </div>
+  <div id="body" class="body"><div class="card-box">Click a thread on the left or answer any Decision Card to start tracking work across Local Copilot Fusion, AitherFlux, AitherRelay, Discord, and private openAW.</div></div>
+  <form class="composer" onsubmit="sendReply(event)">
+    <input id="replyIn" placeholder="Reply in thread (routes to Local Copilot Fusion first + 4-way sync)…"/>
+    <button class="btn accent" type="submit">Send Reply</button>
+  </form>
+</main>
+<script>
+let curId = new URLSearchParams(location.search).get("id") || "";
+function esc(s){return String(s||"").replace(/[&<>"]/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m]))}
+async function loadList(){
+  const d = await fetch("/api/threads").then(r=>r.json()).catch(()=>({threads:[]}));
+  const rows = d.threads || [];
+  if(!curId && rows.length) curId = rows[0].card_id;
+  document.getElementById("list").innerHTML = rows.length ? rows.map(r=>`
+    <button class="titem ${r.card_id===curId?'active':''}" onclick="selectThread('${esc(r.card_id)}')">
+      <div><b>${esc(r.title)}</b></div>
+      <div class="tmeta">
+        <span class="pill ${r.status==='running'?'run':'ok'}">${esc(r.status)}</span>
+        <span>${r.message_count||0} msgs</span>
+        ${(r.sync_badges||[]).map(b=>`<span class="pill ok">${esc(b)}</span>`).join("")}
+      </div>
+    </button>`).join("") : '<div class="tmeta" style="padding:10px">No tracked threads yet.</div>';
+  if(curId) loadDetail(curId);
+}
+async function selectThread(id){curId=id;history.replaceState(null,"",`?id=${encodeURIComponent(id)}`);loadList();}
+async function loadDetail(id){
+  const d = await fetch(`/api/threads/${encodeURIComponent(id)}`).then(r=>r.json()).catch(()=>null);
+  if(!d || !d.ok || !d.thread) return;
+  const t = d.thread;
+  document.getElementById("tTitle").textContent = t.title || t.card_id;
+  document.getElementById("tSub").innerHTML = `<span class="pill run">${esc(t.status)}</span> <span>${esc(t.card_id)}</span> <span>${esc(t.relay_channel||'')}</span> ${(t.sync_badges||[]).map(b=>`<span class="pill ok">${esc(b)}</span>`).join("")}`;
+  const oa = document.getElementById("lnkOpenAW");
+  if(t.openaw_url){oa.href=t.openaw_url;oa.style.display="";}else{oa.style.display="none";}
+  const facts = (t.facts||[]).map(f=>`<li>${esc(typeof f==='string'?f:JSON.stringify(f))}</li>`).join("");
+  const msgs = (t.messages||[]).map(m=>`<div class="msg ${esc(m.actor)}"><div class="msg-hdr"><b>${esc(m.actor)} ${m.backend?('· '+esc(m.backend)):''}</b><span>${esc(m.ts||'')}</span></div><div>${esc(m.text)}</div></div>`).join("");
+  document.getElementById("body").innerHTML = `<div class="card-box"><b>Card Context</b><p style="white-space:pre-wrap;margin:6px 0">${esc(t.summary||'(no summary)')}</p>${facts?`<ul>${facts}</ul>`:''}</div>${msgs}`;
+}
+async function sendReply(e){
+  e.preventDefault();
+  const inp = document.getElementById("replyIn");
+  const txt = inp.value.trim();
+  if(!txt || !curId) return;
+  inp.value = "";
+  await fetch(`/api/threads/${encodeURIComponent(curId)}/interact`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reply_text:txt,actor:"david"})});
+  loadList();
+}
+async function escalate(target){
+  if(!curId) return;
+  await fetch(`/api/threads/${encodeURIComponent(curId)}/escalate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target})});
+  loadList();
+}
+async function syncNow(){if(curId) loadDetail(curId); else loadList();}
+loadList();
+setInterval(()=>{if(curId) loadDetail(curId);}, 8000);
+</script></body></html>"""
 
 
 def _mcp_call_raw(tool_name: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> tuple[bool, Any, str]:
@@ -5121,15 +5601,48 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/platform/status":
             self._json(200, _PLATFORM_BRAIN.status_dict())
             return
+        if p == "/threads":
+            self._html(HTML_THREADS)
+            return
+        if p == "/api/threads":
+            rows = _threads_list()
+            self._json(200, {"ok": True, "count": len(rows), "threads": rows})
+            return
+        if p.startswith("/api/threads/") and p.count("/") == 3:
+            cid = urllib.parse.unquote(p[len("/api/threads/"):]).strip()
+            rec = _threads_get(cid)
+            if not rec:
+                self._json(404, {"ok": False, "error": f"thread not found: {cid}"})
+                return
+            self._json(200, {"ok": True, "thread": rec})
+            return
         if p == "/api/expeditions":
             exps = []
+            # Prepend active tracked decision work threads so EXPEDITIONS · RUNS lights up immediately!
+            try:
+                for tr in _threads_list()[:10]:
+                    badges = " · ".join(tr.get("sync_badges") or [])
+                    st_txt = f"{tr['status']} · {badges}" if badges else tr["status"]
+                    exps.append({
+                        "id": tr["card_id"][:10],
+                        "full_id": tr["card_id"],
+                        "kind": "thread",
+                        "title": tr["title"][:96],
+                        "owner": "david",
+                        "pending_gates": 0,
+                        "status_raw": tr["status"],
+                        "status": st_txt,
+                        "url": tr["url"],
+                    })
+            except Exception:
+                pass
             try:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 st_mode = (qs.get("status") or ["active"])[0].strip().lower()
                 args: Dict[str, Any] = {"limit": 25} if st_mode == "all" else {"status": "active", "limit": 20}
                 ok, parsed, err = _mcp_call_raw("expedition_list", args, timeout=12.0)
                 if not ok:
-                    self._json(200, {"ok": False, "count": 0, "expeditions": [], "error": err[:160]})
+                    self._json(200, {"ok": len(exps) > 0, "count": len(exps), "expeditions": exps, "error": err[:160]})
                     return
                 rows = parsed.get("expeditions") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                 if not isinstance(rows, list):
@@ -5297,6 +5810,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             _spawn(["foot", f"--title=awsh · {agent}", "-e", "awsh", "--agent", agent])
             self._json(200, {"ok": True, "agent": agent})
             return
+
+        if p.startswith("/api/threads/") and p.count("/") == 4:
+            parts = p.split("/")
+            cid = urllib.parse.unquote(parts[3]).strip()
+            sub = parts[4].strip()
+            if sub == "interact":
+                res = _threads_interact(cid, data if isinstance(data, dict) else {})
+                self._json(200 if res.get("ok") else 400, res)
+                return
+            if sub == "escalate":
+                target = str((data or {}).get("target") or "antigravity")
+                reason = str((data or {}).get("reason") or "")
+                res = _threads_escalate(cid, target, reason)
+                self._json(200 if res.get("ok") else 400, res)
+                return
 
         if p.startswith("/api/expeditions/") and p.count("/") == 4:
             parts = p.split("/")

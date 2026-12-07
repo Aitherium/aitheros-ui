@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -165,6 +166,26 @@ LEFT_CMD_FILE = Path.home() / ".local/state/awnix/left-rail-cmd"
 
 def _lbin(name: str) -> str:
     return str(_LOCAL_BIN / name)
+
+
+def sanitize_sidebar_text(text: str) -> str:
+    """Strip TTS phonetic artifacts (e.g. 'Eigh-therium' -> 'Aitherium', 'Aither OS' -> 'AitherOS')."""
+    s = str(text or "")
+    s = re.sub(r"\bEigh[-\s]?therium\b", "Aitherium", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bEigh[-\s]?ther\s*OS\b", "AitherOS", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bAither\s+OS\b", "AitherOS", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def truncate_word_boundary(text: str, max_chars: int = 120) -> str:
+    """Truncate cleanly at a word boundary so sidebar labels never chop mid-word ('Auto T', 'TOKEN Us')."""
+    s = sanitize_sidebar_text(text)
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max(1, max_chars - 1)]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut}…"
 
 
 def load_left_rail_prefs(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -1867,9 +1888,10 @@ def _run_left_rail() -> int:
                 t_lbl = Gtk.Label()
                 t_lbl.set_xalign(0.0)
                 t_lbl.set_wrap(True)
-                t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                t_lbl.set_wrap_mode(Pango.WrapMode.WORD)
                 t_lbl.set_max_width_chars(28)
-                t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(str(item.get('title') or 'Expedition')[:72])}</b>")
+                t_clean = truncate_word_boundary(str(item.get("title") or "Expedition"), 72)
+                t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(t_clean)}</b>")
                 s_lbl = Gtk.Label()
                 s_lbl.set_xalign(0.0)
                 s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(str(item.get('id') or ''))}</span>")
@@ -1877,10 +1899,10 @@ def _run_left_rail() -> int:
                 eb_box.append(s_lbl)
                 eb.set_child(eb_box)
                 eid = str(item.get("full_id") or item.get("id") or "").strip()
-                eurl = (
-                    f"http://127.0.0.1:9446/expeditions?id={urllib.parse.quote(eid, safe='')}"
+                eurl = str(item.get("url") or "").strip() or (
+                    f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(eid, safe='')}"
                     if eid
-                    else "http://127.0.0.1:9446/expeditions"
+                    else "http://127.0.0.1:9446/threads"
                 )
                 eb.connect("clicked", lambda *_, _u=eurl: _launch(f"chromium-browser --app={shlex.quote(_u)}"))
                 exp_list_box.append(eb)
@@ -2007,6 +2029,28 @@ def _run_left_rail() -> int:
                         )
                         with urllib.request.urlopen(req, timeout=8.0) as _:
                             pass
+                    except Exception:
+                        pass
+                # Always create/update tracked work thread in Command Center (:9446)
+                try:
+                    treq = urllib.request.Request(
+                        f"http://127.0.0.1:9446/api/threads/{urllib.parse.quote(cid, safe='')}/interact",
+                        data=json.dumps({"choice": choice_key, "actor": "david"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(treq, timeout=4.0) as _:
+                        pass
+                except Exception:
+                    pass
+                if shutil.which("notify-send"):
+                    try:
+                        subprocess.Popen(
+                            ["notify-send", "-a", "AitherOS", "✓ Submitted · Tracking in Command Center", f"Card {cid}: {choice_key}"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
                     except Exception:
                         pass
                 GLib.idle_add(_refresh_tiles)
@@ -2215,7 +2259,14 @@ def _run_left_rail() -> int:
                 today_list_box.append(hlbl)
                 hist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 for h in history[:3]:
-                    ht = str(h.get("title") or "").strip()[:240]
+                    ht_full = sanitize_sidebar_text(str(h.get("title") or ""))
+                    ht = truncate_word_boundary(ht_full, 120)
+                    hcid = str(h.get("id") or h.get("card_id") or "").strip()
+                    hurl = (
+                        f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(hcid, safe='')}"
+                        if hcid
+                        else "http://127.0.0.1:9446/threads"
+                    )
                     icon = "✓" if h.get("kind") == "answered" else "✦"
                     hb = Gtk.Button()
                     hb.add_css_class("nav-btn")
@@ -2223,15 +2274,15 @@ def _run_left_rail() -> int:
                     l2 = Gtk.Label()
                     l2.set_xalign(0.0)
                     l2.set_wrap(True)
-                    l2.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    l2.set_wrap_mode(Pango.WrapMode.WORD)
                     l2.set_max_width_chars(28)
                     l2.set_markup(f"<span foreground='#94A3B8' size='x-small'>{icon} {GLib.markup_escape_text(ht)}</span>")
                     hb.set_child(l2)
-                    hb.set_tooltip_text(f"{h.get('title', '')}\nRight-click: Replay aloud")
-                    hb.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
+                    hb.set_tooltip_text(f"{ht_full}\nClick: Open Tracked Thread · Right-click: Replay aloud")
+                    hb.connect("clicked", lambda *_, _u=hurl: _launch(f"chromium-browser --app={shlex.quote(_u)}"))
                     hrc = Gtk.GestureClick.new()
                     hrc.set_button(3)
-                    hrc.connect("pressed", lambda *_a, _txt=str(h.get("title") or ""): _launch(f"{_lbin('awnix-fairy-voice')} --say {shlex.quote(_txt)}"))
+                    hrc.connect("pressed", lambda *_a, _txt=ht_full: _launch(f"{_lbin('awnix-fairy-voice')} --say {shlex.quote(_txt)}"))
                     hb.add_controller(hrc)
                     hist_box.append(hb)
                 today_list_box.append(hist_box)
