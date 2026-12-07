@@ -386,6 +386,148 @@ def _ensure_icons() -> None:
         pass
 
 
+def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read optional tenant branding from desktop.json + ~/.aither/desk-tenant.json."""
+    h = home or Path.home()
+    p = cfg_path or (h / ".config/awnix/desktop.json")
+    brand = ""
+    tenant = ""
+    subtitle = ""
+    portal_url = ""
+    accent = ""
+    accent_alt = ""
+    logo_override = ""
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                brand = str(raw.get("brand") or "").strip()
+                tenant = str(raw.get("tenant") or "").strip()
+                subtitle = str(raw.get("brand_subtitle") or "").strip()
+                portal_url = str(raw.get("portal_url") or "").strip()
+                logo_override = str(raw.get("brand_logo") or "").strip()
+        except Exception:
+            pass
+    dt_p = h / ".aither/desk-tenant.json"
+    if dt_p.is_file():
+        try:
+            dt = json.loads(dt_p.read_text(encoding="utf-8"))
+            if isinstance(dt, dict):
+                if not brand and dt.get("name"):
+                    brand = str(dt["name"]).strip()
+                if not tenant and dt.get("tenant_id"):
+                    tenant = str(dt["tenant_id"]).strip()
+                if not portal_url and dt.get("host"):
+                    portal_url = f"https://{str(dt['host']).strip()}"
+                if isinstance(dt.get("accent"), str) and re.match(r"^#[0-9a-fA-F]{6}$", dt["accent"].strip()):
+                    accent = dt["accent"].strip()
+        except Exception:
+            pass
+
+    is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
+    slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not is_branded:
+        return {
+            "is_branded": False,
+            "name": "Aither",
+            "subtitle": "Prime",
+            "accent": "#00E5FF",
+            "accent_alt": "#8B5CF6",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "border": "#1E2433",
+            "portal_url": "https://aitherium.com/?app=rolodex",
+            "avatar_path": str(AVATAR_PNG) if AVATAR_PNG.is_file() else "",
+            "slug": "",
+        }
+
+    if slug == "garg" or brand.lower() == "gargbot":
+        if not subtitle:
+            subtitle = "Garg Consulting"
+        if not portal_url:
+            portal_url = "https://garg.aitherium.com"
+        if not accent:
+            accent = "#F4B740"
+        accent_alt = accent_alt or "#3B82F6"
+    else:
+        accent = accent or "#F4B740"
+        accent_alt = accent_alt or "#3B82F6"
+        portal_url = portal_url or "https://aitherium.com"
+
+    avatar_cands = [
+        Path(logo_override).expanduser() if logo_override else None,
+        h / ".local/share/awnix/brand" / slug / "logo-card.png" if slug else None,
+        h / ".local/share/awnix/brand" / slug / "garg-logo.png" if slug else None,
+        h / ".local/share/awnix/brand" / slug / "garg-logo.svg" if slug else None,
+        Path("/usr/share/awnix") / brand.lower() / "logo-card.png",
+        Path("/usr/share/awnix") / brand.lower() / "garg-logo.svg",
+    ]
+    av = next((c for c in avatar_cands if c is not None and c.is_file()), None)
+    return {
+        "is_branded": True,
+        "name": brand,
+        "subtitle": subtitle or "Workspace",
+        "accent": accent,
+        "accent_alt": accent_alt,
+        "bg_deep": "#0D1117",
+        "bg_surface": "#161B22",
+        "border": "#262D3D",
+        "portal_url": portal_url,
+        "avatar_path": str(av) if av else (str(AVATAR_PNG) if AVATAR_PNG.is_file() else ""),
+        "slug": slug,
+    }
+
+
+def render_brand_css_override(brand: Dict[str, Any]) -> bytes:
+    """Return CSS overrides applying tenant palette (e.g. GargBot Gold/Slate) over SHELL_CSS."""
+    if not brand or not brand.get("is_branded"):
+        return b""
+    acc = str(brand.get("accent") or "#F4B740")
+    bg_deep = str(brand.get("bg_deep") or "#0D1117")
+    bg_surf = str(brand.get("bg_surface") or "#161B22")
+    border = str(brand.get("border") or "#262D3D")
+    hx = acc.lstrip("#")
+    r, g, b = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)) if len(hx) == 6 else (244, 183, 64)
+    return f"""
+window, .background, .rail-left, .rail-right, .bottom-dock, .edge-strip, .edge-strip-right {{
+    background-color: {bg_deep};
+    border-color: {border};
+}}
+.avatar-card, .user-card, .card {{
+    background: rgba(22, 27, 34, 0.96);
+    border-color: rgba({r}, {g}, {b}, 0.22);
+}}
+.cyan {{ color: {acc}; }}
+.edge-strip {{ border-right: 2px solid rgba({r}, {g}, {b}, 0.78); }}
+.edge-strip:hover, .edge-strip-right:hover {{ background-color: rgba({r}, {g}, {b}, 0.16); }}
+.resize-grip:hover {{ background-color: rgba({r}, {g}, {b}, 0.42); }}
+.handle-pill:hover, .handle-pill.pinned, button.mini-btn:hover, button.mini-btn.pinned, button.tier-btn:hover {{
+    color: {acc};
+    border-color: rgba({r}, {g}, {b}, 0.55);
+}}
+button.primary-pill {{
+    background-color: rgba({r}, {g}, {b}, 0.14);
+    border: 1px solid rgba({r}, {g}, {b}, 0.52);
+    color: {acc};
+}}
+button.primary-pill:hover {{ background-color: rgba({r}, {g}, {b}, 0.24); color: #FFFFFF; }}
+button.nav-btn:hover, button.dock-cmd:hover, button.dock-icon:hover {{
+    border-color: rgba({r}, {g}, {b}, 0.45);
+    color: {acc};
+}}
+button.win-pill.focused {{
+    background-color: rgba({r}, {g}, {b}, 0.12);
+    border-color: rgba({r}, {g}, {b}, 0.30);
+    border-bottom: 2px solid {acc};
+}}
+button.tile-btn {{
+    background: linear-gradient(180deg, {bg_surf} 0%, {bg_deep} 100%);
+    border-top: 2px solid rgba({r}, {g}, {b}, 0.50);
+}}
+button.tile-btn:hover {{ border-color: rgba({r}, {g}, {b}, 0.65); }}
+""".encode("utf-8")
+
+
 def _signed_in_email() -> str:
     try:
         p = Path.home() / ".aither/auth.json"
@@ -397,7 +539,7 @@ def _signed_in_email() -> str:
                 return str(em)
     except Exception:
         pass
-    return "david@aitherium.com"
+    return os.environ.get("USER") or "user"
 
 
 def _fetch_live_swarm_ids() -> set:
@@ -1401,7 +1543,7 @@ def _init_gtk():
         ls = None
 
     css = Gtk.CssProvider()
-    css.load_from_data(SHELL_CSS)
+    css.load_from_data(SHELL_CSS + render_brand_css_override(load_brand_profile()))
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
@@ -1769,7 +1911,9 @@ def _run_left_rail() -> int:
         drag.connect("drag-update", _drag_update)
         grip.add_controller(drag)
 
-        # ---- 1. Aither Live Avatar Card + Pin / Minimize / Switch Controls ----
+        # ---- 1. Brand / Live Avatar Card + Pin / Minimize / Switch Controls ----
+        brand = load_brand_profile()
+        brand_accent = brand["accent"]
         av_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         av_card.add_css_class("avatar-card")
 
@@ -1779,7 +1923,10 @@ def _run_left_rail() -> int:
         title = Gtk.Label()
         title.set_xalign(0.0)
         title.set_hexpand(True)
-        title.set_markup("<b>Aither</b> <span foreground='#6B7694' size='small'>Prime</span>")
+        title.set_markup(
+            f"<b>{GLib.markup_escape_text(brand['name'])}</b> "
+            f"<span foreground='#7D8A9D' size='small'>{GLib.markup_escape_text(brand['subtitle'])}</span>"
+        )
 
         pin_btn = Gtk.Button(label="📌")
         pin_btn.add_css_class("mini-btn")
@@ -1820,10 +1967,11 @@ def _run_left_rail() -> int:
         hdr.append(min_btn)
         av_card.append(hdr)
 
-        if AVATAR_PNG.is_file():
+        av_img = Path(brand["avatar_path"]) if brand.get("avatar_path") else AVATAR_PNG
+        if av_img.is_file():
             try:
-                pic = Gtk.Picture.new_for_filename(str(AVATAR_PNG))
-                pic.set_size_request(188, 136)
+                pic = Gtk.Picture.new_for_filename(str(av_img))
+                pic.set_size_request(188, 128 if brand["is_branded"] else 136)
                 pic.set_can_shrink(True)
                 pic.set_content_fit(Gtk.ContentFit.CONTAIN)
                 av_card.append(pic)
@@ -1832,24 +1980,40 @@ def _run_left_rail() -> int:
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_row.set_homogeneous(True)
-        cop_btn = Gtk.Button(label="✦ awcopilot")
-        cop_btn.set_hexpand(True)
-        cop_btn.set_size_request(0, -1)
-        cop_btn.add_css_class("primary-pill")
-        cop_btn.set_tooltip_text("Toggle live awcopilot right sidecar")
-        cop_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-shell-mode')} copilot"))
-        rol_btn = Gtk.Button(label="◈ Rolodex")
-        rol_btn.set_hexpand(True)
-        rol_btn.set_size_request(0, -1)
-        rol_btn.add_css_class("primary-pill")
-        rol_btn.set_tooltip_text("Open Rolodex (Left-click: Native Deck · Right-click: Web Living Desktop)")
-        rol_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-palette')} --rolodex"))
-        rol_rc = Gtk.GestureClick.new()
-        rol_rc.set_button(3)
-        rol_rc.connect("pressed", lambda *_a: _launch(f"{_lbin('awnix-open-app')} https://aitherium.com/?app=rolodex"))
-        rol_btn.add_controller(rol_rc)
-        btn_row.append(cop_btn)
-        btn_row.append(rol_btn)
+        if brand["is_branded"]:
+            portal_btn = Gtk.Button(label=f"✦ {brand['name']}")
+            portal_btn.set_hexpand(True)
+            portal_btn.set_size_request(0, -1)
+            portal_btn.add_css_class("primary-pill")
+            portal_btn.set_tooltip_text(f"Open {brand['name']} ({brand['portal_url']})")
+            portal_btn.connect("clicked", lambda *_, _u=brand["portal_url"]: _launch(f"{_lbin('awnix-open-app')} '{_u}'"))
+            cop_btn = Gtk.Button(label="◈ awcopilot")
+            cop_btn.set_hexpand(True)
+            cop_btn.set_size_request(0, -1)
+            cop_btn.add_css_class("primary-pill")
+            cop_btn.set_tooltip_text("Toggle live awcopilot right sidecar")
+            cop_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-shell-mode')} copilot"))
+            btn_row.append(portal_btn)
+            btn_row.append(cop_btn)
+        else:
+            cop_btn = Gtk.Button(label="✦ awcopilot")
+            cop_btn.set_hexpand(True)
+            cop_btn.set_size_request(0, -1)
+            cop_btn.add_css_class("primary-pill")
+            cop_btn.set_tooltip_text("Toggle live awcopilot right sidecar")
+            cop_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-shell-mode')} copilot"))
+            rol_btn = Gtk.Button(label="◈ Rolodex")
+            rol_btn.set_hexpand(True)
+            rol_btn.set_size_request(0, -1)
+            rol_btn.add_css_class("primary-pill")
+            rol_btn.set_tooltip_text("Open Rolodex (Left-click: Native Deck · Right-click: Web Living Desktop)")
+            rol_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-palette')} --rolodex"))
+            rol_rc = Gtk.GestureClick.new()
+            rol_rc.set_button(3)
+            rol_rc.connect("pressed", lambda *_a: _launch(f"{_lbin('awnix-open-app')} https://aitherium.com/?app=rolodex"))
+            rol_btn.add_controller(rol_rc)
+            btn_row.append(cop_btn)
+            btn_row.append(rol_btn)
         av_card.append(btn_row)
         root.append(av_card)
 
@@ -1870,7 +2034,7 @@ def _run_left_rail() -> int:
         today_title = Gtk.Label()
         today_title.set_xalign(0.0)
         today_title.set_hexpand(True)
-        today_title.set_markup("<span foreground='#00E5FF'>✦</span> <b>TODAY · NEEDS YOU</b>")
+        today_title.set_markup(f"<span foreground='{brand_accent}'>✦</span> <b>TODAY · NEEDS YOU</b>")
         today_badge = Gtk.Label()
         today_badge.set_markup("<span foreground='#64748B' size='x-small'>checking…</span>")
         today_hdr.append(today_title)
@@ -1887,7 +2051,7 @@ def _run_left_rail() -> int:
         exp_title_btn.set_hexpand(True)
         exp_tlbl = Gtk.Label()
         exp_tlbl.set_xalign(0.0)
-        exp_tlbl.set_markup("<span foreground='#00E5FF'>✦</span> <b>EXPEDITIONS · RUNS ↗</b>")
+        exp_tlbl.set_markup(f"<span foreground='{brand_accent}'>✦</span> <b>EXPEDITIONS · RUNS ↗</b>")
         exp_title_btn.set_child(exp_tlbl)
         exp_title_btn.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/expeditions"))
         exp_badge = Gtk.Label()

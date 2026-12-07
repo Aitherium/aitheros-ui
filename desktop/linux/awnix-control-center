@@ -994,8 +994,21 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     def _on_activate(a: Gtk.Application) -> None:
         if state["win"] is not None:
             return
+        brand_name = "AitherOS"
+        brand_accent = "#00E5FF"
+        try:
+            _dcfg_p = Path.home() / ".config" / "awnix" / "desktop.json"
+            if _dcfg_p.is_file():
+                _dcfg = json.loads(_dcfg_p.read_text(encoding="utf-8"))
+                _b = str(_dcfg.get("brand") or "").strip()
+                if _b and _b.lower() not in ("aither", "aitheros", "aitherium"):
+                    brand_name = _b
+                    if _b.lower() == "gargbot" or str(_dcfg.get("tenant") or "") == "tnt_garg":
+                        brand_accent = "#F4B740"
+        except Exception:
+            pass
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("AitherOS Control Center")
+        win.set_title(f"{brand_name} Control Center")
         win.set_decorated(False)
         win.set_default_size(420, 560)
         state["win"] = win
@@ -1008,20 +1021,22 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
                 LayerShell.set_anchor(win, edge, True)
 
+        _hx = brand_accent.lstrip("#")
+        _br, _bg, _bb = (int(_hx[0:2], 16), int(_hx[2:4], 16), int(_hx[4:6], 16)) if len(_hx) == 6 else (0, 229, 255)
         css = Gtk.CssProvider()
-        css.load_from_data(b"""
-        window { background: transparent; }
-        .cc-card {
-            background: #07080B;
-            border: 1px solid rgba(255, 255, 255, 0.10);
+        css.load_from_data(f"""
+        window {{ background: transparent; }}
+        .cc-card {{
+            background: #0D1117;
+            border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.22);
             border-radius: 12px;
             padding: 14px;
             color: #F1F5F9;
-        }
-        .cc-hdr { color: #F1F5F9; font-weight: 700; font-size: 12pt; }
-        .cc-sub { color: #64748B; font-size: 8.5pt; font-family: "JetBrains Mono", monospace; }
-        .cc-sec { color: #94A3B8; font-size: 8pt; font-weight: 700; letter-spacing: 0.6px; }
-        .cc-tab {
+        }}
+        .cc-hdr {{ color: #F1F5F9; font-weight: 700; font-size: 12pt; }}
+        .cc-sub {{ color: #64748B; font-size: 8.5pt; font-family: "JetBrains Mono", monospace; }}
+        .cc-sec {{ color: #94A3B8; font-size: 8pt; font-weight: 700; letter-spacing: 0.6px; }}
+        .cc-tab {{
             background: #0C0E13;
             color: #94A3B8;
             border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1029,42 +1044,42 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             padding: 5px 10px;
             font-weight: 600;
             font-size: 9pt;
-        }
-        .cc-tab.active {
-            background: rgba(0, 229, 255, 0.14);
-            color: #00E5FF;
-            border-color: rgba(0, 229, 255, 0.50);
-        }
-        .cc-row {
+        }}
+        .cc-tab.active {{
+            background: rgba({_br}, {_bg}, {_bb}, 0.14);
+            color: {brand_accent};
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.50);
+        }}
+        .cc-row {{
             background: #0C0E13;
             color: #E2E8F0;
             border: 1px solid rgba(255, 255, 255, 0.08);
             border-radius: 8px;
             padding: 7px 10px;
-        }
-        .cc-row:hover { background: #141824; border-color: rgba(0, 229, 255, 0.35); }
-        .cc-row.active { border-color: #00E5FF; background: rgba(0, 229, 255, 0.10); }
-        .cc-pill {
+        }}
+        .cc-row:hover {{ background: #141824; border-color: rgba({_br}, {_bg}, {_bb}, 0.35); }}
+        .cc-row.active {{ border-color: {brand_accent}; background: rgba({_br}, {_bg}, {_bb}, 0.10); }}
+        .cc-pill {{
             background: #141824;
             color: #CBD5E1;
             border: 1px solid rgba(255, 255, 255, 0.10);
             border-radius: 6px;
             padding: 4px 9px;
             font-size: 8.5pt;
-        }
-        .cc-pill.accent {
-            background: rgba(0, 229, 255, 0.16);
-            color: #00E5FF;
-            border-color: rgba(0, 229, 255, 0.45);
-        }
-        .cc-entry {
+        }}
+        .cc-pill.accent {{
+            background: rgba({_br}, {_bg}, {_bb}, 0.16);
+            color: {brand_accent};
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.45);
+        }}
+        .cc-entry {{
             background: #0C0E13;
             color: #F1F5F9;
-            border: 1px solid rgba(0, 229, 255, 0.40);
+            border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.40);
             border-radius: 6px;
             padding: 4px 8px;
-        }
-        """)
+        }}
+        """.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1081,7 +1096,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
         # Header
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title_lbl = Gtk.Label(label="AitherOS Control Center")
+        title_lbl = Gtk.Label(label=f"{brand_name} Control Center")
         title_lbl.add_css_class("cc-hdr")
         title_lbl.set_xalign(0.0)
         title_lbl.set_hexpand(True)

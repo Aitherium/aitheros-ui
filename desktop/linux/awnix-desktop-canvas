@@ -253,14 +253,35 @@ class DesktopCanvasApp(Gtk.Application):
         self.beads: List[Dict[str, Any]] = self._init_beads()
         self._tick_t: float = 0.0
 
+    def _brand_name(self) -> str:
+        try:
+            p = Path.home() / ".config" / "awnix" / "desktop.json"
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                b = str(d.get("brand") or "").strip()
+                if b and b.lower() not in ("aither", "aitheros", "aitherium"):
+                    return b
+        except Exception:
+            pass
+        return ""
+
     def _init_beads(self) -> List[Dict[str, Any]]:
-        roster = [
-            ("Aither",   (0.22, 0.74, 0.97), "agents", "kb",     "querying KB"),
-            ("Atlas",    (0.98, 0.75, 0.14), "agents", "status", "monitoring fleet"),
-            ("Demiurge", (0.95, 0.96, 0.98), "agents", "todos",  "building"),
-            ("Lyra",     (0.96, 0.45, 0.71), "agents", "kb",     "indexing notes"),
-            ("Iris",     (0.20, 0.83, 0.60), "agents", "status", "ready"),
-        ]
+        brand = self._brand_name()
+        if brand.lower() == "gargbot":
+            roster = [
+                ("GargBot",   (0.96, 0.72, 0.25), "agents", "kb",     "querying Garg KB"),
+                ("Proposals", (0.23, 0.51, 0.96), "kb",     "todos",  "drafting SOQ"),
+                ("Resumes",   (0.20, 0.83, 0.60), "agents", "status", "staff matching"),
+                ("Projects",  (0.37, 0.79, 0.80), "todos",  "kb",     "indexing projects"),
+            ]
+        else:
+            roster = [
+                ("Aither",   (0.22, 0.74, 0.97), "agents", "kb",     "querying KB"),
+                ("Atlas",    (0.98, 0.75, 0.14), "agents", "status", "monitoring fleet"),
+                ("Demiurge", (0.95, 0.96, 0.98), "agents", "todos",  "building"),
+                ("Lyra",     (0.96, 0.45, 0.71), "agents", "kb",     "indexing notes"),
+                ("Iris",     (0.20, 0.83, 0.60), "agents", "status", "ready"),
+            ]
         out = []
         for idx, (name, rgb, src, dst, task) in enumerate(roster):
             out.append({
@@ -322,7 +343,8 @@ class DesktopCanvasApp(Gtk.Application):
         )
 
         win = Gtk.ApplicationWindow(application=self)
-        win.set_title("AitherOS Desktop Canvas")
+        _bn = self._brand_name()
+        win.set_title(f"{_bn} Desktop Canvas" if _bn else "AitherOS Desktop Canvas")
         self.win = win
 
         LayerShell.init_for_window(win)
