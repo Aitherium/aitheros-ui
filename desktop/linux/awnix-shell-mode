@@ -77,6 +77,39 @@ def _is_awconnect_class(cls_name: Any) -> bool:
     return c.startswith("chrome-") and ("__sidepanel.html" in c or "__copilot_sidepanel.html" in c)
 
 
+def _evaluate_right_rail_autohide(
+    *,
+    pinned: bool,
+    visible: bool,
+    cursor_x: int,
+    mon_x: int,
+    mon_w: int,
+    panel_w: int,
+    active_cls: str,
+    elapsed_s: float,
+    outside_ticks: int,
+    entered_once: bool,
+) -> Tuple[bool, int, bool]:
+    """Pure state-machine step for persistent right-rail auto-minimize.
+
+    Returns ``(should_hide, next_outside_ticks, next_entered_once)``.
+    """
+    if pinned or not visible:
+        return False, 0, entered_once
+    inside = (mon_x + mon_w - panel_w - 32) <= cursor_x <= (mon_x + mon_w)
+    if inside:
+        return False, 0, True
+    if elapsed_s < 1.5:
+        return False, 0, entered_once
+    focus_elsewhere = bool(active_cls) and not _is_awconnect_class(active_cls)
+    if focus_elsewhere:
+        return True, 0, entered_once
+    next_ticks = outside_ticks + 1
+    if next_ticks >= 2:  # >= 360-400ms at 180ms poll
+        return True, 0, entered_once
+    return False, next_ticks, entered_once
+
+
 def _fire_window_fx(x: float, y: float, w: float, h: float, kind: str) -> None:
     """Trigger instant materialize ('in') or dematerialize ('out') Nightcrawler shader burst."""
     if w < 16 or h < 16 or kind not in ("in", "out"):
@@ -2435,36 +2468,59 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         emotion.connect("leave", _on_edge_leave)
         edge_strip.add_controller(emotion)
 
-        # Auto-hide watchdog when unpinned — stays open while pointer is inside rail, then
-        # dematerializes cleanly (~360ms) when pointer leaves or another window takes focus!
+        # Persistent 24/7 auto-hide watchdog: reconciles live Hyprland awcopilot visibility
+        # AND auto-minimizes whenever >= 1.5s elapsed AND (another window took focus OR
+        # cursor stays outside right rail for >= 360ms).
         def _watch_autohide() -> bool:
-            if st["pinned"] or not st["visible"]:
-                st["outside_ticks"] = 0
-                return True
             try:
+                live = _awconnect_client_info()
+                live_open = bool(live and int((live.get("workspace") or {}).get("id", -1)) >= 0)
+                if live_open and not st["visible"]:
+                    # Re-sync if awcopilot appeared externally or after a restart
+                    st["visible"] = True
+                    st["pinned"] = False
+                    st["entered_once"] = False
+                    st["outside_ticks"] = 0
+                    st["opened_at"] = time.monotonic()
+                    edge_win.set_visible(False)
+                    return True
+                if not live_open and st["visible"]:
+                    st["visible"] = False
+                    st["outside_ticks"] = 0
+                    edge_win.set_visible(True)
+                    return True
+                if st["pinned"] or not st["visible"]:
+                    st["outside_ticks"] = 0
+                    return True
+
                 pos = _hyprctl("cursorpos").strip()
-                if "," in pos:
-                    cx = int(pos.split(",")[0].strip())
-                    _, mx, _my, mw, _mh = _get_monitor_rect()
-                    inside = (mx + mw - st["width"] - 24) <= cx <= (mx + mw)
-                    if inside:
-                        st["entered_once"] = True
-                        st["outside_ticks"] = 0
-                    else:
-                        active_cls = ""
-                        try:
-                            aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
-                            active_cls = str(aw.get("class") or "")
-                        except Exception:
-                            pass
-                        focus_elsewhere = bool(active_cls) and not _is_awconnect_class(active_cls)
-                        elapsed = time.monotonic() - float(st.get("opened_at") or 0.0)
-                        if st.get("entered_once") or (focus_elsewhere and elapsed > 0.45) or elapsed > 2.2:
-                            st["outside_ticks"] += 1
-                            if st["outside_ticks"] >= 2:
-                                st["visible"] = False
-                                st["outside_ticks"] = 0
-                                _sync_handle()
+                cx = int(pos.split(",")[0].strip()) if "," in pos else 0
+                _, mx, _my, mw, _mh = _get_monitor_rect()
+                active_cls = ""
+                try:
+                    aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                    active_cls = str(aw.get("class") or "")
+                except Exception:
+                    pass
+                elapsed = time.monotonic() - float(st.get("opened_at") or 0.0)
+                decision, next_ticks, next_entered = _evaluate_right_rail_autohide(
+                    pinned=bool(st["pinned"]),
+                    visible=bool(st["visible"]),
+                    cursor_x=cx,
+                    mon_x=mx,
+                    mon_w=mw,
+                    panel_w=int(st["width"]),
+                    active_cls=active_cls,
+                    elapsed_s=elapsed,
+                    outside_ticks=int(st.get("outside_ticks") or 0),
+                    entered_once=bool(st.get("entered_once")),
+                )
+                st["outside_ticks"] = next_ticks
+                st["entered_once"] = next_entered
+                if decision:
+                    st["visible"] = False
+                    st["outside_ticks"] = 0
+                    _sync_handle()
             except Exception:
                 pass
             return True

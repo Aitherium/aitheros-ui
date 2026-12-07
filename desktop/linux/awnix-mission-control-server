@@ -20,6 +20,7 @@ from __future__ import annotations
 import array
 import base64
 import concurrent.futures
+import hmac
 import http.server
 import io
 import json
@@ -27,6 +28,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import socket
 import socketserver
 import ssl
@@ -4885,20 +4887,108 @@ setInterval(loadStatus, 20000);
 """
 
 
+_COPILOT_SESSION_NONCE = secrets.token_urlsafe(32)
+_COPILOT_ALLOWED_HOSTS = frozenset({"127.0.0.1:9446", "localhost:9446"})
+
+
+def _read_copilot_auth(auth_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read active device-flow auth record from ~/.aither/auth.json."""
+    af = Path(auth_path) if auth_path is not None else (Path.home() / ".aither" / "auth.json")
+    tok: Optional[str] = None
+    user_obj: Any = None
+    expires_at: Optional[str] = None
+    try:
+        if af.is_file():
+            ad = json.loads(af.read_text(encoding="utf-8"))
+            if isinstance(ad, dict):
+                prof = ad.get("active_profile") or "default"
+                profs = ad.get("profiles") or {}
+                entry = profs.get(prof) if isinstance(profs, dict) else None
+                if not isinstance(entry, dict) and isinstance(profs, dict) and profs:
+                    entry = next(iter(profs.values()), {})
+                if isinstance(entry, dict):
+                    tok = entry.get("access_token") or entry.get("token") or entry.get("id_token")
+                    user_obj = entry.get("user") or entry.get("username")
+                    expires_at = entry.get("expires_at")
+                if not tok:
+                    tok = ad.get("access_token") or ad.get("token") or ad.get("id_token")
+                    user_obj = user_obj or ad.get("user") or ad.get("username")
+                    expires_at = expires_at or ad.get("expires_at")
+    except Exception:
+        tok = None
+    return {
+        "authenticated": bool(tok),
+        "token": tok,
+        "user": user_obj,
+        "expires_at": expires_at,
+    }
+
+
+def _extract_cookie(cookie_header: str, name: str) -> str:
+    for part in str(cookie_header or "").split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip() == name:
+            return v.strip()
+    return ""
+
+
+def _copilot_session_response(
+    headers: Any,
+    *,
+    expected_nonce: str,
+    auth_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return bearer token ONLY for verified same-origin + SameSite=Strict nonce requests."""
+    auth = _read_copilot_auth(auth_path)
+    get_h = headers.get if hasattr(headers, "get") else (lambda k, d="": d)
+    sfs = str(get_h("Sec-Fetch-Site") or get_h("sec-fetch-site") or "").strip().lower()
+    host = str(get_h("Host") or get_h("host") or "").strip().lower()
+    cookie_hdr = str(get_h("Cookie") or get_h("cookie") or "")
+    nonce = _extract_cookie(cookie_hdr, "awnix_copilot_nonce")
+
+    allowed_hosts = _COPILOT_ALLOWED_HOSTS | {f"{HOST}:{PORT}".lower()}
+    valid_same_origin = (
+        sfs == "same-origin"
+        and host in allowed_hosts
+        and bool(expected_nonce)
+        and bool(nonce)
+        and hmac.compare_digest(nonce, expected_nonce)
+    )
+    if valid_same_origin:
+        return auth
+    return {"authenticated": bool(auth["authenticated"]), "token": None}
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+    def _send(
+        self,
+        code: int,
+        body: bytes,
+        ctype: str = "application/json",
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, code: int, obj: Any) -> None:
-        self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+    def _json(
+        self,
+        code: int,
+        obj: Any,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
 
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
@@ -4964,21 +5054,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._send(404, b"Not found", "text/plain")
             return
         if p == "/api/copilot-session":
-            tok = None
-            try:
-                af = Path.home() / ".aither" / "auth.json"
-                if af.is_file():
-                    ad = json.loads(af.read_text(encoding="utf-8"))
-                    prof = ad.get("active_profile") or "default"
-                    profs = ad.get("profiles") or {}
-                    entry = profs.get(prof) or (next(iter(profs.values()), {}) if isinstance(profs, dict) else {})
-                    if isinstance(entry, dict):
-                        tok = entry.get("access_token") or entry.get("token") or entry.get("id_token")
-            except Exception:
-                tok = None
-            self._json(200, {"token": tok})
+            resp = _copilot_session_response(self.headers, expected_nonce=_COPILOT_SESSION_NONCE)
+            self._json(200, resp)
             return
         if p == "/copilot" or p.startswith("/copilot/"):
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs == "cross-site":
+                self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                return
             import mimetypes
             rel = p[len("/copilot"):].lstrip("/") or "sidepanel.html"
             root = (Path.home() / ".local" / "share" / "awconnect-awnix").resolve()
@@ -4987,7 +5070,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 self._send(404, b"Not Found", "text/plain; charset=utf-8")
                 return
             ctype, _ = mimetypes.guess_type(str(target))
-            self._send(200, target.read_bytes(), ctype or "application/octet-stream")
+            extra = None
+            if rel in ("", "sidepanel.html", "index.html") or p in ("/copilot", "/copilot/"):
+                extra = {
+                    "Set-Cookie": f"awnix_copilot_nonce={_COPILOT_SESSION_NONCE}; SameSite=Strict; HttpOnly; Path=/"
+                }
+            self._send(200, target.read_bytes(), ctype or "application/octet-stream", extra_headers=extra)
             return
         if p == "/api/decisions":
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
