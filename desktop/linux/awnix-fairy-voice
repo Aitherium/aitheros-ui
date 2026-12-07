@@ -149,6 +149,7 @@ _SELF_MIC_BINARIES = {"pw-record", "arecord", "awnix-fairy-voice", "pipewire", "
 _DICTATE_LAST_ACTIVE_MONO: float = 0.0
 _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
+MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "http://100.64.0.2:8206/context")
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
 ACTIVE_SESSION_CTX_FILE = Path.home() / ".aither/active-session-context.json"
 
@@ -575,6 +576,24 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
                     lines.extend(relay_turns)
     except Exception:
         pass
+
+    # 2b. Live AitherMesh Antigravity mirror context (http://100.64.0.2:8206/context, <30ms!)
+    if not relay_turns and MIRROR_CONTEXT_URL:
+        try:
+            with urllib.request.urlopen(MIRROR_CONTEXT_URL, timeout=min(0.8, timeout)) as mr:
+                md = json.loads(mr.read().decode("utf-8", errors="replace"))
+            sessions = md.get("sessions") or []
+            if sessions:
+                s0 = next((s for s in sessions if "8b61ff51" in str(s.get("channel") or "")), sessions[0])
+                chan = str(s0.get("channel") or "")
+                for t in (s0.get("turns") or [])[-4:]:
+                    role = "User" if t.get("role") == "user" else "Assistant"
+                    relay_turns.append(f"{role}: {str(t.get('text') or '')[:140]}")
+                if relay_turns:
+                    lines.append(f"Latest mirrored session ({chan}):")
+                    lines.extend(relay_turns)
+        except Exception:
+            pass
 
     # 3. Live AitherRelay (#session-*) query via https://app.aitherium.com/api/relay
     if not relay_turns:
