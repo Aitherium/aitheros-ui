@@ -75,3 +75,18 @@ def test_left_rail_prefs_persistence_preserves_desktop_json():
 def test_no_hardcoded_wzns_paths_in_shell_mode():
     src = SHELL_MODE_BIN.read_text(encoding="utf-8")
     assert "/home/wzns/.local/bin/" not in src
+
+
+def test_single_instance_flock_blocks_duplicate(monkeypatch):
+    mod = _load_shell_mode()
+    with tempfile.TemporaryDirectory(prefix="awnix-flock-") as td:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", td)
+        fh1 = mod._acquire_single_instance_lock("awnix-shell-left")
+        assert fh1 is not None
+        fh2 = mod._acquire_single_instance_lock("awnix-shell-left")
+        assert fh2 is None
+        fh1.close()
+        fh3 = mod._acquire_single_instance_lock("awnix-shell-left")
+        assert fh3 is not None
+        fh3.close()
+
