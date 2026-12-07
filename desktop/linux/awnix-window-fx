@@ -35,14 +35,20 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 CONTROL_SOCK = RUNTIME_DIR / "awnix-window-fx.sock"
 
-MATERIALIZE_DURATION_S = 0.180
-DEMATERIALIZE_DURATION_S = 0.190
-MATERIALIZE_COUNT = 32
-DEMATERIALIZE_COUNT = 38
+MATERIALIZE_DURATION_S = 0.240
+DEMATERIALIZE_DURATION_S = 0.260
+MATERIALIZE_COUNT = 36
+DEMATERIALIZE_COUNT = 44
+MATERIALIZE_SMOKE_COUNT = 22
+DEMATERIALIZE_SMOKE_COUNT = 28
 
-CYAN_RGB = (0.0, 0.898, 1.0)       # #00E5FF
-ICE_WHITE_RGB = (0.886, 0.973, 1.0) # #E2F8FF
-VIOLET_RGB = (0.506, 0.549, 0.973)  # #818CF8
+CYAN_RGB = (0.0, 0.898, 1.0)            # #00E5FF
+ICE_WHITE_RGB = (0.886, 0.973, 1.0)     # #E2F8FF
+VIOLET_RGB = (0.506, 0.549, 0.973)      # #818CF8
+INDIGO_SMOKE_RGB = (0.043, 0.063, 0.141)   # #0B1024
+DARK_VIOLET_RGB = (0.231, 0.027, 0.392)    # #3B0764
+OBSIDIAN_VIOLET_RGB = (0.118, 0.106, 0.294) # #1E1B4B
+BAMF_PURPLE_RGB = (0.298, 0.114, 0.584)    # #4C1D95
 
 IGNORED_CLASSES = frozenset(
     {
@@ -174,6 +180,20 @@ class Particle:
     duration_s: float = MATERIALIZE_DURATION_S
 
 
+@dataclass(frozen=True)
+class SmokePuff:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    r0: float
+    r1: float
+    color_rgb: Tuple[float, float, float]
+    peak_alpha: float = 0.55
+    delay_s: float = 0.0
+    duration_s: float = MATERIALIZE_DURATION_S
+
+
 @dataclass
 class ParticleBurst:
     kind: str  # "in" (materialize) | "out" (dematerialize)
@@ -184,10 +204,11 @@ class ParticleBurst:
     start_t: float
     duration_s: float
     particles: List[Particle] = field(default_factory=list)
+    smoke_puffs: List[SmokePuff] = field(default_factory=list)
 
     @property
     def end_t(self) -> float:
-        return self.start_t + self.duration_s + 0.025
+        return self.start_t + self.duration_s + 0.030
 
 
 def _perimeter_point_and_outward_normal(
@@ -212,6 +233,29 @@ def _perimeter_point_and_outward_normal(
     return x, y + h - d, -1.0, 0.0
 
 
+def _surface_grid_points(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    count: int,
+    rng: random.Random,
+) -> List[Tuple[float, float]]:
+    """Distribute *count* jittered points across the full window rectangle."""
+    n = max(1, count)
+    aspect = max(0.25, min(4.0, w / max(1.0, h)))
+    cols = max(1, int(round(math.sqrt(n * aspect))))
+    rows = max(1, int(math.ceil(n / float(cols))))
+    pts: List[Tuple[float, float]] = []
+    for i in range(n):
+        col = i % cols
+        row = (i // cols) % rows
+        gx = x + ((col + rng.uniform(0.12, 0.88)) / float(cols)) * w
+        gy = y + ((row + rng.uniform(0.12, 0.88)) / float(rows)) * h
+        pts.append((gx, gy))
+    return pts
+
+
 def create_materialize_burst(
     x: float,
     y: float,
@@ -220,19 +264,59 @@ def create_materialize_burst(
     *,
     now_t: Optional[float] = None,
     count: int = MATERIALIZE_COUNT,
+    smoke_count: int = MATERIALIZE_SMOKE_COUNT,
     seed: Optional[int] = None,
 ) -> ParticleBurst:
-    """Spawn 32 cyan/ice-white micro-particles 24-48px outside border converging inward."""
+    """Spawn full-surface swirling obsidian smoke plumes + cyan/ice-white pixel sparks converging inward."""
     rng = random.Random(seed)
     t0 = time.monotonic() if now_t is None else float(now_t)
+    cx, cy = x + w * 0.5, y + h * 0.5
+    base_rad = max(28.0, min(115.0, math.hypot(w, h) * 0.14))
+
+    smoke_puffs: List[SmokePuff] = []
+    palette = (INDIGO_SMOKE_RGB, DARK_VIOLET_RGB, OBSIDIAN_VIOLET_RGB, CYAN_RGB)
+    for idx, (gx, gy) in enumerate(_surface_grid_points(x, y, w, h, smoke_count, rng)):
+        dx, dy = gx - cx, gy - cy
+        dist = max(1.0, math.hypot(dx, dy))
+        # Start slightly offset/swirled outward, coalesce inward into surface and clear
+        swirl = rng.uniform(18.0, 44.0)
+        sx = gx + (dx / dist) * swirl - (dy / dist) * (swirl * 0.35)
+        sy = gy + (dy / dist) * swirl + (dx / dist) * (swirl * 0.35)
+        color = CYAN_RGB if (idx % 5 == 0) else palette[idx % 3]
+        peak_a = 0.26 if color == CYAN_RGB else rng.uniform(0.46, 0.68)
+        r0 = base_rad * rng.uniform(0.95, 1.45)
+        smoke_puffs.append(
+            SmokePuff(
+                x0=sx,
+                y0=sy,
+                x1=gx,
+                y1=gy,
+                r0=r0,
+                r1=r0 * 0.48,
+                color_rgb=color,
+                peak_alpha=peak_a,
+                delay_s=rng.uniform(0.0, 0.025),
+                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.025),
+            )
+        )
+
     particles: List[Particle] = []
     for i in range(max(1, count)):
-        frac = (i + rng.uniform(-0.3, 0.3)) / float(max(1, count))
-        bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
-        dist = rng.uniform(24.0, 48.0)
-        tangent = rng.uniform(-10.0, 10.0)
-        sx = bx + nx * dist - ny * tangent
-        sy = by + ny * dist + nx * tangent
+        if i % 3 == 0:
+            # Surface interior pixel spark snapping into place
+            bx = x + rng.uniform(0.05, 0.95) * w
+            by = y + rng.uniform(0.05, 0.95) * h
+            ang = rng.uniform(0.0, math.tau)
+            dist = rng.uniform(24.0, 48.0)
+            sx = bx + math.cos(ang) * dist
+            sy = by + math.sin(ang) * dist
+        else:
+            frac = (i + rng.uniform(-0.3, 0.3)) / float(max(1, count))
+            bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+            dist = rng.uniform(24.0, 48.0)
+            tangent = rng.uniform(-10.0, 10.0)
+            sx = bx + nx * dist - ny * tangent
+            sy = by + ny * dist + nx * tangent
         color = CYAN_RGB if (i % 3 != 0) else ICE_WHITE_RGB
         particles.append(
             Particle(
@@ -242,8 +326,8 @@ def create_materialize_burst(
                 y1=by,
                 radius=rng.uniform(2.4, 4.6),
                 color_rgb=color,
-                delay_s=rng.uniform(0.0, 0.022),
-                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.022),
+                delay_s=rng.uniform(0.0, 0.028),
+                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.028),
             )
         )
     return ParticleBurst(
@@ -255,6 +339,7 @@ def create_materialize_burst(
         start_t=t0,
         duration_s=MATERIALIZE_DURATION_S,
         particles=particles,
+        smoke_puffs=smoke_puffs,
     )
 
 
@@ -266,19 +351,59 @@ def create_dematerialize_burst(
     *,
     now_t: Optional[float] = None,
     count: int = DEMATERIALIZE_COUNT,
+    smoke_count: int = DEMATERIALIZE_SMOKE_COUNT,
     seed: Optional[int] = None,
 ) -> ParticleBurst:
-    """Spawn 38 cyan/violet micro-particles along perimeter dispersing outward."""
+    """Nightcrawler BAMF! Full-surface expanding obsidian-violet smoke clouds + dissolving pixel embers."""
     rng = random.Random(seed)
     t0 = time.monotonic() if now_t is None else float(now_t)
+    cx, cy = x + w * 0.5, y + h * 0.5
+    base_rad = max(32.0, min(125.0, math.hypot(w, h) * 0.15))
+
+    smoke_puffs: List[SmokePuff] = []
+    bamf_palette = (OBSIDIAN_VIOLET_RGB, BAMF_PURPLE_RGB, DARK_VIOLET_RGB, CYAN_RGB)
+    for idx, (gx, gy) in enumerate(_surface_grid_points(x, y, w, h, smoke_count, rng)):
+        dx, dy = gx - cx, gy - cy
+        dist = max(1.0, math.hypot(dx, dy))
+        outward = rng.uniform(22.0, 58.0)
+        upward = rng.uniform(16.0, 44.0)
+        ex = gx + (dx / dist) * outward + rng.uniform(-12.0, 12.0)
+        ey = gy + (dy / dist) * outward - upward
+        color = CYAN_RGB if (idx % 6 == 0) else bamf_palette[idx % 3]
+        peak_a = 0.30 if color == CYAN_RGB else rng.uniform(0.55, 0.78)
+        r0 = base_rad * rng.uniform(0.65, 1.05)
+        smoke_puffs.append(
+            SmokePuff(
+                x0=gx,
+                y0=gy,
+                x1=ex,
+                y1=ey,
+                r0=r0,
+                r1=r0 * rng.uniform(1.55, 2.05),
+                color_rgb=color,
+                peak_alpha=peak_a,
+                delay_s=rng.uniform(0.0, 0.025),
+                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.025),
+            )
+        )
+
     particles: List[Particle] = []
     for i in range(max(1, count)):
-        frac = (i + rng.uniform(-0.35, 0.35)) / float(max(1, count))
-        bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
-        dist = rng.uniform(28.0, 62.0)
-        tangent = rng.uniform(-14.0, 14.0)
-        ex = bx + nx * dist - ny * tangent
-        ey = by + ny * dist + nx * tangent
+        if i % 3 == 0:
+            bx = x + rng.uniform(0.05, 0.95) * w
+            by = y + rng.uniform(0.05, 0.95) * h
+            dx, dy = bx - cx, by - cy
+            d = max(1.0, math.hypot(dx, dy))
+            dist = rng.uniform(32.0, 74.0)
+            ex = bx + (dx / d) * dist + rng.uniform(-14.0, 14.0)
+            ey = by + (dy / d) * dist - rng.uniform(14.0, 36.0)
+        else:
+            frac = (i + rng.uniform(-0.35, 0.35)) / float(max(1, count))
+            bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+            dist = rng.uniform(30.0, 68.0)
+            tangent = rng.uniform(-14.0, 14.0)
+            ex = bx + nx * dist - ny * tangent
+            ey = by + ny * dist + nx * tangent - rng.uniform(10.0, 26.0)
         color = CYAN_RGB if (i % 2 == 0) else VIOLET_RGB
         particles.append(
             Particle(
@@ -288,8 +413,8 @@ def create_dematerialize_burst(
                 y1=ey,
                 radius=rng.uniform(2.4, 4.6),
                 color_rgb=color,
-                delay_s=rng.uniform(0.0, 0.020),
-                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.020),
+                delay_s=rng.uniform(0.0, 0.025),
+                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.025),
             )
         )
     return ParticleBurst(
@@ -301,7 +426,27 @@ def create_dematerialize_burst(
         start_t=t0,
         duration_s=DEMATERIALIZE_DURATION_S,
         particles=particles,
+        smoke_puffs=smoke_puffs,
     )
+
+
+def sample_smoke_puff(puff: SmokePuff, elapsed_s: float, kind: str) -> Optional[Tuple[float, float, float, float]]:
+    """Return (x, y, radius, alpha) for a radial smoke puff at *elapsed_s*, or None."""
+    local = elapsed_s - puff.delay_s
+    if local < 0.0 or local > puff.duration_s:
+        return None
+    u = max(0.0, min(1.0, local / max(0.001, puff.duration_s)))
+    if kind == "in":
+        eased = 1.0 - (1.0 - u) ** 3
+        alpha = puff.peak_alpha * min(1.0, u * 4.5) * ((1.0 - u) ** 1.35)
+    else:
+        # BAMF puff blooms immediately then drifts and evaporates
+        eased = 1.0 - (1.0 - u) ** 2.2
+        alpha = puff.peak_alpha * min(1.0, u * 6.0) * ((1.0 - u) ** 1.25)
+    px = puff.x0 + (puff.x1 - puff.x0) * eased
+    py = puff.y0 + (puff.y1 - puff.y0) * eased
+    rad = puff.r0 + (puff.r1 - puff.r0) * eased
+    return px, py, max(4.0, rad), max(0.0, min(1.0, alpha))
 
 
 def sample_particle(p: Particle, elapsed_s: float, kind: str) -> Optional[Tuple[float, float, float, float]]:
@@ -524,6 +669,24 @@ def _run_daemon() -> int:
             elapsed = now - burst.start_t
             if elapsed < 0.0:
                 continue
+            # 1) Full-surface soft Nightcrawler BAMF radial smoke plumes
+            for puff in burst.smoke_puffs:
+                sp = sample_smoke_puff(puff, elapsed, burst.kind)
+                if sp is None:
+                    continue
+                px, py, rad, alpha = sp
+                if alpha <= 0.01:
+                    continue
+                r, g, b = puff.color_rgb
+                grad = cairo.RadialGradient(px, py, 0.0, px, py, rad)
+                grad.add_color_stop_rgba(0.0, r, g, b, alpha)
+                grad.add_color_stop_rgba(0.55, r, g, b, alpha * 0.45)
+                grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
+                cr.set_source(grad)
+                cr.arc(px, py, rad, 0.0, math.tau)
+                cr.fill()
+
+            # 2) Crisp materialize/dematerialize border hairline flash
             hl_a = hairline_alpha(burst, elapsed)
             if hl_a > 0.01:
                 r, g, b = CYAN_RGB if burst.kind == "in" else VIOLET_RGB
@@ -536,6 +699,7 @@ def _run_daemon() -> int:
                 cr.rectangle(burst.x + 1.0, burst.y + 1.0, max(1.0, burst.w - 2.0), max(1.0, burst.h - 2.0))
                 cr.stroke()
 
+            # 3) Square pixel sparks & embers with soft glow halo
             for p in burst.particles:
                 sampled = sample_particle(p, elapsed, burst.kind)
                 if sampled is None:
@@ -544,13 +708,11 @@ def _run_daemon() -> int:
                 if alpha <= 0.01:
                     continue
                 r, g, b = p.color_rgb
-                # Soft outer glow halo (2.2x radius at 0.28*alpha)
                 cr.set_source_rgba(r, g, b, alpha * 0.28)
                 cr.arc(px, py, rad * 2.2, 0.0, math.tau)
                 cr.fill()
-                # Crisp bright core particle
                 cr.set_source_rgba(r, g, b, alpha)
-                cr.arc(px, py, rad, 0.0, math.tau)
+                cr.rectangle(px - rad, py - rad, rad * 2.0, rad * 2.0)
                 cr.fill()
 
     def _apply_click_through(win: Any) -> None:

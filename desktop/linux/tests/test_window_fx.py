@@ -38,31 +38,46 @@ def test_materialize_particles_start_outside_and_converge_to_perimeter():
     x, y, w, h = 200.0, 120.0, 900.0, 600.0
     burst = fx.create_materialize_burst(x, y, w, h, now_t=0.0, seed=42)
     assert burst.kind == "in"
-    assert len(burst.particles) == 32
-    assert burst.duration_s == pytest.approx(0.180)
+    assert len(burst.particles) == 36
+    assert len(burst.smoke_puffs) == 22
+    assert burst.duration_s == pytest.approx(0.240)
 
+    # Smoke plumes cover the surface and clear toward 0 alpha
+    for puff in burst.smoke_puffs:
+        early = fx.sample_smoke_puff(puff, puff.delay_s + puff.duration_s * 0.2, "in")
+        late = fx.sample_smoke_puff(puff, puff.delay_s + puff.duration_s * 0.95, "in")
+        assert early is not None and late is not None
+        assert late[3] < early[3]
+
+    # Sparks converge toward target coordinates
     for p in burst.particles:
-        d0 = _dist_to_rect(p.x0, p.y0, x, y, w, h)
-        d1 = _dist_to_rect(p.x1, p.y1, x, y, w, h)
-        assert d0 >= 23.0, f"expected spawn 24-48px outside border, got {d0}"
-        assert d1 <= 1e-6, f"expected convergence onto border, got {d1}"
+        d0 = math.hypot(p.x0 - p.x1, p.y0 - p.y1)
+        assert d0 >= 23.0
         mid = fx.sample_particle(p, p.delay_s + p.duration_s * 0.5, "in")
         assert mid is not None
-        assert _dist_to_rect(mid[0], mid[1], x, y, w, h) < d0
+        assert math.hypot(mid[0] - p.x1, mid[1] - p.y1) < d0
 
 
 def test_dematerialize_particles_start_on_perimeter_and_disperse_outward():
     x, y, w, h = 150.0, 100.0, 800.0, 500.0
     burst = fx.create_dematerialize_burst(x, y, w, h, now_t=0.0, seed=7)
     assert burst.kind == "out"
-    assert len(burst.particles) == 38
-    assert burst.duration_s == pytest.approx(0.190)
+    assert len(burst.particles) == 44
+    assert len(burst.smoke_puffs) == 28
+    assert burst.duration_s == pytest.approx(0.260)
+
+    # BAMF smoke puffs expand and drift upward as they evaporate
+    for puff in burst.smoke_puffs:
+        assert puff.r1 > puff.r0
+        assert puff.y1 < puff.y0 + 60.0
+        early = fx.sample_smoke_puff(puff, puff.delay_s + puff.duration_s * 0.15, "out")
+        late = fx.sample_smoke_puff(puff, puff.delay_s + puff.duration_s * 0.9, "out")
+        assert early is not None and late is not None
+        assert late[2] > early[2]  # expands
+        assert late[3] < early[3]  # evaporates
 
     for p in burst.particles:
-        d0 = _dist_to_rect(p.x0, p.y0, x, y, w, h)
-        d1 = _dist_to_rect(p.x1, p.y1, x, y, w, h)
-        assert d0 <= 1e-6
-        assert d1 >= 27.0
+        assert math.hypot(p.x1 - p.x0, p.y1 - p.y0) >= 10.0
         early = fx.sample_particle(p, p.delay_s + p.duration_s * 0.1, "out")
         late = fx.sample_particle(p, p.delay_s + p.duration_s * 0.9, "out")
         assert early is not None and late is not None
@@ -116,8 +131,8 @@ def test_self_test_and_config_portability(capsys: pytest.CaptureFixture[str]):
     conf = CONF_PATH.read_text(encoding="utf-8")
     assert "bezier = materialize, 0.16, 1.0, 0.3, 1.0" in conf
     assert "bezier = dematerialize, 0.4, 0.0, 1.0, 1.0" in conf
-    assert "animation = windowsIn, 1, 1.8, materialize, popin 94%" in conf
-    assert "animation = windowsOut, 1, 1.5, dematerialize, popin 94%" in conf
+    assert "animation = windowsIn, 1, 1.8, materialize, popin 100%" in conf
+    assert "animation = windowsOut, 1, 1.5, dematerialize, popin 100%" in conf
 
     svc = SERVICE_PATH.read_text(encoding="utf-8")
     assert "/home/wzns" not in svc
