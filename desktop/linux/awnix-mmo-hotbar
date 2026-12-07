@@ -2641,14 +2641,6 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
         def _recall_last_docked() -> None:
             _refresh_clients()
-            entries = _get_dock_page(3)
-            for idx, ent in enumerate(entries):
-                if ent and ent.get("docked"):
-                    state["layer"] = 3
-                    _activate_slot(idx)
-                    _osd("⬆ Recalled from MMO Bar", ent["title"][:48])
-                    return
-            # Fallback if state["docked"] is empty (e.g. after hotbar restart): query live Hyprland clients
             try:
                 active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
             except Exception:
@@ -2660,18 +2652,27 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ]
             if not docked_clients:
                 return
-            top = docked_clients[0]
-            addr = str(top.get("address") or "")
+            # Prefer most recently minimized address from state["docked"], else top live docked client
+            by_addr = {str(c.get("address") or ""): c for c in docked_clients}
+            target = None
+            for d in state.get("docked") or []:
+                cand = by_addr.get(str(d.get("address") or ""))
+                if cand is not None:
+                    target = cand
+                    break
+            if target is None:
+                target = docked_clients[0]
+            addr = str(target.get("address") or "")
             if not addr:
                 return
             cmds = [f"dispatch movetoworkspacesilent {active_ws},address:{addr}"]
-            if top.get("floating"):
+            if target.get("floating"):
                 cmds.append(f"dispatch settiled address:{addr}")
             cmds.append(f"dispatch focuswindow address:{addr}")
             _hyprctl("--batch", ";".join(cmds))
             _close_special_hotbar_if_open()
+            state["docked"] = [d for d in (state.get("docked") or []) if d.get("address") != addr]
             _refresh_clients()
-            # Fire materialize FX at restored window's live geometry
             for c in _list_hypr_clients():
                 if str(c.get("address") or "") == addr:
                     at = c.get("at") or [0, 0]
@@ -2679,7 +2680,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     if len(at) >= 2 and len(sz) >= 2:
                         _fire_window_fx_hotbar(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "in")
                     break
-            _osd("⬆ Restored Window", str(top.get("title") or top.get("class") or "App")[:48])
+            _osd("⬆ Restored Window", str(target.get("title") or target.get("class") or "App")[:48])
 
         def _pin_active_to_slot(idx: int) -> None:
             meta = LEVEL_META[state["layer"] - 1]
