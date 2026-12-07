@@ -750,7 +750,28 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
             if cy >= 1095:
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} summon {cx}")
                 return
-            # 2) Fullscreen-Isolate: push other windows on this workspace to the next free desktop
+            # 2) If user recently 3F-Swiped Down to minimize (<= 12s) OR active workspace has 0 normal
+            #    user windows while an app is docked in special:hotbar/special:minimized -> restore it!
+            clients = _hypr_json(["clients"]) or []
+            has_docked = any(
+                str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
+                for c in clients
+                if isinstance(c, dict)
+            )
+            active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+            ws_user_windows = [
+                c
+                for c in clients
+                if isinstance(c, dict)
+                and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
+                and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
+            ]
+            recent_min = (time.monotonic() - float(getattr(on_swipe_complete, "_last_min_ts", 0.0))) <= 12.0
+            if has_docked and (recent_min or not ws_user_windows):
+                on_swipe_complete._last_min_ts = 0.0
+                hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
+                return
+            # 3) Fullscreen-Isolate: push other windows on this workspace to the next free desktop
             #    and make the focused app go FULL SCREEN (or toggle fullscreen off if already fullscreen!)
             aw = _hypr_json(["activewindow"]) or {}
             addr = str(aw.get("address") or "")
@@ -758,7 +779,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
             if addr and cls not in PINCH_IGNORED_CLASSES:
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
                 return
-            # 3) Only if workspace is completely empty -> recall docked apps from MMO Hotbar
+            # 4) Fallback if workspace is empty -> recall docked apps from MMO Hotbar
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
         elif d == "D":
             if STAGE_PID.exists():
@@ -775,7 +796,8 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 hypr_dispatch("fullscreen", "1")
                 _osd("⬇ Exit Full Screen")
             else:
-                # Send ONLY the currently focused window down (never wipe all other open windows!)
+                # Send ONLY the currently focused window down & remember timestamp so 3F Up restores it!
+                on_swipe_complete._last_min_ts = time.monotonic()
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
         elif d == "UR":
             _osd("⬆ Recall Docked Window")

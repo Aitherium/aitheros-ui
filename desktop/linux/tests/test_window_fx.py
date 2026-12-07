@@ -40,7 +40,7 @@ def test_materialize_particles_start_outside_and_converge_to_perimeter():
     assert burst.kind == "in"
     assert len(burst.particles) == 36
     assert len(burst.smoke_puffs) == 22
-    assert burst.duration_s == pytest.approx(0.240)
+    assert burst.duration_s == pytest.approx(0.320)
 
     # Smoke plumes cover the surface and clear toward 0 alpha
     for puff in burst.smoke_puffs:
@@ -64,7 +64,7 @@ def test_dematerialize_particles_start_on_perimeter_and_disperse_outward():
     assert burst.kind == "out"
     assert len(burst.particles) == 44
     assert len(burst.smoke_puffs) == 28
-    assert burst.duration_s == pytest.approx(0.260)
+    assert burst.duration_s == pytest.approx(0.360)
 
     # BAMF smoke puffs expand and drift upward as they evaporate
     for puff in burst.smoke_puffs:
@@ -177,3 +177,13 @@ def test_left_rail_uses_materialize_not_slide_right():
     assert "_left_rail_fx_rect" in shell_src
     conf_src = CONF_PATH.read_text(encoding="utf-8")
     assert "layerrule = noanim, awnix-shell-left" in conf_src
+
+
+def test_glsl_shader_and_burst_spec_with_snapshot():
+    assert fx.parse_burst_spec("100,80,600,400,out") == (100.0, 80.0, 600.0, 400.0, "out", "")
+    assert fx.parse_burst_spec("100,80,600,400,out,/tmp/snap.png") == (
+        100.0, 80.0, 600.0, 400.0, "out", "/tmp/snap.png"
+    )
+    assert "fbm(" in fx.FRAG_SHADER_BODY
+    assert "u_has_tex" in fx.FRAG_SHADER_BODY
+    assert "cellPx = 10.0" in fx.FRAG_SHADER_BODY

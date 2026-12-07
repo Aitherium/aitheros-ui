@@ -2517,6 +2517,41 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     return True
             return False
 
+        def _fire_window_fx_hotbar(x: float, y: float, w: float, h: float, kind: str, snap: bool = False) -> None:
+            if w < 16 or h < 16 or kind not in ("in", "out"):
+                return
+            rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            sock_path = rt / "awnix-window-fx.sock"
+            if not sock_path.exists():
+                return
+            snap_path = ""
+            if snap and kind == "out":
+                tmp_snap = f"/tmp/awnix-fx-snap-{os.getpid()}.png"
+                try:
+                    geom = f"{int(x)},{int(y)} {int(w)}x{int(h)}"
+                    res = subprocess.run(
+                        ["grim", "-g", geom, tmp_snap],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.35,
+                    )
+                    if res.returncode == 0 and Path(tmp_snap).is_file():
+                        snap_path = tmp_snap
+                except Exception:
+                    snap_path = ""
+            payload = f"{int(x)},{int(y)},{int(w)},{int(h)},{kind}"
+            if snap_path:
+                payload += f",{snap_path}"
+            try:
+                import socket as _sock
+                with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                    s.settimeout(0.15)
+                    s.connect(str(sock_path))
+                    s.sendall((payload + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
         def _send_active_to_dock() -> None:
             try:
                 aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
@@ -2530,6 +2565,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _close_special_hotbar_if_open()
                 return
             if ws_name != "special:hotbar":
+                at = aw.get("at") or [0, 0]
+                sz = aw.get("size") or [0, 0]
+                if len(at) >= 2 and len(sz) >= 2:
+                    _fire_window_fx_hotbar(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
                 _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
             _close_special_hotbar_if_open()
             state["docked"] = [d for d in state["docked"] if d["address"] != addr]
@@ -2609,6 +2648,38 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _activate_slot(idx)
                     _osd("⬆ Recalled from MMO Bar", ent["title"][:48])
                     return
+            # Fallback if state["docked"] is empty (e.g. after hotbar restart): query live Hyprland clients
+            try:
+                active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                active_ws = 1
+            docked_clients = [
+                c
+                for c in _list_hypr_clients()
+                if str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
+            ]
+            if not docked_clients:
+                return
+            top = docked_clients[0]
+            addr = str(top.get("address") or "")
+            if not addr:
+                return
+            cmds = [f"dispatch movetoworkspacesilent {active_ws},address:{addr}"]
+            if top.get("floating"):
+                cmds.append(f"dispatch settiled address:{addr}")
+            cmds.append(f"dispatch focuswindow address:{addr}")
+            _hyprctl("--batch", ";".join(cmds))
+            _close_special_hotbar_if_open()
+            _refresh_clients()
+            # Fire materialize FX at restored window's live geometry
+            for c in _list_hypr_clients():
+                if str(c.get("address") or "") == addr:
+                    at = c.get("at") or [0, 0]
+                    sz = c.get("size") or [0, 0]
+                    if len(at) >= 2 and len(sz) >= 2:
+                        _fire_window_fx_hotbar(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "in")
+                    break
+            _osd("⬆ Restored Window", str(top.get("title") or top.get("class") or "App")[:48])
 
         def _pin_active_to_slot(idx: int) -> None:
             meta = LEVEL_META[state["layer"] - 1]
