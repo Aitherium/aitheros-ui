@@ -1640,13 +1640,18 @@ def _run_streaming_bubble(
             avatar_surf = None
 
     css = f"""
-    window, .background {{ background: transparent; }}
+    window, .background {{
+      background-color: transparent;
+      background-image: none;
+    }}
     .fairy-bubble {{
-      background: linear-gradient(180deg, rgba(11, 15, 26, 0.97) 0%, rgba(7, 8, 11, 0.99) 100%);
+      background-color: #07080B;
+      background-image: none;
       border: 1.5px solid {accent};
-      border-radius: 16px;
+      border-radius: 12px;
       padding: 12px 15px;
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.82), 0 0 18px rgba({int(rgb[0]*255)}, {int(rgb[1]*255)}, {int(rgb[2]*255)}, 0.20);
+      margin: 10px 6px 14px 12px;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.72);
     }}
     .fb-hdr {{
       font-family: "JetBrains Mono", "Inter", sans-serif;
@@ -1659,8 +1664,8 @@ def _run_streaming_bubble(
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
       color: #CBD5E1;
-      background: rgba(30, 41, 59, 0.88);
-      border: 1px solid rgba(148, 163, 184, 0.28);
+      background-color: #131824;
+      border: 1px solid #2A344B;
       border-radius: 6px;
       padding: 2px 7px;
     }}
@@ -1670,9 +1675,9 @@ def _run_streaming_bubble(
       color: #94A3B8;
     }}
     .fb-ctx-box {{
-      background: rgba(15, 23, 42, 0.78);
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      border-radius: 10px;
+      background-color: #0C0E13;
+      border: 1px solid #222B3E;
+      border-radius: 8px;
       padding: 8px 10px;
     }}
     .fb-ctx-title {{
@@ -1696,8 +1701,8 @@ def _run_streaming_bubble(
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
       color: #ECFEFF;
-      background: rgba(0, 229, 255, 0.12);
-      border: 1px solid rgba(0, 229, 255, 0.35);
+      background-color: #0D2229;
+      border: 1px solid rgba(0, 229, 255, 0.45);
       border-radius: 8px;
       padding: 6px 9px;
     }}
@@ -1705,8 +1710,8 @@ def _run_streaming_bubble(
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
       color: #E2E8F0;
-      background: rgba(15, 23, 42, 0.85);
-      border: 1px solid rgba(148, 163, 184, 0.22);
+      background-color: #0C0E13;
+      border: 1px solid #222B3E;
       border-radius: 8px;
       padding: 6px 9px;
     }}
@@ -1715,8 +1720,8 @@ def _run_streaming_bubble(
       font-size: 10.5px;
       font-weight: 700;
       color: #CBD5E1;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(148, 163, 184, 0.25);
+      background-color: #131824;
+      border: 1px solid #2A344B;
       border-radius: 6px;
       padding: 2px 7px;
       min-height: 22px;
@@ -1725,25 +1730,25 @@ def _run_streaming_bubble(
     .fb-hbtn:hover {{
       color: {accent};
       border-color: {accent};
-      background: rgba(0, 229, 255, 0.12);
+      background-color: #0D2229;
     }}
     .fb-hbtn.pinned {{
       color: #07080B;
-      background: {accent};
+      background-color: {accent};
       border-color: {accent};
     }}
     .fb-hbtn.close:hover {{
       color: #FB7185;
       border-color: #FB7185;
-      background: rgba(251, 113, 133, 0.16);
+      background-color: #2A1219;
     }}
     .fb-opt {{
       font-family: "Inter", sans-serif;
       font-size: 12px;
       font-weight: 600;
       color: #E2E8F0;
-      background: rgba(30, 41, 59, 0.88);
-      border: 1px solid rgba(148, 163, 184, 0.32);
+      background-color: #131824;
+      border: 1px solid #334155;
       border-radius: 8px;
       padding: 5px 10px;
       min-height: 28px;
@@ -1751,17 +1756,17 @@ def _run_streaming_bubble(
     .fb-opt:hover {{
       border-color: {accent};
       color: #FFFFFF;
-      background: rgba(0, 229, 255, 0.16);
+      background-color: #0D2229;
     }}
     .fb-opt.rec {{
       border-color: {accent};
-      background: rgba(0, 229, 255, 0.16);
+      background-color: #0D2229;
       color: #ECFEFF;
     }}
     .fb-entry {{
-      background: #060911;
+      background-color: #0C0E13;
       color: #F8FAFC;
-      border: 1px solid rgba(148, 163, 184, 0.30);
+      border: 1px solid #2E3A54;
       border-radius: 8px;
       padding: 5px 9px;
       font-family: "Inter", sans-serif;
@@ -1776,17 +1781,30 @@ def _run_streaming_bubble(
       font-size: 12px;
       font-weight: 700;
       color: {accent};
-      background: rgba(0, 229, 255, 0.14);
+      background-color: #0D2229;
       border: 1px solid {accent};
       border-radius: 8px;
       padding: 5px 11px;
       min-height: 30px;
     }}
     .fb-send:hover {{
-      background: rgba(0, 229, 255, 0.28);
+      background-color: #133845;
       color: #FFFFFF;
     }}
     """.encode("utf-8")
+
+    # Detect whether Desk's live Aither spirit orb is already anchored at top-right.
+    # If so, anchor the bubble cleanly to its left (RIGHT: 86) with a crisp pointer arrow
+    # instead of drawing a duplicate 116x116 Cairo fairy on top of the live Desk fairy!
+    desk_spirit_present = False
+    try:
+        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        for _c in json.loads(out or "[]"):
+            if str(_c.get("class") or "").lower() == "desk" and "spirit" in str(_c.get("title") or "").lower():
+                desk_spirit_present = True
+                break
+    except Exception:
+        desk_spirit_present = False
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.fairybubble.p{os.getpid()}",
@@ -1802,25 +1820,25 @@ def _run_streaming_bubble(
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aither Fairy Action Card")
         win.set_decorated(False)
-        win.set_default_size(580, -1)
+        win.set_default_size(492 if desk_spirit_present else 596, -1)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-fairy-bubble")
             ls.set_layer(win, ls.Layer.OVERLAY)
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, 64)
-            ls.set_margin(win, ls.Edge.RIGHT, 14)
+            ls.set_margin(win, ls.Edge.TOP, 58)
+            ls.set_margin(win, ls.Edge.RIGHT, 86 if desk_spirit_present else 14)
             ls.set_exclusive_zone(win, 0)
             # ON_DEMAND: never steals focus on pop-up, but accepts typing when clicked!
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         revealer = Gtk.Revealer()
-        revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
-        revealer.set_transition_duration(220)
+        revealer.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
+        revealer.set_transition_duration(120)
         revealer.set_reveal_child(False)
 
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0 if desk_spirit_present else 6)
         row.set_valign(Gtk.Align.START)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -2183,18 +2201,33 @@ def _run_streaming_bubble(
         win.add_controller(key_ctrl)
 
         # Animated Spirit Fairy sprite right beside the speech bubble
+        # When Desk's live Aither spirit orb is already at top-right, draw only a crisp
+        # pointer tail pointing toward it (zero overlapping duplicate fairy!).
         fairy_area = Gtk.DrawingArea()
-        fairy_area.set_content_width(116)
-        fairy_area.set_content_height(116)
+        if desk_spirit_present:
+            fairy_area.set_content_width(14)
+            fairy_area.set_content_height(64)
+        else:
+            fairy_area.set_content_width(116)
+            fairy_area.set_content_height(116)
         fairy_area.set_valign(Gtk.Align.START)
         anim = {"phase": 0.0, "speaking": True}
 
         def _draw_fairy(_da, cr, w, h):
+            r, g, b = rgb
+            if desk_spirit_present:
+                cy = 34.0
+                cr.set_source_rgba(r, g, b, 0.95)
+                cr.move_to(0, cy - 7)
+                cr.line_to(11, cy)
+                cr.line_to(0, cy + 7)
+                cr.close_path()
+                cr.fill()
+                return
             ph = anim["phase"]
             cx = w * 0.52
             cy = h * 0.50 + math.sin(ph * 2.2) * 5.0
             flap = math.sin(ph * (13.0 if anim["speaking"] else 5.5)) * 0.28
-            r, g, b = rgb
 
             grad = cairo.RadialGradient(cx, cy, 8, cx, cy, 48)
             grad.add_color_stop_rgba(0.0, r, g, b, 0.52 if anim["speaking"] else 0.30)
