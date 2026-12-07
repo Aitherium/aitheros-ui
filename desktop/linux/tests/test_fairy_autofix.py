@@ -284,3 +284,67 @@ def test_synthesize_chatterbox_tries_mesh_before_10004():
     assert wav is not None and wav.startswith(b"RIFF")
     assert tried == [mod.CLONER_URL, "http://100.64.0.2:8768"]
 
+
+def test_start_of_utterance_wake_and_anti_eavesdrop_gates():
+    mod = _load_fairy_module()
+    # Mid-sentence "Aither" during dictation MUST be rejected
+    assert mod._is_cold_wake_utterance("We are making Aither OS so fucking good right now") is False
+    assert mod._is_cold_wake_utterance("system. That's what Aither computes.") is False
+    assert mod._is_cold_wake_utterance("Also Aither keeps eavesdropping on my voice") is False
+
+    # Start-of-utterance wake MUST be accepted
+    assert mod._is_cold_wake_utterance("Hey Aither, what is my battery?") is True
+    assert mod._is_cold_wake_utterance("Aither, open settings") is True
+    assert mod._is_cold_wake_utterance("uh hey aither check status") is True
+    assert mod._is_cold_wake_utterance("Hey fairy, read that card") is True
+
+    # Tiny garbled follow-ups rejected when no active card, accepted for real commands
+    assert mod._is_tiny_garbled_followup("also 8", has_active_card=False) is True
+    assert mod._is_tiny_garbled_followup("8", has_active_card=False) is True
+    assert mod._is_tiny_garbled_followup("uh", has_active_card=False) is True
+    assert mod._is_tiny_garbled_followup("stop", has_active_card=False) is False
+    assert mod._is_tiny_garbled_followup("yes", has_active_card=False) is False
+    assert mod._is_tiny_garbled_followup("also 8", has_active_card=True) is False
+
+
+def test_external_mic_yield_and_session_context_injection(tmp_path):
+    mod = _load_fairy_module()
+    sample_pactl = (
+        'Source Output #42\n'
+        '\tCorked: no\n'
+        '\tProperties:\n'
+        '\t\tapplication.name = "Chromium"\n'
+        '\t\tapplication.process.binary = "chromium-browser"\n'
+        '\t\tapplication.process.id = "999999"\n'
+    )
+    busy, app = mod._is_external_mic_busy(pactl_output=sample_pactl)
+    assert busy is True and app == "Chromium"
+
+    self_only_pactl = (
+        'Source Output #11\n'
+        '\tCorked: no\n'
+        '\tProperties:\n'
+        '\t\tapplication.name = "pw-record"\n'
+        '\t\tapplication.process.binary = "pw-record"\n'
+        '\t\tapplication.process.id = "12345"\n'
+    )
+    assert mod._is_external_mic_busy(pactl_output=self_only_pactl) == (False, "")
+
+    ctx_file = tmp_path / "active-session-context.json"
+    ctx_file.write_text(json.dumps({
+        "sessions": [{
+            "channel": "#session-8b61ff51",
+            "turns": [
+                {"role": "user", "text": "Fix the Aither sidebar push mode"},
+                {"role": "assistant", "text": "Sidebar push mode deployed on awnix0."},
+            ],
+        }]
+    }), encoding="utf-8")
+    with mock.patch.object(mod, "ACTIVE_SESSION_CTX_FILE", ctx_file), \
+         mock.patch.object(mod, "CONTEXTD_URL", "http://127.0.0.1:1/unreachable"):
+        snippet = mod._fetch_active_session_context(timeout=0.5)
+    assert "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]" in snippet
+    assert "#session-8b61ff51" in snippet
+    assert "Fix the Aither sidebar push mode" in snippet
+
+

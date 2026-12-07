@@ -131,6 +131,49 @@ ROOM_EAR_PORT = int(os.environ.get("AWNIX_ROOM_EAR_PORT", "47942"))
 ROOM_NODE_NAME = os.environ.get("AWNIX_NODE_NAME", "").strip() or socket.gethostname()
 
 _WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|hey\s+fairy)\b", re.IGNORECASE)
+_WAKE_START_RE = re.compile(
+    r"^\s*(?:(?:uh+|um+|oh+|so+|well+|please+)[\s,]+)*"
+    r"(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|hey\s+fairy)\b[\s,:\-?!]*",
+    re.IGNORECASE,
+)
+_NO_CONTEXT_REPLY_RE = re.compile(
+    r"(?i)\b(?:don'?t have enough context|not enough context|not sure what you|could not reach|timed out|need more context)\b"
+)
+_FOLLOWUP_KEEP_WORDS = {
+    "stop", "pause", "repeat", "read", "skip", "why", "how", "details", "continue", "more", "what", "explain", "fix",
+}
+_EXTERNAL_MIC_APPS = (
+    "chromium", "chrome", "electron", "antigravity", "obs", "zoom", "discord", "firefox", "awnix-dictate", "brave", "edge",
+)
+_SELF_MIC_BINARIES = {"pw-record", "arecord", "awnix-fairy-voice", "pipewire", "wireplumber"}
+_DICTATE_LAST_ACTIVE_MONO: float = 0.0
+_DICTATE_COOLDOWN_S: float = 4.0
+RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
+CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
+ACTIVE_SESSION_CTX_FILE = Path.home() / ".aither/active-session-context.json"
+
+
+def _is_cold_wake_utterance(txt: str) -> bool:
+    """Start-of-utterance wake gate — NEVER triggers on mid-sentence mentions of 'Aither'."""
+    return bool(_WAKE_START_RE.match((txt or "").strip()))
+
+
+def _is_tiny_garbled_followup(txt: str, has_active_card: bool = False) -> bool:
+    """Reject tiny garbled fragments like 'also 8', '8', 'uh' during follow-up windows."""
+    if has_active_card:
+        return False
+    s = (txt or "").strip()
+    if not s:
+        return True
+    if re.search(r"(?i)\b(?:thanks|thank you|bye|goodbye|never mind|nevermind|that'?s all|done|cancel)\b", s):
+        return False
+    words = re.findall(r"[A-Za-z0-9']+", s.lower())
+    if len(words) > 2:
+        return False
+    wset = set(words)
+    if wset & (YES_WORDS | NO_WORDS | _FOLLOWUP_KEEP_WORDS):
+        return False
+    return True
 
 
 def _resolve_agent_chat_url() -> str:
@@ -441,7 +484,9 @@ def _normalize_aither_brand(text: str) -> str:
 
 
 def _is_dictate_active() -> bool:
-    """Yield immediately whenever awnix-dictate is actively listening or transcribing."""
+    """Yield immediately whenever awnix-dictate is active OR within 4s post-dictation cooldown."""
+    global _DICTATE_LAST_ACTIVE_MONO
+    now_m = time.monotonic()
     try:
         st_p = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-dictate.state.json"
         if st_p.is_file():
@@ -449,10 +494,132 @@ def _is_dictate_active() -> bool:
             phase = str(d.get("phase") or "")
             ts = float(d.get("ts") or 0.0)
             if phase in ("listening", "transcribing") and (time.time() - ts) < 65.0:
+                _DICTATE_LAST_ACTIVE_MONO = now_m
                 return True
     except Exception:
         pass
+    if _DICTATE_LAST_ACTIVE_MONO > 0.0 and (now_m - _DICTATE_LAST_ACTIVE_MONO) < _DICTATE_COOLDOWN_S:
+        return True
     return False
+
+
+def _is_external_mic_busy(pactl_output: Optional[str] = None) -> Tuple[bool, str]:
+    """Return (True, app_name) when another app (Chromium/Antigravity/Electron/etc.) is capturing the mic."""
+    raw = pactl_output
+    if raw is None:
+        if not shutil.which("pactl"):
+            return (False, "")
+        try:
+            raw = subprocess.check_output(
+                ["pactl", "list", "source-outputs"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+            )
+        except Exception:
+            return (False, "")
+
+    my_pid = str(os.getpid())
+    blocks = re.split(r"(?m)^Source Output #\d+", raw or "")
+    for blk in blocks[1:]:
+        corked_m = re.search(r"Corked:\s*(\w+)", blk)
+        if corked_m and corked_m.group(1).lower() == "yes":
+            continue
+        pid_m = re.search(r'application\.process\.id\s*=\s*"([^"]+)"', blk)
+        bin_m = re.search(r'application\.process\.binary\s*=\s*"([^"]+)"', blk)
+        name_m = re.search(r'application\.name\s*=\s*"([^"]+)"', blk)
+        pid_s = pid_m.group(1).strip() if pid_m else ""
+        bin_s = (bin_m.group(1).strip() if bin_m else "").lower()
+        name_s = (name_m.group(1).strip() if name_m else "").lower()
+        if pid_s == my_pid:
+            continue
+        if bin_s in _SELF_MIC_BINARIES or any(x in name_s for x in ("pw-record", "arecord", "awnix-fairy-voice")):
+            continue
+        hay = f"{bin_s} {name_s}"
+        for ext in _EXTERNAL_MIC_APPS:
+            if ext in hay:
+                return (True, name_m.group(1).strip() if name_m else bin_s)
+    return (False, "")
+
+
+def _fetch_active_session_context(timeout: float = 1.2) -> str:
+    """Fetch compact live workspace (awnix-contextd) + mirrored Antigravity session context from Relay."""
+    lines: List[str] = []
+
+    # 1. Local awnix-contextd (:9447/context) -> active app + window title
+    try:
+        with urllib.request.urlopen(CONTEXTD_URL, timeout=min(0.45, timeout)) as r:
+            ctx = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(ctx, dict):
+            app = str(ctx.get("active_app") or "").strip()
+            title = str(ctx.get("active_title") or "").strip()
+            if app or title:
+                lines.append(f"Active window: {app} — {title[:120]}")
+    except Exception:
+        pass
+
+    # 2. Local rolling cache (~/.aither/active-session-context.json) if present and fresh (<30m)
+    relay_turns: List[str] = []
+    try:
+        if ACTIVE_SESSION_CTX_FILE.is_file() and (time.time() - ACTIVE_SESSION_CTX_FILE.stat().st_mtime) < 1800:
+            cd = json.loads(ACTIVE_SESSION_CTX_FILE.read_text(encoding="utf-8", errors="replace"))
+            sessions = cd.get("sessions") or []
+            if sessions:
+                s0 = sessions[0]
+                chan = str(s0.get("channel") or "")
+                for t in (s0.get("turns") or [])[-4:]:
+                    role = "User" if t.get("role") == "user" else "Assistant"
+                    relay_turns.append(f"{role}: {str(t.get('text') or '')[:140]}")
+                if relay_turns:
+                    lines.append(f"Latest session ({chan}):")
+                    lines.extend(relay_turns)
+    except Exception:
+        pass
+
+    # 3. Live AitherRelay (#session-*) query via https://app.aitherium.com/api/relay
+    if not relay_turns:
+        for tok in _read_cloud_tokens()[:1]:
+            hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": CLOUD_UA}
+            try:
+                req = urllib.request.Request(f"{RELAY_API_BASE}/v1/channels", headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    ch_data = json.loads(r.read().decode("utf-8", errors="replace"))
+                chans = [
+                    c for c in (ch_data.get("channels") or [])
+                    if isinstance(c, dict) and str(c.get("name") or "").startswith("#session-")
+                ]
+                if chans:
+                    chans.sort(
+                        key=lambda c: str(c.get("last_message_at") or c.get("updated_at") or c.get("created_at") or ""),
+                        reverse=True,
+                    )
+                    top_ch = chans[0]
+                    cname = str(top_ch["name"])
+                    seg = urllib.parse.quote(cname.lstrip("#"), safe="")
+                    mreq = urllib.request.Request(
+                        f"{RELAY_API_BASE}/v1/channels/{seg}/messages?limit=6",
+                        headers=hdrs,
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(mreq, timeout=timeout) as mr:
+                        mdata = json.loads(mr.read().decode("utf-8", errors="replace"))
+                    msgs = mdata.get("messages") or (mdata if isinstance(mdata, list) else [])
+                    for m in msgs[-4:]:
+                        if not isinstance(m, dict):
+                            continue
+                        nick = str(m.get("nick") or "session")
+                        body = str(m.get("content") or "").replace("⟦mirror⟧", "").strip()
+                        if body:
+                            relay_turns.append(f"{nick}: {body[:140]}")
+                    if relay_turns:
+                        lines.append(f"Latest mirrored session ({cname}):")
+                        lines.extend(relay_turns)
+            except Exception:
+                pass
+
+    if not lines:
+        return ""
+    return "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]\n" + "\n".join(lines)[:760]
 
 
 def _read_daemon_token() -> str:
@@ -506,6 +673,9 @@ def _ask_aither_agent(
             parts.append(f"Open desktop windows on {ROOM_NODE_NAME}: {win_summary}")
     if recalled:
         parts.append(f"Recalled memory: {recalled[:260]}")
+    session_ctx = _fetch_active_session_context(timeout=1.2)
+    if session_ctx:
+        parts.append(session_ctx)
     parts.append(user_text)
     msg = "\n".join(parts)
     chat_url = _resolve_agent_chat_url()
@@ -3947,6 +4117,7 @@ def main(argv: List[str]) -> int:
     convo_until = 0.0
     convo_mode = "free"  # "free" = natural back-and-forth Aither discussion; "card" = active Decision Card Q&A
     consec_ignores = 0
+    last_yielded_ext = [""]
     convo_history: Dict[str, List[Dict[str, str]]] = _load_convo_memory()
     _CONVO_END_RE = re.compile(
         r"\b(never\s*mind|that'?s\s+all|we'?re\s+done|i'?m\s+done|stop\s+talking|bye\s+aither|go\s+to\s+sleep|end\s+conversation)\b",
@@ -3976,9 +4147,12 @@ def main(argv: List[str]) -> int:
         }
         if agent_res and agent_res.get("reply"):
             reply = _normalize_aither_brand(clean_for_speech(agent_res["reply"], max_chars=480))
-            # Short ~12s follow-up window after Aither finishes speaking so ambient dictation is never eavesdropped
-            est_speak_s = min(20.0, max(2.5, len(reply) / 14.0))
-            convo_until = time.monotonic() + est_speak_s + FOLLOWUP_WINDOW_S
+            # Short ~12s follow-up window after Aither finishes speaking — do NOT extend on fallback/no-context replies
+            if _NO_CONTEXT_REPLY_RE.search(reply):
+                convo_until = 0.0
+            else:
+                est_speak_s = min(20.0, max(2.5, len(reply) / 14.0))
+                convo_until = time.monotonic() + est_speak_s + FOLLOWUP_WINDOW_S
             hist = convo_history.setdefault("_desktop", [])
             hist.append({"user": norm_txt, "assistant": reply})
             if len(hist) > 12:
@@ -3990,7 +4164,7 @@ def main(argv: List[str]) -> int:
             except queue.Full:
                 pass
         else:
-            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S
+            convo_until = 0.0
             fallback = "Sorry, that request timed out — say Aither and try again."
             _fairy_hud("speaking", "✦ Aither", fallback)
             try:
@@ -4035,21 +4209,32 @@ def main(argv: List[str]) -> int:
                     except queue.Full:
                         pass
 
-        if _is_mic_muted() or _is_dictate_active():
-            time.sleep(1.2)
+        ext_busy, ext_app = _is_external_mic_busy()
+        if _is_mic_muted() or _is_dictate_active() or ext_busy:
+            if ext_busy and last_yielded_ext[0] != ext_app:
+                print(f"[awnix-fairy-voice] yielded to external mic capture ({ext_app})", flush=True)
+                last_yielded_ext[0] = ext_app
+            time.sleep(1.0)
             continue
+        last_yielded_ext[0] = ""
 
         # Unified listen loop: biometrics ALWAYS runs (blocking TV/room speakers).
-        # Wake word required by default (AWNIX_FAIRY_REQUIRE_WAKEWORD=1) with short ~12s follow-up window
-        # so ambient room speech or Antigravity dictation is never eavesdropped.
+        # Start-of-utterance wake word required for cold wake so mid-sentence dictation never triggers Aither.
         in_window = time.monotonic() < convo_until
         txt = _listen_one_utterance(max_wait_s=8.0 if not cards else 10.0, active_convo=in_window)
-        if not txt or _is_dictate_active():
+        ext_busy_post, ext_app_post = _is_external_mic_busy()
+        if not txt or _is_dictate_active() or ext_busy_post:
+            if ext_busy_post and last_yielded_ext[0] != ext_app_post:
+                print(f"[awnix-fairy-voice] yielded to external mic capture ({ext_app_post})", flush=True)
+                last_yielded_ext[0] = ext_app_post
             continue
         txt = _normalize_aither_brand(txt)
-        is_wake = bool(_WAKE_RE.search(txt))
+        is_wake = _is_cold_wake_utterance(txt)
         is_direct_cmd = bool(_DIRECT_DICTATE_RE.match(txt))
         if REQUIRE_WAKEWORD and not is_wake and not is_direct_cmd and not in_window:
+            continue
+        if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
+            print(f"[awnix-fairy-voice] ignored tiny garbled follow-up: {txt!r}", flush=True)
             continue
         if is_wake or is_direct_cmd:
             _play_wake_chime_and_hud()
