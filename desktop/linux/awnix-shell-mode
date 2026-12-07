@@ -3993,6 +3993,16 @@ def main(argv: List[str]) -> int:
         return _run_user_hub_popup()
     if cmd.startswith("--pulldown="):
         return _run_topbar_pulldown(cmd.split("=", 1)[1])
+    if cmd == "power":
+        pwr_bin = Path.home() / ".local/bin/awnix-power"
+        if pwr_bin.is_file():
+            subprocess.Popen(
+                [str(pwr_bin), "settings"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return 0
     if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""

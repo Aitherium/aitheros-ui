@@ -1,0 +1,151 @@
+"""Unit tests for awnix-power config, logind/sleep/swayidle renderers, Magic Packet & hibernate readiness."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+POWER_BIN = LINUX_DIR / "awnix-power"
+IDLE_SVC = LINUX_DIR / "awnix-idle.service"
+LOGIND_CONF = LINUX_DIR / "60-awnix-power.conf"
+SLEEP_CONF = LINUX_DIR / "60-awnix-sleep.conf"
+WOL_LINK = LINUX_DIR / "50-awnix-wol.link"
+
+
+def _load_power_module():
+    loader = importlib.machinery.SourceFileLoader("awnix_power_mod", str(POWER_BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def test_config_load_save_roundtrip():
+    mod = _load_power_module()
+    with tempfile.TemporaryDirectory(prefix="awnix-pwr-") as td:
+        p = Path(td) / "power.json"
+        cfg = mod.load_config(p)
+        assert cfg["power_button"] == "menu"
+        assert cfg["lid_battery"] == "suspend"
+        assert cfg["lid_ac"] == "lock"
+        assert cfg["ac_timers"]["sleep_s"] == 0
+        assert cfg["battery_timers"]["sleep_s"] == 900
+        assert len(cfg["fleet_wol_hosts"]) >= 3
+
+        cfg["power_button"] = "suspend-then-hibernate"
+        cfg["ac_timers"]["lock_s"] = 1200
+        cfg["wol_wifi"] = True
+        mod.save_config(cfg, p)
+
+        reloaded = mod.load_config(p)
+        assert reloaded["power_button"] == "suspend-then-hibernate"
+        assert reloaded["ac_timers"]["lock_s"] == 1200
+        assert reloaded["wol_wifi"] is True
+
+
+def test_logind_sleep_and_wol_renderers():
+    mod = _load_power_module()
+    cfg = mod.load_config(Path("/nonexistent/power.json"))
+    logind = mod.render_logind_conf(cfg)
+    assert "HandlePowerKey=ignore" in logind
+    assert "HandlePowerKeyLongPress=poweroff" in logind
+    assert "HandleLidSwitch=suspend" in logind
+    assert "HandleLidSwitchExternalPower=lock" in logind
+    assert "IdleAction=ignore" in logind
+
+    sleep_c = mod.render_sleep_conf(cfg)
+    assert "[Sleep]" in sleep_c
+    assert "HibernateDelaySec=60min" in sleep_c
+
+    assert "WakeOnLanPolicy=magic" in mod.render_wol_link(cfg)
+    cfg["wol_wired"] = False
+    assert "WakeOnLanPolicy=off" in mod.render_wol_link(cfg)
+
+
+def test_swayidle_argv_ac_vs_battery():
+    mod = _load_power_module()
+    cfg = mod.load_config(Path("/nonexistent/power.json"))
+
+    ac_argv = mod.build_swayidle_argv(cfg, on_ac=True)
+    assert ac_argv[:2] == ["swayidle", "-w"]
+    assert "300" in ac_argv  # dim_s
+    assert "600" in ac_argv  # lock_s
+    assert "900" in ac_argv  # dpms_s
+    assert "systemctl suspend" not in ac_argv  # sleep_s == 0 on AC
+    assert "before-sleep" in ac_argv
+    assert any("swaylock" in a and "07080b" in a for a in ac_argv)
+
+    batt_argv = mod.build_swayidle_argv(cfg, on_ac=False)
+    assert "120" in batt_argv  # dim_s
+    assert "300" in batt_argv  # lock_s
+    assert "420" in batt_argv  # dpms_s
+    assert "900" in batt_argv  # sleep_s
+    assert "systemctl suspend" in batt_argv
+    assert "before-sleep" in batt_argv
+
+
+def test_magic_packet_102_bytes_and_fleet_resolution():
+    mod = _load_power_module()
+    pkt = mod.build_magic_packet("a0-ad-9f-87-32-e9")
+    assert len(pkt) == 102
+    assert pkt[:6] == b"\xff" * 6
+    expected_mac = bytes.fromhex("A0AD9F8732E9")
+    assert pkt[6:] == expected_mac * 16
+
+    cfg = mod.load_config(Path("/nonexistent/power.json"))
+    name, mac, bcast = mod.resolve_wol_target("awnix0", cfg)
+    assert name == "awnix0"
+    assert mac == "9C:BF:0D:02:47:DD"
+    assert bcast == "192.168.1.255"
+
+    with pytest.raises(ValueError):
+        mod.build_magic_packet("not-a-mac")
+
+
+def test_hibernate_readiness_and_dry_run():
+    mod = _load_power_module()
+    zram_only = "Filename\t\t\tType\t\tSize\tUsed\tPriority\n/dev/zram0                      partition\t8388604\t0\t100\n"
+    r1 = mod.check_hibernate_readiness(zram_only, "BOOT_IMAGE=/vmlinuz quiet rhgb")
+    assert r1["ready"] is False
+    assert r1["has_disk_swap"] is False
+    assert r1["has_resume_karg"] is False
+    assert "Needs swapfile" in r1["badge"]
+
+    disk_swap = zram_only + "/var/swap/swapfile              file\t\t16777212\t0\t-2\n"
+    r2 = mod.check_hibernate_readiness(
+        disk_swap,
+        "BOOT_IMAGE=/vmlinuz resume=UUID=abcd-1234 resume_offset=98765 quiet",
+    )
+    assert r2["ready"] is True
+    assert r2["has_disk_swap"] is True
+    assert r2["has_resume_karg"] is True
+    assert r2["badge"] == "Ready"
+
+    dry = mod.arm_hibernate(size_gb=16, dry_run=True)
+    assert dry["ok"] is True
+    assert dry["dry_run"] is True
+    assert any("mkswapfile --size 16g" in c for c in dry["commands"])
+    assert any("rpm-ostree kargs" in c for c in dry["commands"])
+
+
+def test_self_test_and_portable_dropins():
+    mod = _load_power_module()
+    assert mod._self_test() == 0
+
+    svc = IDLE_SVC.read_text(encoding="utf-8")
+    assert "%h/.local/bin/awnix-power idle-daemon" in svc
+    assert "/home/wzns" not in svc
+    assert "WantedBy=default.target" in svc
+
+    assert "HandlePowerKey=ignore" in LOGIND_CONF.read_text(encoding="utf-8")
+    assert "HibernateDelaySec=60min" in SLEEP_CONF.read_text(encoding="utf-8")
+    assert "WakeOnLanPolicy=magic" in WOL_LINK.read_text(encoding="utf-8")
