@@ -46,6 +46,7 @@ OPENAW_BASE = os.environ.get("OPENAW_API_URL", "https://www.openaw.org").rstrip(
 FUSION_API_BASE = os.environ.get("AITHER_FUSION_BASE", "https://127.0.0.1:8150").rstrip("/")
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_BASE", "https://127.0.0.1:8088").rstrip("/")
 VEIL_API_BASE = os.environ.get("AITHER_VEIL_URL", "https://127.0.0.1:3000").rstrip("/")
+AITHER_APP_URL = os.environ.get("AITHER_APP_URL", "https://app.aitherium.com").rstrip("/")
 STRATA_API_BASE = os.environ.get("AITHER_STRATA_URL", "https://127.0.0.1:8084").rstrip("/")
 
 
@@ -1470,6 +1471,48 @@ def _openaw_token() -> str:
         except Exception:
             pass
     return ""
+
+
+def _app_proxy(method: str, api_path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 20.0) -> Tuple[int, Any]:
+    """Proxy authenticated Publish, Blog CMS, and LyraWiki calls to app.aitherium.com using ~/.aither/auth.json."""
+    tok = _openaw_token()
+    if not tok:
+        return 401, {
+            "ok": False,
+            "auth_required": True,
+            "error": "Not signed in. Run `adk login` on this machine to sync with Publish, Blog CMS & LyraWiki.",
+        }
+    base = (os.environ.get("AITHER_APP_URL") or AITHER_APP_URL).rstrip("/")
+    url = f"{base}{api_path}"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {tok}",
+        "User-Agent": "awnix-aitherone/2.1",
+    }
+    data_bytes = None
+    if payload is not None and method.upper() in ("POST", "PUT", "PATCH"):
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    ctx = _SSL_UNVERIFIED if url.startswith("https://127.0.0.1") or url.startswith("https://localhost") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw) if raw.strip() else {"ok": True}
+            except Exception:
+                return resp.status, {"ok": True, "raw": raw[:2000]}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"ok": False, "error": raw[:400] or f"HTTP {exc.code}"}
+        if exc.code in (401, 403) and isinstance(body, dict):
+            body.setdefault("auth_required", exc.code == 401)
+        return exc.code, body
+    except Exception as exc:
+        return 503, {"ok": False, "offline": True, "error": f"Platform API unreachable ({base}): {exc}"}
 
 
 def _local_agent_token() -> str:
@@ -3903,6 +3946,11 @@ UNIFIED_HTML = r"""<!doctype html>
       <button type="button" class="nav-btn" data-tab="chat"><span>Aither Chat</span><span class="nav-k">:10001</span></button>
     </div>
     <div>
+      <div class="nav-group-label">Publishing &amp; Knowledge</div>
+      <button type="button" class="nav-btn" data-tab="publish"><span>Publish &amp; Queue</span><span class="nav-k">CMS</span></button>
+      <button type="button" class="nav-btn" data-tab="lyrawiki"><span>LyraWiki</span><span class="nav-k">Wiki</span></button>
+    </div>
+    <div>
       <div class="nav-group-label">Local-First Office</div>
       <button type="button" class="nav-btn" data-tab="docs"><span>Docs</span><span class="nav-k">.docx</span></button>
       <button type="button" class="nav-btn" data-tab="sheets"><span>Sheets</span><span class="nav-k">.xlsx</span></button>
@@ -4237,6 +4285,139 @@ UNIFIED_HTML = r"""<!doctype html>
       <div class="grid grid-2" id="tables-list"></div>
     </section>
 
+    <!-- PUBLISH & SCHEDULE TAB (Native Scheduled Social Queue + Blog CMS + Lyra/Vera/Hera) -->
+    <section id="view-publish" class="view" data-surface="publish">
+      <div class="hdr">
+        <div>
+          <h1>Publish &amp; Scheduled Content</h1>
+          <div class="hdr-sub">Live Hera social queue (LinkedIn, X, Discord) + Blog CMS schedule · Lyra / Vera / Hera on local :10001/chat</div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn btn-primary" id="btn-pub-toggle-new">+ Schedule Post</button>
+          <button type="button" class="btn" id="btn-pub-tick">Run Hera Tick</button>
+          <button type="button" class="btn btn-ghost" id="btn-pub-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="grid grid-4" style="margin-bottom:14px">
+        <div class="card"><div class="kpi-label">Scheduled Social</div><div class="kpi-val" id="pub-kpi-social">—</div></div>
+        <div class="card"><div class="kpi-label">Scheduled Blogs</div><div class="kpi-val" id="pub-kpi-blogs">—</div></div>
+        <div class="card"><div class="kpi-label">Paused / Drafted</div><div class="kpi-val" id="pub-kpi-paused">—</div></div>
+        <div class="card"><div class="kpi-label">Failed Slots</div><div class="kpi-val" id="pub-kpi-failed">—</div></div>
+      </div>
+
+      <div class="card" id="pub-composer" style="display:none;margin-bottom:14px;border-color:var(--accent)">
+        <div class="row-between" style="margin-bottom:8px">
+          <h2>Schedule New Social Post</h2>
+          <button type="button" class="btn btn-ghost" id="btn-pub-close-new">Close</button>
+        </div>
+        <div class="grid grid-2" style="margin-bottom:8px">
+          <input id="inp-pub-title" type="text" placeholder="Title / label (e.g. AitherZeal 35B update)">
+          <input id="inp-pub-url" type="text" placeholder="Reference URL (optional, https://...)">
+        </div>
+        <textarea id="inp-pub-text" rows="4" placeholder="Post copy (for X threads, separate parts with a line containing ---)" style="margin-bottom:8px"></textarea>
+        <div class="row-between" style="flex-wrap:wrap;gap:8px">
+          <div class="row" style="flex-wrap:wrap">
+            <label class="pill" style="cursor:pointer"><input type="checkbox" id="chk-pub-li" checked> LinkedIn</label>
+            <label class="pill" style="cursor:pointer"><input type="checkbox" id="chk-pub-x" checked> X</label>
+            <label class="pill" style="cursor:pointer"><input type="checkbox" id="chk-pub-dc" checked> Discord</label>
+            <input id="inp-pub-dt" type="datetime-local">
+            <select id="sel-pub-status">
+              <option value="scheduled">Scheduled</option>
+              <option value="drafted">Draft</option>
+            </select>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-pub-submit">Save &amp; Schedule</button>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom:12px;flex-wrap:wrap">
+        <select id="sel-pub-state">
+          <option value="upcoming">Upcoming &amp; Active</option>
+          <option value="scheduled">Scheduled Only</option>
+          <option value="drafts">Drafts &amp; Paused</option>
+          <option value="failed">Failed Only</option>
+          <option value="posted">Posted / Published</option>
+          <option value="all">Everything</option>
+        </select>
+        <select id="sel-pub-ch">
+          <option value="all">All Channels</option>
+          <option value="linkedin">LinkedIn</option>
+          <option value="x">X</option>
+          <option value="discord">Discord</option>
+          <option value="blog">Blog CMS</option>
+        </select>
+        <input id="inp-pub-search" type="text" placeholder="Filter posts..." style="flex:1;min-width:180px">
+      </div>
+
+      <div id="pub-auth-banner" class="card" style="display:none;margin-bottom:12px;border-color:#F0B44C"></div>
+      <div id="pub-social-list" style="display:grid;gap:12px;margin-bottom:16px"></div>
+
+      <div class="card">
+        <div class="row-between" style="margin-bottom:10px">
+          <h2>Blog CMS Schedule</h2>
+          <span class="muted mono" id="pub-blog-count" style="font-size:11px">—</span>
+        </div>
+        <div id="pub-blog-list" style="display:grid;gap:8px"></div>
+      </div>
+    </section>
+
+    <!-- LYRAWIKI TAB (Native Compounding Knowledge Base) -->
+    <section id="view-lyrawiki" class="view" data-surface="lyrawiki">
+      <div class="hdr">
+        <div>
+          <h1>LyraWiki — Compounding Knowledge Base</h1>
+          <div class="hdr-sub">Live LyraWiki (:8270 via Aitherium) · Query, curate, lint, and promote straight into local Docs or Social Queue</div>
+        </div>
+        <div class="row">
+          <select id="sel-wiki-proj"></select>
+          <button type="button" class="btn btn-primary" id="btn-wiki-toggle-new">+ New Page</button>
+          <button type="button" class="btn" id="btn-wiki-lint">Lint</button>
+          <button type="button" class="btn btn-ghost" id="btn-wiki-refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div class="row">
+          <input id="inp-wiki-ask" type="text" placeholder="Ask LyraWiki a grounded question..." style="flex:1">
+          <button type="button" class="btn btn-primary" id="btn-wiki-ask">Ask LyraWiki</button>
+        </div>
+        <pre class="out" id="out-wiki-ask" style="display:none"></pre>
+      </div>
+
+      <div class="card" id="wiki-create-box" style="display:none;margin-bottom:12px;border-color:var(--accent)">
+        <div class="row-between" style="margin-bottom:8px">
+          <h2>New LyraWiki Page</h2>
+          <button type="button" class="btn btn-ghost" id="btn-wiki-close-new">Close</button>
+        </div>
+        <div class="grid grid-2" style="margin-bottom:8px">
+          <input id="inp-wiki-title" type="text" placeholder="Page title">
+          <input id="inp-wiki-tags" type="text" placeholder="Tags (comma-separated)">
+        </div>
+        <textarea id="inp-wiki-body" rows="5" placeholder="Markdown content..." style="margin-bottom:8px"></textarea>
+        <button type="button" class="btn btn-primary" id="btn-wiki-create">Save Wiki Page</button>
+      </div>
+
+      <div class="split">
+        <div class="card">
+          <div class="row" style="margin-bottom:8px">
+            <input id="inp-wiki-search" type="text" placeholder="Search wiki pages (Enter)..." style="flex:1">
+          </div>
+          <div id="wiki-pages-list" style="max-height:520px;overflow-y:auto"></div>
+        </div>
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <h2 id="wiki-page-title">Select a page</h2>
+            <div class="row" id="wiki-page-actions" style="display:none">
+              <button type="button" class="btn btn-ok" id="btn-wiki-to-doc">Draft in Docs</button>
+              <button type="button" class="btn btn-primary" id="btn-wiki-to-social">Schedule Social</button>
+            </div>
+          </div>
+          <pre class="out" id="wiki-page-body" style="max-height:460px">Select any LyraWiki page on the left to inspect or promote it into AitherOne Docs or the Scheduled Social Queue.</pre>
+        </div>
+      </div>
+    </section>
+
     <!-- BLOGS & OPENAW TAB -->
     <section id="view-blogs" class="view" data-surface="blogs">
       <div class="hdr"><div><h1>Blogs &amp; OpenAW Sync</h1><div class="hdr-sub">Non-destructive bidirectional sync with openAW.org s/aitherium (zero local edit loss)</div></div></div>
@@ -4275,7 +4456,7 @@ UNIFIED_HTML = r"""<!doctype html>
   }
 
   function showTab(tab) {
-    const map = { openaw: "blogs", notebooks: "notes" };
+    const map = { openaw: "blogs", notebooks: "notes", writer: "docs", calendar: "publish", schedule: "publish", wiki: "lyrawiki" };
     const norm = map[tab] || tab;
     const view = $("view-" + norm);
     if (!view) return;
@@ -4288,6 +4469,8 @@ UNIFIED_HTML = r"""<!doctype html>
     if (norm === "canvas") { loadCanvas(); loadFiles(state.cwd); }
     if (norm === "strata") loadStrata();
     if (norm === "company-room") loadRelay();
+    if (norm === "publish") loadPublish();
+    if (norm === "lyrawiki") loadLyraWikiProjects();
     if (norm === "docs") loadDocs();
     if (norm === "sheets") loadSheets();
     if (norm === "slides") loadSlides();
@@ -4848,6 +5031,348 @@ UNIFIED_HTML = r"""<!doctype html>
   $("btn-blogs-sync-push").addEventListener("click", () => runSyncEndpoint("/api/one/sync/push", "Push Local"));
   $("btn-blogs-sync").addEventListener("click", () => runSyncEndpoint("/api/one/sync/openaw", "Pull Cloud"));
 
+  // ── Native Publish & Scheduled Content (Social Queue + Blog CMS + Lyra/Vera/Hera)
+  const pubState = { items: [], blogs: [], wikiProj: "", wikiPage: null };
+
+  function isoToLocal(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  function localToIso(val) {
+    if (!val) return "";
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  }
+  function defaultNextHr() {
+    const d = new Date();
+    d.setMinutes(0, 0, 0);
+    d.setHours(d.getHours() + 1);
+    return isoToLocal(d.toISOString());
+  }
+  function fmtLocal(iso) {
+    if (!iso) return "Unscheduled";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+  function askCrewInChat(spirit, prompt) {
+    $("sel-chat-spirit").value = spirit;
+    showTab("chat");
+    $("inp-chat-msg").value = prompt;
+    $("btn-chat-send").click();
+  }
+
+  async function loadPublish() {
+    const banner = $("pub-auth-banner");
+    banner.style.display = "none";
+    if (!$("inp-pub-dt").value) $("inp-pub-dt").value = defaultNextHr();
+    const [sRes, bRes] = await Promise.all([
+      api("/api/publish/social").catch((e) => ({ ok: false, error: String(e) })),
+      api("/api/publish/blogs").catch((e) => ({ ok: false, error: String(e) })),
+    ]);
+    if (sRes && (sRes.auth_required || sRes.offline || sRes.ok === false)) {
+      banner.style.display = "block";
+      banner.innerHTML = `<strong>Publish Sync:</strong> ${esc(sRes.error || "Unable to reach app.aitherium.com")}`;
+    }
+    pubState.items = sRes && sRes.items && typeof sRes.items === "object" ? Object.values(sRes.items) : [];
+    pubState.blogs = Array.isArray(bRes) ? bRes : (bRes && Array.isArray(bRes.posts) ? bRes.posts : []);
+    renderPublish();
+  }
+
+  function renderPublish() {
+    let scSoc = 0, paSoc = 0, faSoc = 0;
+    for (const it of pubState.items) {
+      for (const ch of ["linkedin", "x", "discord"]) {
+        const s = (it.channels || {})[ch];
+        if (!s) continue;
+        if (s.status === "scheduled") scSoc++;
+        else if (s.status === "paused" || s.status === "drafted") paSoc++;
+        else if (s.status === "failed") faSoc++;
+      }
+    }
+    const scBlog = pubState.blogs.filter((b) => b.status === "scheduled").length;
+    $("pub-kpi-social").textContent = String(scSoc);
+    $("pub-kpi-blogs").textContent = String(scBlog);
+    $("pub-kpi-paused").textContent = String(paSoc);
+    $("pub-kpi-failed").textContent = String(faSoc);
+
+    const sf = $("sel-pub-state").value;
+    const cf = $("sel-pub-ch").value;
+    const q = ($("inp-pub-search").value || "").trim().toLowerCase();
+
+    const socialEl = $("pub-social-list");
+    if (cf === "blog") {
+      socialEl.innerHTML = "";
+    } else {
+      const chList = cf === "all" ? ["linkedin", "x", "discord"] : [cf];
+      const shown = pubState.items.filter((it) => {
+        const slots = chList.map((c) => (it.channels || {})[c]).filter(Boolean);
+        if (!slots.length) return false;
+        if (q) {
+          const hay = (it.title + " " + it.id + " " + slots.map((s) => s.text || (s.parts || []).join(" ")).join(" ")).toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (sf === "all") return true;
+        if (sf === "upcoming") return slots.some((s) => ["scheduled", "paused", "drafted", "failed"].includes(s.status));
+        if (sf === "scheduled") return slots.some((s) => s.status === "scheduled");
+        if (sf === "drafts") return slots.some((s) => s.status === "paused" || s.status === "drafted");
+        if (sf === "failed") return slots.some((s) => s.status === "failed");
+        if (sf === "posted") return slots.some((s) => s.status === "posted");
+        return true;
+      });
+      socialEl.innerHTML = shown.map((it) => {
+        const slotsHtml = chList.filter((c) => (it.channels || {})[c]).map((ch) => {
+          const s = it.channels[ch];
+          const txt = s.text || (Array.isArray(s.parts) ? s.parts.join("\n---\n") : "");
+          const posted = s.status === "posted" || s.status === "publishing";
+          const dtVal = isoToLocal(s.scheduled_for) || defaultNextHr();
+          return `<div class="list-item" style="margin-top:8px;padding:10px;background:var(--bg)">
+            <div class="row-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
+              <div class="row" style="gap:6px">
+                <span class="pill">${esc(ch.toUpperCase())}</span>
+                <span class="pill ${s.status === "scheduled" ? "pill-ok" : ""}">${esc(s.status)}</span>
+                <span class="mono muted" style="font-size:11px">${esc(posted ? ("Posted " + fmtLocal(s.posted_at)) : fmtLocal(s.scheduled_for))}</span>
+              </div>
+              ${posted ? "" : `<div class="row" style="gap:4px;flex-wrap:wrap">
+                <button type="button" class="btn btn-ghost btn-slot-crew" data-spirit="lyra" data-id="${esc(it.id)}" data-ch="${ch}">Lyra</button>
+                <button type="button" class="btn btn-ghost btn-slot-crew" data-spirit="vera" data-id="${esc(it.id)}" data-ch="${ch}">Vera</button>
+                <button type="button" class="btn btn-ghost btn-slot-crew" data-spirit="hera" data-id="${esc(it.id)}" data-ch="${ch}">Hera</button>
+                <button type="button" class="btn btn-ghost btn-slot-state" data-id="${esc(it.id)}" data-ch="${ch}" data-st="${s.status === "scheduled" ? "paused" : "scheduled"}">${s.status === "scheduled" ? "Pause" : "Resume"}</button>
+                <button type="button" class="btn btn-ok btn-slot-pub" data-id="${esc(it.id)}" data-ch="${ch}">Publish Now</button>
+              </div>`}
+            </div>
+            ${s.error ? `<div class="mono" style="color:#F87171;font-size:11px;margin-bottom:6px">Error: ${esc(s.error)}</div>` : ""}
+            <textarea class="slot-txt" data-id="${esc(it.id)}" data-ch="${ch}" rows="${posted ? 2 : 3}" ${posted ? "readonly" : ""} style="margin-bottom:6px">${esc(txt)}</textarea>
+            ${posted ? "" : `<div class="row-between" style="flex-wrap:wrap;gap:6px">
+              <div class="row" style="gap:6px">
+                <input type="datetime-local" class="slot-dt" data-id="${esc(it.id)}" data-ch="${ch}" value="${esc(dtVal)}">
+                <select class="slot-st" data-id="${esc(it.id)}" data-ch="${ch}">
+                  <option value="scheduled" ${s.status === "scheduled" ? "selected" : ""}>Scheduled</option>
+                  <option value="paused" ${s.status === "paused" ? "selected" : ""}>Paused</option>
+                  <option value="drafted" ${s.status === "drafted" ? "selected" : ""}>Drafted</option>
+                  <option value="skipped" ${s.status === "skipped" ? "selected" : ""}>Skipped</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-primary btn-slot-save" data-id="${esc(it.id)}" data-ch="${ch}">Save Slot</button>
+            </div>`}
+          </div>`;
+        }).join("");
+        return `<div class="card">
+          <div class="row-between">
+            <div><strong>${esc(it.title)}</strong> <span class="mono muted" style="font-size:11px">${esc(it.id)}</span></div>
+            <button type="button" class="btn btn-ghost btn-item-del" data-id="${esc(it.id)}" style="color:#F87171">Delete Item</button>
+          </div>
+          ${slotsHtml}
+        </div>`;
+      }).join("") || '<div class="card muted">No social items match this filter.</div>';
+
+      socialEl.querySelectorAll(".btn-slot-save").forEach((b) => b.addEventListener("click", async () => {
+        const id = b.dataset.id, ch = b.dataset.ch;
+        const txt = socialEl.querySelector(`.slot-txt[data-id="${id}"][data-ch="${ch}"]`).value;
+        const dt = socialEl.querySelector(`.slot-dt[data-id="${id}"][data-ch="${ch}"]`).value;
+        const st = socialEl.querySelector(`.slot-st[data-id="${id}"][data-ch="${ch}"]`).value;
+        const payload = { channel: ch, text: txt, status: st };
+        if (dt) payload.scheduled_for = localToIso(dt);
+        const r = await api(`/api/publish/social/${encodeURIComponent(id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        toast(r.ok ? `Saved ${ch} schedule.` : (r.error || "Save failed"));
+        if (r.ok) loadPublish();
+      }));
+      socialEl.querySelectorAll(".btn-slot-state").forEach((b) => b.addEventListener("click", async () => {
+        const r = await api(`/api/publish/social/${encodeURIComponent(b.dataset.id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel: b.dataset.ch, status: b.dataset.st }) });
+        toast(r.ok ? `${b.dataset.ch} → ${b.dataset.st}` : (r.error || "Update failed"));
+        if (r.ok) loadPublish();
+      }));
+      socialEl.querySelectorAll(".btn-slot-pub").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm(`Publish ${b.dataset.ch.toUpperCase()} live right now?`)) return;
+        const r = await api(`/api/publish/social/${encodeURIComponent(b.dataset.id)}/publish`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel: b.dataset.ch }) });
+        toast(r.ok ? `Published ${b.dataset.ch}!` : (r.error || "Publish failed"));
+        loadPublish();
+      }));
+      socialEl.querySelectorAll(".btn-item-del").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm(`Delete ${b.dataset.id}?`)) return;
+        const r = await api(`/api/publish/social/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+        toast(r.deleted || r.ok ? `Deleted ${b.dataset.id}` : (r.error || "Delete failed"));
+        loadPublish();
+      }));
+      socialEl.querySelectorAll(".btn-slot-crew").forEach((b) => b.addEventListener("click", () => {
+        const id = b.dataset.id, ch = b.dataset.ch, sp = b.dataset.spirit;
+        const txt = socialEl.querySelector(`.slot-txt[data-id="${id}"][data-ch="${ch}"]`).value;
+        const action = sp === "lyra" ? "Fact-check against LyraWiki" : sp === "vera" ? "Tighten and polish copy" : "Write 3 stronger hooks & cadence";
+        askCrewInChat(sp, `${action} for this scheduled ${ch.toUpperCase()} post (${id}):\n\n${txt}`);
+      }));
+    }
+
+    const blogEl = $("pub-blog-list");
+    const blogsShown = (cf !== "all" && cf !== "blog") ? [] : pubState.blogs.filter((b) => {
+      if (q && !(b.title + " " + b.slug).toLowerCase().includes(q)) return false;
+      if (sf === "all") return true;
+      if (sf === "upcoming" || sf === "scheduled") return b.status === "scheduled";
+      if (sf === "drafts") return b.status === "draft";
+      if (sf === "posted") return b.status === "published";
+      return false;
+    }).slice(0, 40);
+    $("pub-blog-count").textContent = `${blogsShown.length} shown · ${pubState.blogs.length} total`;
+    blogEl.innerHTML = blogsShown.map((b) => `
+      <div class="list-item" style="padding:10px;background:var(--bg)">
+        <div class="row-between" style="flex-wrap:wrap;gap:6px">
+          <div><strong>${esc(b.title || b.slug)}</strong> <span class="pill">${esc(b.status)}</span> <span class="mono muted" style="font-size:11px">${esc(b.publishedAt ? fmtLocal(b.publishedAt) : b.date)}</span></div>
+          <div class="row" style="gap:6px">
+            <select class="blog-st" data-slug="${esc(b.slug)}">
+              <option value="scheduled" ${b.status === "scheduled" ? "selected" : ""}>Scheduled</option>
+              <option value="draft" ${b.status === "draft" ? "selected" : ""}>Draft</option>
+              <option value="published" ${b.status === "published" ? "selected" : ""}>Published</option>
+            </select>
+            <input type="datetime-local" class="blog-dt" data-slug="${esc(b.slug)}" value="${esc(isoToLocal(b.publishedAt) || defaultNextHr())}">
+            <button type="button" class="btn btn-primary btn-blog-save" data-slug="${esc(b.slug)}">Save</button>
+            ${b.status !== "published" ? `<button type="button" class="btn btn-ok btn-blog-pub" data-slug="${esc(b.slug)}">Publish</button>` : ""}
+          </div>
+        </div>
+      </div>
+    `).join("") || '<div class="muted">No blog posts match this filter. Switch filter to "Drafts &amp; Paused" or "Everything" to schedule drafts.</div>';
+    blogEl.querySelectorAll(".btn-blog-save").forEach((b) => b.addEventListener("click", async () => {
+      const slug = b.dataset.slug;
+      const st = blogEl.querySelector(`.blog-st[data-slug="${slug}"]`).value;
+      const dt = blogEl.querySelector(`.blog-dt[data-slug="${slug}"]`).value;
+      const r = await api("/api/publish/blogs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug, status: st, publishedAt: localToIso(dt) || "" }) });
+      toast(r.ok ? `Updated blog "${slug}" → ${st}` : (r.error || "Update failed"));
+      if (r.ok) loadPublish();
+    }));
+    blogEl.querySelectorAll(".btn-blog-pub").forEach((b) => b.addEventListener("click", async () => {
+      const slug = b.dataset.slug;
+      if (!confirm(`Publish blog "${slug}" and notify Hera?`)) return;
+      const r = await api("/api/publish/blogs/publish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug, broadcastViaHera: true }) });
+      toast(r.ok ? `Published "${slug}"!` : (r.error || "Publish failed"));
+      if (r.ok) loadPublish();
+    }));
+  }
+
+  $("btn-pub-toggle-new").addEventListener("click", () => {
+    const c = $("pub-composer");
+    c.style.display = c.style.display === "none" ? "block" : "none";
+    if (!$("inp-pub-dt").value) $("inp-pub-dt").value = defaultNextHr();
+  });
+  $("btn-pub-close-new").addEventListener("click", () => { $("pub-composer").style.display = "none"; });
+  $("btn-pub-refresh").addEventListener("click", loadPublish);
+  $("sel-pub-state").addEventListener("change", renderPublish);
+  $("sel-pub-ch").addEventListener("change", renderPublish);
+  $("inp-pub-search").addEventListener("input", renderPublish);
+  $("btn-pub-tick").addEventListener("click", async () => {
+    const r = await api("/api/publish/social/tick", { method: "POST" });
+    toast(r.error ? r.error : `Hera tick complete (${(r.published || []).length} published).`);
+    loadPublish();
+  });
+  $("btn-pub-submit").addEventListener("click", async () => {
+    const chs = [];
+    if ($("chk-pub-li").checked) chs.push("linkedin");
+    if ($("chk-pub-x").checked) chs.push("x");
+    if ($("chk-pub-dc").checked) chs.push("discord");
+    const title = $("inp-pub-title").value.trim();
+    const text = $("inp-pub-text").value.trim();
+    if (!title || !text || !chs.length) { toast("Title, copy, and at least one channel required."); return; }
+    const r = await api("/api/publish/social", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, text, url: $("inp-pub-url").value.trim(), channels: chs, scheduled_for: localToIso($("inp-pub-dt").value), status: $("sel-pub-status").value })
+    });
+    if (r.ok) {
+      $("inp-pub-title").value = ""; $("inp-pub-text").value = ""; $("inp-pub-url").value = "";
+      $("pub-composer").style.display = "none";
+      toast("Scheduled post saved.");
+      loadPublish();
+    } else toast(r.error || "Schedule failed");
+  });
+
+  // ── Native LyraWiki Tab
+  async function loadLyraWikiProjects() {
+    const r = await api("/api/lyrawiki/projects").catch(() => ({ projects: ["default"] }));
+    const projs = Array.isArray(r.projects) && r.projects.length ? r.projects : ["default"];
+    const sel = $("sel-wiki-proj");
+    sel.innerHTML = projs.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    if (!pubState.wikiProj || !projs.includes(pubState.wikiProj)) {
+      pubState.wikiProj = projs.includes("tnt_aitherium/ontology") ? "tnt_aitherium/ontology" : projs[0];
+    }
+    sel.value = pubState.wikiProj;
+    loadLyraWikiPages();
+  }
+  async function loadLyraWikiPages() {
+    const proj = $("sel-wiki-proj").value || "default";
+    pubState.wikiProj = proj;
+    const q = ($("inp-wiki-search").value || "").trim();
+    const url = q
+      ? `/api/lyrawiki/search?project=${encodeURIComponent(proj)}&q=${encodeURIComponent(q)}`
+      : `/api/lyrawiki/pages?project=${encodeURIComponent(proj)}`;
+    const r = await api(url).catch(() => ({ pages: [] }));
+    const list = r.pages || r.results || [];
+    $("wiki-pages-list").innerHTML = list.map((p) => `
+      <div class="list-item wiki-row" data-slug="${esc(p.slug)}" style="cursor:pointer">
+        <strong>${esc(p.title || p.slug)}</strong>
+        <div class="mono muted" style="font-size:11px">${esc(p.slug)} ${p.category ? "· " + esc(p.category) : ""}</div>
+      </div>
+    `).join("") || `<div class="muted">No pages in ${esc(proj)}.</div>`;
+    $("wiki-pages-list").querySelectorAll(".wiki-row").forEach((el) => el.addEventListener("click", async () => {
+      const slug = el.dataset.slug;
+      const d = await api(`/api/lyrawiki/page/${encodeURIComponent(slug)}?project=${encodeURIComponent(proj)}`);
+      pubState.wikiPage = { slug, title: d.title || slug, content: d.content || d.body || JSON.stringify(d, null, 2) };
+      $("wiki-page-title").textContent = pubState.wikiPage.title;
+      $("wiki-page-body").textContent = pubState.wikiPage.content;
+      $("wiki-page-actions").style.display = "flex";
+    }));
+  }
+  $("sel-wiki-proj").addEventListener("change", loadLyraWikiPages);
+  $("btn-wiki-refresh").addEventListener("click", loadLyraWikiPages);
+  $("inp-wiki-search").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLyraWikiPages(); });
+  $("btn-wiki-toggle-new").addEventListener("click", () => {
+    const b = $("wiki-create-box"); b.style.display = b.style.display === "none" ? "block" : "none";
+  });
+  $("btn-wiki-close-new").addEventListener("click", () => { $("wiki-create-box").style.display = "none"; });
+  $("btn-wiki-create").addEventListener("click", async () => {
+    const title = $("inp-wiki-title").value.trim(), content = $("inp-wiki-body").value.trim();
+    if (!title || !content) return;
+    const tags = $("inp-wiki-tags").value.split(",").map((t) => t.trim()).filter(Boolean);
+    const r = await api("/api/lyrawiki/page", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_type: "concept", title, content, project: pubState.wikiProj || "default", tags })
+    });
+    if (!r.error) {
+      $("inp-wiki-title").value = ""; $("inp-wiki-body").value = ""; $("inp-wiki-tags").value = "";
+      $("wiki-create-box").style.display = "none";
+      toast("Saved to LyraWiki.");
+      loadLyraWikiPages();
+    } else toast(r.error);
+  });
+  $("btn-wiki-ask").addEventListener("click", async () => {
+    const q = $("inp-wiki-ask").value.trim();
+    if (!q) return;
+    const out = $("out-wiki-ask"); out.style.display = "block"; out.textContent = "Querying LyraWiki...";
+    const r = await api("/api/lyrawiki/query", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: q, project: pubState.wikiProj || "default" }) });
+    out.textContent = r.answer || r.response || r.error || JSON.stringify(r, null, 2);
+  });
+  $("btn-wiki-lint").addEventListener("click", async () => {
+    const r = await api("/api/lyrawiki/lint", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: pubState.wikiProj || "default" }) });
+    toast(r.error ? r.error : `LyraWiki lint done (${(r.issues || []).length} issues).`);
+  });
+  $("btn-wiki-to-doc").addEventListener("click", async () => {
+    if (!pubState.wikiPage) return;
+    const r = await api("/api/one/docs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title: pubState.wikiPage.title, content_md: pubState.wikiPage.content })
+    });
+    if (r.ok) { toast("Drafted in local AitherOne Docs!"); showTab("docs"); }
+  });
+  $("btn-wiki-to-social").addEventListener("click", () => {
+    if (!pubState.wikiPage) return;
+    $("inp-pub-title").value = pubState.wikiPage.title;
+    $("inp-pub-text").value = pubState.wikiPage.content.slice(0, 1200);
+    $("pub-composer").style.display = "block";
+    showTab("publish");
+  });
+
+  window.addEventListener("hashchange", () => {
+    const h = (location.hash || "").replace(/^#/, "");
+    if (h) showTab(h);
+  });
+
   // Initial route: load workspaces, honor ?open=<file> or #hash, default to Brain
   loadWorkspaces();
   refreshSyncBadge();
@@ -5166,6 +5691,49 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/relay/messages":
             ch = (qs.get("channel") or ["#company-room"])[0]
             self._json(relay_list_messages(ch))
+            return
+
+        # ── Native Publish / Blog CMS / LyraWiki proxies (via ~/.aither/auth.json) ──
+        if p == "/api/publish/social":
+            st_code, data = _app_proxy("GET", "/api/social/share/items")
+            self._json(data, st_code)
+            return
+
+        if p == "/api/publish/blogs":
+            st_code, data = _app_proxy("GET", "/api/blog?drafts=true")
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/projects":
+            st_code, data = _app_proxy("GET", "/api/aitherbrain/projects")
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/stats":
+            wp = (qs.get("project") or ["default"])[0]
+            st_code, data = _app_proxy("GET", f"/api/aitherbrain/stats?project={urllib.parse.quote(wp)}")
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/pages":
+            wp = (qs.get("project") or ["default"])[0]
+            st_code, data = _app_proxy("GET", f"/api/aitherbrain/wiki/pages?project={urllib.parse.quote(wp)}")
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/search":
+            wp = (qs.get("project") or ["default"])[0]
+            wq = (qs.get("q") or [""])[0]
+            st_code, data = _app_proxy("GET", f"/api/aitherbrain/wiki/search?project={urllib.parse.quote(wp)}&q={urllib.parse.quote(wq)}")
+            self._json(data, st_code)
+            return
+
+        m_wp = re.match(r"^/api/lyrawiki/page/([^/]+)$", p)
+        if m_wp:
+            wslug = m_wp.group(1)
+            wp = (qs.get("project") or ["default"])[0]
+            st_code, data = _app_proxy("GET", f"/api/aitherbrain/wiki/page/{wslug}?project={urllib.parse.quote(wp)}")
+            self._json(data, st_code)
             return
 
         with _DB_LOCK:
@@ -5655,6 +6223,47 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             self._json(res, 201 if res.get("ok") else 400)
             return
 
+        if p == "/api/publish/social":
+            st_code, data = _app_proxy("POST", "/api/social/share/items", body)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/publish/social/tick":
+            st_code, data = _app_proxy("POST", "/api/social/share/tick", body)
+            self._json(data, st_code)
+            return
+
+        m_pub_now = re.match(r"^/api/publish/social/([^/]+)/publish$", p)
+        if m_pub_now:
+            st_code, data = _app_proxy("POST", f"/api/social/share/items/{m_pub_now.group(1)}/publish", body)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/publish/blogs":
+            st_code, data = _app_proxy("POST", "/api/blog", body)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/publish/blogs/publish":
+            st_code, data = _app_proxy("POST", "/api/blog/publish", body)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/page":
+            st_code, data = _app_proxy("POST", "/api/aitherbrain/wiki/page", body)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/query":
+            st_code, data = _app_proxy("POST", "/api/aitherbrain/query", body, timeout=45.0)
+            self._json(data, st_code)
+            return
+
+        if p == "/api/lyrawiki/lint":
+            st_code, data = _app_proxy("POST", "/api/aitherbrain/lint", body, timeout=30.0)
+            self._json(data, st_code)
+            return
+
         with _DB_LOCK:
             c = db()
             if p == "/api/one/notebooks":
@@ -5880,6 +6489,12 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         ts = now_iso()
         actor = os.environ.get("USER") or "local"
 
+        m_pub_put = re.match(r"^/api/publish/social/([^/]+)$", p)
+        if m_pub_put:
+            st_code, data = _app_proxy("PUT", f"/api/social/share/items/{m_pub_put.group(1)}", body)
+            self._json(data, st_code)
+            return
+
         with _DB_LOCK:
             c = db()
             m_doc = re.match(r"^/api/one/docs/([^/]+)$", p)
@@ -5976,6 +6591,18 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         p = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        m_pub_del = re.match(r"^/api/publish/social/([^/]+)$", p)
+        if m_pub_del:
+            st_code, data = _app_proxy("DELETE", f"/api/social/share/items/{m_pub_del.group(1)}")
+            self._json(data, st_code)
+            return
+        m_wp_del = re.match(r"^/api/lyrawiki/page/([^/]+)$", p)
+        if m_wp_del:
+            wp = (qs.get("project") or ["default"])[0]
+            st_code, data = _app_proxy("DELETE", f"/api/aitherbrain/wiki/page/{m_wp_del.group(1)}?project={urllib.parse.quote(wp)}")
+            self._json(data, st_code)
+            return
         with _DB_LOCK:
             c = db()
             m_sh = re.match(r"^/api/one/sheets/([^/]+)$", p)
