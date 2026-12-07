@@ -1170,10 +1170,11 @@ def _run_idle_daemon() -> int:
         child_dead = proc_ref[0] is None or proc_ref[0].poll() is not None
         if sig != last_sig or child_dead:
             _stop_child()
-            if shutil.which("swayidle"):
-                print(f"[awnix-idle] starting swayidle on_ac={on_ac} argv={argv}", flush=True)
-                proc_ref[0] = subprocess.Popen(argv)
-            last_sig = sig
+            _ensure_wayland_hypr_env()
+            if shutil.which("swayidle") and os.environ.get("WAYLAND_DISPLAY"):
+                print(f"[awnix-idle] starting swayidle on_ac={on_ac} WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY')} argv={argv}", flush=True)
+                proc_ref[0] = subprocess.Popen(argv, env=os.environ.copy())
+                last_sig = sig
         for _ in range(20):
             if stop_flag[0]:
                 break
