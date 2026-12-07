@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AitherOne — Free Sovereign Office Suite (Docs, Sheets, Slides &amp; CMS) · Aitherium × openAW</title>
+  <meta name="description" content="AitherOne on openAW — free sovereign Microsoft Office replacement through Aitherium. Docs (.docx Word), Sheets (.xlsx Excel with 30+ live formulas & charts), Slides (.pptx PowerPoint + Presenter Mode), Notebooks, Databases, and Dual-Blog Studio with Lyra, Vera, and Hera.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/one.css?v=20261207c">
+  <link rel="stylesheet" href="/openaw-themes.css?v=20261207a">
+  <script defer src="/constellation-bar.js?v=20261203h"></script>
+  <script defer src="/openaw-themes.js?v=20261207a"></script>
+</head>
+<body>
+  <header class="one-topbar">
+    <div class="one-brand">
+      <a href="/" class="one-home-link">← openAW</a>
+      <span class="one-sep">/</span>
+      <span class="one-title">AitherOne</span>
+      <span class="one-badge">Office Suite · Free</span>
+      <div class="one-cross-links one-desk-only">
+        <a href="/blogs" class="one-cross one-cross-accent">Blog Studio</a>
+        <a href="/grants" class="one-cross">GrantDesk</a>
+        <a href="/grants#law" class="one-cross">Global Law</a>
+        <a href="/#app=taxdesk" class="one-cross">TaxDesk</a>
+        <a href="https://app.aitherium.com/workspace/one" target="_blank" rel="noopener" class="one-cross">AitherOS Veil ↗</a>
+      </div>
+      <details class="one-apps-menu">
+        <summary class="one-cross" aria-label="Aitherium Apps">Apps ▾</summary>
+        <div class="one-apps-pop" role="menu">
+          <a href="/blogs">Dual-Blog Studio</a>
+          <a href="/grants">GrantDesk</a>
+          <a href="/grants#law">Global Law</a>
+          <a href="/grants#ontology">Auto Ontology</a>
+          <a href="/#app=taxdesk">TaxDesk</a>
+          <a href="https://app.aitherium.com/workspace/one" target="_blank" rel="noopener">AitherOS Veil ↗</a>
+          <a href="/">openAW Home</a>
+        </div>
+      </details>
+    </div>
+    <nav class="one-nav" role="tablist" aria-label="AitherOne office suite">
+      <button class="one-tab active" role="tab" aria-selected="true" data-tab="notebooks" type="button">Docs &amp; Notes</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="sheets" type="button">Sheets</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="slides" type="button">Slides</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="databases" type="button">Tables</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="proposals" type="button">Agent Proposals</button>
+      <button class="one-tab" role="tab" aria-selected="false" data-tab="graph" type="button">Suite &amp; CMS</button>
+    </nav>
+  </header>
+
+  <main class="one-shell">
+    <section class="one-top-strip" aria-label="AitherOne workspace stats">
+      <div class="one-stat one-stat-ws-keep">
+        <span class="one-stat-label">Org / Workspace</span>
+        <div class="one-ws-row">
+          <select id="sel-project" aria-label="Workspace">
+            <option value="aitherium">s/aitherium (Aitherium Org)</option>
+            <option value="openaw">s/openaw (Hub)</option>
+            <option value="wesyn">s/wesyn (Wesyn)</option>
+            <option value="occupysaas">s/occupysaas (OccupySaaS)</option>
+          </select>
+        </div>
+      </div>
+      <details class="one-info-wrap">
+        <summary class="one-info-sum"><span>Office Suite · Free · .docx / .xlsx / .pptx</span><span>Stats ▾</span></summary>
+        <div class="one-status-bar">
+          <div class="one-stat">
+            <span class="one-stat-label">Office Suite (vs. ArtCraft Creative)</span>
+            <strong class="one-ok">Free · Native .docx / .xlsx / .pptx</strong>
+          </div>
+          <div class="one-stat">
+            <span class="one-stat-label">Workspace Assets</span>
+            <strong id="st-counts">Loading…</strong>
+          </div>
+          <div class="one-stat">
+            <span class="one-stat-label">Connected Spirits</span>
+            <strong>Lyra · Vera · Hera · Vesta</strong>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <div id="one-toast" class="one-toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- Tab 1: Docs (Word) & Notebooks (OneNote) -->
+    <section class="one-panel active" id="panel-notebooks">
+      <div class="one-grid-docs">
+        <div class="one-card">
+          <div class="one-row-between">
+            <h2>Collaborative Notebooks (OneNote)</h2>
+            <span class="one-pill one-pill-ok">Aitherium Free</span>
+          </div>
+          <p class="one-muted">Scoped to your openAW Space. Switch to <code>s/aitherium</code> for the Aitherium Content OS.</p>
+          <form id="form-nb" class="one-row">
+            <input id="inp-nb-title" type="text" placeholder="New notebook title (e.g. Q4 Engineering Specs)" required>
+            <input id="inp-nb-desc" type="text" placeholder="Short description (optional)">
+            <button type="submit">New Notebook</button>
+          </form>
+          <div id="out-notebooks" class="one-feed one-compact"></div>
+
+          <hr class="one-hr">
+
+          <div class="one-row-between">
+            <h2>Documents (Word Parity)</h2>
+            <div class="one-btn-group">
+              <span class="one-muted-mono" id="doc-count-label"></span>
+              <label class="one-btn-link one-file-btn" title="Import Microsoft Word .docx file">
+                Import .docx
+                <input type="file" id="inp-doc-docx" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+              </label>
+            </div>
+          </div>
+          <form id="form-doc-new" class="one-row">
+            <input id="inp-doc-title" type="text" placeholder="New document title (synced with openAW Docs)" required>
+            <button type="submit">Create Doc</button>
+          </form>
+          <div id="out-docs" class="one-feed"></div>
+        </div>
+
+        <div class="one-card">
+          <div class="one-row-between">
+            <h2 id="editor-heading">Document Editor</h2>
+            <div class="one-btn-group">
+              <div class="one-seg" role="group" aria-label="Editor view mode">
+                <button type="button" id="btn-doc-mode-edit" class="one-seg-btn active" data-doc-mode="edit" disabled>Edit</button>
+                <button type="button" id="btn-doc-mode-split" class="one-seg-btn" data-doc-mode="split" disabled>Split</button>
+                <button type="button" id="btn-doc-mode-preview" class="one-seg-btn" data-doc-mode="preview" disabled>Preview</button>
+              </div>
+              <a id="btn-export-docx" class="one-btn-link one-btn-ok" href="#" hidden>Export .docx</a>
+              <a id="btn-export-doc" class="one-btn-link" href="#" hidden>.doc</a>
+              <a id="btn-export-md" class="one-btn-link" href="#" hidden>.md</a>
+              <button type="button" id="btn-doc-print" class="one-btn-ghost" disabled>Print / PDF</button>
+            </div>
+          </div>
+          <p id="editor-meta" class="one-muted">Select a document to edit with Markdown toolbar, Split View, native Word .docx export/import, or promote to Blog Studio.</p>
+
+          <form id="form-doc-save" class="one-col">
+            <input id="inp-edit-title" type="text" placeholder="Document title" disabled>
+
+            <div id="doc-toolbar" class="one-toolbar" role="toolbar" aria-label="Document formatting">
+              <button type="button" class="one-tb-btn" data-fmt="h1" title="Heading 1" disabled>H1</button>
+              <button type="button" class="one-tb-btn" data-fmt="h2" title="Heading 2" disabled>H2</button>
+              <button type="button" class="one-tb-btn" data-fmt="h3" title="Heading 3" disabled>H3</button>
+              <span class="one-tb-sep"></span>
+              <button type="button" class="one-tb-btn" data-fmt="bold" title="Bold (Ctrl+B)" disabled><strong>B</strong></button>
+              <button type="button" class="one-tb-btn" data-fmt="italic" title="Italic (Ctrl+I)" disabled><em>I</em></button>
+              <button type="button" class="one-tb-btn" data-fmt="code" title="Code / Code Block" disabled>&lt;/&gt;</button>
+              <button type="button" class="one-tb-btn" data-fmt="quote" title="Blockquote" disabled>❝</button>
+              <span class="one-tb-sep"></span>
+              <button type="button" class="one-tb-btn" data-fmt="ul" title="Bullet List" disabled>• List</button>
+              <button type="button" class="one-tb-btn" data-fmt="check" title="Checklist" disabled>☑ Check</button>
+              <button type="button" class="one-tb-btn" data-fmt="table" title="Insert Table" disabled>▦ Table</button>
+              <button type="button" class="one-tb-btn" data-fmt="link" title="Insert Link" disabled>🔗 Link</button>
+              <label class="one-tb-btn one-file-btn" id="lbl-doc-img" title="Upload &amp; insert inline image (PNG/JPEG/WebP/GIF &le; 750 KB)">
+                🖼 Image
+                <input type="file" id="inp-doc-img" accept="image/png,image/jpeg,image/webp,image/gif" hidden disabled>
+              </label>
+              <span class="one-tb-spacer"></span>
+              <span id="doc-word-stats" class="one-muted-mono">0 words · 0 chars</span>
+            </div>
+
+            <div id="doc-editor-stage" class="one-doc-stage mode-edit">
+              <textarea id="inp-edit-md" rows="14" placeholder="Select a document to read or edit Markdown… (Ctrl+B bold, Ctrl+I italic, Ctrl+S save)" disabled></textarea>
+              <div id="doc-preview-box" class="one-preview" hidden></div>
+            </div>
+
+            <div class="one-row">
+              <input id="inp-edit-summary" type="text" placeholder="Revision summary (optional)" disabled>
+              <button id="btn-doc-save" type="submit" disabled>Save Revision (Ctrl+S)</button>
+            </div>
+          </form>
+
+          <div id="doc-diff-panel" class="one-diff-card" hidden>
+            <div class="one-row-between">
+              <div>
+                <strong id="doc-diff-title">Side-by-Side Diff</strong>
+                <span id="doc-diff-stats" class="one-pill"></span>
+              </div>
+              <button type="button" id="btn-doc-diff-close" class="one-btn-ghost">Close Diff ×</button>
+            </div>
+            <div id="doc-diff-body" class="one-diff-grid"></div>
+          </div>
+
+          <div class="one-promote-bar">
+            <span class="one-muted-mono">Publish to Dual-Blog Studio:</span>
+            <select id="sel-promote-track" aria-label="Blog Track">
+              <option value="engineering">Engineering Track (blog.aitherium.com)</option>
+              <option value="journal">Journal Track (Blog + Substack)</option>
+            </select>
+            <button type="button" id="btn-promote-blog" class="one-btn-ok" disabled>Send to Blog Studio →</button>
+          </div>
+
+          <hr class="one-hr">
+
+          <h3>Comments, Revisions &amp; Diff Trail</h3>
+          <form id="form-comment" class="one-row">
+            <input id="inp-comment" type="text" placeholder="Add comment on this document…" disabled>
+            <button id="btn-comment" type="submit" disabled>Comment</button>
+          </form>
+          <div id="out-comments" class="one-feed one-compact"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Sheets (Excel Replacement) -->
+    <section class="one-panel" id="panel-sheets">
+      <div class="one-grid-sheets">
+        <div class="one-card">
+          <div class="one-row-between">
+            <h2>Workbooks (Excel)</h2>
+            <span class="one-pill one-pill-ok">30 Formulas</span>
+          </div>
+          <p class="one-muted">Live <code>SUMIF</code>, <code>COUNTIF</code>, <code>VLOOKUP</code>, <code>INDEX</code>/<code>MATCH</code>, <code>IFERROR</code>, <code>MEDIAN</code>, multi-tabs, charts, TSV copy/paste &amp; native <code>.xlsx</code>.</p>
+          <form id="form-sheet-new" class="one-col">
+            <input id="inp-sheet-title" type="text" placeholder="New workbook title (e.g. Q4 Budget)" required>
+            <input id="inp-sheet-desc" type="text" placeholder="Description (optional)">
+            <button type="submit">Create Workbook</button>
+          </form>
+          <div id="out-sheets" class="one-feed"></div>
+        </div>
+
+        <div class="one-card">
+          <div class="one-row-between">
+            <div>
+              <h2 id="sheet-title-heading">Select a Workbook</h2>
+              <p id="sheet-meta" class="one-muted" style="margin-bottom:0">Click a cell, Shift+Click a range, Ctrl+C/V TSV, or click Chart.</p>
+            </div>
+            <div class="one-btn-group">
+              <button type="button" id="btn-sheet-add-row" class="one-btn-ghost" disabled>+ Row</button>
+              <button type="button" id="btn-sheet-add-col" class="one-btn-ghost" disabled>+ Col</button>
+              <label class="one-btn-link one-file-btn" title="Import native Excel .xlsx workbook">
+                Import .xlsx
+                <input type="file" id="inp-sheet-xlsx" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+              </label>
+              <label class="one-btn-link one-file-btn" id="lbl-sheet-import">
+                Import CSV
+                <input type="file" id="inp-sheet-csv" accept=".csv,.tsv,text/csv" hidden>
+              </label>
+              <a id="btn-sheet-xlsx" class="one-btn-link one-btn-ok" href="#" hidden>Export .xlsx</a>
+              <a id="btn-sheet-csv" class="one-btn-link" href="#" hidden>.csv</a>
+              <a id="btn-sheet-xls" class="one-btn-link" href="#" hidden>.xls</a>
+              <button type="button" id="btn-sheet-save" class="one-btn-ok" disabled>Save Sheet</button>
+            </div>
+          </div>
+
+          <div id="sheet-style-bar" class="one-toolbar" role="toolbar" aria-label="Spreadsheet formatting and tools">
+            <button type="button" id="btn-sh-undo" class="one-tb-btn" title="Undo (Ctrl+Z)" disabled>↶</button>
+            <button type="button" id="btn-sh-redo" class="one-tb-btn" title="Redo (Ctrl+Y)" disabled>↷</button>
+            <span class="one-tb-sep"></span>
+            <button type="button" id="btn-sh-bold" class="one-tb-btn" title="Toggle Bold" disabled><strong>B</strong></button>
+            <button type="button" id="btn-sh-curr" class="one-tb-btn" title="Currency ($)" disabled>$</button>
+            <button type="button" id="btn-sh-pct" class="one-tb-btn" title="Percent (%)" disabled>%</button>
+            <span class="one-tb-sep"></span>
+            <button type="button" class="one-tb-btn" data-sh-align="left" title="Align Left" disabled>◧</button>
+            <button type="button" class="one-tb-btn" data-sh-align="center" title="Align Center" disabled>◫</button>
+            <button type="button" class="one-tb-btn" data-sh-align="right" title="Align Right" disabled>◨</button>
+            <select id="sel-sh-fill" class="one-tb-select" aria-label="Cell fill tint" disabled>
+              <option value="">Fill: None</option>
+              <option value="accent">Fill: Cobalt</option>
+              <option value="ok">Fill: Emerald</option>
+              <option value="warn">Fill: Amber</option>
+              <option value="bad">Fill: Crimson</option>
+              <option value="muted">Fill: Slate</option>
+            </select>
+            <span class="one-tb-sep"></span>
+            <button type="button" id="btn-sh-copy" class="one-tb-btn" title="Copy selected range as TSV (Ctrl+C)" disabled>Copy TSV</button>
+            <button type="button" id="btn-sh-paste" class="one-tb-btn" title="Paste TSV from Excel/Sheets (Ctrl+V)" disabled>Paste TSV</button>
+            <span class="one-tb-spacer"></span>
+            <button type="button" id="btn-sh-chart" class="one-tb-btn" title="Toggle inline SVG chart for selected range" disabled>📊 Chart</button>
+          </div>
+
+          <div class="one-formula-bar">
+            <span class="one-cell-badge" id="sheet-cell-ref">A1</span>
+            <span class="one-fx-label">fx</span>
+            <input type="text" id="inp-formula" placeholder="Enter value or formula (e.g. =SUMIF(B2:B6,&quot;Hardware&quot;,E2:E6))" disabled>
+            <button type="button" id="btn-formula-apply" disabled>Apply</button>
+          </div>
+
+          <div id="sheet-chart-panel" class="one-chart-card" hidden>
+            <div class="one-row-between">
+              <div>
+                <strong>Inline Obsidian Chart</strong>
+                <span id="sheet-chart-range" class="one-pill"></span>
+              </div>
+              <div class="one-btn-group">
+                <button type="button" class="one-seg-btn active" data-chart-type="bar">Bar</button>
+                <button type="button" class="one-seg-btn" data-chart-type="line">Line</button>
+                <button type="button" id="btn-chart-close" class="one-btn-ghost">×</button>
+              </div>
+            </div>
+            <div id="sheet-chart-svg" class="one-chart-svg"></div>
+          </div>
+
+          <div class="one-sheet-wrap" id="out-sheet-grid" tabindex="0"></div>
+
+          <div class="one-sheet-tabs" id="sheet-tabs-bar">
+            <div id="sheet-tabs-list" class="one-sheet-tabs-list"></div>
+            <button type="button" id="btn-tab-add" class="one-tb-btn" disabled>+ Tab</button>
+            <button type="button" id="btn-tab-rename" class="one-tb-btn" disabled>Rename</button>
+            <button type="button" id="btn-tab-del" class="one-tb-btn" disabled>Del Tab</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Slides (PowerPoint Replacement) -->
+    <section class="one-panel" id="panel-slides">
+      <div class="one-grid-slides">
+        <div class="one-card">
+          <div class="one-row-between">
+            <h2>Decks (PowerPoint)</h2>
+            <span class="one-pill one-pill-ok">Native .pptx</span>
+          </div>
+          <form id="form-deck-new" class="one-col">
+            <input id="inp-deck-title" type="text" placeholder="New deck title (e.g. Partner Pitch)" required>
+            <select id="sel-deck-theme-new" aria-label="Deck Theme">
+              <option value="obsidian">Obsidian (Default)</option>
+              <option value="cobalt">Cobalt Engineering</option>
+              <option value="emerald">Emerald Sovereign</option>
+              <option value="amber">Amber Editorial</option>
+            </select>
+            <button type="submit">Create Deck</button>
+          </form>
+          <div id="out-decks" class="one-feed one-compact"></div>
+
+          <hr class="one-hr">
+          <div class="one-row-between">
+            <h3 style="margin:0">Slides</h3>
+            <div class="one-btn-group">
+              <button type="button" id="btn-slide-up" class="one-tb-btn" title="Move slide up" disabled>↑</button>
+              <button type="button" id="btn-slide-down" class="one-tb-btn" title="Move slide down" disabled>↓</button>
+              <button type="button" id="btn-slide-add" class="one-btn-ghost" disabled>+ Slide</button>
+            </div>
+          </div>
+          <div id="out-slide-thumbs" class="one-feed one-compact" style="margin-top:8px"></div>
+        </div>
+
+        <div class="one-card">
+          <div class="one-row-between">
+            <div>
+              <h2 id="deck-heading">Select a Presentation</h2>
+              <p id="deck-meta" class="one-muted" style="margin-bottom:0">6 visual layouts, uploaded slide media, speaker timer Presenter Mode, and native .pptx export.</p>
+            </div>
+            <div class="one-btn-group">
+              <select id="sel-deck-theme" aria-label="Theme" disabled style="flex:0 0 auto;width:auto">
+                <option value="obsidian">Obsidian</option>
+                <option value="cobalt">Cobalt</option>
+                <option value="emerald">Emerald</option>
+                <option value="amber">Amber</option>
+              </select>
+              <button type="button" id="btn-slide-present" disabled>▶ Present</button>
+              <a id="btn-deck-pptx" class="one-btn-link one-btn-ok" href="#" hidden>Export .pptx</a>
+              <a id="btn-deck-export" class="one-btn-link" href="#" hidden>HTML/PDF</a>
+              <button type="button" id="btn-deck-save" class="one-btn-ok" disabled>Save Deck</button>
+            </div>
+          </div>
+
+          <div id="slide-stage" class="one-slide-stage theme-obsidian"></div>
+
+          <div class="one-slide-editor">
+            <div class="one-row">
+              <input type="text" id="inp-slide-title" placeholder="Slide headline" disabled>
+              <select id="sel-slide-layout" aria-label="Slide layout" disabled style="flex:0 0 175px">
+                <option value="title">Title Slide</option>
+                <option value="bullets">Bullets</option>
+                <option value="two-column">Two Column</option>
+                <option value="metrics">Metrics / KPIs</option>
+                <option value="image-right">Image Right</option>
+                <option value="code">Code Block</option>
+              </select>
+            </div>
+            <input type="text" id="inp-slide-sub" placeholder="Subtitle / takeaway" disabled>
+            <textarea id="inp-slide-bullets" rows="4" placeholder="Bullet points (one per line; for Metrics use 'Value | Label')…" disabled></textarea>
+            <textarea id="inp-slide-code" rows="5" placeholder="Code snippet (shown in Code Block layout)…" disabled hidden></textarea>
+            <div class="one-row" id="slide-img-row">
+              <input type="text" id="inp-slide-img" placeholder="Slide image URL (/api/one/media/... or https://...)" disabled>
+              <label class="one-btn-link one-file-btn" title="Upload PNG/JPEG/WebP/GIF image (<= 750 KB)">
+                Upload Image
+                <input type="file" id="inp-slide-img-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden disabled>
+              </label>
+            </div>
+            <div class="one-row">
+              <input type="text" id="inp-slide-notes" placeholder="Speaker notes (private to presenter)" disabled>
+              <button type="button" id="btn-slide-dup" class="one-btn-ghost" disabled>Duplicate</button>
+              <button type="button" id="btn-slide-del" class="one-btn-bad" disabled>Delete Slide</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Structured Databases (Tables) -->
+    <section class="one-panel" id="panel-databases">
+      <div class="one-grid-2">
+        <div class="one-card">
+          <h2>Structured Tables (Access / Lists)</h2>
+          <p class="one-muted">Typed tables for editorial pipelines, grant trackers, and ontologies — queryable by humans and MCP agents.</p>
+          <form id="form-db-new" class="one-row">
+            <input id="inp-db-name" type="text" placeholder="New table name (e.g. Editorial Pipeline)" required>
+            <input id="inp-db-cols" type="text" placeholder="Columns (comma-separated, e.g. Title,Track,Owner,Status)">
+            <button type="submit">Create Table</button>
+          </form>
+          <div id="out-databases" class="one-feed"></div>
+        </div>
+
+        <div class="one-card">
+          <div class="one-row-between">
+            <h2 id="db-table-title">Select a Table</h2>
+            <div class="one-btn-group">
+              <span class="one-pill" id="db-row-badge">0 rows</span>
+              <a id="btn-db-csv" class="one-btn-link" href="#" hidden>Export .csv</a>
+            </div>
+          </div>
+          <p id="db-table-desc" class="one-muted">Pick a table to view rows or append entries.</p>
+          <div class="one-table-wrap" id="out-db-table"></div>
+          <hr class="one-hr">
+          <h3>Append Row</h3>
+          <form id="form-row-add" class="one-col">
+            <div id="row-fields" class="one-col"></div>
+            <button id="btn-row-add" type="submit" disabled>Add Row</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Agent Tracked-Change Proposals -->
+    <section class="one-panel" id="panel-proposals">
+      <div class="one-card">
+        <div class="one-row-between">
+          <h2>Agent Tracked-Change Proposals (Lyra · Vera · Hera · Vesta)</h2>
+          <div class="one-btn-group" id="prop-filter-bar">
+            <button type="button" class="one-tab active" data-prop-filter="">All</button>
+            <button type="button" class="one-tab" data-prop-filter="lyra">Lyra</button>
+            <button type="button" class="one-tab" data-prop-filter="vera">Vera</button>
+            <button type="button" class="one-tab" data-prop-filter="hera">Hera</button>
+            <button type="button" class="one-tab" data-prop-filter="vesta">Vesta</button>
+          </div>
+        </div>
+        <p class="one-muted">Autonomous spirits submit document edits here for side-by-side diff review and 1-click Accept or Reject — zero silent overwrites.</p>
+        <div id="out-proposals" class="one-feed" style="max-height:720px"></div>
+      </div>
+    </section>
+
+    <!-- Tab 6: Suite Map, Blog CMS & MCP -->
+    <section class="one-panel" id="panel-graph">
+      <div class="one-grid-2">
+        <div class="one-card">
+          <h2>AitherOne Office Suite vs. ArtCraft</h2>
+          <p class="one-muted"><strong>AitherOne</strong> is Aitherium's Microsoft Office replacement (free on openAW + local-first on awnix). <strong>ArtCraft</strong> handles Photoshop-class 2D/3D creative &amp; diffusion.</p>
+          <div class="one-feed" id="out-suite-matrix">
+            <div class="one-item">
+              <div class="one-item-title"><a href="#notebooks" data-tab="notebooks">AitherOne Docs &amp; Notebooks</a> <span class="one-pill one-pill-ok">Word + OneNote</span></div>
+              <div class="one-item-meta">Formatting toolbar, Split View, inline images, side-by-side Revision &amp; Proposal Diffs, native .docx export &amp; import, .md / .doc / PDF &amp; 1-click Send to Blog Studio</div>
+            </div>
+            <div class="one-item">
+              <div class="one-item-title"><a href="#sheets" data-tab="sheets">AitherOne Sheets</a> <span class="one-pill one-pill-ok">Excel Replacement</span></div>
+              <div class="one-item-meta">30 deterministic formulas (SUMIF, COUNTIF, VLOOKUP, INDEX/MATCH, IFERROR, MEDIAN), multi-tab workbooks, cell styles, Undo/Redo, TSV copy/paste, Obsidian SVG charts &amp; native .xlsx export/import</div>
+            </div>
+            <div class="one-item">
+              <div class="one-item-title"><a href="#slides" data-tab="slides">AitherOne Slides</a> <span class="one-pill one-pill-ok">PowerPoint Replacement</span></div>
+              <div class="one-item-meta">6 visual layouts, uploaded slide media, slide reordering, Presenter Mode with speaker timer &amp; next-slide preview, native .pptx export &amp; HTML/PDF</div>
+            </div>
+            <div class="one-item">
+              <div class="one-item-title"><a href="/blogs">Dual-Blog Studio (Vera + Hera CMS)</a> <span class="one-pill one-pill-ok" id="blog-suite-pill">Live</span></div>
+              <div class="one-item-meta">Split Engineering (/blog/engineering/rss.xml) vs. Journal + Substack (/blog/journal/rss.xml) publishing studio</div>
+            </div>
+            <div class="one-item">
+              <div class="one-item-title"><a href="https://app.aitherium.com/workspace/one?tab=mail" target="_blank" rel="noopener">AitherMail, Calendar, Strata &amp; CRM ↗</a> <span class="one-pill">AitherOS Veil</span></div>
+              <div class="one-item-meta">Sovereign Proton Bridge mail, calendar, Strata Drive, Company Brain &amp; SalesCompel CRM · Local awnix0 app on <code>127.0.0.1:8224</code></div>
+            </div>
+            <div class="one-item">
+              <div class="one-item-title"><a href="https://app.aitherium.com/workspace/one?tab=craft" target="_blank" rel="noopener">ArtCraft Creative Studio (Separate Suite) ↗</a> <span class="one-pill one-pill-warn">Photoshop / 3D</span></div>
+              <div class="one-item-meta">Dedicated native creative app on awnix0 (<code>~/.local/bin/artcraft</code>) for image editing, ComfyUI/Iris diffusion &amp; Eusyra video</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="one-card">
+          <h2>Wire Lyra, Vera &amp; Hera via openAW MCP</h2>
+          <p class="one-muted">Install the <code>openaw</code> awdk pack (<code>adk pack install ./awpack/packs/openaw</code>) or connect directly to <code>https://www.openaw.org/mcp</code>:</p>
+          <pre class="one-pre">{
+  "mcpServers": {
+    "openaw": {
+      "url": "https://www.openaw.org/mcp",
+      "headers": {
+        "Authorization": "Bearer ${OPENAW_PAT}"
+      }
+    }
+  }
+}</pre>
+          <h3>Exposed AitherOne MCP Tools (<span id="one-tool-count">19</span> tools)</h3>
+          <ul class="one-tool-list" id="out-one-tools"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Full-screen Presenter Mode Overlay (with Elapsed Timer, Next-Slide Preview & Speaker Notes) -->
+  <div id="presenter-overlay" class="one-presenter" hidden>
+    <div class="one-presenter-bar">
+      <div class="one-btn-group">
+        <span id="presenter-counter" class="one-muted-mono">1 / 1</span>
+        <span class="one-pill one-pill-ok" id="presenter-timer">00:00</span>
+        <button type="button" id="btn-pres-timer-toggle" class="one-tb-btn">Pause</button>
+        <button type="button" id="btn-pres-timer-reset" class="one-tb-btn">Reset</button>
+      </div>
+      <div class="one-btn-group">
+        <button type="button" id="btn-pres-prev">← Prev</button>
+        <button type="button" id="btn-pres-next">Next →</button>
+        <button type="button" id="btn-pres-close" class="one-btn-bad">Esc · Exit</button>
+      </div>
+    </div>
+    <div class="one-presenter-body">
+      <div id="presenter-stage" class="one-presenter-stage"></div>
+      <aside class="one-presenter-side">
+        <div class="one-presenter-card">
+          <div class="one-stat-label">Next Slide Preview</div>
+          <div id="presenter-next-preview" class="one-presenter-next"></div>
+        </div>
+        <div class="one-presenter-card one-presenter-notes-card">
+          <div class="one-stat-label">Speaker Notes</div>
+          <div id="presenter-notes" class="one-presenter-notes"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <nav class="one-mobbar" aria-label="AitherOne mobile navigation">
+    <button type="button" class="one-mob-item active" data-tab="notebooks"><b>📄</b><span>Docs</span></button>
+    <button type="button" class="one-mob-item" data-tab="sheets"><b>▦</b><span>Sheets</span></button>
+    <button type="button" class="one-mob-item" data-tab="slides"><b>▤</b><span>Slides</span></button>
+    <button type="button" class="one-mob-item" data-tab="proposals"><b>✓</b><span>Review</span></button>
+    <details class="one-mob-more">
+      <summary class="one-mob-item"><b>⋯</b><span>More</span></summary>
+      <div class="one-mob-pop" role="menu">
+        <button type="button" data-tab="databases">Tables / Databases</button>
+        <button type="button" data-tab="graph">Suite &amp; MCP</button>
+        <a href="/blogs">Dual-Blog Studio</a>
+        <a href="/grants">GrantDesk</a>
+        <a href="/">openAW Home</a>
+      </div>
+    </details>
+  </nav>
+
+  <script src="/one.js?v=20261207c" defer></script>
+</body>
+</html>
