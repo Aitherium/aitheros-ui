@@ -55,12 +55,23 @@ def test_config_load_save_roundtrip():
 def test_logind_sleep_and_wol_renderers():
     mod = _load_power_module()
     cfg = mod.load_config(Path("/nonexistent/power.json"))
-    logind = mod.render_logind_conf(cfg)
+    logind = mod.render_logind_conf(cfg, hibernate_ready=False)
     assert "HandlePowerKey=ignore" in logind
-    assert "HandlePowerKeyLongPress=poweroff" in logind
+    assert "HandlePowerKeyLongPress=suspend" in logind
     assert "HandleLidSwitch=suspend" in logind
     assert "HandleLidSwitchExternalPower=lock" in logind
     assert "IdleAction=ignore" in logind
+
+    logind_hib = mod.render_logind_conf(cfg, hibernate_ready=True)
+    assert "HandlePowerKeyLongPress=hibernate" in logind_hib
+
+    up_no = mod.render_upower_conf(cfg, hibernate_ready=False)
+    assert "UsePercentageForPolicy=true" in up_no
+    assert "PercentageLow=20" in up_no
+    assert "PercentageCritical=10" in up_no
+    assert "PercentageAction=5" in up_no
+    assert "CriticalPowerAction=HybridSleep" in up_no
+    assert "CriticalPowerAction=Hibernate" in mod.render_upower_conf(cfg, hibernate_ready=True)
 
     sleep_c = mod.render_sleep_conf(cfg)
     assert "[Sleep]" in sleep_c
@@ -69,6 +80,27 @@ def test_logind_sleep_and_wol_renderers():
     assert "WakeOnLanPolicy=magic" in mod.render_wol_link(cfg)
     cfg["wol_wired"] = False
     assert "WakeOnLanPolicy=off" in mod.render_wol_link(cfg)
+
+
+def test_progressive_battery_guard_state_machine():
+    mod = _load_power_module()
+    cfg = mod.load_config(Path("/nonexistent/power.json"))
+    state = {}
+
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 25, "status": "Discharging"}, cfg, state, False, 10.0) == []
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 20, "status": "Discharging"}, cfg, state, False, 20.0) == ["warn_toast_20"]
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 19, "status": "Discharging"}, cfg, state, False, 30.0) == []
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 15, "status": "Discharging"}, cfg, state, False, 40.0) == ["urgent_voice_and_snapshot_15"]
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 10, "status": "Discharging"}, cfg, state, False, 50.0) == ["critical_banner_10"]
+    # Snooze re-triggers after 2m
+    state["snooze_until"] = 170.0
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 9, "status": "Discharging"}, cfg, state, False, 100.0) == []
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 9, "status": "Discharging"}, cfg, state, False, 171.0) == ["critical_banner_10"]
+    # Emergency action at 5%: suspend when hibernate not armed, hibernate when armed
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 5, "status": "Discharging"}, cfg, state, False, 180.0) == ["emergency_suspend"]
+    # Plugging into AC resets all warning latches
+    assert mod.evaluate_battery_guard_step({"on_ac": True, "percent": 6, "status": "Charging"}, cfg, state, False, 190.0) == ["reset_on_ac"]
+    assert mod.evaluate_battery_guard_step({"on_ac": False, "percent": 5, "status": "Discharging"}, cfg, state, True, 200.0) == ["emergency_hibernate"]
 
 
 def test_swayidle_argv_ac_vs_battery():

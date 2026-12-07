@@ -44,9 +44,14 @@ CONFIG_FILE = CONFIG_DIR / "power.json"
 LOGIND_DROPIN = Path("/etc/systemd/logind.conf.d/60-awnix-power.conf")
 SLEEP_DROPIN = Path("/etc/systemd/sleep.conf.d/60-awnix-sleep.conf")
 WOL_LINK = Path("/etc/systemd/network/50-awnix-wol.link")
+UPOWER_CONF = Path("/etc/UPower/UPower.conf")
+SNAPSHOT_BIN = Path.home() / ".local/bin/awnix-snapshot"
+SNAPSHOT_LATEST = Path.home() / ".local/state/awnix/snapshots/latest.json"
 
-VALID_POWER_BUTTON_ACTIONS = ("menu", "suspend", "hibernate", "suspend-then-hibernate", "lock", "poweroff")
+VALID_POWER_BUTTON_ACTIONS = ("menu", "sleep", "suspend", "hibernate", "suspend-then-hibernate", "lock", "poweroff")
+VALID_POWER_LONG_ACTIONS = ("auto", "hibernate", "suspend", "poweroff")
 VALID_LID_ACTIONS = ("suspend", "suspend-then-hibernate", "hibernate", "lock", "ignore")
+VALID_CRITICAL_ACTIONS = ("auto", "hibernate", "suspend")
 
 TIMER_CHOICES: List[Tuple[str, int]] = [
     ("Never", 0),
@@ -65,6 +70,7 @@ TIMER_CHOICES: List[Tuple[str, int]] = [
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "power_button": "menu",
+    "power_button_long": "auto",
     "lid_battery": "suspend",
     "lid_ac": "lock",
     "ac_timers": {
@@ -80,6 +86,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "dpms_s": 420,
         "sleep_s": 900,
         "hibernate_delay_s": 3600,
+    },
+    "battery_guard": {
+        "warn_pct": 20,
+        "urgent_pct": 15,
+        "critical_pct": 10,
+        "action_pct": 5,
+        "action": "auto",
+        "voice_warnings": True,
+    },
+    "snapshot": {
+        "autosave_interval_s": 60,
+        "auto_restore_on_boot": True,
+        "max_snapshots": 30,
     },
     "wol_wired": True,
     "wol_wifi": False,
@@ -117,10 +136,38 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
             if isinstance(raw, dict):
                 if raw.get("power_button") in VALID_POWER_BUTTON_ACTIONS:
                     cfg["power_button"] = raw["power_button"]
+                if raw.get("power_button_long") in VALID_POWER_LONG_ACTIONS:
+                    cfg["power_button_long"] = raw["power_button_long"]
                 if raw.get("lid_battery") in VALID_LID_ACTIONS:
                     cfg["lid_battery"] = raw["lid_battery"]
                 if raw.get("lid_ac") in VALID_LID_ACTIONS:
                     cfg["lid_ac"] = raw["lid_ac"]
+                if isinstance(raw.get("battery_guard"), dict):
+                    bg = raw["battery_guard"]
+                    for bk in ("warn_pct", "urgent_pct", "critical_pct", "action_pct"):
+                        if bk in bg:
+                            try:
+                                cfg["battery_guard"][bk] = max(2, min(50, int(bg[bk])))
+                            except (TypeError, ValueError):
+                                pass
+                    if bg.get("action") in VALID_CRITICAL_ACTIONS:
+                        cfg["battery_guard"]["action"] = bg["action"]
+                    if "voice_warnings" in bg:
+                        cfg["battery_guard"]["voice_warnings"] = bool(bg["voice_warnings"])
+                if isinstance(raw.get("snapshot"), dict):
+                    sn = raw["snapshot"]
+                    if "autosave_interval_s" in sn:
+                        try:
+                            cfg["snapshot"]["autosave_interval_s"] = max(15, int(sn["autosave_interval_s"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if "auto_restore_on_boot" in sn:
+                        cfg["snapshot"]["auto_restore_on_boot"] = bool(sn["auto_restore_on_boot"])
+                    if "max_snapshots" in sn:
+                        try:
+                            cfg["snapshot"]["max_snapshots"] = max(5, int(sn["max_snapshots"]))
+                        except (TypeError, ValueError):
+                            pass
                 for key in ("ac_timers", "battery_timers"):
                     if isinstance(raw.get(key), dict):
                         for tk in ("dim_s", "lock_s", "dpms_s", "sleep_s", "hibernate_delay_s"):
@@ -216,21 +263,44 @@ def send_magic_packet(
     }
 
 
-def render_logind_conf(cfg: Dict[str, Any]) -> str:
+def render_logind_conf(cfg: Dict[str, Any], hibernate_ready: Optional[bool] = None) -> str:
     lid_batt = cfg.get("lid_battery") or "suspend"
     lid_ac = cfg.get("lid_ac") or "lock"
     if lid_batt not in VALID_LID_ACTIONS:
         lid_batt = "suspend"
     if lid_ac not in VALID_LID_ACTIONS:
         lid_ac = "lock"
+    long_pref = str(cfg.get("power_button_long") or "auto")
+    if long_pref == "auto":
+        hib_ok = hibernate_ready if hibernate_ready is not None else check_hibernate_readiness()["ready"]
+        long_val = "hibernate" if hib_ok else "suspend"
+    elif long_pref in ("hibernate", "suspend", "poweroff"):
+        long_val = long_pref
+    else:
+        long_val = "suspend"
     return (
         "# Managed by awnix-power — safe SIGHUP reload only (never restart systemd-logind)\n"
         "[Login]\n"
         "HandlePowerKey=ignore\n"
-        "HandlePowerKeyLongPress=poweroff\n"
+        f"HandlePowerKeyLongPress={long_val}\n"
         f"HandleLidSwitch={lid_batt}\n"
         f"HandleLidSwitchExternalPower={lid_ac}\n"
         "IdleAction=ignore\n"
+    )
+
+
+def render_upower_conf(cfg: Dict[str, Any], hibernate_ready: Optional[bool] = None) -> str:
+    bg = cfg.get("battery_guard") or DEFAULT_CONFIG["battery_guard"]
+    hib_ok = hibernate_ready if hibernate_ready is not None else check_hibernate_readiness()["ready"]
+    crit_action = "Hibernate" if hib_ok else "HybridSleep"
+    return (
+        "# Managed by awnix-power — sleep-first critical battery policy (never hard power-off)\n"
+        "[UPower]\n"
+        "UsePercentageForPolicy=true\n"
+        f"PercentageLow={int(bg.get('warn_pct', 20))}\n"
+        f"PercentageCritical={int(bg.get('critical_pct', 10))}\n"
+        f"PercentageAction={int(bg.get('action_pct', 5))}\n"
+        f"CriticalPowerAction={crit_action}\n"
     )
 
 
@@ -320,7 +390,14 @@ def is_on_ac_power(power_supply_dir: Path = Path("/sys/class/power_supply")) -> 
 
 
 def read_battery_summary(power_supply_dir: Path = Path("/sys/class/power_supply")) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"on_ac": is_on_ac_power(power_supply_dir), "percent": None, "status": "Unknown"}
+    out: Dict[str, Any] = {
+        "on_ac": is_on_ac_power(power_supply_dir),
+        "percent": None,
+        "status": "Unknown",
+        "power_w": None,
+        "eta_min": None,
+        "eta_str": "",
+    }
     if not power_supply_dir.is_dir():
         return out
     for dev in sorted(power_supply_dir.iterdir()):
@@ -329,6 +406,17 @@ def read_battery_summary(power_supply_dir: Path = Path("/sys/class/power_supply"
             if ptype == "battery":
                 out["percent"] = int((dev / "capacity").read_text(encoding="utf-8").strip())
                 out["status"] = (dev / "status").read_text(encoding="utf-8").strip()
+                try:
+                    p_uw = int((dev / "power_now").read_text(encoding="utf-8").strip())
+                    if p_uw > 0:
+                        out["power_w"] = round(p_uw / 1_000_000.0, 1)
+                        e_uwh = int((dev / "energy_now").read_text(encoding="utf-8").strip())
+                        if e_uwh > 0 and out["status"].lower() == "discharging":
+                            mins = max(1, int((e_uwh / p_uw) * 60))
+                            out["eta_min"] = mins
+                            out["eta_str"] = f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m"
+                except Exception:
+                    pass
                 break
         except Exception:
             continue
@@ -545,10 +633,12 @@ def apply_system_power_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Write logind/sleep/WoL drop-ins, SAFE SIGHUP logind, apply live WoL, and restart awnix-idle."""
     results: Dict[str, Any] = {"ok": True, "steps": [], "errors": []}
 
+    hib_ready = check_hibernate_readiness()["ready"]
     for path, content in (
-        (LOGIND_DROPIN, render_logind_conf(cfg)),
+        (LOGIND_DROPIN, render_logind_conf(cfg, hibernate_ready=hib_ready)),
         (SLEEP_DROPIN, render_sleep_conf(cfg)),
         (WOL_LINK, render_wol_link(cfg)),
+        (UPOWER_CONF, render_upower_conf(cfg, hibernate_ready=hib_ready)),
     ):
         ok, info = _sudo_write_file(path, content)
         if ok:
@@ -618,20 +708,386 @@ def apply_system_power_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
 
-    # Restart user idle daemon cleanly
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", "awnix-idle.service"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        results["steps"].append("restarted awnix-idle.service")
-    except Exception:
-        pass
+    # Restart user power/idle/snapshot daemons cleanly
+    for svc in ("awnix-idle.service", "awnix-power-guard.service"):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "restart", svc],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            results["steps"].append(f"restarted {svc}")
+        except Exception:
+            pass
 
     return results
+
+
+def _find_snapshot_bin() -> Optional[str]:
+    if SNAPSHOT_BIN.is_file() and os.access(SNAPSHOT_BIN, os.X_OK):
+        return str(SNAPSHOT_BIN)
+    sib = Path(__file__).resolve().parent / "awnix-snapshot"
+    if sib.is_file() and os.access(sib, os.X_OK):
+        return str(sib)
+    return shutil.which("awnix-snapshot")
+
+
+def trigger_snapshot_save(reason: str, flush: bool = True, background: bool = False) -> Dict[str, Any]:
+    """Invoke awnix-snapshot save before sleep/hibernate or on low battery."""
+    snap_bin = _find_snapshot_bin()
+    if not snap_bin:
+        return {"ok": False, "error": "awnix-snapshot not found"}
+    cmd = [snap_bin, "save", "--reason", reason, "--json"]
+    if flush:
+        cmd.append("--flush")
+    if background:
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return {"ok": True, "background": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout.strip())
+        return {"ok": r.returncode == 0, "stderr": (r.stderr or "").strip()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _read_last_snapshot_summary() -> Optional[Dict[str, Any]]:
+    if not SNAPSHOT_LATEST.is_file():
+        return None
+    try:
+        d = json.loads(SNAPSHOT_LATEST.read_text(encoding="utf-8"))
+        return {
+            "id": d.get("id"),
+            "reason": d.get("reason"),
+            "created_at": d.get("created_at"),
+            "windows": len(d.get("windows") or []),
+            "workspaces": d.get("workspaces_count", 0),
+        }
+    except Exception:
+        return None
+
+
+def _notify_power(title: str, body: str, urgency: str = "normal") -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-u", urgency, "-a", "Aither Power", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+
+def speak_warning(text: str) -> None:
+    """Speak a low-battery warning via local chatterbox:aither (:8768 -> :10004 -> espeak-ng)."""
+    def _worker() -> None:
+        import tempfile
+        import urllib.request
+
+        for url, payload in (
+            ("http://127.0.0.1:8768/v1/speech/synthesize", {"text": text, "voice": "aither"}),
+            ("http://127.0.0.1:10004/v1/audio/speech", {"input": text, "voice": "aither"}),
+        ):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    wav = resp.read()
+                if len(wav) > 512:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tf.write(wav)
+                        tmp_path = tf.name
+                    player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
+                    if player:
+                        subprocess.run([player, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    return
+            except Exception:
+                continue
+        if shutil.which("espeak-ng"):
+            subprocess.run(["espeak-ng", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def evaluate_battery_guard_step(
+    batt: Dict[str, Any],
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    hib_ready: bool,
+    now_ts: float,
+) -> List[str]:
+    """Pure state machine for progressive low-battery guard (20% / 15% / 10% / 5%)."""
+    events: List[str] = []
+    pct = batt.get("percent")
+    status = str(batt.get("status") or "").lower()
+    on_ac = bool(batt.get("on_ac", True))
+
+    if pct is None or on_ac or status in ("charging", "full", "not charging"):
+        if state.get("triggered"):
+            state["triggered"] = set()
+            state["snooze_until"] = 0.0
+            events.append("reset_on_ac")
+        return events
+
+    bg = cfg.get("battery_guard") or DEFAULT_CONFIG["battery_guard"]
+    warn_pct = int(bg.get("warn_pct", 20))
+    urgent_pct = int(bg.get("urgent_pct", 15))
+    critical_pct = int(bg.get("critical_pct", 10))
+    action_pct = int(bg.get("action_pct", 5))
+    triggered = state.setdefault("triggered", set())
+
+    if pct <= action_pct:
+        if "action" not in triggered:
+            triggered.add("action")
+            act = str(bg.get("action") or "auto")
+            if act == "hibernate" or (act == "auto" and hib_ready):
+                events.append("emergency_hibernate")
+            else:
+                events.append("emergency_suspend")
+        return events
+
+    if pct <= critical_pct:
+        snooze_until = float(state.get("snooze_until") or 0.0)
+        if "critical" not in triggered or (snooze_until > 0 and now_ts >= snooze_until):
+            triggered.add("critical")
+            state["snooze_until"] = 0.0
+            events.append("critical_banner_10")
+        return events
+
+    if pct <= urgent_pct and "urgent" not in triggered:
+        triggered.add("urgent")
+        events.append("urgent_voice_and_snapshot_15")
+        return events
+
+    if pct <= warn_pct and "warn" not in triggered:
+        triggered.add("warn")
+        events.append("warn_toast_20")
+        return events
+
+    return events
+
+
+def _run_battery_guard() -> int:
+    """Progressive low-battery guard daemon (20% toast, 15% voice+snapshot, 10% critical banner, 5% auto-sleep)."""
+    _ensure_wayland_hypr_env()
+    stop_flag = [False]
+
+    def _on_sig(_s: int, _f: Any) -> None:
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    state: Dict[str, Any] = {"triggered": set(), "snooze_until": 0.0}
+    snooze_file = Path.home() / ".local/state/awnix/battery-snooze-until"
+
+    while not stop_flag[0]:
+        cfg = load_config()
+        batt = read_battery_summary()
+        hib_ready = check_hibernate_readiness()["ready"]
+        now_ts = time.time()
+        if snooze_file.is_file():
+            try:
+                state["snooze_until"] = float(snooze_file.read_text(encoding="utf-8").strip())
+                snooze_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        events = evaluate_battery_guard_step(batt, cfg, state, hib_ready, now_ts)
+        pct = batt.get("percent")
+        voice_on = bool((cfg.get("battery_guard") or {}).get("voice_warnings", True))
+        for ev in events:
+            print(f"[awnix-power-guard] event={ev} pct={pct} status={batt.get('status')}", flush=True)
+            if ev == "warn_toast_20":
+                _notify_power(
+                    f"⚡ Battery Low ({pct}%)",
+                    f"Plug in soon{(' · ~' + batt['eta_str'] + ' left') if batt.get('eta_str') else ''}.",
+                    "normal",
+                )
+            elif ev == "urgent_voice_and_snapshot_15":
+                trigger_snapshot_save("low-battery-15", flush=False, background=True)
+                _notify_power(
+                    f"⚠ Battery Warning ({pct}%)",
+                    "Saving live workspace snapshot in background. Please plug in.",
+                    "critical",
+                )
+                if voice_on:
+                    speak_warning(f"Battery warning at {pct} percent. Saving your workspace snapshot now.")
+            elif ev == "critical_banner_10":
+                trigger_snapshot_save("low-battery-10", flush=True, background=False)
+                if voice_on:
+                    speak_warning(
+                        f"Battery critically low at {pct} percent. Workspace snapshot saved — plug in or I'll put the laptop to sleep at 5 percent."
+                    )
+                subprocess.Popen(
+                    [str(Path(__file__).resolve()), "critical-banner"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            elif ev == "emergency_hibernate":
+                trigger_snapshot_save("critical-battery", flush=True, background=False)
+                run_lock()
+                time.sleep(0.2)
+                subprocess.run(["systemctl", "hibernate"], check=False)
+            elif ev == "emergency_suspend":
+                trigger_snapshot_save("critical-battery", flush=True, background=False)
+                run_lock()
+                time.sleep(0.2)
+                subprocess.run(["systemctl", "suspend"], check=False)
+
+        poll_s = 5 if (pct is not None and not batt["on_ac"] and pct <= 15) else 15
+        for _ in range(poll_s * 2):
+            if stop_flag[0]:
+                break
+            time.sleep(0.5)
+    return 0
+
+
+def _run_critical_battery_banner() -> int:
+    """High-contrast pinned GTK4 LayerShell Critical Battery Banner (10% discharging)."""
+    Gtk, Gdk, Gio, GLib, layer_shell = _import_gtk4()
+    batt = read_battery_summary()
+    hib = check_hibernate_readiness()
+    snooze_file = Path.home() / ".local/state/awnix/battery-snooze-until"
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.critbatt.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a) -> None:
+        css = Gtk.CssProvider()
+        css.load_from_data(
+            OBSIDIAN_CSS
+            + b"""
+            .crit-banner {
+                background-color: #07080B;
+                border: 2px solid #FF3B5C;
+                border-radius: 14px;
+                padding: 16px 20px;
+            }
+            .crit-title {
+                color: #FF5C77;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            .crit-badge {
+                color: #34D399;
+                background-color: rgba(52, 211, 153, 0.12);
+                border: 1px solid rgba(52, 211, 153, 0.4);
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            """
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Critical Battery Warning")
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-battery-critical")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_anchor(win, layer_shell.Edge.TOP, True)
+            layer_shell.set_margin(win, layer_shell.Edge.TOP, 88)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.ON_DEMAND)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("crit-banner")
+        box.set_size_request(520, -1)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        pct = batt.get("percent")
+        t_lbl = Gtk.Label(label=f"⚠ CRITICAL BATTERY — {pct if pct is not None else '?'}%")
+        t_lbl.add_css_class("crit-title")
+        t_lbl.set_xalign(0.0)
+        t_lbl.set_hexpand(True)
+        badge = Gtk.Label(label="✓ Live snapshot saved")
+        badge.add_css_class("crit-badge")
+        top.append(t_lbl)
+        top.append(badge)
+        box.append(top)
+
+        draw = f" · {batt['power_w']}W" if batt.get("power_w") else ""
+        eta = f" · ~{batt['eta_str']} remaining" if batt.get("eta_str") else ""
+        sub = Gtk.Label(
+            label=f"Plug in now or laptop will auto-sleep at 5%{draw}{eta}."
+        )
+        sub.add_css_class("sub-lbl")
+        sub.set_xalign(0.0)
+        box.append(sub)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_sleep = Gtk.Button(label="🌙 Sleep & Save Now")
+        b_sleep.add_css_class("pwr-accent")
+        b_hib = Gtk.Button(label="❄ Hibernate Now" if hib["ready"] else "❄ Hibernate (Needs Swap)")
+        b_hib.add_css_class("pwr-btn")
+        b_hib.set_sensitive(bool(hib["ready"]))
+        b_snooze = Gtk.Button(label="Snooze 2m")
+        b_snooze.add_css_class("pwr-btn")
+
+        def _do_sleep(*_):
+            win.close()
+            threading.Thread(target=run_power_action, args=("sleep",), daemon=True).start()
+
+        def _do_hib(*_):
+            win.close()
+            threading.Thread(target=run_power_action, args=("hibernate",), daemon=True).start()
+
+        def _do_snooze(*_):
+            try:
+                snooze_file.parent.mkdir(parents=True, exist_ok=True)
+                snooze_file.write_text(str(time.time() + 120.0), encoding="utf-8")
+            except Exception:
+                pass
+            win.close()
+
+        b_sleep.connect("clicked", _do_sleep)
+        b_hib.connect("clicked", _do_hib)
+        b_snooze.connect("clicked", _do_snooze)
+        btns.append(b_sleep)
+        btns.append(b_hib)
+        btns.append(b_snooze)
+        box.append(btns)
+
+        def _poll_ac() -> bool:
+            cur = read_battery_summary()
+            if cur["on_ac"] or str(cur.get("status") or "").lower() in ("charging", "full"):
+                win.close()
+                return False
+            t_lbl.set_text(f"⚠ CRITICAL BATTERY — {cur.get('percent')}%")
+            return True
+
+        GLib.timeout_add(3000, _poll_ac)
+        win.set_child(box)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    app.run([])
+    return 0
 
 
 def run_lock() -> int:
@@ -655,20 +1111,25 @@ def run_power_action(action: str) -> int:
     if act == "lock":
         return run_lock()
     if act in ("sleep", "suspend"):
+        trigger_snapshot_save("sleep", flush=True, background=False)
         run_lock()
         time.sleep(0.15)
         return subprocess.run(["systemctl", "suspend"], check=False).returncode
     if act == "hibernate":
+        trigger_snapshot_save("hibernate", flush=True, background=False)
         run_lock()
         time.sleep(0.15)
         return subprocess.run(["systemctl", "hibernate"], check=False).returncode
     if act == "suspend-then-hibernate":
+        trigger_snapshot_save("suspend-then-hibernate", flush=True, background=False)
         run_lock()
         time.sleep(0.15)
         return subprocess.run(["systemctl", "suspend-then-hibernate"], check=False).returncode
     if act == "reboot":
+        trigger_snapshot_save("reboot", flush=True, background=False)
         return subprocess.run(["systemctl", "reboot"], check=False).returncode
     if act == "poweroff":
+        trigger_snapshot_save("poweroff", flush=True, background=False)
         return subprocess.run(["systemctl", "poweroff"], check=False).returncode
     return 1
 
@@ -862,7 +1323,21 @@ def _run_power_menu() -> int:
         hdr.append(s_lbl)
         card.append(hdr)
 
-        def _spawn_action(act: str) -> None:
+        last_snap = _read_last_snapshot_summary()
+        snap_sub = (
+            f"Last: {last_snap['windows']}w ({last_snap['reason']})"
+            if last_snap
+            else "Instant workspace checkpoint"
+        )
+        sleep_act = "suspend-then-hibernate" if hib["ready"] else "sleep"
+        poweroff_armed = [False]
+
+        def _spawn_action(act: str, btn_ref: Any = None, lbl_ref: Any = None) -> None:
+            if act == "poweroff" and not poweroff_armed[0]:
+                poweroff_armed[0] = True
+                if lbl_ref is not None:
+                    lbl_ref.set_text("⏻   Confirm Power Off (click again)")
+                return
             win.close()
             if act == "settings":
                 subprocess.Popen(
@@ -871,22 +1346,42 @@ def _run_power_menu() -> int:
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
+            elif act == "snapshot-save":
+                def _do_snap() -> None:
+                    res = trigger_snapshot_save("menu", flush=True, background=False)
+                    if res.get("ok"):
+                        _notify_power(
+                            "✦ Live Snapshot Saved",
+                            f"Captured {res.get('windows', 0)} windows, {res.get('cdp_tabs', 0)} tabs",
+                        )
+                threading.Thread(target=_do_snap, daemon=True).start()
+            elif act == "snapshot-restore":
+                snap_bin = _find_snapshot_bin()
+                if snap_bin:
+                    subprocess.Popen(
+                        [snap_bin, "restore", "latest"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
             else:
                 threading.Thread(target=run_power_action, args=(act,), daemon=True).start()
 
         actions = [
-            ("🔒  Lock Screen", "swaylock (Super+L)", "lock", False),
-            ("🌙  Sleep (Suspend)", "Instant wake · locks first", "sleep", False),
-            ("❄️  Hibernate", hib["badge"], "hibernate", False),
-            ("⏳  Sleep → Hibernate", "Suspend then disk hibernate", "suspend-then-hibernate", False),
-            ("↻   Reboot", "Restart system", "reboot", False),
-            ("⏻   Shut Down", "Power off system", "poweroff", True),
-            ("⚙   Power & WoL Settings", "Timers, Lid, Hibernate & Fleet Wake", "settings", False),
+            ("🌙  Sleep & Snapshot", "Primary · saves live snapshot + locks", sleep_act, "accent"),
+            ("❄️  Deep Sleep (Hibernate)", hib["badge"], "hibernate", "normal"),
+            ("💾  Save Live Snapshot Now", snap_sub, "snapshot-save", "normal"),
+            ("↺   Restore Last Snapshot", "Reopen saved windows & terminal CWDs", "snapshot-restore", "normal"),
+            ("🔒  Lock Screen", "swaylock (Super+L)", "lock", "normal"),
+            ("⚙   Power & Snapshot Settings", "Timers, Battery Guard, Snapshots & WoL", "settings", "normal"),
+            ("↻   Restart", "Saves snapshot then reboots", "reboot", "normal"),
+            ("⏻   Power Off", "Requires second click to confirm", "poweroff", "danger"),
         ]
 
-        for label, sub, act, danger in actions:
+        first_btn = None
+        for label, sub, act, style in actions:
             btn = Gtk.Button()
-            btn.add_css_class("pwr-danger" if danger else "pwr-btn")
+            btn.add_css_class("pwr-accent" if style == "accent" else ("pwr-danger" if style == "danger" else "pwr-btn"))
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             l1 = Gtk.Label(label=label)
             l1.set_xalign(0.0)
@@ -900,13 +1395,18 @@ def _run_power_menu() -> int:
             row.append(l1)
             row.append(l2)
             btn.set_child(row)
-            btn.connect("clicked", lambda _b, k=act: _spawn_action(k))
+            btn.connect("clicked", lambda _b, k=act, b=btn, l=l1: _spawn_action(k, b, l))
             card.append(btn)
+            if first_btn is None:
+                first_btn = btn
 
         keys = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _kc, _mod):
             if keyval == Gdk.KEY_Escape:
                 win.close()
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and first_btn is not None:
+                _spawn_action(sleep_act)
                 return True
             return False
         keys.connect("key-pressed", _on_key)
@@ -914,6 +1414,8 @@ def _run_power_menu() -> int:
 
         win.set_child(card)
         win.present()
+        if first_btn is not None:
+            first_btn.grab_focus()
 
     app.connect("activate", _on_activate)
     app.run([])
@@ -983,11 +1485,13 @@ def _run_power_settings() -> int:
         t1.add_css_class("section-card")
 
         pb_dd = _make_dropdown(list(VALID_POWER_BUTTON_ACTIONS), VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
+        pbl_dd = _make_dropdown(list(VALID_POWER_LONG_ACTIONS), VALID_POWER_LONG_ACTIONS.index(cfg.get("power_button_long", "auto")))
         lb_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_battery"]))
         la_dd = _make_dropdown(list(VALID_LID_ACTIONS), VALID_LID_ACTIONS.index(cfg["lid_ac"]))
 
         for lbl_txt, widget in (
-            ("Power Button Press", pb_dd),
+            ("Power Button Short Press", pb_dd),
+            ("Power Button Long Press (auto = hibernate else suspend)", pbl_dd),
             ("Laptop Lid Close (Battery)", lb_dd),
             ("Laptop Lid Close (AC Power)", la_dd),
         ):
@@ -1039,7 +1543,41 @@ def _run_power_settings() -> int:
             grid.attach(ac_dd, 1, r_i, 1, 1)
             grid.attach(bt_dd, 2, r_i, 1, 1)
         t2.append(grid)
-        stack.add_titled(t2, "timers", "Sleep & Timers")
+
+        bg = cfg.get("battery_guard") or DEFAULT_CONFIG["battery_guard"]
+        bg_hdr = Gtk.Label(label="Battery Guard Thresholds (Low / Warning / Critical Banner / Auto-Sleep)")
+        bg_hdr.set_xalign(0.0)
+        t2.append(bg_hdr)
+        bg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bg_spins: Dict[str, Any] = {}
+        for lbl_b, key_b, lo_b, hi_b in (
+            ("Low %", "warn_pct", 10, 40),
+            ("Warn %", "urgent_pct", 8, 30),
+            ("Crit %", "critical_pct", 5, 25),
+            ("Sleep %", "action_pct", 3, 15),
+        ):
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            lb = Gtk.Label(label=lbl_b)
+            lb.add_css_class("sub-lbl")
+            sp = Gtk.SpinButton.new_with_range(lo_b, hi_b, 1)
+            sp.set_value(int(bg.get(key_b, DEFAULT_CONFIG["battery_guard"][key_b])))
+            bg_spins[key_b] = sp
+            vb.append(lb)
+            vb.append(sp)
+            bg_row.append(vb)
+        t2.append(bg_row)
+
+        voice_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        vl = Gtk.Label(label="Spoken Aither low-battery voice warnings (15% & 10%)")
+        vl.set_xalign(0.0)
+        vl.set_hexpand(True)
+        voice_sw = Gtk.Switch()
+        voice_sw.set_active(bool(bg.get("voice_warnings", True)))
+        voice_row.append(vl)
+        voice_row.append(voice_sw)
+        t2.append(voice_row)
+
+        stack.add_titled(t2, "timers", "Sleep & Guard")
 
         # --- Tab 3: Hibernate ---
         t3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1141,6 +1679,99 @@ def _run_power_settings() -> int:
 
         stack.add_titled(t4, "wol", "Wake-on-LAN")
 
+        # --- Tab 5: Live Snapshots & Universal Autosave ---
+        t5 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t5.add_css_class("section-card")
+        sn_cfg = cfg.get("snapshot") or DEFAULT_CONFIG["snapshot"]
+
+        sn_int_spin = Gtk.SpinButton.new_with_range(15, 600, 15)
+        sn_int_spin.set_value(int(sn_cfg.get("autosave_interval_s", 60)))
+        sn_max_spin = Gtk.SpinButton.new_with_range(5, 100, 5)
+        sn_max_spin.set_value(int(sn_cfg.get("max_snapshots", 30)))
+        sn_boot_sw = Gtk.Switch()
+        sn_boot_sw.set_active(bool(sn_cfg.get("auto_restore_on_boot", True)))
+
+        for lbl_s, w_s in (
+            ("Autosave interval (seconds)", sn_int_spin),
+            ("Auto-restore workspace on boot after power loss / reboot", sn_boot_sw),
+            ("Maximum unpinned snapshots retained", sn_max_spin),
+        ):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            l = Gtk.Label(label=lbl_s)
+            l.set_xalign(0.0)
+            l.set_hexpand(True)
+            r.append(l)
+            r.append(w_s)
+            t5.append(r)
+
+        sn_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sn_save_btn = Gtk.Button(label="💾 Save Snapshot Now")
+        sn_save_btn.add_css_class("pwr-accent")
+        sn_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        def _refresh_snaps() -> None:
+            while True:
+                ch = sn_list_box.get_first_child()
+                if ch is None:
+                    break
+                sn_list_box.remove(ch)
+            snap_bin = _find_snapshot_bin()
+            items: List[Dict[str, Any]] = []
+            if snap_bin:
+                try:
+                    out = subprocess.check_output([snap_bin, "list", "--json"], text=True, timeout=3)
+                    items = json.loads(out) or []
+                except Exception:
+                    items = []
+            if not items:
+                el = Gtk.Label(label="No snapshots saved yet. Click Save Snapshot Now.")
+                el.add_css_class("sub-lbl")
+                el.set_xalign(0.0)
+                sn_list_box.append(el)
+                return
+            for it in items[:8]:
+                sr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                sl = Gtk.Label(label=f"{it['id']}  ·  {it['windows']}w/{it['workspaces']}ws  ({it['reason']})")
+                sl.add_css_class("sub-lbl")
+                sl.set_xalign(0.0)
+                sl.set_hexpand(True)
+                rb = Gtk.Button(label="Restore")
+                rb.add_css_class("pwr-btn")
+                db = Gtk.Button(label="Delete")
+                db.add_css_class("pwr-danger")
+
+                def _do_r(_b, sid=it["id"]):
+                    if snap_bin:
+                        subprocess.Popen([snap_bin, "restore", sid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        status_lbl.set_text(f"Restoring {sid}…")
+
+                def _do_d(_b, sid=it["id"]):
+                    if snap_bin:
+                        subprocess.run([snap_bin, "delete", sid], check=False)
+                        _refresh_snaps()
+
+                rb.connect("clicked", _do_r)
+                db.connect("clicked", _do_d)
+                sr.append(sl)
+                sr.append(rb)
+                sr.append(db)
+                sn_list_box.append(sr)
+
+        def _on_snap_now(*_):
+            status_lbl.set_text("Saving live snapshot…")
+            def _w():
+                res = trigger_snapshot_save("settings", flush=True, background=False)
+                msg = f"✓ Saved {res.get('id')} ({res.get('windows', 0)}w)" if res.get("ok") else "Snapshot failed"
+                GLib.idle_add(lambda: (status_lbl.set_text(msg), _refresh_snaps(), False)[2])
+            threading.Thread(target=_w, daemon=True).start()
+
+        sn_save_btn.connect("clicked", _on_snap_now)
+        sn_actions.append(sn_save_btn)
+        t5.append(sn_actions)
+        t5.append(sn_list_box)
+        _refresh_snaps()
+        stack.add_titled(t5, "snapshots", "Live Snapshots")
+
         # --- Footer Save & Apply ---
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         save_btn = Gtk.Button(label="Save & Apply Live")
@@ -1156,11 +1787,20 @@ def _run_power_settings() -> int:
 
         def _on_save(*_):
             cfg["power_button"] = VALID_POWER_BUTTON_ACTIONS[pb_dd.get_selected()]
+            cfg["power_button_long"] = VALID_POWER_LONG_ACTIONS[pbl_dd.get_selected()]
             cfg["lid_battery"] = VALID_LID_ACTIONS[lb_dd.get_selected()]
             cfg["lid_ac"] = VALID_LID_ACTIONS[la_dd.get_selected()]
             for group in ("ac_timers", "battery_timers"):
                 for tk, dd in timer_widgets[group].items():
                     cfg[group][tk] = TIMER_CHOICES[dd.get_selected()][1]
+            cfg.setdefault("battery_guard", {})
+            for key_b, sp in bg_spins.items():
+                cfg["battery_guard"][key_b] = int(sp.get_value())
+            cfg["battery_guard"]["voice_warnings"] = bool(voice_sw.get_active())
+            cfg.setdefault("snapshot", {})
+            cfg["snapshot"]["autosave_interval_s"] = int(sn_int_spin.get_value())
+            cfg["snapshot"]["auto_restore_on_boot"] = bool(sn_boot_sw.get_active())
+            cfg["snapshot"]["max_snapshots"] = int(sn_max_spin.get_value())
             cfg["wol_wired"] = bool(wol_w_sw.get_active())
             cfg["wol_wifi"] = bool(wol_f_sw.get_active())
             save_config(cfg)
@@ -1214,7 +1854,19 @@ def _self_test() -> int:
     dry = arm_hibernate(size_gb=16, dry_run=True)
     assert dry["ok"] is True and dry["dry_run"] is True
 
-    print("awnix-power --self-test: PASS (config, logind/sleep/wol renderers, 102B magic packet, swayidle AC/Battery, hibernate readiness verified)")
+    up_no = render_upower_conf(cfg, hibernate_ready=False)
+    assert "PercentageLow=20" in up_no and "CriticalPowerAction=HybridSleep" in up_no
+    up_yes = render_upower_conf(cfg, hibernate_ready=True)
+    assert "CriticalPowerAction=Hibernate" in up_yes
+
+    g_state: Dict[str, Any] = {}
+    assert evaluate_battery_guard_step({"on_ac": False, "percent": 20, "status": "Discharging"}, cfg, g_state, False, 100.0) == ["warn_toast_20"]
+    assert evaluate_battery_guard_step({"on_ac": False, "percent": 15, "status": "Discharging"}, cfg, g_state, False, 110.0) == ["urgent_voice_and_snapshot_15"]
+    assert evaluate_battery_guard_step({"on_ac": False, "percent": 10, "status": "Discharging"}, cfg, g_state, False, 120.0) == ["critical_banner_10"]
+    assert evaluate_battery_guard_step({"on_ac": False, "percent": 5, "status": "Discharging"}, cfg, g_state, False, 130.0) == ["emergency_suspend"]
+    assert evaluate_battery_guard_step({"on_ac": True, "percent": 6, "status": "Charging"}, cfg, g_state, False, 140.0) == ["reset_on_ac"]
+
+    print("awnix-power --self-test: PASS (config, logind/sleep/wol/upower renderers, battery-guard 20/15/10/5%, 102B magic packet, swayidle AC/Battery, hibernate readiness verified)")
     return 0
 
 
@@ -1246,11 +1898,17 @@ def main(argv: List[str]) -> int:
             "config_file": str(CONFIG_FILE),
             "config": cfg,
             "battery": read_battery_summary(),
+            "battery_guard": cfg.get("battery_guard"),
             "hibernate": check_hibernate_readiness(),
             "nics": inspect_wol_interfaces(),
+            "last_snapshot": _read_last_snapshot_summary(),
         }
         print(json.dumps(payload, indent=2))
         return 0
+    if cmd == "battery-guard":
+        return _run_battery_guard()
+    if cmd == "critical-banner":
+        return _run_critical_battery_banner()
     if cmd == "apply":
         cfg = load_config()
         save_config(cfg)
