@@ -16,7 +16,7 @@ cursor-centered radial menu rendered in Cairo + PangoCairo:
   - Start typing any letter to seamlessly jump into instant command search (awnix-palette)
 
 Usage:
-  awnix-radial [--tier ask-aither|apps|files|media|decisions|settings] [--self-test]
+  awnix-radial [--daemon] [--toggle|--show|--hide] [--tier ask-aither|apps|files|media|decisions|settings] [--self-test]
 """
 
 from __future__ import annotations
@@ -26,11 +26,14 @@ import json
 import math
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # 8 Spirit Fairies orbiting the center Aither Prime orb (live-QA verified AitherChat + Agents Talk — ZERO AitherRelay!)
@@ -191,15 +194,39 @@ def _launch(cmd: str) -> None:
         pass
 
 
-def _read_quick_telemetry() -> Dict[str, str]:
-    """Fast non-blocking Linux stats for the center orb subtitle."""
-    info = {"gpu": "", "shell": "Desk"}
+def _socket_path() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-radial.sock"
+
+
+def _ensure_wayland_hypr_env() -> None:
+    """Populate WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE if launched from systemd --user."""
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def _read_shell_mode_state() -> str:
     try:
         state_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-shell-mode.state"
         if state_file.is_file() and state_file.read_text().strip() == "shell":
-            info["shell"] = "Encased"
+            return "Encased"
     except Exception:
         pass
+    return "Desk"
+
+
+def _query_nvidia_smi() -> str:
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
@@ -209,10 +236,229 @@ def _read_quick_telemetry() -> Dict[str, str]:
         ).strip()
         if out:
             used, tot, util = [x.strip() for x in out.splitlines()[0].split(",")[:3]]
-            info["gpu"] = f"5070 {used}/{tot}M · {util}%"
+            return f"5070 {used}/{tot}M · {util}%"
     except Exception:
         pass
-    return info
+    return ""
+
+
+def _read_quick_telemetry() -> Dict[str, str]:
+    """Linux stats for the center orb subtitle (used by background TelemetryCache)."""
+    return {"gpu": _query_nvidia_smi(), "shell": _read_shell_mode_state()}
+
+
+class TelemetryCache:
+    """Asynchronous background telemetry cache — NEVER blocks show/toggle on nvidia-smi."""
+
+    def __init__(
+        self,
+        interval_s: float = 5.0,
+        gpu_probe: Callable[[], str] = _query_nvidia_smi,
+        shell_probe: Callable[[], str] = _read_shell_mode_state,
+    ) -> None:
+        self._interval_s = max(0.2, float(interval_s))
+        self._gpu_probe = gpu_probe
+        self._shell_probe = shell_probe
+        self._lock = threading.Lock()
+        self._data: Dict[str, str] = {"gpu": "", "shell": self._shell_probe()}
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def get(self) -> Dict[str, str]:
+        """Instant non-blocking snapshot (zero subprocesses)."""
+        shell = self._shell_probe()
+        with self._lock:
+            self._data["shell"] = shell
+            return dict(self._data)
+
+    def refresh_once(self) -> Dict[str, str]:
+        gpu = self._gpu_probe()
+        shell = self._shell_probe()
+        with self._lock:
+            if gpu:
+                self._data["gpu"] = gpu
+            self._data["shell"] = shell
+            return dict(self._data)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.refresh_once()
+            except Exception:
+                pass
+            self._stop.wait(self._interval_s)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="awnix-radial-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+
+
+def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
+    """Parse Unix socket command: 'toggle', 'show [tier]', 'hide', or 'ping'."""
+    parts = raw.strip().split(None, 1)
+    if not parts:
+        return ("toggle", None)
+    action = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    if action not in ("toggle", "show", "hide", "ping"):
+        return ("toggle", None)
+    return (action, arg)
+
+
+def _send_daemon_command(
+    command: str, sock_path: Optional[Path] = None, timeout: float = 0.25
+) -> bool:
+    """Fast <2ms Unix socket client for pre-warmed awnix-radial --daemon."""
+    path = sock_path or _socket_path()
+    if not path.exists():
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        resp = sock.recv(64)
+        return resp.startswith(b"ok")
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class RadialSocketServer:
+    """Unix domain socket server dispatching toggle/show/hide to the GTK main loop."""
+
+    def __init__(
+        self,
+        on_command: Callable[[str, Optional[str]], None],
+        sock_path: Optional[Path] = None,
+    ) -> None:
+        self._on_command = on_command
+        self.sock_path = sock_path or _socket_path()
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        try:
+            os.chmod(self.sock_path, 0o600)
+        except OSError:
+            pass
+        srv.listen(16)
+        srv.settimeout(0.25)
+        self._sock = srv
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, name="awnix-radial-sock", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.2)
+                raw = conn.recv(256).decode("utf-8", errors="ignore")
+                action, arg = parse_daemon_command(raw)
+                if action != "ping":
+                    self._on_command(action, arg)
+                conn.sendall(b"ok\n")
+            except Exception:
+                try:
+                    conn.sendall(b"err\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+def _compute_hint_strip_layout(
+    cx: float, cy: float, width: float, height: float, r_outer: float
+) -> Optional[Tuple[float, float, int]]:
+    """Return (hint_x, hint_y, max_w) clamped cleanly inside monitor width."""
+    hint_y = cy + r_outer + 28.0
+    if hint_y >= height - 16.0:
+        return None
+    max_w = max(80, int(width - 48))
+    half_w = max_w / 2.0
+    left_bound = 24.0 + half_w
+    right_bound = max(left_bound, width - 24.0 - half_w)
+    hint_x = max(left_bound, min(right_bound, cx))
+    return (hint_x, hint_y, max_w)
+
+
+def _hypr_ipc_json(cmd: str) -> Optional[Any]:
+    """Direct Hyprland Unix IPC query (<0.5ms vs spawning hyprctl)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return None
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt_dir / "hypr" / sig / ".socket.sock"
+    if not sock_path.exists():
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.2)
+        sock.connect(str(sock_path))
+        sock.sendall(cmd.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            buf = sock.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _angle_norm(a: float) -> float:
@@ -226,21 +472,32 @@ def _angle_diff(a: float, b: float) -> float:
 
 def _read_cursor_local_pos() -> Optional[Tuple[float, float]]:
     """Query Hyprland cursor position relative to the focused monitor (logical coords)."""
-    if not shutil.which("hyprctl"):
-        return None
+    c = _hypr_ipc_json("j/cursorpos")
+    if c is None:
+        if not shutil.which("hyprctl"):
+            return None
+        try:
+            raw_c = subprocess.check_output(
+                ["hyprctl", "cursorpos", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+            )
+            c = json.loads(raw_c)
+        except Exception:
+            return None
     try:
-        raw_c = subprocess.check_output(
-            ["hyprctl", "cursorpos", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
-        )
-        c = json.loads(raw_c)
         gx, gy = float(c["x"]), float(c["y"])
     except Exception:
         return None
+
+    mons = _hypr_ipc_json("j/monitors")
+    if mons is None and shutil.which("hyprctl"):
+        try:
+            raw_m = subprocess.check_output(
+                ["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
+            )
+            mons = json.loads(raw_m)
+        except Exception:
+            mons = None
     try:
-        raw_m = subprocess.check_output(
-            ["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.4
-        )
-        mons = json.loads(raw_m)
         if isinstance(mons, list):
             for m in mons:
                 if m.get("focused"):
@@ -278,7 +535,18 @@ def _clamp_center(
     return (cx, cy)
 
 
-def _run_radial(initial_tier: Optional[str] = None) -> int:
+def _resolve_tier_index(tier_name: Optional[str]) -> int:
+    if not tier_name:
+        return -1
+    norm_t = tier_name.strip().lower().replace("_", "-")
+    for i, t in enumerate(RADIAL_TIERS):
+        if t["id"] == norm_t or t["label"].lower().replace(" ", "-") == norm_t:
+            return i
+    return -1
+
+
+def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int:
+    _ensure_wayland_hypr_env()
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -300,30 +568,26 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
     except Exception:
         layer_shell = None
 
-    # Singleton lock so pressing Alt+Space twice toggles cleanly closed!
     rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     pid_file = rt_dir / "awnix-radial.pid"
-    if pid_file.is_file():
-        try:
-            old_pid = int(pid_file.read_text().strip())
-            if old_pid != os.getpid():
-                os.kill(old_pid, 15)
+    if not daemon:
+        # Singleton lock so pressing Alt+Space twice toggles cleanly closed in standalone mode
+        if pid_file.is_file():
+            try:
+                old_pid = int(pid_file.read_text().strip())
+                if old_pid != os.getpid():
+                    os.kill(old_pid, 15)
+                    pid_file.unlink(missing_ok=True)
+                    return 0
+            except (ValueError, ProcessLookupError, PermissionError):
                 pid_file.unlink(missing_ok=True)
-                return 0
-        except (ValueError, ProcessLookupError, PermissionError):
-            pid_file.unlink(missing_ok=True)
-    pid_file.write_text(str(os.getpid()))
+        pid_file.write_text(str(os.getpid()))
 
-    telemetry = _read_quick_telemetry()
-    cursor_origin = _read_cursor_local_pos()
+    telemetry_cache = TelemetryCache(interval_s=5.0)
+    telemetry_cache.start()
 
-    init_idx = -1
-    if initial_tier:
-        norm_t = initial_tier.strip().lower().replace("_", "-")
-        for i, t in enumerate(RADIAL_TIERS):
-            if t["id"] == norm_t or t["label"].lower().replace(" ", "-") == norm_t:
-                init_idx = i
-                break
+    cursor_origin = None if daemon else _read_cursor_local_pos()
+    init_idx = _resolve_tier_index(initial_tier)
 
     state: Dict[str, Any] = {
         "t0": time.monotonic(),
@@ -333,12 +597,13 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
         "hover_fairy": -1,
         "hover_center": False,
         "bloom": 1.0 if init_idx >= 0 else 0.0,
-        "open_anim": 0.0,
+        "open_anim": 1.0,
         "mx": -1.0,
         "my": -1.0,
         "cursor_origin": cursor_origin,
         "fairy_pos": [],  # list of (idx, x, y, r)
         "child_arcs": [],  # list of (child_idx, a0, a1, r_in, r_out, cmd, label, hint)
+        "tick_id": 0,
     }
 
     # Radii for our multi-ring constellation
@@ -391,7 +656,12 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
         cr.arc_negative(cx, cy, r_in, a1, a0)
         cr.close_path()
 
+    sock_server_ref: List[Optional[RadialSocketServer]] = [None]
+
     def _on_activate(a: Gtk.Application) -> None:
+        if daemon:
+            a.hold()
+
         # Fully transparent window CSS — ZERO dark square box!
         css = Gtk.CssProvider()
         css.load_from_data(b"window, .background { background-color: transparent; background: none; }")
@@ -408,7 +678,10 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
             layer_shell.set_namespace(win, "awnix-radial")
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_exclusive_zone(win, -1)
-            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            layer_shell.set_keyboard_mode(
+                win,
+                layer_shell.KeyboardMode.NONE if daemon else layer_shell.KeyboardMode.EXCLUSIVE,
+            )
             for edge in (
                 layer_shell.Edge.TOP,
                 layer_shell.Edge.BOTTOM,
@@ -675,6 +948,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
             cr.stroke()
 
             # Dynamic Center Readout (shows whatever fairy / tier / child you're hovering!)
+            telemetry = telemetry_cache.get()
             title = "AITHER"
             sub = f"Shell: {telemetry['shell']}"
             sub2 = telemetry["gpu"] or "Type to search"
@@ -709,16 +983,18 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
             _draw_text_centered(cr, sub, cx, cy + 4.0, "Inter, Sans 8", (0.90, 0.94, 0.98, 0.95), max_w=108)
             _draw_text_centered(cr, sub2, cx, cy + 19.0, "JetBrains Mono, Monospace 6.5", (0.56, 0.63, 0.76, 0.90), max_w=108)
 
-            # Bottom compact hint strip (subtle, floating, zero box clutter)
-            hint_y = cy + R_T2_OUT + 28.0
-            if hint_y < height - 16:
+            # Bottom compact hint strip (clamped cleanly inside monitor width)
+            hint_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), R_T2_OUT)
+            if hint_layout is not None:
+                hint_x, hint_y, hint_max_w = hint_layout
                 _draw_text_centered(
                     cr,
                     "1–6 Rings  ·  Scroll Rotate  ·  Click Fairy Summon  ·  Type to Search  ·  Esc Close",
-                    cx,
+                    hint_x,
                     hint_y,
                     "JetBrains Mono, Monospace 8",
                     (0.68, 0.75, 0.86, 0.85 * oa),
+                    max_w=hint_max_w,
                 )
 
             cr.restore()
@@ -800,6 +1076,65 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
         scroll.connect("scroll", _on_scroll)
         area.add_controller(scroll)
 
+        def _stop_tick() -> None:
+            tid = state.get("tick_id", 0)
+            if tid:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                state["tick_id"] = 0
+
+        # Smooth 60 FPS animation tick (orbiting fairies + Tier-2 bloom spring)
+        def _tick() -> bool:
+            if not win.get_visible():
+                state["tick_id"] = 0
+                return False
+            if state["open_anim"] < 1.0:
+                state["open_anim"] = min(1.0, state["open_anim"] + 0.28)
+            if state["active_tier"] >= 0 and state["bloom"] < 1.0:
+                state["bloom"] = min(1.0, state["bloom"] + 0.28)
+            elif state["active_tier"] < 0 and state["bloom"] > 0.0:
+                state["bloom"] = max(0.0, state["bloom"] - 0.24)
+            area.queue_draw()
+            return True
+
+        def _ensure_tick() -> None:
+            if not state.get("tick_id"):
+                state["tick_id"] = GLib.timeout_add(16, _tick)
+
+        def _hide_window() -> None:
+            _stop_tick()
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            win.set_visible(False)
+
+        def _show_window(tier_arg: Optional[str] = None) -> None:
+            state["cursor_origin"] = _read_cursor_local_pos()
+            idx = _resolve_tier_index(tier_arg)
+            state["t0"] = time.monotonic()
+            state["active_tier"] = idx
+            state["hover_tier"] = -1
+            state["hover_child"] = -1
+            state["hover_fairy"] = -1
+            state["hover_center"] = False
+            state["bloom"] = 1.0 if idx >= 0 else 0.0
+            state["open_anim"] = 1.0
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+                win.set_visible(True)
+            else:
+                win.set_visible(True)
+                win.present()
+            area.queue_draw()
+            _ensure_tick()
+
+        def _dismiss() -> None:
+            if daemon:
+                _hide_window()
+            else:
+                win.close()
+
         click = Gtk.GestureClick.new()
         click.set_button(0)
 
@@ -812,35 +1147,35 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
                     state["bloom"] = 0.0
                     area.queue_draw()
                 else:
-                    win.close()
+                    _dismiss()
                 return
             if btn != 1:
                 return
             _hit_test(x, y)
             if state["hover_center"]:
                 _launch("awnix-shell-mode toggle")
-                win.close()
+                _dismiss()
                 return
             if state["hover_fairy"] >= 0:
                 sp = SPIRIT_FAIRIES[state["hover_fairy"]]
                 _record_radial_habit(f"slot_{sp['id']}", sp["name"])
                 _launch(sp["cmd"])
-                win.close()
+                _dismiss()
                 return
             if state["hover_child"] >= 0 and state["active_tier"] >= 0:
                 ch = RADIAL_TIERS[state["active_tier"]]["children"][state["hover_child"]]
                 _record_radial_habit(ch["id"], ch["label"])
                 _launch(ch["cmd"])
-                win.close()
+                _dismiss()
                 return
             if state["hover_tier"] >= 0:
                 t = RADIAL_TIERS[state["hover_tier"]]
                 _record_radial_habit(t["id"], t["label"])
                 _launch(t["default_cmd"])
-                win.close()
+                _dismiss()
                 return
             # Clicked outside constellation -> dismiss cleanly
-            win.close()
+            _dismiss()
 
         click.connect("pressed", _on_press)
         area.add_controller(click)
@@ -849,7 +1184,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
 
         def _on_key(_ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _mod: Gdk.ModifierType) -> bool:
             if keyval == Gdk.KEY_Escape:
-                win.close()
+                _dismiss()
                 return True
             if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
                 n = len(RADIAL_TIERS)
@@ -868,7 +1203,7 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
                     _launch(RADIAL_TIERS[state["active_tier"]]["default_cmd"])
                 else:
                     _launch("awnix-shell-mode toggle")
-                win.close()
+                _dismiss()
                 return True
             if Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
                 idx = keyval - Gdk.KEY_1
@@ -882,40 +1217,67 @@ def _run_radial(initial_tier: Optional[str] = None) -> int:
                 ch = chr(uni)
                 if ch.isalpha() or ch in (">", "?", "@"):
                     _launch("awnix-palette")
-                    win.close()
+                    _dismiss()
                     return True
             return False
 
         keys.connect("key-pressed", _on_key)
         win.add_controller(keys)
 
-        # Smooth 60 FPS animation tick (orbiting fairies + Tier-2 bloom spring)
-        def _tick() -> bool:
-            if not win.get_visible():
-                return False
-            if state["open_anim"] < 1.0:
-                state["open_anim"] = min(1.0, state["open_anim"] + 0.16)
-            if state["active_tier"] >= 0 and state["bloom"] < 1.0:
-                state["bloom"] = min(1.0, state["bloom"] + 0.24)
-            elif state["active_tier"] < 0 and state["bloom"] > 0.0:
-                state["bloom"] = max(0.0, state["bloom"] - 0.18)
-            area.queue_draw()
-            return True
-
-        GLib.timeout_add(16, _tick)
-
         win.set_child(area)
-        win.present()
+
+        if daemon:
+            def _on_close_request(_w: Gtk.Window) -> bool:
+                _hide_window()
+                return True
+
+            win.connect("close-request", _on_close_request)
+            win.set_visible(False)
+
+            def _handle_daemon_cmd(action: str, arg: Optional[str]) -> None:
+                def _apply() -> bool:
+                    if action == "hide":
+                        _hide_window()
+                    elif action == "show":
+                        _show_window(arg)
+                    else:  # toggle
+                        if win.get_visible():
+                            _hide_window()
+                        else:
+                            _show_window(arg)
+                    return False
+
+                GLib.idle_add(_apply)
+
+            srv = RadialSocketServer(_handle_daemon_cmd)
+            srv.start()
+            sock_server_ref[0] = srv
+        else:
+            _ensure_tick()
+            win.present()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(app.quit)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
 
     app.connect("activate", _on_activate)
     try:
         app.run([])
     finally:
-        try:
-            if pid_file.is_file() and pid_file.read_text().strip() == str(os.getpid()):
-                pid_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if sock_server_ref[0] is not None:
+            sock_server_ref[0].stop()
+        telemetry_cache.stop()
+        if not daemon:
+            try:
+                if pid_file.is_file() and pid_file.read_text().strip() == str(os.getpid()):
+                    pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 
@@ -954,11 +1316,29 @@ def _self_test() -> int:
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+    daemon = "--daemon" in argv
     tier = None
     for i, a in enumerate(argv[1:], start=1):
         if a == "--tier" and i + 1 < len(argv):
             tier = argv[i + 1]
-    return _run_radial(initial_tier=tier)
+    if daemon:
+        return _run_radial(initial_tier=tier, daemon=True)
+
+    # Fast <2ms client path when pre-warmed daemon is listening on Unix socket
+    if "--hide" in argv:
+        cmd = "hide"
+    elif "--show" in argv:
+        cmd = f"show {tier}" if tier else "show"
+    elif tier:
+        cmd = f"show {tier}"
+    else:
+        cmd = "toggle"
+
+    if _send_daemon_command(cmd):
+        return 0
+    if "--hide" in argv:
+        return 0
+    return _run_radial(initial_tier=tier, daemon=False)
 
 
 if __name__ == "__main__":
