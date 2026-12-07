@@ -127,8 +127,22 @@ def _work_area() -> Tuple[int, int, int, int]:
     return (rx0, ry0, max(640, mw - rx0 - rx1), max(420, mh - ry0 - ry1))
 
 
+def _is_portal_or_modal(c: Dict[str, Any]) -> bool:
+    """True for xdg-desktop-portal / file-chooser / confirmation modal dialogs."""
+    cls = str(c.get("class") or "").strip().lower()
+    if (
+        cls.startswith("xdg-desktop-portal")
+        or cls.startswith("org.freedesktop.impl.portal.")
+        or cls in ("zenity", "kdialog")
+    ):
+        return True
+    return bool(c.get("modal"))
+
+
 def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
+        return False
+    if _is_portal_or_modal(c):
         return False
     cls = str(c.get("class") or "")
     if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
@@ -148,6 +162,12 @@ def apply_tile() -> int:
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
+    if any(
+        _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
+        for c in clients
+    ):
+        return 0
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     cmds = [f"dispatch settiled address:{c['address']}" for c in wins if c.get("floating")]
     hypr_batch(cmds)
@@ -165,6 +185,12 @@ def apply_stack_others(focus_addr: str = "") -> int:
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
+    if any(
+        _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
+        for c in clients
+    ):
+        return 0
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     if len(wins) < 2:
         return len(wins)
@@ -244,6 +270,12 @@ def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
+    if any(
+        _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
+        for c in clients
+    ):
+        return 0
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     if not wins:
         return 0
@@ -351,6 +383,12 @@ def apply_click_in_cascade(addr: str) -> None:
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
+    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
+    if any(
+        _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
+        for c in clients
+    ):
+        return
     wins = [c for c in clients if _is_user_win(c, ws_id)]
     target = next((c for c in wins if str(c["address"]) == addr), None)
     if not target:
