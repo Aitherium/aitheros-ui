@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# awnix-aitherone — Launch local-first AitherOne Microsoft Office Suite (:8224)
+# awnix-aitherone — Launch Unified AitherOne Desktop Workspace & Local-First Office (:8224)
 # Ensures aither-one.service is awake, then opens a chromeless Wayland app window
 # via awnix-open-app (no raw chromium-browser or browser tabs).
 set -euo pipefail
 
-HASH="${1:-}"
+ARG="${1:-}"
 BASE="http://127.0.0.1:8224"
 
 if ! curl -sf --max-time 0.8 "${BASE}/health" >/dev/null 2>&1; then
@@ -17,5 +17,14 @@ if ! curl -sf --max-time 0.8 "${BASE}/health" >/dev/null 2>&1; then
     done
 fi
 
-TARGET="${BASE}/${HASH}"
+if [[ -z "${ARG}" ]]; then
+    TARGET="${BASE}/"
+elif [[ "${ARG}" == \#* || "${ARG}" == \?* ]]; then
+    TARGET="${BASE}/${ARG}"
+else
+    FILE_PATH="${ARG#file://}"
+    ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "${FILE_PATH}")"
+    TARGET="${BASE}/?open=${ENCODED}"
+fi
+
 exec "$HOME/.local/bin/awnix-open-app" "$TARGET" "aitherone"

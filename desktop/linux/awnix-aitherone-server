@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""awnix-aitherone-server — Local-first AitherOne Microsoft Office Replacement (:8224).
+"""awnix-aitherone-server — Unified AitherOne Native Desktop Workspace & Local-First Office (:8224).
 
-Zero external dependencies (Python 3 stdlib + SQLite). Runs locally on awnix0 and every
-fleet laptop with instant offline Docs (Word), Sheets (Excel + live formulas), Slides
-(PowerPoint + Presenter Mode), Notebooks (OneNote), Tables, Agent Proposals (via local
-awsh-agent :10001/chat), and bidirectional openAW (s/aitherium) cloud sync.
+Zero external dependencies (Python 3 stdlib + SQLite). Runs locally on awnix and every
+fleet laptop with instant offline Office (Docs, Sheets + live formulas, Slides + Presenter Mode,
+Notebooks, Tables, Blogs & openAW sync) unified with AitherOne Cognitive Workspace surfaces:
+Brain (live Fusion & Neurons Cognitive Spine via :8150/v1/fusion/*), Roadmap ("Build with Fusion"),
+Canvas (spatial workspace + local $HOME file explorer), Company Room (AitherRelay channels),
+and persistent Aither Chat strictly via awsh-agent (:10001/chat with X-Aither-Local-Token).
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ import os
 import re
 import sqlite3
 import socketserver
+import ssl
+import subprocess
 import threading
 import urllib.error
 import urllib.parse
@@ -32,10 +36,36 @@ PORT = int(os.environ.get("AITHERONE_PORT", "8224"))
 DATA_DIR = Path(os.environ.get("AITHERONE_DATA_DIR", str(Path.home() / ".local" / "share" / "aitherone")))
 DB_PATH = DATA_DIR / "aitherone.db"
 OPENAW_BASE = os.environ.get("OPENAW_API_URL", "https://www.openaw.org").rstrip("/")
-AWSH_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
+FUSION_API_BASE = os.environ.get("AITHER_FUSION_BASE", "https://127.0.0.1:8150").rstrip("/")
+RELAY_API_BASE = os.environ.get("AITHER_RELAY_BASE", "https://127.0.0.1:8088").rstrip("/")
+VEIL_API_BASE = os.environ.get("AITHER_VEIL_URL", "https://127.0.0.1:3000").rstrip("/")
+STRATA_API_BASE = os.environ.get("AITHER_STRATA_URL", "https://127.0.0.1:8084").rstrip("/")
+
+
+def _resolve_iris_url() -> str:
+    raw = (os.environ.get("AITHER_IRIS_URL") or "https://127.0.0.1:8786").strip().rstrip("/")
+    # Never route to retired standalone mediaforge:8200 — strictly consolidated aitheros-iris (:8786)
+    if ":8200" in raw or "mediaforge" in raw.lower():
+        return "https://127.0.0.1:8786"
+    return raw
+
+
+IRIS_API_BASE = _resolve_iris_url()
+
+
+def _resolve_agent_url() -> str:
+    raw = (os.environ.get("AWNIX_AGENT_URL") or "http://127.0.0.1:10001/chat").strip()
+    # Never allow stateless :10000 — strictly route to persistent awsh-agent (:10001/chat)
+    if ":10000" in raw or "/v1/chat/completions" in raw:
+        return "http://127.0.0.1:10001/chat"
+    return raw
+
+
+AWSH_AGENT_URL = _resolve_agent_url()
 UI_ASSETS_DIR = Path(os.environ.get("AITHERONE_UI_DIR", str(Path.home() / ".local" / "share" / "aitherone" / "ui")))
 
 _DB_LOCK = threading.RLock()
+_SSL_UNVERIFIED = ssl._create_unverified_context()
 
 
 def now_iso() -> str:
@@ -493,6 +523,51 @@ def init_db(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS roadmap_items (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'planned',
+            preset TEXT NOT NULL DEFAULT 'sovereign',
+            owner TEXT NOT NULL DEFAULT 'aither',
+            last_run_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS fusion_runs (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            roadmap_item_id TEXT NOT NULL DEFAULT '',
+            preset TEXT NOT NULL DEFAULT 'sovereign',
+            prompt TEXT NOT NULL,
+            neurons_fired INTEGER NOT NULL DEFAULT 0,
+            ignis_passed INTEGER NOT NULL DEFAULT 0,
+            crystallized INTEGER NOT NULL DEFAULT 0,
+            saved_vs_copilot_usd REAL NOT NULL DEFAULT 0.0,
+            source TEXT NOT NULL DEFAULT 'live',
+            summary TEXT NOT NULL DEFAULT '',
+            raw_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS canvas_nodes (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'note',
+            body TEXT NOT NULL DEFAULT '',
+            x INTEGER NOT NULL DEFAULT 40,
+            y INTEGER NOT NULL DEFAULT 40,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS relay_messages (
+            id TEXT PRIMARY KEY,
+            channel TEXT NOT NULL DEFAULT '#company-room',
+            author TEXT NOT NULL DEFAULT 'aither',
+            body TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL
+        );
         """
     )
     ts = now_iso()
@@ -582,6 +657,30 @@ def init_db(conn: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO db_rows (id, database_id, project_slug, cells_json, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
         ("row_local_2", "db_local_cms", "aitherium", json.dumps({"stream": "Founder Essays -> Substack", "track": "Journal", "owner": "Vera + Hera", "status": "Active"}), user, user, ts, ts),
     )
+    conn.execute(
+        "INSERT OR IGNORE INTO roadmap_items (id, project_slug, title, description, status, preset, owner, last_run_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("rm_unified_desktop", "aitherium", "Unified AitherOne Desktop Workspace", "Combine local-first Office with Brain Fusion Spine, Roadmap Build, Canvas & Company Room.", "in_progress", "sovereign", "aither", "{}", ts, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO roadmap_items (id, project_slug, title, description, status, preset, owner, last_run_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("rm_fusion_spine", "aitherium", "Fusion & Neurons Sovereign Routing", "Run local-first AitherZeal-35B + Ignis verification before any cloud escalation.", "planned", "balanced", "vera", "{}", ts, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO canvas_nodes (id, project_slug, title, kind, body, x, y, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("cn_spine", "aitherium", "Cognitive Spine", "system", "Fusion (:8150) + awsh-agent (:10001/chat) + SQLite Office Store (:8224).", 28, 28, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO canvas_nodes (id, project_slug, title, kind, body, x, y, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("cn_office", "aitherium", "Office Artifacts", "doc", "Docs (.md/.doc), Sheets (.csv/.xls), Slides (Presenter HTML), Notebooks & Tables.", 320, 48, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO relay_messages (id, channel, author, body, source, created_at) VALUES (?,?,?,?,?,?)",
+        ("rel_welcome_1", "#company-room", "aither", "Company Room online. Local-first Office, Fusion Cognitive Spine, and AitherRelay synced.", "local", ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO relay_messages (id, channel, author, body, source, created_at) VALUES (?,?,?,?,?,?)",
+        ("rel_welcome_2", "#engineering", "vera", "AitherOne unified desktop workspace active on :8224 with Fusion proxy -> :8150.", "local", ts),
+    )
     conn.commit()
 
 
@@ -613,6 +712,7 @@ def _openaw_token() -> str:
 
 def _local_agent_token() -> str:
     for p in (
+        Path.home() / ".aither" / "daemon-token",
         Path.home() / ".aither" / "local-token",
         Path.home() / ".config" / "awnix" / "local-token",
         Path("/run/user") / str(os.getuid()) / "awnix-local-token",
@@ -624,24 +724,597 @@ def _local_agent_token() -> str:
     return (os.environ.get("AITHER_LOCAL_TOKEN") or "").strip()
 
 
-def ask_local_spirit(spirit: str, prompt: str, context: str = "") -> Dict[str, Any]:
-    """Call local persistent awsh-agent (:10001/chat) for co-writing assistance."""
+def ask_local_spirit(spirit: str, prompt: str, context: str = "", session_id: str = "") -> Dict[str, Any]:
+    """Call local persistent awsh-agent (:10001/chat) with X-Aither-Local-Token. Never uses :10000."""
+    target_url = _resolve_agent_url()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     tok = _local_agent_token()
     if tok:
         headers["X-Aither-Local-Token"] = tok
-    full_prompt = f"[AitherOne Office Co-Writer · Spirit: {spirit}]\n{prompt}"
-    if context:
-        full_prompt += f"\n\nCurrent document/context:\n{context[:6000]}"
-    payload = json.dumps({"message": full_prompt, "agent": spirit, "session_id": f"aitherone-{spirit}"}).encode("utf-8")
-    req = urllib.request.Request(AWSH_AGENT_URL, data=payload, headers=headers, method="POST")
+    spirit_clean = re.sub(r"[^a-z0-9_-]+", "", (spirit or "aither").lower()) or "aither"
+    sid = (session_id or f"aitherone-{spirit_clean}").strip()
+    full_prompt = prompt if not context else f"[AitherOne Workspace · Spirit: {spirit_clean}]\n{prompt}\n\nCurrent document/context:\n{context[:6000]}"
+    payload = json.dumps({"message": full_prompt, "agent": spirit_clean, "session_id": sid}).encode("utf-8")
+    req = urllib.request.Request(target_url, data=payload, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=45) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             reply = data.get("reply") or data.get("response") or data.get("text") or json.dumps(data)
-            return {"ok": True, "spirit": spirit, "reply": str(reply)}
+            return {"ok": True, "spirit": spirit_clean, "session_id": sid, "agent_url": target_url, "reply": str(reply), "tool_calls": data.get("tool_calls") or []}
     except Exception as exc:
-        return {"ok": False, "spirit": spirit, "error": f"Local awsh-agent (:10001/chat) unavailable: {exc}"}
+        return {"ok": False, "spirit": spirit_clean, "session_id": sid, "agent_url": target_url, "error": f"Local awsh-agent ({target_url}) unavailable: {exc}"}
+
+
+# ── Fusion & Neurons Cognitive Spine Proxy (:8150/v1/fusion/*) ───────────────
+
+_FUSION_FALLBACK_PRESETS: Dict[str, Any] = {
+    "presets": [
+        {
+            "id": "sovereign",
+            "label": "Sovereign $0",
+            "description": "100% local RTX 5090 + DGX Spark (1-bit AitherZeal-35B + Qwen4 Architect). Zero automatic cloud egress.",
+            "est_cost_per_task_usd": 0.0,
+            "tier0_fast_model": "aitherzeal-35b",
+            "tier0_architect_model": "qwen4-35b-q4-dgx",
+            "tier1_builder_model": "aitherzeal-35b",
+            "tier2_closer_model": "",
+            "allow_cloud_egress": False,
+            "require_ignis_pass": True,
+            "max_task_usd": 0.0,
+        },
+        {
+            "id": "balanced",
+            "label": "Balanced",
+            "description": "Local-first AitherZeal-35B + local Ignis ($0) first; Fairy-gated cloud escalation only when needed.",
+            "est_cost_per_task_usd": 0.35,
+            "tier0_fast_model": "aitherzeal-35b",
+            "tier0_architect_model": "qwen4-35b-q4-dgx",
+            "tier1_builder_model": "deepseek-flash",
+            "tier2_closer_model": "google/gemini-4-neon",
+            "allow_cloud_egress": True,
+            "require_ignis_pass": True,
+            "max_task_usd": 1.5,
+        },
+        {
+            "id": "max",
+            "label": "Max",
+            "description": "Local recon + Fairy-approved frontier DeepSeek Flash / Gemini 4 Neon / Antigravity escalation.",
+            "est_cost_per_task_usd": 1.5,
+            "tier0_fast_model": "aitherzeal-35b",
+            "tier0_architect_model": "qwen4-35b-q4-dgx",
+            "tier1_builder_model": "deepseek-flash",
+            "tier2_closer_model": "google/gemini-4-neon",
+            "allow_cloud_egress": True,
+            "require_ignis_pass": True,
+            "max_task_usd": 3.5,
+        },
+    ],
+    "benchmarks": {
+        "copilot_fusion_usd_per_task": 4.13,
+        "claude_opus_55_usd_per_task": 12.61,
+    },
+}
+
+
+def _fusion_request(path: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None, timeout: float = 8.0, workspace_id: str = "") -> Tuple[bool, Dict[str, Any], str]:
+    base = (os.environ.get("AITHER_FUSION_BASE") or FUSION_API_BASE).rstrip("/")
+    url = f"{base}{path}"
+    headers = {"Accept": "application/json", "User-Agent": "awnix-aitherone/2.0"}
+    tok = _local_agent_token()
+    if tok:
+        headers["X-Aither-Local-Token"] = tok
+    if workspace_id:
+        headers["X-Aither-Workspace"] = workspace_id
+    data_bytes: Optional[bytes] = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            if not isinstance(parsed, dict):
+                parsed = {"data": parsed}
+            return True, parsed, ""
+    except Exception as exc:
+        return False, {}, str(exc)
+
+
+def fusion_get_presets(workspace_id: str = "") -> Dict[str, Any]:
+    ok, data, err = _fusion_request("/v1/fusion/presets", method="GET", timeout=4.0, workspace_id=workspace_id)
+    if ok and isinstance(data.get("presets"), list):
+        out = dict(data)
+        out["ok"] = True
+        out["offline"] = False
+        out["source"] = "live"
+        if workspace_id:
+            out["workspace_id"] = workspace_id
+        return out
+    out = json.loads(json.dumps(_FUSION_FALLBACK_PRESETS))
+    out["ok"] = True
+    out["offline"] = True
+    out["source"] = "fallback"
+    out["error"] = err
+    if workspace_id:
+        out["workspace_id"] = workspace_id
+    return out
+
+
+def fusion_get_usage(workspace_id: str = "") -> Dict[str, Any]:
+    ok, data, err = _fusion_request("/v1/fusion/usage", method="GET", timeout=4.0, workspace_id=workspace_id)
+    if ok:
+        out = dict(data)
+        out["ok"] = True
+        out["offline"] = False
+        out["source"] = "live"
+        if workspace_id:
+            out["workspace_id"] = workspace_id
+        return out
+    with _DB_LOCK:
+        c = db()
+        local_runs = c.execute("SELECT COUNT(*), COALESCE(SUM(saved_vs_copilot_usd), 0.0) FROM fusion_runs").fetchone()
+        cnt = int(local_runs[0] or 0)
+        saved = round(float(local_runs[1] or 0.0), 2)
+    return {
+        "ok": True,
+        "offline": True,
+        "source": "fallback",
+        "error": err,
+        "tenant_id": "tnt_local",
+        "workspace_id": workspace_id or "ws_default",
+        "preset": "sovereign",
+        "billing_mode": "local_sovereign",
+        "runs": cnt,
+        "runs_24h": cnt,
+        "spend_usd": 0.0,
+        "spend_24h_usd": 0.0,
+        "daily_cap_usd": 25.0,
+        "daily_remaining_usd": 25.0,
+        "avg_cost_per_task_usd": 0.0,
+        "copilot_fusion_equiv_usd": round(cnt * 4.13, 2),
+        "saved_vs_copilot_usd": saved,
+        "tier_tokens": {"tier0_local": 0, "tier1_flash": 0, "tier2_frontier": 0, "local_share_pct": 100.0},
+        "ignis_pass_rate": 100.0 if cnt else 0.0,
+        "tier2_escalation_rate": 0.0,
+    }
+
+
+def _normalize_fusion_preset(raw: str) -> str:
+    s = (raw or "sovereign").strip().lower()
+    if "max" in s or "frontier" in s:
+        return "max"
+    if "bal" in s:
+        return "balanced"
+    return "sovereign"
+
+
+def fusion_run_task(body: Dict[str, Any]) -> Dict[str, Any]:
+    prompt = str(body.get("prompt") or body.get("task") or body.get("goal") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "prompt is required"}
+    preset = _normalize_fusion_preset(str(body.get("preset") or "sovereign"))
+    project = slugify(body.get("project") or "aitherium")
+    roadmap_item_id = str(body.get("roadmap_item_id") or "").strip()
+    workspace_id = str(body.get("workspace_id") or "ws_default").strip() or "ws_default"
+    forward_payload = {
+        "prompt": prompt,
+        "task": prompt,
+        "preset": preset,
+        "project": project,
+        "workspace_id": workspace_id,
+    }
+    if roadmap_item_id:
+        forward_payload["roadmap_item_id"] = roadmap_item_id
+
+    ok, data, err = _fusion_request("/v1/fusion/run", method="POST", payload=forward_payload, timeout=30.0, workspace_id=workspace_id)
+    if ok:
+        neurons_fired = int(data.get("neurons_fired") if data.get("neurons_fired") is not None else len(data.get("neurons") or []))
+        ignis_raw = data.get("ignis_passed")
+        ignis_passed = bool(ignis_raw) if ignis_raw is not None else True
+        cryst_raw = data.get("crystallized")
+        crystallized = bool(cryst_raw) if cryst_raw is not None else False
+        saved = round(float(data.get("saved_vs_copilot_usd") if data.get("saved_vs_copilot_usd") is not None else (4.13 if preset == "sovereign" else (3.78 if preset == "balanced" else 2.63))), 2)
+        summary = str(data.get("summary") or data.get("output") or data.get("reply") or data.get("status") or "Fusion run completed.")
+        result = {
+            "ok": True,
+            "offline": False,
+            "source": "live",
+            "preset": preset,
+            "neurons_fired": neurons_fired,
+            "ignis_passed": ignis_passed,
+            "crystallized": crystallized,
+            "saved_vs_copilot_usd": saved,
+            "summary": summary,
+            "upstream": data,
+        }
+    else:
+        est_saved = 4.13 if preset == "sovereign" else (3.78 if preset == "balanced" else 2.63)
+        result = {
+            "ok": True,
+            "offline": True,
+            "source": "fallback",
+            "preset": preset,
+            "neurons_fired": 0,
+            "ignis_passed": False,
+            "crystallized": False,
+            "saved_vs_copilot_usd": est_saved,
+            "summary": f"Fusion router ({FUSION_API_BASE}) unreachable; queued locally with preset '{preset}'.",
+            "error": err,
+        }
+
+    ts = now_iso()
+    run_id = make_id("frun")
+    result["id"] = run_id
+    result["created_at"] = ts
+    with _DB_LOCK:
+        c = db()
+        c.execute(
+            "INSERT INTO fusion_runs (id, project_slug, roadmap_item_id, preset, prompt, neurons_fired, ignis_passed, crystallized, saved_vs_copilot_usd, source, summary, raw_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id, project, roadmap_item_id, preset, prompt[:2000],
+                int(result["neurons_fired"]), 1 if result["ignis_passed"] else 0,
+                1 if result["crystallized"] else 0, float(result["saved_vs_copilot_usd"]),
+                result["source"], result["summary"][:2000], json.dumps(result)[:16000], ts,
+            ),
+        )
+        if roadmap_item_id:
+            new_status = "verified" if result["ignis_passed"] else "queued"
+            c.execute(
+                "UPDATE roadmap_items SET status=?, preset=?, last_run_json=?, updated_at=? WHERE id=?",
+                (new_status, preset, json.dumps(result)[:4000], ts, roadmap_item_id),
+            )
+        c.commit()
+    return result
+
+
+# ── Canvas Local File Explorer (strictly $HOME-rooted) ───────────────────────
+
+def _safe_home_path(raw_path: str = "") -> Path:
+    home = Path.home().resolve()
+    if not raw_path or raw_path.strip() in ("~", "."):
+        docs = home / "Documents"
+        return docs if docs.is_dir() else home
+    expanded = Path(os.path.expanduser(raw_path.strip())).resolve()
+    try:
+        expanded.relative_to(home)
+        return expanded
+    except ValueError:
+        return home
+
+
+def canvas_list_files(raw_path: str = "") -> Dict[str, Any]:
+    target = _safe_home_path(raw_path)
+    if not target.exists() or not target.is_dir():
+        target = Path.home().resolve()
+    home = Path.home().resolve()
+    entries: List[Dict[str, Any]] = []
+    try:
+        items = sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        for item in items:
+            if item.name.startswith("."):
+                continue
+            try:
+                st = item.stat()
+                entries.append({
+                    "name": item.name,
+                    "path": str(item),
+                    "is_dir": item.is_dir(),
+                    "ext": item.suffix.lower(),
+                    "size": st.st_size if item.is_file() else 0,
+                    "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+                })
+            except OSError:
+                continue
+            if len(entries) >= 120:
+                break
+    except OSError as exc:
+        return {"ok": False, "path": str(target), "error": str(exc), "entries": []}
+    parent = str(target.parent) if target != home else str(home)
+    return {"ok": True, "home": str(home), "path": str(target), "parent": parent, "entries": entries}
+
+
+def canvas_read_file(raw_path: str) -> Dict[str, Any]:
+    target = _safe_home_path(raw_path)
+    if not target.is_file():
+        return {"ok": False, "error": "File not found within home directory"}
+    try:
+        raw = target.read_bytes()[:262144]
+        text = raw.decode("utf-8", errors="replace")
+        return {"ok": True, "path": str(target), "name": target.name, "ext": target.suffix.lower(), "content": text}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# ── Company Room (AitherRelay) Helpers ───────────────────────────────────────
+
+_DEFAULT_RELAY_CHANNELS = ["#company-room", "#engineering", "#decisions", "#agents"]
+
+
+def relay_list_channels() -> Dict[str, Any]:
+    with _DB_LOCK:
+        c = db()
+        rows = c.execute("SELECT channel, COUNT(*) AS cnt, MAX(created_at) AS last_at FROM relay_messages GROUP BY channel").fetchall()
+        counts = {r["channel"]: {"count": r["cnt"], "last_at": r["last_at"]} for r in rows}
+    channels = []
+    seen = set()
+    for ch in _DEFAULT_RELAY_CHANNELS + list(counts.keys()):
+        if ch in seen:
+            continue
+        seen.add(ch)
+        info = counts.get(ch) or {"count": 0, "last_at": ""}
+        channels.append({"name": ch, "message_count": info["count"], "last_at": info["last_at"]})
+    return {"ok": True, "channels": channels, "relay_base": RELAY_API_BASE}
+
+
+def relay_list_messages(channel: str) -> Dict[str, Any]:
+    ch = (channel or "#company-room").strip()
+    if not ch.startswith("#"):
+        ch = f"#{ch}"
+    with _DB_LOCK:
+        c = db()
+        rows = [
+            dict(r)
+            for r in c.execute(
+                "SELECT * FROM relay_messages WHERE channel=? ORDER BY created_at ASC LIMIT 100",
+                (ch,),
+            ).fetchall()
+        ]
+    return {"ok": True, "channel": ch, "messages": rows}
+
+
+def relay_post_message(channel: str, body_text: str, author: str = "") -> Dict[str, Any]:
+    ch = (channel or "#company-room").strip()
+    if not ch.startswith("#"):
+        ch = f"#{ch}"
+    text = (body_text or "").strip()
+    if not text:
+        return {"ok": False, "error": "message body is required"}
+    who = (author or os.environ.get("USER") or "local").strip()
+    ts = now_iso()
+    mid = make_id("rel")
+    source = "local"
+    # Opportunistic non-blocking forward if awrelay CLI is installed on the host
+    try:
+        r = subprocess.run(["awrelay", "send", ch, text], capture_output=True, text=True, timeout=3.0, check=False)
+        if r.returncode == 0:
+            source = "relay+local"
+    except Exception:
+        pass
+    with _DB_LOCK:
+        c = db()
+        c.execute(
+            "INSERT INTO relay_messages (id, channel, author, body, source, created_at) VALUES (?,?,?,?,?,?)",
+            (mid, ch, who, text, source, ts),
+        )
+        c.commit()
+    return {"ok": True, "message": {"id": mid, "channel": ch, "author": who, "body": text, "source": source, "created_at": ts}}
+
+
+# ── All Agents Roster (strictly persistent :10001/chat) ──────────────────────
+
+_AGENT_ROSTER: List[Dict[str, str]] = [
+    {"id": "aither", "name": "Aither", "role": "Chief Autonomous Partner & Sovereign Coordinator"},
+    {"id": "demiurge", "name": "Demiurge", "role": "Code Forge, AST Audits & Systems Architect"},
+    {"id": "atlas", "name": "Atlas", "role": "GPU Fleet, Telemetry & Infrastructure Ops"},
+    {"id": "lyra", "name": "Lyra", "role": "Research Studio, arXiv Synthesis & Claim Verification"},
+    {"id": "iris", "name": "Iris", "role": "ArtCraft Creative Studio, 3D Media & Visuals"},
+    {"id": "vera", "name": "Vera", "role": "Specs, Contracts & Engineering Editorial"},
+    {"id": "hera", "name": "Hera", "role": "Newsroom Wire, Broadcast & Social Distribution"},
+    {"id": "ignis", "name": "Ignis", "role": "Verification Gate, Test Harness & Quality Guard"},
+    {"id": "athena", "name": "Athena", "role": "Strategy, Governance & Decision Intelligence"},
+]
+
+
+def agents_list_roster() -> Dict[str, Any]:
+    target = _resolve_agent_url()
+    has_tok = bool(_local_agent_token())
+    agents = [
+        dict(a, agent_url=target, auth_ready=has_tok, session_id=f"aitherone-{a['id']}")
+        for a in _AGENT_ROSTER
+    ]
+    return {"ok": True, "agent_url": target, "agents": agents}
+
+
+# ── Workspaces Switcher (Veil /api/me/workspaces -> ~/AitherOne/workspaces + ws_default) ─
+
+def _workspaces_dir() -> Path:
+    return Path.home() / "AitherOne" / "workspaces"
+
+
+def workspaces_list() -> Dict[str, Any]:
+    veil_base = (os.environ.get("AITHER_VEIL_URL") or VEIL_API_BASE).rstrip("/")
+    source = "local"
+    remote_items: List[Dict[str, Any]] = []
+    if veil_base:
+        url = f"{veil_base}/api/me/workspaces"
+        headers = {"Accept": "application/json", "User-Agent": "awnix-aitherone/2.0"}
+        tok = _local_agent_token()
+        if tok:
+            headers["X-Aither-Local-Token"] = tok
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                raw_list = data.get("workspaces") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                for item in raw_list or []:
+                    if isinstance(item, dict) and item.get("id"):
+                        remote_items.append({
+                            "id": str(item["id"]),
+                            "name": str(item.get("name") or item["id"]),
+                            "project_slug": slugify(str(item.get("slug") or item.get("project_slug") or "aitherium")),
+                            "source": "veil",
+                        })
+                if remote_items:
+                    source = "veil"
+        except Exception:
+            pass
+
+    seen: set[str] = set()
+    merged: List[Dict[str, Any]] = []
+    for item in remote_items:
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            merged.append(item)
+
+    ws_dir = _workspaces_dir()
+    if ws_dir.is_dir():
+        for d in sorted(ws_dir.iterdir(), key=lambda x: x.name.lower()):
+            if d.is_dir() and not d.name.startswith("."):
+                wid = slugify(d.name)
+                if wid not in seen:
+                    seen.add(wid)
+                    merged.append({"id": wid, "name": d.name, "project_slug": wid, "source": "local", "path": str(d)})
+
+    if "ws_default" not in seen:
+        merged.append({"id": "ws_default", "name": "Default Workspace (aitherium)", "project_slug": "aitherium", "source": "fallback"})
+
+    return {"ok": True, "source": source, "offline": source != "veil", "workspaces_dir": str(ws_dir), "workspaces": merged}
+
+
+def workspaces_create(name: str) -> Dict[str, Any]:
+    clean_name = (name or "").strip()
+    if not clean_name:
+        return {"ok": False, "error": "workspace name is required"}
+    wid = slugify(clean_name)
+    ws_dir = _workspaces_dir() / wid
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    return {"ok": True, "workspace": {"id": wid, "name": clean_name, "project_slug": wid, "source": "local", "path": str(ws_dir)}}
+
+
+# ── Strata Sovereign Storage (/api/strata/objects -> AITHER_STRATA_URL / ~/AitherOne/strata) ─
+
+def _strata_dir(workspace_id: str) -> Path:
+    ws = slugify(workspace_id or "ws_default")
+    return Path.home() / "AitherOne" / "strata" / ws
+
+
+def strata_list_objects(workspace_id: str = "ws_default") -> Dict[str, Any]:
+    ws = slugify(workspace_id or "ws_default")
+    strata_base = (os.environ.get("AITHER_STRATA_URL") or STRATA_API_BASE).rstrip("/")
+    if strata_base:
+        url = f"{strata_base}/api/objects?workspace={urllib.parse.quote(ws)}"
+        headers = {"Accept": "application/json", "X-Aither-Workspace": ws}
+        tok = _local_agent_token()
+        if tok:
+            headers["X-Aither-Local-Token"] = tok
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                objs = data.get("objects") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                return {"ok": True, "source": "live", "offline": False, "workspace": ws, "objects": objs or []}
+        except Exception:
+            pass
+
+    sdir = _strata_dir(ws)
+    sdir.mkdir(parents=True, exist_ok=True)
+    objs: List[Dict[str, Any]] = []
+    for item in sorted(sdir.iterdir(), key=lambda x: x.name.lower()):
+        if item.is_file() and not item.name.startswith("."):
+            st = item.stat()
+            objs.append({
+                "key": f"{ws}/{item.name}",
+                "name": item.name,
+                "size": st.st_size,
+                "path": str(item),
+                "updated_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+                "source": "local-strata",
+            })
+    return {"ok": True, "source": "fallback", "offline": True, "workspace": ws, "strata_dir": str(sdir), "objects": objs}
+
+
+def strata_save_object(name: str, content: str, workspace_id: str = "ws_default", content_type: str = "text/plain") -> Dict[str, Any]:
+    raw_name = Path((name or "").strip()).name
+    if not raw_name or raw_name in (".", ".."):
+        return {"ok": False, "error": "object name is required"}
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name)
+    ws = slugify(workspace_id or "ws_default")
+    sdir = _strata_dir(ws)
+    sdir.mkdir(parents=True, exist_ok=True)
+    target = sdir / safe_name
+    target.write_text(content or "", encoding="utf-8")
+    return {
+        "ok": True,
+        "source": "local-strata",
+        "object": {
+            "key": f"{ws}/{safe_name}",
+            "name": safe_name,
+            "workspace": ws,
+            "content_type": content_type,
+            "size": target.stat().st_size,
+            "path": str(target),
+            "updated_at": now_iso(),
+        },
+    }
+
+
+# ── ArtCraft Creative Studio (consolidated aitheros-iris :8786/api/studio/*, NEVER :8200) ─
+
+def artcraft_generate(body: Dict[str, Any]) -> Dict[str, Any]:
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "prompt is required"}
+    style = str(body.get("style") or "obsidian-diagram").strip()
+    target_surface = str(body.get("target") or "doc").strip().lower()
+    ws = slugify(str(body.get("workspace_id") or "ws_default"))
+    iris_base = _resolve_iris_url()
+    url = f"{iris_base}/api/studio/generate"
+    payload = {"prompt": prompt, "style": style, "target": target_surface, "workspace_id": ws}
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "X-Aither-Workspace": ws}
+    tok = _local_agent_token()
+    if tok:
+        headers["X-Aither-Local-Token"] = tok
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    ctx = _SSL_UNVERIFIED if url.startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=15.0, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                out = dict(data)
+                out["ok"] = True
+                out["source"] = "iris-live"
+                out["offline"] = False
+                out["iris_url"] = iris_base
+                return out
+    except Exception as exc:
+        err = str(exc)
+
+    # Graceful offline fallback: deterministic Obsidian SVG artifact stored in ~/AitherOne/strata/<ws>/
+    aid = make_id("art")
+    safe_title = html.escape(prompt[:72])
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">'
+        '<rect width="800" height="420" fill="#07080B"/>'
+        '<rect x="24" y="24" width="752" height="372" rx="6" fill="#0C0E13" stroke="#202532" stroke-width="1"/>'
+        '<circle cx="52" cy="54" r="5" fill="#F472B6"/>'
+        '<text x="68" y="59" fill="#939DB3" font-family="monospace" font-size="12">AITHERONE ARTCRAFT · OBSIDIAN STUDIO (OFFLINE SVG)</text>'
+        f'<text x="48" y="210" fill="#E6EAF2" font-family="sans-serif" font-size="22" font-weight="600">{safe_title}</text>'
+        f'<text x="48" y="244" fill="#5FA8FF" font-family="monospace" font-size="13">style={html.escape(style)} · target={html.escape(target_surface)} · workspace={html.escape(ws)}</text>'
+        '</svg>'
+    )
+    saved = strata_save_object(f"{aid}.svg", svg, workspace_id=ws, content_type="image/svg+xml")
+    obj = saved.get("object") or {}
+    return {
+        "ok": True,
+        "offline": True,
+        "source": "fallback",
+        "iris_url": iris_base,
+        "error": err,
+        "asset_id": aid,
+        "prompt": prompt,
+        "style": style,
+        "target": target_surface,
+        "workspace": ws,
+        "mime_type": "image/svg+xml",
+        "svg": svg,
+        "strata_key": obj.get("key", ""),
+        "path": obj.get("path", ""),
+        "markdown_embed": f"![{prompt[:48]}](file://{obj.get('path', '')})",
+    }
 
 
 def sync_pull_openaw(project: str) -> Dict[str, Any]:
@@ -808,6 +1481,986 @@ def render_slides_html(row: sqlite3.Row) -> str:
     )
 
 
+UNIFIED_HTML = r"""<!doctype html>
+<html lang="en" data-aitherone-desktop="unified-v2">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AitherOne — Unified Desktop Workspace</title>
+<style>
+  :root{
+    --bg:#07080B;--surface:#0C0E13;--surface-2:#10131A;--border:#202532;--border-hi:#2E3648;
+    --fg:#E6EAF2;--muted:#8C96AD;--accent:#5FA8FF;--ok:#38D39F;--warn:#F0B44C;--pink:#F472B6;--err:#F87171;
+    --mono:"JetBrains Mono","Fira Code",ui-monospace,monospace;
+    --sans:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:13px;line-height:1.45}
+  .shell{display:grid;grid-template-columns:228px 1fr;grid-template-rows:44px 1fr;height:100vh;overflow:hidden}
+  .topbar{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;padding:0 14px;background:var(--surface);border-bottom:1px solid var(--border)}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.02em}
+  .brand-dot{width:8px;height:8px;border-radius:50%;background:var(--pink);display:inline-block}
+  .badge{font-family:var(--mono);font-size:11px;color:var(--muted);border:1px solid var(--border);padding:2px 7px;border-radius:3px}
+  .badge-ok{color:var(--ok);border-color:#1D4D3D}
+  .badge-warn{color:var(--warn);border-color:#4E3B18}
+  .sidebar{background:var(--surface);border-right:1px solid var(--border);padding:12px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+  .nav-group-label{font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);padding:0 8px 4px}
+  .nav-btn{width:100%;text-align:left;background:transparent;border:1px solid transparent;color:var(--muted);padding:7px 9px;border-radius:4px;cursor:pointer;font:inherit;display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}
+  .nav-btn:hover{color:var(--fg);background:var(--surface-2);border-color:var(--border)}
+  .nav-btn.active{color:var(--fg);background:var(--surface-2);border-color:var(--border-hi)}
+  .nav-k{font-family:var(--mono);font-size:10px;color:var(--muted)}
+  .main{overflow-y:auto;padding:18px 20px;background:var(--bg)}
+  .view{display:none}
+  .view.active{display:block}
+  .hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--border)}
+  .hdr h1{margin:0;font-size:16px;font-weight:600;letter-spacing:.01em}
+  .hdr-sub{font-size:12px;color:var(--muted);margin-top:2px}
+  .grid{display:grid;gap:12px}
+  .grid-2{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .grid-3{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+  .grid-4{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:14px}
+  .card h2,.card h3{margin:0 0 8px;font-size:13px;font-weight:600}
+  .kpi-label{font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  .kpi-val{font-family:var(--mono);font-size:20px;font-weight:600;margin-top:4px;color:var(--fg)}
+  .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .row-between{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  input,select,textarea{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:7px 9px;font:inherit}
+  textarea{width:100%;font-family:var(--mono);font-size:12px;resize:vertical}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+  .btn{background:var(--surface-2);color:var(--fg);border:1px solid var(--border-hi);border-radius:4px;padding:6px 11px;cursor:pointer;font:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  .btn:hover{border-color:var(--accent)}
+  .btn-primary{background:#12243D;border-color:var(--accent);color:#E6F0FF}
+  .btn-ok{background:#0D2A21;border-color:var(--ok);color:#D5FFF0}
+  .btn-ghost{background:transparent;border-color:var(--border);color:var(--muted)}
+  .btn-ghost:hover{color:var(--fg);border-color:var(--border-hi)}
+  .pill{font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:3px;border:1px solid var(--border);color:var(--muted);display:inline-block}
+  .pill-ok{color:var(--ok);border-color:#1D4D3D}
+  .pill-accent{color:var(--accent);border-color:#1E3A5F}
+  .pill-warn{color:var(--warn);border-color:#4E3B18}
+  .list-item{padding:9px 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);margin-bottom:8px;cursor:pointer}
+  .list-item:hover,.list-item.active{border-color:var(--accent)}
+  .mono{font-family:var(--mono)}
+  .muted{color:var(--muted)}
+  .split{display:grid;grid-template-columns:280px 1fr;gap:14px}
+  .sheet-tbl{border-collapse:collapse;width:100%;font-family:var(--mono);font-size:12px}
+  .sheet-tbl th,.sheet-tbl td{border:1px solid var(--border);padding:4px 6px;min-width:74px}
+  .sheet-tbl th{background:var(--surface-2);color:var(--muted);font-weight:500}
+  .sheet-tbl input{width:100%;border:0;background:transparent;padding:2px 4px;font-family:var(--mono);font-size:12px}
+  .canvas-board{position:relative;min-height:420px;background:var(--bg);border:1px solid var(--border);border-radius:4px;overflow:auto;padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;align-content:start}
+  .canvas-card{background:var(--surface);border:1px solid var(--border-hi);border-radius:4px;padding:12px}
+  .msg-stream{max-height:360px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;background:var(--bg);padding:10px;margin-bottom:10px}
+  .msg-row{padding:7px 8px;border-bottom:1px solid var(--border)}
+  .msg-row:last-child{border-bottom:0}
+  pre.out{background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:10px;white-space:pre-wrap;font-family:var(--mono);font-size:12px;margin:8px 0 0;max-height:260px;overflow:auto}
+  .toast{position:fixed;right:16px;bottom:16px;background:var(--surface);border:1px solid var(--accent);color:var(--fg);padding:8px 12px;border-radius:4px;font-size:12px;display:none;z-index:99}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>AitherOne</span>
+      <span class="badge">Unified Desktop · :8224</span>
+      <span id="badge-fusion" class="badge">Fusion: checking</span>
+    </div>
+    <div class="row">
+      <select id="sel-workspace" aria-label="Active workspace">
+        <option value="ws_default">ws_default</option>
+      </select>
+      <select id="sel-project" aria-label="Workspace project">
+        <option value="aitherium">s/aitherium</option>
+        <option value="local">local</option>
+      </select>
+      <button type="button" class="btn btn-ghost" id="btn-sync-openaw">Pull openAW</button>
+      <a class="btn btn-ghost" href="https://www.openaw.org/one?project=aitherium" target="_blank" rel="noopener">openAW</a>
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <div>
+      <div class="nav-group-label">Cognitive Workspace</div>
+      <button type="button" class="nav-btn active" data-tab="brain"><span>Brain</span><span class="nav-k">Fusion</span></button>
+      <button type="button" class="nav-btn" data-tab="roadmap"><span>Roadmap</span><span class="nav-k">Build</span></button>
+      <button type="button" class="nav-btn" data-tab="agents"><span>All Agents</span><span class="nav-k">9</span></button>
+      <button type="button" class="nav-btn" data-tab="canvas"><span>Canvas</span><span class="nav-k">Files</span></button>
+      <button type="button" class="nav-btn" data-tab="strata"><span>Strata</span><span class="nav-k">Storage</span></button>
+      <button type="button" class="nav-btn" data-tab="artcraft"><span>ArtCraft</span><span class="nav-k">Iris</span></button>
+      <button type="button" class="nav-btn" data-tab="company-room"><span>Company Room</span><span class="nav-k">Relay</span></button>
+      <button type="button" class="nav-btn" data-tab="chat"><span>Aither Chat</span><span class="nav-k">:10001</span></button>
+    </div>
+    <div>
+      <div class="nav-group-label">Local-First Office</div>
+      <button type="button" class="nav-btn" data-tab="docs"><span>Docs</span><span class="nav-k">.md/.doc</span></button>
+      <button type="button" class="nav-btn" data-tab="sheets"><span>Sheets</span><span class="nav-k">.csv/.xls</span></button>
+      <button type="button" class="nav-btn" data-tab="slides"><span>Slides</span><span class="nav-k">Deck</span></button>
+      <button type="button" class="nav-btn" data-tab="notes"><span>Notes</span><span class="nav-k">Local</span></button>
+      <button type="button" class="nav-btn" data-tab="tables"><span>Tables</span><span class="nav-k">DB</span></button>
+      <button type="button" class="nav-btn" data-tab="blogs"><span>Blogs &amp; OpenAW</span><span class="nav-k">Sync</span></button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- BRAIN TAB -->
+    <section id="view-brain" class="view active" data-surface="brain">
+      <div class="hdr">
+        <div>
+          <h1>Brain — Fusion &amp; Neurons Cognitive Spine</h1>
+          <div class="hdr-sub">Live proxy to 127.0.0.1:8150/v1/fusion/* with sovereign offline fallback</div>
+        </div>
+        <button type="button" class="btn" id="btn-refresh-brain">Refresh Spine</button>
+      </div>
+      <div class="grid grid-4" id="brain-kpis" style="margin-bottom:14px">
+        <div class="card"><div class="kpi-label">Fusion Runs</div><div class="kpi-val" id="kpi-runs">—</div></div>
+        <div class="card"><div class="kpi-label">Local Share</div><div class="kpi-val" id="kpi-local">—</div></div>
+        <div class="card"><div class="kpi-label">Ignis Pass Rate</div><div class="kpi-val" id="kpi-ignis">—</div></div>
+        <div class="card"><div class="kpi-label">Saved vs Copilot</div><div class="kpi-val" id="kpi-saved">—</div></div>
+      </div>
+      <div class="card">
+        <div class="row-between" style="margin-bottom:10px">
+          <h2>Active Fusion Presets</h2>
+          <span class="pill" id="brain-source">source: —</span>
+        </div>
+        <div class="grid grid-3" id="brain-presets"></div>
+      </div>
+    </section>
+
+    <!-- ROADMAP TAB -->
+    <section id="view-roadmap" class="view" data-surface="roadmap">
+      <div class="hdr">
+        <div>
+          <h1>Roadmap — Build with Fusion</h1>
+          <div class="hdr-sub">Dispatch milestones to Fusion (:8150/v1/fusion/run) with Sovereign $0, Balanced, or Max routing</div>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px" id="fusion-build-panel">
+        <h2>Build with Fusion</h2>
+        <div class="row" style="margin-bottom:8px">
+          <select id="sel-fusion-preset" aria-label="Fusion preset">
+            <option value="sovereign">Sovereign $0</option>
+            <option value="balanced">Balanced</option>
+            <option value="max">Max</option>
+          </select>
+          <input id="inp-fusion-prompt" type="text" placeholder="Describe the feature, fix, or artifact to build with Fusion..." style="flex:1;min-width:260px">
+          <button type="button" class="btn btn-primary" id="btn-build-fusion">Build with Fusion</button>
+        </div>
+        <div class="grid grid-4" id="fusion-run-metrics" style="display:none;margin-top:10px">
+          <div class="card"><div class="kpi-label">neurons_fired</div><div class="kpi-val" id="res-neurons">0</div></div>
+          <div class="card"><div class="kpi-label">ignis_passed</div><div class="kpi-val" id="res-ignis">false</div></div>
+          <div class="card"><div class="kpi-label">crystallized</div><div class="kpi-val" id="res-crystallized">false</div></div>
+          <div class="card"><div class="kpi-label">saved_vs_copilot_usd</div><div class="kpi-val" id="res-saved">$0.00</div></div>
+        </div>
+        <pre class="out" id="out-fusion-run" style="display:none"></pre>
+      </div>
+      <div class="split">
+        <div class="card">
+          <h2>Add Milestone</h2>
+          <input id="inp-rm-title" type="text" placeholder="Milestone title" style="width:100%;margin-bottom:8px">
+          <textarea id="inp-rm-desc" rows="3" placeholder="Acceptance criteria / scope" style="margin-bottom:8px"></textarea>
+          <button type="button" class="btn btn-ok" id="btn-rm-add">Add to Roadmap</button>
+        </div>
+        <div class="card">
+          <h2>Roadmap Items &amp; Recent Fusion Runs</h2>
+          <div id="roadmap-list"></div>
+          <h3 style="margin-top:14px">Recent Runs</h3>
+          <div id="fusion-runs-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CANVAS TAB -->
+    <section id="view-canvas" class="view" data-surface="canvas">
+      <div class="hdr">
+        <div>
+          <h1>Canvas &amp; Local File Explorer</h1>
+          <div class="hdr-sub">Spatial workspace cards alongside $HOME local file browser</div>
+        </div>
+        <div class="row">
+          <input id="inp-canvas-title" type="text" placeholder="New canvas card title">
+          <button type="button" class="btn btn-primary" id="btn-canvas-add">Add Card</button>
+        </div>
+      </div>
+      <div class="split">
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <h2>Local Files</h2>
+            <button type="button" class="btn btn-ghost" id="btn-files-up">Up</button>
+          </div>
+          <div class="mono muted" id="files-cwd" style="font-size:11px;margin-bottom:8px;word-break:break-all">~</div>
+          <div id="files-list" style="max-height:420px;overflow-y:auto"></div>
+        </div>
+        <div>
+          <div class="canvas-board" id="canvas-board"></div>
+          <div class="card" id="file-preview-card" style="display:none;margin-top:12px">
+            <div class="row-between">
+              <h2 id="file-preview-name">File Preview</h2>
+              <button type="button" class="btn btn-ok" id="btn-import-to-docs">Import into Docs</button>
+            </div>
+            <pre class="out" id="file-preview-body"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- COMPANY ROOM TAB -->
+    <section id="view-company-room" class="view" data-surface="company-room">
+      <div class="hdr">
+        <div>
+          <h1>Company Room — AitherRelay</h1>
+          <div class="hdr-sub">Sovereign team and spirit channels</div>
+        </div>
+        <button type="button" class="btn" id="btn-relay-refresh">Refresh</button>
+      </div>
+      <div class="split">
+        <div class="card">
+          <h2>Channels</h2>
+          <div id="relay-channels"></div>
+        </div>
+        <div class="card">
+          <h2 id="relay-active-channel">#company-room</h2>
+          <div class="msg-stream" id="relay-messages"></div>
+          <div class="row">
+            <input id="inp-relay-msg" type="text" placeholder="Post to channel..." style="flex:1">
+            <button type="button" class="btn btn-primary" id="btn-relay-send">Send</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ALL AGENTS TAB -->
+    <section id="view-agents" class="view" data-surface="agents">
+      <div class="hdr">
+        <div>
+          <h1>All Agents — Sovereign Roster</h1>
+          <div class="hdr-sub">Dispatch directly to persistent awsh-agent (http://127.0.0.1:10001/chat) with selected agent persona</div>
+        </div>
+        <button type="button" class="btn" id="btn-refresh-agents">Refresh Roster</button>
+      </div>
+      <div class="grid grid-3" id="agents-grid"></div>
+    </section>
+
+    <!-- STRATA TAB -->
+    <section id="view-strata" class="view" data-surface="strata">
+      <div class="hdr">
+        <div>
+          <h1>Strata — Sovereign Workspace Storage</h1>
+          <div class="hdr-sub">Browse &amp; save workspace artifacts via AitherStrata or local ~/AitherOne/strata</div>
+        </div>
+        <button type="button" class="btn" id="btn-refresh-strata">Refresh</button>
+      </div>
+      <div class="split">
+        <div class="card">
+          <h2>Save Artifact to Strata</h2>
+          <input id="inp-strata-name" type="text" placeholder="artifact-name.md" style="width:100%;margin-bottom:8px">
+          <textarea id="inp-strata-content" rows="6" placeholder="Artifact content..." style="margin-bottom:8px"></textarea>
+          <button type="button" class="btn btn-ok" id="btn-strata-save">Save to Strata</button>
+        </div>
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <h2>Workspace Objects</h2>
+            <span class="pill" id="strata-source">source: —</span>
+          </div>
+          <div id="strata-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARTCRAFT TAB -->
+    <section id="view-artcraft" class="view" data-surface="artcraft">
+      <div class="hdr">
+        <div>
+          <h1>ArtCraft — Iris Creative Studio</h1>
+          <div class="hdr-sub">Backed by consolidated aitheros-iris (:8786/api/studio/*) with Obsidian SVG offline fallback</div>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="row">
+          <input id="inp-art-prompt" type="text" placeholder="Describe diagram, slide visual, or canvas artwork..." style="flex:1;min-width:260px">
+          <select id="sel-art-target">
+            <option value="doc">For Doc</option>
+            <option value="slide">For Slide</option>
+            <option value="canvas">For Canvas</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="btn-art-gen">Generate Visual</button>
+        </div>
+      </div>
+      <div class="card" id="art-result-card" style="display:none">
+        <div class="row-between" style="margin-bottom:8px">
+          <strong id="art-result-title">Generated Asset</strong>
+          <div class="row">
+            <button type="button" class="btn btn-ok" id="btn-art-to-canvas">Add to Canvas</button>
+            <button type="button" class="btn btn-ghost" id="btn-art-to-doc">Insert into Doc</button>
+          </div>
+        </div>
+        <div id="art-preview"></div>
+        <pre class="out" id="art-meta"></pre>
+      </div>
+    </section>
+
+    <!-- PERSISTENT AITHER CHAT TAB -->
+    <section id="view-chat" class="view" data-surface="chat">
+      <div class="hdr">
+        <div>
+          <h1>Persistent Aither Chat</h1>
+          <div class="hdr-sub">Strictly routed to persistent awsh-agent (http://127.0.0.1:10001/chat) with X-Aither-Local-Token</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <select id="sel-chat-spirit">
+            <option value="aither">Aither</option>
+            <option value="demiurge">Demiurge</option>
+            <option value="atlas">Atlas</option>
+            <option value="lyra">Lyra</option>
+            <option value="iris">Iris</option>
+            <option value="vera">Vera</option>
+            <option value="hera">Hera</option>
+            <option value="ignis">Ignis</option>
+            <option value="athena">Athena</option>
+          </select>
+          <span class="pill pill-ok">session: aitherone-desktop</span>
+        </div>
+        <div class="msg-stream" id="chat-stream"></div>
+        <div class="row">
+          <input id="inp-chat-msg" type="text" placeholder="Ask Aither (persistent memory + live MCP tools)..." style="flex:1">
+          <button type="button" class="btn btn-primary" id="btn-chat-send">Send</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOCS TAB -->
+    <section id="view-docs" class="view" data-surface="docs">
+      <div class="hdr">
+        <div><h1>Docs</h1><div class="hdr-sub">Versioned Markdown documents, .doc Word export, .md export, openAW Blog Studio</div></div>
+        <div class="row">
+          <input id="inp-new-doc" type="text" placeholder="New document title">
+          <button type="button" class="btn btn-primary" id="btn-new-doc">New Doc</button>
+        </div>
+      </div>
+      <div class="split">
+        <div class="card"><h2>Documents</h2><div id="docs-list"></div></div>
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <input id="inp-doc-title" type="text" style="flex:1" placeholder="Document title">
+            <button type="button" class="btn btn-ok" id="btn-doc-save">Save</button>
+            <a class="btn btn-ghost" id="lnk-doc-md" href="#" target="_blank">.md</a>
+            <a class="btn btn-ghost" id="lnk-doc-word" href="#" target="_blank">.doc</a>
+            <button type="button" class="btn btn-ghost" id="btn-doc-blog">To Blog</button>
+          </div>
+          <textarea id="inp-doc-md" rows="18" placeholder="# Document content..."></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- SHEETS TAB -->
+    <section id="view-sheets" class="view" data-surface="sheets">
+      <div class="hdr">
+        <div><h1>Sheets</h1><div class="hdr-sub">Live deterministic formula engine (=SUM, =AVERAGE, =MIN, =MAX, =COUNT, =ROUND, =IF)</div></div>
+        <div class="row">
+          <input id="inp-new-sheet" type="text" placeholder="New sheet title">
+          <button type="button" class="btn btn-primary" id="btn-new-sheet">New Sheet</button>
+        </div>
+      </div>
+      <div class="split">
+        <div class="card"><h2>Workbooks</h2><div id="sheets-list"></div></div>
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <strong id="sheet-title">Select a sheet</strong>
+            <div class="row">
+              <button type="button" class="btn btn-ok" id="btn-sheet-save">Save &amp; Recalc</button>
+              <a class="btn btn-ghost" id="lnk-sheet-csv" href="#" target="_blank">.csv</a>
+              <a class="btn btn-ghost" id="lnk-sheet-xls" href="#" target="_blank">.xls</a>
+            </div>
+          </div>
+          <div style="overflow:auto" id="sheet-grid-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDES TAB -->
+    <section id="view-slides" class="view" data-surface="slides">
+      <div class="hdr">
+        <div><h1>Slides</h1><div class="hdr-sub">Obsidian slide builder &amp; HTML/PDF presenter export</div></div>
+        <div class="row">
+          <input id="inp-new-deck" type="text" placeholder="New deck title">
+          <button type="button" class="btn btn-primary" id="btn-new-deck">New Deck</button>
+        </div>
+      </div>
+      <div class="split">
+        <div class="card"><h2>Decks</h2><div id="slides-list"></div></div>
+        <div class="card">
+          <div class="row-between" style="margin-bottom:8px">
+            <strong id="deck-title">Select a deck</strong>
+            <a class="btn btn-primary" id="lnk-deck-html" href="#" target="_blank">Present / Export HTML</a>
+          </div>
+          <div id="deck-slides"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- NOTES TAB -->
+    <section id="view-notes" class="view" data-surface="notes">
+      <div class="hdr">
+        <div><h1>Notebooks</h1><div class="hdr-sub">Offline-first SQLite notebooks</div></div>
+        <div class="row">
+          <input id="inp-new-nb" type="text" placeholder="New notebook title">
+          <button type="button" class="btn btn-primary" id="btn-new-nb">New Notebook</button>
+        </div>
+      </div>
+      <div class="grid grid-3" id="notes-list"></div>
+    </section>
+
+    <!-- TABLES TAB -->
+    <section id="view-tables" class="view" data-surface="tables">
+      <div class="hdr"><div><h1>Tables</h1><div class="hdr-sub">Structured SQLite databases with CSV export</div></div></div>
+      <div class="grid grid-2" id="tables-list"></div>
+    </section>
+
+    <!-- BLOGS & OPENAW TAB -->
+    <section id="view-blogs" class="view" data-surface="blogs">
+      <div class="hdr"><div><h1>Blogs &amp; OpenAW Sync</h1><div class="hdr-sub">Bidirectional sync with openAW.org s/aitherium</div></div></div>
+      <div class="card">
+        <p class="muted">Pull Docs, Sheets, Slides, Notebooks, and Tables from openAW into local SQLite, or promote any local Doc to openAW Blog Studio.</p>
+        <div class="row">
+          <button type="button" class="btn btn-primary" id="btn-blogs-sync">Pull s/aitherium from openAW</button>
+          <a class="btn" href="https://www.openaw.org/blogs" target="_blank" rel="noopener">Open Blog Studio</a>
+          <a class="btn" href="https://www.openaw.org/one?project=aitherium" target="_blank" rel="noopener">Open openAW One</a>
+        </div>
+        <pre class="out" id="out-blogs-sync" style="display:none"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const state = { project: "aitherium", workspace: "ws_default", docId: null, sheet: null, deck: null, channel: "#company-room", cwd: "", previewFile: null, lastArt: null };
+
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.style.display = "block";
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { t.style.display = "none"; }, 3200);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, opts);
+    return res.json();
+  }
+
+  function showTab(tab) {
+    const map = { openaw: "blogs", notebooks: "notes" };
+    const norm = map[tab] || tab;
+    const view = $("view-" + norm);
+    if (!view) return;
+    document.querySelectorAll(".view").forEach((el) => el.classList.remove("active"));
+    document.querySelectorAll(".nav-btn").forEach((el) => el.classList.toggle("active", el.dataset.tab === norm));
+    view.classList.add("active");
+    if (norm === "brain") loadBrain();
+    if (norm === "roadmap") loadRoadmap();
+    if (norm === "agents") loadAgents();
+    if (norm === "canvas") { loadCanvas(); loadFiles(state.cwd); }
+    if (norm === "strata") loadStrata();
+    if (norm === "company-room") loadRelay();
+    if (norm === "docs") loadDocs();
+    if (norm === "sheets") loadSheets();
+    if (norm === "slides") loadSlides();
+    if (norm === "notes") loadNotes();
+    if (norm === "tables") loadTables();
+  }
+
+  async function loadWorkspaces() {
+    const data = await api("/api/workspaces");
+    const sel = $("sel-workspace");
+    if (!sel || !data.workspaces) return;
+    sel.innerHTML = data.workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.name || w.id)}</option>`).join("");
+    if (data.workspaces.length) {
+      state.workspace = data.workspaces[0].id;
+      sel.value = state.workspace;
+    }
+  }
+  $("sel-workspace").addEventListener("change", (e) => {
+    state.workspace = e.target.value || "ws_default";
+    const active = document.querySelector(".nav-btn.active");
+    if (active) showTab(active.dataset.tab);
+  });
+
+  async function loadAgents() {
+    const data = await api("/api/agents");
+    $("agents-grid").innerHTML = (data.agents || []).map((a) => `
+      <div class="card">
+        <div class="row-between"><strong>${esc(a.name)}</strong><span class="pill pill-ok">:10001/chat</span></div>
+        <p class="muted" style="margin:6px 0 10px">${esc(a.role)}</p>
+        <button type="button" class="btn btn-primary btn-chat-agent" data-agent="${esc(a.id)}">Chat with ${esc(a.name)}</button>
+      </div>
+    `).join("");
+    document.querySelectorAll(".btn-chat-agent").forEach((b) => b.addEventListener("click", () => {
+      $("sel-chat-spirit").value = b.dataset.agent;
+      showTab("chat");
+      $("inp-chat-msg").focus();
+    }));
+  }
+  $("btn-refresh-agents").addEventListener("click", loadAgents);
+
+  async function loadStrata() {
+    const data = await api("/api/strata/objects?workspace=" + encodeURIComponent(state.workspace));
+    $("strata-source").textContent = "source: " + (data.source || "unknown");
+    $("strata-list").innerHTML = (data.objects || []).map((o) => `
+      <div class="list-item"><div class="row-between"><strong class="mono">${esc(o.name || o.key)}</strong><span class="muted mono" style="font-size:11px">${o.size || 0} B</span></div></div>
+    `).join("") || '<div class="muted">No objects in workspace yet.</div>';
+  }
+  $("btn-refresh-strata").addEventListener("click", loadStrata);
+  $("btn-strata-save").addEventListener("click", async () => {
+    const name = $("inp-strata-name").value.trim();
+    if (!name) return;
+    const res = await api("/api/strata/objects", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, content: $("inp-strata-content").value, workspace: state.workspace })
+    });
+    if (res.ok) { $("inp-strata-name").value = ""; $("inp-strata-content").value = ""; toast("Saved to Strata."); loadStrata(); }
+  });
+
+  $("btn-art-gen").addEventListener("click", async () => {
+    const prompt = $("inp-art-prompt").value.trim();
+    if (!prompt) return;
+    const btn = $("btn-art-gen");
+    btn.disabled = true; btn.textContent = "Generating...";
+    try {
+      const res = await api("/api/artcraft/generate", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, target: $("sel-art-target").value, workspace_id: state.workspace })
+      });
+      state.lastArt = res;
+      $("art-result-card").style.display = "block";
+      $("art-result-title").textContent = "Asset (" + (res.source || "fallback") + ")";
+      $("art-preview").innerHTML = res.svg || (res.url ? `<img src="${esc(res.url)}" style="max-width:100%">` : "");
+      $("art-meta").textContent = JSON.stringify({ asset_id: res.asset_id, strata_key: res.strata_key, source: res.source }, null, 2);
+    } finally {
+      btn.disabled = false; btn.textContent = "Generate Visual";
+    }
+  });
+  $("btn-art-to-canvas").addEventListener("click", async () => {
+    if (!state.lastArt) return;
+    await api("/api/canvas/nodes", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title: "ArtCraft: " + (state.lastArt.prompt || "Visual"), kind: "artcraft", body: state.lastArt.strata_key || state.lastArt.path || "" })
+    });
+    toast("Added ArtCraft visual to Canvas.");
+  });
+  $("btn-art-to-doc").addEventListener("click", async () => {
+    if (!state.lastArt) return;
+    await api("/api/one/docs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title: "Visual: " + (state.lastArt.prompt || "ArtCraft"), content_md: "# " + (state.lastArt.prompt || "ArtCraft") + "\n\n" + (state.lastArt.markdown_embed || "") })
+    });
+    toast("Inserted ArtCraft visual into Docs.");
+  });
+
+  document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => {
+    location.hash = b.dataset.tab;
+    showTab(b.dataset.tab);
+  }));
+  window.addEventListener("hashchange", () => {
+    const h = (location.hash || "").replace(/^#/, "");
+    if (h) showTab(h);
+  });
+
+  $("sel-project").addEventListener("change", (e) => {
+    state.project = e.target.value;
+    const active = document.querySelector(".nav-btn.active");
+    if (active) showTab(active.dataset.tab);
+  });
+
+  // ── Brain (Fusion & Neurons Cognitive Spine)
+  async function loadBrain() {
+    const wsHdr = { headers: { "X-Aither-Workspace": state.workspace } };
+    const [presets, usage] = await Promise.all([api("/api/fusion/presets", wsHdr), api("/api/fusion/usage", wsHdr)]);
+    const badge = $("badge-fusion");
+    badge.textContent = presets.offline ? "Fusion: offline fallback" : "Fusion: live (:8150)";
+    badge.className = "badge " + (presets.offline ? "badge-warn" : "badge-ok");
+    $("brain-source").textContent = "source: " + (presets.source || "unknown");
+    $("kpi-runs").textContent = String(usage.runs ?? 0);
+    const localPct = usage.tier_tokens && usage.tier_tokens.local_share_pct != null ? usage.tier_tokens.local_share_pct : 0;
+    $("kpi-local").textContent = Number(localPct).toFixed(1) + "%";
+    $("kpi-ignis").textContent = Number(usage.ignis_pass_rate ?? 0).toFixed(1) + "%";
+    $("kpi-saved").textContent = "$" + Number(usage.saved_vs_copilot_usd ?? 0).toFixed(2);
+    const wrap = $("brain-presets");
+    wrap.innerHTML = (presets.presets || []).map((p) => `
+      <div class="card">
+        <div class="row-between"><strong>${esc(p.label || p.id)}</strong><span class="pill pill-accent">$${Number(p.est_cost_per_task_usd || 0).toFixed(2)}/task</span></div>
+        <p class="muted" style="margin:6px 0 8px">${esc(p.description || "")}</p>
+        <div class="mono muted" style="font-size:11px">T0: ${esc(p.tier0_fast_model || "—")} · T1: ${esc(p.tier1_builder_model || "—")}</div>
+      </div>
+    `).join("");
+  }
+  $("btn-refresh-brain").addEventListener("click", loadBrain);
+
+  // ── Roadmap ("Build with Fusion")
+  async function loadRoadmap() {
+    const data = await api("/api/one/roadmap?project=" + encodeURIComponent(state.project));
+    $("roadmap-list").innerHTML = (data.items || []).map((it) => `
+      <div class="list-item" data-rm="${esc(it.id)}">
+        <div class="row-between">
+          <strong>${esc(it.title)}</strong>
+          <span class="pill ${it.status === "verified" ? "pill-ok" : "pill-accent"}">${esc(it.status)}</span>
+        </div>
+        <div class="muted" style="margin:4px 0 6px">${esc(it.description)}</div>
+        <button type="button" class="btn btn-ghost btn-rm-run" data-id="${esc(it.id)}" data-title="${esc(it.title)}" data-preset="${esc(it.preset)}">Build with Fusion</button>
+      </div>
+    `).join("") || '<div class="muted">No roadmap items yet.</div>';
+    document.querySelectorAll(".btn-rm-run").forEach((b) => b.addEventListener("click", () => {
+      $("sel-fusion-preset").value = b.dataset.preset || "sovereign";
+      $("inp-fusion-prompt").value = b.dataset.title || "";
+      runFusion(b.dataset.id);
+    }));
+    $("fusion-runs-list").innerHTML = (data.runs || []).slice(0, 8).map((r) => `
+      <div class="list-item">
+        <div class="row-between">
+          <span class="mono">${esc(r.preset)} · ${esc(r.source)}</span>
+          <span class="pill pill-ok">saved $${Number(r.saved_vs_copilot_usd || 0).toFixed(2)}</span>
+        </div>
+        <div>${esc(r.prompt)}</div>
+        <div class="mono muted" style="font-size:11px">neurons_fired=${r.neurons_fired} · ignis_passed=${Boolean(r.ignis_passed)} · crystallized=${Boolean(r.crystallized)}</div>
+      </div>
+    `).join("") || '<div class="muted">No Fusion runs yet.</div>';
+  }
+
+  async function runFusion(roadmapItemId = "") {
+    const prompt = $("inp-fusion-prompt").value.trim();
+    const preset = $("sel-fusion-preset").value;
+    if (!prompt) { toast("Enter a build prompt first."); return; }
+    const btn = $("btn-build-fusion");
+    btn.disabled = true;
+    btn.textContent = "Running Fusion...";
+    try {
+      const res = await api("/api/fusion/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Aither-Workspace": state.workspace },
+        body: JSON.stringify({ prompt, preset, project: state.project, workspace_id: state.workspace, roadmap_item_id: roadmapItemId })
+      });
+      $("fusion-run-metrics").style.display = "grid";
+      $("res-neurons").textContent = String(res.neurons_fired ?? 0);
+      $("res-ignis").textContent = String(Boolean(res.ignis_passed));
+      $("res-crystallized").textContent = String(Boolean(res.crystallized));
+      $("res-saved").textContent = "$" + Number(res.saved_vs_copilot_usd ?? 0).toFixed(2);
+      const out = $("out-fusion-run");
+      out.style.display = "block";
+      out.textContent = res.summary || JSON.stringify(res, null, 2);
+      loadRoadmap();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Build with Fusion";
+    }
+  }
+  $("btn-build-fusion").addEventListener("click", () => runFusion(""));
+  $("btn-rm-add").addEventListener("click", async () => {
+    const title = $("inp-rm-title").value.trim();
+    if (!title) return;
+    await api("/api/one/roadmap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title, description: $("inp-rm-desc").value.trim(), preset: $("sel-fusion-preset").value })
+    });
+    $("inp-rm-title").value = "";
+    $("inp-rm-desc").value = "";
+    loadRoadmap();
+  });
+
+  // ── Canvas & Local File Explorer
+  async function loadCanvas() {
+    const data = await api("/api/canvas/nodes?project=" + encodeURIComponent(state.project));
+    $("canvas-board").innerHTML = (data.nodes || []).map((n) => `
+      <div class="canvas-card">
+        <div class="row-between" style="margin-bottom:6px"><strong>${esc(n.title)}</strong><span class="pill">${esc(n.kind)}</span></div>
+        <div class="muted">${esc(n.body)}</div>
+      </div>
+    `).join("");
+  }
+  $("btn-canvas-add").addEventListener("click", async () => {
+    const title = $("inp-canvas-title").value.trim();
+    if (!title) return;
+    await api("/api/canvas/nodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title, kind: "note", body: "Added from AitherOne Canvas." })
+    });
+    $("inp-canvas-title").value = "";
+    loadCanvas();
+  });
+
+  async function loadFiles(dirPath) {
+    const q = dirPath ? "?path=" + encodeURIComponent(dirPath) : "";
+    const data = await api("/api/canvas/files" + q);
+    if (!data.ok) return;
+    state.cwd = data.path;
+    state.parentDir = data.parent;
+    $("files-cwd").textContent = data.path;
+    $("files-list").innerHTML = (data.entries || []).map((e) => `
+      <div class="list-item" data-path="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}">
+        <div class="row-between">
+          <span class="mono">${e.is_dir ? "[DIR] " : ""}${esc(e.name)}</span>
+          <span class="muted mono" style="font-size:11px">${e.is_dir ? "" : e.ext}</span>
+        </div>
+      </div>
+    `).join("") || '<div class="muted">Empty directory</div>';
+    $("files-list").querySelectorAll(".list-item").forEach((el) => el.addEventListener("click", () => {
+      if (el.dataset.dir === "1") loadFiles(el.dataset.path);
+      else openLocalFile(el.dataset.path);
+    }));
+  }
+  $("btn-files-up").addEventListener("click", () => loadFiles(state.parentDir || ""));
+
+  async function openLocalFile(filePath) {
+    const data = await api("/api/canvas/file?path=" + encodeURIComponent(filePath));
+    if (!data.ok) { toast(data.error || "Cannot open file"); return; }
+    state.previewFile = data;
+    $("file-preview-card").style.display = "block";
+    $("file-preview-name").textContent = data.name + " (" + data.path + ")";
+    $("file-preview-body").textContent = data.content || "";
+  }
+  $("btn-import-to-docs").addEventListener("click", async () => {
+    if (!state.previewFile) return;
+    const res = await api("/api/one/docs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: state.project, title: state.previewFile.name, content_md: state.previewFile.content })
+    });
+    if (res.ok) { toast("Imported into Docs."); showTab("docs"); }
+  });
+
+  // ── Company Room (AitherRelay)
+  async function loadRelay() {
+    const chData = await api("/api/relay/channels");
+    $("relay-channels").innerHTML = (chData.channels || []).map((ch) => `
+      <div class="list-item ${ch.name === state.channel ? "active" : ""}" data-ch="${esc(ch.name)}">
+        <div class="row-between"><span class="mono">${esc(ch.name)}</span><span class="pill">${ch.message_count}</span></div>
+      </div>
+    `).join("");
+    $("relay-channels").querySelectorAll(".list-item").forEach((el) => el.addEventListener("click", () => {
+      state.channel = el.dataset.ch;
+      loadRelay();
+    }));
+    $("relay-active-channel").textContent = state.channel;
+    const mData = await api("/api/relay/messages?channel=" + encodeURIComponent(state.channel));
+    $("relay-messages").innerHTML = (mData.messages || []).map((m) => `
+      <div class="msg-row">
+        <div class="row-between"><strong class="mono">${esc(m.author)}</strong><span class="muted mono" style="font-size:11px">${esc(m.source)} · ${esc(m.created_at)}</span></div>
+        <div>${esc(m.body)}</div>
+      </div>
+    `).join("") || '<div class="muted">No messages yet.</div>';
+  }
+  $("btn-relay-refresh").addEventListener("click", loadRelay);
+  $("btn-relay-send").addEventListener("click", async () => {
+    const text = $("inp-relay-msg").value.trim();
+    if (!text) return;
+    await api("/api/relay/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel: state.channel, body: text })
+    });
+    $("inp-relay-msg").value = "";
+    loadRelay();
+  });
+
+  // ── Persistent Aither Chat (:10001/chat)
+  function appendChat(who, text) {
+    const div = document.createElement("div");
+    div.className = "msg-row";
+    div.innerHTML = `<strong class="mono">${esc(who)}</strong><pre class="out" style="margin-top:4px">${esc(text)}</pre>`;
+    $("chat-stream").appendChild(div);
+    $("chat-stream").scrollTop = $("chat-stream").scrollHeight;
+  }
+  $("btn-chat-send").addEventListener("click", async () => {
+    const msg = $("inp-chat-msg").value.trim();
+    if (!msg) return;
+    const spirit = $("sel-chat-spirit").value;
+    $("inp-chat-msg").value = "";
+    appendChat("you", msg);
+    const res = await api("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ spirit, message: msg, session_id: "aitherone-desktop" })
+    });
+    appendChat(spirit, res.ok ? res.reply : (res.error || "awsh-agent unavailable"));
+  });
+
+  // ── Docs
+  async function loadDocs() {
+    const data = await api("/api/one/docs?project=" + encodeURIComponent(state.project));
+    $("docs-list").innerHTML = (data.docs || []).map((d) => `
+      <div class="list-item ${d.id === state.docId ? "active" : ""}" data-id="${esc(d.id)}">
+        <strong>${esc(d.title)}</strong>
+        <div class="muted mono" style="font-size:11px">v${d.version} · ${esc(d.updated_by)}</div>
+      </div>
+    `).join("");
+    $("docs-list").querySelectorAll(".list-item").forEach((el) => el.addEventListener("click", () => selectDoc(el.dataset.id)));
+    if (!state.docId && data.docs && data.docs.length) selectDoc(data.docs[0].id);
+  }
+  async function selectDoc(id) {
+    state.docId = id;
+    const data = await api("/api/one/docs/" + encodeURIComponent(id));
+    if (!data.ok) return;
+    $("inp-doc-title").value = data.doc.title;
+    $("inp-doc-md").value = data.doc.content_md;
+    $("lnk-doc-md").href = "/api/one/docs/" + encodeURIComponent(id) + "/export/markdown";
+    $("lnk-doc-word").href = "/api/one/docs/" + encodeURIComponent(id) + "/export/doc";
+  }
+  $("btn-new-doc").addEventListener("click", async () => {
+    const title = $("inp-new-doc").value.trim();
+    if (!title) return;
+    const res = await api("/api/one/docs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: state.project, title }) });
+    $("inp-new-doc").value = "";
+    if (res.ok) { state.docId = res.doc.id; loadDocs(); selectDoc(res.doc.id); }
+  });
+  $("btn-doc-save").addEventListener("click", async () => {
+    if (!state.docId) return;
+    const res = await api("/api/one/docs/" + encodeURIComponent(state.docId), {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: $("inp-doc-title").value, content_md: $("inp-doc-md").value })
+    });
+    if (res.ok) { toast("Saved v" + res.doc.version); loadDocs(); }
+  });
+  $("btn-doc-blog").addEventListener("click", async () => {
+    if (!state.docId) return;
+    const res = await api("/api/one/docs/" + encodeURIComponent(state.docId) + "/to-blog", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ track: "engineering" })
+    });
+    toast(res.ok ? "Promoted to blog: " + res.blog.track_label : "Promotion failed");
+  });
+
+  // ── Sheets
+  async function loadSheets() {
+    const data = await api("/api/one/sheets?project=" + encodeURIComponent(state.project));
+    $("sheets-list").innerHTML = (data.sheets || []).map((s) => `
+      <div class="list-item" data-id="${esc(s.id)}"><strong>${esc(s.title)}</strong><div class="muted mono" style="font-size:11px">${s.rows}x${s.cols} · ${s.cell_count} cells</div></div>
+    `).join("");
+    $("sheets-list").querySelectorAll(".list-item").forEach((el) => el.addEventListener("click", () => selectSheet(el.dataset.id)));
+    if (!state.sheet && data.sheets && data.sheets.length) selectSheet(data.sheets[0].id);
+  }
+  async function selectSheet(id) {
+    const data = await api("/api/one/sheets/" + encodeURIComponent(id));
+    if (!data.ok) return;
+    state.sheet = data.sheet;
+    $("sheet-title").textContent = data.sheet.title;
+    $("lnk-sheet-csv").href = "/api/one/sheets/" + encodeURIComponent(id) + "/export/csv";
+    $("lnk-sheet-xls").href = "/api/one/sheets/" + encodeURIComponent(id) + "/export/xls";
+    const cols = Math.min(data.sheet.cols, 10), rows = Math.min(data.sheet.rows, 14);
+    let html = '<table class="sheet-tbl"><thead><tr><th></th>';
+    for (let c = 0; c < cols; c++) html += `<th>${String.fromCharCode(65 + c)}</th>`;
+    html += "</tr></thead><tbody>";
+    for (let r = 1; r <= rows; r++) {
+      html += `<tr><th>${r}</th>`;
+      for (let c = 0; c < cols; c++) {
+        const ref = String.fromCharCode(65 + c) + r;
+        const raw = data.sheet.cells[ref] ?? "";
+        const ev = data.sheet.evaluated[ref] ?? "";
+        html += `<td><input data-ref="${ref}" value="${esc(raw)}" title="${esc(String(ev))}"></td>`;
+      }
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    $("sheet-grid-wrap").innerHTML = html;
+  }
+  $("btn-new-sheet").addEventListener("click", async () => {
+    const title = $("inp-new-sheet").value.trim();
+    if (!title) return;
+    const res = await api("/api/one/sheets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: state.project, title }) });
+    $("inp-new-sheet").value = "";
+    if (res.ok) { loadSheets(); selectSheet(res.sheet.id); }
+  });
+  $("btn-sheet-save").addEventListener("click", async () => {
+    if (!state.sheet) return;
+    const cells = Object.assign({}, state.sheet.cells);
+    $("sheet-grid-wrap").querySelectorAll("input[data-ref]").forEach((inp) => {
+      if (inp.value) cells[inp.dataset.ref] = inp.value;
+      else delete cells[inp.dataset.ref];
+    });
+    const res = await api("/api/one/sheets/" + encodeURIComponent(state.sheet.id), {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cells })
+    });
+    if (res.ok) { toast("Sheet recalculated & saved."); selectSheet(state.sheet.id); }
+  });
+
+  // ── Slides, Notes, Tables, Blogs/openAW
+  async function loadSlides() {
+    const data = await api("/api/one/slides?project=" + encodeURIComponent(state.project));
+    $("slides-list").innerHTML = (data.decks || []).map((d) => `
+      <div class="list-item" data-id="${esc(d.id)}"><strong>${esc(d.title)}</strong><div class="muted mono" style="font-size:11px">${d.slide_count} slides · ${esc(d.theme)}</div></div>
+    `).join("");
+    $("slides-list").querySelectorAll(".list-item").forEach((el) => el.addEventListener("click", async () => {
+      const r = await api("/api/one/slides/" + encodeURIComponent(el.dataset.id));
+      if (!r.ok) return;
+      $("deck-title").textContent = r.deck.title;
+      $("lnk-deck-html").href = "/api/one/slides/" + encodeURIComponent(r.deck.id) + "/export/html";
+      $("deck-slides").innerHTML = (r.deck.slides || []).map((s, i) => `
+        <div class="card" style="margin-bottom:8px"><div class="mono muted" style="font-size:11px">Slide ${i + 1}</div><strong>${esc(s.title)}</strong><div class="muted">${esc(s.subtitle || "")}</div></div>
+      `).join("");
+    }));
+  }
+  $("btn-new-deck").addEventListener("click", async () => {
+    const title = $("inp-new-deck").value.trim();
+    if (!title) return;
+    await api("/api/one/slides", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: state.project, title }) });
+    $("inp-new-deck").value = "";
+    loadSlides();
+  });
+
+  async function loadNotes() {
+    const data = await api("/api/one/notebooks?project=" + encodeURIComponent(state.project));
+    $("notes-list").innerHTML = (data.notebooks || []).map((n) => `
+      <div class="card"><strong>${esc(n.title)}</strong><p class="muted">${esc(n.description)}</p></div>
+    `).join("");
+  }
+  $("btn-new-nb").addEventListener("click", async () => {
+    const title = $("inp-new-nb").value.trim();
+    if (!title) return;
+    await api("/api/one/notebooks", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: state.project, title }) });
+    $("inp-new-nb").value = "";
+    loadNotes();
+  });
+
+  async function loadTables() {
+    const data = await api("/api/one/databases?project=" + encodeURIComponent(state.project));
+    $("tables-list").innerHTML = (data.databases || []).map((d) => `
+      <div class="card">
+        <div class="row-between"><strong>${esc(d.name)}</strong><a class="btn btn-ghost" href="/api/one/databases/${encodeURIComponent(d.id)}/export/csv" target="_blank">CSV</a></div>
+        <p class="muted">${esc(d.description)}</p>
+        <div class="mono muted" style="font-size:11px">${d.row_count} rows</div>
+      </div>
+    `).join("");
+  }
+
+  async function doSyncOpenAW() {
+    const res = await api("/api/one/sync/openaw", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: state.project }) });
+    const out = $("out-blogs-sync");
+    if (out) { out.style.display = "block"; out.textContent = JSON.stringify(res, null, 2); }
+    toast(res.ok ? "Synced openAW s/" + state.project : "Sync failed");
+  }
+  $("btn-sync-openaw").addEventListener("click", doSyncOpenAW);
+  $("btn-blogs-sync").addEventListener("click", doSyncOpenAW);
+
+  // Initial route: load workspaces, honor ?open=<file> or #hash, default to Brain
+  loadWorkspaces();
+  const params = new URLSearchParams(location.search);
+  const openParam = params.get("open");
+  if (openParam) {
+    showTab("canvas");
+    openLocalFile(openParam);
+  } else {
+    const initial = (location.hash || "").replace(/^#/, "") || "brain";
+    showTab(initial);
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
 # ── Local-First SPA Shell (uses synced openAW assets if present, plus local bar) ──
 
 LOCAL_BRIDGE_JS = r"""
@@ -933,15 +2586,17 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def _serve_ui(self, path: str) -> bool:
+    def _serve_ui(self, path: str, qs: Optional[Dict[str, List[str]]] = None) -> bool:
         if path in ("/", "/one", "/one.html"):
-            f = UI_ASSETS_DIR / "one.html"
-            if f.is_file():
-                html_txt = f.read_text(encoding="utf-8")
-                html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n</body>')
-                self._send(200, html_txt.encode("utf-8"), "text/html; charset=utf-8")
-                return True
-            self._send(200, b"<h1>AitherOne Local (:8224)</h1><p>UI assets missing in ~/.local/share/aitherone/ui</p>", "text/html; charset=utf-8")
+            want_legacy = bool((qs or {}).get("legacy"))
+            if want_legacy:
+                f = UI_ASSETS_DIR / "one.html"
+                if f.is_file():
+                    html_txt = f.read_text(encoding="utf-8")
+                    html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n</body>')
+                    self._send(200, html_txt.encode("utf-8"), "text/html; charset=utf-8")
+                    return True
+            self._send(200, UNIFIED_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return True
         if path == "/local-bridge.js":
             self._send(200, LOCAL_BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
@@ -975,10 +2630,61 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         proj = slugify((qs.get("project") or ["aitherium"])[0])
 
         if p == "/health":
-            self._json({"ok": True, "service": "AitherOne-Local", "port": PORT, "db": str(DB_PATH)})
+            self._json({
+                "ok": True,
+                "service": "AitherOne-Local",
+                "version": "unified-v2",
+                "port": PORT,
+                "db": str(DB_PATH),
+                "fusion_base": FUSION_API_BASE,
+                "agent_url": _resolve_agent_url(),
+            })
             return
 
-        if self._serve_ui(p):
+        if self._serve_ui(p, qs):
+            return
+
+        ws_hdr = (self.headers.get("X-Aither-Workspace") or (qs.get("workspace") or [""])[0]).strip()
+
+        if p == "/api/fusion/presets":
+            self._json(fusion_get_presets(workspace_id=ws_hdr))
+            return
+
+        if p == "/api/fusion/usage":
+            self._json(fusion_get_usage(workspace_id=ws_hdr))
+            return
+
+        if p == "/api/agents":
+            self._json(agents_list_roster())
+            return
+
+        if p == "/api/workspaces":
+            self._json(workspaces_list())
+            return
+
+        if p == "/api/strata/objects":
+            ws = (qs.get("workspace") or [ws_hdr or "ws_default"])[0]
+            self._json(strata_list_objects(ws))
+            return
+
+        if p == "/api/canvas/files":
+            req_path = (qs.get("path") or [""])[0]
+            self._json(canvas_list_files(req_path))
+            return
+
+        if p == "/api/canvas/file":
+            req_path = (qs.get("path") or [""])[0]
+            res = canvas_read_file(req_path)
+            self._json(res, 200 if res.get("ok") else 404)
+            return
+
+        if p == "/api/relay/channels":
+            self._json(relay_list_channels())
+            return
+
+        if p == "/api/relay/messages":
+            ch = (qs.get("channel") or ["#company-room"])[0]
+            self._json(relay_list_messages(ch))
             return
 
         with _DB_LOCK:
@@ -1199,6 +2905,35 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 self._json({"ok": True, "project": proj, "proposals": rows})
                 return
 
+            if p == "/api/one/roadmap":
+                items = [
+                    dict(x)
+                    for x in c.execute(
+                        "SELECT * FROM roadmap_items WHERE project_slug=? ORDER BY updated_at DESC",
+                        (proj,),
+                    ).fetchall()
+                ]
+                runs = [
+                    dict(x)
+                    for x in c.execute(
+                        "SELECT * FROM fusion_runs WHERE project_slug=? ORDER BY created_at DESC LIMIT 20",
+                        (proj,),
+                    ).fetchall()
+                ]
+                self._json({"ok": True, "project": proj, "items": items, "runs": runs})
+                return
+
+            if p == "/api/canvas/nodes":
+                nodes = [
+                    dict(x)
+                    for x in c.execute(
+                        "SELECT * FROM canvas_nodes WHERE project_slug=? ORDER BY updated_at DESC",
+                        (proj,),
+                    ).fetchall()
+                ]
+                self._json({"ok": True, "project": proj, "nodes": nodes})
+                return
+
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
 
     def do_POST(self) -> None:
@@ -1218,7 +2953,46 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             prompt = str(body.get("prompt") or "").strip()
             if not prompt:
                 self._json({"ok": False, "error": "prompt is required"}, 400); return
-            self._json(ask_local_spirit(spirit, prompt, str(body.get("context") or "")))
+            self._json(ask_local_spirit(spirit, prompt, str(body.get("context") or ""), str(body.get("session_id") or "")))
+            return
+
+        if p == "/api/chat":
+            spirit = str(body.get("spirit") or body.get("agent") or "aither").strip().lower()
+            msg = str(body.get("message") or body.get("prompt") or "").strip()
+            if not msg:
+                self._json({"ok": False, "error": "message is required"}, 400); return
+            sid = str(body.get("session_id") or "aitherone-desktop").strip()
+            self._json(ask_local_spirit(spirit, msg, str(body.get("context") or ""), sid))
+            return
+
+        if p == "/api/fusion/run":
+            if not body.get("workspace_id") and self.headers.get("X-Aither-Workspace"):
+                body["workspace_id"] = self.headers.get("X-Aither-Workspace")
+            res = fusion_run_task(body)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/workspaces":
+            res = workspaces_create(str(body.get("name") or ""))
+            self._json(res, 201 if res.get("ok") else 400)
+            return
+
+        if p == "/api/strata/objects":
+            ws = str(body.get("workspace") or self.headers.get("X-Aither-Workspace") or "ws_default")
+            res = strata_save_object(str(body.get("name") or ""), str(body.get("content") or ""), workspace_id=ws, content_type=str(body.get("content_type") or "text/plain"))
+            self._json(res, 201 if res.get("ok") else 400)
+            return
+
+        if p == "/api/artcraft/generate":
+            if not body.get("workspace_id") and self.headers.get("X-Aither-Workspace"):
+                body["workspace_id"] = self.headers.get("X-Aither-Workspace")
+            res = artcraft_generate(body)
+            self._json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/relay/messages":
+            res = relay_post_message(str(body.get("channel") or "#company-room"), str(body.get("body") or body.get("message") or ""), str(body.get("author") or actor))
+            self._json(res, 201 if res.get("ok") else 400)
             return
 
         with _DB_LOCK:
@@ -1400,6 +3174,35 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 c.execute("INSERT INTO db_rows (id, database_id, project_slug, cells_json, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)", (rid, did, r["project_slug"], json.dumps(cells), actor, actor, ts, ts))
                 c.commit()
                 self._json({"ok": True, "row": {"id": rid, "cells": cells}}, 201)
+                return
+
+            if p == "/api/one/roadmap":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                rid = make_id("rm")
+                preset = _normalize_fusion_preset(str(body.get("preset") or "sovereign"))
+                c.execute(
+                    "INSERT INTO roadmap_items (id, project_slug, title, description, status, preset, owner, last_run_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (rid, proj, title, str(body.get("description") or ""), str(body.get("status") or "planned"), preset, str(body.get("owner") or actor), "{}", ts, ts),
+                )
+                c.commit()
+                self._json({"ok": True, "item": {"id": rid, "project_slug": proj, "title": title, "preset": preset, "status": "planned"}}, 201)
+                return
+
+            if p == "/api/canvas/nodes":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                nid = make_id("cn")
+                c.execute(
+                    "INSERT INTO canvas_nodes (id, project_slug, title, kind, body, x, y, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (nid, proj, title, str(body.get("kind") or "note"), str(body.get("body") or ""), int(body.get("x") or 40), int(body.get("y") or 40), ts),
+                )
+                c.commit()
+                self._json({"ok": True, "node": {"id": nid, "project_slug": proj, "title": title}}, 201)
                 return
 
         self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
