@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""awnix-screenshot — Compatibility shim forwarding legacy screenshot verbs to awnix-capture."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Dict, List, Sequence
+
+
+VERB_MAP: Dict[str, str] = {
+    "": "bar",
+    "bar": "bar",
+    "full": "screen",
+    "screen": "screen",
+    "edit": "annotate",
+    "annotate": "annotate",
+    "text": "ocr",
+    "ocr": "ocr",
+    "region": "region",
+    "area": "region",
+    "window": "window",
+    "vision": "vision",
+    "color": "color",
+    "record": "record",
+    "--self-test": "--self-test",
+}
+
+
+def translate_args(argv: Sequence[str]) -> List[str]:
+    if len(argv) <= 1:
+        return ["bar"]
+    first = argv[1].strip()
+    mapped = VERB_MAP.get(first.lower(), first)
+    return [mapped, *argv[2:]]
+
+
+def main(argv: Sequence[str]) -> int:
+    translated = translate_args(argv)
+    sibling = Path(__file__).resolve().parent / "awnix-capture"
+    installed = Path.home() / ".local/bin/awnix-capture"
+    target = str(sibling if sibling.is_file() else (installed if installed.is_file() else (shutil.which("awnix-capture") or "awnix-capture")))
+    os.execv(target, [target, *translated])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

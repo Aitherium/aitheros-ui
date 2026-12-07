@@ -1,0 +1,238 @@
+"""Unit tests for awnix-control-center pre-warmed socket IPC, TelemetryCache, parsers, and portability."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+CC_BIN = LINUX_DIR / "awnix-control-center"
+CC_SERVICE = LINUX_DIR / "awnix-control-center.service"
+
+
+def _load_cc():
+    loader = importlib.machinery.SourceFileLoader("awnix_control_center_mod", str(CC_BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def test_socket_ipc_dispatch_permissions_and_latency():
+    mod = _load_cc()
+    events = []
+
+    def on_cmd(action: str, tab: str, ack):
+        events.append((action, tab))
+        if ack is not None:
+            ack.set()
+
+    with tempfile.TemporaryDirectory(prefix="awnix-cc-") as td:
+        sock_path = Path(td) / "awnix-control-center.sock"
+        srv = mod.ControlCenterSocketServer(on_cmd, sock_path=sock_path)
+        srv.start()
+        try:
+            mode = stat.S_IMODE(sock_path.stat().st_mode)
+            assert mode == 0o600
+
+            ok_ping, _ = mod.send_daemon_command("ping", sock_path=sock_path)
+            assert ok_ping is True
+
+            t0 = time.perf_counter()
+            for cmd in ("toggle wifi", "show audio", "bench display", "hide"):
+                ok, rtt = mod.send_daemon_command(cmd, sock_path=sock_path)
+                assert ok is True
+                assert rtt < 20.0
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            assert total_ms < 100.0
+            assert events == [
+                ("toggle", "wifi"),
+                ("show", "audio"),
+                ("bench", "display"),
+                ("hide", "wifi"),
+            ]
+        finally:
+            srv.stop()
+
+        assert not sock_path.exists()
+        ok_after, _ = mod.send_daemon_command("toggle wifi", sock_path=sock_path)
+        assert ok_after is False
+
+
+def test_main_routes_to_socket_without_cold_starting_gtk(monkeypatch):
+    mod = _load_cc()
+    received = []
+
+    with tempfile.TemporaryDirectory(prefix="awnix-cc-cli-") as td:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", td)
+        sock_path = Path(td) / "awnix-control-center.sock"
+        srv = mod.ControlCenterSocketServer(
+            lambda a, t, ack: (received.append((a, t)), ack.set() if ack else None),
+            sock_path=sock_path,
+        )
+        srv.start()
+        try:
+            with mock.patch.object(mod, "run_control_center", side_effect=AssertionError("must not cold-start GTK")):
+                assert mod.main(["--tab", "audio"]) == 0
+                assert mod.main(["--show", "--tab", "bluetooth"]) == 0
+                assert mod.main(["--hide"]) == 0
+            assert received == [
+                ("toggle", "audio"),
+                ("show", "bluetooth"),
+                ("hide", "wifi"),
+            ]
+        finally:
+            srv.stop()
+
+
+def test_telemetry_cache_is_non_blocking():
+    mod = _load_cc()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_probe():
+        started.set()
+        release.wait(timeout=1.5)
+        snap = mod._default_telemetry()
+        snap["display"]["brightness"] = 67
+        return snap
+
+    cache = mod.TelemetryCache(interval_s=5.0, probe=slow_probe)
+    cache.start()
+    try:
+        assert started.wait(timeout=1.0)
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("sync subprocess forbidden on get()")):
+            t0 = time.perf_counter()
+            snap = cache.get()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 20.0
+        assert "wifi" in snap and "audio" in snap and "display" in snap
+
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and cache.get()["display"]["brightness"] != 67:
+            time.sleep(0.01)
+        assert cache.get()["display"]["brightness"] == 67
+    finally:
+        release.set()
+        cache.stop()
+
+
+def test_wifi_tailscale_and_bluetooth_parsers():
+    mod = _load_cc()
+    nets = mod.parse_nmcli_wifi_list(
+        " :Cafe:45:--\n"
+        "*:AitherNet:88:WPA2\n"
+        " :Lab\\:5G:74:WPA3\n"
+        " :Cafe:60:--\n"
+    )
+    assert [n["ssid"] for n in nets] == ["AitherNet", "Lab:5G", "Cafe"]
+    assert nets[0]["in_use"] is True
+    assert nets[0]["secured"] is True
+    assert nets[2]["signal"] == 60
+    assert nets[2]["secured"] is False
+
+    ts = mod.parse_tailscale_status(json.dumps({
+        "BackendState": "Running",
+        "Self": {"TailscaleIPs": ["100.64.0.3", "fd7a::3"]},
+        "Peer": {"k1": {}, "k2": {}},
+    }))
+    assert ts["running"] is True
+    assert ts["self_ip"] == "100.64.0.3"
+    assert ts["peers"] == 2
+
+    devs = mod.parse_bluetooth_devices(
+        "Device AA:BB:CC:00:11:22 WH-1000XM5\n",
+        "Device AA:BB:CC:00:11:22 WH-1000XM5\nDevice 11:22:33:44:55:66 MX Master 3S\n",
+        "Device AA:BB:CC:00:11:22 WH-1000XM5\n",
+        {"AA:BB:CC:00:11:22": "Name: WH-1000XM5\nBattery Percentage: 0x4b (75)\n"},
+    )
+    assert len(devs) == 2
+    assert devs[0]["connected"] is True
+    assert devs[0]["battery"] == 75
+    assert devs[1]["paired"] is False
+
+
+def test_pipewire_pw_dump_and_display_hardware_parsers():
+    mod = _load_cc()
+    dump = json.dumps([
+        {
+            "id": 44,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "props": {"media.class": "Audio/Sink", "node.name": "alsa_out", "node.description": "Laptop Speakers"},
+                "params": {"Props": [{"channelVolumes": [0.343, 0.343], "mute": False}]},
+            },
+        },
+        {
+            "id": 45,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "props": {"media.class": "Audio/Source", "node.name": "alsa_in", "node.description": "Internal Mic"},
+                "params": {"Props": [{"channelVolumes": [1.0], "mute": True}]},
+            },
+        },
+        {
+            "id": 88,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "props": {"media.class": "Stream/Output/Audio", "application.name": "Firefox", "media.name": "Playback"},
+                "params": {"Props": [{"channelVolumes": [0.512, 0.512], "mute": False}]},
+            },
+        },
+    ])
+    parsed = mod.parse_pw_dump(dump, default_sink_name="alsa_out", default_source_name="alsa_in")
+    assert len(parsed["sinks"]) == 1
+    assert parsed["sinks"][0]["is_default"] is True
+    assert parsed["sinks"][0]["volume"] == 70
+    assert parsed["sources"][0]["muted"] is True
+    assert parsed["streams"][0]["app"] == "Firefox"
+    assert parsed["streams"][0]["volume"] == 80
+
+    assert mod.parse_wpctl_volume("Volume: 0.65 [MUTED]") == (65, True)
+    assert mod.parse_brightness("amdgpu_bl1,backlight,180,71%,255\n") == 71
+    mons = mod.parse_hypr_monitors(json.dumps([
+        {"name": "eDP-1", "width": 2560, "height": 1600, "refreshRate": 165.0, "scale": 1.33, "focused": True, "availableModes": ["2560x1600@165.00Hz"]}
+    ]))
+    assert mons[0]["name"] == "eDP-1"
+    assert mons[0]["scale"] == 1.33
+    assert "gl_FragColor" in mod.render_nightlight_shader()
+
+    auth = mod.parse_fprintd_and_fido2(
+        "Fingerprints for user:\n - right-index-finger\n",
+        ["hidraw0", "hidraw1"],
+        "Bus 001 Device 003: ID 1050:0407 Yubico.com Yubikey 4/5 OTP+U2F+CCID\n",
+    )
+    assert auth["fingerprint_available"] is True
+    assert auth["enrolled_fingers"] == ["right-index-finger"]
+    assert len(auth["fido2_tokens"]) == 1
+
+
+def test_control_center_service_and_hygiene():
+    svc = CC_SERVICE.read_text(encoding="utf-8")
+    src = CC_BIN.read_text(encoding="utf-8")
+    assert "%h/.local/bin/awnix-control-center --daemon" in svc
+    assert "WantedBy=default.target" in svc
+    for text in (svc, src):
+        assert "/home/wzns" not in text
+        assert "/run/user/1000" not in text
+        assert "Aether" not in text
+    assert mod_self_test_passes(CC_BIN)
+
+
+def mod_self_test_passes(path: Path) -> bool:
+    r = subprocess.run([sys.executable, str(path), "--self-test"], capture_output=True, text=True, check=False)
+    return r.returncode == 0

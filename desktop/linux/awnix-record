@@ -14,10 +14,11 @@ Replaces Kooha's centered floating timer window (which records itself!) with:
 
 CLI:
   awnix-record                 # toggle start/stop (or launch Kooha + auto-hide watcher)
-  awnix-record start [--region]
+  awnix-record start [--region] [--audio]
   awnix-record stop
   awnix-record status [--waybar]
   awnix-record --watch-kooha
+  awnix-record --self-test
 """
 from __future__ import annotations
 
@@ -147,7 +148,35 @@ def _has_screencast_stream() -> bool:
         return False
 
 
-def _start_headless(region: bool = False) -> Optional[Dict[str, Any]]:
+def build_headless_cmd(
+    backend: str,
+    outfile: str,
+    geom: str = "",
+    audio: bool = False,
+) -> List[str]:
+    if backend == "wf-recorder":
+        cmd: List[str] = ["wf-recorder", "-f", outfile]
+        if audio:
+            cmd.append("-a")
+        if geom:
+            cmd.extend(["-g", geom])
+        return cmd
+    if backend == "gpu-screen-recorder":
+        cmd = ["gpu-screen-recorder", "-w", "screen", "-f", "60", "-o", outfile]
+        if audio:
+            cmd.extend(["-a", "default_output"])
+        return cmd
+    if backend == "wl-screenrec":
+        cmd = ["wl-screenrec", "-f", outfile]
+        if audio:
+            cmd.append("--audio")
+        if geom:
+            cmd.extend(["-g", geom])
+        return cmd
+    raise ValueError(f"Unsupported headless backend: {backend}")
+
+
+def _start_headless(region: bool = False, audio: bool = False) -> Optional[Dict[str, Any]]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     outfile = str(OUT_DIR / f"awnix-{ts}.mp4")
@@ -160,24 +189,17 @@ def _start_headless(region: bool = False) -> Optional[Dict[str, Any]]:
         except Exception:
             return None
 
-    if shutil.which("wf-recorder"):
-        cmd: List[str] = ["wf-recorder", "-f", outfile]
-        if geom:
-            cmd.extend(["-g", geom])
-        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return {"backend": "wf-recorder", "pid": proc.pid, "started_at": time.time(), "output": outfile}
-
-    if shutil.which("gpu-screen-recorder"):
-        cmd = ["gpu-screen-recorder", "-w", "screen", "-f", "60", "-o", outfile]
-        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return {"backend": "gpu-screen-recorder", "pid": proc.pid, "started_at": time.time(), "output": outfile}
-
-    if shutil.which("wl-screenrec"):
-        cmd = ["wl-screenrec", "-f", outfile]
-        if geom:
-            cmd.extend(["-g", geom])
-        proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return {"backend": "wl-screenrec", "pid": proc.pid, "started_at": time.time(), "output": outfile}
+    for backend in ("wf-recorder", "gpu-screen-recorder", "wl-screenrec"):
+        if shutil.which(backend):
+            cmd = build_headless_cmd(backend, outfile, geom=geom, audio=audio)
+            proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return {
+                "backend": backend,
+                "pid": proc.pid,
+                "started_at": time.time(),
+                "output": outfile,
+                "audio": bool(audio),
+            }
 
     return None
 
@@ -339,6 +361,11 @@ def _cmd_status(waybar: bool = False) -> int:
 
 def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
+    if cmd == "--self-test":
+        assert "-a" in build_headless_cmd("wf-recorder", "/tmp/a.mp4", audio=True)
+        assert "--audio" in build_headless_cmd("wl-screenrec", "/tmp/a.mp4", audio=True)
+        print(json.dumps({"ok": True, "audio_backends": ["wf-recorder", "wl-screenrec", "gpu-screen-recorder"]}))
+        return 0
     if cmd == "--watch-kooha":
         pid = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 0
         return _watch_kooha(pid)
@@ -346,14 +373,17 @@ def main(argv: List[str]) -> int:
         return _cmd_status(waybar="--waybar" in argv)
     if cmd == "stop":
         return _cmd_stop()
-    if cmd in ("toggle", "start", "region"):
+    if cmd in ("toggle", "start", "region") or cmd.startswith("--"):
         if cmd == "toggle" and _read_state() is not None:
             return _cmd_stop()
         region = cmd == "region" or "--region" in argv
-        st = _start_headless(region=region)
+        audio = "--audio" in argv
+        st = _start_headless(region=region, audio=audio)
         if st is not None:
             _write_state(st)
-            _notify("Screen recording started", f"Headless ({st['backend']}) — click ● REC Stop in top bar")
+            mode_lbl = "region " if region else ""
+            aud_lbl = " + audio" if audio else ""
+            _notify("Screen recording started", f"Headless {mode_lbl}({st['backend']}{aud_lbl}) — click ● REC Stop in top bar")
             return 0
         return _start_kooha([])
     # Unknown flags passed directly through to Kooha fallback

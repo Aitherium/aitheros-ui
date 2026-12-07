@@ -1,0 +1,191 @@
+"""Unit tests for Unified Single Top Bar (32px), Zen vs Command layout mode, and config preservation."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+AITHER_DESKTOP_BIN = LINUX_DIR / "aither-desktop"
+BARS_SYNC_BIN = LINUX_DIR / "awnix-bars-sync"
+WIN_STRIP_BIN = LINUX_DIR / "awnix-window-strip"
+WAYBAR_JSONC = LINUX_DIR / "waybar.jsonc"
+WAYBAR_UNIFIED_JSONC = LINUX_DIR / "waybar-unified.jsonc"
+WAYBAR_UNIFIED_CSS = LINUX_DIR / "waybar-unified.css"
+WAYBAR_SERVICE = LINUX_DIR / "awnix-waybar-top.service"
+
+
+def _load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def test_aither_desktop_preserves_unknown_keys_and_string_theme():
+    ad = _load("aither_desktop_mod_test", AITHER_DESKTOP_BIN)
+    # 12 curated themes + legacy aliases must all be in PRESETS
+    for key in (
+        "aitherium-obsidian", "tokyo-night", "catppuccin-mocha", "gruvbox", "nord",
+        "rose-pine", "kanagawa", "everforest", "matte-black", "ethereal",
+        "solarized-dark", "daylight", "aither-dark", "gargbot",
+    ):
+        assert key in ad.PRESETS
+
+    with tempfile.TemporaryDirectory(prefix="awnix-ad-") as td:
+        home = Path(td)
+        cfg_path = home / ".config" / "awnix" / "desktop.json"
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps({
+            "schema": 1,
+            "brand": "GargBot",
+            "tenant": "tnt_garg",
+            "theme": "gargbot",
+            "top_bar_mode": "single",
+            "left_rail_pinned": True,
+            "left_rail_mode": "push",
+            "left_rail_width": 248,
+            "modules": {"left_rail": True, "bottom_dock": False},
+        }), encoding="utf-8")
+
+        loaded = ad.load_config(cfg_path)
+        assert loaded["brand"] == "GargBot"
+        assert loaded["tenant"] == "tnt_garg"
+        assert loaded["theme"] == "gargbot"
+        assert loaded["left_rail_width"] == 248
+
+        # Toggling to Zen MUST preserve string "gargbot" theme and unknown keys!
+        res_zen = ad.apply_layout_command(
+            "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
+        )
+        assert res_zen["zen"] is True
+        saved_zen = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_zen["layout_mode"] == "zen"
+        assert saved_zen["theme"] == "gargbot"
+        assert saved_zen["brand"] == "GargBot"
+        assert saved_zen["modules"]["left_rail"] is False
+        assert saved_zen["modules"]["mmo_hotbar"] is False
+        assert saved_zen["modules"]["canvas"] is False
+
+        # Toggling back to Command restores rail/hotbar/canvas & preserves theme!
+        res_cmd = ad.apply_layout_command(
+            "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
+        )
+        assert res_cmd["zen"] is False
+        saved_cmd = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_cmd["layout_mode"] == "command"
+        assert saved_cmd["theme"] == "gargbot"
+        assert saved_cmd["modules"]["left_rail"] is True
+        assert saved_cmd["modules"]["mmo_hotbar"] is True
+        assert saved_cmd["modules"]["canvas"] is True
+
+
+def test_dynamic_addreserved_and_topbar_sync():
+    ad = _load("aither_desktop_tb_test", AITHER_DESKTOP_BIN)
+    assert ad.build_addreserved_cmd(zen=True, monitor_name="eDP-1") == ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"]
+    assert ad.build_addreserved_cmd(zen=False, monitor_name="eDP-1") == ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"]
+
+    with tempfile.TemporaryDirectory(prefix="awnix-wb-sync-") as td:
+        home = Path(td)
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg = ad.load_config(home / "missing.json")
+        cfg["top_bar_mode"] = "single"
+        mode = ad.apply_topbar_mode(cfg, reload_services=False, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR)
+        assert mode == "single"
+        synced_single = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert synced_single["height"] == 32
+        assert "custom/win-0" in synced_single["modules-left"]
+        assert (th_dir / "waybar.css").read_text(encoding="utf-8") == (th_dir / "waybar-unified.css").read_text(encoding="utf-8")
+
+        cfg["top_bar_mode"] = "dual"
+        mode2 = ad.apply_topbar_mode(cfg, reload_services=False, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR)
+        assert mode2 == "dual"
+        synced_dual = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert synced_dual["height"] == 30
+        assert "custom/win-0" not in synced_dual["modules-left"]
+
+
+def test_waybar_configs_parity_and_click_handlers():
+    dual = json.loads(WAYBAR_JSONC.read_text(encoding="utf-8"))
+    uni = json.loads(WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8"))
+
+    assert dual["height"] == 30
+    assert uni["height"] == 32
+    for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/win-4", "custom/win-5", "custom/nav-right"):
+        assert slot in uni["modules-left"]
+
+    for cfg in (dual, uni):
+        assert "awnix-control-center --tab wifi" in cfg["network"]["on-click"]
+        assert "awnix-control-center --tab bluetooth" in cfg["bluetooth"]["on-click"]
+        assert "awnix-control-center --tab audio" in cfg["pulseaudio"]["on-click"]
+        assert "awnix-control-center --tab display" in cfg["battery"]["on-click"]
+        assert "awnix-power" in cfg["battery"]["on-click-right"]
+        assert "awnix-theme-studio" in cfg["custom/theme"]["on-click"]
+        assert "awnix-theme next" in cfg["custom/theme"]["on-click-right"]
+        assert "('minimal','zen')" in cfg["custom/layout"]["exec"]
+
+    css_uni = WAYBAR_UNIFIED_CSS.read_text(encoding="utf-8")
+    assert "#F472B6" in css_uni
+    assert "#custom-win-0" in css_uni
+    assert "min-height: 32px;" in css_uni
+
+
+def test_awnix_bars_sync_and_window_strip_unified():
+    bs = _load("awnix_bars_sync_test", BARS_SYNC_BIN)
+    ws = _load("awnix_window_strip_test", WIN_STRIP_BIN)
+
+    with tempfile.TemporaryDirectory(prefix="awnix-bs-") as td:
+        home = Path(td)
+        cfg_p = home / "desktop.json"
+        cfg_p.write_text(json.dumps({"layout_mode": "zen", "top_bar_mode": "single"}), encoding="utf-8")
+        assert bs.read_desktop_modes(cfg_p) == (True, "single")
+        cfg_p.write_text(json.dumps({"layout_mode": "minimal", "top_bar_mode": "dual"}), encoding="utf-8")
+        assert bs.read_desktop_modes(cfg_p) == (True, "dual")
+        cfg_p.write_text(json.dumps({"layout_mode": "command", "top_bar_mode": "single"}), encoding="utf-8")
+        assert bs.read_desktop_modes(cfg_p) == (False, "single")
+
+        assert bs.sync_waybar_files("single", home=home, script_dir=LINUX_DIR) is True
+        assert json.loads((home / ".config" / "waybar" / "config.jsonc").read_text(encoding="utf-8"))["height"] == 32
+
+    payload = ws.format_slot_payload(
+        {"address": "0x1", "ws_id": 1, "ws_name": "1", "x": 0, "y": 0, "class": "foot", "title": "Very Long Terminal Title Here"},
+        n_vis=4, compact=False, unified=True, active_addr="0x1", active_ws=1,
+    )
+    assert "active" in payload["class"]
+    assert "unified" in payload["class"]
+    assert len(payload["text"]) <= 16
+
+
+def test_m1_all_files_portability_brand_and_lf_endings():
+    m1_files = [
+        LINUX_DIR / "awnix-control-center",
+        LINUX_DIR / "awnix-control-center.service",
+        LINUX_DIR / "awnix-theme-studio",
+        LINUX_DIR / "awnix-theme-studio.desktop",
+        LINUX_DIR / "awnix-theme",
+        LINUX_DIR / "tokens" / "themes_12.json",
+        AITHER_DESKTOP_BIN,
+        WAYBAR_JSONC,
+        WAYBAR_UNIFIED_JSONC,
+        WAYBAR_UNIFIED_CSS,
+        WAYBAR_SERVICE,
+        BARS_SYNC_BIN,
+        WIN_STRIP_BIN,
+    ]
+    for p in m1_files:
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {p}"
+        txt = raw.decode("utf-8")
+        assert "/home/wzns" not in txt, f"/home/wzns found in {p}"
+        assert "/run/user/1000" not in txt, f"/run/user/1000 found in {p}"
+        assert "Aether" not in txt, f"Misspelled Aether found in {p}"

@@ -3,35 +3,23 @@
 
 Consolidates AitherDesktop shell surfaces under ONE user systemd service (`aither-desktop.service`)
 driven by a single customizable config (`~/.config/awnix/desktop.json`) and a live DarkGlass
-Theme IPC endpoint (`http://127.0.0.1:47936`) built to coordinate directly with `desk`'s
-`darkglass-themes.css` + Electron IPC live color picker:
+Theme IPC endpoint (`http://127.0.0.1:47936`) built to coordinate with `desk` & `awnix-theme-studio`:
 
   - Supervises & adopts (zero flicker) all enabled desktop modules:
       canvas, mmo_hotbar, left_rail, right_rail, bottom_dock, gestures, port9001, fairy_pin
-  - Waits cleanly for Wayland socket before launching LayerShell surfaces (fixes boot races)
-  - Live DarkGlass Theme Sync:
-      * HTTP/IPC API on 127.0.0.1:47936:
-          GET  /health
-          GET  /status
-          GET  /config           | POST /config  (toggle modules / update theme live)
-          GET  /theme            | POST /theme   (live color picker sync from desk / web UI)
-          GET  /darkglass-themes.css
-      * File watcher on:
-          ~/.config/awnix/desktop.json
-          ~/.config/awnix/theme/darkglass-live.json
-          ~/.config/Desk/theme.json
-      * Renders & hot-reloads:
-          ~/.config/awnix/theme/darkglass-themes.css
-          ~/.config/awnix/theme/awkit.css
-          ~/.config/awnix/theme/waybar.css (preserving Obsidian Glass tray menu styling)
-          Hyprland active border color (`hyprctl keyword general:col.active_border`)
-          Waybar live CSS reload (`SIGUSR2`)
-          Desktop fairy pin enforcement (`Aither pinned fairy`)
+  - Supports Zen vs Command (`layout_mode`: "command"|"zen", legacy "desktop"|"minimal" aliases)
+    with dynamic Hyprland `addreserved` (0,0,0,0 in Zen vs 0,56,0,0 in Command) and active theme preservation
+  - Supports Unified Single Top Bar (`top_bar_mode`: "single" 32px vs "dual" 60px)
+  - Non-destructive config read-modify-write preserving brand, tenant, left_rail_*, and string themes (e.g. "gargbot")
 
 CLI usage:
   aither-desktop daemon
   aither-desktop status
-  aither-desktop set-theme [--preset NAME] [--accent #HEX] [--accent-alt #HEX] [--opacity 0.92] [--radius 10]
+  aither-desktop set-layout <command|desktop|zen|minimal>
+  aither-desktop toggle-layout
+  aither-desktop set-topbar <single|dual>
+  aither-desktop toggle-topbar
+  aither-desktop set-theme [--preset NAME] [--accent #HEX] [--accent-alt #HEX] [--opacity 0.94] [--radius 10]
   aither-desktop enable <module>
   aither-desktop disable <module>
   aither-desktop reload
@@ -39,13 +27,16 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -55,52 +46,109 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HOME = Path.home()
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+SCRIPT_DIR = Path(__file__).resolve().parent
 CFG_DIR = HOME / ".config/awnix"
 THEME_DIR = CFG_DIR / "theme"
+WAYBAR_DIR = HOME / ".config/waybar"
 DESKTOP_CFG = CFG_DIR / "desktop.json"
 DARKGLASS_LIVE_JSON = THEME_DIR / "darkglass-live.json"
 DESK_THEME_JSON = HOME / ".config/Desk/theme.json"
 DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
 AWKIT_CSS = THEME_DIR / "awkit.css"
 WAYBAR_CSS = THEME_DIR / "waybar.css"
+WAYBAR_UNIFIED_CSS = THEME_DIR / "waybar-unified.css"
 IPC_PORT = 47936
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
-PRESETS: Dict[str, Dict[str, Any]] = {
+LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "aitherium-obsidian": {
+        "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
+        "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
+        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
+    },
     "aither-dark": {
         "bg_deep": "#070b16", "bg_base": "#0b1020", "bg_surface": "#1c2540", "bg_elevated": "#2a3558",
         "fg": "#e6f0ff", "fg_dim": "#c8d3ea", "muted": "#8a94b0",
         "accent": "#00c8d7", "accent_alt": "#7c5cff",
-        "good": "#3ddc97", "warn": "#ffc857", "urgent": "#ff5c7a", "opacity": 0.92, "radius": 10,
+        "good": "#3ddc97", "warn": "#ffc857", "urgent": "#ff5c7a", "border": "#1c2540", "opacity": 0.92, "radius": 10, "is_light": False,
+    },
+    "aitherium-dark-glass": {
+        "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
+        "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
+        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "obsidian-cyan": {
         "bg_deep": "#05070c", "bg_base": "#0a0e18", "bg_surface": "#141c2f", "bg_elevated": "#1f2b45",
         "fg": "#eef6ff", "fg_dim": "#cbd8ee", "muted": "#7d8aa8",
         "accent": "#00e5ff", "accent_alt": "#38bdf8",
-        "good": "#4ade80", "warn": "#facc15", "urgent": "#fb7185", "opacity": 0.94, "radius": 10,
+        "good": "#4ade80", "warn": "#facc15", "urgent": "#fb7185", "border": "#1f2b45", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "midnight-violet": {
         "bg_deep": "#090612", "bg_base": "#110b21", "bg_surface": "#22183d", "bg_elevated": "#322456",
         "fg": "#f3eeff", "fg_dim": "#d5c8f0", "muted": "#9384b8",
         "accent": "#a855f7", "accent_alt": "#ec4899",
-        "good": "#34d399", "warn": "#fbbf24", "urgent": "#f43f5e", "opacity": 0.92, "radius": 12,
+        "good": "#34d399", "warn": "#fbbf24", "urgent": "#f43f5e", "border": "#322456", "opacity": 0.92, "radius": 12, "is_light": False,
     },
     "emerald-noir": {
         "bg_deep": "#040d0a", "bg_base": "#081713", "bg_surface": "#122b24", "bg_elevated": "#1c4036",
         "fg": "#e8fff7", "fg_dim": "#bce6d7", "muted": "#78a698",
         "accent": "#10b981", "accent_alt": "#06b6d4",
-        "good": "#4ade80", "warn": "#f59e0b", "urgent": "#ef4444", "opacity": 0.93, "radius": 10,
+        "good": "#4ade80", "warn": "#f59e0b", "urgent": "#ef4444", "border": "#1c4036", "opacity": 0.93, "radius": 10, "is_light": False,
     },
     "ember-glass": {
         "bg_deep": "#100807", "bg_base": "#1a0e0c", "bg_surface": "#301b18", "bg_elevated": "#452723",
         "fg": "#fff1ed", "fg_dim": "#ebd0c8", "muted": "#ad8b82",
         "accent": "#f97316", "accent_alt": "#fb7185",
-        "good": "#4ade80", "warn": "#facc15", "urgent": "#ef4444", "opacity": 0.92, "radius": 10,
+        "good": "#4ade80", "warn": "#facc15", "urgent": "#ef4444", "border": "#452723", "opacity": 0.92, "radius": 10, "is_light": False,
+    },
+    "gargbot": {
+        "bg_deep": "#070b14", "bg_base": "#0b1120", "bg_surface": "#131c31", "bg_elevated": "#1d2945",
+        "fg": "#eef6ff", "fg_dim": "#cbd5e1", "muted": "#64748b",
+        "accent": "#38bdf8", "accent_alt": "#f472b6",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e293b", "opacity": 0.94, "radius": 10, "is_light": False,
     },
 }
 
+
+def _load_presets() -> Dict[str, Dict[str, Any]]:
+    presets = copy.deepcopy(LEGACY_PRESETS)
+    for cand in (
+        SCRIPT_DIR / "tokens" / "themes_12.json",
+        HOME / ".config/awnix/tokens/themes_12.json",
+        Path("/usr/share/awnix/desktop/tokens/themes_12.json"),
+    ):
+        if cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                for t in raw.get("themes") or []:
+                    tid = str(t.get("id") or "")
+                    if tid:
+                        presets[tid] = {
+                            "bg_deep": t["bg_deep"], "bg_base": t["bg_base"], "bg_surface": t["bg_surface"],
+                            "bg_elevated": t["bg_elevated"], "fg": t["fg"], "fg_dim": t["fg_dim"],
+                            "muted": t["muted"], "accent": t["accent"], "accent_alt": t["accent_alt"],
+                            "good": t["good"], "warn": t["warn"], "urgent": t["urgent"],
+                            "border": t.get("border", t["bg_elevated"]),
+                            "opacity": float(t.get("opacity", 0.94)),
+                            "radius": int(t.get("radius", 10)),
+                            "is_light": bool(t.get("is_light", False)),
+                        }
+                break
+            except Exception:
+                pass
+    return presets
+
+
+PRESETS: Dict[str, Dict[str, Any]] = _load_presets()
+
+KNOWN_MODULES = ("canvas", "mmo_hotbar", "left_rail", "right_rail", "bottom_dock", "gestures", "port9001", "fairy_pin")
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "schema": 1,
+    "layout_mode": "command",
+    "top_bar_mode": "single",
     "modules": {
         "canvas": True,
         "mmo_hotbar": True,
@@ -111,11 +159,26 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "port9001": True,
         "fairy_pin": True,
     },
-    "theme": {"preset": "aither-dark", **PRESETS["aither-dark"]},
+    "theme": {"preset": "aitherium-obsidian", **PRESETS["aitherium-obsidian"]},
 }
 
 
-def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 200, 215)) -> Tuple[int, int, int]:
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _hex_to_rgb(h: str, fallback: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
     if not isinstance(h, str) or not HEX_RE.match(h.strip()):
         return fallback
     s = h.strip()[1:]
@@ -128,52 +191,92 @@ def _rgba(h: str, alpha: float) -> str:
 
 
 def _hypr_rgb(h: str, alpha_hex: str = "ee") -> str:
-    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00c8d7"
-    return f"rgba({s}{alpha_hex})"
+    s = h.strip().lstrip("#") if isinstance(h, str) and HEX_RE.match(h.strip()) else "00e5ff"
+    return f"rgba({s.lower()}{alpha_hex})"
 
 
-def load_config() -> Dict[str, Any]:
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if DESKTOP_CFG.is_file():
+def is_zen_mode(cfg: Dict[str, Any]) -> bool:
+    lm = str(cfg.get("layout_mode") or "").strip().lower()
+    if lm in ("zen", "minimal"):
+        return True
+    if lm in ("command", "desktop"):
+        return False
+    mods = cfg.get("modules") or {}
+    return isinstance(mods, dict) and not mods.get("left_rail", True) and not mods.get("mmo_hotbar", True)
+
+
+def get_top_bar_mode(cfg: Dict[str, Any]) -> str:
+    mode = str(cfg.get("top_bar_mode") or "single").strip().lower()
+    return "dual" if mode == "dual" else "single"
+
+
+def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a full theme dict for rendering CSS without mutating string cfg['theme']."""
+    raw_th = cfg.get("theme")
+    if isinstance(raw_th, str):
+        preset = raw_th.strip().lower()
+        base = copy.deepcopy(PRESETS.get(preset, PRESETS["aitherium-obsidian"]))
+        base["preset"] = raw_th
+        return base
+    if isinstance(raw_th, dict):
+        preset = str(raw_th.get("preset") or "aitherium-obsidian").strip().lower()
+        base = copy.deepcopy(PRESETS.get(preset, PRESETS["aitherium-obsidian"]))
+        base["preset"] = str(raw_th.get("preset") or preset)
+        for k, v in raw_th.items():
+            if k == "preset":
+                base["preset"] = str(v)
+            elif k == "is_light":
+                base["is_light"] = bool(v)
+            elif k == "opacity":
+                try:
+                    base["opacity"] = max(0.5, min(1.0, float(v)))
+                except Exception:
+                    pass
+            elif k == "radius":
+                try:
+                    base["radius"] = max(0, min(24, int(v)))
+                except Exception:
+                    pass
+            elif isinstance(v, str) and HEX_RE.match(v.strip()):
+                base[k] = v.strip().lower()
+        return base
+    return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
+
+
+def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
+    p = cfg_path or DESKTOP_CFG
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if p.is_file():
         try:
-            raw = json.loads(DESKTOP_CFG.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                # Preserve all unknown top-level keys first
+                for k, v in raw.items():
+                    if k not in ("modules", "theme"):
+                        cfg[k] = copy.deepcopy(v)
                 if isinstance(raw.get("modules"), dict):
-                    cfg["modules"].update({k: bool(v) for k, v in raw["modules"].items() if k in cfg["modules"]})
-                if isinstance(raw.get("theme"), dict):
-                    preset = raw["theme"].get("preset")
-                    if preset in PRESETS:
-                        cfg["theme"].update(PRESETS[preset])
-                        cfg["theme"]["preset"] = preset
-                    for k, v in raw["theme"].items():
-                        if k == "preset":
-                            cfg["theme"]["preset"] = str(v)
-                        elif k in ("opacity",):
-                            try:
-                                cfg["theme"][k] = max(0.5, min(1.0, float(v)))
-                            except Exception:
-                                pass
-                        elif k in ("radius",):
-                            try:
-                                cfg["theme"][k] = max(0, min(24, int(v)))
-                            except Exception:
-                                pass
-                        elif isinstance(v, str) and HEX_RE.match(v.strip()):
-                            cfg["theme"][k] = v.strip().lower()
+                    merged_mods = dict(cfg["modules"])
+                    for mk, mv in raw["modules"].items():
+                        merged_mods[mk] = bool(mv)
+                    cfg["modules"] = merged_mods
+                if isinstance(raw.get("theme"), str):
+                    # Preserve legacy string theme (e.g. "gargbot") verbatim!
+                    cfg["theme"] = raw["theme"]
+                elif isinstance(raw.get("theme"), dict):
+                    cfg["theme"] = resolve_theme_dict({"theme": raw["theme"]})
         except Exception:
             pass
     return cfg
 
 
-def save_config(cfg: Dict[str, Any]) -> None:
-    CFG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DESKTOP_CFG.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(DESKTOP_CFG)
+def save_config(cfg: Dict[str, Any], cfg_path: Optional[Path] = None) -> None:
+    p = cfg_path or DESKTOP_CFG
+    _atomic_write(p, json.dumps(cfg, indent=2) + "\n")
 
 
 def render_darkglass_css(theme: Dict[str, Any]) -> str:
-    op = float(theme.get("opacity", 0.92))
+    op = float(theme.get("opacity", 0.94))
     rad = int(theme.get("radius", 10))
     accent = theme["accent"]
     accent_alt = theme["accent_alt"]
@@ -204,10 +307,9 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
             f'}}'
         )
 
-    return f"""/* GENERATED by aither-desktop — shared DarkGlass tokens for Desk, awkit, Waybar & Shell.
-   Live IPC sync: POST http://127.0.0.1:{IPC_PORT}/theme  or write ~/.config/awnix/theme/darkglass-live.json */
+    return f"""/* GENERATED by aither-desktop — shared DarkGlass tokens for Desk, awkit, Waybar & Shell. */
 :root {{
-  --dg-preset: "{theme.get("preset", "aither-dark")}";
+  --dg-preset: "{theme.get("preset", "aitherium-obsidian")}";
   --dg-bg-deep: {bg_deep};
   --dg-bg-base: {bg_base};
   --dg-bg-surface: {bg_surface};
@@ -229,7 +331,6 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
   --dg-glow: {_rgba(accent, 0.32)};
   --dg-hover: {_rgba(accent, 0.16)};
 
-  /* awkit / AitherDesk compatibility aliases */
   --bg-deep: {bg_deep};
   --bg-base: {bg_base};
   --bg-surface: {bg_surface};
@@ -258,10 +359,13 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
 
 
 def render_waybar_css(theme: Dict[str, Any]) -> str:
+    """Render both dual and 32px unified single-bar Waybar CSS (written to waybar.css & waybar-unified.css)."""
     accent = theme["accent"]
     accent_alt = theme["accent_alt"]
+    bg_deep = theme["bg_deep"]
     bg_base = theme["bg_base"]
     bg_surface = theme["bg_surface"]
+    bg_elevated = theme["bg_elevated"]
     fg = theme["fg"]
     fg_dim = theme["fg_dim"]
     muted = theme["muted"]
@@ -269,19 +373,26 @@ def render_waybar_css(theme: Dict[str, Any]) -> str:
     warn = theme["warn"]
     urgent = theme["urgent"]
     rad = int(theme.get("radius", 10))
-    op = float(theme.get("opacity", 0.92))
-    return f"""/* GENERATED by aither-desktop (DarkGlass preset: {theme.get("preset", "aither-dark")}) */
+    op = float(theme.get("opacity", 0.94))
+    is_light = bool(theme.get("is_light", False))
+    border_hairline = _rgba(muted, 0.24 if is_light else 0.18)
+    pill_bg = _rgba(bg_elevated, 0.55 if is_light else 0.45)
+    hover_bg = _rgba(accent, 0.14)
+    return f"""/* GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")}) */
 * {{
-    font-family: "JetBrains Mono", "Symbols Nerd Font Mono", "Font Awesome 6 Free", monospace;
-    font-size: 11pt;
+    font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", "Font Awesome 6 Free", sans-serif;
+    font-size: 10pt;
     border: none;
     border-radius: 0;
     min-height: 0;
 }}
 window#waybar {{
-    background: {_rgba(bg_base, max(0.78, op - 0.04))};
+    background: {_rgba(bg_deep, max(0.84, op - 0.02))};
     color: {fg};
-    border-bottom: 1px solid {bg_surface};
+    border-bottom: 1px solid {border_hairline};
+}}
+window#waybar.unified {{
+    min-height: 32px;
 }}
 tooltip {{
     background: {bg_surface};
@@ -291,14 +402,16 @@ tooltip {{
 }}
 #workspaces button {{
     color: {muted};
-    padding: 0 8px;
+    padding: 0 7px;
     background: transparent;
 }}
 #workspaces button.active {{
     color: {accent};
     box-shadow: inset 0 -2px {accent};
+    font-weight: 600;
 }}
 #workspaces button.urgent {{ color: {urgent}; }}
+
 #taskbar {{ margin: 0 6px; }}
 #taskbar button {{
     color: {fg_dim};
@@ -310,25 +423,32 @@ tooltip {{
 #taskbar button:hover {{ background: {bg_surface}; color: {fg}; }}
 #taskbar button.active {{ background: {bg_surface}; color: {accent}; box-shadow: inset 0 -2px {accent}; }}
 #taskbar button.minimized {{ color: {muted}; font-style: italic; }}
+
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
 #custom-voice, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
-#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout {{
-    padding: 0 10px;
+#battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout,
+#custom-user, #custom-recording {{
+    padding: 0 8px;
     color: {fg_dim};
 }}
-#custom-layout.desktop {{ color: {fg_dim}; }}
-#custom-layout.minimal {{
+#custom-menu {{
+    color: #F472B6;
+    font-weight: 700;
+    font-size: 12pt;
+    padding: 0 10px 0 12px;
+}}
+#custom-awsh {{ color: {accent}; font-weight: bold; }}
+#custom-files, #custom-terminal {{ color: {fg}; }}
+#custom-layout.desktop, #custom-layout.command {{ color: {fg_dim}; }}
+#custom-layout.minimal, #custom-layout.zen {{
     color: {accent};
     background: {_rgba(accent, 0.16)};
     border: 1px solid {_rgba(accent, 0.55)};
     border-radius: 6px;
-    padding: 0 10px;
+    padding: 0 9px;
     margin: 3px 4px;
-    font-weight: bold;
+    font-weight: 600;
 }}
-#custom-awsh {{ color: {accent}; font-weight: bold; }}
-#custom-menu {{ color: {accent_alt}; font-weight: bold; }}
-#custom-files, #custom-terminal {{ color: {fg}; }}
 #custom-vision.ready {{ color: {fg_dim}; }}
 #custom-vision.watching {{ color: {good}; font-weight: bold; }}
 #custom-vision.busy {{ color: {warn}; }}
@@ -336,15 +456,76 @@ tooltip {{
 #custom-voice.listening {{ color: {good}; font-weight: bold; }}
 #custom-voice.thinking {{ color: {warn}; }}
 #custom-voice.speaking {{ color: {accent}; font-weight: bold; }}
+#custom-voice.muted {{ color: {urgent}; }}
 #custom-posture {{ color: {accent_alt}; }}
-#custom-agent.up {{ color: {good}; }}
+#custom-agent.up, #custom-agent.online {{ color: {good}; }}
 #custom-agent.offline {{ color: {fg_dim}; }}
 #custom-agent.down {{ color: {urgent}; font-weight: bold; }}
-#clock {{ color: {fg}; }}
+#custom-recording.rec {{ color: {urgent}; font-weight: 700; }}
+#custom-recording.idle {{ padding: 0; margin: 0; }}
+#clock {{ color: {fg}; font-family: "JetBrains Mono", monospace; font-weight: 600; }}
 #battery.warning, #network.disconnected {{ color: {warn}; }}
 #battery.critical, #pulseaudio.muted {{ color: {urgent}; }}
 
-/* DarkGlass Tray Context Menu */
+/* Unified 32px inline window strip (#custom-win-0..5 & #custom-nav-*) */
+#custom-nav-left, #custom-nav-right {{
+    background: {_rgba(accent, 0.10)};
+    color: {accent};
+    border: 1px solid {_rgba(accent, 0.30)};
+    border-radius: 6px;
+    padding: 0 7px;
+    margin: 3px 2px;
+    font-weight: 600;
+    font-size: 9pt;
+}}
+#custom-nav-left.empty, #custom-nav-right.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+#custom-win-0, #custom-win-1, #custom-win-2,
+#custom-win-3, #custom-win-4, #custom-win-5 {{
+    background: {pill_bg};
+    color: {fg_dim};
+    border: 1px solid {border_hairline};
+    border-radius: 6px;
+    padding: 0 9px;
+    margin: 3px 2px;
+    min-height: 22px;
+    font-size: 9pt;
+}}
+#custom-win-0:hover, #custom-win-1:hover, #custom-win-2:hover,
+#custom-win-3:hover, #custom-win-4:hover, #custom-win-5:hover {{
+    background: {hover_bg};
+    border-color: {_rgba(accent, 0.45)};
+    color: {fg};
+}}
+#custom-win-0.active, #custom-win-1.active, #custom-win-2.active,
+#custom-win-3.active, #custom-win-4.active, #custom-win-5.active {{
+    background: {_rgba(accent, 0.14)};
+    color: {fg};
+    border-color: {_rgba(accent, 0.52)};
+    box-shadow: inset 0 -2px {accent};
+    font-weight: 600;
+}}
+#custom-win-0.shelved, #custom-win-1.shelved, #custom-win-2.shelved,
+#custom-win-3.shelved, #custom-win-4.shelved, #custom-win-5.shelved {{
+    background: {_rgba(warn, 0.12)};
+    border-color: {_rgba(warn, 0.40)};
+    color: {warn};
+}}
+#custom-win-0.empty, #custom-win-1.empty, #custom-win-2.empty,
+#custom-win-3.empty, #custom-win-4.empty, #custom-win-5.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+
+/* Tray Context Menu */
 menu {{
     background: {_rgba(bg_base, min(0.97, op + 0.04))};
     border: 1px solid {_rgba(accent, 0.38)};
@@ -363,7 +544,7 @@ menu menuitem {{
 }}
 menu menuitem:hover {{
     background: {_rgba(accent, 0.18)};
-    color: #ffffff;
+    color: {fg};
 }}
 menu menuitem:disabled,
 menu menuitem:disabled label {{
@@ -391,39 +572,132 @@ def _hypr_env() -> Dict[str, str]:
     return env
 
 
+def focused_monitor_name(env: Optional[Dict[str, str]] = None) -> str:
+    if not shutil.which("hyprctl"):
+        return "eDP-1"
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=env or _hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        mons = json.loads(out or "[]")
+        if isinstance(mons, list):
+            for m in mons:
+                if isinstance(m, dict) and m.get("focused"):
+                    return str(m.get("name") or "eDP-1")
+            if mons and isinstance(mons[0], dict):
+                return str(mons[0].get("name") or "eDP-1")
+    except Exception:
+        pass
+    return "eDP-1"
+
+
+def build_addreserved_cmd(zen: bool, monitor_name: str = "eDP-1") -> List[str]:
+    val = f"{monitor_name},addreserved,0,0,0,0" if zen else f"{monitor_name},addreserved,0,56,0,0"
+    return ["hyprctl", "keyword", "monitor", val]
+
+
+def apply_monitor_reserved(zen: bool, monitor_name: Optional[str] = None) -> None:
+    if not shutil.which("hyprctl"):
+        return
+    env = _hypr_env()
+    mon = monitor_name or focused_monitor_name(env)
+    subprocess.run(
+        build_addreserved_cmd(zen, mon),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def sync_waybar_config(
+    top_bar_mode: str,
+    *,
+    waybar_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+    wb_dir = waybar_dir or WAYBAR_DIR
+    wb_dir.mkdir(parents=True, exist_ok=True)
+    fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
+    candidates = [
+        (src_dir / fname) if src_dir else None,
+        SCRIPT_DIR / fname,
+        wb_dir / fname,
+        HOME / ".local/bin" / fname,
+        Path("/usr/share/awnix/desktop") / fname,
+    ]
+    src = next((c for c in candidates if c is not None and c.is_file()), None)
+    if src is None:
+        return None
+    dst = wb_dir / "config.jsonc"
+    _atomic_write(dst, src.read_text(encoding="utf-8"))
+    return dst
+
+
+def apply_topbar_mode(
+    cfg: Dict[str, Any],
+    *,
+    reload_services: bool = True,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+) -> str:
+    mode = get_top_bar_mode(cfg)
+    zen = is_zen_mode(cfg)
+    sync_waybar_config(mode, waybar_dir=waybar_dir, src_dir=src_dir)
+    wb_css = render_waybar_css(resolve_theme_dict(cfg))
+    tdir = theme_dir or THEME_DIR
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
+    if reload_services and shutil.which("systemctl"):
+        if mode == "single" or zen:
+            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        else:
+            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    return mode
+
+
 _LAST_WAYBAR_RELOAD_TS = 0.0
 
 
-def apply_theme(theme: Dict[str, Any], sync_live_file: bool = True, reload_waybar: bool = True) -> None:
+def apply_theme(
+    theme: Dict[str, Any],
+    sync_live_file: bool = True,
+    reload_waybar: bool = True,
+    *,
+    theme_dir: Optional[Path] = None,
+) -> None:
     global _LAST_WAYBAR_RELOAD_TS
-    THEME_DIR.mkdir(parents=True, exist_ok=True)
+    tdir = theme_dir or THEME_DIR
+    tdir.mkdir(parents=True, exist_ok=True)
     dg_css = render_darkglass_css(theme)
-    DARKGLASS_CSS.write_text(dg_css, encoding="utf-8")
-    AWKIT_CSS.write_text(dg_css, encoding="utf-8")
-    WAYBAR_CSS.write_text(render_waybar_css(theme), encoding="utf-8")
+    wb_css = render_waybar_css(theme)
+    _atomic_write(tdir / "darkglass-themes.css", dg_css)
+    _atomic_write(tdir / "awkit.css", dg_css)
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
     if sync_live_file:
         payload = {"updated_at": time.time(), "source": "aither-desktop", **theme}
-        tmp = DARKGLASS_LIVE_JSON.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(DARKGLASS_LIVE_JSON)
+        _atomic_write(tdir / "darkglass-live.json", json.dumps(payload, indent=2) + "\n")
 
-    # Live-reload Waybar CSS (debounced >= 1.2s so back-to-back SIGUSR2 never hits GLib-GIO abort)
     now = time.monotonic()
     if reload_waybar and (now - _LAST_WAYBAR_RELOAD_TS) >= 1.2:
         _LAST_WAYBAR_RELOAD_TS = now
         subprocess.run(["pkill", "-SIGUSR2", "waybar"], stderr=subprocess.DEVNULL, check=False)
 
-    # Live-update Hyprland active/inactive border colors to match DarkGlass accent
-    env = _hypr_env()
-    border_val = f"{_hypr_rgb(theme['accent'], 'ee')} {_hypr_rgb(theme['accent_alt'], 'ee')} 45deg"
-    subprocess.run(
-        ["hyprctl", "keyword", "general:col.active_border", border_val],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    )
-    subprocess.run(
-        ["hyprctl", "keyword", "general:col.inactive_border", _hypr_rgb(theme["bg_surface"], "aa")],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    )
+    if shutil.which("hyprctl"):
+        env = _hypr_env()
+        border_val = f"{_hypr_rgb(theme['accent'], 'ee')} {_hypr_rgb(theme['accent_alt'], 'ee')} 45deg"
+        subprocess.run(
+            ["hyprctl", "--batch", f"keyword general:col.active_border {border_val}; keyword general:col.inactive_border {_hypr_rgb(theme['bg_surface'], 'aa')}"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
 
 
 def _proc_running(pattern: str) -> Optional[int]:
@@ -469,6 +743,19 @@ def _enforce_fairy_pins() -> int:
 def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
+    zen = is_zen_mode(cfg)
+    top_bar_mode = get_top_bar_mode(cfg)
+
+    # Top bar & Row 2 taskbar enforcement
+    sync_waybar_config(top_bar_mode)
+    if not _unit_active("awnix-waybar-top.service"):
+        subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    if top_bar_mode == "single" or zen:
+        if _unit_active("awnix-taskbar-top.service"):
+            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    else:
+        if not _unit_active("awnix-taskbar-top.service"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
 
     # 1. Desktop canvas (systemd user unit)
     if mods.get("canvas", True):
@@ -480,7 +767,7 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
         st["canvas"] = False
 
-    # 2. Port 9001 local-node bridge (systemd user unit)
+    # 2. Port 9001 local-node bridge
     if mods.get("port9001", True):
         if not _unit_active("awnix-agent-port9001.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
@@ -490,7 +777,7 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-agent-port9001.service"], stderr=subprocess.DEVNULL, check=False)
         st["port9001"] = False
 
-    # 3. Touchpad gestures (systemd user unit)
+    # 3. Touchpad gestures
     if mods.get("gestures", True):
         if not _unit_active("awnix-gestures.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
@@ -500,7 +787,7 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
         st["gestures"] = False
 
-    # 4. MMO Hotbar + Taskbar bridges
+    # 4. MMO Hotbar
     hb_pid = _proc_running(r"awnix-mmo-hotbar$")
     if mods.get("mmo_hotbar", True):
         if not hb_pid:
@@ -516,10 +803,6 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
         st["mmo_hotbar"] = False
 
     # 5. Encasing shell rails + bottom dock
-    # NOTE: right_rail controls ONLY the 5px right-edge hover trigger inside
-    # awnix-shell-mode --right-handle; NEVER SIGTERM --right-handle when
-    # right_rail=false because --right-handle (supervised by awnix-right-handle.service)
-    # also enforces 24/7 awcopilot auto-minimize!
     for key, flag, logf in [
         ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
         ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
@@ -537,10 +820,12 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 except Exception:
                     pass
             st[key] = False
+
     rh_pid = _proc_running("awnix-shell-mode --right-handle")
-    if not rh_pid:
-        _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
-        rh_pid = _proc_running("awnix-shell-mode --right-handle")
+    if mods.get("right_rail", True) or not zen:
+        if not rh_pid:
+            _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
+            rh_pid = _proc_running("awnix-shell-mode --right-handle")
     st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
     # 6. Keep Desk fairies pinned on top
@@ -554,26 +839,29 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(cfg.get("theme"), dict):
+        cfg["theme"] = resolve_theme_dict(cfg)
     th = cfg["theme"]
-    preset = patch.get("preset") or patch.get("theme") or patch.get("name")
+    preset = patch.get("preset") or patch.get("theme") or patch.get("name") or patch.get("id")
     if isinstance(preset, str) and preset in PRESETS:
-        th.update(PRESETS[preset])
+        th.update(copy.deepcopy(PRESETS[preset]))
         th["preset"] = preset
-    # Accept both awnix names and CSS/color-picker aliases (primary, secondary, background, surface, borderOpacity)
     aliases = {
         "accent": "accent", "primary": "accent", "accentColor": "accent", "accent_primary": "accent",
-        "accent_alt": "accent_alt", "secondary": "accent_alt", "accentAlt": "accent_alt",
+        "accent_alt": "accent_alt", "secondary": "accent_alt", "accentAlt": "accent_alt", "accent_secondary": "accent_alt",
         "bg_base": "bg_base", "bg": "bg_base", "background": "bg_base",
         "bg_deep": "bg_deep", "bgDeep": "bg_deep",
         "bg_surface": "bg_surface", "surface": "bg_surface",
         "bg_elevated": "bg_elevated", "elevated": "bg_elevated",
         "fg": "fg", "text": "fg", "fg_dim": "fg_dim", "muted": "muted",
-        "good": "good", "warn": "warn", "urgent": "urgent",
+        "good": "good", "warn": "warn", "urgent": "urgent", "border": "border",
     }
     for src_k, dst_k in aliases.items():
         val = patch.get(src_k)
         if isinstance(val, str) and HEX_RE.match(val.strip()):
             th[dst_k] = val.strip().lower()
+    if "is_light" in patch:
+        th["is_light"] = bool(patch["is_light"])
     if "opacity" in patch:
         try:
             th["opacity"] = max(0.5, min(1.0, float(patch["opacity"])))
@@ -588,7 +876,6 @@ def _merge_theme_patch(cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, 
 
 
 def run_daemon() -> int:
-    # Wait up to 15s for Wayland socket on cold boot
     wdisp = os.environ.get("WAYLAND_DISPLAY") or "wayland-1"
     for _ in range(30):
         if (RT_DIR / wdisp).exists():
@@ -602,7 +889,8 @@ def run_daemon() -> int:
         "last_theme_sync": 0.0,
     }
     save_config(state["config"])
-    apply_theme(state["config"]["theme"], sync_live_file=True)
+    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
+    apply_monitor_reserved(is_zen_mode(state["config"]))
     state["modules"] = reconcile_modules(state["config"])
     state["last_theme_sync"] = time.time()
 
@@ -685,7 +973,8 @@ def run_daemon() -> int:
                 with lock:
                     body = {
                         "ok": True,
-                        "layout_mode": state["config"].get("layout_mode", "desktop"),
+                        "layout_mode": state["config"].get("layout_mode", "command"),
+                        "top_bar_mode": get_top_bar_mode(state["config"]),
                         "modules": state["modules"],
                         "theme": state["config"]["theme"],
                         "presets": sorted(PRESETS.keys()),
@@ -700,14 +989,13 @@ def run_daemon() -> int:
                     body = {"theme": state["config"]["theme"], "presets": PRESETS}
                 self._send(200, json.dumps(body).encode())
             elif path == "/darkglass-themes.css":
-                css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(state["config"]["theme"])
+                css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
             else:
                 self._send(404, b'{"error":"not found"}')
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            # Local Media Hub GPU Lease door for rootless Podman addons (e.g. aitheros-addon-voice-cloner)
             if path in ("/gpu/lease/acquire", "/gpu/lease/heartbeat", "/gpu/lease/release"):
                 if not (self._is_loopback() or self._valid_internal_key()):
                     self._send(403, b'{"error":"invalid internal key"}')
@@ -731,11 +1019,7 @@ def run_daemon() -> int:
                             "ts": time.time(),
                         }
                         self._send(200, json.dumps({
-                            "ok": True,
-                            "granted": True,
-                            "token": tok,
-                            "granted_mb": vram_mb,
-                            "host": os.uname().nodename,
+                            "ok": True, "granted": True, "token": tok, "granted_mb": vram_mb, "host": os.uname().nodename,
                         }).encode())
                     elif path == "/gpu/lease/heartbeat":
                         tok = str(data.get("token") or "")
@@ -768,24 +1052,36 @@ def run_daemon() -> int:
                 if path == "/theme":
                     _merge_theme_patch(state["config"], data)
                     save_config(state["config"])
-                    apply_theme(state["config"]["theme"], sync_live_file=True)
+                    from_studio = data.get("source") == "awnix-theme-studio"
+                    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(not from_studio), reload_waybar=(not from_studio))
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                    watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                    if DARKGLASS_LIVE_JSON.is_file():
+                        watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                     state["last_theme_sync"] = time.time()
                     self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
                 elif path == "/config":
-                    if isinstance(data.get("layout_mode"), str) and data["layout_mode"] in ("desktop", "minimal"):
-                        state["config"]["layout_mode"] = data["layout_mode"]
+                    topbar_changed = False
+                    layout_changed = False
+                    if isinstance(data.get("layout_mode"), str) and data["layout_mode"].lower() in ("desktop", "minimal", "command", "zen"):
+                        state["config"]["layout_mode"] = data["layout_mode"].lower()
+                        layout_changed = True
+                    if isinstance(data.get("top_bar_mode"), str) and data["top_bar_mode"].lower() in ("single", "dual"):
+                        if state["config"].get("top_bar_mode") != data["top_bar_mode"].lower():
+                            topbar_changed = True
+                        state["config"]["top_bar_mode"] = data["top_bar_mode"].lower()
                     if isinstance(data.get("modules"), dict):
                         for k, v in data["modules"].items():
-                            if k in state["config"]["modules"]:
-                                state["config"]["modules"][k] = bool(v)
+                            state["config"]["modules"][k] = bool(v)
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
                     save_config(state["config"])
                     if theme_changed:
-                        apply_theme(state["config"]["theme"], sync_live_file=True)
+                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=True)
+                    if topbar_changed:
+                        apply_topbar_mode(state["config"], reload_services=True)
+                    if layout_changed:
+                        apply_monitor_reserved(is_zen_mode(state["config"]))
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
@@ -793,7 +1089,9 @@ def run_daemon() -> int:
                     self._send(200, json.dumps({"ok": True, "config": state["config"], "modules": state["modules"]}).encode())
                 elif path == "/reload":
                     state["config"] = load_config()
-                    apply_theme(state["config"]["theme"], sync_live_file=True)
+                    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
+                    apply_topbar_mode(state["config"], reload_services=True)
+                    apply_monitor_reserved(is_zen_mode(state["config"]))
                     state["modules"] = reconcile_modules(state["config"])
                     self._send(200, json.dumps({"ok": True, "modules": state["modules"]}).encode())
                 else:
@@ -808,7 +1106,6 @@ def run_daemon() -> int:
             tick += 1
             try:
                 with lock:
-                    # Watch external theme sync files (e.g., from Desk Electron IPC color picker)
                     for tp in (DARKGLASS_LIVE_JSON, DESK_THEME_JSON):
                         if tp.is_file():
                             mt = tp.stat().st_mtime
@@ -816,26 +1113,25 @@ def run_daemon() -> int:
                                 watch_mtimes[tp] = mt
                                 try:
                                     patch = json.loads(tp.read_text(encoding="utf-8"))
-                                    if isinstance(patch, dict) and patch.get("source") != "aither-desktop":
+                                    if isinstance(patch, dict) and patch.get("source") not in ("aither-desktop", "awnix-theme-studio"):
                                         _merge_theme_patch(state["config"], patch)
                                         save_config(state["config"])
-                                        apply_theme(state["config"]["theme"], sync_live_file=(tp != DARKGLASS_LIVE_JSON))
+                                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(tp != DARKGLASS_LIVE_JSON))
                                         watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                                         if DARKGLASS_LIVE_JSON.is_file():
                                             watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                                 except Exception:
                                     pass
-                    # Watch desktop.json direct edits
                     if DESKTOP_CFG.is_file():
                         mt = DESKTOP_CFG.stat().st_mtime
                         if mt > watch_mtimes.get(DESKTOP_CFG, 0.0) + 1e-6:
                             watch_mtimes[DESKTOP_CFG] = mt
                             state["config"] = load_config()
-                            apply_theme(state["config"]["theme"], sync_live_file=True)
+                            apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
+                            apply_monitor_reserved(is_zen_mode(state["config"]))
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
                                 watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                    # Reconcile supervised modules every 10s
                     if tick % 20 == 0:
                         state["modules"] = reconcile_modules(state["config"])
             except Exception:
@@ -873,6 +1169,90 @@ def _api(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Op
         return None
 
 
+def apply_layout_command(
+    target_layout: str,
+    *,
+    cfg_path: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
+    cfg = load_config(cfg_path)
+    norm = target_layout.strip().lower()
+    if norm in ("zen", "minimal"):
+        target = "zen" if norm == "zen" else "minimal"
+        zen = True
+    else:
+        target = "command" if norm == "command" else "desktop"
+        zen = False
+
+    cfg["layout_mode"] = target
+    if zen:
+        cfg["modules"]["left_rail"] = False
+        cfg["modules"]["right_rail"] = False
+        cfg["modules"]["mmo_hotbar"] = False
+        cfg["modules"]["bottom_dock"] = False
+        cfg["modules"]["canvas"] = False
+    else:
+        cfg["modules"]["left_rail"] = True
+        cfg["modules"]["right_rail"] = False
+        cfg["modules"]["mmo_hotbar"] = True
+        cfg["modules"]["bottom_dock"] = True
+        cfg["modules"]["canvas"] = True
+
+    save_config(cfg, cfg_path)
+    top_bar_mode = get_top_bar_mode(cfg)
+    sync_waybar_config(top_bar_mode, waybar_dir=waybar_dir, src_dir=src_dir)
+    wb_css = render_waybar_css(resolve_theme_dict(cfg))
+    tdir = theme_dir or THEME_DIR
+    _atomic_write(tdir / "waybar.css", wb_css)
+    _atomic_write(tdir / "waybar-unified.css", wb_css)
+
+    if live:
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if zen:
+            if shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+                for ln in out_ps.splitlines():
+                    if any(k in ln for k in ("awnix-shell-mode", "awnix-mmo-hotbar")) and "awk" not in ln:
+                        try:
+                            os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            apply_monitor_reserved(True)
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Full-bleed apps · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            if shutil.which("systemctl"):
+                if top_bar_mode == "single":
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            apply_monitor_reserved(False)
+            lbin = HOME / ".local/bin"
+            if (lbin / "awnix-mmo-hotbar").exists():
+                _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+        if res is None:
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "theme": cfg.get("theme")}
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
@@ -880,8 +1260,11 @@ def main(argv: List[str]) -> int:
     sub.add_parser("status")
     sub.add_parser("reload")
     p_lo = sub.add_parser("set-layout")
-    p_lo.add_argument("layout", choices=["desktop", "minimal"])
+    p_lo.add_argument("layout", choices=["command", "desktop", "zen", "minimal"])
     sub.add_parser("toggle-layout")
+    p_tb = sub.add_parser("set-topbar")
+    p_tb.add_argument("mode", choices=["single", "dual"])
+    sub.add_parser("toggle-topbar")
     sub.add_parser("cycle-theme")
     p_th = sub.add_parser("set-theme")
     p_th.add_argument("--preset", choices=sorted(PRESETS.keys()))
@@ -901,68 +1284,50 @@ def main(argv: List[str]) -> int:
     if args.cmd == "status":
         res = _api("GET", "/status")
         if res is None:
-            print(json.dumps({"ok": False, "error": "aither-desktop daemon not running"}))
+            cfg = load_config()
+            print(json.dumps({"ok": False, "offline": True, "layout_mode": cfg.get("layout_mode", "command"), "top_bar_mode": get_top_bar_mode(cfg)}))
             return 1
         print(json.dumps(res, indent=2))
         return 0
     if args.cmd in ("set-layout", "toggle-layout"):
         cfg = load_config()
-        cur = str(cfg.get("layout_mode") or (
-            "minimal" if not cfg["modules"].get("left_rail", True) and not cfg["modules"].get("mmo_hotbar", True) else "desktop"
-        ))
-        target = args.layout if args.cmd == "set-layout" else ("minimal" if cur == "desktop" else "desktop")
-        cfg["layout_mode"] = target
-        if target == "minimal":
-            cfg["modules"]["left_rail"] = False
-            cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = False
-            cfg["modules"]["canvas"] = False
-            _merge_theme_patch(cfg, PRESETS["obsidian-cyan"])
-        else:
-            cfg["modules"]["left_rail"] = True
-            cfg["modules"]["right_rail"] = False
-            cfg["modules"]["mmo_hotbar"] = True
-            cfg["modules"]["bottom_dock"] = True
-            cfg["modules"]["canvas"] = True
-            _merge_theme_patch(cfg, PRESETS["aither-dark"])
+        target = args.layout if args.cmd == "set-layout" else ("command" if is_zen_mode(cfg) else "zen")
+        out = apply_layout_command(target, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd in ("set-topbar", "toggle-topbar"):
+        cfg = load_config()
+        cur_tb = get_top_bar_mode(cfg)
+        target_tb = args.mode if args.cmd == "set-topbar" else ("dual" if cur_tb == "single" else "single")
+        cfg["top_bar_mode"] = target_tb
         save_config(cfg)
-        # Keep top system status bar (Row 1) alive in both Desktop and Minimal modes
-        subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Apply live top taskbar & daemon module state (single IPC call — avoids double SIGUSR2 crashing Waybar)
-        if target == "minimal":
-            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
-            for ln in out_ps.splitlines():
-                if any(k in ln for k in ("awnix-shell-mode", "awnix-mmo-hotbar")) and "awk" not in ln:
-                    try:
-                        os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
-                    except Exception:
-                        pass
-            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2200", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Minimal AitherOS Online", "Click '✦ Exit Minimal' in the top bar to return to Full Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.Popen(["systemd-run", "--user", "--no-block", str(HOME / ".local/bin/awnix-mmo-hotbar")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ AitherOS Desktop Mode", "Full sidebar + top window strip + 6-level MMO hotbar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"], "theme": cfg["theme"]})
-        if res is None:
-            apply_theme(cfg["theme"], sync_live_file=True)
-        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(json.dumps({"ok": True, "layout": target, "theme": cfg["theme"]["preset"]}, indent=2))
+        apply_topbar_mode(cfg, reload_services=True)
+        _api("POST", "/config", {"top_bar_mode": target_tb})
+        print(json.dumps({"ok": True, "top_bar_mode": target_tb}, indent=2))
         return 0
     if args.cmd == "cycle-theme":
         names = sorted(PRESETS.keys())
         cfg = load_config()
-        cur = str((cfg.get("theme") or {}).get("preset") or "aither-dark")
+        cur = str(resolve_theme_dict(cfg).get("preset") or "aitherium-obsidian")
         nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else names[0]
-        res = _api("POST", "/theme", PRESETS[nxt]) or {"ok": True, "theme": PRESETS[nxt]}
-        subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1600", "-h", "string:x-canonical-private-synchronous:layout-theme", f"🎨 Theme: {nxt}", "Live synced across AitherOS Desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        res = _api("POST", "/theme", {"preset": nxt, **PRESETS[nxt]})
+        if res is None:
+            _merge_theme_patch(cfg, {"preset": nxt, **PRESETS[nxt]})
+            save_config(cfg)
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=True)
+            res = {"ok": True, "theme": cfg["theme"]}
         print(json.dumps({"ok": True, "preset": nxt, "res": res}, indent=2))
         return 0
     if args.cmd == "reload":
+        cfg = load_config()
+        apply_topbar_mode(cfg, reload_services=True)
+        apply_monitor_reserved(is_zen_mode(cfg))
         res = _api("POST", "/reload", {})
-        print(json.dumps(res or {"ok": False}, indent=2))
-        return 0 if res else 1
+        if res is None:
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+            res = {"ok": True, "offline_reloaded": True, "top_bar_mode": get_top_bar_mode(cfg)}
+        print(json.dumps(res, indent=2))
+        return 0
     if args.cmd == "set-theme":
         patch: Dict[str, Any] = {}
         if args.preset:
@@ -982,7 +1347,7 @@ def main(argv: List[str]) -> int:
             cfg = load_config()
             _merge_theme_patch(cfg, patch)
             save_config(cfg)
-            apply_theme(cfg["theme"], sync_live_file=True)
+            apply_theme(resolve_theme_dict(cfg), sync_live_file=True)
             res = {"ok": True, "offline_applied": True, "theme": cfg["theme"]}
         print(json.dumps(res, indent=2))
         return 0

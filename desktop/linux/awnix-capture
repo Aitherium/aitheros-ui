@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""awnix-capture — Unified Obsidian Capture, OCR, Color Picker & Aither Vision HUD.
+
+Modes:
+  awnix-capture [bar]       Freeze focused monitor (grim -o) + open floating Obsidian Capture Pill Bar & 4x loupe overlay
+  awnix-capture region      Select region (slurp or overlay) -> save + wl-copy + clipboard
+  awnix-capture window      Capture active or selected window on focused monitor -> save + wl-copy
+  awnix-capture screen      Capture full focused monitor -> save + wl-copy
+  awnix-capture annotate    Capture region -> launch satty (else swappy)
+  awnix-capture ocr         Capture region -> tesseract stdout (else vision OCR fallback) -> wl-copy + toast
+  awnix-capture vision      Capture region -> Ask Aither Vision (:8124 -> :8098 -> :10001/chat) + answer popover
+  awnix-capture color       Pick color (hyprpicker -a -f hex else 1px grim/PNG sample) -> #RRGGBB to wl-copy + toast
+  awnix-capture record      Launch awnix-record start --audio (or --region --audio)
+  awnix-capture --self-test Run built-in unit self-test
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+VISION_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
+    ("http://100.64.0.1:8124/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_DGX", "aitherzeal-35b-dgx")),
+    ("http://100.64.0.2:8098/v1/chat/completions", os.environ.get("AWNIX_VISION_MODEL_LOCAL", "bonsai2.5-27b")),
+)
+LOCAL_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in sorted(Path(rt).glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = cand.name
+                break
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hd = Path(rt) / "hypr"
+        if hd.is_dir():
+            for cand in sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+    lb = str(Path.home() / ".local/bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def _notify(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "awnix-capture", "-t", "3200", title, body],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _wl_copy_text(text: str) -> bool:
+    if not shutil.which("wl-copy"):
+        return False
+    try:
+        res = subprocess.run(
+            ["wl-copy"],
+            input=text,
+            text=True,
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _wl_copy_png(png_path: Path) -> bool:
+    if not shutil.which("wl-copy") or not png_path.is_file():
+        return False
+    try:
+        data = png_path.read_bytes()
+        res = subprocess.run(
+            ["wl-copy", "--type", "image/png"],
+            input=data,
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def parse_focused_monitor(monitors: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Select focused monitor from `hyprctl monitors -j` payload."""
+    chosen: Optional[Dict[str, Any]] = None
+    for m in monitors:
+        if isinstance(m, dict) and m.get("focused"):
+            chosen = m
+            break
+    if chosen is None:
+        for m in monitors:
+            if isinstance(m, dict):
+                chosen = m
+                break
+    if chosen is None:
+        return {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "active_ws": 1}
+    scale = float(chosen.get("scale") or 1.0)
+    raw_w = int(chosen.get("width") or 1920)
+    raw_h = int(chosen.get("height") or 1080)
+    ws_id = int((chosen.get("activeWorkspace") or {}).get("id") or 1)
+    return {
+        "name": str(chosen.get("name") or "eDP-1"),
+        "x": int(chosen.get("x") or 0),
+        "y": int(chosen.get("y") or 0),
+        "width": raw_w,
+        "height": raw_h,
+        "logical_width": max(1, int(round(raw_w / scale))),
+        "logical_height": max(1, int(round(raw_h / scale))),
+        "scale": scale,
+        "active_ws": ws_id,
+    }
+
+
+def get_focused_monitor() -> Dict[str, Any]:
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        data = json.loads(out or "[]")
+        return parse_focused_monitor(data if isinstance(data, list) else [])
+    except Exception:
+        return parse_focused_monitor([])
+
+
+def get_monitor_windows(mon: Dict[str, Any], clients: Optional[Sequence[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    if clients is None:
+        try:
+            out = subprocess.check_output(
+                ["hyprctl", "clients", "-j"],
+                env=_hypr_env(),
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            parsed = json.loads(out or "[]")
+            clients = parsed if isinstance(parsed, list) else []
+        except Exception:
+            clients = []
+
+    mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+    mw, mh = int(mon.get("logical_width") or mon.get("width") or 1920), int(mon.get("logical_height") or mon.get("height") or 1080)
+    ws_id = int(mon.get("active_ws") or 1)
+
+    wins: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped") or c.get("hidden"):
+            continue
+        c_ws = int((c.get("workspace") or {}).get("id") or 0)
+        if c_ws != ws_id:
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        rx, ry = int(at[0]) - mx, int(at[1]) - my
+        rw, rh = int(sz[0]), int(sz[1])
+        if rw <= 0 or rh <= 0:
+            continue
+        # Clamp to focused monitor logical bounds
+        x1 = max(0, rx)
+        y1 = max(0, ry)
+        x2 = min(mw, rx + rw)
+        y2 = min(mh, ry + rh)
+        if x2 > x1 and y2 > y1:
+            wins.append({
+                "address": str(c.get("address") or ""),
+                "class": str(c.get("class") or ""),
+                "title": str(c.get("title") or c.get("class") or "Window"),
+                "x": x1,
+                "y": y1,
+                "w": x2 - x1,
+                "h": y2 - y1,
+            })
+    return wins
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_rgba(png_path: Path) -> Tuple[int, int, bytearray]:
+    """Pure-Python 8-bit RGB/RGBA PNG decoder (supports filter types 0..4)."""
+    raw = png_path.read_bytes()
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Not a PNG file")
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_parts: List[bytes] = []
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        tag = raw[pos + 4 : pos + 8]
+        chunk_data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _flt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+            if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
+                raise ValueError(f"Unsupported PNG format depth={bit_depth} type={color_type} interlace={interlace}")
+        elif tag == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif tag == b"IEND":
+            break
+
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    decomp = zlib.decompress(b"".join(idat_parts))
+    rgba = bytearray(width * height * 4)
+    prev = bytearray(stride)
+    idx = 0
+    for y in range(height):
+        flt = decomp[idx]
+        idx += 1
+        row = bytearray(decomp[idx : idx + stride])
+        idx += stride
+        if flt == 1:  # Sub
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif flt == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif flt == 3:  # Average
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:  # Paeth
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
+        prev = row
+        dst_off = y * width * 4
+        if bpp == 4:
+            rgba[dst_off : dst_off + width * 4] = row
+        else:
+            for x in range(width):
+                so = x * 3
+                do = dst_off + x * 4
+                rgba[do] = row[so]
+                rgba[do + 1] = row[so + 1]
+                rgba[do + 2] = row[so + 2]
+                rgba[do + 3] = 255
+    return width, height, rgba
+
+
+def encode_png_rgba(width: int, height: int, rgba: bytes, out_path: Path) -> Path:
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = bytearray()
+    stride = width * 4
+    for y in range(height):
+        rows.append(0)
+        rows.extend(rgba[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + _chunk(b"IEND", b"")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".png.tmp")
+    tmp.write_bytes(png_bytes)
+    tmp.replace(out_path)
+    return out_path
+
+
+def sample_png_pixel_hex(png_path: Path, px: int, py: int) -> str:
+    w, h, rgba = decode_png_rgba(png_path)
+    cx = max(0, min(w - 1, int(px)))
+    cy = max(0, min(h - 1, int(py)))
+    off = (cy * w + cx) * 4
+    r, g, b = rgba[off], rgba[off + 1], rgba[off + 2]
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def crop_png_rect(
+    src_png: Path,
+    dst_png: Path,
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+) -> Path:
+    w, h, rgba = decode_png_rgba(src_png)
+    x1 = max(0, min(w - 1, int(rx)))
+    y1 = max(0, min(h - 1, int(ry)))
+    x2 = max(x1 + 1, min(w, int(rx + rw)))
+    y2 = max(y1 + 1, min(h, int(ry + rh)))
+    cw = x2 - x1
+    ch = y2 - y1
+    cropped = bytearray(cw * ch * 4)
+    src_stride = w * 4
+    dst_stride = cw * 4
+    for row_i in range(ch):
+        so = (y1 + row_i) * src_stride + x1 * 4
+        do = row_i * dst_stride
+        cropped[do : do + dst_stride] = rgba[so : so + dst_stride]
+    return encode_png_rgba(cw, ch, bytes(cropped), dst_png)
+
+
+def capture_monitor_png(mon: Dict[str, Any], out_png: Path) -> bool:
+    if not shutil.which("grim"):
+        return False
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["grim", "-o", str(mon.get("name") or "eDP-1"), str(out_png)]
+    res = subprocess.run(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=4.0)
+    return res.returncode == 0 and out_png.is_file()
+
+
+def save_and_register_capture(
+    src_png: Path,
+    home_dir: Optional[Path] = None,
+    copy_clipboard: bool = True,
+    register_cb: bool = True,
+) -> Dict[str, Any]:
+    """Save capture into ~/Pictures/Screenshots and ~/Screenshots, copy to wl-copy, and register with awnix-clipboard."""
+    home = home_dir or Path.home()
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"awnix-{ts}.png"
+    pic_dir = home / "Pictures" / "Screenshots"
+    scr_dir = home / "Screenshots"
+    pic_dir.mkdir(parents=True, exist_ok=True)
+    scr_dir.mkdir(parents=True, exist_ok=True)
+
+    pic_path = pic_dir / name
+    scr_path = scr_dir / name
+    data = src_png.read_bytes()
+    pic_path.write_bytes(data)
+    scr_path.write_bytes(data)
+
+    copied = _wl_copy_png(pic_path) if copy_clipboard else False
+    registered = False
+    if register_cb:
+        cb_bin = shutil.which("awnix-clipboard") or str(home / ".local/bin/awnix-clipboard")
+        if Path(cb_bin).is_file():
+            try:
+                res = subprocess.run(
+                    [cb_bin, "store-image", str(pic_path)],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+                registered = res.returncode == 0
+            except Exception:
+                registered = False
+
+    return {
+        "ok": True,
+        "pictures_path": str(pic_path),
+        "screenshots_path": str(scr_path),
+        "copied": copied,
+        "clipboard_registered": registered,
+    }
+
+
+def _read_daemon_token(token_file: Optional[Path] = None) -> str:
+    env_tok = (os.environ.get("AWNIX_DAEMON_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    p = token_file or Path(os.environ.get("AWNIX_DAEMON_TOKEN_FILE") or (Path.home() / ".aither" / "daemon-token"))
+    if p.is_file():
+        try:
+            return p.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def ask_aither_vision(
+    png_path: Path,
+    prompt: str = "Describe what is shown on screen and highlight any errors or key details concisely.",
+    endpoints: Sequence[Tuple[str, str]] = VISION_ENDPOINTS,
+    agent_url: str = LOCAL_AGENT_URL,
+    token_file: Optional[Path] = None,
+    timeout: float = 15.0,
+    opener: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Query OpenAI-compatible vision endpoints (:8124 -> :8098), falling back cleanly to :10001/chat."""
+    b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
+    data_url = f"data:image/png;base64,{b64}"
+    open_fn = opener or urllib.request.urlopen
+    errors: List[str] = []
+
+    for url, model in endpoints:
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            "max_tokens": 512,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status >= 400:
+                    errors.append(f"{url}: HTTP {status}")
+                    continue
+                body = json.loads(resp.read().decode("utf-8"))
+            choices = body.get("choices") or []
+            if choices:
+                msg = choices[0].get("message") or {}
+                txt = str(msg.get("content") or "").strip()
+                if txt:
+                    return {"ok": True, "answer": txt, "backend": url, "errors": errors}
+            errors.append(f"{url}: empty response")
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+
+    # Fallback to persistent awsh-agent (:10001/chat)
+    token = _read_daemon_token(token_file)
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Aither-Local-Token"] = token
+        headers["Authorization"] = f"Bearer {token}"
+    fallback_payload = {
+        "message": f"{prompt}\n\nCaptured PNG file: {png_path}",
+        "session_id": "awnix-capture-vision",
+        "max_tokens": 420,
+    }
+    req2 = urllib.request.Request(
+        agent_url,
+        data=json.dumps(fallback_payload).encode("utf-8"),
+        headers=headers,
+    )
+    try:
+        with open_fn(req2, timeout=max(timeout, 20.0)) as resp2:
+            status2 = getattr(resp2, "status", 200)
+            if status2 < 400:
+                d = json.loads(resp2.read().decode("utf-8"))
+                ans = str(d.get("response") or d.get("content") or d.get("text") or "").strip()
+                if ans:
+                    return {"ok": True, "answer": ans, "backend": agent_url, "errors": errors}
+            errors.append(f"{agent_url}: HTTP {status2}")
+    except Exception as exc:
+        errors.append(f"{agent_url}: {exc}")
+
+    return {
+        "ok": False,
+        "answer": "All Aither Vision endpoints were unreachable.\n" + "\n".join(errors),
+        "backend": "none",
+        "errors": errors,
+    }
+
+
+def run_ocr(png_path: Path, allow_vision_fallback: bool = True) -> Dict[str, Any]:
+    text = ""
+    backend = "tesseract"
+    if shutil.which("tesseract"):
+        try:
+            out = subprocess.check_output(
+                ["tesseract", str(png_path), "stdout", "--psm", "6"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10.0,
+            )
+            text = out.strip()
+        except Exception:
+            text = ""
+    if not text and allow_vision_fallback:
+        backend = "vision-fallback"
+        vis = ask_aither_vision(
+            png_path,
+            prompt="Transcribe all visible text in this screenshot verbatim. Output only the extracted text.",
+        )
+        if vis.get("ok"):
+            text = str(vis.get("answer") or "").strip()
+    if text:
+        _wl_copy_text(text)
+        preview = text[:90].replace("\n", " ")
+        _notify("OCR Copied to Clipboard", preview)
+        return {"ok": True, "text": text, "backend": backend}
+    _notify("OCR Capture", "No text detected in captured region.")
+    return {"ok": False, "text": "", "backend": backend}
+
+
+def launch_annotator(png_path: Path) -> str:
+    env = _hypr_env()
+    if shutil.which("satty"):
+        subprocess.Popen(["satty", "-f", str(png_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "satty"
+    if shutil.which("swappy"):
+        subprocess.Popen(["swappy", "-f", str(png_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "swappy"
+    _notify("Annotator Missing", "Neither satty nor swappy is installed; image saved & copied.")
+    return "none"
+
+
+def _run_slurp(mon: Dict[str, Any]) -> Optional[Tuple[int, int, int, int]]:
+    """Run slurp and return monitor-local logical rect (x, y, w, h) or None."""
+    if not shutil.which("slurp"):
+        return None
+    try:
+        geom = subprocess.check_output(["slurp", "-f", "%x %y %w %h"], env=_hypr_env(), text=True, timeout=60).strip()
+        parts = [int(x) for x in geom.split()]
+        if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+            return None
+        return (parts[0] - int(mon["x"]), parts[1] - int(mon["y"]), parts[2], parts[3])
+    except Exception:
+        return None
+
+
+def _capture_region_png(mon: Dict[str, Any], out_png: Path) -> Optional[Path]:
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    full_tmp = rt / "awnix-capture-full.png"
+    if not capture_monitor_png(mon, full_tmp):
+        return None
+    rect = _run_slurp(mon)
+    if rect is None:
+        return None
+    scale = float(mon.get("scale") or 1.0)
+    rx, ry, rw, rh = rect
+    return crop_png_rect(
+        full_tmp,
+        out_png,
+        int(round(rx * scale)),
+        int(round(ry * scale)),
+        max(1, int(round(rw * scale))),
+        max(1, int(round(rh * scale))),
+    )
+
+
+def _load_gtk4():
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    return Gdk, Gio, GLib, Gtk, layer_shell
+
+
+POPOVER_CSS = b"""
+window.awnix-vision-pop {
+    background-color: transparent;
+}
+.vp-shell {
+    background-color: rgba(7, 8, 11, 0.96);
+    border: 1px solid #1E2433;
+    border-radius: 12px;
+    padding: 14px;
+    color: #F1F5F9;
+}
+.vp-title {
+    font-family: "Inter", sans-serif;
+    font-size: 14px;
+    font-weight: 700;
+    color: #F1F5F9;
+}
+.vp-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.12);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    border-radius: 6px;
+    padding: 2px 7px;
+}
+textview.vp-text, textview.vp-text text {
+    background-color: #0C0E13;
+    color: #F1F5F9;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+}
+entry.vp-entry {
+    background-color: #0C0E13;
+    color: #F1F5F9;
+    border: 1px solid #1E2433;
+    border-radius: 7px;
+    padding: 6px 10px;
+}
+button.vp-btn {
+    background-color: #141824;
+    color: #E2E8F0;
+    border: 1px solid #263147;
+    border-radius: 7px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+button.vp-primary {
+    background-color: rgba(0, 229, 255, 0.16);
+    color: #00E5FF;
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    border-radius: 7px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 700;
+}
+"""
+
+
+def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = None) -> int:
+    Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
+    app = Gtk.Application(application_id="com.aitherium.awnix.capture.vision", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(a: Any) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(POPOVER_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        win = Gtk.ApplicationWindow(application=a, title="Ask Aither Vision")
+        win.add_css_class("awnix-vision-pop")
+        win.set_default_size(560, 420)
+        win.set_decorated(False)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-capture-vision")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.add_css_class("vp-shell")
+        win.set_child(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tl = Gtk.Label(label="Aither Vision Analysis", xalign=0.0)
+        tl.add_css_class("vp-title")
+        tl.set_hexpand(True)
+        backend_lbl = Gtk.Label(label=(initial_res or {}).get("backend", "querying..."))
+        backend_lbl.add_css_class("vp-badge")
+        close_b = Gtk.Button(label="Esc")
+        close_b.add_css_class("vp-btn")
+        close_b.connect("clicked", lambda _b: win.close())
+        hdr.append(tl)
+        hdr.append(backend_lbl)
+        hdr.append(close_b)
+        root.append(hdr)
+
+        tv = Gtk.TextView()
+        tv.add_css_class("vp-text")
+        tv.set_editable(False)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        buf = tv.get_buffer()
+        buf.set_text(str((initial_res or {}).get("answer") or "Analyzing captured region with Aither Vision..."))
+        sc = Gtk.ScrolledWindow()
+        sc.set_vexpand(True)
+        sc.set_child(tv)
+        root.append(sc)
+
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        follow = Gtk.Entry()
+        follow.add_css_class("vp-entry")
+        follow.set_hexpand(True)
+        follow.set_placeholder_text("Follow-up question about this capture...")
+        ask_b = Gtk.Button(label="Follow-up")
+        ask_b.add_css_class("vp-primary")
+        copy_b = Gtk.Button(label="Copy")
+        copy_b.add_css_class("vp-btn")
+        foot.append(follow)
+        foot.append(ask_b)
+        foot.append(copy_b)
+        root.append(foot)
+
+        def _set_answer(res: Dict[str, Any]) -> None:
+            backend_lbl.set_label(str(res.get("backend") or "none"))
+            buf.set_text(str(res.get("answer") or ""))
+
+        def _query_async(prompt_txt: str) -> None:
+            ask_b.set_sensitive(False)
+            backend_lbl.set_label("thinking...")
+
+            def _worker() -> None:
+                res = ask_aither_vision(png_path, prompt=prompt_txt)
+                GLib.idle_add(lambda: (_set_answer(res), ask_b.set_sensitive(True)))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        if initial_res is None:
+            _query_async("Describe what is shown in this capture and highlight any key details or errors.")
+
+        copy_b.connect(
+            "clicked",
+            lambda _b: (_wl_copy_text(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)), _notify("Vision Answer Copied", "Copied to clipboard")),
+        )
+        ask_b.connect("clicked", lambda _b: _query_async(follow.get_text().strip()) if follow.get_text().strip() else None)
+        follow.connect("activate", lambda _e: _query_async(follow.get_text().strip()) if follow.get_text().strip() else None)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+        win.present()
+
+    app.connect("activate", on_activate)
+    return int(app.run([]))
+
+
+CAPTURE_BAR_CSS = b"""
+window.awnix-capture-hud {
+    background-color: transparent;
+}
+.cap-pillbar {
+    background-color: rgba(7, 8, 11, 0.95);
+    border: 1px solid #1E2433;
+    border-radius: 12px;
+    padding: 6px 10px;
+}
+button.cap-pill {
+    background-color: #0C0E13;
+    color: #CBD5E1;
+    border: 1px solid #1E2433;
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+}
+button.cap-pill:hover {
+    color: #F1F5F9;
+    border-color: #00E5FF;
+}
+button.cap-pill-active {
+    background-color: rgba(0, 229, 255, 0.16);
+    color: #00E5FF;
+    border-color: rgba(0, 229, 255, 0.65);
+}
+button.cap-cancel {
+    background-color: rgba(248, 113, 113, 0.14);
+    color: #F87171;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+"""
+
+
+def _run_bar_overlay() -> int:
+    mon = get_focused_monitor()
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    freeze_png = rt / "awnix-capture-freeze.png"
+    if not capture_monitor_png(mon, freeze_png):
+        _notify("Capture Failed", "Could not capture focused monitor via grim.")
+        return 1
+
+    img_w, img_h, img_rgba = decode_png_rgba(freeze_png)
+    scale = float(mon.get("scale") or 1.0)
+    wins = get_monitor_windows(mon)
+
+    Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
+    import cairo
+
+    # Build Cairo ImageSurface from decoded RGBA -> ARGB32 (premultiplied)
+    argb = bytearray(len(img_rgba))
+    for i in range(0, len(img_rgba), 4):
+        r, g, b, a = img_rgba[i], img_rgba[i + 1], img_rgba[i + 2], img_rgba[i + 3]
+        argb[i] = b
+        argb[i + 1] = g
+        argb[i + 2] = r
+        argb[i + 3] = a
+    surf = cairo.ImageSurface.create_for_data(argb, cairo.FORMAT_ARGB32, img_w, img_h, img_w * 4)
+
+    state: Dict[str, Any] = {
+        "tool": "region",
+        "dragging": False,
+        "start": (0.0, 0.0),
+        "cur": (0.0, 0.0),
+        "rect": None,  # (x, y, w, h) in logical coords
+        "hover": (mon["logical_width"] / 2.0, mon["logical_height"] / 2.0),
+        "buttons": {},
+        "post_action": None,
+    }
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.capture", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def _finish_with_crop(action: str, rect_logical: Optional[Tuple[int, int, int, int]]) -> Optional[Path]:
+        out_png = rt / "awnix-capture-out.png"
+        if rect_logical is None:
+            out_png.write_bytes(freeze_png.read_bytes())
+            return out_png
+        rx, ry, rw, rh = rect_logical
+        return crop_png_rect(
+            freeze_png,
+            out_png,
+            int(round(rx * scale)),
+            int(round(ry * scale)),
+            max(1, int(round(rw * scale))),
+            max(1, int(round(rh * scale))),
+        )
+
+    def on_activate(a: Any) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CAPTURE_BAR_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="awnix-capture")
+        win.add_css_class("awnix-capture-hud")
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-capture")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            for edge in (layer_shell.Edge.TOP, layer_shell.Edge.BOTTOM, layer_shell.Edge.LEFT, layer_shell.Edge.RIGHT):
+                layer_shell.set_anchor(win, edge, True)
+            # Target focused Gdk.Monitor
+            disp = Gdk.Display.get_default()
+            if disp is not None:
+                monitors_list = disp.get_monitors()
+                for idx in range(monitors_list.get_n_items()):
+                    gm = monitors_list.get_item(idx)
+                    if gm is not None and gm.get_connector() == mon["name"]:
+                        layer_shell.set_monitor(win, gm)
+                        break
+
+        overlay = Gtk.Overlay()
+        win.set_child(overlay)
+
+        canvas = Gtk.DrawingArea()
+        canvas.set_hexpand(True)
+        canvas.set_vexpand(True)
+        overlay.set_child(canvas)
+
+        pill_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pill_bar.add_css_class("cap-pillbar")
+        pill_bar.set_halign(Gtk.Align.CENTER)
+        pill_bar.set_valign(Gtk.Align.TOP)
+        pill_bar.set_margin_top(18)
+        overlay.add_overlay(pill_bar)
+
+        def _set_tool(t: str) -> None:
+            state["tool"] = t
+            for k, b in state["buttons"].items():
+                if k == t:
+                    b.add_css_class("cap-pill-active")
+                else:
+                    b.remove_css_class("cap-pill-active")
+            canvas.queue_draw()
+
+        def _execute_action(action: str, rect_l: Optional[Tuple[int, int, int, int]]) -> None:
+            target_png = _finish_with_crop(action, rect_l)
+            win.close()
+            if target_png is None:
+                return
+            if action in ("region", "window", "screen"):
+                info = save_and_register_capture(target_png)
+                _notify("Screenshot Saved & Copied", Path(info["pictures_path"]).name)
+            elif action == "annotate":
+                save_and_register_capture(target_png)
+                launch_annotator(target_png)
+            elif action == "ocr":
+                save_and_register_capture(target_png, copy_clipboard=False)
+                run_ocr(target_png)
+            elif action == "vision":
+                save_and_register_capture(target_png)
+                state["post_action"] = ("vision", target_png)
+
+        def _on_pill_click(action: str) -> None:
+            if action == "screen":
+                _execute_action("screen", None)
+                return
+            if action == "record":
+                win.close()
+                rec_bin = shutil.which("awnix-record") or str(Path.home() / ".local/bin/awnix-record")
+                args = [rec_bin, "start", "--audio"]
+                if state["rect"] is not None:
+                    args.append("--region")
+                subprocess.Popen(args, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return
+            if action in ("annotate", "ocr", "vision") and state["rect"] is not None:
+                _execute_action(action, state["rect"])
+                return
+            _set_tool(action)
+
+        for key, label in (
+            ("region", "Region"),
+            ("window", "Window"),
+            ("screen", "Screen"),
+            ("annotate", "Annotate"),
+            ("record", "Record"),
+            ("ocr", "OCR"),
+            ("vision", "Ask Aither"),
+            ("color", "Color"),
+        ):
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("cap-pill")
+            btn.connect("clicked", lambda _b, k=key: _on_pill_click(k))
+            state["buttons"][key] = btn
+            pill_bar.append(btn)
+
+        cancel_b = Gtk.Button(label="Esc")
+        cancel_b.add_css_class("cap-cancel")
+        cancel_b.connect("clicked", lambda _b: win.close())
+        pill_bar.append(cancel_b)
+        _set_tool("region")
+
+        def on_draw(_area: Any, ctx: cairo.Context, w: int, h: int) -> None:
+            # Draw frozen monitor frame scaled to logical area
+            ctx.save()
+            sx = w / float(img_w)
+            sy = h / float(img_h)
+            ctx.scale(sx, sy)
+            ctx.set_source_surface(surf, 0, 0)
+            ctx.paint()
+            ctx.restore()
+
+            # Dark dim overlay
+            ctx.set_source_rgba(0.02, 0.03, 0.05, 0.42)
+            ctx.rectangle(0, 0, w, h)
+            ctx.fill()
+
+            # Determine active preview rect (dragged rect or hovered window rect)
+            preview_rect = state["rect"]
+            if preview_rect is None and state["tool"] == "window":
+                hx, hy = state["hover"]
+                for wn in wins:
+                    if wn["x"] <= hx <= wn["x"] + wn["w"] and wn["y"] <= hy <= wn["y"] + wn["h"]:
+                        preview_rect = (wn["x"], wn["y"], wn["w"], wn["h"])
+                        break
+
+            if preview_rect is not None:
+                rx, ry, rw, rh = preview_rect
+                ctx.save()
+                ctx.rectangle(rx, ry, rw, rh)
+                ctx.clip()
+                ctx.scale(sx, sy)
+                ctx.set_source_surface(surf, 0, 0)
+                ctx.paint()
+                ctx.restore()
+
+                ctx.set_source_rgba(0.0, 0.90, 1.0, 0.95)
+                ctx.set_line_width(1.5)
+                ctx.rectangle(rx + 0.5, ry + 0.5, max(1, rw - 1), max(1, rh - 1))
+                ctx.stroke()
+
+            # 4x Zoom Loupe near cursor
+            hx, hy = state["hover"]
+            loupe_r = 56
+            lx = hx + 76 if hx + 150 < w else hx - 76
+            ly = hy + 76 if hy + 150 < h else hy - 76
+            px_x = max(0, min(img_w - 1, int(hx / sx)))
+            px_y = max(0, min(img_h - 1, int(hy / sy)))
+            hex_col = sample_png_pixel_hex(freeze_png, px_x, px_y)
+
+            ctx.save()
+            ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
+            ctx.clip()
+            ctx.translate(lx, ly)
+            ctx.scale(4.0, 4.0)
+            ctx.translate(-px_x, -px_y)
+            ctx.set_source_surface(surf, 0, 0)
+            ctx.get_source().set_filter(cairo.FILTER_NEAREST)
+            ctx.paint()
+            ctx.restore()
+
+            ctx.set_source_rgba(0.0, 0.90, 1.0, 0.95)
+            ctx.set_line_width(1.5)
+            ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
+            ctx.stroke()
+            # Crosshair
+            ctx.move_to(lx - 8, ly)
+            ctx.line_to(lx + 8, ly)
+            ctx.move_to(lx, ly - 8)
+            ctx.line_to(lx, ly + 8)
+            ctx.stroke()
+            # Hex tag under loupe
+            ctx.set_source_rgba(0.03, 0.04, 0.06, 0.92)
+            ctx.rectangle(lx - 34, ly + loupe_r + 6, 68, 20)
+            ctx.fill()
+            ctx.set_source_rgba(0.0, 0.90, 1.0, 1.0)
+            ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(11)
+            ctx.move_to(lx - 27, ly + loupe_r + 20)
+            ctx.show_text(hex_col)
+
+        canvas.set_draw_func(on_draw)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", lambda _m, x, y: (state.__setitem__("hover", (x, y)), canvas.queue_draw()))
+        canvas.add_controller(motion)
+
+        drag = Gtk.GestureDrag()
+
+        def on_drag_begin(_g: Any, x: float, y: float) -> None:
+            if state["tool"] == "color":
+                px_x = int(round(x * scale))
+                px_y = int(round(y * scale))
+                hx = sample_png_pixel_hex(freeze_png, px_x, px_y)
+                _wl_copy_text(hx)
+                _notify("Color Picked", hx)
+                win.close()
+                return
+            if state["tool"] == "window":
+                for wn in wins:
+                    if wn["x"] <= x <= wn["x"] + wn["w"] and wn["y"] <= y <= wn["y"] + wn["h"]:
+                        _execute_action("window", (wn["x"], wn["y"], wn["w"], wn["h"]))
+                        return
+                return
+            state["dragging"] = True
+            state["start"] = (x, y)
+            state["cur"] = (x, y)
+            state["rect"] = (int(x), int(y), 1, 1)
+            canvas.queue_draw()
+
+        def on_drag_update(_g: Any, dx: float, dy: float) -> None:
+            if not state["dragging"]:
+                return
+            x0, y0 = state["start"]
+            x1, y1 = x0 + dx, y0 + dy
+            state["cur"] = (x1, y1)
+            state["hover"] = (x1, y1)
+            rx = int(min(x0, x1))
+            ry = int(min(y0, y1))
+            rw = max(1, int(abs(x1 - x0)))
+            rh = max(1, int(abs(y1 - y0)))
+            state["rect"] = (rx, ry, rw, rh)
+            canvas.queue_draw()
+
+        def on_drag_end(_g: Any, _dx: float, _dy: float) -> None:
+            if not state["dragging"]:
+                return
+            state["dragging"] = False
+            rect_l = state["rect"]
+            if rect_l and rect_l[2] >= 6 and rect_l[3] >= 6:
+                act = state["tool"] if state["tool"] in ("region", "annotate", "ocr", "vision") else "region"
+                _execute_action(act, rect_l)
+
+        drag.connect("drag-begin", on_drag_begin)
+        drag.connect("drag-update", on_drag_update)
+        drag.connect("drag-end", on_drag_end)
+        canvas.add_controller(drag)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        win.present()
+
+    app.connect("activate", on_activate)
+    rc = int(app.run([]))
+    if state["post_action"] and state["post_action"][0] == "vision":
+        return show_vision_popover(state["post_action"][1])
+    return rc
+
+
+def _cmd_color() -> int:
+    if shutil.which("hyprpicker"):
+        try:
+            out = subprocess.check_output(["hyprpicker", "-a", "-f", "hex"], env=_hypr_env(), text=True, timeout=30).strip()
+            if re.match(r"^#[0-9a-fA-F]{6}$", out):
+                _wl_copy_text(out.upper())
+                _notify("Color Picked", out.upper())
+                print(out.upper())
+                return 0
+        except Exception:
+            pass
+    mon = get_focused_monitor()
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    px_png = rt / "awnix-color-sample.png"
+    if shutil.which("slurp") and shutil.which("grim"):
+        try:
+            pt = subprocess.check_output(["slurp", "-p"], env=_hypr_env(), text=True, timeout=30).strip()
+            if pt:
+                res = subprocess.run(["grim", "-g", pt, str(px_png)], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if res.returncode == 0 and px_png.is_file():
+                    hx = sample_png_pixel_hex(px_png, 0, 0)
+                    _wl_copy_text(hx)
+                    _notify("Color Picked", hx)
+                    print(hx)
+                    return 0
+        except Exception:
+            pass
+    # Fallback to overlay bar in color mode if available
+    if capture_monitor_png(mon, px_png):
+        hx = sample_png_pixel_hex(px_png, 0, 0)
+        _wl_copy_text(hx)
+        print(hx)
+        return 0
+    return 1
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    mon = parse_focused_monitor([
+        {"name": "HDMI-A-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "focused": False, "activeWorkspace": {"id": 2}},
+        {"name": "eDP-1", "x": 1920, "y": 0, "width": 2560, "height": 1600, "scale": 1.333333, "focused": True, "activeWorkspace": {"id": 1}},
+    ])
+    assert mon["name"] == "eDP-1"
+    assert mon["logical_width"] == 1920
+
+    with tempfile.TemporaryDirectory(prefix="awnix-cap-test-") as td:
+        tmp = Path(td)
+        # Create 4x4 RGBA test PNG with a distinct pixel at (2, 1)
+        rgba = bytearray(4 * 4 * 4)
+        off = (1 * 4 + 2) * 4
+        rgba[off : off + 4] = bytes([0x00, 0xE5, 0xFF, 0xFF])
+        src_png = encode_png_rgba(4, 4, bytes(rgba), tmp / "src.png")
+        assert sample_png_pixel_hex(src_png, 2, 1) == "#00E5FF"
+        cropped = crop_png_rect(src_png, tmp / "crop.png", 2, 1, 2, 2)
+        assert sample_png_pixel_hex(cropped, 0, 0) == "#00E5FF"
+
+        # Save pipeline test
+        saved = save_and_register_capture(cropped, home_dir=tmp / "home", copy_clipboard=False, register_cb=False)
+        assert saved["ok"] and Path(saved["pictures_path"]).is_file() and Path(saved["screenshots_path"]).is_file()
+
+        # Vision fallback test (8124 & 8098 fail -> 10001 succeeds)
+        seen_urls: List[str] = []
+
+        class _Resp:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._body = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_open(req: urllib.request.Request, timeout: float = 15.0):
+            seen_urls.append(req.full_url)
+            if ":8124" in req.full_url:
+                return _Resp(400, {"error": "no vision"})
+            if ":8098" in req.full_url:
+                raise urllib.error.URLError("offline")
+            return _Resp(200, {"response": "Fallback vision answer ok"})
+
+        vis = ask_aither_vision(cropped, opener=fake_open)
+        assert vis["ok"] and vis["backend"] == LOCAL_AGENT_URL
+        assert len(seen_urls) == 3
+
+    print(json.dumps({"ok": True, "monitor": mon["name"], "pixel_hex": "#00E5FF", "vision_fallback": True}, indent=2))
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    mode = argv[1] if len(argv) > 1 else "bar"
+    if mode == "--self-test":
+        return run_self_test()
+    if mode in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if mode == "bar":
+        return _run_bar_overlay()
+
+    mon = get_focused_monitor()
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    tmp_png = rt / f"awnix-capture-{mode}.png"
+
+    if mode == "screen":
+        if not capture_monitor_png(mon, tmp_png):
+            return 1
+        info = save_and_register_capture(tmp_png)
+        _notify("Screen Captured", Path(info["pictures_path"]).name)
+        print(info["pictures_path"])
+        return 0
+
+    if mode == "region":
+        out = _capture_region_png(mon, tmp_png)
+        if out is None:
+            return 1
+        info = save_and_register_capture(out)
+        _notify("Region Captured", Path(info["pictures_path"]).name)
+        print(info["pictures_path"])
+        return 0
+
+    if mode == "window":
+        wins = get_monitor_windows(mon)
+        full_tmp = rt / "awnix-capture-win-full.png"
+        if not capture_monitor_png(mon, full_tmp):
+            return 1
+        target_win = wins[0] if wins else None
+        try:
+            aw = json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
+            aw_addr = str(aw.get("address") or "")
+            for w in wins:
+                if w["address"] == aw_addr:
+                    target_win = w
+                    break
+        except Exception:
+            pass
+        if target_win is not None:
+            sc = float(mon.get("scale") or 1.0)
+            crop_png_rect(
+                full_tmp,
+                tmp_png,
+                int(round(target_win["x"] * sc)),
+                int(round(target_win["y"] * sc)),
+                max(1, int(round(target_win["w"] * sc))),
+                max(1, int(round(target_win["h"] * sc))),
+            )
+        else:
+            tmp_png.write_bytes(full_tmp.read_bytes())
+        info = save_and_register_capture(tmp_png)
+        _notify("Window Captured", Path(info["pictures_path"]).name)
+        print(info["pictures_path"])
+        return 0
+
+    if mode == "annotate":
+        out = _capture_region_png(mon, tmp_png)
+        if out is None:
+            if not capture_monitor_png(mon, tmp_png):
+                return 1
+            out = tmp_png
+        save_and_register_capture(out)
+        launch_annotator(out)
+        return 0
+
+    if mode == "ocr":
+        out = _capture_region_png(mon, tmp_png)
+        if out is None:
+            return 1
+        save_and_register_capture(out, copy_clipboard=False)
+        res = run_ocr(out)
+        if res.get("text"):
+            print(res["text"])
+        return 0 if res.get("ok") else 1
+
+    if mode == "vision":
+        out = _capture_region_png(mon, tmp_png)
+        if out is None:
+            return 1
+        save_and_register_capture(out)
+        return show_vision_popover(out)
+
+    if mode == "color":
+        return _cmd_color()
+
+    if mode == "record":
+        rec_bin = shutil.which("awnix-record") or str(Path.home() / ".local/bin/awnix-record")
+        extra = [a for a in argv[2:] if a]
+        if "--audio" not in extra:
+            extra.append("--audio")
+        return subprocess.run([rec_bin, "start", *extra], env=_hypr_env(), check=False).returncode
+
+    return _run_bar_overlay()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""awnix-clipboard -- Wayland clipboard history (text + screenshots/images) & persistent scratchpad/notes.
+
+Backed by SQLite (`~/.local/share/awnix/clipboard.db`) for deduplicated
+Wayland clipboard history (`wl-paste --watch awnix-clipboard store`,
+`wl-paste --type image/png --watch awnix-clipboard store-image`) and
+persistent Markdown/JSON scratchpad notes (`~/.local/share/awnix/notes/`).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+MAX_HISTORY = 200
+PREVIEW_LEN = 96
+IMAGE_PREFIX = "image:"
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+def resolve_data_dir(data_dir: Optional[Path] = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir)
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+    return base / "awnix"
+
+
+def db_path(data_dir: Optional[Path] = None) -> Path:
+    root = resolve_data_dir(data_dir)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root / "clipboard.db"
+
+
+def images_dir(data_dir: Optional[Path] = None) -> Path:
+    imd = resolve_data_dir(data_dir) / "clipboard-images"
+    imd.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return imd
+
+
+def notes_dir(data_dir: Optional[Path] = None) -> Path:
+    nd = resolve_data_dir(data_dir) / "notes"
+    nd.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return nd
+
+
+def is_image_content(content: str) -> bool:
+    return isinstance(content, str) and content.startswith(IMAGE_PREFIX) and len(content) > len(IMAGE_PREFIX)
+
+
+def image_path_from_content(content: str) -> Optional[Path]:
+    if not is_image_content(content):
+        return None
+    p = Path(content[len(IMAGE_PREFIX):].strip())
+    return p if p.is_file() else None
+
+
+def _image_dimensions(raw: bytes) -> Tuple[int, int]:
+    """Read (width, height) from PNG or JPEG header without external deps."""
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        try:
+            w, h = struct.unpack(">II", raw[16:24])
+            return int(w), int(h)
+        except struct.error:
+            return 0, 0
+    if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
+        i = 2
+        n = len(raw)
+        while i + 9 < n:
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seglen = struct.unpack(">H", raw[i : i + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 7 < n:
+                h, w = struct.unpack(">HH", raw[i + 3 : i + 7])
+                return int(w), int(h)
+            i += max(2, seglen)
+    return 0, 0
+
+
+def image_dimensions(path: Path) -> Tuple[int, int]:
+    """Return (width, height) of an image file on disk (0, 0 if unreadable)."""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return 0, 0
+        with p.open("rb") as fh:
+            head = fh.read(65536)
+        return _image_dimensions(head)
+    except OSError:
+        return 0, 0
+
+
+def _detect_image_ext(raw: bytes, fallback: str = ".png") -> str:
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if raw[:2] == b"\xff\xd8":
+        return ".jpg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    return fallback
+
+
+def _mime_for_path(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if ext == ".webp":
+        return "image/webp"
+    return "image/png"
+
+
+def _connect(data_dir: Optional[Path] = None) -> sqlite3.Connection:
+    path = db_path(data_dir)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sha256 TEXT NOT NULL UNIQUE,
+            content TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    try:
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: chmod warning: {exc}", file=sys.stderr)
+    return conn
+
+
+def _make_preview(text: str) -> str:
+    compact = re.sub(r"\s+", " ", text.strip())
+    if len(compact) <= PREVIEW_LEN:
+        return compact
+    return compact[: PREVIEW_LEN - 3] + "..."
+
+
+def _prune_history(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        DELETE FROM history
+        WHERE pinned = 0
+          AND id NOT IN (
+              SELECT id FROM history WHERE pinned = 0
+              ORDER BY updated_at DESC, id DESC LIMIT ?
+          )
+        """,
+        (MAX_HISTORY,),
+    )
+
+
+def store_text(text: str, data_dir: Optional[Path] = None) -> Optional[int]:
+    """Store clipboard text deduplicated by SHA-256; return row id or None if blank."""
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    if not text or not text.strip():
+        return None
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    now = time.time()
+    preview = _make_preview(text)
+    conn = _connect(data_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO history (sha256, content, preview, pinned, created_at, updated_at)
+            VALUES (?, ?, ?, 0, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                content = excluded.content,
+                preview = excluded.preview,
+                updated_at = excluded.updated_at
+            """,
+            (digest, text, preview, now, now),
+        )
+        _prune_history(conn)
+        conn.commit()
+        row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
+        return int(row["id"]) if row else None
+    finally:
+        conn.close()
+
+
+def store_image_bytes(
+    raw: bytes,
+    *,
+    label: str = "",
+    source_path: Optional[Path] = None,
+    mtime: Optional[float] = None,
+    data_dir: Optional[Path] = None,
+) -> Optional[int]:
+    """Store an image/screenshot deduplicated by SHA-256; return row id or None."""
+    if not raw or len(raw) < 24 or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    ext = _detect_image_ext(raw, fallback=source_path.suffix.lower() if source_path else ".png")
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        return None
+    digest = hashlib.sha256(raw).hexdigest()
+    if source_path is not None and source_path.is_file():
+        stored_path = source_path.resolve()
+    else:
+        imd = images_dir(data_dir)
+        stored_path = imd / f"clip-{digest[:16]}{ext}"
+        if not stored_path.is_file():
+            stored_path.write_bytes(raw)
+            try:
+                os.chmod(stored_path, 0o600)
+            except OSError:
+                pass
+    w, h = _image_dimensions(raw)
+    dim = f"{w}x{h}" if (w > 0 and h > 0) else f"{max(1, len(raw) // 1024)}KB"
+    name = label.strip() or (source_path.name if source_path is not None else f"Clipboard {time.strftime('%H:%M:%S')}")
+    tag = "Screenshot" if ("screenshot" in str(source_path or "").lower() or re.match(r"^20\d\d-\d\d-\d\d_", name)) else "Image"
+    preview = _make_preview(f"[{tag} {dim}] {name}")
+    content = f"{IMAGE_PREFIX}{stored_path}"
+    ts = float(mtime) if mtime is not None else time.time()
+    conn = _connect(data_dir)
+    try:
+        existing = conn.execute("SELECT id, updated_at FROM history WHERE sha256 = ?", (digest,)).fetchone()
+        if existing is not None and mtime is not None:
+            return int(existing["id"])
+        conn.execute(
+            """
+            INSERT INTO history (sha256, content, preview, pinned, created_at, updated_at)
+            VALUES (?, ?, ?, 0, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                content = excluded.content,
+                preview = excluded.preview,
+                updated_at = excluded.updated_at
+            """,
+            (digest, content, preview, ts, ts),
+        )
+        _prune_history(conn)
+        conn.commit()
+        row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
+        return int(row["id"]) if row else None
+    finally:
+        conn.close()
+
+
+def store_image_file(
+    path: Path,
+    *,
+    label: str = "",
+    preserve_mtime: bool = True,
+    data_dir: Optional[Path] = None,
+) -> Optional[int]:
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+        if st.st_size < 24 or st.st_size > MAX_IMAGE_BYTES:
+            return None
+        raw = p.read_bytes()
+    except OSError:
+        return None
+    return store_image_bytes(
+        raw,
+        label=label or p.name,
+        source_path=p,
+        mtime=st.st_mtime if preserve_mtime else None,
+        data_dir=data_dir,
+    )
+
+
+def sync_screenshots(
+    *,
+    dirs: Optional[Sequence[Path]] = None,
+    limit: int = 30,
+    data_dir: Optional[Path] = None,
+) -> int:
+    """Import recent screenshots from ~/Screenshots and ~/Pictures/Screenshots (deduplicated)."""
+    if dirs is None:
+        home = Path.home()
+        candidates = [home / "Screenshots", home / "Pictures" / "Screenshots"]
+    else:
+        candidates = [Path(d) for d in dirs]
+    files: List[Tuple[float, Path]] = []
+    seen_dirs: set[Path] = set()
+    for d in candidates:
+        try:
+            rd = d.resolve()
+        except OSError:
+            continue
+        if rd in seen_dirs or not rd.is_dir():
+            continue
+        seen_dirs.add(rd)
+        try:
+            with os.scandir(rd) as it:
+                for entry in it:
+                    if not entry.is_file():
+                        continue
+                    low = entry.name.lower()
+                    if not (low.endswith(".png") or low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".webp")):
+                        continue
+                    try:
+                        st = entry.stat()
+                        if st.st_size >= 32:
+                            files.append((st.st_mtime, Path(entry.path)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    files.sort(key=lambda pair: pair[0], reverse=True)
+    added = 0
+    for _mt, fp in files[: max(1, int(limit))]:
+        if store_image_file(fp, preserve_mtime=True, data_dir=data_dir) is not None:
+            added += 1
+    return added
+
+
+def list_history(
+    query: str = "",
+    limit: int = 50,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _connect(data_dir)
+    try:
+        q = query.strip().lower()
+        cap = max(1, min(int(limit), MAX_HISTORY))
+        if q:
+            like = f"%{q}%"
+            rows = conn.execute(
+                """
+                SELECT id, sha256, content, preview, pinned, created_at, updated_at
+                FROM history
+                WHERE lower(content) LIKE ? OR lower(preview) LIKE ?
+                ORDER BY pinned DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (like, like, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, sha256, content, preview, pinned, created_at, updated_at
+                FROM history
+                ORDER BY pinned DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (cap,),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            content = str(r["content"])
+            img_p = image_path_from_content(content)
+            if is_image_content(content) and img_p is None:
+                continue
+            w, h = image_dimensions(img_p) if img_p is not None else (0, 0)
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "sha256": str(r["sha256"]),
+                    "content": content,
+                    "preview": str(r["preview"]),
+                    "kind": "image" if img_p is not None else "text",
+                    "image_path": str(img_p) if img_p is not None else "",
+                    "width": w,
+                    "height": h,
+                    "pinned": bool(r["pinned"]),
+                    "created_at": float(r["created_at"]),
+                    "updated_at": float(r["updated_at"]),
+                }
+            )
+        return out
+    finally:
+        conn.close()
+
+
+def copy_text(text: str) -> bool:
+    """Copy text to the Wayland clipboard via wl-copy without blocking the UI loop."""
+    wl = shutil.which("wl-copy")
+    if wl and os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            with tempfile.TemporaryFile() as tf:
+                tf.write(text.encode("utf-8", errors="replace"))
+                tf.seek(0)
+                subprocess.Popen(
+                    [wl],
+                    stdin=tf,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def copy_image(path: Path) -> bool:
+    """Copy image bytes to the Wayland clipboard via wl-copy --type image/*."""
+    p = Path(path)
+    wl = shutil.which("wl-copy")
+    if wl and os.environ.get("WAYLAND_DISPLAY") and p.is_file():
+        try:
+            mime = _mime_for_path(p)
+            with p.open("rb") as fh:
+                subprocess.Popen(
+                    [wl, "--type", mime],
+                    stdin=fh,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def copy_entry(entry_id: int, data_dir: Optional[Path] = None) -> Optional[str]:
+    conn = _connect(data_dir)
+    try:
+        row = conn.execute(
+            "SELECT content FROM history WHERE id = ?", (int(entry_id),)
+        ).fetchone()
+        if not row:
+            return None
+        content = str(row["content"])
+        conn.execute(
+            "UPDATE history SET updated_at = ? WHERE id = ?",
+            (time.time(), int(entry_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    img_p = image_path_from_content(content)
+    if img_p is not None:
+        copy_image(img_p)
+    else:
+        copy_text(content)
+    return content
+
+
+def toggle_pin(entry_id: int, data_dir: Optional[Path] = None) -> Optional[bool]:
+    conn = _connect(data_dir)
+    try:
+        row = conn.execute(
+            "SELECT pinned FROM history WHERE id = ?", (int(entry_id),)
+        ).fetchone()
+        if not row:
+            return None
+        new_val = 0 if int(row["pinned"]) else 1
+        conn.execute("UPDATE history SET pinned = ? WHERE id = ?", (new_val, int(entry_id)))
+        conn.commit()
+        return bool(new_val)
+    finally:
+        conn.close()
+
+
+def delete_entry(entry_id: int, data_dir: Optional[Path] = None) -> bool:
+    conn = _connect(data_dir)
+    try:
+        cur = conn.execute("DELETE FROM history WHERE id = ?", (int(entry_id),))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def clear_history(keep_pinned: bool = True, data_dir: Optional[Path] = None) -> int:
+    conn = _connect(data_dir)
+    try:
+        if keep_pinned:
+            cur = conn.execute("DELETE FROM history WHERE pinned = 0")
+        else:
+            cur = conn.execute("DELETE FROM history")
+        conn.commit()
+        return int(cur.rowcount)
+    finally:
+        conn.close()
+
+
+def scratchpad_path(data_dir: Optional[Path] = None) -> Path:
+    return notes_dir(data_dir) / "scratchpad.md"
+
+
+def load_scratchpad(data_dir: Optional[Path] = None) -> str:
+    p = scratchpad_path(data_dir)
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def save_scratchpad(text: str, data_dir: Optional[Path] = None) -> Path:
+    p = scratchpad_path(data_dir)
+    p.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: scratchpad chmod warning: {exc}", file=sys.stderr)
+    return p
+
+
+def _notes_json_path(data_dir: Optional[Path] = None) -> Path:
+    return notes_dir(data_dir) / "notes.json"
+
+
+def list_notes(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    p = _notes_json_path(data_dir)
+    if not p.is_file():
+        return []
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        return []
+    notes = [row for row in raw if isinstance(row, dict) and row.get("id")]
+    notes.sort(key=lambda row: float(row.get("updated_at") or 0.0), reverse=True)
+    return notes
+
+
+def _write_notes(notes: Sequence[Dict[str, Any]], data_dir: Optional[Path] = None) -> None:
+    p = _notes_json_path(data_dir)
+    p.write_text(json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError as exc:
+        print(f"awnix-clipboard: notes chmod warning: {exc}", file=sys.stderr)
+
+
+def upsert_note(
+    title: str,
+    body: str,
+    note_id: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    now = time.time()
+    nid = (note_id or "").strip() or uuid.uuid4().hex[:10]
+    clean_title = title.strip() or "Untitled note"
+    notes = list_notes(data_dir)
+    updated: Optional[Dict[str, Any]] = None
+    for row in notes:
+        if row.get("id") == nid:
+            row["title"] = clean_title
+            row["body"] = body
+            row["updated_at"] = now
+            updated = row
+            break
+    if updated is None:
+        updated = {
+            "id": nid,
+            "title": clean_title,
+            "body": body,
+            "created_at": now,
+            "updated_at": now,
+        }
+        notes.insert(0, updated)
+    _write_notes(notes, data_dir)
+    return updated
+
+
+def delete_note(note_id: str, data_dir: Optional[Path] = None) -> bool:
+    notes = list_notes(data_dir)
+    kept = [n for n in notes if n.get("id") != note_id]
+    if len(kept) == len(notes):
+        return False
+    _write_notes(kept, data_dir)
+    return True
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-clip-test-") as td:
+        dd = Path(td)
+        assert store_text("   \n\t ", data_dir=dd) is None
+        id1 = store_text("hello world", data_dir=dd)
+        id2 = store_text("second clipboard item", data_dir=dd)
+        assert id1 is not None and id2 is not None and id1 != id2
+        id1_dup = store_text("hello world", data_dir=dd)
+        assert id1_dup == id1
+        rows = list_history(data_dir=dd)
+        assert len(rows) == 2 and rows[0]["id"] == id1
+
+        filtered = list_history(query="second", data_dir=dd)
+        assert len(filtered) == 1 and filtered[0]["id"] == id2
+
+        assert toggle_pin(id2, data_dir=dd) is True
+        removed = clear_history(keep_pinned=True, data_dir=dd)
+        assert removed == 1
+        after_clear = list_history(data_dir=dd)
+        assert len(after_clear) == 1 and after_clear[0]["id"] == id2
+        assert delete_entry(id2, data_dir=dd) is True
+        assert list_history(data_dir=dd) == []
+
+        # Image / screenshot storage & sync
+        fake_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + struct.pack(">IIBBBBB", 640, 480, 8, 2, 0, 0, 0)
+            + b"\x00" * 32
+        )
+        shots = dd / "Screenshots"
+        shots.mkdir()
+        shot_f = shots / "2026-12-02_16-46-52.png"
+        shot_f.write_bytes(fake_png)
+        imported = sync_screenshots(dirs=[shots], data_dir=dd)
+        assert imported == 1
+        img_rows = list_history(query="Screenshot", data_dir=dd)
+        assert len(img_rows) == 1 and img_rows[0]["kind"] == "image"
+        assert img_rows[0]["width"] == 640 and img_rows[0]["height"] == 480
+        assert "640x480" in img_rows[0]["preview"]
+
+        # Persistent scratchpad + structured notes
+        save_scratchpad("# Scratchpad\nRemember Super+V", data_dir=dd)
+        assert "Remember Super+V" in load_scratchpad(data_dir=dd)
+        note = upsert_note("Standup", "Test clipboard + notes", data_dir=dd)
+        assert len(list_notes(data_dir=dd)) == 1
+        upsert_note("Standup", "Updated body", note_id=note["id"], data_dir=dd)
+        assert list_notes(data_dir=dd)[0]["body"] == "Updated body"
+        assert delete_note(note["id"], data_dir=dd) is True
+        assert list_notes(data_dir=dd) == []
+
+        surrogate_id = store_text("\udcff\udcfehello\n", data_dir=dd)
+        assert surrogate_id is not None
+        surrogate_rows = list_history(query="hello", data_dir=dd)
+        assert len(surrogate_rows) == 1 and "hello" in surrogate_rows[0]["content"]
+
+        # copy_text() must return immediately even when wl-copy stays resident
+        bin_dir = dd / "bin"
+        bin_dir.mkdir()
+        copied_out = dd / "wl_copied.txt"
+        pid_out = dd / "wl_copy.pid"
+        stub = bin_dir / "wl-copy"
+        stub.write_text(
+            "#!/bin/sh\n"
+            f"cat > {copied_out!s}\n"
+            "sleep 2 &\n"
+            f"echo $! > {pid_out!s}\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        old_wd = os.environ.get("WAYLAND_DISPLAY")
+        try:
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            os.environ["WAYLAND_DISPLAY"] = "wayland-test-0"
+            t0 = time.monotonic()
+            assert copy_text("nonblocking-clipboard-payload") is True
+            assert time.monotonic() - t0 < 1.0
+            for _ in range(30):
+                if copied_out.is_file() and copied_out.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.02)
+            assert copied_out.read_text(encoding="utf-8") == "nonblocking-clipboard-payload"
+        finally:
+            os.environ["PATH"] = old_path
+            if old_wd is None:
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            else:
+                os.environ["WAYLAND_DISPLAY"] = old_wd
+
+    print("awnix-clipboard self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-clipboard")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--data-dir", type=Path, default=None)
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("store", help="read text from stdin and append to clipboard history")
+
+    p_simg = sub.add_parser("store-image", help="read PNG/image from stdin or --file into clipboard history")
+    p_simg.add_argument("--file", type=Path, default=None)
+    p_simg.add_argument("--label", default="")
+
+    p_sync = sub.add_parser("sync-screenshots", help="index recent screenshots from ~/Screenshots into clipboard history")
+    p_sync.add_argument("--limit", type=int, default=30)
+
+    p_list = sub.add_parser("list", help="list clipboard history")
+    p_list.add_argument("--query", default="")
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--json", action="store_true")
+
+    p_copy = sub.add_parser("copy", help="copy history entry back to clipboard")
+    p_copy.add_argument("id", type=int)
+
+    p_pin = sub.add_parser("pin", help="toggle pin on history entry")
+    p_pin.add_argument("id", type=int)
+
+    p_del = sub.add_parser("delete", help="delete a history entry")
+    p_del.add_argument("id", type=int)
+
+    p_clr = sub.add_parser("clear", help="clear unpinned clipboard history")
+    p_clr.add_argument("--all", action="store_true", help="also delete pinned items")
+
+    p_notes = sub.add_parser("notes", help="manage persistent scratchpad and notes")
+    nsub = p_notes.add_subparsers(dest="notes_cmd")
+    pnl = nsub.add_parser("list")
+    pnl.add_argument("--json", action="store_true")
+    pna = nsub.add_parser("add")
+    pna.add_argument("--title", required=True)
+    pna.add_argument("--body", default="")
+    pnu = nsub.add_parser("update")
+    pnu.add_argument("id")
+    pnu.add_argument("--title", default=None)
+    pnu.add_argument("--body", required=True)
+    pnd = nsub.add_parser("delete")
+    pnd.add_argument("id")
+    pns = nsub.add_parser("scratchpad")
+    pns.add_argument("--set", dest="set_text", default=None)
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+
+    dd = args.data_dir
+    if args.cmd == "store":
+        raw_stream = getattr(sys.stdin, "buffer", None)
+        if raw_stream is not None:
+            data = raw_stream.read().decode("utf-8", errors="replace")
+        else:
+            data = sys.stdin.read()
+        store_text(data, data_dir=dd)
+        return 0
+    if args.cmd == "store-image":
+        if args.file is not None:
+            store_image_file(args.file, label=args.label, preserve_mtime=False, data_dir=dd)
+            return 0
+        raw_stream = getattr(sys.stdin, "buffer", None)
+        raw = raw_stream.read() if raw_stream is not None else b""
+        store_image_bytes(raw, label=args.label, data_dir=dd)
+        return 0
+    if args.cmd == "sync-screenshots":
+        n = sync_screenshots(limit=args.limit, data_dir=dd)
+        print(f"synced {n} screenshot(s)")
+        return 0
+    if args.cmd == "list":
+        rows = list_history(query=args.query, limit=args.limit, data_dir=dd)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                pin_tag = "*" if r["pinned"] else " "
+                print(f"{r['id']}\t{pin_tag}\t{r['preview']}")
+        return 0
+    if args.cmd == "copy":
+        val = copy_entry(args.id, data_dir=dd)
+        if val is None:
+            return 1
+        print(val)
+        return 0
+    if args.cmd == "pin":
+        res = toggle_pin(args.id, data_dir=dd)
+        return 0 if res is not None else 1
+    if args.cmd == "delete":
+        return 0 if delete_entry(args.id, data_dir=dd) else 1
+    if args.cmd == "clear":
+        clear_history(keep_pinned=not args.all, data_dir=dd)
+        return 0
+    if args.cmd == "notes":
+        if args.notes_cmd == "list":
+            rows = list_notes(data_dir=dd)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for n in rows:
+                    print(f"{n['id']}\t{n['title']}")
+            return 0
+        if args.notes_cmd == "add":
+            n = upsert_note(args.title, args.body, data_dir=dd)
+            print(json.dumps(n))
+            return 0
+        if args.notes_cmd == "update":
+            existing = next((n for n in list_notes(dd) if n["id"] == args.id), None)
+            if existing is None:
+                return 1
+            t = args.title if args.title is not None else str(existing.get("title") or "Note")
+            n = upsert_note(t, args.body, note_id=args.id, data_dir=dd)
+            print(json.dumps(n))
+            return 0
+        if args.notes_cmd == "delete":
+            return 0 if delete_note(args.id, data_dir=dd) else 1
+        if args.notes_cmd == "scratchpad":
+            if args.set_text is not None:
+                save_scratchpad(args.set_text, data_dir=dd)
+            else:
+                print(load_scratchpad(data_dir=dd), end="")
+            return 0
+        p_notes.print_help()
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

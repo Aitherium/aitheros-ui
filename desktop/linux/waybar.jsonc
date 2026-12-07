@@ -29,7 +29,7 @@
         "tray"
     ],
     "custom/layout": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); is_min=(d.get('layout_mode')=='minimal') or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Exit Minimal','class':'minimal','tooltip':'Minimal Mode active — Click to return to Full Desktop'} if is_min else {'text':'◫','class':'desktop','tooltip':'Full Desktop — Click to enter Minimal Mode'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"desktop\",\"tooltip\":\"Toggle Minimal / Full Desktop\"}'",
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); lm=str(d.get('layout_mode') or '').lower(); is_zen=(lm in ('minimal','zen')) or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Zen','class':'zen','tooltip':'Zen Mode active — Click to return to Command Cockpit (Super+Shift+A)'} if is_zen else {'text':'◫','class':'command','tooltip':'Command Cockpit — Click to enter Zen Mode (Super+Shift+A)'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"command\",\"tooltip\":\"Toggle Zen / Command\"}'",
         "return-type": "json",
         "interval": 3,
         "signal": 11,
@@ -54,7 +54,7 @@
     },
     "custom/vision": {
         "format": "󰈈",
-        "tooltip-format": "Vision & Region Snip (Left: Snip | Right: Watch | Middle: Full)",
+        "tooltip-format": "Vision & Region Snip (Left: Capture | Right: Watch | Middle: Full)",
         "on-click": "$HOME/.local/bin/awnix-screenshot region",
         "on-click-right": "awnix-vision watch-toggle",
         "on-click-middle": "awnix-vision full"
@@ -87,9 +87,9 @@
     },
     "custom/theme": {
         "format": "",
-        "tooltip-format": "Theme — Left: Pull-down | Right: Next theme",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode theme",
-        "on-click-right": "awnix-theme next"
+        "tooltip-format": "Theme Studio — Left: Open Studio | Right: Next theme",
+        "on-click": "$HOME/.local/bin/awnix-theme-studio",
+        "on-click-right": "$HOME/.local/bin/awnix-theme next"
     },
     "hyprland/workspaces": {
         "format": "{id}",
@@ -105,23 +105,23 @@
     "pulseaudio": {
         "format": " {volume}%",
         "format-muted": "",
-        "tooltip-format": "Sound & Devices — Left: Pull-down | Right: Mute",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode audio",
+        "tooltip-format": "Audio & Per-App Mixer — Left: Control Center | Right: Mute",
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab audio",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
     },
     "bluetooth": {
         "format": "",
         "format-disabled": "",
         "format-connected": " {num_connections}",
-        "tooltip-format": "Bluetooth devices (Super+F6)",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode bluetooth"
+        "tooltip-format": "Bluetooth Devices — Left: Control Center",
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab bluetooth"
     },
     "network": {
         "format-wifi": "",
         "format-ethernet": "",
         "format-disconnected": "󰖪",
         "tooltip-format": "{essid} · {ifname} {ipaddr}",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode wifi"
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab wifi"
     },
     "battery": {
         "states": {
@@ -137,8 +137,8 @@
             "",
             ""
         ],
-        "tooltip-format": "{capacity}% · {timeTo} — Left: Power & WoL Settings | Right: Power Menu",
-        "on-click": "\"$HOME/.local/bin/awnix-power\" settings",
+        "tooltip-format": "{capacity}% · {timeTo} — Left: Display & Power | Right: Power Menu",
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab display",
         "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
     },
     "tray": {

@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""awnix-manual — Built-In Living Manual for AitherOS / awnix (Super+Shift+H).
+
+Searchable Obsidian GTK4 LayerShell interactive manual + CLI covering all logical
+planes, shortcuts, voice, snapshots, power, AitherMesh, Control Center, Themes,
+Web Apps, User-Space Installer, and Self-Healing Doctor. Integrates with `awm`
+(`scope aitherium:awnix:manual`).
+
+Usage:
+  awnix-manual [--topic ID] [--search Q] [--sync-awm] [--json] [--self-test]
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+AWM_SCOPE = "aitherium:awnix:manual"
+
+MANUAL_TOPICS: List[Dict[str, Any]] = [
+    {
+        "id": "keybindings",
+        "title": "Keybindings & Planes",
+        "summary": "6 Obsidian logical planes, Super+Space launcher, Alt+Space radial, Super+K/Super+/ HUD, Super+Shift+A Zen/Command.",
+        "keywords": "keys shortcuts bindings planes super alt hud radial palette",
+        "commands": [
+            ("Open Live Keybind HUD", "awnix-keyhud"),
+            ("Open Universal Launcher", "awnix-palette"),
+            ("Open Radial Constellation", "awnix-radial"),
+        ],
+        "body": """# Keybindings & Logical Planes
+
+Press **Super+K** or **Super+/** anytime to open **awnix-keyhud**, which reads live Hyprland bindings (`hyprctl binds -j`) merged with `bindings.toml` and `~/.config/hypr/conf.d/*.conf` across 6 Obsidian planes:
+
+1. **Window & Workspaces** — Focus, tile/float, stage manager (`Super+O`), snap left/right/max (`Super+Alt+Arrows`), 3-finger swipe between dynamic workspaces.
+2. **Apps & Launchers** — `Super+Space` opens `awnix-palette` (`=` calc, `:` emoji/Nerd icons, `/` or `~` file search, `>` command, `?` ask, `@` spirit); `Alt+Space` opens cursor-centered `awnix-radial`; `Super+V` opens clipboard history with image previews.
+3. **AI & Voice** — `Super+A` (`awsh`), `Alt+V` (`awnix-voice toggle`), `Super+Alt+D` (`awnix-dictate`), `Super+Shift+H` (`awnix-manual`).
+4. **System & Power** — `Super+Ctrl+C` (`awnix-control-center`), `Super+Ctrl+T` (`awnix-theme-studio`), `Super+Alt+P` (`awnix-power menu`), `Super+L` (`awnix-power lock`).
+5. **Capture & Snapshot** — `Print` / `Super+Shift+S` (`awnix-capture`), `Super+Shift+R` (`awnix-record`).
+6. **Radial & Stratagem** — `Super+CapsLock` (`awnix-stratagem` arrow-key HUD), `Super+Shift+A` (`Zen <-> Command` layout mode).""",
+    },
+    {
+        "id": "voice",
+        "title": "Voice & Dictation",
+        "summary": "Chatterbox-Turbo (:8768) voice synthesis, awnix-voice, awnix-dictate cursor typing, and fairy mic mutual exclusion.",
+        "keywords": "voice tts stt chatterbox dictate fairy microphone clone",
+        "commands": [
+            ("Open Voice Studio", "awnix-palette --voice"),
+            ("Toggle Dictation", "awnix-dictate toggle"),
+            ("Toggle Voice Room", "awnix-voice toggle"),
+        ],
+        "body": """# Voice, Dictation & Chatterbox-Turbo
+
+AitherOS uses **Chatterbox-Turbo** (`chatterbox:aither`) served on `http://127.0.0.1:8768` via `aitheros-addon-voice-cloner.service` and AitherVoice (`:8084`).
+
+- **Voice Studio (`awnix-palette --voice`):** Pick persona (`aither`, `atlas`, `demiurge`, `lyra`, `iris`, `saga`, `vera`, `hera`), tune speed (`0.6x–1.5x`) and expressiveness, or record a 6s reference clip to `~/.local/share/awnix/voice/ref_clips/`.
+- **Live Dictation (`Super+Alt+D` / `awnix-dictate toggle`):** Streams local STT directly into the active cursor. `awnix-fairy-voice` automatically yields while `awnix-dictate.state.json` or `awnix-voice-room-active.ts` is active so Aither never talks over dictation.
+- **Persistent Agent Brain (`:10001/chat`):** Voice and Mission Control route through `awsh-agent` with live MCP tools and `awm` memory rather than stateless `:10000`.""",
+    },
+    {
+        "id": "snapshots",
+        "title": "Workspace Snapshots",
+        "summary": "Continuous 60s autosave, sleep inhibitors, and full workspace/window/CWD/Chromium restore via awnix-snapshot.",
+        "keywords": "snapshot save restore autosave session windows workspaces",
+        "commands": [
+            ("Save Live Snapshot", "awnix-snapshot save --reason manual --flush"),
+            ("Restore Latest Snapshot", "awnix-snapshot restore latest"),
+            ("Snapshot Status JSON", "awnix-snapshot status --json"),
+        ],
+        "body": """# Live Workspace Snapshots (`awnix-snapshot`)
+
+`awnix-snapshot.service` continuously preserves your open workspaces, tiled/floating window layout, terminal CWDs, IDE workspaces, and Chromium sessions to `~/.local/state/awnix/snapshots/`.
+
+- **Check Status:** `awnix-snapshot status --json`
+- **Save Now:** `awnix-snapshot save --reason manual --flush` (also available in Control Center -> Display & Power)
+- **Restore:** `awnix-snapshot restore latest`
+- **Sleep Integration:** `awnix-power sleep` and `logind PrepareForSleep` automatically flush a snapshot before suspend/hibernate.""",
+    },
+    {
+        "id": "power",
+        "title": "Power, Hibernate & Auth",
+        "summary": "Obsidian Power Menu, AC/Battery timers, 1-click Arm Hibernate swapfile, Wake-on-LAN, and fprintd/FIDO2.",
+        "keywords": "power sleep suspend hibernate wol wake-on-lan battery fprintd fingerprint fido2",
+        "commands": [
+            ("Open Power Menu", "awnix-power menu"),
+            ("Open Power & WoL Settings", "awnix-power settings"),
+            ("Arm Hibernate", "awnix-power arm-hibernate"),
+        ],
+        "body": """# Power, Hibernate, WoL & Biometrics
+
+- **Power Menu (`Super+Alt+P` / `awnix-power menu`):** Sleep, Hibernate, Lock, Reboot, Shut Down.
+- **Hibernate (`awnix-power arm-hibernate`):** Provisions a persistent swapfile/zram-safe resume offset and logind/sleep drop-ins (`60-awnix-power.conf`, `60-awnix-sleep.conf`). Surfaceable directly inside `awnix-control-center --tab display`.
+- **Wake-on-LAN (`awnix-power wake <host>`):** Sends UDP port 9 magic packets to `DESKTOP-EG38V5F`, `awnix0`, or `garg-jason`.
+- **Fingerprint & FIDO2:** Checked live via `fprintd-list $USER` and `/dev/hidraw*` security keys inside Control Center.""",
+    },
+    {
+        "id": "aithermesh",
+        "title": "AitherMesh & GPU Fleet",
+        "summary": "Tailscale mesh IPs (100.64.0.x), DGX Spark AitherZeal-35B (:8124), 5090 (:8126), Bonsai 2.5 (:8098), and Strata files.",
+        "keywords": "aithermesh tailscale mesh dgx spark 5090 8124 8126 8098 strata",
+        "commands": [
+            ("Open Strata Mesh Files", "awnix-strata-files"),
+            ("Check Mesh Status", "tailscale status"),
+            ("Switch Model Posture", "awnix-posture pick"),
+        ],
+        "body": """# AitherMesh, Tailscale & GPU Fleet
+
+AitherOS laptops (`awnix0` `100.64.0.3`, `garg-jason` `100.64.0.6`) join the private **AitherMesh** (`100.64.0.x`) via Tailscale/Headscale:
+
+- **DGX Spark (`100.64.0.1`):** Flagship `aitherzeal-35b-dgx` & vision/planner endpoint on `:8124`.
+- **DESKTOP-EG38V5F RTX 5090 (`100.64.0.2`):** Flagship `aitherzeal-35b` on `:8126`, `bonsai2.5-27b` on `:8098`.
+- **Local Laptop (`127.0.0.1`):** `awsh-agent` on `:10001`, `chatterbox:aither` on `:8768`, `AitherDesktop` IPC on `:47936`, `AitherOne` on `:8224`.
+- Toggle or inspect AitherMesh status inside `awnix-control-center --tab wifi` or run `awnix-doctor`.""",
+    },
+    {
+        "id": "control-center",
+        "title": "Control Center, Themes & Zen",
+        "summary": "Pre-warmed Control Center (<20ms), 12-Theme Studio (<150ms), Single 32px Top Bar, and Zen vs Command toggle.",
+        "keywords": "control center theme studio wallpaper zen command topbar waybar",
+        "commands": [
+            ("Open Control Center", "awnix-control-center"),
+            ("Open Theme Studio", "awnix-theme-studio"),
+            ("Toggle Zen / Command", "aither-desktop toggle-layout"),
+        ],
+        "body": """# Control Center, Theme Studio & Visual Calm
+
+- **Quick Control Center (`Super+Ctrl+C` / top-bar clicks):** Pre-warmed `<20ms` flyout with Wi-Fi (`nmcli`), Bluetooth (`bluetoothctl`), PipeWire Audio (`wpctl` + `pw-dump` per-app sliders), and Display/Power (`brightnessctl`, Night Light, resolution/scale, Top Bar Single vs Dual, Hibernate, FIDO2).
+- **12-Theme Studio (`Super+Ctrl+T`):** Atomically switches Aitherium Obsidian, Tokyo Night, Catppuccin Mocha, Gruvbox, Nord, Rose Pine, Kanagawa, Everforest, Matte Black, Ethereal, Solarized Dark, and Daylight across Hyprland, Waybar, GTK4, `foot`, `nvim`, `swaylock`, `Desk`, and Chromium in `<150ms`.
+- **Zen vs Command (`Super+Shift+A`):** Toggle between distraction-free **Zen** (single thin top bar + full-bleed tiling, `addreserved=0`) and full **Command** cockpit (preserving `reserved[0] == 256` left rail).""",
+    },
+    {
+        "id": "installer",
+        "title": "Web Apps & App Installer",
+        "summary": "5-second Web App pop-out & installer (awnix-appify) and non-root user-space installer (awnix-install).",
+        "keywords": "install appify webapp flatpak mise uv brew adk pack quadlet btop lazygit",
+        "commands": [
+            ("Open Unified App Installer", "awnix-install --gui"),
+            ("Open Web App Installer", "awnix-appify --gui"),
+        ],
+        "body": """# Web Apps & User-Space App Installer
+
+Because `awnix` runs on an immutable `bootc` OS base, **`awnix-install`** routes all software into persistent user-space lanes that survive OS upgrades:
+
+- **GUI Apps -> Flatpak (`--user` flathub):** `awnix-install obsidian`
+- **Fast Dev CLIs -> `~/.local/bin/` & `mise` / `uv`:** `btop`, `lazygit`, `lazydocker`, `fd`, `mise`, `node`, `python`, `rust`, `go`, `gh`, `jq`, `rg`
+- **AI Capabilities -> `adk pack install <name>`:** `awnix-install aither/research`
+- **Web Apps -> `awnix-appify --gui`:** Paste any URL -> fetches title & icon -> creates `.desktop`, Rolodex card & optional 10-slot MMO Hotbar pin (`Super+Alt+W` pops out active Chromium tab).
+- **Services -> Podman Quadlets (`~/.config/containers/systemd/`):** `awnix-install qdrant`""",
+    },
+    {
+        "id": "doctor",
+        "title": "Self-Healing Doctor",
+        "summary": "Automated health checks across Hyprland, Chatterbox, awsh/awm, Wi-Fi/BT, AitherMesh, snapshots & Fix with Aither.",
+        "keywords": "doctor health fix repair diagnostic aither troubleshoot",
+        "commands": [
+            ("Open Doctor GUI", "awnix-doctor --gui"),
+            ("Run Deterministic Fix", "awnix-doctor --fix"),
+            ("Ask Aither to Diagnose", "awnix-doctor --ask-aither"),
+        ],
+        "body": """# Self-Healing Doctor (`awnix-doctor`)
+
+Run `awnix-doctor --gui` (or CLI `awnix-doctor --json`) to inspect:
+
+1. Hyprland config errors, layers & left-rail `reserved[0]` sanity
+2. Chatterbox-Turbo TTS (`http://127.0.0.1:8768/health`)
+3. `awsh-agent` (`:10001/health`) + `/usr/bin/awm doctor`
+4. Wi-Fi & Bluetooth adapter state
+5. Tailscale / AitherMesh + Spark (`100.64.0.1:8124`) & 5090 (`100.64.0.2:8126`, `:8098`) probes
+6. `awnix-snapshot status --json` & daemon liveness
+7. Critical user systemd units (`awnix-fairy-voice`, `awnix-idle`, `awnix-power-guard`, `awnix-palette`, etc.)
+8. Path/filename hygiene (zero hardcoded `/home/<user>/` paths or stale `.bak-*` clutter)
+
+Click **Auto-Fix** (`--fix`) for deterministic local repairs (`systemctl --user restart`, `aither-desktop reload`, `chmod +x`), or **Fix with Aither** (`--ask-aither`) to send diagnostics directly to `:10001/chat`.""",
+    },
+]
+
+
+def _awm_bin() -> Optional[str]:
+    for cand in ("/usr/bin/awm", shutil.which("awm") or ""):
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def sync_to_awm(topics: Sequence[Dict[str, Any]] = MANUAL_TOPICS, *, awm_bin: Optional[str] = None) -> Dict[str, Any]:
+    """Store/update concise reference cards in `awm` under scope aitherium:awnix:manual."""
+    exe = awm_bin or _awm_bin()
+    if not exe:
+        return {"ok": False, "synced": 0, "reason": "awm binary not found"}
+    synced = 0
+    errors: List[str] = []
+    for t in topics:
+        val = f"{t['title']}: {t['summary']}"
+        try:
+            proc = subprocess.run(
+                [exe, "remember", "--scope", AWM_SCOPE, "--key", t["id"], "--value", val],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                synced += 1
+            else:
+                errors.append(f"{t['id']}: {(proc.stderr or proc.stdout).strip()[:80]}")
+        except Exception as exc:
+            errors.append(f"{t['id']}: {exc}")
+    return {"ok": synced > 0 and not errors, "synced": synced, "errors": errors, "scope": AWM_SCOPE}
+
+
+def recall_from_awm(query: str, *, awm_bin: Optional[str] = None) -> List[Dict[str, str]]:
+    """Query `awm recall --scope aitherium:awnix:manual` for extra manual cards."""
+    q = (query or "").strip()
+    exe = awm_bin or _awm_bin()
+    if not exe or not q:
+        return []
+    try:
+        proc = subprocess.run(
+            [exe, "recall", "--scope", AWM_SCOPE, "--query", q],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not lines:
+            return []
+        return [{"source": "awm", "text": "\n".join(lines[:8])}]
+    except Exception:
+        return []
+
+
+def search_topics(query: str = "", *, topic_id: Optional[str] = None, include_awm: bool = False) -> List[Dict[str, Any]]:
+    if topic_id:
+        tid = topic_id.strip().lower()
+        exact = [t for t in MANUAL_TOPICS if t["id"].lower() == tid]
+        if exact:
+            return exact
+    q = (query or "").strip().lower()
+    if not q:
+        return list(MANUAL_TOPICS)
+    scored: List[tuple[int, int, Dict[str, Any]]] = []
+    for idx, t in enumerate(MANUAL_TOPICS):
+        hay = f"{t['id']} {t['title']} {t['summary']} {t['keywords']} {t['body']}".lower()
+        if q == t["id"].lower() or q == t["title"].lower():
+            sc = 100
+        elif q in t["title"].lower() or q in t["keywords"].lower():
+            sc = 70
+        elif q in hay:
+            sc = 40
+        else:
+            continue
+        scored.append((-sc, idx, t))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    results = [x[2] for x in scored]
+    if include_awm:
+        awm_hits = recall_from_awm(q)
+        if awm_hits:
+            results.append({
+                "id": "awm-recall",
+                "title": f"AWM Memory ({AWM_SCOPE})",
+                "summary": "Live recalled notes from awm",
+                "keywords": "awm memory",
+                "commands": [],
+                "body": awm_hits[0]["text"],
+            })
+    return results
+
+
+def _run_cmd_detached(cmd: str) -> None:
+    env = dict(os.environ)
+    lb = str(Path.home() / ".local" / "bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    try:
+        subprocess.Popen(
+            ["sh", "-c", cmd],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    try:
+        import gi  # type: ignore[import-not-found]
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"awnix-manual: GTK4 unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.manual", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        css = b"""
+        window.awnix-manual-win { background-color: transparent; }
+        .obs-shell { background-color: #07080B; border: 1px solid #1E2433; border-radius: 12px; color: #F1F5F9; font-family: "Inter", sans-serif; }
+        .obs-head { background-color: #0C0E13; border-bottom: 1px solid #1E2433; border-top-left-radius: 12px; border-top-right-radius: 12px; padding: 10px 14px; }
+        .obs-title { font-family: "JetBrains Mono", monospace; font-size: 12px; font-weight: 700; letter-spacing: 1px; color: #00E5FF; }
+        .obs-entry { background-color: #0C0E13; border: 1px solid #1E2433; border-radius: 7px; padding: 5px 10px; color: #F1F5F9; caret-color: #00E5FF; }
+        .obs-btn { background-color: rgba(0,229,255,0.12); color: #00E5FF; border: 1px solid rgba(0,229,255,0.38); border-radius: 6px; padding: 4px 10px; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }
+        .obs-sec-btn { background-color: #141824; color: #CBD5E1; border: 1px solid #1E2433; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; }
+        .obs-sidebar { background-color: #090B10; border-right: 1px solid #1E2433; min-width: 220px; }
+        row.obs-topic { padding: 8px 12px; margin: 2px 6px; border-radius: 6px; border: 1px solid transparent; }
+        row.obs-topic:selected { background-color: #141824; border-color: rgba(0,229,255,0.4); color: #00E5FF; }
+        textview.obs-body, textview.obs-body > text { background-color: #07080B; color: #E2E8F0; font-family: "Inter", sans-serif; font-size: 13px; padding: 14px; }
+        .obs-foot { background-color: #0C0E13; border-top: 1px solid #1E2433; padding: 7px 14px; font-family: "JetBrains Mono", monospace; font-size: 10.5px; color: #94A3B8; }
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            Gtk.StyleContext.add_provider_for_display(disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        win = Gtk.ApplicationWindow(application=gtk_app)
+        win.add_css_class("awnix-manual-win")
+        win.set_title("Aither Living Manual")
+        win.set_decorated(False)
+        win.set_default_size(900, 600)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-manual")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        shell.add_css_class("obs-shell")
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        head.add_css_class("obs-head")
+        tlbl = Gtk.Label(label="LIVING MANUAL · AITHEROS / AWNIX", xalign=0.0)
+        tlbl.add_css_class("obs-title")
+        search_e = Gtk.Entry()
+        search_e.add_css_class("obs-entry")
+        search_e.set_hexpand(True)
+        search_e.set_placeholder_text("Search planes, shortcuts, voice, snapshots, AitherMesh…")
+        if initial_query:
+            search_e.set_text(initial_query)
+        sync_b = Gtk.Button(label="Sync AWM")
+        sync_b.add_css_class("obs-sec-btn")
+        close_b = Gtk.Button(label="×")
+        close_b.add_css_class("obs-sec-btn")
+        close_b.connect("clicked", lambda _b: win.close())
+        head.append(tlbl)
+        head.append(search_e)
+        head.append(sync_b)
+        head.append(close_b)
+        shell.append(head)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_vexpand(True)
+        paned.set_position(240)
+
+        t_scroll = Gtk.ScrolledWindow()
+        t_scroll.add_css_class("obs-sidebar")
+        t_list = Gtk.ListBox()
+        t_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        t_scroll.set_child(t_list)
+        paned.set_start_child(t_scroll)
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        b_scroll = Gtk.ScrolledWindow()
+        b_scroll.set_vexpand(True)
+        tv = Gtk.TextView()
+        tv.add_css_class("obs-body")
+        tv.set_editable(False)
+        tv.set_cursor_visible(False)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        b_scroll.set_child(tv)
+        right.append(b_scroll)
+
+        actions_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        actions_bar.set_margin_start(12)
+        actions_bar.set_margin_end(12)
+        actions_bar.set_margin_top(6)
+        actions_bar.set_margin_bottom(8)
+        right.append(actions_bar)
+
+        paned.set_end_child(right)
+        shell.append(paned)
+
+        foot = Gtk.Label(label="Super+Shift+H  ·  Scope aitherium:awnix:manual  ·  Esc closes", xalign=0.0)
+        foot.add_css_class("obs-foot")
+        shell.append(foot)
+
+        visible_topics: List[Dict[str, Any]] = []
+
+        def show_topic(t: Optional[Dict[str, Any]]) -> None:
+            while True:
+                ch = actions_bar.get_first_child()
+                if ch is None:
+                    break
+                actions_bar.remove(ch)
+            if t is None:
+                tv.get_buffer().set_text("No matching manual topics.")
+                return
+            tv.get_buffer().set_text(f"{t['body']}\n")
+            for lbl_txt, cmd_str in t.get("commands") or []:
+                btn = Gtk.Button(label=f"▶ {lbl_txt}")
+                btn.add_css_class("obs-btn")
+                btn.connect("clicked", lambda _b, c=cmd_str: (_run_cmd_detached(c), win.close()))
+                actions_bar.append(btn)
+
+        def populate() -> None:
+            nonlocal visible_topics
+            while True:
+                ch = t_list.get_first_child()
+                if ch is None:
+                    break
+                t_list.remove(ch)
+            q = search_e.get_text().strip()
+            visible_topics = search_topics(q, include_awm=bool(q))
+            first_row = None
+            target_row = None
+            for t in visible_topics:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("obs-topic")
+                lbl = Gtk.Label(label=t["title"], xalign=0.0)
+                r.set_child(lbl)
+                t_list.append(r)
+                if first_row is None:
+                    first_row = r
+                if initial_topic and t["id"] == initial_topic:
+                    target_row = r
+            pick = target_row or first_row
+            if pick is not None:
+                t_list.select_row(pick)
+                show_topic(visible_topics[pick.get_index()])
+            else:
+                show_topic(None)
+
+        t_list.connect("row-selected", lambda _lb, row: show_topic(visible_topics[row.get_index()]) if row is not None and 0 <= row.get_index() < len(visible_topics) else None)
+        search_e.connect("changed", lambda _e: populate())
+
+        def _do_sync(_b: Any) -> None:
+            foot.set_text("Syncing manual cards to awm…")
+            def _w() -> None:
+                res = sync_to_awm()
+                msg = f"Synced {res.get('synced', 0)} topic cards to awm ({AWM_SCOPE})" if res.get("synced") else f"AWM sync skipped: {res.get('reason') or res.get('errors')}"
+                GLib.idle_add(lambda: (foot.set_text(msg[:120]), False)[1])
+            threading.Thread(target=_w, daemon=True).start()
+
+        sync_b.connect("clicked", _do_sync)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _k, _s: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        populate()
+        win.set_child(shell)
+        win.present()
+        search_e.grab_focus()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+def self_test() -> int:
+    assert len(MANUAL_TOPICS) >= 8
+    ids = {t["id"] for t in MANUAL_TOPICS}
+    for req in ("keybindings", "voice", "snapshots", "power", "aithermesh", "control-center", "installer", "doctor"):
+        assert req in ids, f"missing manual topic {req}"
+    assert search_topics("chatterbox")[0]["id"] == "voice"
+    assert search_topics(topic_id="aithermesh")[0]["id"] == "aithermesh"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-manual-test-") as td:
+        fake_awm = Path(td) / "awm"
+        log_f = Path(td) / "awm.log"
+        fake_awm.write_text(
+            f"#!/bin/sh\necho \"$@\" >> {log_f!s}\nif [ \"$1\" = \"recall\" ]; then echo \"keybindings: Super+Space\"; fi\n",
+            encoding="utf-8",
+        )
+        fake_awm.chmod(0o755)
+        res = sync_to_awm(awm_bin=str(fake_awm))
+        assert res["ok"] is True and res["synced"] == len(MANUAL_TOPICS)
+        recalled = recall_from_awm("Super+Space", awm_bin=str(fake_awm))
+        assert recalled and "Super+Space" in recalled[0]["text"]
+
+    print("awnix-manual self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-manual")
+    ap.add_argument("--topic", default=None, help="jump directly to topic id")
+    ap.add_argument("--search", default=None, help="search manual topics")
+    ap.add_argument("--sync-awm", action="store_true", help="sync topic cards into awm")
+    ap.add_argument("--json", action="store_true", help="print matching topics as JSON")
+    ap.add_argument("--self-test", action="store_true")
+    ns = ap.parse_args(argv)
+
+    if ns.self_test:
+        return self_test()
+    if ns.sync_awm:
+        res = sync_to_awm()
+        print(json.dumps(res, indent=2) if ns.json else f"awnix-manual sync-awm: {res}")
+        return 0 if res.get("ok") or res.get("synced", 0) > 0 else 1
+    if ns.json or (ns.search is not None and not sys.stdout.isatty()):
+        rows = search_topics(ns.search or "", topic_id=ns.topic, include_awm=bool(ns.search))
+        if ns.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"[{r['id']}] {r['title']}\n{r['summary']}\n")
+        return 0
+    if ns.search is not None and ns.topic is None and "--gui" not in sys.argv:
+        # Headless search output when invoked cleanly from CLI
+        rows = search_topics(ns.search, include_awm=True)
+        for r in rows:
+            print(f"[{r['id']}] {r['title']} — {r['summary']}")
+        return 0
+    return _run_gui(initial_topic=ns.topic, initial_query=ns.search or "")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

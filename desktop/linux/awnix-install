@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""awnix-install — Zero-Friction Unified User-Space App, Runtime & Service Installer.
+
+Routes cleanly to non-root user-space lanes that survive `bootc` OS upgrades:
+  1. GUI Apps       -> flatpak install --user -y flathub <app_id>
+  2. Dev & CLIs     -> GitHub release binary -> ~/.local/bin/, mise, uv tool install, brew
+  3. AI Capabilities-> adk pack install <name>
+  4. Web Services   -> awnix-appify install <url>
+  5. Services       -> Podman Quadlets (~/.config/containers/systemd/<name>.container)
+
+Usage:
+  awnix-install [--gui]
+  awnix-install <name> [--lane auto|flatpak|mise|uv|brew|pack|webapp|quadlet] [--dry-run] [--json]
+  awnix-install search <query> [--json]
+  awnix-install list [--json]
+  awnix-install remove <name> [--lane ...] [--dry-run] [--json]
+  awnix-install --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import io
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+
+VALID_LANES = ("auto", "flatpak", "mise", "uv", "brew", "pack", "webapp", "quadlet", "ghbin")
+
+GITHUB_RELEASE_SPECS: Dict[str, Dict[str, Any]] = {
+    "btop": {
+        "repo": "aristocratos/btop",
+        "bin": "btop",
+        "patterns": {
+            "x86_64": ("x86_64-unknown-linux-musl.tar.gz", "x86_64-unknown-linux-musl.tbz", "x86_64-linux-musl.tbz"),
+            "aarch64": ("aarch64-unknown-linux-musl.tar.gz", "aarch64-unknown-linux-musl.tbz", "aarch64-linux-musl.tbz"),
+        },
+    },
+    "lazygit": {
+        "repo": "jesseduffield/lazygit",
+        "bin": "lazygit",
+        "patterns": {
+            "x86_64": ("Linux_x86_64.tar.gz", "linux_x86_64.tar.gz"),
+            "aarch64": ("Linux_arm64.tar.gz", "linux_arm64.tar.gz"),
+        },
+    },
+    "lazydocker": {
+        "repo": "jesseduffield/lazydocker",
+        "bin": "lazydocker",
+        "patterns": {
+            "x86_64": ("Linux_x86_64.tar.gz", "linux_x86_64.tar.gz"),
+            "aarch64": ("Linux_arm64.tar.gz", "linux_arm64.tar.gz"),
+        },
+    },
+    "fd": {
+        "repo": "sharkdp/fd",
+        "bin": "fd",
+        "patterns": {
+            "x86_64": ("x86_64-unknown-linux-musl.tar.gz", "x86_64-unknown-linux-gnu.tar.gz"),
+            "aarch64": ("aarch64-unknown-linux-musl.tar.gz", "aarch64-unknown-linux-gnu.tar.gz"),
+        },
+    },
+    "mise": {
+        "repo": "jdx/mise",
+        "bin": "mise",
+        "patterns": {
+            "x86_64": ("linux-x64.tar.gz", "linux-x64-musl.tar.gz"),
+            "aarch64": ("linux-arm64.tar.gz", "linux-arm64-musl.tar.gz"),
+        },
+    },
+}
+
+QUADLET_TEMPLATES: Dict[str, Dict[str, str]] = {
+    "qdrant": {
+        "title": "Qdrant Vector Database",
+        "subtitle": "Local vector search engine (:6333 HTTP, :6334 gRPC)",
+        "unit": """[Unit]
+Description=Qdrant Vector Database (awnix user quadlet)
+After=network-online.target
+
+[Container]
+Image=docker.io/qdrant/qdrant:latest
+AutoUpdate=registry
+PublishPort=127.0.0.1:6333:6333
+PublishPort=127.0.0.1:6334:6334
+Volume=%h/.local/share/awnix/quadlets/qdrant:/qdrant/storage:Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+""",
+    },
+    "redis": {
+        "title": "Redis Cache",
+        "subtitle": "In-memory key-value store (:6379)",
+        "unit": """[Unit]
+Description=Redis Server (awnix user quadlet)
+After=network-online.target
+
+[Container]
+Image=docker.io/library/redis:7-alpine
+AutoUpdate=registry
+PublishPort=127.0.0.1:6379:6379
+Volume=%h/.local/share/awnix/quadlets/redis:/data:Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+""",
+    },
+    "postgres": {
+        "title": "PostgreSQL + pgvector",
+        "subtitle": "Relational & vector database (:5432)",
+        "unit": """[Unit]
+Description=PostgreSQL pgvector (awnix user quadlet)
+After=network-online.target
+
+[Container]
+Image=docker.io/pgvector/pgvector:pg17
+AutoUpdate=registry
+Environment=POSTGRES_USER=aither
+Environment=POSTGRES_PASSWORD=aither
+Environment=POSTGRES_DB=aither
+PublishPort=127.0.0.1:5432:5432
+Volume=%h/.local/share/awnix/quadlets/postgres:/var/lib/postgresql/data:Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+""",
+    },
+    "ollama": {
+        "title": "Ollama Local Model Runner",
+        "subtitle": "Local GGUF inference daemon (:11434)",
+        "unit": """[Unit]
+Description=Ollama Local LLM Service (awnix user quadlet)
+After=network-online.target
+
+[Container]
+Image=docker.io/ollama/ollama:latest
+AutoUpdate=registry
+PublishPort=127.0.0.1:11434:11434
+Volume=%h/.local/share/awnix/quadlets/ollama:/root/.ollama:Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+""",
+    },
+    "vllm": {
+        "title": "vLLM Inference Engine",
+        "subtitle": "OpenAI-compatible GPU inference server (:8000)",
+        "unit": """[Unit]
+Description=vLLM Inference Service (awnix user quadlet)
+After=network-online.target
+
+[Container]
+Image=docker.io/vllm/vllm-openai:latest
+AutoUpdate=registry
+PublishPort=127.0.0.1:8000:8000
+Volume=%h/.cache/huggingface:/root/.cache/huggingface:Z
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+""",
+    },
+}
+
+CATALOG: List[Dict[str, str]] = [
+    # Dev Runtimes & CLIs
+    {"id": "btop", "title": "btop++", "subtitle": "Interactive GPU/CPU/RAM resource monitor", "lane": "ghbin", "target": "btop", "category": "Dev & CLI", "keywords": "monitor cpu ram top htop"},
+    {"id": "lazygit", "title": "lazygit", "subtitle": "Fast terminal UI for git commits, branches & diffs", "lane": "ghbin", "target": "lazygit", "category": "Dev & CLI", "keywords": "git tui diff"},
+    {"id": "lazydocker", "title": "lazydocker", "subtitle": "Terminal UI for Podman/Docker containers & logs", "lane": "ghbin", "target": "lazydocker", "category": "Dev & CLI", "keywords": "docker podman container tui"},
+    {"id": "fd", "title": "fd", "subtitle": "Fast parallel file finder powering awnix-palette", "lane": "ghbin", "target": "fd", "category": "Dev & CLI", "keywords": "find search file"},
+    {"id": "mise", "title": "mise", "subtitle": "User-space dev runtime & tool version manager", "lane": "ghbin", "target": "mise", "category": "Dev & CLI", "keywords": "asdf runtime node python rust go"},
+    {"id": "node", "title": "Node.js", "subtitle": "JavaScript/TypeScript runtime via mise", "lane": "mise", "target": "node", "category": "Dev & CLI", "keywords": "nodejs npm javascript"},
+    {"id": "python", "title": "Python", "subtitle": "Managed Python toolchain via mise", "lane": "mise", "target": "python", "category": "Dev & CLI", "keywords": "py python3"},
+    {"id": "rust", "title": "Rust", "subtitle": "rustc & cargo toolchain via mise", "lane": "mise", "target": "rust", "category": "Dev & CLI", "keywords": "cargo rustc"},
+    {"id": "go", "title": "Go", "subtitle": "Go compiler toolchain via mise", "lane": "mise", "target": "go", "category": "Dev & CLI", "keywords": "golang"},
+    {"id": "ruby", "title": "Ruby", "subtitle": "Ruby language runtime via mise", "lane": "mise", "target": "ruby", "category": "Dev & CLI", "keywords": "gem rb"},
+    {"id": "gh", "title": "GitHub CLI (gh)", "subtitle": "Manage PRs, issues & releases from terminal", "lane": "mise", "target": "gh", "category": "Dev & CLI", "keywords": "github git cli"},
+    {"id": "jq", "title": "jq", "subtitle": "Command-line JSON processor", "lane": "mise", "target": "jq", "category": "Dev & CLI", "keywords": "json parse"},
+    {"id": "rg", "title": "ripgrep (rg)", "subtitle": "Blazing-fast recursive text search", "lane": "mise", "target": "ripgrep", "category": "Dev & CLI", "keywords": "grep search code"},
+    {"id": "fzf", "title": "fzf", "subtitle": "Interactive command-line fuzzy finder", "lane": "mise", "target": "fzf", "category": "Dev & CLI", "keywords": "fuzzy filter"},
+    {"id": "bat", "title": "bat", "subtitle": "Syntax-highlighted cat clone with git integration", "lane": "mise", "target": "bat", "category": "Dev & CLI", "keywords": "cat pager highlight"},
+    {"id": "eza", "title": "eza", "subtitle": "Modern ls replacement with git & icon support", "lane": "mise", "target": "eza", "category": "Dev & CLI", "keywords": "ls files"},
+    {"id": "ruff", "title": "Ruff", "subtitle": "Ultra-fast Python linter & formatter via uv", "lane": "uv", "target": "ruff", "category": "Dev & CLI", "keywords": "python lint format"},
+    {"id": "pytest", "title": "pytest", "subtitle": "Python testing framework via uv", "lane": "uv", "target": "pytest", "category": "Dev & CLI", "keywords": "python test"},
+    {"id": "httpie", "title": "HTTPie", "subtitle": "Human-friendly HTTP API client via uv", "lane": "uv", "target": "httpie", "category": "Dev & CLI", "keywords": "http curl api"},
+    # GUI Apps (Flatpak --user flathub)
+    {"id": "obsidian", "title": "Obsidian", "subtitle": "Local-first Markdown knowledge base (Flathub)", "lane": "flatpak", "target": "md.obsidian.Obsidian", "category": "Apps", "keywords": "notes markdown wiki"},
+    {"id": "vlc", "title": "VLC Media Player", "subtitle": "Universal video & audio player (Flathub)", "lane": "flatpak", "target": "org.videolan.VLC", "category": "Apps", "keywords": "video player media"},
+    {"id": "gimp", "title": "GIMP", "subtitle": "GNU Image Manipulation Program (Flathub)", "lane": "flatpak", "target": "org.gimp.GIMP", "category": "Apps", "keywords": "image photo editor"},
+    {"id": "blender", "title": "Blender", "subtitle": "3D modeling, animation & rendering suite (Flathub)", "lane": "flatpak", "target": "org.blender.Blender", "category": "Apps", "keywords": "3d render mesh"},
+    {"id": "zen-browser", "title": "Zen Browser", "subtitle": "Privacy-focused workspace browser (Flathub)", "lane": "flatpak", "target": "app.zen_browser.zen", "category": "Apps", "keywords": "browser web"},
+    {"id": "localsend", "title": "LocalSend", "subtitle": "LAN AirDrop-style file sharing (Flathub)", "lane": "flatpak", "target": "org.localsend.localsend_app", "category": "Apps", "keywords": "share files lan"},
+    {"id": "kdenlive", "title": "Kdenlive", "subtitle": "Non-linear video editor (Flathub)", "lane": "flatpak", "target": "org.kde.kdenlive", "category": "Apps", "keywords": "video edit timeline"},
+    {"id": "libreoffice", "title": "LibreOffice", "subtitle": "Offline document, spreadsheet & slide suite (Flathub)", "lane": "flatpak", "target": "org.libreoffice.LibreOffice", "category": "Apps", "keywords": "office docs"},
+    # AI Packs (adk pack install)
+    {"id": "aither-research", "title": "Research Pack (Lyra)", "subtitle": "Evidence-grounded arXiv & deep-fetch AI pack", "lane": "pack", "target": "aither/research", "category": "AI Packs", "keywords": "lyra research arxiv"},
+    {"id": "aither-codegraph", "title": "CodeGraph Pack", "subtitle": "Call-graph-aware repository intelligence pack", "lane": "pack", "target": "aither/codegraph", "category": "AI Packs", "keywords": "code graph ast"},
+    {"id": "aither-voice", "title": "Voice & Audio Pack", "subtitle": "Chatterbox & STT voice workflow tools", "lane": "pack", "target": "aither/voice", "category": "AI Packs", "keywords": "tts stt voice"},
+    # Web Apps (awnix-appify)
+    {"id": "openaw-web", "title": "openAW.org", "subtitle": "Isolated Wayland desktop window for openAW.org", "lane": "webapp", "target": "https://www.openaw.org/", "category": "Web Apps", "keywords": "openaw collaboration"},
+    {"id": "linear-web", "title": "Linear", "subtitle": "Isolated Wayland desktop window for linear.app", "lane": "webapp", "target": "https://linear.app/", "category": "Web Apps", "keywords": "issues tasks project"},
+    # Podman Quadlets
+    {"id": "qdrant", "title": "Qdrant Vector DB", "subtitle": "Rootless Podman Quadlet service (:6333)", "lane": "quadlet", "target": "qdrant", "category": "Services", "keywords": "vector db quadlet podman"},
+    {"id": "redis", "title": "Redis Cache", "subtitle": "Rootless Podman Quadlet service (:6379)", "lane": "quadlet", "target": "redis", "category": "Services", "keywords": "cache kv quadlet podman"},
+    {"id": "postgres", "title": "PostgreSQL + pgvector", "subtitle": "Rootless Podman Quadlet service (:5432)", "lane": "quadlet", "target": "postgres", "category": "Services", "keywords": "sql pgvector database quadlet"},
+    {"id": "ollama", "title": "Ollama", "subtitle": "Rootless Podman Quadlet local model runner (:11434)", "lane": "quadlet", "target": "ollama", "category": "Services", "keywords": "llm gguf quadlet"},
+    {"id": "vllm", "title": "vLLM Server", "subtitle": "Rootless Podman Quadlet OpenAI endpoint (:8000)", "lane": "quadlet", "target": "vllm", "category": "Services", "keywords": "llm inference quadlet"},
+]
+
+CATALOG_BY_ID: Dict[str, Dict[str, str]] = {c["id"]: c for c in CATALOG}
+
+
+def local_bin_dir(home: Optional[Path] = None) -> Path:
+    d = (home or Path.home()) / ".local" / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def quadlet_dir(home: Optional[Path] = None) -> Path:
+    d = (home or Path.home()) / ".config" / "containers" / "systemd"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _norm_arch(machine: Optional[str] = None) -> str:
+    m = (machine or platform.machine() or "x86_64").lower()
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    if m in ("aarch64", "arm64"):
+        return "aarch64"
+    return m
+
+
+def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
+    """Deterministically resolve target name & non-root lane without executing commands."""
+    raw = (name or "").strip()
+    req_lane = (lane or "auto").strip().lower()
+    if req_lane not in VALID_LANES:
+        raise ValueError(f"Unsupported lane: {lane}")
+
+    key = raw.lower()
+    entry = CATALOG_BY_ID.get(key)
+
+    if req_lane == "auto":
+        if raw.startswith(("http://", "https://")):
+            return {"name": raw, "lane": "webapp", "target": raw, "title": raw}
+        if entry is not None:
+            return {
+                "name": entry["id"],
+                "lane": entry["lane"],
+                "target": entry["target"],
+                "title": entry["title"],
+            }
+        if key in GITHUB_RELEASE_SPECS:
+            return {"name": key, "lane": "ghbin", "target": key, "title": key}
+        if key in QUADLET_TEMPLATES:
+            return {"name": key, "lane": "quadlet", "target": key, "title": QUADLET_TEMPLATES[key]["title"]}
+        if "/" in raw or raw.startswith("community:"):
+            return {"name": raw, "lane": "pack", "target": raw, "title": raw}
+        if raw.count(".") >= 2 and " " not in raw:
+            return {"name": raw, "lane": "flatpak", "target": raw, "title": raw}
+        if key in ("node", "python", "rust", "go", "ruby", "gh", "jq", "rg", "ripgrep", "fzf", "bat", "eza"):
+            return {"name": key, "lane": "mise", "target": "ripgrep" if key == "rg" else key, "title": raw}
+        return {"name": raw, "lane": "uv", "target": raw, "title": raw}
+
+    target = entry["target"] if entry is not None and entry["lane"] == req_lane else raw
+    if req_lane == "ghbin" and key not in GITHUB_RELEASE_SPECS:
+        raise ValueError(f"No deterministic GitHub binary spec for {raw!r}")
+    if req_lane == "quadlet" and key not in QUADLET_TEMPLATES:
+        raise ValueError(f"No built-in Quadlet template for {raw!r}")
+    return {
+        "name": entry["id"] if entry is not None else raw,
+        "lane": req_lane,
+        "target": target,
+        "title": entry["title"] if entry is not None else raw,
+    }
+
+
+def search_catalog(query: str, *, lane: Optional[str] = None) -> List[Dict[str, str]]:
+    q = (query or "").strip().lower()
+    out: List[Tuple[int, Dict[str, str]]] = []
+    for item in CATALOG:
+        if lane and lane != "all" and item["lane"] != lane:
+            continue
+        if not q:
+            out.append((0, item))
+            continue
+        hay = f"{item['id']} {item['title']} {item['subtitle']} {item['keywords']} {item['category']} {item['lane']}".lower()
+        if item["id"].lower() == q or item["title"].lower() == q:
+            sc = 100
+        elif item["id"].lower().startswith(q) or item["title"].lower().startswith(q):
+            sc = 80
+        elif q in hay:
+            sc = 50
+        else:
+            continue
+        out.append((-sc, item))
+    if q:
+        out.sort(key=lambda t: (t[0], t[1]["title"].lower()))
+    return [t[1] for t in out]
+
+
+def _pick_release_asset(assets: Sequence[Dict[str, Any]], patterns: Sequence[str]) -> Optional[Dict[str, str]]:
+    for pat in patterns:
+        pl = pat.lower()
+        for a in assets:
+            nm = str(a.get("name") or "")
+            url = str(a.get("browser_download_url") or "")
+            if nm.lower().endswith(pl) and url:
+                return {"name": nm, "url": url}
+    return None
+
+
+def _extract_binary_from_archive(raw_bytes: bytes, asset_name: str, bin_name: str, dest_path: Path) -> Path:
+    low = asset_name.lower()
+    if low.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz")):
+        mode = "r:gz" if low.endswith((".tar.gz", ".tgz")) else ("r:bz2" if low.endswith((".tar.bz2", ".tbz")) else "r:xz")
+        with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode=mode) as tf:
+            cand: Optional[tarfile.TarInfo] = None
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                base = Path(m.name).name
+                if base == bin_name:
+                    cand = m
+                    break
+            if cand is None:
+                raise RuntimeError(f"Binary {bin_name!r} not found inside {asset_name}")
+            fobj = tf.extractfile(cand)
+            if fobj is None:
+                raise RuntimeError(f"Failed reading {cand.name} from {asset_name}")
+            data = fobj.read()
+    else:
+        data = raw_bytes
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{bin_name}.", dir=str(dest_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp_name, 0o755)
+        os.replace(tmp_name, dest_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dest_path
+
+
+def install_github_release_binary(
+    tool_id: str,
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    fetch_json: Optional[Callable[[str], Dict[str, Any]]] = None,
+    fetch_bytes: Optional[Callable[[str], bytes]] = None,
+) -> Dict[str, Any]:
+    """Install a deterministic user-space binary from GitHub Releases into ~/.local/bin/."""
+    spec = GITHUB_RELEASE_SPECS.get(tool_id.lower())
+    if spec is None:
+        raise ValueError(f"Unknown GitHub binary spec: {tool_id}")
+    arch = _norm_arch()
+    pats = spec["patterns"].get(arch)
+    if not pats:
+        raise RuntimeError(f"Unsupported architecture {arch} for {tool_id}")
+
+    bin_name = str(spec["bin"])
+    dest = local_bin_dir(home) / bin_name
+    api_url = f"https://api.github.com/repos/{spec['repo']}/releases/latest"
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "lane": "ghbin",
+            "tool": tool_id,
+            "repo": spec["repo"],
+            "dest": str(dest),
+            "api_url": api_url,
+            "message": f"[dry-run] Would fetch latest {spec['repo']} ({arch}) -> {dest}",
+        }
+
+    def _default_json(u: str) -> Dict[str, Any]:
+        req = urllib.request.Request(u, headers={"Accept": "application/vnd.github+json", "User-Agent": "awnix-install/1.0"})
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _default_bytes(u: str) -> bytes:
+        req = urllib.request.Request(u, headers={"User-Agent": "awnix-install/1.0"})
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            return resp.read()
+
+    rel = (fetch_json or _default_json)(api_url)
+    asset = _pick_release_asset(rel.get("assets") or [], pats)
+    if asset is None:
+        raise RuntimeError(f"No {arch} release asset found for {tool_id} in {spec['repo']}")
+    raw = (fetch_bytes or _default_bytes)(asset["url"])
+    _extract_binary_from_archive(raw, asset["name"], bin_name, dest)
+    return {
+        "ok": True,
+        "lane": "ghbin",
+        "tool": tool_id,
+        "version": str(rel.get("tag_name") or ""),
+        "dest": str(dest),
+        "message": f"Installed {bin_name} ({rel.get('tag_name', 'latest')}) -> {dest}",
+    }
+
+
+def _run_cmd(argv: Sequence[str], *, dry_run: bool = False, env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+    if dry_run:
+        return 0, f"[dry-run] {shlex.join(argv)}"
+    merged_env = dict(os.environ)
+    if env:
+        merged_env.update(env)
+    lb = str(local_bin_dir())
+    if lb not in merged_env.get("PATH", ""):
+        merged_env["PATH"] = f"{lb}:{merged_env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    proc = subprocess.run(
+        list(argv),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    return proc.returncode, out.strip()
+
+
+def install_item(
+    name: str,
+    *,
+    lane: str = "auto",
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    plan = resolve_install_plan(name, lane=lane)
+    resolved_lane = plan["lane"]
+    target = plan["target"]
+    cmds: List[List[str]] = []
+
+    if resolved_lane == "ghbin":
+        return install_github_release_binary(target, home=home, dry_run=dry_run)
+
+    if resolved_lane == "flatpak":
+        cmds.append(["flatpak", "remote-add", "--user", "--if-not-exists", "flathub", FLATHUB_REPO_URL])
+        cmds.append(["flatpak", "install", "--user", "-y", "flathub", target])
+
+    elif resolved_lane == "mise":
+        mise_bin = local_bin_dir(home) / "mise"
+        if not mise_bin.is_file() and not shutil.which("mise"):
+            res_mise = install_github_release_binary("mise", home=home, dry_run=dry_run)
+            if not res_mise.get("ok"):
+                return res_mise
+        mise_exe = str(mise_bin) if mise_bin.is_file() else (shutil.which("mise") or str(mise_bin))
+        cmds.append([mise_exe, "use", "-g", f"{target}@latest"])
+
+    elif resolved_lane == "uv":
+        cmds.append(["uv", "tool", "install", target])
+
+    elif resolved_lane == "brew":
+        cmds.append(["brew", "install", target])
+
+    elif resolved_lane == "pack":
+        adk_exe = str(local_bin_dir(home) / "adk") if (local_bin_dir(home) / "adk").is_file() else "adk"
+        cmds.append([adk_exe, "pack", "install", target])
+
+    elif resolved_lane == "webapp":
+        appify_exe = str(local_bin_dir(home) / "awnix-appify") if (local_bin_dir(home) / "awnix-appify").is_file() else "awnix-appify"
+        cmds.append([appify_exe, "install", target])
+
+    elif resolved_lane == "quadlet":
+        tpl = QUADLET_TEMPLATES.get(target.lower())
+        if tpl is None:
+            return {"ok": False, "lane": "quadlet", "error": f"Unknown Quadlet template: {target}"}
+        qdir = quadlet_dir(home)
+        cfile = qdir / f"{target.lower()}.container"
+        svc_name = f"{target.lower()}.service"
+        if not dry_run:
+            cfile.write_text(tpl["unit"], encoding="utf-8")
+            (home or Path.home()).joinpath(".local/share/awnix/quadlets", target.lower()).mkdir(parents=True, exist_ok=True)
+        cmds.append(["systemctl", "--user", "daemon-reload"])
+        cmds.append(["systemctl", "--user", "enable", "--now", svc_name])
+
+    logs: List[str] = []
+    for argv in cmds:
+        rc, out = _run_cmd(argv, dry_run=dry_run)
+        if out:
+            logs.append(out)
+        if rc != 0:
+            return {
+                "ok": False,
+                "lane": resolved_lane,
+                "target": target,
+                "commands": cmds,
+                "output": "\n".join(logs),
+            }
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "lane": resolved_lane,
+        "target": target,
+        "commands": cmds,
+        "output": "\n".join(logs) or f"Installed {target} via {resolved_lane}",
+    }
+
+
+def remove_item(
+    name: str,
+    *,
+    lane: str = "auto",
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    plan = resolve_install_plan(name, lane=lane)
+    resolved_lane = plan["lane"]
+    target = plan["target"]
+    cmds: List[List[str]] = []
+
+    if resolved_lane == "ghbin":
+        spec = GITHUB_RELEASE_SPECS[target.lower()]
+        dest = local_bin_dir(home) / spec["bin"]
+        if dry_run:
+            return {"ok": True, "dry_run": True, "lane": "ghbin", "target": target, "output": f"[dry-run] remove {dest}"}
+        if dest.exists():
+            dest.unlink()
+            return {"ok": True, "lane": "ghbin", "target": target, "output": f"Removed {dest}"}
+        return {"ok": False, "lane": "ghbin", "target": target, "output": f"Not installed at {dest}"}
+
+    if resolved_lane == "flatpak":
+        cmds.append(["flatpak", "uninstall", "--user", "-y", target])
+    elif resolved_lane == "mise":
+        mise_exe = str(local_bin_dir(home) / "mise") if (local_bin_dir(home) / "mise").is_file() else "mise"
+        cmds.append([mise_exe, "uninstall", target])
+    elif resolved_lane == "uv":
+        cmds.append(["uv", "tool", "uninstall", target])
+    elif resolved_lane == "brew":
+        cmds.append(["brew", "uninstall", target])
+    elif resolved_lane == "pack":
+        adk_exe = str(local_bin_dir(home) / "adk") if (local_bin_dir(home) / "adk").is_file() else "adk"
+        cmds.append([adk_exe, "pack", "remove", target])
+    elif resolved_lane == "webapp":
+        appify_exe = str(local_bin_dir(home) / "awnix-appify") if (local_bin_dir(home) / "awnix-appify").is_file() else "awnix-appify"
+        cmds.append([appify_exe, "remove", target])
+    elif resolved_lane == "quadlet":
+        cfile = quadlet_dir(home) / f"{target.lower()}.container"
+        svc_name = f"{target.lower()}.service"
+        cmds.append(["systemctl", "--user", "disable", "--now", svc_name])
+        if not dry_run and cfile.exists():
+            cfile.unlink()
+        cmds.append(["systemctl", "--user", "daemon-reload"])
+
+    logs: List[str] = []
+    for argv in cmds:
+        rc, out = _run_cmd(argv, dry_run=dry_run)
+        if out:
+            logs.append(out)
+        if rc != 0:
+            return {"ok": False, "lane": resolved_lane, "target": target, "commands": cmds, "output": "\n".join(logs)}
+    return {"ok": True, "dry_run": dry_run, "lane": resolved_lane, "target": target, "commands": cmds, "output": "\n".join(logs) or f"Removed {target}"}
+
+
+def list_installed(home: Optional[Path] = None) -> List[Dict[str, str]]:
+    """List user-space installed binaries, Flatpaks, Web Apps, AI packs, and Quadlets."""
+    h = home or Path.home()
+    found: List[Dict[str, str]] = []
+    lb = h / ".local" / "bin"
+    for tool_id, spec in GITHUB_RELEASE_SPECS.items():
+        p = lb / spec["bin"]
+        if p.is_file() or shutil.which(spec["bin"]):
+            found.append({"id": tool_id, "lane": "ghbin", "target": str(p if p.is_file() else shutil.which(spec["bin"]))})
+    qdir = h / ".config" / "containers" / "systemd"
+    if qdir.is_dir():
+        for cf in sorted(qdir.glob("*.container")):
+            found.append({"id": cf.stem, "lane": "quadlet", "target": str(cf)})
+    apps_dir = h / ".local" / "share" / "applications"
+    if apps_dir.is_dir():
+        for df in sorted(apps_dir.glob("awnix-webapp-*.desktop")):
+            found.append({"id": df.stem.replace("awnix-webapp-", ""), "lane": "webapp", "target": str(df)})
+    if shutil.which("flatpak"):
+        try:
+            out = subprocess.check_output(
+                ["flatpak", "list", "--user", "--app", "--columns=application,name"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            for ln in out.splitlines():
+                parts = ln.split("\t")
+                if parts and parts[0].strip():
+                    found.append({"id": parts[0].strip(), "lane": "flatpak", "target": parts[1].strip() if len(parts) > 1 else parts[0].strip()})
+        except Exception:
+            pass
+    return found
+
+
+def _run_gui() -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    try:
+        import gi  # type: ignore[import-not-found]
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"awnix-install: GTK4 unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.install", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        css = b"""
+        window.awnix-install-win { background-color: transparent; }
+        .obs-shell { background-color: #07080B; border: 1px solid #1E2433; border-radius: 12px; color: #F1F5F9; font-family: "Inter", sans-serif; }
+        .obs-head { background-color: #0C0E13; border-bottom: 1px solid #1E2433; border-top-left-radius: 12px; border-top-right-radius: 12px; padding: 10px 14px; }
+        .obs-title { font-family: "JetBrains Mono", monospace; font-size: 12px; font-weight: 700; letter-spacing: 1px; color: #00E5FF; }
+        .obs-entry { background-color: #0C0E13; border: 1px solid #1E2433; border-radius: 7px; padding: 6px 10px; color: #F1F5F9; caret-color: #00E5FF; }
+        .obs-pill { background-color: #141824; color: #94A3B8; border: 1px solid #1E2433; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; }
+        .obs-pill-active { background-color: rgba(0,229,255,0.12); color: #00E5FF; border: 1px solid rgba(0,229,255,0.4); border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }
+        .obs-btn { background-color: rgba(0,229,255,0.12); color: #00E5FF; border: 1px solid rgba(0,229,255,0.38); border-radius: 6px; padding: 4px 12px; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }
+        .obs-rm { background-color: #141824; color: #F87171; border: 1px solid #1E2433; border-radius: 6px; padding: 4px 10px; font-family: "JetBrains Mono", monospace; font-size: 11px; }
+        row.obs-row { padding: 8px 12px; margin: 2px 8px; border-radius: 8px; border: 1px solid transparent; }
+        row.obs-row:hover { background-color: #0C0E13; border-color: #1E2433; }
+        .obs-log { background-color: #0C0E13; border-top: 1px solid #1E2433; padding: 8px 14px; font-family: "JetBrains Mono", monospace; font-size: 11px; color: #CBD5E1; }
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            Gtk.StyleContext.add_provider_for_display(disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        win = Gtk.ApplicationWindow(application=gtk_app)
+        win.add_css_class("awnix-install-win")
+        win.set_title("Aither Unified Installer")
+        win.set_decorated(False)
+        win.set_default_size(820, 580)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-install")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        shell.add_css_class("obs-shell")
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        head.add_css_class("obs-head")
+        tlbl = Gtk.Label(label="AWNIX INSTALL · USER-SPACE NON-ROOT", xalign=0.0)
+        tlbl.add_css_class("obs-title")
+        tlbl.set_hexpand(True)
+        close_b = Gtk.Button(label="×")
+        close_b.add_css_class("obs-pill")
+        close_b.connect("clicked", lambda _b: win.close())
+        head.append(tlbl)
+        head.append(close_b)
+        shell.append(head)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.set_margin_start(12)
+        bar.set_margin_end(12)
+        bar.set_margin_top(10)
+        bar.set_margin_bottom(6)
+        search_e = Gtk.Entry()
+        search_e.add_css_class("obs-entry")
+        search_e.set_hexpand(True)
+        search_e.set_placeholder_text("Search catalog or enter package / URL / Flatpak ID / pack…")
+        custom_b = Gtk.Button(label="Install Query")
+        custom_b.add_css_class("obs-btn")
+        bar.append(search_e)
+        bar.append(custom_b)
+        shell.append(bar)
+
+        lanes_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lanes_row.set_margin_start(12)
+        lanes_row.set_margin_end(12)
+        lanes_row.set_margin_bottom(8)
+        active_lane = ["all"]
+        lane_btns: Dict[str, Gtk.Button] = {}
+        for lid, lbl_t in (("all", "All"), ("ghbin", "Fast Bin"), ("mise", "mise"), ("uv", "uv"), ("flatpak", "Flatpak"), ("pack", "AI Packs"), ("webapp", "Web Apps"), ("quadlet", "Quadlets")):
+            b = Gtk.Button(label=lbl_t)
+            b.add_css_class("obs-pill-active" if lid == "all" else "obs-pill")
+            lane_btns[lid] = b
+            lanes_row.append(b)
+        shell.append(lanes_row)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_vexpand(True)
+        lb = Gtk.ListBox()
+        lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw.set_child(lb)
+        shell.append(sw)
+
+        log_lbl = Gtk.Label(label="User-space lanes survive bootc upgrades · ~/.local/bin, Flatpak --user, mise, uv, adk pack, Quadlets", xalign=0.0)
+        log_lbl.add_css_class("obs-log")
+        log_lbl.set_wrap(True)
+        shell.append(log_lbl)
+
+        def _is_present(item: Dict[str, str], installed_ids: set[str]) -> bool:
+            iid = item["id"].lower()
+            tgt = item["target"].lower()
+            if iid in installed_ids or tgt in installed_ids:
+                return True
+            if item["lane"] in ("ghbin", "mise", "uv") and (shutil.which(iid) or (local_bin_dir() / iid).is_file()):
+                return True
+            return False
+
+        def _run_action(fn: Callable[[], Dict[str, Any]], label: str) -> None:
+            log_lbl.set_text(f"● Running: {label}…")
+
+            def _worker() -> None:
+                try:
+                    res = fn()
+                    msg = f"{'✓' if res.get('ok') else '!'} {res.get('message') or res.get('output') or res}"
+                except Exception as exc:
+                    msg = f"! Error: {exc}"
+                GLib.idle_add(lambda: (log_lbl.set_text(msg[:260]), populate(), False)[2])
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def populate() -> None:
+            while True:
+                ch = lb.get_first_child()
+                if ch is None:
+                    break
+                lb.remove(ch)
+            for lid, b in lane_btns.items():
+                b.remove_css_class("obs-pill-active")
+                b.remove_css_class("obs-pill")
+                b.add_css_class("obs-pill-active" if lid == active_lane[0] else "obs-pill")
+            inst_set = {x["id"].lower() for x in list_installed()}
+            items = search_catalog(search_e.get_text(), lane=active_lane[0])
+            for it in items:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("obs-row")
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                vb.set_hexpand(True)
+                present = _is_present(it, inst_set)
+                tl = Gtk.Label(label=f"{it['title']}  [{it['lane']}]" + ("  · INSTALLED" if present else ""), xalign=0.0)
+                sl = Gtk.Label(label=f"{it['subtitle']} ({it['target']})", xalign=0.0)
+                sl.set_opacity(0.75)
+                vb.append(tl)
+                vb.append(sl)
+                hb.append(vb)
+                ib = Gtk.Button(label="Reinstall" if present else "Install")
+                ib.add_css_class("obs-btn")
+                ib.connect("clicked", lambda _b, item=it: _run_action(lambda: install_item(item["id"], lane=item["lane"]), item["title"]))
+                hb.append(ib)
+                if present:
+                    rb = Gtk.Button(label="Remove")
+                    rb.add_css_class("obs-rm")
+                    rb.connect("clicked", lambda _b, item=it: _run_action(lambda: remove_item(item["id"], lane=item["lane"]), f"remove {item['title']}"))
+                    hb.append(rb)
+                r.set_child(hb)
+                lb.append(r)
+
+        for lid, b in lane_btns.items():
+            b.connect("clicked", lambda _b, l=lid: (active_lane.__setitem__(0, l), populate()))
+        search_e.connect("changed", lambda _e: populate())
+        custom_b.connect("clicked", lambda _b: _run_action(lambda: install_item(search_e.get_text().strip()), search_e.get_text().strip()) if search_e.get_text().strip() else None)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _k, _s: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        populate()
+        win.set_child(shell)
+        win.present()
+        search_e.grab_focus()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+def self_test() -> int:
+    assert resolve_install_plan("btop") == {"name": "btop", "lane": "ghbin", "target": "btop", "title": "btop++"}
+    assert resolve_install_plan("node") == {"name": "node", "lane": "mise", "target": "node", "title": "Node.js"}
+    assert resolve_install_plan("obsidian") == {"name": "obsidian", "lane": "flatpak", "target": "md.obsidian.Obsidian", "title": "Obsidian"}
+    assert resolve_install_plan("aither/research") == {"name": "aither/research", "lane": "pack", "target": "aither/research", "title": "aither/research"}
+    assert resolve_install_plan("https://example.com") == {"name": "https://example.com", "lane": "webapp", "target": "https://example.com", "title": "https://example.com"}
+    assert resolve_install_plan("qdrant") == {"name": "qdrant", "lane": "quadlet", "target": "qdrant", "title": "Qdrant Vector DB"}
+    assert resolve_install_plan("ruff") == {"name": "ruff", "lane": "uv", "target": "ruff", "title": "Ruff"}
+
+    with tempfile.TemporaryDirectory(prefix="awnix-install-test-") as td:
+        home = Path(td)
+        res = install_item("qdrant", home=home, dry_run=True)
+        assert res["ok"] is True and res["lane"] == "quadlet"
+        res_real_q = install_item("qdrant", home=home, dry_run=False)
+        # systemctl --user may not run in headless container, so check unit file written cleanly
+        cfile = home / ".config/containers/systemd/qdrant.container"
+        assert cfile.is_file() and "qdrant/qdrant" in cfile.read_text(encoding="utf-8")
+
+        # Test deterministic GitHub binary archive extraction with fake tar.gz
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            payload = b"#!/bin/sh\necho lazygit 0.0.1\n"
+            ti = tarfile.TarInfo("lazygit")
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        fake_rel = {
+            "tag_name": "v0.99.0",
+            "assets": [
+                {"name": "lazygit_0.99.0_Linux_x86_64.tar.gz", "browser_download_url": "https://example.invalid/lg.tar.gz"},
+                {"name": "lazygit_0.99.0_Linux_arm64.tar.gz", "browser_download_url": "https://example.invalid/lg-arm.tar.gz"},
+            ],
+        }
+        gh_res = install_github_release_binary(
+            "lazygit",
+            home=home,
+            fetch_json=lambda _u: fake_rel,
+            fetch_bytes=lambda _u: buf.getvalue(),
+        )
+        assert gh_res["ok"] is True
+        lg = home / ".local/bin/lazygit"
+        assert lg.is_file() and os.access(lg, os.X_OK)
+
+    print("awnix-install self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-install")
+    ap.add_argument("--gui", action="store_true", help="open Obsidian GTK4 installer UI")
+    ap.add_argument("--lane", default="auto", choices=VALID_LANES, help="force installation lane")
+    ap.add_argument("--dry-run", action="store_true", help="resolve plan and print commands without mutating system")
+    ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("args", nargs="*", help="[search|list|remove] <target>")
+    ns = ap.parse_args(argv)
+
+    if ns.self_test:
+        return self_test()
+    if ns.gui or not ns.args:
+        if not ns.args and not ns.gui:
+            return _run_gui()
+        return _run_gui()
+
+    cmd = ns.args[0]
+    if cmd == "search":
+        q = " ".join(ns.args[1:])
+        rows = search_catalog(q, lane=None if ns.lane == "auto" else ns.lane)
+        if ns.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{r['id']}\t[{r['lane']}]\t{r['title']}\t{r['subtitle']}")
+        return 0
+    if cmd == "list":
+        rows = list_installed()
+        if ns.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{r['id']}\t[{r['lane']}]\t{r['target']}")
+        return 0
+    if cmd == "remove":
+        if len(ns.args) < 2:
+            print("Usage: awnix-install remove <name>", file=sys.stderr)
+            return 2
+        res = remove_item(ns.args[1], lane=ns.lane, dry_run=ns.dry_run)
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(res.get("output") or res)
+        return 0 if res.get("ok") else 1
+
+    res = install_item(cmd, lane=ns.lane, dry_run=ns.dry_run)
+    if ns.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(res.get("output") or res.get("message") or res)
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

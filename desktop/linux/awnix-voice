@@ -924,7 +924,7 @@ run_os_action() {
         *"open terminal"*|*"launch terminal"*)
             hypr_exec "foot" && echo "Opened terminal." && return 0 ;;
         *"open files"*|*"file manager"*)
-            hypr_exec "/home/wzns/.local/bin/awnix-strata-files" && echo "Opened AitherStrata Files." && return 0 ;;
+            hypr_exec "$HOME/.local/bin/awnix-strata-files" && echo "Opened AitherStrata Files." && return 0 ;;
         *"open agent"*|*"open awsh"*|*"launch awsh"*)
             hypr_exec "foot --app-id=awnix-awsh --title=awsh -e awsh" && echo "Opened Aither shell." && return 0 ;;
         *"show apps"*|*"open launcher"*|*"app menu"*|*"open menu"*|*"open apps"*)
@@ -962,7 +962,8 @@ run_os_action() {
         *"what's open"*|*"whats open"*|*"list windows"*|*"show windows"*|*"open windows"*)
             describe_open_windows && return 0 ;;
         *"next theme"*|*"change theme"*|*"switch theme"*)
-            awnix-theme next >/dev/null 2>&1 && echo "Switched desktop theme." && return 0 ;;
+            theme_bin=$(command -v awnix-theme 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-theme")
+            "$theme_bin" next >/dev/null 2>&1 && echo "Switched desktop theme." && return 0 ;;
         *"mute audio"*|*"toggle mute"*|*"mute volume"*|"mute")
             wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle >/dev/null 2>&1 && echo "Toggled mute." && return 0 ;;
         *"volume up"*|*"louder"*)
@@ -987,6 +988,20 @@ run_os_action() {
             hypr_exec "awnix-stage toggle" && echo "Toggling Stage Manager." && return 0 ;;
         *"open clipboard"*|*"show clipboard"*|*"show screenshots"*|*"my screenshots"*)
             hypr_exec "awnix-palette --clipboard" && echo "Opening Clipboard and Screenshots." && return 0 ;;
+        *"install web app"*|*"install a web app"*|*"web app installer"*|*"open appify"*)
+            appify_bin=$(command -v awnix-appify 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-appify")
+            appify_url=$(printf '%s' "$1" | sed -nE 's/.*(https?:\/\/[^[:space:]]+|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/[^[:space:]]*)?).*/\1/p' | head -n 1)
+            if [ -n "$appify_url" ]; then
+                "$appify_bin" install "$appify_url" --launch >/dev/null 2>&1 && echo "Installed web app $appify_url." && return 0
+            fi
+            hypr_exec "$appify_bin --gui" && echo "Opened Web App Installer." && return 0 ;;
+        "appify "*|*" appify "*|"appify"|*"pop out tab"*|*"pop out this tab"*)
+            appify_bin=$(command -v awnix-appify 2>/dev/null || printf '%s' "$HOME/.local/bin/awnix-appify")
+            appify_url=$(printf '%s' "$1" | sed -nE 's/.*(https?:\/\/[^[:space:]]+|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/[^[:space:]]*)?).*/\1/p' | head -n 1)
+            if [ -n "$appify_url" ]; then
+                "$appify_bin" install "$appify_url" --launch >/dev/null 2>&1 && echo "Installed web app $appify_url." && return 0
+            fi
+            hypr_exec "$appify_bin" && echo "Popped out active tab as web app." && return 0 ;;
         "draw "*|"generate an image of "*|"generate image of "*|"create a picture of "*)
             img_prompt=$(printf '%s' "$1" | sed -E 's/^(draw|generate an image of|generate image of|create a picture of)[[:space:]]+//I')
             mkdir -p "$HOME/Pictures"

@@ -1,0 +1,1146 @@
+#!/usr/bin/env python3
+"""awnix-keyhud — Unified Live Keybind HUD for AitherOS / awnix (Super+K & Super+/).
+
+Reads live active bindings from `hyprctl binds -j`, merges descriptions from
+`/usr/share/awnix/desktop/bindings.toml` and `~/.config/hypr/awnix-user.conf`
++ `~/.config/hypr/conf.d/*.conf`, deduplicates overridden vendor binds,
+organizes into 6 Obsidian logical planes, and supports instant fuzzy filtering
+plus direct execution on Enter.
+
+CLI:
+  awnix-keyhud [--list] [--json] [--plane P] [--exec-index N] [--self-test]
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    try:
+        import tomli as tomllib  # type: ignore
+    except ImportError:
+        tomllib = None  # type: ignore
+
+
+PLANES: Tuple[str, ...] = (
+    "Window & Workspaces",
+    "Apps & Launchers",
+    "AI & Voice",
+    "System & Power",
+    "Capture & Snapshot",
+    "Radial & Stratagem",
+)
+
+# Hyprland modmask bitfield values (xkbcommon / Hyprland KeybindManager)
+MOD_BITS: Tuple[Tuple[int, str], ...] = (
+    (64, "SUPER"),
+    (1, "SHIFT"),
+    (4, "CTRL"),
+    (8, "ALT"),
+)
+
+KEY_DISPLAY_ALIASES: Dict[str, str] = {
+    "slash": "/",
+    "backslash": "\\",
+    "semicolon": ";",
+    "comma": ",",
+    "period": ".",
+    "equal": "=",
+    "minus": "-",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "return": "Enter",
+    "escape": "Esc",
+    "space": "Space",
+    "backspace": "Bksp",
+    "caps_lock": "Caps",
+    "page_up": "PgUp",
+    "page_down": "PgDn",
+    "print": "Print",
+    "mouse:272": "LMB",
+    "mouse:273": "RMB",
+    "mouse_down": "ScrollDown",
+    "mouse_up": "ScrollUp",
+    "xf86audiomicmute": "MicMute",
+    "xf86audiomute": "Mute",
+    "xf86audioraisevolume": "VolUp",
+    "xf86audiolowervolume": "VolDown",
+    "xf86monbrightnessup": "BrightUp",
+    "xf86monbrightnessdown": "BrightDown",
+    "xf86poweroff": "PowerBtn",
+}
+
+KEY_NORM_ALIASES: Dict[str, str] = {
+    "/": "slash",
+    "\\": "backslash",
+    ";": "semicolon",
+    ",": "comma",
+    ".": "period",
+    "=": "equal",
+    "-": "minus",
+    "[": "bracketleft",
+    "]": "bracketright",
+    "enter": "return",
+    "esc": "escape",
+}
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in sorted(Path(rt).glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = cand.name
+                break
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hd = Path(rt) / "hypr"
+        if hd.is_dir():
+            for cand in sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+    lb = str(Path.home() / ".local/bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def decode_modmask(modmask: int) -> List[str]:
+    """Decode Hyprland bitfield modmask into canonical modifier tokens."""
+    try:
+        mask = int(modmask)
+    except (TypeError, ValueError):
+        return []
+    return [name for bit, name in MOD_BITS if (mask & bit) == bit]
+
+
+def normalize_mods(mods_raw: Any) -> Tuple[str, ...]:
+    """Normalize modifier specs ('SUPER SHIFT', ['Mod4', 'Shift'], int bitmask) to canonical tuple."""
+    if isinstance(mods_raw, int):
+        return tuple(decode_modmask(mods_raw))
+    if isinstance(mods_raw, (list, tuple)):
+        tokens = [str(x).strip().upper() for x in mods_raw if str(x).strip()]
+    else:
+        tokens = [t.strip().upper() for t in re.split(r"[\s+,_]+", str(mods_raw or "")) if t.strip()]
+    alias = {
+        "MOD4": "SUPER",
+        "MAINMOD": "SUPER",
+        "$MAINMOD": "SUPER",
+        "WIN": "SUPER",
+        "CONTROL": "CTRL",
+        "MOD1": "ALT",
+    }
+    normed = set()
+    for tok in tokens:
+        t = alias.get(tok, tok)
+        if t in ("SUPER", "SHIFT", "CTRL", "ALT"):
+            normed.add(t)
+    order = ("SUPER", "SHIFT", "CTRL", "ALT")
+    return tuple(m for m in order if m in normed)
+
+
+def normalize_key(key: str) -> str:
+    k = str(key or "").strip().lower()
+    return KEY_NORM_ALIASES.get(k, k)
+
+
+def format_combo(mods: Sequence[str], key: str) -> str:
+    k_low = str(key or "").strip().lower()
+    disp_key = KEY_DISPLAY_ALIASES.get(k_low)
+    if disp_key is None:
+        raw = str(key or "").strip()
+        disp_key = raw.upper() if len(raw) == 1 and raw.isalpha() else raw
+    parts = list(mods) + ([disp_key] if disp_key else [])
+    return " + ".join(parts) if parts else "(unbound)"
+
+
+def _strip_inline_comment(line: str) -> Tuple[str, str]:
+    """Split Hyprland config line into (code, comment) ignoring '#' inside quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and (in_single or in_double):
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx].strip(), line[idx + 1 :].strip()
+    return line.strip(), ""
+
+
+def _is_boilerplate_comment(comment: str) -> bool:
+    c = comment.strip()
+    if not c:
+        return True
+    upper = c.upper()
+    if upper.startswith(("BEGIN ", "END ", "OVERRIDE ", "MANAGED BY ")):
+        return True
+    if set(c) <= {"-", "=", "#", " "}:
+        return True
+    return False
+
+
+def parse_hypr_conf_files(paths: Optional[Sequence[Path]] = None) -> List[Dict[str, Any]]:
+    """Parse bind* lines and inline/preceding # comments from Hyprland conf files."""
+    if paths is None:
+        hypr_dir = Path.home() / ".config/hypr"
+        resolved: List[Path] = []
+        user_conf = hypr_dir / "awnix-user.conf"
+        if user_conf.is_file():
+            resolved.append(user_conf)
+        conf_d = hypr_dir / "conf.d"
+        if conf_d.is_dir():
+            resolved.extend(sorted(conf_d.glob("*.conf")))
+        paths = resolved
+
+    entries: List[Dict[str, Any]] = []
+    bind_re = re.compile(r"^bind[elmrno]*\s*=\s*(.+)$", re.IGNORECASE)
+    submap_re = re.compile(r"^submap\s*=\s*(.+)$", re.IGNORECASE)
+
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        pending_comment = ""
+        current_submap = ""
+        for raw_ln in lines:
+            stripped = raw_ln.strip()
+            if not stripped:
+                pending_comment = ""
+                continue
+            if stripped.startswith("#"):
+                cmt = stripped.lstrip("#").strip()
+                pending_comment = "" if _is_boilerplate_comment(cmt) else cmt
+                continue
+            code, inline_cmt = _strip_inline_comment(stripped)
+            if not code:
+                continue
+            sm = submap_re.match(code)
+            if sm:
+                val = sm.group(1).strip()
+                current_submap = "" if val.lower() == "reset" else val
+                pending_comment = ""
+                continue
+            bm = bind_re.match(code)
+            if not bm:
+                pending_comment = ""
+                continue
+            rhs = bm.group(1)
+            parts = [seg.strip() for seg in rhs.split(",", 3)]
+            if len(parts) < 3:
+                pending_comment = ""
+                continue
+            mods_str = parts[0]
+            key_str = parts[1]
+            dispatcher = parts[2]
+            arg = parts[3] if len(parts) > 3 else ""
+            desc = inline_cmt if not _is_boilerplate_comment(inline_cmt) else pending_comment
+            pending_comment = ""
+            entries.append({
+                "mods": normalize_mods(mods_str),
+                "key": normalize_key(key_str),
+                "dispatcher": dispatcher.strip(),
+                "arg": arg.strip(),
+                "submap": current_submap,
+                "desc": desc,
+                "source": str(p),
+            })
+    return entries
+
+
+def _minimal_toml_parse(text: str) -> Dict[str, Any]:
+    """Fallback TOML parser for [[bind]] / [[binds]] / [[bindings]] tables on Python <3.11 without tomli."""
+    data: Dict[str, Any] = {}
+    current_list_key: Optional[str] = None
+    current_item: Optional[Dict[str, Any]] = None
+
+    def _parse_val(val: str) -> Any:
+        v = val.strip()
+        if v.lower() == "true":
+            return True
+        if v.lower() == "false":
+            return False
+        if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+            return v[1:-1]
+        if v.startswith("[") and v.endswith("]"):
+            inner = v[1:-1].strip()
+            if not inner:
+                return []
+            return [_parse_val(x) for x in inner.split(",") if x.strip()]
+        try:
+            return int(v)
+        except ValueError:
+            return v
+
+    for raw in text.splitlines():
+        code, _ = _strip_inline_comment(raw)
+        if not code:
+            continue
+        if code.startswith("[[") and code.endswith("]]"):
+            key = code[2:-2].strip()
+            lst = data.setdefault(key, [])
+            if isinstance(lst, list):
+                current_item = {}
+                lst.append(current_item)
+                current_list_key = key
+            continue
+        if code.startswith("[") and code.endswith("]"):
+            current_list_key = None
+            sec = code[1:-1].strip()
+            current_item = data.setdefault(sec, {})
+            continue
+        if "=" in code and current_item is not None:
+            k, _, v = code.partition("=")
+            current_item[k.strip()] = _parse_val(v)
+    return data
+
+
+def parse_bindings_toml(path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Load binding descriptions from bindings.toml (or /usr/share/awnix/desktop/bindings.toml)."""
+    cand = path
+    if cand is None:
+        for p in (
+            Path("/usr/share/awnix/desktop/bindings.toml"),
+            Path(__file__).resolve().parent / "bindings.toml",
+        ):
+            if p.is_file():
+                cand = p
+                break
+    if cand is None or not cand.is_file():
+        return []
+    try:
+        raw_text = cand.read_text(encoding="utf-8", errors="replace")
+        if tomllib is not None:
+            data = tomllib.loads(raw_text)
+        else:
+            data = _minimal_toml_parse(raw_text)
+    except Exception:
+        return []
+
+    raw_entries: List[Dict[str, Any]] = []
+    for key in ("bind", "binds", "bindings", "entry", "entries"):
+        val = data.get(key)
+        if isinstance(val, list):
+            raw_entries.extend(x for x in val if isinstance(x, dict))
+        elif isinstance(val, dict):
+            for sub_k, sub_v in val.items():
+                if isinstance(sub_v, dict):
+                    item = dict(sub_v)
+                    item.setdefault("id", sub_k)
+                    raw_entries.append(item)
+
+    out: List[Dict[str, Any]] = []
+    for e in raw_entries:
+        keys_val = e.get("keys")
+        mods: Tuple[str, ...] = ()
+        key_name = ""
+        if isinstance(keys_val, list) and keys_val:
+            mods = normalize_mods(keys_val[:-1])
+            key_name = normalize_key(str(keys_val[-1]))
+        elif isinstance(keys_val, str) and keys_val.strip():
+            toks = [t.strip() for t in re.split(r"[,+]", keys_val) if t.strip()]
+            if toks:
+                mods = normalize_mods(toks[:-1])
+                key_name = normalize_key(toks[-1])
+        else:
+            mods = normalize_mods(e.get("mods") or e.get("mod") or "")
+            key_name = normalize_key(str(e.get("key") or ""))
+
+        out.append({
+            "id": str(e.get("id") or ""),
+            "mods": mods,
+            "key": key_name,
+            "desc": str(e.get("desc") or e.get("description") or "").strip(),
+            "group": str(e.get("group") or e.get("plane") or "").strip(),
+            "dispatch": str(e.get("dispatch") or e.get("dispatcher") or "").strip(),
+            "cmd": str(e.get("cmd") or e.get("arg") or "").strip(),
+        })
+    return out
+
+
+def smart_human_fallback(dispatcher: str, arg: str) -> str:
+    """Produce a readable fallback description from Hyprland dispatcher + arg."""
+    d = (dispatcher or "").strip().lower()
+    a = (arg or "").strip()
+
+    if d == "exec":
+        cleaned = re.sub(r"^\s*\[[^\]]+\]\s*", "", a).strip()
+        low = cleaned.lower()
+        # Strip sh -c wrapper if trivial
+        if "awnix-control-center" in low:
+            m = re.search(r"--tab\s+([a-zA-Z0-9_-]+)", cleaned)
+            return f"Open Control Center ({m.group(1)})" if m else "Toggle Quick Control Center"
+        if "awnix-theme-studio" in low:
+            return "Open Theme & Wallpaper Studio"
+        if "awnix-keyhud" in low:
+            return "Open Live Keybind HUD"
+        if "awnix-appify" in low:
+            return "Pop Out Tab / Web App Installer"
+        if "awnix-capture" in low or "awnix-screenshot" in low:
+            parts = low.split()
+            mode = parts[-1] if parts else "bar"
+            return f"Capture HUD ({mode})"
+        if "awnix-record" in low:
+            return "Toggle Screen Recording"
+        if "awnix-manual" in low:
+            return "Open Living Manual"
+        if "awnix-doctor" in low:
+            return "Run Self-Healing Doctor"
+        if "awnix-install" in low:
+            return "Open Unified App Installer"
+        if "awnix-palette" in low:
+            if "--clipboard" in low:
+                return "Open Clipboard & Screenshot History"
+            if "--notes" in low:
+                return "Open Quick Notes Scratchpad"
+            if "--voice" in low:
+                return "Open Voice Studio"
+            if "--rolodex" in low:
+                return "Open Rolodex App Deck"
+            return "Open Universal Launcher"
+        if "awnix-radial" in low:
+            return "Toggle Radial Command Ring"
+        if "awnix-stratagem" in low:
+            return "Open Stratagem Caller"
+        if "awnix-voice" in low:
+            return "Toggle Voice Assistant"
+        if "awnix-dictate" in low:
+            return "Toggle Live Dictation"
+        if "awnix-read-aloud" in low:
+            return "Toggle Read Aloud"
+        if "awnix-power" in low:
+            mode = cleaned.split()[-1] if cleaned.split() else "menu"
+            return f"Power ({mode})"
+        if "awnix-magnify" in low:
+            mode = cleaned.split()[-1] if cleaned.split() else "toggle"
+            return f"Screen Magnifier ({mode})"
+        if "awnix-mmo-hotbar" in low:
+            tail = " ".join(cleaned.split()[1:])
+            return f"MMO Hotbar ({tail or 'action'})"
+        if "awnix-stage" in low:
+            return "Window Stage Snap / Overview"
+        if "awnix-win-zorder" in low:
+            return f"Window Z-Order ({cleaned.split()[-1]})"
+        if "awnix-desktop-scrubber" in low:
+            return "Toggle Mini Desktop Scrubber"
+        if "awnix-layout-mode" in low:
+            return f"Layout Mode ({cleaned.split()[-1]})"
+        if "aither-desktop" in low:
+            if "toggle-layout" in low:
+                return "Toggle Zen / Command Mode"
+            return "Aither Desktop Action"
+        if "awnix-strata-files" in low:
+            return "Open AitherStrata Files"
+        if "awnix-open-app" in low:
+            target = cleaned.split()[-1]
+            return f"Open App ({target[:42]})"
+        if "awnix-console-app" in low:
+            return "Open Aither Console"
+        if "awnix-mission-control" in low:
+            return "Open Aither Command Center"
+        if "awnix-agent-do" in low:
+            return "Context-Aware Agent Do"
+        if "awnix-shell-mode" in low:
+            return f"Shell Mode ({cleaned.split()[-1]})"
+        if "wpctl" in low and "mute" in low:
+            return "Toggle Microphone / Audio Mute"
+        if "wpctl" in low and "volume" in low:
+            return "Adjust Audio Volume"
+        if "foot" in low and "awsh" in low:
+            return "Open AWSH Agent Shell"
+        if "foot" in low:
+            return "Open Terminal (foot)"
+        # Generic fallback: basename of executable + short args
+        try:
+            toks = shlex.split(cleaned)
+        except ValueError:
+            toks = cleaned.split()
+        if toks:
+            exe = Path(toks[0]).name
+            rest = " ".join(toks[1:])[:36]
+            return f"{exe} {rest}".strip()
+        return "Run Command"
+
+    dispatch_labels = {
+        "workspace": f"Switch to Workspace {a}".strip(),
+        "movetoworkspace": f"Move Window to Workspace {a}".strip(),
+        "movetoworkspacesilent": f"Move Window Silently to {a}".strip(),
+        "togglespecialworkspace": f"Toggle Special Workspace {a}".strip(),
+        "movefocus": f"Focus Direction ({a})".strip(),
+        "movewindow": f"Move Window ({a})".strip(),
+        "resizeactive": f"Resize Active Window ({a})".strip(),
+        "fullscreen": "Toggle Fullscreen",
+        "togglefloating": "Toggle Floating Window",
+        "togglesplit": "Toggle Split Orientation",
+        "settiled": "Tile Active Window",
+        "killactive": "Close Active Window",
+        "cyclenext": "Cycle Next Window",
+        "submap": f"Enter Mode ({a})" if a and a != "reset" else "Exit Key Mode",
+    }
+    if d in dispatch_labels:
+        return dispatch_labels[d]
+    return f"{dispatcher} {a}".strip() or "Action"
+
+
+def classify_plane(dispatcher: str, arg: str, desc: str = "", submap: str = "") -> str:
+    """Classify a binding into one of the 6 Obsidian logical planes."""
+    hay = f"{dispatcher} {arg} {desc} {submap}".lower()
+    d = (dispatcher or "").strip().lower()
+
+    if any(tok in hay for tok in ("awnix-radial", "awnix-stratagem", "stratagem", "radial")) or d == "submap" or submap in ("vim_normal", "vim_resize"):
+        # Note: vim_normal movement inside submap is still radial/modal or window; check specific submap dispatchers
+        if any(tok in hay for tok in ("radial", "stratagem")) or d == "submap":
+            return "Radial & Stratagem"
+
+    if any(tok in hay for tok in (
+        "awnix-capture", "awnix-screenshot", "awnix-record", "wf-recorder",
+        "wl-screenrec", "swappy", "satty", "hyprpicker", "ocr", "screenshot",
+        "vision", "color picker",
+    )):
+        return "Capture & Snapshot"
+
+    if any(tok in hay for tok in (
+        "awnix-voice", "awnix-dictate", "awnix-read-aloud", "awnix-fairy",
+        "awnix-mission-control", "awnix-console-app", "awnix-agent-do",
+        "awnix-draw-type", "awnix-glyph-cast", "awnix-shell-mode copilot",
+        "awsh", "/brain", "/decisions", "/chat", "aitherchat",
+        "aither command", "voice", "dictat",
+    )):
+        return "AI & Voice"
+
+    if any(tok in hay for tok in (
+        "awnix-control-center", "awnix-theme", "awnix-power", "awnix-snapshot",
+        "awnix-manual", "awnix-doctor", "awnix-keyhud", "keybind", "awnix-magnify", "awnix-lock",
+        "wpctl", "brightnessctl", "xf86", "aither-desktop", "toggle-layout",
+        "zen", "portal", "power", "hibernate", "theme", "night light",
+    )):
+        return "System & Power"
+
+    if any(tok in hay for tok in (
+        "awnix-palette", "awnix-appify", "awnix-open-app", "awnix-open-browser",
+        "awnix-install", "awnix-strata-files", "awnix-mmo-hotbar", "awnix-aitherone",
+        "awnix-browser", "awnix-gobbonet", "awnix-kids-draw", "awnix-media-director",
+        "foot", "chromium", "launcher", "rolodex", "clipboard", "web app",
+    )):
+        return "Apps & Launchers"
+
+    if d in (
+        "workspace", "movetoworkspace", "movetoworkspacesilent",
+        "togglespecialworkspace", "movefocus", "movewindow", "resizeactive",
+        "fullscreen", "togglefloating", "togglesplit", "settiled",
+        "killactive", "cyclenext", "moveintogroup", "changegroupactive",
+        "focusmonitor", "swapwindow", "pseudo", "pin",
+    ) or any(tok in hay for tok in ("awnix-stage", "awnix-win-zorder", "awnix-desktop-scrubber", "awnix-layout-mode", "awnix-window-fx")):
+        return "Window & Workspaces"
+
+    return "Apps & Launchers" if d == "exec" else "Window & Workspaces"
+
+
+def _match_toml_desc(
+    mods: Tuple[str, ...],
+    key: str,
+    dispatcher: str,
+    arg: str,
+    toml_entries: Sequence[Dict[str, Any]],
+) -> str:
+    for e in toml_entries:
+        if e.get("key") == key and tuple(e.get("mods") or ()) == mods and e.get("desc"):
+            return str(e["desc"])
+    arg_l = (arg or "").strip().lower()
+    for e in toml_entries:
+        cmd_l = str(e.get("cmd") or "").strip().lower()
+        if cmd_l and arg_l and (cmd_l == arg_l or cmd_l in arg_l) and e.get("desc"):
+            return str(e["desc"])
+    return ""
+
+
+def resolve_bindings(
+    live_binds: Sequence[Dict[str, Any]],
+    toml_entries: Sequence[Dict[str, Any]] = (),
+    conf_entries: Sequence[Dict[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """Merge live hyprctl binds with TOML + conf comments and deduplicate overridden vendor binds."""
+    conf_by_combo: Dict[Tuple[Tuple[str, ...], str, str], Dict[str, Any]] = {}
+    for c in conf_entries:
+        combo_key = (tuple(c.get("mods") or ()), str(c.get("key") or ""), str(c.get("submap") or ""))
+        conf_by_combo[combo_key] = c
+
+    # Deduplicate overridden binds preferring the latest active bind in hyprctl binds -j
+    deduped: Dict[Tuple[Tuple[str, ...], str, str, str], Dict[str, Any]] = {}
+    order_keys: List[Tuple[Tuple[str, ...], str, str, str]] = []
+
+    for b in live_binds:
+        if not isinstance(b, dict):
+            continue
+        dispatcher = str(b.get("dispatcher") or "").strip()
+        arg = str(b.get("arg") or "").strip()
+        submap = str(b.get("submap") or "").strip()
+        # Skip internal modifier state trackers (bindn on Super_L/R/Shift_L)
+        if bool(b.get("non_consuming")) and str(b.get("key") or "").lower() in ("super_l", "super_r", "shift_l", "shift_r"):
+            continue
+        mods = tuple(decode_modmask(int(b.get("modmask") or 0)))
+        key = normalize_key(str(b.get("key") or ""))
+        if not key and not mods:
+            continue
+
+        # For normal binds, latest bind on same (mods, key, submap) overrides vendor binds
+        # unless one is an intentional `submap, reset` companion on the same key.
+        slot_kind = "submap" if dispatcher == "submap" else "action"
+        dedup_key = (mods, key, submap, slot_kind)
+        if dedup_key in deduped:
+            order_keys.remove(dedup_key)
+        order_keys.append(dedup_key)
+
+        c_entry = conf_by_combo.get((mods, key, submap))
+        conf_desc = str((c_entry or {}).get("desc") or "").strip()
+        toml_desc = _match_toml_desc(mods, key, dispatcher, arg, toml_entries)
+        raw_desc = str(b.get("description") or "").strip()
+        desc = conf_desc or raw_desc or toml_desc or smart_human_fallback(dispatcher, arg)
+        plane = classify_plane(dispatcher, arg, desc, submap)
+        combo_str = format_combo(mods, key)
+        if submap:
+            combo_str = f"[{submap}] {combo_str}"
+
+        deduped[dedup_key] = {
+            "mods": list(mods),
+            "key": key,
+            "combo": combo_str,
+            "dispatcher": dispatcher,
+            "arg": arg,
+            "submap": submap,
+            "desc": desc,
+            "plane": plane,
+        }
+
+    # Preserve plane order + combo readability
+    plane_rank = {p: i for i, p in enumerate(PLANES)}
+    items = [deduped[k] for k in order_keys]
+    items.sort(key=lambda it: (plane_rank.get(it["plane"], 99), it["submap"] != "", it["combo"].lower()))
+    for idx, it in enumerate(items):
+        it["index"] = idx
+    return items
+
+
+def fetch_live_binds() -> List[Dict[str, Any]]:
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "binds", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        data = json.loads(out or "[]")
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def load_all_bindings(
+    live_binds: Optional[Sequence[Dict[str, Any]]] = None,
+    toml_path: Optional[Path] = None,
+    conf_paths: Optional[Sequence[Path]] = None,
+) -> List[Dict[str, Any]]:
+    binds = list(live_binds) if live_binds is not None else fetch_live_binds()
+    toml_entries = parse_bindings_toml(toml_path)
+    conf_entries = parse_hypr_conf_files(conf_paths)
+    return resolve_bindings(binds, toml_entries=toml_entries, conf_entries=conf_entries)
+
+
+def fuzzy_score(query: str, item: Dict[str, Any]) -> int:
+    q = (query or "").strip().lower()
+    if not q:
+        return 1
+    desc = str(item.get("desc") or "").lower()
+    combo = str(item.get("combo") or "").lower()
+    plane = str(item.get("plane") or "").lower()
+    arg = str(item.get("arg") or "").lower()
+    hay = f"{desc} {combo} {plane} {arg}"
+
+    if desc == q or combo == q:
+        return 1000
+    if desc.startswith(q) or combo.startswith(q):
+        return 850 - len(desc)
+    if q in desc:
+        return 700 - desc.find(q) * 3
+    if q in combo:
+        return 620 - combo.find(q) * 3
+    if q in hay:
+        return 450
+    # Ordered subsequence in desc
+    pos = 0
+    gaps = 0
+    for ch in q:
+        idx = desc.find(ch, pos)
+        if idx < 0:
+            return 0
+        gaps += idx - pos
+        pos = idx + 1
+    return max(10, 250 - gaps * 3)
+
+
+def filter_bindings(
+    items: Sequence[Dict[str, Any]],
+    plane: Optional[str] = None,
+    query: str = "",
+) -> List[Dict[str, Any]]:
+    plane_norm = (plane or "").strip().lower()
+    filtered: List[Tuple[int, Dict[str, Any]]] = []
+    for it in items:
+        if plane_norm and plane_norm != "all" and it["plane"].lower() != plane_norm:
+            # Also allow partial prefix match like "window" or "capture"
+            if plane_norm not in it["plane"].lower():
+                continue
+        sc = fuzzy_score(query, it)
+        if sc > 0:
+            filtered.append((sc, it))
+    if (query or "").strip():
+        filtered.sort(key=lambda pair: (-pair[0], pair[1].get("index", 0)))
+    return [pair[1] for pair in filtered]
+
+
+def _expand_exec_cmd(raw_arg: str) -> str:
+    # Strip optional Hyprland exec rules prefix like [float;size 800 600]
+    cleaned = re.sub(r"^\s*\[[^\]]+\]\s*", "", raw_arg or "").strip()
+    home = str(Path.home())
+    cleaned = cleaned.replace("$HOME", home).replace("${HOME}", home)
+    cleaned = re.sub(r"(?<!\S)~/", f"{home}/", cleaned)
+    return cleaned
+
+
+def execute_binding(entry: Dict[str, Any]) -> bool:
+    """Execute a resolved binding: exec via detached Popen, others via hyprctl dispatch."""
+    dispatcher = str(entry.get("dispatcher") or "").strip()
+    arg = str(entry.get("arg") or "").strip()
+    if not dispatcher:
+        return False
+    env = _hypr_env()
+    if dispatcher == "exec":
+        cmd = _expand_exec_cmd(arg)
+        if not cmd:
+            return False
+        subprocess.Popen(
+            ["sh", "-c", cmd],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    cmd_args = ["hyprctl", "dispatch", dispatcher]
+    if arg:
+        cmd_args.append(arg)
+    res = subprocess.run(cmd_args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=2.5)
+    return res.returncode == 0
+
+
+OBSIDIAN_CSS = b"""
+window.awnix-keyhud {
+    background-color: transparent;
+}
+.kh-shell {
+    background-color: rgba(7, 8, 11, 0.96);
+    border: 1px solid #1E2433;
+    border-radius: 12px;
+    padding: 14px;
+    color: #F1F5F9;
+}
+.kh-header {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+.kh-title {
+    font-family: "Inter", sans-serif;
+    font-size: 14px;
+    font-weight: 700;
+    color: #F1F5F9;
+}
+.kh-count {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.12);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    border-radius: 6px;
+    padding: 2px 8px;
+}
+entry.kh-search {
+    background-color: #0C0E13;
+    color: #F1F5F9;
+    border: 1px solid #1E2433;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+}
+entry.kh-search:focus-within {
+    border-color: #00E5FF;
+}
+button.kh-tab {
+    background-color: #0C0E13;
+    color: #94A3B8;
+    border: 1px solid #1E2433;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.kh-tab:hover {
+    color: #F1F5F9;
+    border-color: #334155;
+}
+button.kh-tab-active {
+    background-color: rgba(0, 229, 255, 0.14);
+    color: #00E5FF;
+    border: 1px solid rgba(0, 229, 255, 0.55);
+}
+list.kh-list {
+    background-color: transparent;
+}
+row.kh-row {
+    background-color: #0C0E13;
+    border: 1px solid #171C28;
+    border-radius: 8px;
+    margin-bottom: 4px;
+    padding: 7px 12px;
+}
+row.kh-row:selected {
+    background-color: #141824;
+    border-color: #00E5FF;
+}
+.kh-combo {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.10);
+    border: 1px solid rgba(0, 229, 255, 0.30);
+    border-radius: 6px;
+    padding: 3px 8px;
+}
+.kh-desc {
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    color: #F1F5F9;
+}
+.kh-plane {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #94A3B8;
+    background-color: #141824;
+    border: 1px solid #1E2433;
+    border-radius: 5px;
+    padding: 2px 7px;
+}
+.kh-footer {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: #64748B;
+}
+"""
+
+
+def _run_gui(initial_plane: str = "ALL") -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    items = load_all_bindings()
+    state: Dict[str, Any] = {
+        "plane": initial_plane if initial_plane in ("ALL", *PLANES) else "ALL",
+        "filtered": list(items),
+        "tab_buttons": {},
+    }
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.keyhud", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(OBSIDIAN_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="AitherOS Keybind HUD")
+        win.add_css_class("awnix-keyhud")
+        win.set_default_size(900, 640)
+        win.set_resizable(False)
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-keyhud")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.add_css_class("kh-shell")
+        win.set_child(root)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.add_css_class("kh-header")
+        title_lbl = Gtk.Label(label="AitherOS Live Keybind HUD", xalign=0.0)
+        title_lbl.add_css_class("kh-title")
+        title_lbl.set_hexpand(True)
+        count_lbl = Gtk.Label(label=f"{len(items)} active")
+        count_lbl.add_css_class("kh-count")
+        header.append(title_lbl)
+        header.append(count_lbl)
+        root.append(header)
+
+        search = Gtk.SearchEntry()
+        search.add_css_class("kh-search")
+        search.set_placeholder_text("Fuzzy filter shortcuts, actions, or planes (Enter to execute, Esc to close)...")
+        root.append(search)
+
+        tabs_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tabs_scroll = Gtk.ScrolledWindow()
+        tabs_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        tabs_scroll.set_child(tabs_flow)
+        root.append(tabs_scroll)
+
+        listbox = Gtk.ListBox()
+        listbox.add_css_class("kh-list")
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(listbox)
+        root.append(scroller)
+
+        footer = Gtk.Label(
+            label="Up/Down or j/k: Navigate   Enter: Execute   Tab: Next Plane   Esc: Close",
+            xalign=0.0,
+        )
+        footer.add_css_class("kh-footer")
+        root.append(footer)
+
+        def _refresh_tabs() -> None:
+            for p_name, btn in state["tab_buttons"].items():
+                if p_name == state["plane"]:
+                    btn.add_css_class("kh-tab-active")
+                else:
+                    btn.remove_css_class("kh-tab-active")
+
+        def _rebuild_list() -> None:
+            child = listbox.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                listbox.remove(child)
+                child = nxt
+            plane_filter = None if state["plane"] == "ALL" else state["plane"]
+            vis = filter_bindings(items, plane=plane_filter, query=search.get_text())
+            state["filtered"] = vis
+            count_lbl.set_label(f"{len(vis)} / {len(items)}")
+            for it in vis[:200]:
+                row = Gtk.ListBoxRow()
+                row.add_css_class("kh-row")
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                combo_lbl = Gtk.Label(label=it["combo"], xalign=0.0)
+                combo_lbl.add_css_class("kh-combo")
+                combo_lbl.set_size_request(190, -1)
+
+                desc_lbl = Gtk.Label(label=it["desc"], xalign=0.0)
+                desc_lbl.add_css_class("kh-desc")
+                desc_lbl.set_hexpand(True)
+                desc_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+
+                plane_lbl = Gtk.Label(label=it["plane"])
+                plane_lbl.add_css_class("kh-plane")
+
+                box.append(combo_lbl)
+                box.append(desc_lbl)
+                box.append(plane_lbl)
+                row.set_child(box)
+                listbox.append(row)
+            first = listbox.get_row_at_index(0)
+            if first is not None:
+                listbox.select_row(first)
+
+        for plane_name in ("ALL", *PLANES):
+            btn = Gtk.Button(label=plane_name)
+            btn.add_css_class("kh-tab")
+            btn.connect("clicked", lambda _b, p=plane_name: (state.__setitem__("plane", p), _refresh_tabs(), _rebuild_list()))
+            state["tab_buttons"][plane_name] = btn
+            tabs_flow.append(btn)
+
+        def _exec_selected() -> None:
+            row = listbox.get_selected_row()
+            if row is None:
+                return
+            idx = row.get_index()
+            vis = state["filtered"]
+            if 0 <= idx < len(vis):
+                entry = vis[idx]
+                win.close()
+                execute_binding(entry)
+
+        def _move_sel(delta: int) -> None:
+            vis = state["filtered"]
+            if not vis:
+                return
+            row = listbox.get_selected_row()
+            cur = row.get_index() if row is not None else 0
+            nxt = max(0, min(len(vis) - 1, cur + delta))
+            target = listbox.get_row_at_index(nxt)
+            if target is not None:
+                listbox.select_row(target)
+                target.grab_focus() if not search.has_focus() else None
+
+        listbox.connect("row-activated", lambda _lb, _r: _exec_selected())
+        search.connect("search-changed", lambda _e: _rebuild_list())
+        search.connect("activate", lambda _e: _exec_selected())
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def on_key(_ctrl: Any, keyval: int, _keycode: int, mods: Gdk.ModifierType) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                _exec_selected()
+                return True
+            if keyval == Gdk.KEY_Down:
+                _move_sel(1)
+                return True
+            if keyval == Gdk.KEY_Up:
+                _move_sel(-1)
+                return True
+            if keyval == Gdk.KEY_Tab:
+                all_tabs = ("ALL", *PLANES)
+                idx = (all_tabs.index(state["plane"]) + 1) % len(all_tabs)
+                state["plane"] = all_tabs[idx]
+                _refresh_tabs()
+                _rebuild_list()
+                return True
+            ctrl_held = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+            if (ctrl_held or not search.get_text()) and keyval in (Gdk.KEY_j, Gdk.KEY_J):
+                _move_sel(1)
+                return True
+            if (ctrl_held or not search.get_text()) and keyval in (Gdk.KEY_k, Gdk.KEY_K):
+                _move_sel(-1)
+                return True
+            return False
+
+        key_ctrl.connect("key-pressed", on_key)
+        win.add_controller(key_ctrl)
+
+        _refresh_tabs()
+        _rebuild_list()
+        win.present()
+        search.grab_focus()
+
+    app.connect("activate", on_activate)
+    return int(app.run([]))
+
+
+def run_self_test() -> int:
+    assert decode_modmask(64) == ["SUPER"]
+    assert decode_modmask(65) == ["SUPER", "SHIFT"]
+    assert decode_modmask(68) == ["SUPER", "CTRL"]
+    assert decode_modmask(72) == ["SUPER", "ALT"]
+
+    sample_live = [
+        {"modmask": 64, "key": "K", "dispatcher": "movefocus", "arg": "u", "submap": ""},
+        {"modmask": 64, "key": "K", "dispatcher": "exec", "arg": "$HOME/.local/bin/awnix-keyhud", "submap": ""},
+        {"modmask": 64, "key": "slash", "dispatcher": "exec", "arg": "$HOME/.local/bin/awnix-keyhud", "submap": ""},
+        {"modmask": 65, "key": "S", "dispatcher": "exec", "arg": "$HOME/.local/bin/awnix-capture bar", "submap": ""},
+    ]
+    resolved = resolve_bindings(sample_live)
+    k_items = [x for x in resolved if x["key"] == "k"]
+    assert len(k_items) == 1 and "awnix-keyhud" in k_items[0]["arg"], "Vendor SUPER+K must deduplicate to latest"
+    assert any(x["plane"] == "Capture & Snapshot" for x in resolved)
+    assert any(x["plane"] == "System & Power" for x in resolved)
+
+    report = {"ok": True, "planes": list(PLANES), "sample_resolved": len(resolved)}
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        report["gtk4"] = True
+    except Exception as exc:
+        report["gtk4"] = False
+        report["gtk_note"] = str(exc)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="awnix-keyhud", description="AitherOS Live Keybind HUD")
+    parser.add_argument("--list", action="store_true", help="Print resolved keybindings table")
+    parser.add_argument("--json", action="store_true", help="Output resolved keybindings as JSON")
+    parser.add_argument("--plane", default="", help="Filter by logical plane")
+    parser.add_argument("--exec-index", type=int, default=None, help="Execute resolved binding at index N")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
+    args = parser.parse_args(list(argv[1:]))
+
+    if args.self_test:
+        return run_self_test()
+
+    items = filter_bindings(load_all_bindings(), plane=args.plane or None)
+    if args.exec_index is not None:
+        if args.exec_index < 0 or args.exec_index >= len(items):
+            print(f"awnix-keyhud: invalid --exec-index {args.exec_index} (0..{max(0, len(items)-1)})", file=sys.stderr)
+            return 2
+        return 0 if execute_binding(items[args.exec_index]) else 1
+
+    if args.json:
+        print(json.dumps(items, indent=2))
+        return 0
+
+    if args.list:
+        for idx, it in enumerate(items):
+            print(f"{idx:3d}  {it['combo']:<24s}  {it['plane']:<22s}  {it['desc']}")
+        return 0
+
+    return _run_gui(initial_plane=args.plane or "ALL")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

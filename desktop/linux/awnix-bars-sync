@@ -1,18 +1,120 @@
-#!/usr/bin/env bash
-# Enforce EXACTLY ONE systemd-supervised top system bar (y=0) + ONE Row 2 taskbar (y=30) on every boot.
-set -euo pipefail
-sleep 1.0
+#!/usr/bin/env python3
+"""awnix-bars-sync — Synchronize Waybar config.jsonc & systemd services with desktop.json.
 
-# Stop supervised services first, then sweep any stray/orphan waybar instances cleanly
-systemctl --user stop awnix-waybar-top.service awnix-taskbar-top.service 2>/dev/null || true
-pkill -x waybar 2>/dev/null || true
-sleep 0.25
+Supports:
+  - top_bar_mode: "single" (32px unified bar -> waybar-unified.jsonc, stops Row 2 taskbar)
+                  vs "dual" (30px top + 28px Row 2 taskbar -> waybar.jsonc)
+  - layout_mode:  "zen" / "minimal" vs "command" / "desktop"
+"""
+from __future__ import annotations
 
-systemctl --user start awnix-waybar-top.service 2>/dev/null || true
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
 
-# Only start Row 2 taskbar when not in minimal mode
-IS_MIN=$(python3 -c "import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; print('1' if d.get('layout_mode')=='minimal' else '0')" 2>/dev/null || echo 0)
-if [ "$IS_MIN" != "1" ]; then
-  sleep 0.4
-  systemctl --user start awnix-taskbar-top.service 2>/dev/null || true
-fi
+
+def resolve_waybar_source(top_bar_mode: str, home: Optional[Path] = None, script_dir: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    sdir = script_dir or Path(__file__).resolve().parent
+    fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
+    for cand in (
+        sdir / fname,
+        h / ".config" / "waybar" / fname,
+        h / ".local" / "bin" / fname,
+        Path("/usr/share/awnix/desktop") / fname,
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def sync_waybar_files(top_bar_mode: str, home: Optional[Path] = None, script_dir: Optional[Path] = None) -> bool:
+    h = home or Path.home()
+    wb_dir = h / ".config" / "waybar"
+    wb_dir.mkdir(parents=True, exist_ok=True)
+    src = resolve_waybar_source(top_bar_mode, home=h, script_dir=script_dir)
+    if src is None:
+        return False
+    dst = wb_dir / "config.jsonc"
+    data = src.read_bytes()
+    fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(wb_dir))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
+    p = desktop_cfg or (Path.home() / ".config" / "awnix" / "desktop.json")
+    if not p.is_file():
+        return False, "single"
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            return False, "single"
+        lm = str(d.get("layout_mode") or "").strip().lower()
+        mods = d.get("modules") or {}
+        is_zen = (lm in ("minimal", "zen")) or (
+            d.get("layout_mode") is None
+            and isinstance(mods, dict)
+            and not mods.get("left_rail", True)
+            and not mods.get("mmo_hotbar", True)
+        )
+        tbm = str(d.get("top_bar_mode") or "single").strip().lower()
+        if tbm not in ("single", "dual"):
+            tbm = "single"
+        return is_zen, tbm
+    except Exception:
+        return False, "single"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    if "--no-sleep" not in (argv or sys.argv[1:]):
+        time.sleep(1.0)
+    is_zen, top_bar_mode = read_desktop_modes()
+    sync_waybar_files(top_bar_mode)
+
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "stop", "awnix-waybar-top.service", "awnix-taskbar-top.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    if shutil.which("pkill"):
+        subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    time.sleep(0.25)
+
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "start", "awnix-waybar-top.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if top_bar_mode != "single" and not is_zen:
+            time.sleep(0.4)
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-taskbar-top.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

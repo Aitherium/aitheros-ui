@@ -1,0 +1,1544 @@
+#!/usr/bin/env python3
+"""awnix-control-center — Pre-warmed <20ms Obsidian Quick Control Center for AitherOS / awnix.
+
+Replaces legacy nm-connection-editor, blueman-manager, and pavucontrol with a unified
+GTK4 + Gtk4LayerShell flyout on $XDG_RUNTIME_DIR/awnix-control-center.sock:
+  - Wi-Fi & AitherMesh (Tailscale)
+  - Bluetooth (power, bounded --timeout 8 scan, pair/connect/disconnect, battery %)
+  - Audio (PipeWire wpctl + pw-dump per-app streams + pactl fallback, 1-click mic mute + RTMIN+10)
+  - Display & Power (brightnessctl, Night Light hyprsunset/wlsunset/shader, monitor mode/scale,
+    Top Bar Mode Single 32px vs Dual 60px, Battery & Snapshot status, Arm Hibernate,
+    Fingerprint/FIDO2, Power Menu, Save Snapshot, Theme Studio, Install Dev Tools)
+
+Usage:
+  awnix-control-center [--daemon] [--tab wifi|bluetooth|audio|display]
+                       [--toggle|--show|--hide|--bench|--self-test]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+VALID_TABS = ("wifi", "bluetooth", "audio", "display")
+SCALES = ("1.0", "1.25", "1.33", "1.5", "1.75", "2.0")
+DEV_TOOLS = ("btop", "lazygit", "lazydocker", "mise")
+
+
+def _rt_dir() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def _socket_path() -> Path:
+    return _rt_dir() / "awnix-control-center.sock"
+
+
+def _resolve_bin(name: str) -> str:
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file():
+        return str(local)
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file():
+        return str(sib)
+    found = shutil.which(name)
+    return found or name
+
+
+def _ensure_wayland_hypr_env() -> None:
+    rt = _rt_dir()
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt.glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                os.environ["WAYLAND_DISPLAY"] = cand.name
+                break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = rt / "hypr"
+        if hdir.is_dir():
+            for cand in sorted(hdir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
+def _launch_detached(cmd: List[str]) -> None:
+    env = dict(os.environ)
+    lbin = str(Path.home() / ".local" / "bin")
+    if lbin not in env.get("PATH", ""):
+        env["PATH"] = f"{lbin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    try:
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _run_cmd(cmd: List[str], timeout: float = 2.0) -> Tuple[int, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, (res.stdout or "")
+    except Exception as exc:
+        return 1, str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Pure Parsers (Zero UI / Subprocess Side-Effects)
+# ---------------------------------------------------------------------------
+
+
+def parse_daemon_command(raw: str) -> Tuple[str, str]:
+    """Parse socket command: 'toggle [tab]', 'show [tab]', 'hide', 'bench [tab]', 'ping'."""
+    parts = raw.strip().split(None, 1)
+    if not parts:
+        return ("toggle", "wifi")
+    action = parts[0].lower()
+    tab = parts[1].strip().lower() if len(parts) > 1 and parts[1].strip() else "wifi"
+    if tab not in VALID_TABS:
+        tab = "wifi"
+    if action not in ("toggle", "show", "hide", "bench", "ping"):
+        return ("toggle", "wifi")
+    return (action, tab)
+
+
+def _split_nmcli_escaped(line: str) -> List[str]:
+    fields: List[str] = []
+    cur: List[str] = []
+    esc = False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    fields.append("".join(cur))
+    return fields
+
+
+def parse_nmcli_wifi_list(raw: str) -> List[Dict[str, Any]]:
+    by_ssid: Dict[str, Dict[str, Any]] = {}
+    for ln in (raw or "").splitlines():
+        if not ln.strip():
+            continue
+        parts = _split_nmcli_escaped(ln)
+        if len(parts) < 3:
+            continue
+        in_use = parts[0].strip() == "*"
+        ssid = parts[1].strip()
+        if not ssid:
+            continue
+        try:
+            sig = max(0, min(100, int(parts[2].strip() or "0")))
+        except ValueError:
+            sig = 0
+        sec = parts[3].strip() if len(parts) > 3 else ""
+        secured = bool(sec and sec != "--")
+        prev = by_ssid.get(ssid)
+        if prev is None or (in_use and not prev["in_use"]) or (not prev["in_use"] and sig > prev["signal"]):
+            by_ssid[ssid] = {
+                "ssid": ssid,
+                "signal": sig,
+                "security": sec if secured else "Open",
+                "secured": secured,
+                "in_use": in_use,
+            }
+    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], -x["signal"], x["ssid"].lower()))
+
+
+def parse_tailscale_status(raw: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"installed": bool(shutil.which("tailscale")), "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0}
+    if not raw or not raw.strip():
+        return out
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return out
+        bstate = str(data.get("BackendState") or "Stopped")
+        self_info = data.get("Self") or {}
+        ips = self_info.get("TailscaleIPs") or []
+        peers = data.get("Peer") or {}
+        out.update({
+            "installed": True,
+            "backend_state": bstate,
+            "running": bstate == "Running",
+            "self_ip": str(ips[0]) if ips else "",
+            "peers": len(peers) if isinstance(peers, dict) else 0,
+        })
+    except Exception:
+        pass
+    return out
+
+
+def parse_bt_battery_from_info(info_text: str) -> Optional[int]:
+    m = re.search(r"Battery Percentage:\s*0x[0-9a-fA-F]+\s*\((\d+)\)", info_text or "")
+    if m:
+        return max(0, min(100, int(m.group(1))))
+    m2 = re.search(r"Battery Percentage:\s*(\d+)", info_text or "")
+    if m2:
+        return max(0, min(100, int(m2.group(1))))
+    return None
+
+
+def parse_bluetooth_devices(
+    paired_raw: str,
+    all_raw: str,
+    connected_raw: str,
+    info_map: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    info_map = info_map or {}
+    paired_macs = set()
+    connected_macs = set()
+    devices: Dict[str, Dict[str, Any]] = {}
+
+    def _parse_lines(raw: str) -> List[Tuple[str, str]]:
+        rows: List[Tuple[str, str]] = []
+        for ln in (raw or "").splitlines():
+            parts = ln.strip().split(None, 2)
+            if len(parts) >= 3 and parts[0] == "Device":
+                rows.append((parts[1].upper(), parts[2].strip()))
+        return rows
+
+    for mac, name in _parse_lines(paired_raw):
+        paired_macs.add(mac)
+        devices[mac] = {"mac": mac, "name": name, "paired": True, "connected": False, "battery": None}
+    for mac, _name in _parse_lines(connected_raw):
+        connected_macs.add(mac)
+    for mac, name in _parse_lines(all_raw):
+        if mac not in devices:
+            devices[mac] = {"mac": mac, "name": name, "paired": mac in paired_macs, "connected": False, "battery": None}
+        elif not devices[mac]["name"]:
+            devices[mac]["name"] = name
+
+    for mac, dev in devices.items():
+        dev["connected"] = mac in connected_macs
+        bat = parse_bt_battery_from_info(info_map.get(mac, ""))
+        if bat is not None:
+            dev["battery"] = bat
+
+    return sorted(devices.values(), key=lambda d: (not d["connected"], not d["paired"], d["name"].lower()))
+
+
+def parse_wpctl_volume(raw: str) -> Tuple[int, bool]:
+    """Parse `wpctl get-volume @DEFAULT_AUDIO_...` output -> (percent, muted)."""
+    m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", raw or "")
+    vol = int(round(float(m.group(1)) * 100.0)) if m else 50
+    muted = "[MUTED]" in (raw or "").upper()
+    return max(0, min(150, vol)), muted
+
+
+def _extract_pw_volume(props: Dict[str, Any]) -> Tuple[int, bool]:
+    mute = bool(props.get("mute", False))
+    vols = props.get("channelVolumes")
+    if isinstance(vols, list) and vols:
+        try:
+            avg = sum(float(v) for v in vols) / len(vols)
+            # PipeWire channelVolumes can be cubic-scaled; cube-root matches wpctl perceptual scale
+            pct = int(round((max(0.0, avg) ** (1.0 / 3.0)) * 100.0))
+            return max(0, min(150, pct)), mute
+        except Exception:
+            pass
+    v = props.get("volume")
+    if isinstance(v, (int, float)):
+        pct = int(round((max(0.0, float(v)) ** (1.0 / 3.0)) * 100.0))
+        return max(0, min(150, pct)), mute
+    return 100, mute
+
+
+def parse_pw_dump(
+    raw: str,
+    default_sink_name: str = "",
+    default_source_name: str = "",
+) -> Dict[str, Any]:
+    """Parse `pw-dump` JSON into sinks, sources, and per-app Stream/Output/Audio nodes."""
+    sinks: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    streams: List[Dict[str, Any]] = []
+    try:
+        items = json.loads(raw or "[]")
+        if not isinstance(items, list):
+            items = []
+    except Exception:
+        items = []
+
+    for obj in items:
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        params = info.get("params") or {}
+        media_class = str(props.get("media.class") or "")
+        node_id = str(obj.get("id") or "")
+        node_name = str(props.get("node.name") or "")
+        desc = str(props.get("node.description") or props.get("node.nick") or node_name or f"Node {node_id}")
+
+        vol_pct, muted = 100, False
+        p_list = params.get("Props") or []
+        if isinstance(p_list, list):
+            for p_entry in p_list:
+                if isinstance(p_entry, dict) and ("channelVolumes" in p_entry or "volume" in p_entry or "mute" in p_entry):
+                    vol_pct, muted = _extract_pw_volume(p_entry)
+                    break
+
+        if media_class == "Audio/Sink":
+            sinks.append({
+                "id": node_id,
+                "name": node_name,
+                "description": desc,
+                "volume": vol_pct,
+                "muted": muted,
+                "is_default": bool(default_sink_name and node_name == default_sink_name),
+            })
+        elif media_class == "Audio/Source":
+            sources.append({
+                "id": node_id,
+                "name": node_name,
+                "description": desc,
+                "volume": vol_pct,
+                "muted": muted,
+                "is_default": bool(default_source_name and node_name == default_source_name),
+            })
+        elif media_class == "Stream/Output/Audio":
+            app = str(props.get("application.name") or props.get("node.name") or f"Stream {node_id}")
+            media = str(props.get("media.name") or "")
+            streams.append({
+                "id": node_id,
+                "app": app,
+                "media": media,
+                "volume": vol_pct,
+                "muted": muted,
+            })
+
+    return {"sinks": sinks, "sources": sources, "streams": streams}
+
+
+def parse_wpctl_status_devices(raw: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fallback parser for `wpctl status` when `pw-dump` is unavailable."""
+    sinks: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    section = ""
+    for ln in (raw or "").splitlines():
+        s = ln.strip()
+        if "Sinks:" in s:
+            section = "sinks"
+            continue
+        if "Sources:" in s:
+            section = "sources"
+            continue
+        if any(k in s for k in ("Filters:", "Streams:", "Video", "Settings")):
+            section = ""
+            continue
+        m = re.match(r"^[│├└─\s]*(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:.*\])?$", ln)
+        if m and section in ("sinks", "sources"):
+            entry = {
+                "id": m.group(2),
+                "name": m.group(3).strip(),
+                "description": m.group(3).strip(),
+                "is_default": bool(m.group(1)),
+                "volume": 100,
+                "muted": False,
+            }
+            (sinks if section == "sinks" else sources).append(entry)
+    return sinks, sources
+
+
+def parse_hypr_monitors(raw: str) -> List[Dict[str, Any]]:
+    try:
+        items = json.loads(raw or "[]")
+        if not isinstance(items, list):
+            return []
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        w = int(m.get("width") or 0)
+        h = int(m.get("height") or 0)
+        rr = float(m.get("refreshRate") or 60.0)
+        modes = [str(x) for x in (m.get("availableModes") or []) if isinstance(x, str)]
+        out.append({
+            "name": str(m.get("name") or ""),
+            "description": str(m.get("description") or ""),
+            "width": w,
+            "height": h,
+            "refresh": round(rr, 2),
+            "scale": round(float(m.get("scale") or 1.0), 2),
+            "focused": bool(m.get("focused", False)),
+            "current_mode": f"{w}x{h}@{rr:.2f}Hz" if w and h else "",
+            "available_modes": modes[:12],
+        })
+    return out
+
+
+def parse_brightness(raw: str) -> int:
+    """Parse `brightnessctl -m` CSV -> integer percent."""
+    for ln in (raw or "").splitlines():
+        parts = ln.strip().split(",")
+        if len(parts) >= 4 and parts[3].endswith("%"):
+            try:
+                return max(1, min(100, int(parts[3].rstrip("%"))))
+            except ValueError:
+                pass
+    return 80
+
+
+def render_nightlight_shader(temp_k: int = 3800) -> str:
+    """Warm blue-light filter fragment shader for Hyprland `decoration:screen_shader`."""
+    return (
+        "// GENERATED by awnix-control-center Night Light fallback\n"
+        "precision mediump float;\n"
+        "varying vec2 v_texcoord;\n"
+        "uniform sampler2D tex;\n"
+        "void main() {\n"
+        "    vec4 pix = texture2D(tex, v_texcoord);\n"
+        "    pix.rgb *= vec3(1.0, 0.86, 0.68);\n"
+        "    gl_FragColor = pix;\n"
+        "}\n"
+    )
+
+
+def parse_fprintd_and_fido2(fprint_out: str, hidraw_names: List[str], lsusb_out: str) -> Dict[str, Any]:
+    fingers = [
+        ln.strip().lstrip("- ").strip()
+        for ln in (fprint_out or "").splitlines()
+        if ln.strip().startswith("-") or "finger" in ln.lower() and ":" not in ln
+    ]
+    fprint_avail = "no devices available" not in (fprint_out or "").lower() and bool(fprint_out.strip())
+    fido_tokens: List[str] = []
+    for ln in (lsusb_out or "").splitlines():
+        low = ln.lower()
+        if any(k in low for k in ("yubikey", "yubico", "fido", "u2f", "solokey", "nitrokey", "feitian", "titan")):
+            fido_tokens.append(ln.strip())
+    return {
+        "fingerprint_available": fprint_avail,
+        "enrolled_fingers": fingers,
+        "hidraw_count": len(hidraw_names),
+        "fido2_tokens": fido_tokens,
+    }
+
+
+def read_battery_summary(power_supply_dir: Path = Path("/sys/class/power_supply")) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"on_ac": True, "percent": None, "status": "AC"}
+    if not power_supply_dir.is_dir():
+        return out
+    found_ac = False
+    ac_online = False
+    for dev in sorted(power_supply_dir.iterdir()):
+        try:
+            ptype = (dev / "type").read_text(encoding="utf-8").strip().lower()
+            if ptype == "mains":
+                found_ac = True
+                if (dev / "online").read_text(encoding="utf-8").strip() == "1":
+                    ac_online = True
+            elif ptype == "battery" and out["percent"] is None:
+                out["percent"] = int((dev / "capacity").read_text(encoding="utf-8").strip())
+                out["status"] = (dev / "status").read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+    out["on_ac"] = ac_online if found_ac else True
+    return out
+
+
+def read_top_bar_mode(desktop_cfg: Optional[Path] = None) -> str:
+    p = desktop_cfg or (Path.home() / ".config" / "awnix" / "desktop.json")
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            mode = str(d.get("top_bar_mode") or "dual").strip().lower()
+            return "single" if mode == "single" else "dual"
+        except Exception:
+            pass
+    return "dual"
+
+
+# ---------------------------------------------------------------------------
+# Background Telemetry Cache (Zero blocking subprocesses on summon!)
+# ---------------------------------------------------------------------------
+
+
+def collect_live_telemetry() -> Dict[str, Any]:
+    """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
+    # Wi-Fi & Tailscale
+    wifi_on = False
+    wifi_nets: List[Dict[str, Any]] = []
+    if shutil.which("nmcli"):
+        rc, r_out = _run_cmd(["nmcli", "radio", "wifi"], timeout=1.5)
+        wifi_on = rc == 0 and r_out.strip().lower() == "enabled"
+        if wifi_on:
+            rc2, l_out = _run_cmd(
+                ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
+                timeout=2.5,
+            )
+            if rc2 == 0:
+                wifi_nets = parse_nmcli_wifi_list(l_out)
+
+    ts_raw = ""
+    if shutil.which("tailscale"):
+        _, ts_raw = _run_cmd(["tailscale", "status", "--json"], timeout=1.5)
+    tailscale = parse_tailscale_status(ts_raw)
+
+    # Bluetooth
+    bt_on = False
+    bt_devs: List[Dict[str, Any]] = []
+    if shutil.which("bluetoothctl"):
+        rc, show_out = _run_cmd(["bluetoothctl", "show"], timeout=1.5)
+        bt_on = rc == 0 and "Powered: yes" in show_out
+        if bt_on:
+            _, p_raw = _run_cmd(["bluetoothctl", "devices", "Paired"], timeout=1.5)
+            _, a_raw = _run_cmd(["bluetoothctl", "devices"], timeout=1.5)
+            _, c_raw = _run_cmd(["bluetoothctl", "devices", "Connected"], timeout=1.5)
+            info_map: Dict[str, str] = {}
+            for ln in p_raw.splitlines():
+                parts = ln.strip().split(None, 2)
+                if len(parts) >= 2 and parts[0] == "Device":
+                    _, inf = _run_cmd(["bluetoothctl", "info", parts[1]], timeout=1.2)
+                    info_map[parts[1].upper()] = inf
+            bt_devs = parse_bluetooth_devices(p_raw, a_raw, c_raw, info_map)
+
+    # Audio (wpctl + pw-dump)
+    sink_vol, sink_muted = (50, False)
+    mic_vol, mic_muted = (50, False)
+    sinks: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    streams: List[Dict[str, Any]] = []
+    if shutil.which("wpctl"):
+        _, sv = _run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=1.2)
+        sink_vol, sink_muted = parse_wpctl_volume(sv)
+        _, mv = _run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], timeout=1.2)
+        mic_vol, mic_muted = parse_wpctl_volume(mv)
+    def_sink = ""
+    def_src = ""
+    if shutil.which("pactl"):
+        _, ds = _run_cmd(["pactl", "get-default-sink"], timeout=1.0)
+        def_sink = ds.strip()
+        _, dsrc = _run_cmd(["pactl", "get-default-source"], timeout=1.0)
+        def_src = dsrc.strip()
+    if shutil.which("pw-dump"):
+        rc_pw, pw_raw = _run_cmd(["pw-dump"], timeout=2.0)
+        if rc_pw == 0 and pw_raw.strip():
+            parsed_pw = parse_pw_dump(pw_raw, def_sink, def_src)
+            sinks = parsed_pw["sinks"]
+            sources = parsed_pw["sources"]
+            streams = parsed_pw["streams"]
+    if not sinks and shutil.which("wpctl"):
+        _, wst = _run_cmd(["wpctl", "status"], timeout=1.5)
+        sinks, sources = parse_wpctl_status_devices(wst)
+
+    # Display, Night Light, Monitors, Top Bar
+    brightness = 80
+    if shutil.which("brightnessctl"):
+        rc_b, b_out = _run_cmd(["brightnessctl", "-m"], timeout=1.2)
+        if rc_b == 0:
+            brightness = parse_brightness(b_out)
+
+    monitors: List[Dict[str, Any]] = []
+    if shutil.which("hyprctl"):
+        rc_m, m_out = _run_cmd(["hyprctl", "monitors", "-j"], timeout=1.5)
+        if rc_m == 0:
+            monitors = parse_hypr_monitors(m_out)
+
+    nightlight = False
+    if shutil.which("pgrep"):
+        rc_nl1, _ = _run_cmd(["pgrep", "-x", "hyprsunset"], timeout=0.8)
+        rc_nl2, _ = _run_cmd(["pgrep", "-x", "wlsunset"], timeout=0.8)
+        nightlight = (rc_nl1 == 0) or (rc_nl2 == 0)
+    if not nightlight and shutil.which("hyprctl"):
+        rc_sh, sh_out = _run_cmd(["hyprctl", "getoption", "decoration:screen_shader", "-j"], timeout=1.0)
+        if rc_sh == 0 and "awnix-nightlight.glsl" in sh_out:
+            nightlight = True
+
+    top_bar_mode = read_top_bar_mode()
+
+    # Hardware & Power (Battery, Snapshot, Fingerprint/FIDO2)
+    battery = read_battery_summary()
+    snapshot: Dict[str, Any] = {"ok": False}
+    snap_bin = _resolve_bin("awnix-snapshot")
+    if Path(snap_bin).is_file() or shutil.which(snap_bin):
+        rc_sn, sn_out = _run_cmd([snap_bin, "status", "--json"], timeout=1.5)
+        if rc_sn == 0:
+            try:
+                snapshot = json.loads(sn_out)
+            except Exception:
+                pass
+
+    fp_out = ""
+    if shutil.which("fprintd-list"):
+        _, fp_out = _run_cmd(["fprintd-list", os.environ.get("USER") or "root"], timeout=1.5)
+    lsusb_out = ""
+    if shutil.which("lsusb"):
+        _, lsusb_out = _run_cmd(["lsusb"], timeout=1.2)
+    hidraw = [p.name for p in Path("/dev").glob("hidraw*")] if Path("/dev").is_dir() else []
+    auth_hw = parse_fprintd_and_fido2(fp_out, hidraw, lsusb_out)
+
+    return {
+        "updated_at": time.time(),
+        "wifi": {"enabled": wifi_on, "networks": wifi_nets, "tailscale": tailscale},
+        "bluetooth": {"enabled": bt_on, "devices": bt_devs},
+        "audio": {
+            "sink_vol": sink_vol,
+            "sink_muted": sink_muted,
+            "mic_vol": mic_vol,
+            "mic_muted": mic_muted,
+            "sinks": sinks,
+            "sources": sources,
+            "streams": streams,
+        },
+        "display": {
+            "brightness": brightness,
+            "nightlight": nightlight,
+            "monitors": monitors,
+            "top_bar_mode": top_bar_mode,
+        },
+        "hardware": {
+            "battery": battery,
+            "snapshot": snapshot,
+            "auth": auth_hw,
+        },
+    }
+
+
+def _default_telemetry() -> Dict[str, Any]:
+    return {
+        "updated_at": 0.0,
+        "wifi": {"enabled": True, "networks": [], "tailscale": {"installed": False, "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0}},
+        "bluetooth": {"enabled": False, "devices": []},
+        "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
+        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode()},
+        "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}},
+    }
+
+
+class TelemetryCache:
+    """Async background telemetry cache — zero synchronous subprocesses on summon."""
+
+    def __init__(
+        self,
+        interval_s: float = 5.0,
+        probe: Callable[[], Dict[str, Any]] = collect_live_telemetry,
+        on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self._interval_s = max(0.2, float(interval_s))
+        self._probe = probe
+        self._on_update = on_update
+        self._lock = threading.Lock()
+        self._data: Dict[str, Any] = _default_telemetry()
+        self._version: int = 0
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def get(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._data)
+
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def refresh_once(self) -> Dict[str, Any]:
+        snap = self._probe()
+        with self._lock:
+            self._data = snap
+            self._version += 1
+            out = dict(self._data)
+        if self._on_update:
+            try:
+                self._on_update(out)
+            except Exception:
+                pass
+        return out
+
+    def refresh_async(self) -> None:
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.refresh_once()
+            except Exception:
+                pass
+            self._wake.wait(self._interval_s)
+            self._wake.clear()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="awnix-cc-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+
+
+# ---------------------------------------------------------------------------
+# Unix Socket IPC Server & Client
+# ---------------------------------------------------------------------------
+
+
+def send_daemon_command(
+    command: str, sock_path: Optional[Path] = None, timeout: float = 0.5
+) -> Tuple[bool, float]:
+    """Send command to pre-warmed daemon; returns (ok, roundtrip_ms)."""
+    path = sock_path or _socket_path()
+    if not path.exists():
+        return False, 0.0
+    t0 = time.perf_counter()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall((command.strip() + "\n").encode("utf-8"))
+        resp = sock.recv(128)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return resp.startswith(b"ok"), dt_ms
+    except OSError:
+        return False, 0.0
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class ControlCenterSocketServer:
+    """Unix socket server listening on $XDG_RUNTIME_DIR/awnix-control-center.sock (0600)."""
+
+    def __init__(
+        self,
+        on_command: Callable[[str, str, Optional[threading.Event]], None],
+        sock_path: Optional[Path] = None,
+    ) -> None:
+        self._on_command = on_command
+        self.sock_path = sock_path or _socket_path()
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        try:
+            os.chmod(self.sock_path, 0o600)
+        except OSError:
+            pass
+        srv.listen(16)
+        srv.settimeout(0.25)
+        self._sock = srv
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, name="awnix-cc-sock", daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.4)
+                raw = conn.recv(256).decode("utf-8", errors="ignore")
+                action, tab = parse_daemon_command(raw)
+                if action == "ping":
+                    conn.sendall(b"ok\n")
+                else:
+                    ack = threading.Event()
+                    self._on_command(action, tab, ack)
+                    ack.wait(timeout=0.35)
+                    conn.sendall(b"ok\n")
+            except Exception:
+                try:
+                    conn.sendall(b"err\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Hardware Control Helpers
+# ---------------------------------------------------------------------------
+
+
+def _toggle_nightlight(enable: bool) -> None:
+    if enable:
+        if shutil.which("hyprsunset"):
+            _launch_detached(["hyprsunset", "-t", "3800"])
+            return
+        if shutil.which("wlsunset"):
+            _launch_detached(["wlsunset", "-T", "3800", "-t", "3800"])
+            return
+        shader_path = _rt_dir() / "awnix-nightlight.glsl"
+        shader_path.write_text(render_nightlight_shader(3800), encoding="utf-8")
+        if shutil.which("hyprctl"):
+            _launch_detached(["hyprctl", "keyword", "decoration:screen_shader", str(shader_path)])
+    else:
+        _launch_detached(["pkill", "-x", "hyprsunset"])
+        _launch_detached(["pkill", "-x", "wlsunset"])
+        if shutil.which("hyprctl"):
+            _launch_detached(["hyprctl", "keyword", "decoration:screen_shader", "[[EMPTY]]"])
+
+
+def _focused_gdk_monitor(display: Any) -> Any:
+    if display is None:
+        return None
+    monitors_g = display.get_monitors()
+    n = monitors_g.get_n_items()
+    if n == 0:
+        return None
+    if n == 1:
+        return monitors_g.get_item(0)
+    focused_name = ""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        sock_p = _rt_dir() / "hypr" / sig / ".socket.sock"
+        if sock_p.exists():
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(0.15)
+                s.connect(str(sock_p))
+                s.sendall(b"j/monitors")
+                chunks = []
+                while True:
+                    b = s.recv(4096)
+                    if not b:
+                        break
+                    chunks.append(b)
+                s.close()
+                for m in parse_hypr_monitors(b"".join(chunks).decode("utf-8", errors="ignore")):
+                    if m["focused"]:
+                        focused_name = m["name"]
+                        break
+            except OSError:
+                pass
+    if not focused_name and shutil.which("hyprctl"):
+        rc, out = _run_cmd(["hyprctl", "monitors", "-j"], timeout=0.4)
+        if rc == 0:
+            for m in parse_hypr_monitors(out):
+                if m["focused"]:
+                    focused_name = m["name"]
+                    break
+    if focused_name:
+        for i in range(n):
+            mon = monitors_g.get_item(i)
+            if mon and getattr(mon, "get_connector", lambda: "")() == focused_name:
+                return mon
+    return monitors_g.get_item(0)
+
+
+# ---------------------------------------------------------------------------
+# GTK4 LayerShell UI
+# ---------------------------------------------------------------------------
+
+
+def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
+    _ensure_wayland_hypr_env()
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as LayerShell
+    except Exception:
+        LayerShell = None
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.ControlCenter",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+    if daemon:
+        app.hold()
+
+    state: Dict[str, Any] = {
+        "active_tab": initial_tab if initial_tab in VALID_TABS else "wifi",
+        "win": None,
+        "sock_srv": None,
+        "cache": None,
+        "pw_ssid": None,
+    }
+
+    def _on_activate(a: Gtk.Application) -> None:
+        if state["win"] is not None:
+            return
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("AitherOS Control Center")
+        win.set_decorated(False)
+        win.set_default_size(420, 560)
+        state["win"] = win
+
+        if LayerShell is not None and LayerShell.is_supported():
+            LayerShell.init_for_window(win)
+            LayerShell.set_namespace(win, "awnix-control-center")
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+                LayerShell.set_anchor(win, edge, True)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+        window { background: transparent; }
+        .cc-card {
+            background: #07080B;
+            border: 1px solid rgba(255, 255, 255, 0.10);
+            border-radius: 12px;
+            padding: 14px;
+            color: #F1F5F9;
+        }
+        .cc-hdr { color: #F1F5F9; font-weight: 700; font-size: 12pt; }
+        .cc-sub { color: #64748B; font-size: 8.5pt; font-family: "JetBrains Mono", monospace; }
+        .cc-sec { color: #94A3B8; font-size: 8pt; font-weight: 700; letter-spacing: 0.6px; }
+        .cc-tab {
+            background: #0C0E13;
+            color: #94A3B8;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 8px;
+            padding: 5px 10px;
+            font-weight: 600;
+            font-size: 9pt;
+        }
+        .cc-tab.active {
+            background: rgba(0, 229, 255, 0.14);
+            color: #00E5FF;
+            border-color: rgba(0, 229, 255, 0.50);
+        }
+        .cc-row {
+            background: #0C0E13;
+            color: #E2E8F0;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 8px;
+            padding: 7px 10px;
+        }
+        .cc-row:hover { background: #141824; border-color: rgba(0, 229, 255, 0.35); }
+        .cc-row.active { border-color: #00E5FF; background: rgba(0, 229, 255, 0.10); }
+        .cc-pill {
+            background: #141824;
+            color: #CBD5E1;
+            border: 1px solid rgba(255, 255, 255, 0.10);
+            border-radius: 6px;
+            padding: 4px 9px;
+            font-size: 8.5pt;
+        }
+        .cc-pill.accent {
+            background: rgba(0, 229, 255, 0.16);
+            color: #00E5FF;
+            border-color: rgba(0, 229, 255, 0.45);
+        }
+        .cc-entry {
+            background: #0C0E13;
+            color: #F1F5F9;
+            border: 1px solid rgba(0, 229, 255, 0.40);
+            border-radius: 6px;
+            padding: 4px 8px;
+        }
+        """)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("cc-card")
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(34)
+        card.set_margin_end(14)
+        card.set_size_request(420, -1)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_lbl = Gtk.Label(label="AitherOS Control Center")
+        title_lbl.add_css_class("cc-hdr")
+        title_lbl.set_xalign(0.0)
+        title_lbl.set_hexpand(True)
+        close_btn = Gtk.Button(label="✕")
+        close_btn.add_css_class("cc-pill")
+        hdr.append(title_lbl)
+        hdr.append(close_btn)
+        card.append(hdr)
+
+        # Tab bar
+        tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_bar.set_homogeneous(True)
+        tab_btns: Dict[str, Gtk.Button] = {}
+        tab_titles = {"wifi": "Wi-Fi", "bluetooth": "Bluetooth", "audio": "Audio", "display": "Display"}
+
+        # Body ScrolledWindow
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(380)
+        scroll.set_max_content_height(540)
+        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scroll.set_child(body_box)
+
+        def _hide_window() -> None:
+            if daemon:
+                win.set_visible(False)
+            else:
+                a.quit()
+
+        def _clear_body() -> None:
+            child = body_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                body_box.remove(child)
+                child = nxt
+
+        def _section_lbl(text: str) -> None:
+            lb = Gtk.Label(label=text)
+            lb.set_xalign(0.0)
+            lb.add_css_class("cc-sec")
+            body_box.append(lb)
+
+        last_render: List[Any] = [None, -1]
+
+        def _render_tab() -> None:
+            _clear_body()
+            cur = state["active_tab"]
+            last_render[0] = cur
+            last_render[1] = cache.version()
+            for tk, tb in tab_btns.items():
+                if tk == cur:
+                    tb.add_css_class("active")
+                else:
+                    tb.remove_css_class("active")
+
+            snap = cache.get()
+            if cur == "wifi":
+                w = snap["wifi"]
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                tbtn = Gtk.Button(label=f"Wi-Fi: {'ON' if w['enabled'] else 'OFF'}")
+                tbtn.add_css_class("cc-pill")
+                if w["enabled"]:
+                    tbtn.add_css_class("accent")
+                tbtn.set_hexpand(True)
+
+                def _tog_wifi(_b: Any) -> None:
+                    _launch_detached(["nmcli", "radio", "wifi", "off" if w["enabled"] else "on"])
+                    GLib.timeout_add(500, lambda: (cache.refresh_async(), False)[1])
+
+                tbtn.connect("clicked", _tog_wifi)
+                rbtn = Gtk.Button(label="Rescan")
+                rbtn.add_css_class("cc-pill")
+                rbtn.connect("clicked", lambda *_: (_launch_detached(["nmcli", "dev", "wifi", "rescan"]), GLib.timeout_add(1200, lambda: (cache.refresh_async(), False)[1])))
+                top.append(tbtn)
+                top.append(rbtn)
+                body_box.append(top)
+
+                ts = w["tailscale"]
+                _section_lbl("AITHERMESH / TAILSCALE")
+                ts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                ts_row.add_css_class("cc-row")
+                ts_lbl = Gtk.Label(label=f"{'● Connected' if ts['running'] else '○ Disconnected'}  {ts.get('self_ip') or ts.get('backend_state')}")
+                ts_lbl.set_xalign(0.0)
+                ts_lbl.set_hexpand(True)
+                ts_btn = Gtk.Button(label="Disconnect" if ts["running"] else "Connect")
+                ts_btn.add_css_class("cc-pill")
+                if ts["running"]:
+                    ts_btn.add_css_class("accent")
+
+                def _tog_ts(_b: Any) -> None:
+                    act = "down" if ts["running"] else "up"
+                    threading.Thread(
+                        target=lambda: (
+                            _run_cmd(["tailscale", act], timeout=4.0)[0] != 0 and _run_cmd(["pkexec", "tailscale", act], timeout=8.0),
+                            cache.refresh_async(),
+                        ),
+                        daemon=True,
+                    ).start()
+
+                ts_btn.connect("clicked", _tog_ts)
+                ts_row.append(ts_lbl)
+                ts_row.append(ts_btn)
+                body_box.append(ts_row)
+
+                _section_lbl("WI-FI NETWORKS")
+                if not w["networks"]:
+                    el = Gtk.Label(label="No networks cached — click Rescan")
+                    el.add_css_class("cc-sub")
+                    el.set_xalign(0.0)
+                    body_box.append(el)
+                for net in w["networks"][:10]:
+                    ssid = net["ssid"]
+                    nb = Gtk.Button()
+                    nb.add_css_class("cc-row")
+                    if net["in_use"]:
+                        nb.add_css_class("active")
+                    r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    nl = Gtk.Label(label=f"{'● ' if net['in_use'] else ''}{ssid}")
+                    nl.set_xalign(0.0)
+                    nl.set_hexpand(True)
+                    rl = Gtk.Label(label=f"{'🔒 ' if net['secured'] else ''}{net['signal']}%")
+                    rl.add_css_class("cc-sub")
+                    r.append(nl)
+                    r.append(rl)
+                    nb.set_child(r)
+
+                    def _on_net(_b: Any, _n: Dict[str, Any] = net) -> None:
+                        if _n["in_use"]:
+                            return
+                        if _n["secured"]:
+                            state["pw_ssid"] = None if state["pw_ssid"] == _n["ssid"] else _n["ssid"]
+                            _render_tab()
+                        else:
+                            _launch_detached(["nmcli", "dev", "wifi", "connect", _n["ssid"]])
+                            GLib.timeout_add(1200, lambda: (cache.refresh_async(), False)[1])
+
+                    nb.connect("clicked", _on_net)
+                    body_box.append(nb)
+
+                    if state["pw_ssid"] == ssid:
+                        pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        pe = Gtk.PasswordEntry()
+                        pe.set_show_peek_icon(True)
+                        pe.set_hexpand(True)
+                        pe.add_css_class("cc-entry")
+                        cbtn = Gtk.Button(label="Connect")
+                        cbtn.add_css_class("cc-pill")
+                        cbtn.add_css_class("accent")
+
+                        def _do_conn(*_a: Any, _s: str = ssid, _e: Gtk.PasswordEntry = pe) -> None:
+                            pw = _e.get_text()
+                            state["pw_ssid"] = None
+                            _launch_detached(["nmcli", "dev", "wifi", "connect", _s, "password", pw])
+                            GLib.timeout_add(1500, lambda: (cache.refresh_async(), False)[1])
+                            _render_tab()
+
+                        pe.connect("activate", _do_conn)
+                        cbtn.connect("clicked", _do_conn)
+                        pw_box.append(pe)
+                        pw_box.append(cbtn)
+                        body_box.append(pw_box)
+
+            elif cur == "bluetooth":
+                bt = snap["bluetooth"]
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                tbtn = Gtk.Button(label=f"Bluetooth: {'ON' if bt['enabled'] else 'OFF'}")
+                tbtn.add_css_class("cc-pill")
+                if bt["enabled"]:
+                    tbtn.add_css_class("accent")
+                tbtn.set_hexpand(True)
+                tbtn.connect("clicked", lambda *_: (_launch_detached(["bluetoothctl", "power", "off" if bt["enabled"] else "on"]), GLib.timeout_add(500, lambda: (cache.refresh_async(), False)[1])))
+                sbtn = Gtk.Button(label="Scan (8s)")
+                sbtn.add_css_class("cc-pill")
+                sbtn.connect("clicked", lambda *_: (threading.Thread(target=lambda: (_run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=10.0), cache.refresh_async()), daemon=True).start()))
+                top.append(tbtn)
+                top.append(sbtn)
+                body_box.append(top)
+
+                _section_lbl("PAIRED & NEARBY DEVICES")
+                devs = bt["devices"]
+                if not devs:
+                    el = Gtk.Label(label="No Bluetooth devices found")
+                    el.add_css_class("cc-sub")
+                    el.set_xalign(0.0)
+                    body_box.append(el)
+                for dev in devs[:12]:
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    row.add_css_class("cc-row")
+                    if dev["connected"]:
+                        row.add_css_class("active")
+                    bat_s = f" · {dev['battery']}%" if dev.get("battery") is not None else ""
+                    dl = Gtk.Label(label=f"{'● ' if dev['connected'] else ''}{dev['name']}{bat_s}")
+                    dl.set_xalign(0.0)
+                    dl.set_hexpand(True)
+                    act_lbl = "Disconnect" if dev["connected"] else ("Connect" if dev["paired"] else "Pair")
+                    ab = Gtk.Button(label=act_lbl)
+                    ab.add_css_class("cc-pill")
+                    if dev["connected"]:
+                        ab.add_css_class("accent")
+
+                    def _on_bt(_b: Any, _d: Dict[str, Any] = dev) -> None:
+                        mac = _d["mac"]
+                        if _d["connected"]:
+                            cmds = [["bluetoothctl", "disconnect", mac]]
+                        elif _d["paired"]:
+                            cmds = [["bluetoothctl", "connect", mac]]
+                        else:
+                            cmds = [["bluetoothctl", "pair", mac], ["bluetoothctl", "trust", mac], ["bluetoothctl", "connect", mac]]
+                        threading.Thread(target=lambda: ([_run_cmd(c, timeout=6.0) for c in cmds], cache.refresh_async()), daemon=True).start()
+
+                    ab.connect("clicked", _on_bt)
+                    row.append(dl)
+                    row.append(ab)
+                    body_box.append(row)
+
+            elif cur == "audio":
+                au = snap["audio"]
+                _section_lbl("MASTER OUTPUT & MICROPHONE")
+                orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                omute = Gtk.Button(label="MUTED" if au["sink_muted"] else "OUT")
+                omute.add_css_class("cc-pill")
+                olbl = Gtk.Label(label=f"{au['sink_vol']}%")
+                olbl.add_css_class("cc-sub")
+                osc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 1)
+                osc.set_value(au["sink_vol"])
+                osc.set_draw_value(False)
+                osc.set_hexpand(True)
+                osc.connect("value-changed", lambda sc: (olbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{int(sc.get_value())}%"])))
+                omute.connect("clicked", lambda *_: (_launch_detached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                orow.append(omute)
+                orow.append(osc)
+                orow.append(olbl)
+                body_box.append(orow)
+
+                mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                mmute = Gtk.Button(label="MIC OFF" if au["mic_muted"] else "MIC ON")
+                mmute.add_css_class("cc-pill")
+                if not au["mic_muted"]:
+                    mmute.add_css_class("accent")
+                mlbl = Gtk.Label(label=f"{au['mic_vol']}%")
+                mlbl.add_css_class("cc-sub")
+                msc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+                msc.set_value(min(100, au["mic_vol"]))
+                msc.set_draw_value(False)
+                msc.set_hexpand(True)
+                msc.connect("value-changed", lambda sc: (mlbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{int(sc.get_value())}%"])))
+                mmute.connect("clicked", lambda *_: (_launch_detached(["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar || true"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                mrow.append(mmute)
+                mrow.append(msc)
+                mrow.append(mlbl)
+                body_box.append(mrow)
+
+                if au["sinks"]:
+                    _section_lbl("OUTPUT DEVICES")
+                    for s in au["sinks"][:4]:
+                        sb = Gtk.Button(label=("● " if s["is_default"] else "○ ") + s["description"][:38])
+                        sb.add_css_class("cc-row")
+                        if s["is_default"]:
+                            sb.add_css_class("active")
+                        sb.connect("clicked", lambda _b, _id=s["id"]: (_launch_detached(["wpctl", "set-default", _id]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                        body_box.append(sb)
+                if au["sources"]:
+                    _section_lbl("INPUT DEVICES")
+                    for s in au["sources"][:4]:
+                        sb = Gtk.Button(label=("● " if s["is_default"] else "○ ") + s["description"][:38])
+                        sb.add_css_class("cc-row")
+                        if s["is_default"]:
+                            sb.add_css_class("active")
+                        sb.connect("clicked", lambda _b, _id=s["id"]: (_launch_detached(["wpctl", "set-default", _id]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                        body_box.append(sb)
+
+                if au["streams"]:
+                    _section_lbl("PER-APP STREAMS")
+                    for st in au["streams"][:6]:
+                        sr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        sl = Gtk.Label(label=st["app"][:16])
+                        sl.set_xalign(0.0)
+                        sl.set_width_chars(14)
+                        svl = Gtk.Label(label=f"{st['volume']}%")
+                        svl.add_css_class("cc-sub")
+                        ssc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 1)
+                        ssc.set_value(st["volume"])
+                        ssc.set_draw_value(False)
+                        ssc.set_hexpand(True)
+                        ssc.connect("value-changed", lambda sc, _id=st["id"], _vl=svl: (_vl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", _id, f"{int(sc.get_value())}%"])))
+                        sr.append(sl)
+                        sr.append(ssc)
+                        sr.append(svl)
+                        body_box.append(sr)
+
+            elif cur == "display":
+                dp = snap["display"]
+                hw = snap["hardware"]
+                _section_lbl("BRIGHTNESS & NIGHT LIGHT")
+                brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                blbl = Gtk.Label(label=f"{dp['brightness']}%")
+                blbl.add_css_class("cc-sub")
+                bsc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+                bsc.set_value(dp["brightness"])
+                bsc.set_draw_value(False)
+                bsc.set_hexpand(True)
+                bsc.connect("value-changed", lambda sc: (blbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["brightnessctl", "set", f"{int(sc.get_value())}%"])))
+                nl_btn = Gtk.Button(label=f"Night Light: {'ON' if dp['nightlight'] else 'OFF'}")
+                nl_btn.add_css_class("cc-pill")
+                if dp["nightlight"]:
+                    nl_btn.add_css_class("accent")
+                nl_btn.connect("clicked", lambda *_: (_toggle_nightlight(not dp["nightlight"]), GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])))
+                brow.append(bsc)
+                brow.append(blbl)
+                brow.append(nl_btn)
+                body_box.append(brow)
+
+                _section_lbl("TOP BAR MODE")
+                tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                tb_row.set_homogeneous(True)
+                for mode_id, mode_lbl in (("single", "Single Bar (32px)"), ("dual", "Dual Bar (60px)")):
+                    b = Gtk.Button(label=("● " if dp["top_bar_mode"] == mode_id else "") + mode_lbl)
+                    b.add_css_class("cc-pill")
+                    if dp["top_bar_mode"] == mode_id:
+                        b.add_css_class("accent")
+                    b.connect("clicked", lambda _b, _m=mode_id: (_launch_detached([_resolve_bin("aither-desktop"), "set-topbar", _m]), GLib.timeout_add(400, lambda: (cache.refresh_async(), False)[1])))
+                    tb_row.append(b)
+                body_box.append(tb_row)
+
+                if dp["monitors"]:
+                    _section_lbl("DISPLAY & HIDPI SCALE")
+                    for mon in dp["monitors"][:2]:
+                        ml = Gtk.Label(label=f"{mon['name']}: {mon['current_mode']} · scale {mon['scale']}")
+                        ml.set_xalign(0.0)
+                        ml.add_css_class("cc-sub")
+                        body_box.append(ml)
+                        srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        srow.set_homogeneous(True)
+                        for sc_s in SCALES:
+                            sb = Gtk.Button(label=sc_s)
+                            sb.add_css_class("cc-pill")
+                            if abs(float(sc_s) - mon["scale"]) < 0.02:
+                                sb.add_css_class("accent")
+
+                            def _set_sc(_b: Any, _mn: str = mon["name"], _md: str = mon["current_mode"], _sc: str = sc_s) -> None:
+                                if shutil.which("awnix-display"):
+                                    _launch_detached(["awnix-display", "set", _mn, _md, _sc])
+                                else:
+                                    _launch_detached(["hyprctl", "keyword", "monitor", f"{_mn},{_md},auto,{_sc}"])
+                                GLib.timeout_add(400, lambda: (cache.refresh_async(), False)[1])
+
+                            sb.connect("clicked", _set_sc)
+                            srow.append(sb)
+                        body_box.append(srow)
+
+                _section_lbl("HARDWARE, SNAPSHOTS & POWER")
+                bat = hw["battery"]
+                bat_s = f"{bat['percent']}% ({bat['status']})" if bat.get("percent") is not None else ("AC Power" if bat.get("on_ac") else "Battery")
+                sn = hw["snapshot"]
+                sn_s = f"Snapshots: {sn.get('count', '?')}" if sn.get("ok") else "Snapshots: ready"
+                au_hw = hw["auth"]
+                fp_s = f"FP: {len(au_hw.get('enrolled_fingers', []))}" if au_hw.get("fingerprint_available") else "FP: n/a"
+                fido_s = f"FIDO2: {len(au_hw.get('fido2_tokens', []))}"
+                hw_lbl = Gtk.Label(label=f"{bat_s} · {sn_s} · {fp_s} · {fido_s}")
+                hw_lbl.set_xalign(0.0)
+                hw_lbl.add_css_class("cc-sub")
+                body_box.append(hw_lbl)
+
+                qgrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                qgrid.set_column_homogeneous(True)
+                actions = [
+                    ("Power Menu", [_resolve_bin("awnix-power"), "menu"]),
+                    ("Save Snapshot", [_resolve_bin("awnix-snapshot"), "save", "--reason", "control-center"]),
+                    ("Arm Hibernate", ["foot", "--app-id=awnix-float", "-e", _resolve_bin("awnix-power"), "arm-hibernate"]),
+                    ("Enroll FP", ["foot", "--app-id=awnix-float", "-e", "fprintd-enroll"]),
+                    ("Theme Studio", [_resolve_bin("awnix-theme-studio")]),
+                    ("Install Dev Tools", ["foot", "--app-id=awnix-float", "-e", _resolve_bin("awnix-install"), *DEV_TOOLS]),
+                ]
+                for i, (lbl, cmd) in enumerate(actions):
+                    qb = Gtk.Button(label=lbl)
+                    qb.add_css_class("cc-pill")
+                    qb.connect("clicked", lambda _b, _c=cmd: (_launch_detached(_c), _hide_window()))
+                    qgrid.attach(qb, i % 2, i // 2, 1, 1)
+                body_box.append(qgrid)
+
+        for tk in VALID_TABS:
+            tb = Gtk.Button(label=tab_titles[tk])
+            tb.add_css_class("cc-tab")
+            tb.connect("clicked", lambda _b, _t=tk: (state.update({"active_tab": _t}), cache.refresh_async(), _render_tab()))
+            tab_btns[tk] = tb
+            tab_bar.append(tb)
+
+        close_btn.connect("clicked", lambda *_: _hide_window())
+        card.append(tab_bar)
+        card.append(scroll)
+
+        card_click = Gtk.GestureClick.new()
+        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(card_click)
+
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", lambda *_: _hide_window())
+        backdrop.add_controller(bg_click)
+        backdrop.append(card)
+
+        keys = Gtk.EventControllerKey.new()
+        keys.connect("key-pressed", lambda _c, keyval, _kc, _mod: (_hide_window(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(keys)
+        win.set_child(backdrop)
+
+        def _on_cache_update(_snap: Dict[str, Any]) -> None:
+            GLib.idle_add(lambda: (_render_tab() if win.get_visible() else None, False)[1])
+
+        cache = TelemetryCache(interval_s=5.0, on_update=_on_cache_update)
+        state["cache"] = cache
+        cache.start()
+
+        def _show_tab(tab: str) -> None:
+            if tab in VALID_TABS:
+                state["active_tab"] = tab
+            if LayerShell is not None and LayerShell.is_supported():
+                mon = _focused_gdk_monitor(Gdk.Display.get_default())
+                if mon is not None:
+                    LayerShell.set_monitor(win, mon)
+                LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            if (state["active_tab"], cache.version()) != (last_render[0], last_render[1]):
+                _render_tab()
+            win.set_visible(True)
+            win.present()
+            GLib.idle_add(lambda: (cache.refresh_async(), False)[1])
+
+        if daemon:
+            def _on_close_req(_w: Gtk.Window) -> bool:
+                _hide_window()
+                return True
+
+            win.connect("close-request", _on_close_req)
+            _render_tab()
+            win.set_visible(False)
+
+            def _handle_cmd(action: str, tab: str, ack: Optional[threading.Event]) -> None:
+                def _apply() -> bool:
+                    try:
+                        if action == "hide":
+                            _hide_window()
+                        elif action in ("show", "bench"):
+                            _show_tab(tab)
+                        else:  # toggle
+                            if win.get_visible() and state["active_tab"] == tab:
+                                _hide_window()
+                            else:
+                                _show_tab(tab)
+                    finally:
+                        if ack is not None:
+                            GLib.idle_add(lambda: (ack.set(), False)[1])
+                    return False
+
+                GLib.idle_add(_apply)
+
+            srv = ControlCenterSocketServer(_handle_cmd)
+            srv.start()
+            state["sock_srv"] = srv
+        else:
+            _show_tab(state["active_tab"])
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if state["cache"] is not None:
+            state["cache"].stop()
+        if state["sock_srv"] is not None:
+            state["sock_srv"].stop()
+    return 0
+
+
+def run_bench(tab: str = "wifi") -> int:
+    ok, dt_ms = send_daemon_command(f"bench {tab}", timeout=1.0)
+    if not ok:
+        print(json.dumps({"ok": False, "error": "awnix-control-center daemon socket not active"}))
+        return 1
+    send_daemon_command("hide", timeout=0.5)
+    print(json.dumps({"ok": dt_ms < 20.0, "summon_ms": round(dt_ms, 2), "target_ms": 20.0}))
+    return 0 if dt_ms < 20.0 else 1
+
+
+def run_self_test() -> int:
+    nets = parse_nmcli_wifi_list("*:AitherNet:92:WPA2\n :Guest\\:5G:61:WPA2\n :OpenCafe:40:--\n")
+    assert len(nets) == 3 and nets[0]["in_use"] and nets[1]["ssid"] == "Guest:5G" and not nets[2]["secured"]
+    devs = parse_bluetooth_devices(
+        "Device AA:BB:CC:11:22:33 Sony WH-1000XM5\n",
+        "Device AA:BB:CC:11:22:33 Sony WH-1000XM5\nDevice 11:22:33:44:55:66 Keychron\n",
+        "Device AA:BB:CC:11:22:33 Sony WH-1000XM5\n",
+        {"AA:BB:CC:11:22:33": "Battery Percentage: 0x55 (85)"},
+    )
+    assert devs[0]["connected"] and devs[0]["battery"] == 85 and not devs[1]["paired"]
+    pw = parse_pw_dump(json.dumps([
+        {"id": 41, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "s1", "node.description": "Speakers"}, "params": {"Props": [{"channelVolumes": [0.512, 0.512], "mute": False}]}}},
+        {"id": 99, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Stream/Output/Audio", "application.name": "Chromium"}, "params": {"Props": [{"channelVolumes": [1.0], "mute": False}]}}},
+    ]), default_sink_name="s1")
+    assert len(pw["sinks"]) == 1 and pw["sinks"][0]["is_default"] and pw["sinks"][0]["volume"] == 80
+    assert len(pw["streams"]) == 1 and pw["streams"][0]["app"] == "Chromium"
+    print("awnix-control-center --self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-control-center", description="AitherOS Obsidian Control Center")
+    ap.add_argument("--daemon", action="store_true", help="Run persistent pre-warmed GTK4 LayerShell daemon")
+    ap.add_argument("--tab", choices=VALID_TABS, default="wifi", help="Initial tab to open")
+    ap.add_argument("--toggle", action="store_true", help="Toggle control center visibility")
+    ap.add_argument("--show", action="store_true", help="Show control center")
+    ap.add_argument("--hide", action="store_true", help="Hide control center")
+    ap.add_argument("--bench", action="store_true", help="Benchmark daemon summon latency (<20ms target)")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.bench:
+        return run_bench(args.tab)
+    if args.daemon:
+        return run_control_center(daemon=True, initial_tab=args.tab)
+
+    action = "hide" if args.hide else ("show" if args.show else "toggle")
+    ok, _ = send_daemon_command(f"{action} {args.tab}")
+    if ok:
+        return 0
+    if args.hide:
+        return 0
+    return run_control_center(daemon=False, initial_tab=args.tab)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

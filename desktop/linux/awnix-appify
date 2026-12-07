@@ -1,41 +1,1285 @@
-#!/usr/bin/env bash
-# awnix-appify — 1-click "App Mode" pop-out for the active Chromium tab.
-# Copies the current tab URL, closes the tab, and reopens it as a chromeless
-# standalone desktop window (zero tab bar, zero URL bar) via awnix-open-app.
-set -euo pipefail
+#!/usr/bin/env python3
+"""awnix-appify — 5-Second Web App Installer, Pop-Out & Manager for AitherOS / awnix.
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
-    HYPRLAND_INSTANCE_SIGNATURE=$(ls -1 "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -n 1 || true)
-    export HYPRLAND_INSTANCE_SIGNATURE
-fi
+Modes:
+  awnix-appify                       Zero-arg backward-compat: pop out active Chromium tab via awnix-open-app
+  awnix-appify --gui                 Obsidian GTK4 LayerShell Web App Installer + 1-click Uninstall Manager
+  awnix-appify install <url> [--name N] [--icon PATH_OR_URL] [--deck Play|Create|Ops] [--pin-hotbar] [--launch] [--json]
+  awnix-appify remove <slug_or_id> [--json]
+  awnix-appify list [--json]
+  awnix-appify --self-test
+"""
+from __future__ import annotations
 
-CLS=$(hyprctl activewindow -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("class") or "").lower())' 2>/dev/null || echo "")
+import argparse
+import ctypes
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-if [[ "$CLS" != *chromium* && "$CLS" != *chrome* ]]; then
-    # Non-browser window: toggle maximize-in-place so it fills cleanly under the 2nd bar
-    hyprctl dispatch fullscreen 1 >/dev/null 2>&1 || true
-    exit 0
-fi
 
-# Save existing clipboard, focus address bar, copy URL
-PREV_CLIP=$(wl-paste --no-newline 2>/dev/null || true)
-hyprctl dispatch sendshortcut "CTRL, L, activewindow" >/dev/null 2>&1 || true
-sleep 0.12
-hyprctl dispatch sendshortcut "CTRL, C, activewindow" >/dev/null 2>&1 || true
-sleep 0.12
-URL=$(wl-paste --no-newline 2>/dev/null || true)
+VALID_DECKS = ("Play", "Create", "Ops")
 
-# Restore previous clipboard
-if [ -n "$PREV_CLIP" ]; then
-    printf '%s' "$PREV_CLIP" | wl-copy 2>/dev/null || true
-fi
+# Minimal 5x7 uppercase bitmap glyphs for crisp procedural Obsidian monogram PNGs
+_GLYPHS_5X7: Dict[str, Tuple[str, ...]] = {
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01111", "10000", "10000", "10000", "10000", "10000", "01111"),
+    "D": ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01111", "10000", "10000", "10111", "10001", "10001", "01110"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "10010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "0": ("01110", "10011", "10101", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("10010", "10010", "10010", "11111", "00010", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+}
 
-if [[ "$URL" =~ ^https?:// ]]; then
-    # Close the redundant browser tab and pop out as a chromeless app window
-    hyprctl dispatch sendshortcut "CTRL, W, activewindow" >/dev/null 2>&1 || true
-    sleep 0.08
-    nohup "$HOME/.local/bin/awnix-open-app" "$URL" >/dev/null 2>&1 </dev/null &
-else
-    notify-send -t 2500 "App Mode" "Focus a Chromium tab with an http/https URL first." 2>/dev/null || true
-fi
+
+def _default_paths(
+    config_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Path]:
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    cfg_root = (config_dir or (xdg_cfg / "awnix"))
+    apps_dir = (data_dir / "applications") if data_dir is not None else (xdg_data / "applications")
+    icons_dir = (data_dir / "awnix" / "icons" / "webapps") if data_dir is not None else (xdg_data / "awnix" / "icons" / "webapps")
+    return {
+        "cfg_dir": cfg_root,
+        "rolodex": cfg_root / "rolodex.json",
+        "hotbar": cfg_root / "mmo-hotbar-v2.json",
+        "hotbar_backups": cfg_root / "webapp-hotbar-backups.json",
+        "apps_dir": apps_dir,
+        "icons_dir": icons_dir,
+    }
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in sorted(Path(rt).glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = cand.name
+                break
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hd = Path(rt) / "hypr"
+        if hd.is_dir():
+            for cand in sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+    lb = str(Path.home() / ".local/bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def validate_url(url: str) -> str:
+    u = (url or "").strip()
+    if not u:
+        raise ValueError("URL cannot be empty")
+    if not re.match(r"^https?://", u, re.IGNORECASE):
+        if "://" in u:
+            raise ValueError(f"Unsupported URL scheme (expected http:// or https://): {u}")
+        u = f"https://{u}"
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid URL: {u}")
+    return u
+
+
+def compute_slug(url: str) -> str:
+    """Deterministic slug matching awnix-open-app: strip scheme, replace non-alnum with '-', max 40 chars."""
+    stripped = re.sub(r"^https?://", "", (url or "").strip(), flags=re.IGNORECASE)
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", stripped).strip("-")[:40]
+    return slug or "webapp"
+
+
+class _MetaParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_title = False
+        self.title_parts: List[str] = []
+        self.icons: List[Tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "title":
+            self.in_title = True
+        elif t == "meta" and attr_map.get("property", "").lower() == "og:title" and attr_map.get("content"):
+            if not self.title_parts:
+                self.title_parts.append(attr_map["content"])
+        elif t == "link":
+            rel = attr_map.get("rel", "").lower()
+            href = attr_map.get("href", "").strip()
+            if not href:
+                return
+            tokens = set(rel.split())
+            if "apple-touch-icon" in tokens or "apple-touch-icon-precomposed" in tokens:
+                score = 300
+            elif "icon" in tokens:
+                score = 200
+            elif "shortcut" in tokens and "icon" in tokens:
+                score = 180
+            else:
+                return
+            sizes = attr_map.get("sizes", "")
+            m = re.search(r"(\d+)x(\d+)", sizes)
+            if m:
+                score += min(256, int(m.group(1)))
+            if href.lower().endswith(".png"):
+                score += 20
+            elif href.lower().endswith(".svg"):
+                score += 15
+            self.icons.append((score, href))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self.in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+
+
+def parse_html_metadata(html_text: str, base_url: str) -> Tuple[str, List[str]]:
+    parser = _MetaParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    title = html.unescape("".join(parser.title_parts)).strip()
+    title = re.sub(r"\s+", " ", title)[:80]
+    ranked = sorted(parser.icons, key=lambda x: -x[0])
+    icon_urls: List[str] = []
+    seen = set()
+    for _score, href in ranked:
+        abs_url = urllib.parse.urljoin(base_url, href)
+        if abs_url not in seen:
+            seen.add(abs_url)
+            icon_urls.append(abs_url)
+    fallback_ico = urllib.parse.urljoin(base_url, "/favicon.ico")
+    if fallback_ico not in seen:
+        icon_urls.append(fallback_ico)
+    return title, icon_urls
+
+
+def fetch_page_metadata(url: str, timeout: float = 2.5) -> Tuple[str, List[str]]:
+    """Fetch <title> and candidate icon URLs within `timeout` seconds."""
+    norm_url = validate_url(url)
+    host = (urllib.parse.urlsplit(norm_url).hostname or "Web App").removeprefix("www.")
+    default_title = host.split(".")[0].capitalize() if host else "Web App"
+    default_icons = [urllib.parse.urljoin(norm_url, "/favicon.ico")]
+    req = urllib.request.Request(
+        norm_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AitherOS-awnix-appify/1.0",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read(256 * 1024)
+            if "html" in ctype or b"<title" in raw[:8192].lower() or b"<html" in raw[:8192].lower():
+                charset = "utf-8"
+                m = re.search(r"charset=([a-zA-Z0-9_-]+)", ctype)
+                if m:
+                    charset = m.group(1)
+                text = raw.decode(charset, errors="replace")
+                title, icons = parse_html_metadata(text, str(resp.geturl() or norm_url))
+                return (title or default_title), (icons or default_icons)
+    except Exception:
+        pass
+    return default_title, default_icons
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def generate_obsidian_monogram_png(name: str, out_path: Path, size: int = 64) -> Path:
+    """Generate a crisp Obsidian-styled RGBA monogram PNG with zero external dependencies."""
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", (name or "AW").upper()) if w]
+    if len(words) >= 2:
+        mono = words[0][0] + words[1][0]
+    elif words:
+        mono = words[0][:2]
+    else:
+        mono = "AW"
+
+    # Palette colors matching Aitherium Obsidian
+    bg = (7, 8, 11, 255)
+    surface = (14, 18, 28, 255)
+    border = (0, 229, 255, 220)
+    fg = (241, 245, 249, 255)
+    accent = (0, 229, 255, 255)
+
+    pixels = bytearray(size * size * 4)
+    radius = 12
+
+    def _set_px(x: int, y: int, rgba: Tuple[int, int, int, int]) -> None:
+        if 0 <= x < size and 0 <= y < size:
+            off = (y * size + x) * 4
+            pixels[off : off + 4] = bytes(rgba)
+
+    for y in range(size):
+        for x in range(size):
+            # Rounded square mask
+            dx = max(radius - x, 0, x - (size - 1 - radius))
+            dy = max(radius - y, 0, y - (size - 1 - radius))
+            dist2 = dx * dx + dy * dy
+            if dist2 > radius * radius:
+                _set_px(x, y, (0, 0, 0, 0))
+            elif dist2 >= (radius - 2) * (radius - 2) and (dx > 0 or dy > 0):
+                _set_px(x, y, border)
+            elif x in (0, 1, size - 2, size - 1) or y in (0, 1, size - 2, size - 1):
+                _set_px(x, y, border)
+            elif y < size // 2:
+                _set_px(x, y, surface)
+            else:
+                _set_px(x, y, bg)
+
+    # Render 1 or 2 centered 5x7 glyphs scaled 4x
+    scale = 4
+    glyph_w = 5 * scale
+    glyph_h = 7 * scale
+    gap = 4 if len(mono) == 2 else 0
+    total_w = len(mono) * glyph_w + gap
+    start_x = (size - total_w) // 2
+    start_y = (size - glyph_h) // 2
+
+    for gi, ch in enumerate(mono):
+        bitmap = _GLYPHS_5X7.get(ch, _GLYPHS_5X7["A"])
+        col = accent if gi == 0 else fg
+        gx0 = start_x + gi * (glyph_w + gap)
+        for ry, row_str in enumerate(bitmap):
+            for rx, bit in enumerate(row_str):
+                if bit == "1":
+                    for sy in range(scale):
+                        for sx in range(scale):
+                            _set_px(gx0 + rx * scale + sx, start_y + ry * scale + sy, col)
+
+    raw_rows = bytearray()
+    stride = size * 4
+    for y in range(size):
+        raw_rows.append(0)
+        raw_rows.extend(pixels[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=6))
+        + _png_chunk(b"IEND", b"")
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".png.tmp")
+    tmp.write_bytes(png_bytes)
+    tmp.replace(out_path)
+    return out_path
+
+
+def _detect_image_ext(data: bytes, url_or_path: str = "") -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    head_l = data[:512].lstrip().lower()
+    if head_l.startswith(b"<svg") or b"<svg" in head_l:
+        return ".svg"
+    if data.startswith(b"\x00\x00\x01\x00"):
+        return ".ico"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def fetch_or_generate_icon(
+    slug: str,
+    name: str,
+    icons_dir: Path,
+    icon_override: str = "",
+    icon_candidates: Sequence[str] = (),
+    timeout: float = 2.5,
+) -> Path:
+    icons_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any old icon extensions for this slug
+    for old in icons_dir.glob(f"{slug}.*"):
+        old.unlink(missing_ok=True)
+
+    ov = (icon_override or "").strip()
+    if ov:
+        local_p = Path(ov).expanduser()
+        if local_p.is_file():
+            raw = local_p.read_bytes()
+            ext = _detect_image_ext(raw, str(local_p))
+            if ext:
+                dst = icons_dir / f"{slug}{ext}"
+                dst.write_bytes(raw)
+                return dst
+
+    urls: List[str] = []
+    if ov and re.match(r"^https?://", ov, re.IGNORECASE):
+        urls.append(ov)
+    urls.extend(icon_candidates)
+
+    for u in urls:
+        try:
+            req = urllib.request.Request(
+                u,
+                headers={"User-Agent": "Mozilla/5.0 AitherOS-awnix-appify/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(512 * 1024)
+            ext = _detect_image_ext(raw, u)
+            if ext in (".png", ".svg", ".jpg", ".webp", ".ico"):
+                dst = icons_dir / f"{slug}{ext}"
+                tmp = dst.with_suffix(ext + ".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(dst)
+                return dst
+        except Exception:
+            continue
+
+    return generate_obsidian_monogram_png(name, icons_dir / f"{slug}.png")
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def upsert_rolodex_entry(
+    rolodex_path: Path,
+    slug: str,
+    name: str,
+    url: str,
+    deck: str,
+    desktop_path: Path,
+    icon_path: Path,
+) -> None:
+    items: List[Dict[str, Any]] = []
+    version = 2
+    if rolodex_path.is_file():
+        try:
+            raw = json.loads(rolodex_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+                items = [dict(x) for x in raw["items"] if isinstance(x, dict)]
+                version = int(raw.get("version") or 2)
+            elif isinstance(raw, list):
+                items = [dict(x) for x in raw if isinstance(x, dict)]
+        except Exception:
+            items = []
+
+    item_id = f"webapp-{slug}"
+    new_entry: Dict[str, Any] = {
+        "id": item_id,
+        "title": name,
+        "subtitle": url,
+        "kind": "url",
+        "target": url,
+        "deck": deck if deck in VALID_DECKS else "Ops",
+        "favorite": True,
+        "openMode": "window",
+        "desktopFile": str(desktop_path),
+        "icon": str(icon_path),
+        "adminOnly": False,
+    }
+    replaced = False
+    for idx, it in enumerate(items):
+        if str(it.get("id") or "") == item_id:
+            new_entry["order"] = idx
+            items[idx] = new_entry
+            replaced = True
+            break
+    if not replaced:
+        new_entry["order"] = len(items)
+        items.append(new_entry)
+    for idx, it in enumerate(items):
+        it["order"] = idx
+    _atomic_write_json(rolodex_path, {"version": version, "items": items})
+
+
+def remove_rolodex_entry(rolodex_path: Path, slug: str) -> bool:
+    if not rolodex_path.is_file():
+        return False
+    try:
+        raw = json.loads(rolodex_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+        items = raw["items"]
+        version = int(raw.get("version") or 2)
+    elif isinstance(raw, list):
+        items = raw
+        version = 2
+    else:
+        return False
+    target_id = f"webapp-{slug}"
+    kept = [it for it in items if isinstance(it, dict) and str(it.get("id") or "") != target_id]
+    if len(kept) == len(items):
+        return False
+    for idx, it in enumerate(kept):
+        it["order"] = idx
+    _atomic_write_json(rolodex_path, {"version": version, "items": kept})
+    return True
+
+
+def _default_hotbar_slots(prefix: str = "app") -> List[Dict[str, str]]:
+    return [
+        {"key": f"F{i + 1}", "id": "", "icon": "\uf0ac", "color": "#00E5FF", "label": f"Slot{i + 1}", "cmd": "", "match": ""}
+        for i in range(10)
+    ]
+
+
+def pin_to_hotbar_inplace(
+    hotbar_path: Path,
+    backups_path: Path,
+    slug: str,
+    name: str,
+    url: str,
+) -> int:
+    """Update one slot IN-PLACE inside the fixed 10-slot apps2 array (len == 10 strictly preserved)."""
+    cfg: Dict[str, Any] = {}
+    if hotbar_path.is_file():
+        try:
+            loaded = json.loads(hotbar_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    if not (isinstance(cfg.get("apps1"), list) and len(cfg["apps1"]) == 10):
+        cfg["apps1"] = _default_hotbar_slots("apps1")
+    if not (isinstance(cfg.get("apps2"), list) and len(cfg["apps2"]) == 10):
+        cfg["apps2"] = _default_hotbar_slots("apps2")
+
+    apps2: List[Dict[str, Any]] = [dict(x) if isinstance(x, dict) else {} for x in cfg["apps2"]]
+    assert len(apps2) == 10
+
+    target_id = f"webapp-{slug}"
+    target_idx: Optional[int] = None
+    for idx, slot in enumerate(apps2):
+        if str(slot.get("id") or "") == target_id or str(slot.get("match") or "") == f"awnix-app-{slug}":
+            target_idx = idx
+            break
+    if target_idx is None:
+        for idx, slot in enumerate(apps2):
+            if not str(slot.get("cmd") or "").strip():
+                target_idx = idx
+                break
+    if target_idx is None:
+        target_idx = 9  # Replace last slot F10 in-place, never append!
+
+    # Save previous slot for clean restore on uninstall
+    backups: Dict[str, Any] = {}
+    if backups_path.is_file():
+        try:
+            loaded_b = json.loads(backups_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_b, dict):
+                backups = loaded_b
+        except Exception:
+            backups = {}
+    if slug not in backups and str(apps2[target_idx].get("id") or "") != target_id:
+        backups[slug] = {"index": target_idx, "slot": dict(apps2[target_idx])}
+        _atomic_write_json(backups_path, backups)
+
+    key_name = str(apps2[target_idx].get("key") or f"F{target_idx + 1}")
+    apps2[target_idx] = {
+        "key": key_name,
+        "id": target_id,
+        "icon": "\uf0ac",
+        "color": "#00E5FF",
+        "label": (name or slug)[:10],
+        "cmd": f"~/.local/bin/awnix-open-app {shlex.quote(url)} {slug}",
+        "match": f"awnix-app-{slug}",
+    }
+    cfg["apps2"] = apps2
+    assert len(cfg["apps2"]) == 10
+    _atomic_write_json(hotbar_path, cfg)
+    return target_idx
+
+
+def unpin_from_hotbar_inplace(
+    hotbar_path: Path,
+    backups_path: Path,
+    slug: str,
+) -> bool:
+    if not hotbar_path.is_file():
+        return False
+    try:
+        cfg = json.loads(hotbar_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(cfg, dict) or not (isinstance(cfg.get("apps2"), list) and len(cfg["apps2"]) == 10):
+        return False
+
+    backups: Dict[str, Any] = {}
+    if backups_path.is_file():
+        try:
+            loaded_b = json.loads(backups_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_b, dict):
+                backups = loaded_b
+        except Exception:
+            backups = {}
+
+    target_id = f"webapp-{slug}"
+    changed = False
+    apps2 = [dict(x) if isinstance(x, dict) else {} for x in cfg["apps2"]]
+    for idx, slot in enumerate(apps2):
+        if str(slot.get("id") or "") == target_id or str(slot.get("match") or "") == f"awnix-app-{slug}":
+            saved = backups.pop(slug, None)
+            if isinstance(saved, dict) and isinstance(saved.get("slot"), dict):
+                apps2[idx] = dict(saved["slot"])
+            else:
+                apps2[idx] = {
+                    "key": str(slot.get("key") or f"F{idx + 1}"),
+                    "id": "",
+                    "icon": "\uf0ac",
+                    "color": "#00E5FF",
+                    "label": f"Slot{idx + 1}",
+                    "cmd": "",
+                    "match": "",
+                }
+            changed = True
+
+    if changed:
+        cfg["apps2"] = apps2
+        assert len(cfg["apps2"]) == 10
+        _atomic_write_json(hotbar_path, cfg)
+        _atomic_write_json(backups_path, backups)
+    return changed
+
+
+def _launch_webapp(url: str, slug: str) -> None:
+    env = _hypr_env()
+    local_open = Path.home() / ".local/bin/awnix-open-app"
+    exe = str(local_open) if local_open.is_file() else "awnix-open-app"
+    try:
+        subprocess.Popen(
+            [exe, url, slug],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def install_webapp(
+    url: str,
+    name: str = "",
+    icon: str = "",
+    deck: str = "Ops",
+    pin_hotbar: bool = False,
+    launch: bool = False,
+    timeout: float = 2.5,
+    config_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    fetch_remote: bool = True,
+) -> Dict[str, Any]:
+    norm_url = validate_url(url)
+    slug = compute_slug(norm_url)
+    paths = _default_paths(config_dir=config_dir, data_dir=data_dir)
+    chosen_deck = deck if deck in VALID_DECKS else "Ops"
+
+    fetched_title = ""
+    icon_candidates: List[str] = []
+    if fetch_remote and (not name or not icon):
+        fetched_title, icon_candidates = fetch_page_metadata(norm_url, timeout=timeout)
+    final_name = (name or fetched_title or slug).strip()[:80]
+
+    icon_path = fetch_or_generate_icon(
+        slug=slug,
+        name=final_name,
+        icons_dir=paths["icons_dir"],
+        icon_override=icon,
+        icon_candidates=icon_candidates if fetch_remote else (),
+        timeout=timeout,
+    )
+
+    paths["apps_dir"].mkdir(parents=True, exist_ok=True)
+    desktop_path = paths["apps_dir"] / f"awnix-webapp-{slug}.desktop"
+    exec_url = shlex.quote(norm_url) if any(ch in norm_url for ch in " \t\"'&;?$") else norm_url
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={final_name}\n"
+        "GenericName=Web Application\n"
+        f"Comment={norm_url}\n"
+        f"Exec=awnix-open-app {exec_url} {slug}\n"
+        f"Icon={icon_path}\n"
+        "Terminal=false\n"
+        "Categories=Network;WebApp;\n"
+        f"StartupWMClass=awnix-app-{slug}\n"
+        "StartupNotify=false\n"
+        f"X-Awnix-WebApp-Slug={slug}\n"
+        f"X-Awnix-WebApp-URL={norm_url}\n"
+        f"X-Awnix-WebApp-Deck={chosen_deck}\n"
+    )
+    tmp_d = desktop_path.with_suffix(".desktop.tmp")
+    tmp_d.write_text(desktop_content, encoding="utf-8")
+    tmp_d.replace(desktop_path)
+
+    upsert_rolodex_entry(
+        rolodex_path=paths["rolodex"],
+        slug=slug,
+        name=final_name,
+        url=norm_url,
+        deck=chosen_deck,
+        desktop_path=desktop_path,
+        icon_path=icon_path,
+    )
+
+    pinned_slot: Optional[int] = None
+    if pin_hotbar:
+        pinned_slot = pin_to_hotbar_inplace(
+            hotbar_path=paths["hotbar"],
+            backups_path=paths["hotbar_backups"],
+            slug=slug,
+            name=final_name,
+            url=norm_url,
+        )
+
+    if shutil.which("update-desktop-database"):
+        try:
+            subprocess.Popen(
+                ["update-desktop-database", str(paths["apps_dir"])],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    if launch:
+        _launch_webapp(norm_url, slug)
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "id": f"webapp-{slug}",
+        "name": final_name,
+        "url": norm_url,
+        "deck": chosen_deck,
+        "icon": str(icon_path),
+        "desktop": str(desktop_path),
+        "pinned_hotbar_slot": pinned_slot,
+        "launched": bool(launch),
+    }
+
+
+def _normalize_slug_arg(slug_or_id: str) -> str:
+    s = (slug_or_id or "").strip()
+    if s.endswith(".desktop"):
+        s = s[:-8]
+    if s.startswith("awnix-webapp-"):
+        s = s[len("awnix-webapp-") :]
+    elif s.startswith("webapp-"):
+        s = s[len("webapp-") :]
+    return s
+
+
+def remove_webapp(
+    slug_or_id: str,
+    config_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    slug = _normalize_slug_arg(slug_or_id)
+    if not slug:
+        return {"ok": False, "error": "Empty web app slug"}
+    paths = _default_paths(config_dir=config_dir, data_dir=data_dir)
+    desktop_path = paths["apps_dir"] / f"awnix-webapp-{slug}.desktop"
+    removed_desktop = False
+    if desktop_path.is_file():
+        desktop_path.unlink(missing_ok=True)
+        removed_desktop = True
+
+    removed_icons = 0
+    if paths["icons_dir"].is_dir():
+        for icon_f in paths["icons_dir"].glob(f"{slug}.*"):
+            icon_f.unlink(missing_ok=True)
+            removed_icons += 1
+
+    removed_rolodex = remove_rolodex_entry(paths["rolodex"], slug)
+    restored_hotbar = unpin_from_hotbar_inplace(paths["hotbar"], paths["hotbar_backups"], slug)
+
+    return {
+        "ok": removed_desktop or removed_rolodex or restored_hotbar or removed_icons > 0,
+        "slug": slug,
+        "removed_desktop": removed_desktop,
+        "removed_icons": removed_icons,
+        "removed_rolodex": removed_rolodex,
+        "restored_hotbar": restored_hotbar,
+    }
+
+
+def list_webapps(
+    config_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, str]]:
+    paths = _default_paths(config_dir=config_dir, data_dir=data_dir)
+    out: List[Dict[str, str]] = []
+    if not paths["apps_dir"].is_dir():
+        return out
+    for p in sorted(paths["apps_dir"].glob("awnix-webapp-*.desktop")):
+        fields: Dict[str, str] = {}
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = ln.strip()
+                if "=" in s and not s.startswith("[") and not s.startswith("#"):
+                    k, _, v = s.partition("=")
+                    fields.setdefault(k.strip(), v.strip())
+        except OSError:
+            continue
+        slug = fields.get("X-Awnix-WebApp-Slug") or p.stem.removeprefix("awnix-webapp-")
+        out.append({
+            "slug": slug,
+            "id": f"webapp-{slug}",
+            "name": fields.get("Name") or slug,
+            "url": fields.get("X-Awnix-WebApp-URL") or fields.get("Comment") or "",
+            "deck": fields.get("X-Awnix-WebApp-Deck") or "Ops",
+            "icon": fields.get("Icon") or "",
+            "desktop": str(p),
+        })
+    return out
+
+
+def pop_out_active_tab() -> int:
+    """Zero-argument legacy behavior: pop out active Chromium tab via awnix-open-app."""
+    env = _hypr_env()
+    cls = ""
+    try:
+        out = subprocess.check_output(["hyprctl", "activewindow", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+        cls = str(json.loads(out or "{}").get("class") or "").lower()
+    except Exception:
+        cls = ""
+
+    if "chromium" not in cls and "chrome" not in cls:
+        subprocess.run(["hyprctl", "dispatch", "fullscreen", "1"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return 0
+
+    prev_clip = ""
+    try:
+        prev_clip = subprocess.check_output(["wl-paste", "--no-newline"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+    except Exception:
+        prev_clip = ""
+
+    subprocess.run(["hyprctl", "dispatch", "sendshortcut", "CTRL, L, activewindow"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    time.sleep(0.12)
+    subprocess.run(["hyprctl", "dispatch", "sendshortcut", "CTRL, C, activewindow"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    time.sleep(0.12)
+
+    url = ""
+    try:
+        url = subprocess.check_output(["wl-paste", "--no-newline"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+    except Exception:
+        url = ""
+
+    if prev_clip:
+        subprocess.run(["wl-copy"], input=prev_clip, env=env, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if re.match(r"^https?://", url, re.IGNORECASE):
+        subprocess.run(["hyprctl", "dispatch", "sendshortcut", "CTRL, W, activewindow"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        time.sleep(0.08)
+        local_open = Path.home() / ".local/bin/awnix-open-app"
+        exe = str(local_open) if local_open.is_file() else "awnix-open-app"
+        subprocess.Popen([exe, url], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+    else:
+        subprocess.run(
+            ["notify-send", "-t", "2500", "App Mode", "Focus a Chromium tab with an http/https URL first."],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return 0
+
+
+OBSIDIAN_CSS = b"""
+window.awnix-appify {
+    background-color: transparent;
+}
+.ap-shell {
+    background-color: rgba(7, 8, 11, 0.96);
+    border: 1px solid #1E2433;
+    border-radius: 12px;
+    padding: 16px;
+    color: #F1F5F9;
+}
+.ap-card {
+    background-color: #0C0E13;
+    border: 1px solid #1E2433;
+    border-radius: 10px;
+    padding: 12px;
+}
+.ap-title {
+    font-family: "Inter", sans-serif;
+    font-size: 15px;
+    font-weight: 700;
+    color: #F1F5F9;
+}
+.ap-sub {
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    color: #94A3B8;
+}
+.ap-label {
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    color: #CBD5E1;
+}
+entry.ap-entry {
+    background-color: #07080B;
+    color: #F1F5F9;
+    border: 1px solid #1E2433;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+}
+entry.ap-entry:focus-within {
+    border-color: #00E5FF;
+}
+button.ap-btn {
+    background-color: #141824;
+    color: #E2E8F0;
+    border: 1px solid #263147;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+button.ap-primary {
+    background-color: rgba(0, 229, 255, 0.16);
+    color: #00E5FF;
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-size: 12px;
+    font-weight: 700;
+}
+button.ap-danger {
+    background-color: rgba(248, 113, 113, 0.14);
+    color: #F87171;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.ap-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.10);
+    border: 1px solid rgba(0, 229, 255, 0.30);
+    border-radius: 5px;
+    padding: 2px 6px;
+}
+row.ap-row {
+    background-color: #0C0E13;
+    border: 1px solid #171C28;
+    border-radius: 8px;
+    margin-bottom: 4px;
+    padding: 8px 10px;
+}
+"""
+
+
+def _run_gui() -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.appify", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(OBSIDIAN_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="AitherOS Web App Installer")
+        win.add_css_class("awnix-appify")
+        win.set_default_size(680, 620)
+        win.set_resizable(False)
+        win.set_decorated(False)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-appify")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.add_css_class("ap-shell")
+        win.set_child(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tbox.set_hexpand(True)
+        title_lbl = Gtk.Label(label="Web App Installer (URL -> Native App)", xalign=0.0)
+        title_lbl.add_css_class("ap-title")
+        sub_lbl = Gtk.Label(label="Auto-fetches title & icon, generates .desktop, adds to Rolodex & optional Hotbar slot", xalign=0.0)
+        sub_lbl.add_css_class("ap-sub")
+        tbox.append(title_lbl)
+        tbox.append(sub_lbl)
+        close_btn = Gtk.Button(label="Esc")
+        close_btn.add_css_class("ap-btn")
+        close_btn.connect("clicked", lambda _b: win.close())
+        hdr.append(tbox)
+        hdr.append(close_btn)
+        root.append(hdr)
+
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        form.add_css_class("ap-card")
+        root.append(form)
+
+        url_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        url_entry = Gtk.Entry()
+        url_entry.add_css_class("ap-entry")
+        url_entry.set_hexpand(True)
+        url_entry.set_placeholder_text("https://app.example.com")
+        fetch_btn = Gtk.Button(label="Fetch Info")
+        fetch_btn.add_css_class("ap-btn")
+        url_row.append(url_entry)
+        url_row.append(fetch_btn)
+        form.append(url_row)
+
+        meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        name_entry = Gtk.Entry()
+        name_entry.add_css_class("ap-entry")
+        name_entry.set_hexpand(True)
+        name_entry.set_placeholder_text("App Name (auto-detected)")
+
+        icon_entry = Gtk.Entry()
+        icon_entry.add_css_class("ap-entry")
+        icon_entry.set_hexpand(True)
+        icon_entry.set_placeholder_text("Icon URL or local path (optional)")
+        meta_row.append(name_entry)
+        meta_row.append(icon_entry)
+        form.append(meta_row)
+
+        opt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        deck_lbl = Gtk.Label(label="Deck:")
+        deck_lbl.add_css_class("ap-label")
+        deck_combo = Gtk.DropDown.new_from_strings(list(VALID_DECKS))
+        deck_combo.set_selected(2)  # Ops default
+        pin_check = Gtk.CheckButton(label="Pin to MMO Hotbar")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        install_btn = Gtk.Button(label="Install & Launch")
+        install_btn.add_css_class("ap-primary")
+        opt_row.append(deck_lbl)
+        opt_row.append(deck_combo)
+        opt_row.append(pin_check)
+        opt_row.append(spacer)
+        opt_row.append(install_btn)
+        form.append(opt_row)
+
+        status_lbl = Gtk.Label(label="Ready.", xalign=0.0)
+        status_lbl.add_css_class("ap-sub")
+        form.append(status_lbl)
+
+        list_hdr = Gtk.Label(label="Installed Web Apps (1-Click Launch or Uninstall)", xalign=0.0)
+        list_hdr.add_css_class("ap-label")
+        root.append(list_hdr)
+
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(listbox)
+        root.append(scroll)
+
+        def _refresh_list() -> None:
+            child = listbox.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                listbox.remove(child)
+                child = nxt
+            apps = list_webapps()
+            if not apps:
+                empty = Gtk.Label(label="No installed web apps yet.", xalign=0.0)
+                empty.add_css_class("ap-sub")
+                row = Gtk.ListBoxRow()
+                row.add_css_class("ap-row")
+                row.set_child(empty)
+                listbox.append(row)
+                return
+            for item in apps:
+                row = Gtk.ListBoxRow()
+                row.add_css_class("ap-row")
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                if item["icon"] and Path(item["icon"]).is_file():
+                    img = Gtk.Image.new_from_file(item["icon"])
+                    img.set_pixel_size(28)
+                    hb.append(img)
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info.set_hexpand(True)
+                nl = Gtk.Label(label=item["name"], xalign=0.0)
+                nl.add_css_class("ap-label")
+                ul = Gtk.Label(label=item["url"], xalign=0.0)
+                ul.add_css_class("ap-sub")
+                ul.set_ellipsize(3)
+                info.append(nl)
+                info.append(ul)
+                badge = Gtk.Label(label=item["deck"])
+                badge.add_css_class("ap-badge")
+                launch_b = Gtk.Button(label="Launch")
+                launch_b.add_css_class("ap-btn")
+                launch_b.connect("clicked", lambda _b, it=item: (_launch_webapp(it["url"], it["slug"]), win.close()))
+                rem_b = Gtk.Button(label="Uninstall")
+                rem_b.add_css_class("ap-danger")
+                rem_b.connect("clicked", lambda _b, sl=item["slug"]: (remove_webapp(sl), _refresh_list(), status_lbl.set_label(f"Removed {sl}")))
+                hb.append(info)
+                hb.append(badge)
+                hb.append(launch_b)
+                hb.append(rem_b)
+                row.set_child(hb)
+                listbox.append(row)
+
+        def _do_fetch(_btn: Any = None) -> None:
+            raw = url_entry.get_text().strip()
+            if not raw:
+                return
+            status_lbl.set_label("Fetching title & icon...")
+
+            def _worker() -> None:
+                try:
+                    t, icons = fetch_page_metadata(raw, timeout=2.5)
+                    best_icon = icons[0] if icons else ""
+                    GLib.idle_add(
+                        lambda: (
+                            name_entry.set_text(t) if not name_entry.get_text().strip() else None,
+                            icon_entry.set_text(best_icon) if (best_icon and not icon_entry.get_text().strip()) else None,
+                            status_lbl.set_label(f"Detected: {t}"),
+                        )
+                    )
+                except Exception as exc:
+                    GLib.idle_add(lambda: status_lbl.set_label(f"Fetch note: {exc}"))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _do_install(_btn: Any = None) -> None:
+            raw = url_entry.get_text().strip()
+            if not raw:
+                status_lbl.set_label("Enter a valid http:// or https:// URL.")
+                return
+            deck_idx = deck_combo.get_selected()
+            deck = VALID_DECKS[deck_idx] if 0 <= deck_idx < len(VALID_DECKS) else "Ops"
+            nm = name_entry.get_text().strip()
+            ic = icon_entry.get_text().strip()
+            pin = pin_check.get_active()
+            install_btn.set_sensitive(False)
+            status_lbl.set_label("Installing web app...")
+
+            def _worker() -> None:
+                try:
+                    res = install_webapp(raw, name=nm, icon=ic, deck=deck, pin_hotbar=pin, launch=True)
+                    GLib.idle_add(
+                        lambda: (
+                            install_btn.set_sensitive(True),
+                            url_entry.set_text(""),
+                            name_entry.set_text(""),
+                            icon_entry.set_text(""),
+                            status_lbl.set_label(f"Installed & launched: {res['name']}"),
+                            _refresh_list(),
+                        )
+                    )
+                except Exception as exc:
+                    GLib.idle_add(lambda: (install_btn.set_sensitive(True), status_lbl.set_label(f"Install failed: {exc}")))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        fetch_btn.connect("clicked", _do_fetch)
+        url_entry.connect("activate", _do_fetch)
+        install_btn.connect("clicked", _do_install)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        _refresh_list()
+        win.present()
+        url_entry.grab_focus()
+
+    app.connect("activate", on_activate)
+    return int(app.run([]))
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    assert compute_slug("https://app.aitherium.com/workspace/chats") == "app-aitherium-com-workspace-chats"
+    title, icons = parse_html_metadata(
+        '<html><head><title>Linear · Issues</title><link rel="apple-touch-icon" href="/apple.png"></head></html>',
+        "https://linear.app/team",
+    )
+    assert title == "Linear · Issues"
+    assert icons[0] == "https://linear.app/apple.png"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-appify-test-") as td:
+        tmp = Path(td)
+        cfg_d = tmp / "cfg"
+        data_d = tmp / "data"
+        res = install_webapp(
+            "https://linear.app/inbox",
+            name="Linear",
+            deck="Ops",
+            pin_hotbar=True,
+            launch=False,
+            config_dir=cfg_d,
+            data_dir=data_d,
+            fetch_remote=False,
+        )
+        assert res["ok"] and Path(res["desktop"]).is_file()
+        assert Path(res["icon"]).is_file()
+        hb = json.loads((cfg_d / "mmo-hotbar-v2.json").read_text(encoding="utf-8"))
+        assert len(hb["apps2"]) == 10
+        listed = list_webapps(config_dir=cfg_d, data_dir=data_d)
+        assert len(listed) == 1 and listed[0]["slug"] == res["slug"]
+        rem = remove_webapp(res["slug"], config_dir=cfg_d, data_dir=data_d)
+        assert rem["ok"] and not Path(res["desktop"]).exists()
+        hb_after = json.loads((cfg_d / "mmo-hotbar-v2.json").read_text(encoding="utf-8"))
+        assert len(hb_after["apps2"]) == 10
+
+    print(json.dumps({"ok": True, "slug": res["slug"], "hotbar_len": 10}, indent=2))
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) <= 1:
+        return pop_out_active_tab()
+
+    if argv[1] == "--gui":
+        return _run_gui()
+    if argv[1] == "--self-test":
+        return run_self_test()
+
+    parser = argparse.ArgumentParser(prog="awnix-appify", description="AitherOS Web App Installer")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_inst = sub.add_parser("install", help="Install a URL as an isolated native web app")
+    p_inst.add_argument("url")
+    p_inst.add_argument("--name", default="")
+    p_inst.add_argument("--icon", default="")
+    p_inst.add_argument("--deck", default="Ops", choices=list(VALID_DECKS))
+    p_inst.add_argument("--pin-hotbar", action="store_true")
+    p_inst.add_argument("--launch", action="store_true")
+    p_inst.add_argument("--json", action="store_true")
+
+    p_rem = sub.add_parser("remove", help="Uninstall an installed web app")
+    p_rem.add_argument("slug_or_id")
+    p_rem.add_argument("--json", action="store_true")
+
+    p_lst = sub.add_parser("list", help="List installed web apps")
+    p_lst.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(list(argv[1:]))
+    if args.cmd == "install":
+        res = install_webapp(
+            args.url,
+            name=args.name,
+            icon=args.icon,
+            deck=args.deck,
+            pin_hotbar=args.pin_hotbar,
+            launch=args.launch,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Installed {res['name']} -> {res['desktop']}")
+        return 0
+    if args.cmd == "remove":
+        res = remove_webapp(args.slug_or_id)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Removed {res['slug']}" if res["ok"] else f"Not found: {res['slug']}")
+        return 0 if res["ok"] else 1
+    if args.cmd == "list":
+        items = list_webapps()
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for it in items:
+                print(f"{it['slug']:<32s}  {it['deck']:<7s}  {it['name']}  ({it['url']})")
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""awnix-doctor — Self-Healing Desktop Diagnostics & Fix with Aither.
+
+Checks:
+  1. hyprland_layers   - hyprctl configerrors, layers/monitors, reserved[0] & no duplicate left rail
+  2. chatterbox_voice  - http://127.0.0.1:8768/health (Chatterbox-Turbo)
+  3. awsh_and_awm      - http://127.0.0.1:10001/health + /usr/bin/awm doctor
+  4. network_and_bt    - nmcli radio wifi, active connection, bluetoothctl show
+  5. aithermesh        - tailscale status --json + 100.64.0.1:8124 / 100.64.0.2:8126 / :8098
+  6. snapshots         - awnix-snapshot status --json & awnix-snapshot.service
+  7. critical_units    - systemctl --user is-active for protected & Wave 1/2 daemons
+  8. hygiene           - hardcoded /home/<user>/ paths or stale .bak-* / .old clutter in ~/.local/bin/
+
+Usage:
+  awnix-doctor [--gui] [--json] [--fix] [--ask-aither] [--self-test]
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+CRITICAL_USER_UNITS: Tuple[str, ...] = (
+    "awnix-fairy-voice.service",
+    "awnix-idle.service",
+    "awnix-power-guard.service",
+    "awnix-snapshot.service",
+    "awsh-agent.service",
+    "aitheros-addon-voice-cloner.service",
+    "awnix-waybar-top.service",
+    "aither-desktop.service",
+    "awnix-control-center.service",
+    "awnix-palette.service",
+    "awnix-radial.service",
+)
+
+
+def _http_probe(url: str, timeout: float = 1.0) -> Tuple[bool, str]:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(512).decode("utf-8", errors="replace").strip()
+            return (200 <= resp.status < 400), f"HTTP {resp.status} {body[:100]}".strip()
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _tcp_probe(host: str, port: int, timeout: float = 1.0) -> Tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"{host}:{port} reachable"
+    except OSError as exc:
+        return False, f"{host}:{port} unreachable ({exc})"
+
+
+def _run_cmd(argv: Sequence[str], timeout: float = 2.0) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, out
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def check_hyprland_layers(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> Dict[str, Any]:
+    if not shutil.which("hyprctl"):
+        return {"id": "hyprland_layers", "title": "Hyprland Layers & Config", "status": "warn", "summary": "hyprctl not installed", "detail": "", "fixable": False}
+    rc_e, errs = run_fn(["hyprctl", "configerrors"], timeout=1.5)
+    rc_l, layers_raw = run_fn(["hyprctl", "layers", "-j"], timeout=1.5)
+    rc_m, mons_raw = run_fn(["hyprctl", "monitors", "-j"], timeout=1.5)
+
+    issues: List[str] = []
+    if rc_e == 0 and errs.strip():
+        issues.append(f"configerrors: {errs.strip()[:180]}")
+
+    left_rail_count = 0
+    if rc_l == 0 and layers_raw.strip():
+        try:
+            ldata = json.loads(layers_raw)
+            if isinstance(ldata, dict):
+                for mon_obj in ldata.values():
+                    levels = mon_obj.get("levels") if isinstance(mon_obj, dict) else {}
+                    if isinstance(levels, dict):
+                        for entries in levels.values():
+                            if isinstance(entries, list):
+                                for ent in entries:
+                                    if isinstance(ent, dict) and ent.get("namespace") == "awnix-shell-left":
+                                        left_rail_count += 1
+        except Exception:
+            pass
+    if left_rail_count > 1:
+        issues.append(f"duplicate awnix-shell-left layers ({left_rail_count})")
+
+    reserved0 = None
+    if rc_m == 0 and mons_raw.strip():
+        try:
+            mdata = json.loads(mons_raw)
+            if isinstance(mdata, list) and mdata:
+                focused = next((m for m in mdata if isinstance(m, dict) and m.get("focused")), mdata[0])
+                res = focused.get("reserved") or []
+                if isinstance(res, list) and res:
+                    reserved0 = int(res[0])
+        except Exception:
+            pass
+
+    if issues:
+        return {
+            "id": "hyprland_layers",
+            "title": "Hyprland Layers & Config",
+            "status": "fail",
+            "summary": "; ".join(issues),
+            "detail": f"reserved[0]={reserved0}, left_rail_layers={left_rail_count}",
+            "fixable": True,
+            "fix_hint": "aither-desktop reload",
+        }
+    return {
+        "id": "hyprland_layers",
+        "title": "Hyprland Layers & Config",
+        "status": "pass",
+        "summary": f"Clean config; left_rail={left_rail_count}, reserved[0]={reserved0}",
+        "detail": "",
+        "fixable": False,
+    }
+
+
+def check_chatterbox_voice(http_fn: Callable[[str, float], Tuple[bool, str]] = _http_probe) -> Dict[str, Any]:
+    ok, msg = http_fn("http://127.0.0.1:8768/health", 1.0)
+    return {
+        "id": "chatterbox_voice",
+        "title": "Chatterbox Voice (:8768)",
+        "status": "pass" if ok else "fail",
+        "summary": msg if ok else f"Chatterbox offline: {msg}",
+        "detail": "aitheros-addon-voice-cloner.service (chatterbox:aither)",
+        "fixable": not ok,
+        "fix_unit": "aitheros-addon-voice-cloner.service",
+    }
+
+
+def check_awsh_and_awm(
+    http_fn: Callable[[str, float], Tuple[bool, str]] = _http_probe,
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    ok_http, msg_http = http_fn("http://127.0.0.1:10001/health", 1.0)
+    awm_exe = "/usr/bin/awm" if Path("/usr/bin/awm").is_file() else (shutil.which("awm") or "")
+    awm_ok = False
+    awm_msg = "awm not found"
+    if awm_exe:
+        rc, out = run_fn([awm_exe, "doctor"], timeout=2.5)
+        awm_ok = rc == 0
+        awm_msg = out.splitlines()[-1] if out else f"exit {rc}"
+    status = "pass" if (ok_http and awm_ok) else ("warn" if (ok_http or awm_ok) else "fail")
+    return {
+        "id": "awsh_and_awm",
+        "title": "awsh-agent (:10001) & awm",
+        "status": status,
+        "summary": f"awsh={'OK' if ok_http else 'DOWN'}; awm={'OK' if awm_ok else 'FAIL'}",
+        "detail": f"awsh: {msg_http}\nawm: {awm_msg}",
+        "fixable": not ok_http,
+        "fix_unit": "awsh-agent.service",
+    }
+
+
+def check_network_and_bt(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> Dict[str, Any]:
+    wifi_state = "unknown"
+    conn_state = "none"
+    bt_state = "unknown"
+    if shutil.which("nmcli"):
+        rc, out = run_fn(["nmcli", "radio", "wifi"], timeout=1.5)
+        wifi_state = out.strip() if rc == 0 else "error"
+        rc2, out2 = run_fn(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"], timeout=1.5)
+        conn_state = ", ".join(ln for ln in out2.splitlines() if ln.strip()) if rc2 == 0 and out2.strip() else "disconnected"
+    if shutil.which("bluetoothctl"):
+        rc3, out3 = run_fn(["bluetoothctl", "show"], timeout=1.5)
+        if rc3 == 0:
+            powered = "Powered: yes" in out3
+            bt_state = "powered" if powered else "off"
+        else:
+            bt_state = "unavailable"
+    ok = wifi_state in ("enabled", "unknown") and conn_state != "disconnected"
+    return {
+        "id": "network_and_bt",
+        "title": "Network & Bluetooth",
+        "status": "pass" if ok else "warn",
+        "summary": f"Wi-Fi={wifi_state}; active={conn_state}; BT={bt_state}",
+        "detail": "",
+        "fixable": False,
+    }
+
+
+def check_aithermesh(
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    tcp_fn: Callable[[str, int, float], Tuple[bool, str]] = _tcp_probe,
+) -> Dict[str, Any]:
+    ts_ok = False
+    ts_self = "unknown"
+    if shutil.which("tailscale"):
+        rc, out = run_fn(["tailscale", "status", "--json"], timeout=1.5)
+        if rc == 0 and out.strip():
+            try:
+                d = json.loads(out)
+                ts_ok = str(d.get("BackendState") or "") == "Running"
+                ts_self = str(((d.get("Self") or {}).get("TailscaleIPs") or [""])[0])
+            except Exception:
+                pass
+    spark_ok, spark_msg = tcp_fn("100.64.0.1", 8124, 1.0)
+    gpu5090_ok, gpu5090_msg = tcp_fn("100.64.0.2", 8126, 1.0)
+    bonsai_ok, bonsai_msg = tcp_fn("100.64.0.2", 8098, 1.0)
+    if ts_ok and (spark_ok or gpu5090_ok):
+        status = "pass"
+    elif ts_ok:
+        status = "warn"
+    else:
+        status = "fail"
+    return {
+        "id": "aithermesh",
+        "title": "AitherMesh & GPU Fleet",
+        "status": status,
+        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); Spark:8124={'OK' if spark_ok else 'OFF'}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
+        "detail": f"{spark_msg} | {gpu5090_msg} | {bonsai_msg}",
+        "fixable": False,
+    }
+
+
+def check_snapshots(
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    snap_bin = (home or Path.home()) / ".local/bin/awnix-snapshot"
+    exe = str(snap_bin) if snap_bin.is_file() else (shutil.which("awnix-snapshot") or "")
+    svc_rc, svc_out = run_fn(["systemctl", "--user", "is-active", "awnix-snapshot.service"], timeout=1.5)
+    svc_active = svc_rc == 0 and svc_out.strip() == "active"
+    snap_count = 0
+    latest_id = ""
+    if exe:
+        rc, out = run_fn([exe, "status", "--json"], timeout=2.0)
+        if rc == 0 and out.strip():
+            try:
+                st = json.loads(out)
+                snap_count = int(st.get("count") or 0)
+                latest_id = str((st.get("latest") or {}).get("id") or "")
+            except Exception:
+                pass
+    ok = svc_active and snap_count > 0
+    return {
+        "id": "snapshots",
+        "title": "Workspace Snapshots",
+        "status": "pass" if ok else ("warn" if svc_active else "fail"),
+        "summary": f"service={'active' if svc_active else svc_out.strip() or 'inactive'}; count={snap_count}; latest={latest_id or 'none'}",
+        "detail": "",
+        "fixable": not svc_active,
+        "fix_unit": "awnix-snapshot.service",
+    }
+
+
+def check_critical_units(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> Dict[str, Any]:
+    if not shutil.which("systemctl"):
+        return {"id": "critical_units", "title": "Critical User Units", "status": "warn", "summary": "systemctl unavailable", "detail": "", "fixable": False}
+    down: List[str] = []
+    up: List[str] = []
+    for unit in CRITICAL_USER_UNITS:
+        rc, out = run_fn(["systemctl", "--user", "is-active", unit], timeout=1.0)
+        st = out.strip()
+        if rc == 0 and st == "active":
+            up.append(unit)
+        else:
+            # Only flag units that actually exist on host
+            rc_cat, _ = run_fn(["systemctl", "--user", "cat", unit], timeout=1.0)
+            if rc_cat == 0:
+                down.append(f"{unit}={st or 'inactive'}")
+    return {
+        "id": "critical_units",
+        "title": "Critical User Units",
+        "status": "pass" if not down else "fail",
+        "summary": f"{len(up)} active" + (f"; down: {', '.join(down)}" if down else ""),
+        "detail": ", ".join(down),
+        "fixable": bool(down),
+        "down_units": [d.split("=", 1)[0] for d in down],
+    }
+
+
+LEGACY_USER_HOME = "/" + "home/" + "wzns/"
+
+
+def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    lb = h / ".local/bin"
+    bak_files: List[str] = []
+    non_exec: List[str] = []
+    hardcoded: List[str] = []
+    if lb.is_dir():
+        for p in sorted(lb.iterdir()):
+            if not p.is_file():
+                continue
+            if ".bak-" in p.name or ".pre-" in p.name or p.name.endswith((".old", ".disabled")):
+                bak_files.append(p.name)
+                continue
+            if p.name.startswith("awnix-") or p.name == "aither-desktop":
+                if not os.access(p, os.X_OK):
+                    non_exec.append(p.name)
+                try:
+                    raw = p.read_bytes()
+                    if b"\x00" not in raw[:512]:
+                        txt = raw.decode("utf-8", errors="ignore")
+                        if LEGACY_USER_HOME in txt:
+                            hardcoded.append(f".local/bin/{p.name}")
+                except OSError:
+                    pass
+    for sub in (h / ".local/share/applications", h / ".config/systemd/user"):
+        if sub.is_dir():
+            for p in sorted(sub.iterdir()):
+                if not p.is_file():
+                    continue
+                if p.suffix in (".desktop", ".service") and (p.name.startswith(("awnix-", "aither", "dark-", "fusion-", "gobbonet", "iris-", "rolodex", "saga-"))):
+                    try:
+                        if LEGACY_USER_HOME in p.read_text(encoding="utf-8", errors="ignore"):
+                            hardcoded.append(f"{sub.name}/{p.name}")
+                    except OSError:
+                        pass
+    issues: List[str] = []
+    if bak_files:
+        issues.append(f"{len(bak_files)} stale .bak/.old files")
+    if non_exec:
+        issues.append(f"{len(non_exec)} non-executable scripts")
+    if hardcoded:
+        issues.append(f"{len(hardcoded)} hardcoded legacy home paths")
+    return {
+        "id": "hygiene",
+        "title": "Portability & Clutter Hygiene",
+        "status": "pass" if not issues else "warn",
+        "summary": "; ".join(issues) if issues else "Clean (~/.local/bin executable, zero stale .bak*, zero hardcoded home paths)",
+        "detail": ", ".join(bak_files[:10] + hardcoded[:10] + non_exec[:10]),
+        "fixable": bool(non_exec),
+        "non_exec": [str(lb / n) for n in non_exec],
+    }
+
+
+def run_all_checks(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    checks = [
+        check_hyprland_layers(),
+        check_chatterbox_voice(),
+        check_awsh_and_awm(),
+        check_network_and_bt(),
+        check_aithermesh(),
+        check_snapshots(home=home),
+        check_critical_units(),
+        check_hygiene(home=home),
+    ]
+    counts = {"pass": 0, "warn": 0, "fail": 0}
+    for c in checks:
+        counts[c["status"]] = counts.get(c["status"], 0) + 1
+    return {"checks": checks, "counts": counts}
+
+
+def apply_deterministic_fixes(
+    report: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+) -> List[str]:
+    """Run deterministic local repairs (systemctl restart, aither-desktop reload, chmod +x)."""
+    actions: List[str] = []
+    h = home or Path.home()
+    restarted: set[str] = set()
+    need_desktop_reload = False
+
+    for c in report.get("checks") or []:
+        if c.get("status") == "pass":
+            continue
+        cid = c.get("id")
+        if cid == "hyprland_layers":
+            need_desktop_reload = True
+        unit = c.get("fix_unit")
+        if unit and unit not in restarted:
+            restarted.add(unit)
+            rc, out = run_fn(["systemctl", "--user", "restart", str(unit)], timeout=4.0)
+            actions.append(f"systemctl --user restart {unit}: {'ok' if rc == 0 else out}")
+        for u in c.get("down_units") or []:
+            if u not in restarted:
+                restarted.add(u)
+                rc, out = run_fn(["systemctl", "--user", "restart", str(u)], timeout=4.0)
+                actions.append(f"systemctl --user restart {u}: {'ok' if rc == 0 else out}")
+        for path_str in c.get("non_exec") or []:
+            try:
+                p = Path(path_str)
+                if p.is_file():
+                    os.chmod(p, 0o755)
+                    actions.append(f"chmod +x {p.name}")
+            except OSError as exc:
+                actions.append(f"chmod failed {path_str}: {exc}")
+
+    if need_desktop_reload:
+        ad_bin = h / ".local/bin/aither-desktop"
+        exe = str(ad_bin) if ad_bin.is_file() else shutil.which("aither-desktop")
+        if exe:
+            rc, out = run_fn([exe, "reload"], timeout=4.0)
+            actions.append(f"aither-desktop reload: {'ok' if rc == 0 else out}")
+    return actions
+
+
+def ask_aither_fix(
+    report: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Send structured diagnostic JSON to awsh-agent (:10001/chat) using X-Aither-Local-Token."""
+    h = home or Path.home()
+    tok_path = h / ".aither/daemon-token"
+    token = tok_path.read_text(encoding="utf-8", errors="replace").strip() if tok_path.is_file() else ""
+    failing = [c for c in (report.get("checks") or []) if c.get("status") != "pass"]
+    prompt = (
+        "awnix-doctor found desktop/service issues. Diagnose and propose or execute safe local fixes.\n"
+        f"Diagnostics JSON:\n{json.dumps({'counts': report.get('counts'), 'issues': failing}, indent=2)}"
+    )
+    payload = {"message": prompt, "session_id": "awnix-doctor"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["X-Aither-Local-Token"] = token
+    url = "http://127.0.0.1:10001/chat"
+
+    def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=25.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    try:
+        res = (post_fn or _default_post)(url, payload, headers)
+        reply = str(res.get("reply") or res.get("response") or res.get("message") or json.dumps(res)).strip()
+        return {"ok": True, "reply": reply, "endpoint": url}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "endpoint": url, "prompt": prompt}
+
+
+def _run_gui() -> int:
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    try:
+        import gi  # type: ignore[import-not-found]
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"awnix-doctor: GTK4 unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.doctor", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        css = b"""
+        window.awnix-doctor-win { background-color: transparent; }
+        .obs-shell { background-color: #07080B; border: 1px solid #1E2433; border-radius: 12px; color: #F1F5F9; font-family: "Inter", sans-serif; }
+        .obs-head { background-color: #0C0E13; border-bottom: 1px solid #1E2433; border-top-left-radius: 12px; border-top-right-radius: 12px; padding: 10px 14px; }
+        .obs-title { font-family: "JetBrains Mono", monospace; font-size: 12px; font-weight: 700; letter-spacing: 1px; color: #00E5FF; }
+        .obs-btn { background-color: rgba(0,229,255,0.12); color: #00E5FF; border: 1px solid rgba(0,229,255,0.38); border-radius: 6px; padding: 5px 12px; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }
+        .obs-sec-btn { background-color: #141824; color: #CBD5E1; border: 1px solid #1E2433; border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; }
+        row.doc-row { padding: 8px 12px; margin: 2px 10px; border-radius: 8px; border: 1px solid #1E2433; background-color: #0C0E13; }
+        .badge-pass { color: #34D399; font-family: "JetBrains Mono", monospace; font-weight: 700; }
+        .badge-warn { color: #F59E0B; font-family: "JetBrains Mono", monospace; font-weight: 700; }
+        .badge-fail { color: #F87171; font-family: "JetBrains Mono", monospace; font-weight: 700; }
+        textview.obs-out, textview.obs-out > text { background-color: #090B10; color: #CBD5E1; font-family: "JetBrains Mono", monospace; font-size: 11px; padding: 10px; }
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            Gtk.StyleContext.add_provider_for_display(disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        win = Gtk.ApplicationWindow(application=gtk_app)
+        win.add_css_class("awnix-doctor-win")
+        win.set_title("Aither Self-Healing Doctor")
+        win.set_decorated(False)
+        win.set_default_size(840, 600)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-doctor")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        shell.add_css_class("obs-shell")
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        head.add_css_class("obs-head")
+        tlbl = Gtk.Label(label="AWNIX DOCTOR · SELF-HEALING DIAGNOSTICS", xalign=0.0)
+        tlbl.add_css_class("obs-title")
+        tlbl.set_hexpand(True)
+        rescan_b = Gtk.Button(label="Re-Check")
+        rescan_b.add_css_class("obs-sec-btn")
+        fix_b = Gtk.Button(label="Auto-Fix")
+        fix_b.add_css_class("obs-sec-btn")
+        aither_b = Gtk.Button(label="Fix with Aither")
+        aither_b.add_css_class("obs-btn")
+        close_b = Gtk.Button(label="×")
+        close_b.add_css_class("obs-sec-btn")
+        close_b.connect("clicked", lambda _b: win.close())
+        head.append(tlbl)
+        head.append(rescan_b)
+        head.append(fix_b)
+        head.append(aither_b)
+        head.append(close_b)
+        shell.append(head)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_vexpand(True)
+        lb = Gtk.ListBox()
+        lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw.set_child(lb)
+        shell.append(sw)
+
+        out_sw = Gtk.ScrolledWindow()
+        out_sw.set_size_request(-1, 150)
+        out_tv = Gtk.TextView()
+        out_tv.add_css_class("obs-out")
+        out_tv.set_editable(False)
+        out_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        out_sw.set_child(out_tv)
+        shell.append(out_sw)
+
+        latest_report: List[Dict[str, Any]] = [{"checks": [], "counts": {}}]
+
+        def render_report(rep: Dict[str, Any]) -> None:
+            latest_report[0] = rep
+            while True:
+                ch = lb.get_first_child()
+                if ch is None:
+                    break
+                lb.remove(ch)
+            for c in rep.get("checks") or []:
+                r = Gtk.ListBoxRow()
+                r.add_css_class("doc-row")
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                st = str(c.get("status") or "warn")
+                badge = Gtk.Label(label=st.upper(), xalign=0.5)
+                badge.set_size_request(54, -1)
+                badge.add_css_class(f"badge-{st}")
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                vb.set_hexpand(True)
+                tl = Gtk.Label(label=str(c.get("title") or c.get("id")), xalign=0.0)
+                sl = Gtk.Label(label=str(c.get("summary") or ""), xalign=0.0)
+                sl.set_wrap(True)
+                vb.append(tl)
+                vb.append(sl)
+                hb.append(badge)
+                hb.append(vb)
+                r.set_child(hb)
+                lb.append(r)
+
+        def run_scan() -> None:
+            out_tv.get_buffer().set_text("Running diagnostics…")
+            def _w() -> None:
+                rep = run_all_checks()
+                c = rep["counts"]
+                GLib.idle_add(lambda: (render_report(rep), out_tv.get_buffer().set_text(f"Summary: {c['pass']} pass · {c['warn']} warn · {c['fail']} fail"), False)[2])
+            threading.Thread(target=_w, daemon=True).start()
+
+        def run_fix() -> None:
+            out_tv.get_buffer().set_text("Applying deterministic local repairs…")
+            def _w() -> None:
+                acts = apply_deterministic_fixes(latest_report[0])
+                rep = run_all_checks()
+                txt = ("Actions:\n" + "\n".join(f"• {a}" for a in acts)) if acts else "No deterministic repairs needed."
+                GLib.idle_add(lambda: (render_report(rep), out_tv.get_buffer().set_text(txt), False)[2])
+            threading.Thread(target=_w, daemon=True).start()
+
+        def run_ask_aither() -> None:
+            out_tv.get_buffer().set_text("Sending structured diagnostics to Aither (:10001/chat)…")
+            def _w() -> None:
+                res = ask_aither_fix(latest_report[0])
+                txt = res["reply"] if res.get("ok") else f"awsh-agent (:10001) offline: {res.get('error')}\nLaunch `awsh` for manual triage."
+                GLib.idle_add(lambda: (out_tv.get_buffer().set_text(txt), False)[1])
+            threading.Thread(target=_w, daemon=True).start()
+
+        rescan_b.connect("clicked", lambda _b: run_scan())
+        fix_b.connect("clicked", lambda _b: run_fix())
+        aither_b.connect("clicked", lambda _b: run_ask_aither())
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _k, _s: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        win.set_child(shell)
+        win.present()
+        run_scan()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+def self_test() -> int:
+    c_mesh = check_aithermesh(
+        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.3"]}})),
+        tcp_fn=lambda host, port, timeout=1.0: (True, f"{host}:{port} ok"),
+    )
+    assert c_mesh["status"] == "pass"
+
+    c_cb = check_chatterbox_voice(http_fn=lambda _u, _t: (False, "connection refused"))
+    assert c_cb["status"] == "fail" and c_cb["fixable"] is True
+
+    cmds: List[List[str]] = []
+    with tempfile.TemporaryDirectory(prefix="awnix-doc-test-") as td:
+        home = Path(td)
+        lb = home / ".local/bin"
+        lb.mkdir(parents=True)
+        (lb / "awnix-foo.bak-1").write_text("bak", encoding="utf-8")
+        (lb / "awnix-bar").write_text("#!/bin/sh\necho " + LEGACY_USER_HOME + "bad\n", encoding="utf-8")
+        (lb / "awnix-bar").chmod(0o644)
+        hy = check_hygiene(home=home)
+        assert hy["status"] == "warn" and "stale .bak" in hy["summary"] and "hardcoded legacy home paths" in hy["summary"]
+
+        rep = {"checks": [c_cb, hy], "counts": {"pass": 0, "warn": 1, "fail": 1}}
+        acts = apply_deterministic_fixes(rep, home=home, run_fn=lambda argv, timeout=4.0: (cmds.append(list(argv)), (0, "ok"))[1])
+        assert any("aitheros-addon-voice-cloner.service" in " ".join(c) for c in cmds)
+        assert os.access(lb / "awnix-bar", os.X_OK)
+        assert any("chmod +x awnix-bar" in a for a in acts)
+
+        (home / ".aither").mkdir()
+        (home / ".aither/daemon-token").write_text("tok-123", encoding="utf-8")
+        seen_hdrs: Dict[str, str] = {}
+        def _fake_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+            seen_hdrs.update(hdrs)
+            assert u == "http://127.0.0.1:10001/chat"
+            return {"reply": "Restarted voice cloner."}
+        ai_res = ask_aither_fix(rep, home=home, post_fn=_fake_post)
+        assert ai_res["ok"] is True and seen_hdrs["X-Aither-Local-Token"] == "tok-123"
+
+    print("awnix-doctor self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-doctor")
+    ap.add_argument("--gui", action="store_true", help="open Obsidian Doctor GUI")
+    ap.add_argument("--json", action="store_true", help="emit diagnostic report as JSON")
+    ap.add_argument("--fix", action="store_true", help="apply deterministic local repairs")
+    ap.add_argument("--ask-aither", action="store_true", help="send unresolved diagnostics to awsh-agent (:10001)")
+    ap.add_argument("--self-test", action="store_true")
+    ns = ap.parse_args(argv)
+
+    if ns.self_test:
+        return self_test()
+    if ns.gui:
+        return _run_gui()
+
+    report = run_all_checks()
+    fixes: List[str] = []
+    if ns.fix:
+        fixes = apply_deterministic_fixes(report)
+        report = run_all_checks()
+
+    aither_resp: Optional[Dict[str, Any]] = None
+    if ns.ask_aither:
+        aither_resp = ask_aither_fix(report)
+
+    if ns.json:
+        out: Dict[str, Any] = dict(report)
+        if fixes:
+            out["fixes"] = fixes
+        if aither_resp is not None:
+            out["ask_aither"] = aither_resp
+        print(json.dumps(out, indent=2))
+    else:
+        for c in report["checks"]:
+            print(f"[{c['status'].upper():4}] {c['title']}: {c['summary']}")
+        if fixes:
+            print("\nApplied fixes:")
+            for f in fixes:
+                print(f"  - {f}")
+        if aither_resp is not None:
+            print("\nAither response:")
+            print(aither_resp.get("reply") or aither_resp.get("error"))
+    return 0 if report["counts"].get("fail", 0) == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
