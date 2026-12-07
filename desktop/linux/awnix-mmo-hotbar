@@ -745,6 +745,18 @@ SINGLE_INSTANCE_CMD_MATCH: List[Tuple[str, str]] = [
 ]
 
 
+def _is_tile_layout_mode() -> bool:
+    for p in (Path.home() / ".config/awnix/layout-mode.json", Path.home() / ".local/state/awnix/layout-mode"):
+        try:
+            if p.is_file():
+                raw = p.read_text(encoding="utf-8").strip()
+                m = str(json.loads(raw).get("mode") or "tile").strip().lower() if raw.startswith("{") else raw.lower()
+                return m == "tile"
+        except Exception:
+            continue
+    return True
+
+
 def _focus_existing_window(match_needle: str) -> bool:
     needle = (match_needle or "").strip().lower()
     if not needle:
@@ -777,13 +789,13 @@ def _focus_existing_window(match_needle: str) -> bool:
             cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
         elif ws_id > 0 and ws_id != active_ws:
             cmds.append(f"dispatch workspace {ws_id}")
-        if c.get("floating"):
+        if _is_tile_layout_mode() and c.get("floating"):
             cmds.append(f"dispatch settiled address:{addr}")
     else:
         if ws_id != active_ws:
             cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
         sz = c.get("size") or [999, 999]
-        if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+        if _is_tile_layout_mode() and c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
             cmds.append(f"dispatch settiled address:{addr}")
     cmds.append(f"dispatch focuswindow address:{addr}")
     _hyprctl("--batch", ";".join(cmds))

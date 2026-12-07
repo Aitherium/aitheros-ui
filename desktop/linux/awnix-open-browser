@@ -62,6 +62,52 @@ def find_normal_browser_window(clients: List[Dict[str, Any]]) -> Optional[Dict[s
     return matches[0]
 
 
+def read_layout_mode(cfg_path: Optional[Path] = None) -> str:
+    """Read active layout mode (`tile`, `cascade`, `stage`, `zen`). Defaults to `tile`."""
+    cands = [cfg_path] if cfg_path is not None else [
+        Path.home() / ".config/awnix/layout-mode.json",
+        Path.home() / ".local/state/awnix/layout-mode",
+    ]
+    for p in cands:
+        if p is None or not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8").strip()
+            if raw.startswith("{"):
+                m = str(json.loads(raw).get("mode") or "tile").strip().lower()
+            else:
+                m = raw.lower()
+            if m:
+                return m
+        except Exception:
+            continue
+    return "tile"
+
+
+def build_focus_batch_cmds(
+    existing: Dict[str, Any],
+    active_ws: int,
+    layout_mode: str = "tile",
+) -> List[str]:
+    """Build Hyprland batch commands to focus an existing normal Chromium window.
+    Only emits `settiled` when layout_mode == 'tile' — NEVER breaks Stage Manager (`cascade`/`stage`)!
+    """
+    addr = str(existing.get("address") or "")
+    if not addr:
+        return []
+    ws_id = int((existing.get("workspace") or {}).get("id") or 0)
+    ws_name = str((existing.get("workspace") or {}).get("name") or "")
+    cmds: List[str] = []
+    if ws_name.startswith("special:"):
+        cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+    elif ws_id > 0:
+        cmds.append(f"dispatch workspace {ws_id}")
+    if layout_mode == "tile" and existing.get("floating"):
+        cmds.append(f"dispatch settiled address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    return cmds
+
+
 def _browser_bin() -> str:
     for b in ("chromium-browser", "chromium", "google-chrome"):
         if shutil.which(b):
@@ -95,25 +141,16 @@ def main(argv: List[str]) -> int:
     clients = _hypr_json(["clients"]) or []
     existing = find_normal_browser_window(clients)
     if existing and existing.get("address"):
-        addr = str(existing["address"])
-        ws_id = int((existing.get("workspace") or {}).get("id") or 0)
-        ws_name = str((existing.get("workspace") or {}).get("name") or "")
-        cmds: List[str] = []
-        if ws_name.startswith("special:"):
-            active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
-            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
-        elif ws_id > 0:
-            cmds.append(f"dispatch workspace {ws_id}")
-        if existing.get("floating"):
-            cmds.append(f"dispatch settiled address:{addr}")
-        cmds.append(f"dispatch focuswindow address:{addr}")
-        subprocess.run(
-            ["hyprctl", "--batch", " ; ".join(cmds)],
-            env=_hypr_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.5,
-        )
+        active_ws = int((_hypr_json(["activeworkspace"]) or {}).get("id") or 1)
+        cmds = build_focus_batch_cmds(existing, active_ws, layout_mode=read_layout_mode())
+        if cmds:
+            subprocess.run(
+                ["hyprctl", "--batch", " ; ".join(cmds)],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
         return 0
 
     _spawn([exe, "--ozone-platform=wayland"])

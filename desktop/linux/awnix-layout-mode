@@ -118,12 +118,15 @@ def _work_area() -> Tuple[int, int, int, int]:
     mons = hypr_json(["monitors"]) or []
     mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
     if not mon:
-        return (8, 30, 1912, 1114)
+        return (8, 76, 1912, 1056)
     sc = float(mon.get("scale") or 1.0)
     mw = int(round(int(mon.get("width", 2560)) / sc))
     mh = int(round(int(mon.get("height", 1600)) / sc))
-    res = mon.get("reserved") or [8, 60, 0, 56]
-    rx0, ry0, rx1, ry1 = int(res[0]), max(60, int(res[1])), int(res[2]), max(56, int(res[3]))
+    res = mon.get("reserved") or [8, 68, 0, 64]
+    rx0 = max(8, int(res[0]))
+    ry0 = max(76, int(res[1]) + 8)
+    rx1 = max(8, int(res[2]))
+    ry1 = max(68, int(res[3]) + 8)
     return (rx0, ry0, max(640, mw - rx0 - rx1), max(420, mh - ry0 - ry1))
 
 
@@ -302,27 +305,27 @@ def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
     stacked.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 99))
 
     cmds: List[str] = []
-    # 1. Collapse & diagonally cascade unfocused windows on the top-left (always >= wx+14, never off-screen!)
+    # 1. Collapse & diagonally cascade unfocused windows on the top-left (always >= max(76, wy), never clipped under Waybar!)
     for i, c in enumerate(stacked):
         addr = str(c["address"])
         tx = wx + 14 + min(i, 6) * 24
-        ty = wy + 14 + min(i, 6) * 34
-        # Keep inside work area bounds
+        ty = max(76, wy) + min(i, 6) * 34
+        # Keep inside work area bounds (never overlap bottom MMO hotbar)
         tx = min(tx, wx + ww - card_w - 12)
-        ty = min(ty, wy + wh - card_h - 12)
+        ty = min(ty, wy + wh - card_h - 4)
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {card_w} {card_h},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
         cmds.append(f"dispatch alterzorder bottom,address:{addr}")
 
-    # 2. Place focused window big, crisp, unobstructed front-and-center (leaving left cascade peeking out!)
+    # 2. Place focused window big, crisp, unobstructed front-and-center (y >= 76, ends above bottom hotbar!)
     if active_win is not None:
         aaddr = str(active_win["address"])
         peek_left = 155 if stacked else 24
         act_w = max(720, ww - peek_left - 18)
-        act_h = max(480, wh - 24)
+        act_y = max(76, wy)
+        act_h = max(480, (wy + wh) - act_y)
         act_x = wx + peek_left
-        act_y = wy + 12
         cmds.append(f"dispatch setfloating address:{aaddr}")
         cmds.append(f"dispatch resizewindowpixel exact {act_w} {act_h},address:{aaddr}")
         cmds.append(f"dispatch movewindowpixel exact {act_x} {act_y},address:{aaddr}")

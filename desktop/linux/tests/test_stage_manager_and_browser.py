@@ -1,0 +1,71 @@
+"""Unit tests for Stage Manager Y-bounds and layout-aware Browser focus."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
+
+def _load(name: str):
+    p = Path(__file__).resolve().parent.parent / name
+    spec = importlib.util.spec_from_loader(
+        name.replace("-", "_"), importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(p))
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_open_browser_respects_stage_manager_vs_tile():
+    ob = _load("awnix-open-browser")
+    win = {"address": "0xabc", "class": "chromium-browser", "floating": True, "workspace": {"id": 2, "name": "2"}}
+
+    # In cascade / stage mode, NEVER emit settiled!
+    cmds_cascade = ob.build_focus_batch_cmds(win, active_ws=1, layout_mode="cascade")
+    assert not any("settiled" in c for c in cmds_cascade)
+    assert "dispatch workspace 2" in cmds_cascade
+    assert "dispatch focuswindow address:0xabc" in cmds_cascade
+
+    cmds_stage = ob.build_focus_batch_cmds(win, active_ws=1, layout_mode="stage")
+    assert not any("settiled" in c for c in cmds_stage)
+
+    # In tile mode, untile floating browser cleanly
+    cmds_tile = ob.build_focus_batch_cmds(win, active_ws=1, layout_mode="tile")
+    assert "dispatch settiled address:0xabc" in cmds_tile
+
+
+def test_stage_manager_cascade_bounds_avoid_waybar_and_hotbar(monkeypatch):
+    lm = _load("awnix-layout-mode")
+    captured: list[str] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 1920, "height": 1200, "scale": 1.0, "reserved": [8, 60, 0, 56]}]
+        if cmd == ["activeworkspace"]:
+            return {"id": 2}
+        if cmd == ["activewindow"]:
+            return {"address": "0x2", "class": "chromium-browser"}
+        if cmd == ["clients"]:
+            return [
+                {"address": "0x1", "class": "antigravity", "mapped": True, "workspace": {"id": 2}, "focusHistoryID": 1},
+                {"address": "0x2", "class": "chromium-browser", "mapped": True, "workspace": {"id": 2}, "focusHistoryID": 0},
+            ]
+        return []
+
+    monkeypatch.setattr(lm, "hypr_json", fake_hypr_json)
+    monkeypatch.setattr(lm, "hypr_batch", lambda cmds: captured.extend(cmds))
+
+    n = lm.apply_cascade(focus_addr="0x2")
+    assert n == 2
+    moves = [c for c in captured if c.startswith("dispatch movewindowpixel exact ")]
+    resizes = [c for c in captured if c.startswith("dispatch resizewindowpixel exact ")]
+    assert len(moves) == 2 and len(resizes) == 2
+
+    for mv, rs in zip(moves, resizes):
+        _, _, _, x_s, y_rest = mv.split(" ", 4)
+        y = int(y_rest.split(",", 1)[0])
+        _, _, _, w_s, h_rest = rs.split(" ", 4)
+        h = int(h_rest.split(",", 1)[0])
+        assert y >= 76, f"window clipped under top Waybars: y={y}"
+        assert y + h <= 1200 - 68, f"window overlaps bottom MMO hotbar: y+h={y + h}"
