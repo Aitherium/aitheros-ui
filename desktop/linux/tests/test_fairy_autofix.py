@@ -348,3 +348,29 @@ def test_external_mic_yield_and_session_context_injection(tmp_path):
     assert "Fix the Aither sidebar push mode" in snippet
 
 
+def test_phonetics_separated_from_display_and_clean_card_announcement():
+    mod = _load_fairy_module()
+    # Display text & logs must NEVER contain "Eigh-therium" or "Clawd"
+    disp = mod.clean_for_speech("Aitherium and Claude on awnix")
+    assert "Aitherium" in disp and "Claude" in disp
+    assert "Eigh-therium" not in disp and "Clawd" not in disp
+    # TTS phonetics applied ONLY right before synthesis
+    tts = mod._apply_tts_phonetics(disp)
+    assert "Eigh-therium" in tts and "Clawd" in tts and "aw-nix" in tts
+
+    # Card announcement reads all 3 options cleanly and never ends with dangling "Want to."
+    card = {
+        "id": "d-7777",
+        "title": "GOAL: Ship release",
+        "options": [
+            {"key": "approve", "label": "Approve"},
+            {"key": "hold", "label": "Hold"},
+            {"key": "reject", "label": "Reject"},
+        ],
+    }
+    spoken = mod._fallback_human_card_summary(card, include_options=True)
+    assert "Want to." not in spoken
+    assert "Approve, Hold, or Reject?" in spoken
+
+
+

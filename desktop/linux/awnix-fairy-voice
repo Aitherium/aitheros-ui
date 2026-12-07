@@ -1203,18 +1203,23 @@ def _osd(title: str, body: str) -> None:
         pass
 
 
+def _apply_tts_phonetics(text: str) -> str:
+    """Apply Chatterbox-Turbo pronunciation rules ONLY right before TTS synthesis (never for display/logs)."""
+    s = str(text or "")
+    s = re.sub(r"\bAitherium\b", "Eigh-therium", s, flags=re.I)
+    s = re.sub(r"\bClaude\b", "Clawd", s, flags=re.I)
+    s = re.sub(r"\bawnix\b", "aw-nix", s, flags=re.I)
+    return s
+
+
 def clean_for_speech(text: str, max_chars: int = 210) -> str:
-    """Turn raw card/alert text into crisp, natural spoken English for Chatterbox-Turbo."""
+    """Turn raw card/alert text into crisp, natural display + spoken English (clean brand names, zero phonetics)."""
     s = str(text or "")
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"(?:/[A-Za-z0-9._-]+){2,}", " ", s)
     s = re.sub(r"\b[0-9a-f]{8,}\b", " ", s, flags=re.I)
     s = re.sub(r"[`*_#>~\[\]{}|]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    # Canonical Chatterbox-Turbo pronunciation rules
-    s = re.sub(r"\bAitherium\b", "Eigh-therium", s, flags=re.I)
-    s = re.sub(r"\bClaude\b", "Clawd", s, flags=re.I)
-    s = re.sub(r"\bawnix\b", "aw-nix", s, flags=re.I)
     if len(s) > max_chars:
         cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
         s = cut + "."
@@ -1345,8 +1350,9 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
     if sec:
         hdrs["X-Internal-Key"] = sec
     voice_id = _resolve_cloner_voice_id(agent)
+    tts_text = _apply_tts_phonetics(text)
     payload = json.dumps({
-        "text": text,
+        "text": tts_text,
         "voice": voice_id,
         "backend": "local",
         "format": "wav",
@@ -1378,7 +1384,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
     try:
         req2 = urllib.request.Request(
             LOCAL_TTS_FALLBACK_URL,
-            data=json.dumps({"input": text, "voice": f"chatterbox:{agent}", "speed": 1.0}).encode("utf-8"),
+            data=json.dumps({"input": tts_text, "voice": f"chatterbox:{agent}", "speed": 1.0}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -2320,7 +2326,7 @@ def _run_streaming_bubble(
         origin_l = Gtk.Label(label=" · ".join(origin_parts))
         origin_l.add_css_class("fb-origin")
         origin_l.set_ellipsize(Pango.EllipsizeMode.END)
-        origin_l.set_max_width_chars(34)
+        origin_l.set_max_width_chars(44)
         origin_l.set_hexpand(True)
         origin_l.set_xalign(0.0)
         hdr.append(origin_l)
@@ -2345,7 +2351,7 @@ def _run_streaming_bubble(
         hdr.append(close_btn)
         box.append(hdr)
 
-        # ── Row 2: Context / Title / Facts Block (always visible when context exists) ──
+        # ── Row 2: Untruncated Scrollable Context / Title / Facts Block ──
         ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         ctx_box.add_css_class("fb-ctx-box")
         has_ctx = bool(title or (summary and summary != text) or facts or links)
@@ -2358,10 +2364,10 @@ def _run_streaming_bubble(
             ctx_box.append(tl)
         detail_lines: List[str] = []
         if summary and summary.strip() != text.strip():
-            detail_lines.append(summary[:320])
-        for f in facts[:5]:
-            detail_lines.append(f"• {f[:180]}")
-        for lk in links[:2]:
+            detail_lines.append(summary.strip())
+        for f in facts[:10]:
+            detail_lines.append(f"• {f}")
+        for lk in links[:3]:
             detail_lines.append(f"↗ {lk}")
         if detail_lines:
             dl = Gtk.Label(label="\n".join(detail_lines))
@@ -2372,7 +2378,12 @@ def _run_streaming_bubble(
             dl.set_selectable(True)
             ctx_box.append(dl)
         if has_ctx:
-            box.append(ctx_box)
+            ctx_scroll = Gtk.ScrolledWindow()
+            ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            ctx_scroll.set_propagate_natural_height(True)
+            ctx_scroll.set_max_content_height(220)
+            ctx_scroll.set_child(ctx_box)
+            box.append(ctx_scroll)
 
         # ── Row 3: Scrollable Spoken Text + Live Conversation Thread ──
         thread_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -2415,9 +2426,27 @@ def _run_streaming_bubble(
                 def _worker():
                     ok = False
                     err_msg = ""
+                    thread_url = f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(card_id, safe='')}" if card_id else ""
                     try:
                         if card_id:
                             ok = bool(_submit_answer(card_id, opt_key, f"clicked on fairy bubble: {opt_lbl}"))
+                            c_ctx = {
+                                "id": card_id,
+                                "title": title or text[:140],
+                                "summary": summary or text,
+                                "source": source,
+                                "host": host,
+                                "facts": facts,
+                                "options": options,
+                            }
+                            t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
+                            if t_res.get("thread_url"):
+                                thread_url = str(t_res["thread_url"])
+                            if ok:
+                                threading.Thread(
+                                    target=lambda: _speak_ack_brief(f"Got it — {short_lbl} submitted and tracking in Command Center."),
+                                    daemon=True,
+                                ).start()
                         else:
                             err_msg = "missing card_id"
                     except Exception as exc:
@@ -2427,11 +2456,14 @@ def _run_streaming_bubble(
                         def _done():
                             st["busy"] = False
                             if ok:
-                                status_l.set_text(f"✓ Answered: {short_lbl}")
+                                status_l.set_text("✓ Submitted · Tracking in Command Center")
+                                if open_thread_btn is not None:
+                                    open_thread_btn.set_visible(True)
+                                    st["thread_url"] = thread_url
                                 st["pinned"] = False
                                 pin_btn.remove_css_class("pinned")
                                 pin_btn.set_label("Pin")
-                                _schedule_close(2200)
+                                _schedule_close(5500)
                             else:
                                 reason = f" ({err_msg})" if err_msg else ""
                                 status_l.set_text(f"! Submit failed{reason} — retry or Chat")
@@ -2525,6 +2557,21 @@ def _run_streaming_bubble(
             fix_btn.add_css_class("fb-hbtn")
             fix_btn.set_tooltip_text("Dispatch autonomous Copilot Fusion fix session (Issue -> Code -> PR -> Review)")
             ftr.append(fix_btn)
+
+        open_thread_btn = None
+        if card_id:
+            open_thread_btn = Gtk.Button(label="Open Thread ↗")
+            open_thread_btn.add_css_class("fb-hbtn")
+            open_thread_btn.set_tooltip_text("Open live tracked work thread in Command Center")
+            open_thread_btn.set_visible(False)
+            def _on_open_thread(*_):
+                url = str(st.get("thread_url") or f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(card_id, safe='')}")
+                subprocess.Popen(
+                    [str(Path.home() / ".local/bin/awnix-open-app"), url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            open_thread_btn.connect("clicked", _on_open_thread)
+            ftr.append(open_thread_btn)
 
         if card_id:
             snooze_btn = Gtk.Button(label="Snooze 15m")
@@ -2620,6 +2667,8 @@ def _run_streaming_bubble(
                     "host": host,
                     "facts": facts,
                 }
+                if card_id:
+                    _notify_command_center_thread(c_ctx, reply_text=msg)
                 if is_autofix:
                     res = _dispatch_autonomous_fix(msg, c_ctx)
                     ans = str((res or {}).get("reply") or "").strip() or "Autonomous fix dispatch failed — try Chat."
@@ -2640,8 +2689,10 @@ def _run_streaming_bubble(
                     send_btn.set_sensitive(True)
                     if fix_btn is not None:
                         fix_btn.set_sensitive(True)
+                    if open_thread_btn is not None:
+                        open_thread_btn.set_visible(True)
                     entry.grab_focus()
-                    status_l.set_text("● pinned · reply below or × to close")
+                    status_l.set_text("✓ Tracking in Command Center · Pinned" if card_id else "● pinned · reply below or × to close")
                     adj = scroll.get_vadjustment()
                     if adj is not None:
                         GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
@@ -2800,11 +2851,11 @@ def _run_streaming_bubble(
                 return True
             anim["speaking"] = False
             if st["pinned"]:
-                status_l.set_text("● 🎙 Listening… · pinned" if options else "● pinned · × to close")
+                status_l.set_text("🎙 Listening · Pinned" if options else "● Pinned · × close")
             elif st["hovered"] or st["engaged"]:
-                status_l.set_text("● 🎙 Listening… · paused" if options else "● paused")
+                status_l.set_text("🎙 Listening · Paused" if options else "● Paused")
             else:
-                status_l.set_text("● 🎙 Listening… · 12s · Pin" if options else "● auto-close 12s · Pin")
+                status_l.set_text("🎙 Listening · 12s · Pin" if options else "● 12s · Pin")
                 _schedule_close(linger_ms)
             return False
 
@@ -2990,9 +3041,16 @@ def _fallback_human_card_summary(card: Dict[str, Any], include_options: bool = T
     s = s.rstrip(" .?!;:-")
     opts = [o for o in (card.get("options") or []) if isinstance(o, dict) and (o.get("label") or o.get("key"))]
     if include_options and len(opts) >= 2:
-        o1 = _humanize_option_label(opts[0])
-        o2 = _humanize_option_label(opts[1])
-        return clean_for_speech(f"Hey David — {s}. Want to {o1}, or {o2}?", max_chars=210)
+        spoken_opts = [lbl for lbl in (_humanize_option_label(o) for o in opts[:3]) if lbl and lbl != "that option"]
+        if len(spoken_opts) >= 3:
+            choice_q = f"{spoken_opts[0]}, {spoken_opts[1]}, or {spoken_opts[2]}?"
+        elif len(spoken_opts) == 2:
+            choice_q = f"{spoken_opts[0]}, or {spoken_opts[1]}?"
+        elif len(spoken_opts) == 1:
+            choice_q = f"Say {spoken_opts[0]} to proceed."
+        else:
+            choice_q = "Pick an option on the card."
+        return clean_for_speech(f"Hey David — {s}. {choice_q}", max_chars=240)
     if include_options and len(opts) == 1:
         o1 = _humanize_option_label(opts[0])
         o1_key = str(opts[0].get("key") or "").strip().lower()
@@ -3155,6 +3213,51 @@ def _resolve_adk_bin() -> str:
     if local.is_file():
         return str(local)
     return shutil.which("adk") or "adk"
+
+
+def _notify_command_center_thread(
+    card_ctx: Dict[str, Any],
+    *,
+    choice: Optional[str] = None,
+    reply_text: str = "",
+    actor: str = "david",
+) -> Dict[str, Any]:
+    """Notify local Command Center (:9446/api/threads/<card_id>/interact) to track work & trigger 4-way sync."""
+    cid = str((card_ctx or {}).get("id") or "").strip()
+    if not cid:
+        return {"ok": False}
+    q_cid = urllib.parse.quote(cid, safe="")
+    payload = json.dumps({
+        "card": card_ctx,
+        "choice": choice,
+        "reply_text": reply_text,
+        "actor": actor,
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:9446/api/threads/{q_cid}/interact",
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as r:
+            if 200 <= r.status < 300:
+                d = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                if isinstance(d, dict):
+                    return d
+    except Exception:
+        pass
+    return {"ok": False, "thread_url": f"http://127.0.0.1:9446/threads?id={q_cid}"}
+
+
+def _speak_ack_brief(text: str) -> None:
+    """Speak a brief 1-sentence confirmation via Chatterbox-Turbo without opening a new card."""
+    try:
+        wav = _synthesize_chatterbox(text, agent="aither")
+        if wav:
+            _play_via_fairy_or_local(wav, agent="aither")
+    except Exception:
+        pass
 
 
 def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
@@ -3915,7 +4018,9 @@ def _self_test() -> int:
     for bad_q in ("What do you have?", "How do we fix this", "Why did that happen", "Do you see what I mean?"):
         act_q, opt_q = match_voice_to_card(bad_q, do_card)
         assert act_q == "none" and opt_q is None, f"FALSE TRIGGER on {bad_q!r}: got ({act_q}, {opt_q})"
-    assert "Eigh-therium" in clean_for_speech("Aitherium https://example.com /app/foo/bar")
+    assert "Aitherium" in clean_for_speech("Aitherium https://example.com /app/foo/bar")
+    assert "Eigh-therium" not in clean_for_speech("Aitherium https://example.com /app/foo/bar")
+    assert "Eigh-therium" in _apply_tts_phonetics("Aitherium")
     assert "https" not in clean_for_speech("Alert https://example.com/abc")
     ugly_card = {
         "id": "d-ugly",
