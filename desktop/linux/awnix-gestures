@@ -669,7 +669,11 @@ def _scrubber_ipc(payload: Dict[str, Any], *, auto_start: bool = False) -> bool:
     return False
 
 
+_LAST_MIN_TS: float = 0.0
+
+
 def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
+    global _LAST_MIN_TS
     dist = math.hypot(dx, dy)
     if dist < 26.0:
         return
@@ -704,7 +708,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                     "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
                     "  notify-send -a awnix \"Mesh Send → desktop-wsl\" \"${txt:0:120}\"; "
                     "else "
-                    "  /home/wzns/.local/bin/awnix-strata-files; "
+                    f"  {_bin('awnix-strata-files')}; "
                     "fi'",
                 )
             elif d == "D":
@@ -766,9 +770,9 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
                 and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
             ]
-            recent_min = (time.monotonic() - float(getattr(on_swipe_complete, "_last_min_ts", 0.0))) <= 12.0
+            recent_min = (time.monotonic() - _LAST_MIN_TS) <= 12.0
             if has_docked and (recent_min or not ws_user_windows):
-                on_swipe_complete._last_min_ts = 0.0
+                _LAST_MIN_TS = 0.0
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
                 return
             # 3) Fullscreen-Isolate: push other windows on this workspace to the next free desktop
@@ -797,7 +801,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 _osd("⬇ Exit Full Screen")
             else:
                 # Send ONLY the currently focused window down & remember timestamp so 3F Up restores it!
-                on_swipe_complete._last_min_ts = time.monotonic()
+                _LAST_MIN_TS = time.monotonic()
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
         elif d == "UR":
             _osd("⬆ Recall Docked Window")

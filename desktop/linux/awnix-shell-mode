@@ -2351,6 +2351,26 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         hdr.append(min_btn)
         win.set_child(hdr)
 
+        _edge_cfg_cache = {"ts": 0.0, "enabled": True}
+
+        def _right_edge_strip_enabled() -> bool:
+            now = time.monotonic()
+            if now - _edge_cfg_cache["ts"] < 2.0:
+                return bool(_edge_cfg_cache["enabled"])
+            enabled = True
+            try:
+                cfg_p = Path.home() / ".config" / "aither" / "desktop.json"
+                if cfg_p.is_file():
+                    data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    mods = data.get("modules") if isinstance(data, dict) else None
+                    if isinstance(mods, dict) and "right_rail" in mods:
+                        enabled = bool(mods["right_rail"])
+            except Exception:
+                pass
+            _edge_cfg_cache["ts"] = now
+            _edge_cfg_cache["enabled"] = enabled
+            return enabled
+
         def _sync_handle(_commit: bool = True):
             st["outside_ticks"] = 0
             top_h = _get_top_reserved()
@@ -2368,11 +2388,11 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                     st["visible"] = False
                     st["pinned"] = False
                     win.set_visible(False)
-                    edge_win.set_visible(True)
+                    edge_win.set_visible(_right_edge_strip_enabled())
             else:
                 _place_awconnect(st["width"], visible=False, pinned=False)
                 win.set_visible(False)
-                edge_win.set_visible(True)
+                edge_win.set_visible(_right_edge_strip_enabled())
             if st["pinned"]:
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_tooltip_text("Pinned (click for Auto-Hide)")
@@ -2407,7 +2427,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         )
 
         win.set_visible(False)
-        edge_win.set_visible(not st["visible"])
+        edge_win.set_visible((not st["visible"]) and _right_edge_strip_enabled())
         if st["visible"]:
             _sync_handle()
 
@@ -2487,8 +2507,10 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                 if not live_open and st["visible"]:
                     st["visible"] = False
                     st["outside_ticks"] = 0
-                    edge_win.set_visible(True)
+                    edge_win.set_visible(_right_edge_strip_enabled())
                     return True
+                if not st["visible"]:
+                    edge_win.set_visible(_right_edge_strip_enabled())
                 if st["pinned"] or not st["visible"]:
                     st["outside_ticks"] = 0
                     return True

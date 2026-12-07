@@ -516,9 +516,12 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
         st["mmo_hotbar"] = False
 
     # 5. Encasing shell rails + bottom dock
+    # NOTE: right_rail controls ONLY the 5px right-edge hover trigger inside
+    # awnix-shell-mode --right-handle; NEVER SIGTERM --right-handle when
+    # right_rail=false because --right-handle (supervised by awnix-right-handle.service)
+    # also enforces 24/7 awcopilot auto-minimize!
     for key, flag, logf in [
         ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
-        ("right_rail", "--right-handle", "/tmp/awnix-shell-right.log"),
         ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
     ]:
         pid = _proc_running(f"awnix-shell-mode {flag}")
@@ -534,6 +537,11 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 except Exception:
                     pass
             st[key] = False
+    rh_pid = _proc_running("awnix-shell-mode --right-handle")
+    if not rh_pid:
+        _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
+        rh_pid = _proc_running("awnix-shell-mode --right-handle")
+    st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
     # 6. Keep Desk fairies pinned on top
     if mods.get("fairy_pin", True):
