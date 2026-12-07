@@ -1387,6 +1387,14 @@ def _init_gtk():
 # 1. LEFT AITHER RAIL — Pinnable, Auto-Hide Edge Tray & Draggable Width!
 # =============================================================================
 def _run_left_rail() -> int:
+    # Single-instance guard: kill any prior --left-rail process before creating a new LayerShell surface
+    old_pid = _pid_alive(LEFT_PID_FILE)
+    if old_pid and old_pid != os.getpid():
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+            time.sleep(0.15)
+        except OSError:
+            pass
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
     from gi.repository import Pango
     LEFT_PID_FILE.write_text(str(os.getpid()))
@@ -1577,8 +1585,6 @@ def _run_left_rail() -> int:
                 win.set_size_request(w, -1)
                 win.set_default_size(w, 900)
                 if ls is not None and ls.is_supported():
-                    if need_remap:
-                        win.set_visible(False)
                     ls.set_margin(win, ls.Edge.LEFT, 0)
                     ls.set_layer(win, ls.Layer.TOP if spec["layer"] == "top" else ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
@@ -1586,8 +1592,6 @@ def _run_left_rail() -> int:
                         ls.auto_exclusive_zone_enable(win)
                     else:
                         ls.set_exclusive_zone(win, int(spec["exclusive_zone"]))
-                    if need_remap:
-                        win.set_visible(True)
                     win.queue_resize()
                     st["last_layer"] = spec["layer"]
                     st["last_ez"] = spec["exclusive_zone"]
@@ -1616,14 +1620,10 @@ def _run_left_rail() -> int:
             else:
                 # Drop keyboard focus, fire dematerialize particles, fade opacity at full width, then collapse to 8px strip
                 if ls is not None and ls.is_supported():
-                    if need_remap:
-                        win.set_visible(False)
                     ls.set_margin(win, ls.Edge.LEFT, 0)
                     ls.set_layer(win, ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
                     ls.set_exclusive_zone(win, int(spec["exclusive_zone"]))
-                    if need_remap:
-                        win.set_visible(True)
                     win.queue_resize()
                     st["last_layer"] = spec["layer"]
                     st["last_ez"] = spec["exclusive_zone"]
