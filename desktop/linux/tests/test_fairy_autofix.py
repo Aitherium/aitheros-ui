@@ -373,4 +373,111 @@ def test_phonetics_separated_from_display_and_clean_card_announcement():
     assert "Approve, Hold, or Reject?" in spoken
 
 
+def test_announced_cards_persist_and_backlog_never_reblasts(tmp_path):
+    mod = _load_fairy_module()
+    ann_file = tmp_path / "fairy-announced-cards.json"
+    now = 1_800_000_000.0
+
+    with mock.patch.object(mod, "BUBBLE_ANNOUNCED_FILE", ann_file):
+        # Write one fresh ID and one >30d expired ID
+        ann_file.write_text(json.dumps({"d-old-seen": now - 600, "d-ancient": now - (35 * 86400)}), encoding="utf-8")
+        loaded = mod._load_announced_cards(now=now)
+        assert "d-old-seen" in loaded
+        assert "d-ancient" not in loaded
+
+        # Persisted mark survives a fresh reload
+        mod._mark_cards_announced(["d-7g3x", "d-ewc4"], now=now)
+        reloaded = mod._load_announced_cards(now=now + 10)
+        assert {"d-old-seen", "d-7g3x", "d-ewc4"}.issubset(reloaded.keys())
+
+    # Scenario 1: Startup fetch failed (seeded 0), then first successful poll returns 2 backlog cards ->
+    # MUST seed them silently (to_announce == []) instead of blasting all old cards at once.
+    announced = set()
+    to_ann, seen, seeded = mod._select_new_cards_to_announce(
+        [], announced, daemon_started_at=now, backlog_seeded=False, fetch_ok=False
+    )
+    assert to_ann == [] and seen == [] and seeded is False
+
+    backlog = [
+        {"id": "d-7g3x", "title": "awrise: org-hera-newsroom-wire failed", "created_at": now - 7200},
+        {"id": "d-ewc4", "title": "Eusyra watchdog: awzeal", "created_at": now - 300000},
+    ]
+    to_ann, seen, seeded = mod._select_new_cards_to_announce(
+        backlog, announced, daemon_started_at=now, backlog_seeded=seeded, fetch_ok=True
+    )
+    assert to_ann == []
+    assert set(seen) == {"d-7g3x", "d-ewc4"}
+    assert seeded is True
+
+    # Scenario 2: Even after backlog_seeded=True, an old pre-startup card surfacing later (e.g. pagination)
+    # MUST be seeded silently, while a genuinely brand-new card IS announced exactly once.
+    mixed = [
+        {"id": "d-v3jg", "title": "3-day-old watchdog card", "created_at": now - 250000},
+        {"id": "d-new1", "title": "Fresh deploy approval", "created_at": now + 5},
+    ]
+    to_ann, seen, seeded = mod._select_new_cards_to_announce(
+        mixed, announced, daemon_started_at=now, backlog_seeded=seeded, fetch_ok=True
+    )
+    assert [c["id"] for c in to_ann] == ["d-new1"]
+    assert set(seen) == {"d-v3jg", "d-new1"}
+
+    # Second pass with the same cards announces nothing
+    to_ann2, seen2, _ = mod._select_new_cards_to_announce(
+        mixed, announced, daemon_started_at=now, backlog_seeded=seeded, fetch_ok=True
+    )
+    assert to_ann2 == [] and seen2 == []
+
+
+def test_fetch_cloud_cards_retries_backup_token_and_reports_status():
+    mod = _load_fairy_module()
+    seen_auths = []
+
+    class _CloudListHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            seen_auths.append(self.headers.get("Authorization"))
+            if self.headers.get("Authorization") == "Bearer expired-tok":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"error":"unauthorized"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            payload = {
+                "decisions": [
+                    {"id": "d-open1", "status": "open", "kind": "decision", "title": "Approve?"},
+                    {"id": "d-cred1", "status": "open", "kind": "credential", "title": "Secret"},
+                ]
+            }
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CloudListHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        mod._CLOUD_CACHE.update({"ts": 0.0, "cards": [], "ok": False})
+        with mock.patch.object(mod, "CLOUD_DECISIONS_URL", f"http://127.0.0.1:{port}/api/decisions"), \
+             mock.patch.object(mod, "_read_cloud_tokens", return_value=["expired-tok", "good-tok"]):
+            cards, ok = mod._fetch_cloud_cards_with_status()
+        assert ok is True
+        assert [c["id"] for c in cards] == ["d-open1"]
+        assert seen_auths == ["Bearer expired-tok", "Bearer good-tok"]
+
+        # Transient network outage must NOT wipe previously cached cards and must report ok=False
+        mod._CLOUD_CACHE["ts"] = 0.0
+        with mock.patch.object(mod, "CLOUD_DECISIONS_URL", "http://127.0.0.1:1/unreachable"), \
+             mock.patch.object(mod, "_read_cloud_tokens", return_value=["good-tok"]):
+            cards2, ok2 = mod._fetch_cloud_cards_with_status()
+        assert ok2 is False
+        assert [c["id"] for c in cards2] == ["d-open1"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
