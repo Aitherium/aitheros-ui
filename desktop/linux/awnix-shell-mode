@@ -3797,37 +3797,127 @@ def _run_user_hub_popup() -> int:
             ls.set_exclusive_zone(win, -1)
             ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
 
+        import pwd
         user_email = _signed_in_email()
-        user_name = user_email.split("@", 1)[0].capitalize() if "@" in user_email else "David"
+        signed_in = "@" in user_email
+        try:
+            gecos = pwd.getpwuid(os.getuid()).pw_gecos.split(",", 1)[0].strip()
+        except Exception:
+            gecos = ""
+        unix_user = os.environ.get("USER") or "user"
+        if signed_in:
+            user_name = gecos or user_email.split("@", 1)[0].capitalize()
+            user_sub = user_email
+        else:
+            user_name = gecos or unix_user
+            user_sub = f"@{unix_user} · not signed in"
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        # Load active workspace & available workspaces
+        ws_path = Path.home() / ".aither/workspace.json"
+        dt_path = Path.home() / ".aither/desk-tenant.json"
+        ws_list_path = Path.home() / ".aither/workspaces.json"
+        active_ws: dict = {}
+        try:
+            if ws_path.is_file():
+                active_ws = json.loads(ws_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            active_ws = {}
+        if not active_ws and dt_path.is_file():
+            try:
+                dt = json.loads(dt_path.read_text(encoding="utf-8", errors="replace"))
+                active_ws = {
+                    "name": dt.get("name") or "Workspace",
+                    "tenant_id": dt.get("tenant_id") or "",
+                    "slug": (dt.get("host") or "").split(".")[0] or "workspace",
+                    "portal_url": f"https://{dt['host']}" if dt.get("host") else "https://aitherium.com",
+                    "accent": dt.get("accent") or "#00E5FF",
+                    "brand": dt.get("name") or "",
+                }
+            except Exception:
+                active_ws = {}
+
+        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Personal Workspace")
+        ws_tenant = str(active_ws.get("tenant_id") or active_ws.get("slug") or "local")
+        ws_tier = str(active_ws.get("tier") or "").strip()
+        ws_url = str(active_ws.get("portal_url") or "https://aitherium.com").strip()
+        ws_accent = str(active_ws.get("accent") or ("#F4B740" if "garg" in ws_tenant.lower() or "garg" in ws_name.lower() else "#00E5FF"))
+
+        workspaces: list = []
+        try:
+            if ws_list_path.is_file():
+                raw_ws = json.loads(ws_list_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw_ws, list):
+                    workspaces = [w for w in raw_ws if isinstance(w, dict)]
+                elif isinstance(raw_ws, dict) and isinstance(raw_ws.get("workspaces"), list):
+                    workspaces = [w for w in raw_ws["workspaces"] if isinstance(w, dict)]
+        except Exception:
+            workspaces = []
+        if active_ws and not any((w.get("tenant_id") or w.get("slug")) == (active_ws.get("tenant_id") or active_ws.get("slug")) for w in workspaces):
+            workspaces.insert(0, active_ws)
+
+        def _switch_workspace(target: dict):
+            try:
+                ws_path.parent.mkdir(parents=True, exist_ok=True)
+                ws_path.write_text(json.dumps(target, indent=2) + "\n", encoding="utf-8")
+                host = str(target.get("portal_url") or "").replace("https://", "").replace("http://", "").split("/")[0]
+                if host:
+                    dt_obj = {
+                        "host": host,
+                        "name": target.get("brand") or target.get("name") or host,
+                        "accent": target.get("accent") or "#00E5FF",
+                        "tenant_id": target.get("tenant_id") or "",
+                    }
+                    dt_path.write_text(json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8")
+                _launch(f"{_lbin('aither-desktop')} apply-brand")
+                if target.get("portal_url"):
+                    _launch(f"{_lbin('awnix-open-app')} {target['portal_url']}")
+            except Exception:
+                pass
+            a.quit()
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.add_css_class("user-card")
-        card.set_size_request(280, -1)
+        card.set_size_request(310, -1)
         card.set_margin_top(2)
         card.set_margin_bottom(2)
         card.set_margin_start(2)
         card.set_margin_end(2)
 
+        # 1. Account header (real user identity, never hardcoded David)
         acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         acct_lbl = Gtk.Label()
         acct_lbl.set_xalign(0.0)
         acct_lbl.set_hexpand(True)
         acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        dot_col = "#34D399" if signed_in else "#F59E0B"
         acct_lbl.set_markup(
-            f"<span foreground='#34D399'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
-            f"<span foreground='#64748B' size='small'>{GLib.markup_escape_text(user_email)}</span>"
+            f"<span foreground='{dot_col}'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
+            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(user_sub)}</span>"
         )
         acct_row.append(acct_lbl)
         card.append(acct_row)
 
-        ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
-        ugrid.set_column_homogeneous(True)
-        ugrid.set_hexpand(True)
+        # 2. Active Workspace identification card
+        ws_hdr = Gtk.Label()
+        ws_hdr.set_xalign(0.0)
+        ws_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>ACTIVE WORKSPACE</span>")
+        card.append(ws_hdr)
 
-        def _hub_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = ""):
+        ws_info = Gtk.Label()
+        ws_info.set_xalign(0.0)
+        ws_info.set_ellipsize(Pango.EllipsizeMode.END)
+        tier_txt = f" · {ws_tier}" if ws_tier else ""
+        ws_info.set_markup(
+            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
+            f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)}{GLib.markup_escape_text(tier_txt)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>"
+        )
+        card.append(ws_info)
+
+        def _hub_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = "", primary: bool = False):
             ub = Gtk.Button(label=label_s)
             ub.set_hexpand(True)
-            ub.add_css_class("user-action-btn")
+            ub.add_css_class("primary-pill" if primary else "user-action-btn")
             if tip:
                 ub.set_tooltip_text(tip)
             ub.connect("clicked", lambda *_, c=lcmd: (_launch(c), a.quit()))
@@ -3838,39 +3928,78 @@ def _run_user_hub_popup() -> int:
                 ub.add_controller(urc)
             return ub
 
+        ws_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ws_actions.append(
+            _hub_btn(
+                "Open Workspace",
+                f"{_lbin('awnix-open-app')} {ws_url}",
+                "/usr/bin/awdesk",
+                f"Open {ws_url} (Right-click: AitherDesktop)",
+                primary=True,
+            )
+        )
+        ws_actions.append(
+            _hub_btn(
+                "Sign In" if not signed_in else "Switch Account",
+                "foot --app-id=awnix-login --title='Aither Sign In' -e bash -lc 'adk login && adk mesh join; read -n 1 -s -r -p \"Press any key to close...\"'",
+                "",
+                "Sign in or switch Aitherium account & workspace (RFC 8628 device flow)",
+            )
+        )
+        card.append(ws_actions)
+
+        # 3. Workspace switcher list (when multiple workspaces are configured)
+        if len(workspaces) > 1:
+            sw_hdr = Gtk.Label()
+            sw_hdr.set_xalign(0.0)
+            sw_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>SWITCH WORKSPACE</span>")
+            card.append(sw_hdr)
+            for w in workspaces[:5]:
+                w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
+                is_cur = (w.get("tenant_id") or w.get("slug")) == (active_ws.get("tenant_id") or active_ws.get("slug"))
+                wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
+                wb.set_hexpand(True)
+                wb.add_css_class("primary-pill" if is_cur else "user-action-btn")
+                wb.connect("clicked", lambda *_, tgt=w: _switch_workspace(tgt))
+                card.append(wb)
+
+        # 4. Compact system actions (all working via awnix-open-app / local bins)
+        ugrid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        ugrid.set_column_homogeneous(True)
+        ugrid.set_hexpand(True)
         ugrid.attach(
             _hub_btn(
-                "Profile",
-                "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/settings?embed=1",
-                "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/decisions",
-                "Left-click: Profile & Account · Right-click: Decisions Inbox",
+                "Workspace Settings",
+                f"{_lbin('awnix-open-app')} {ws_url.rstrip('/')}/workspace/settings",
+                f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions",
+                "Workspace & Profile Settings (Right-click: Decisions)",
             ),
             0, 0, 1, 1,
         )
         ugrid.attach(
             _hub_btn(
-                "Settings",
+                "Device Settings",
                 _lbin("awnix-console-app"),
                 "foot --app-id=awnix-awsettings --title=awSettings -e bash -lc '/usr/local/bin/awsettings status; exec bash'",
-                "Left-click: Control Center (:9444) · Right-click: awSettings CLI",
+                "Local Device Settings (:9444)",
             ),
             1, 0, 1, 1,
         )
         ugrid.attach(
             _hub_btn(
-                "Telemetry",
+                "System HUD",
                 f"{_lbin('awnix-shell-mode')} system",
-                "chromium-browser --ozone-platform=wayland --app=https://pulse.aitherium.com/",
-                "Left-click: Local GPU/VRAM HUD · Right-click: Fleet Pulse",
+                f"{_lbin('awnix-open-app')} https://pulse.aitherium.com/",
+                "Local GPU/VRAM HUD",
             ),
             0, 1, 1, 1,
         )
         ugrid.attach(
             _hub_btn(
-                "Command",
+                "Mission Control",
                 _lbin("awnix-mission-control"),
                 f"{_lbin('awnix-shell-mode')} copilot",
-                "Left-click: Command Center (:9446) · Right-click: Toggle awcopilot",
+                "Mission Control (:9446)",
             ),
             1, 1, 1, 1,
         )
@@ -3880,7 +4009,7 @@ def _run_user_hub_popup() -> int:
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
-        # Auto-dismiss when clicking anywhere outside the User Hub card
+        # Auto-dismiss ONLY when clicking outside the User Hub card (never intercept button clicks inside card!)
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         backdrop.set_hexpand(True)
         backdrop.set_vexpand(True)
@@ -3888,12 +4017,18 @@ def _run_user_hub_popup() -> int:
         card.set_valign(Gtk.Align.START)
         card.set_margin_top(34)
         card.set_margin_end(48)
-        card_click = Gtk.GestureClick.new()
-        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
-        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
-        card.add_controller(card_click)
+
+        def _on_bg_press(_g, _n, x, y):
+            ok, rect = card.compute_bounds(backdrop)
+            if ok:
+                bx, by = rect.origin.x, rect.origin.y
+                bw, bh = rect.size.width, rect.size.height
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return  # Click is inside card — let Gtk.Button handle it!
+            a.quit()
+
         bg_click = Gtk.GestureClick.new()
-        bg_click.connect("pressed", lambda *_: a.quit())
+        bg_click.connect("pressed", _on_bg_press)
         backdrop.add_controller(bg_click)
         backdrop.append(card)
         win.set_child(backdrop)
