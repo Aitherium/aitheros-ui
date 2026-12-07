@@ -69,3 +69,21 @@ def test_stage_manager_cascade_bounds_avoid_waybar_and_hotbar(monkeypatch):
         h = int(h_rest.split(",", 1)[0])
         assert y >= 76, f"window clipped under top Waybars: y={y}"
         assert y + h <= 1200 - 68, f"window overlaps bottom MMO hotbar: y+h={y + h}"
+
+
+def test_clamp_stacked_positions_fixes_electron_min_size_drift(monkeypatch):
+    mod = _load("awnix-layout-mode")
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        mod,
+        "hypr_json",
+        lambda args: [
+            {"address": "0x2", "at": [-14, 3], "size": [532, 442]},
+        ],
+    )
+    fixups = []
+    monkeypatch.setattr(mod, "hypr_batch", lambda cmds: fixups.extend(cmds))
+
+    mod._clamp_stacked_positions({"0x2": (22, 76)}, wx=8, wy=76, ww=1904, wh=1056)
+    assert fixups == ["dispatch movewindowpixel exact 22 76,address:0x2"]
+

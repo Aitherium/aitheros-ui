@@ -228,6 +228,7 @@ def apply_stack_others(focus_addr: str = "") -> int:
     stacked.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 99))
 
     cmds: List[str] = []
+    stacked_targets: Dict[str, tuple] = {}
     left_i = 0
     right_i = 0
     for idx, c in enumerate(stacked):
@@ -244,7 +245,8 @@ def apply_stack_others(focus_addr: str = "") -> int:
             tx = wx + 14 + min(k, 5) * 22
             ty = wy + 14 + min(k, 5) * 34
         tx = max(wx + 8, min(tx, wx + ww - card_w - 8))
-        ty = max(wy + 8, min(ty, wy + wh - card_h - 8))
+        ty = max(76, wy + 8, min(ty, wy + wh - card_h - 8))
+        stacked_targets[addr] = (tx, ty)
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {card_w} {card_h},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
@@ -259,8 +261,46 @@ def apply_stack_others(focus_addr: str = "") -> int:
     cmds.append(f"dispatch alterzorder top,address:{aaddr}")
 
     hypr_batch(cmds)
+    _clamp_stacked_positions(stacked_targets, wx, wy, ww, wh)
     _touch_self()
     return len(wins)
+
+
+def _clamp_stacked_positions(
+    targets: Dict[str, tuple],
+    wx: int,
+    wy: int,
+    ww: int,
+    wh: int,
+) -> None:
+    """
+    Wayland/Electron windows (e.g. Antigravity, VS Code) often enforce a min-size
+    larger than card_w x card_h; when they snap back up, Hyprland expands around
+    center and pushes the top-left corner negative / under the top Waybars.
+    Wait briefly for the client commit, then re-clamp any clipped stacked card.
+    """
+    if not targets:
+        return
+    time.sleep(0.08)
+    post_clients = hypr_json(["clients"]) or []
+    min_x = wx + 8
+    min_y = max(76, wy)
+    fixups: List[str] = []
+    for c in post_clients:
+        addr = str(c.get("address") or "")
+        if addr not in targets:
+            continue
+        want_x, want_y = targets[addr]
+        at = c.get("at") or [want_x, want_y]
+        sz = c.get("size") or [0, 0]
+        ax, ay = int(at[0]), int(at[1])
+        sw, sh = int(sz[0]), int(sz[1])
+        clamped_x = max(min_x, min(want_x, wx + ww - sw - 8)) if sw > 0 else max(min_x, want_x)
+        clamped_y = max(min_y, min(want_y, wy + wh - sh - 4)) if sh > 0 else max(min_y, want_y)
+        if ax < min_x or ay < min_y or (sh > 0 and ay + sh > wy + wh + 2):
+            fixups.append(f"dispatch movewindowpixel exact {clamped_x} {clamped_y},address:{addr}")
+    if fixups:
+        hypr_batch(fixups)
 
 
 def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
@@ -305,6 +345,7 @@ def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
     stacked.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 99))
 
     cmds: List[str] = []
+    stacked_targets: Dict[str, tuple] = {}
     # 1. Collapse & diagonally cascade unfocused windows on the top-left (always >= max(76, wy), never clipped under Waybar!)
     for i, c in enumerate(stacked):
         addr = str(c["address"])
@@ -313,6 +354,7 @@ def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
         # Keep inside work area bounds (never overlap bottom MMO hotbar)
         tx = min(tx, wx + ww - card_w - 12)
         ty = min(ty, wy + wh - card_h - 4)
+        stacked_targets[addr] = (tx, ty)
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {card_w} {card_h},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
@@ -332,6 +374,7 @@ def apply_cascade(focus_addr: str = "", collapse_active: bool = False) -> int:
         cmds.append(f"dispatch alterzorder top,address:{aaddr}")
 
     hypr_batch(cmds)
+    _clamp_stacked_positions(stacked_targets, wx, wy, ww, wh)
     _touch_self()
     return len(wins)
 
@@ -345,7 +388,7 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
     if mode == "tile":
         # If leaving zen, restore shell frame cleanly if it was toggled off
         if prev == "zen":
-            subprocess.Popen(["/home/wzns/.local/bin/awnix-shell-mode", "on"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen([str(Path.home() / ".local/bin/awnix-shell-mode"), "on"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         n = apply_tile()
         if announce:
             _osd("◫ Mode: AUTO-TILE", "Windows stay arranged in automatic tiles")
@@ -358,7 +401,7 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
         return {"mode": mode, "windows": n}
 
     if mode == "zen":
-        subprocess.Popen(["/home/wzns/.local/bin/awnix-shell-mode", "off"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen([str(Path.home() / ".local/bin/awnix-shell-mode"), "off"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         n = apply_cascade(collapse_active=True)
         if announce:
             _osd("✦ Mode: PURE CANVAS", "Shell hidden & windows collapsed into stack")
