@@ -240,6 +240,24 @@ DOCK_MODES: Tuple[str, ...] = ("bottom", "auto", "top", "left", "right")
 DOCK_HYSTERESIS_SEC = 2.0
 SIDE_RAIL_W = 76
 
+# Hotkey / Gesture / Stratagem micro-badges for MMO Hotbar wing buttons
+WING_SHORTCUT_META: Dict[str, Dict[str, str]] = {
+    "voice_dictate":  {"badge": "S⌥D", "hotkey": "Super+Alt+D",   "gesture": "3F-Hold",    "stratagem": "↓↑←→"},
+    "read_aloud":     {"badge": "S⌥R", "hotkey": "Super+Alt+R",   "gesture": "",           "stratagem": "↑↓←→"},
+    "sys_magnify":    {"badge": "S⌥M", "hotkey": "Super+Alt+M",   "gesture": "Super+=/-",  "stratagem": "→→↓"},
+    "agent_do":       {"badge": "S⌥A", "hotkey": "Super+Alt+A",   "gesture": "",           "stratagem": "↑↑↓↓"},
+    "wing-copilot":   {"badge": "S⇧C", "hotkey": "Super+Shift+C", "gesture": "4F↘",        "stratagem": "→→↑"},
+    "record_screen":  {"badge": "S⇧R", "hotkey": "Super+Shift+R", "gesture": "",           "stratagem": "Alt:↑↓↑"},
+    "snip_region":    {"badge": "S⇧S", "hotkey": "Super+Shift+S", "gesture": "",           "stratagem": "Alt:←→↓"},
+    "clipboard_hist": {"badge": "S+V", "hotkey": "Super+V",       "gesture": "",           "stratagem": "Alt:↓→↑"},
+    "voice_council":  {"badge": "S+M", "hotkey": "Super+M",       "gesture": "4F↑",        "stratagem": "↑↓→←↑"},
+    "brain_pillars":  {"badge": "S⌥B", "hotkey": "Super+Alt+B",   "gesture": "",           "stratagem": "←→↑↑"},
+    "decisions_hub":  {"badge": "S⌥K", "hotkey": "Super+Alt+K",   "gesture": "",           "stratagem": "↓→↓↑"},
+    "strata_files":   {"badge": "S+E", "hotkey": "Super+E",       "gesture": "",           "stratagem": "Ctrl:←←↑"},
+    "screen_ai":      {"badge": "A+␣", "hotkey": "Alt+Space",     "gesture": "",           "stratagem": "Alt:↑↑→"},
+    "radial":         {"badge": "A+␣", "hotkey": "Alt+Space",     "gesture": "",           "stratagem": "Ctrl:↑→↓←"},
+}
+
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
     {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
@@ -1821,6 +1839,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             b.set_hexpand(True)
             b.set_valign(Gtk.Align.CENTER)
             b.set_size_request(58, 46)
+            ov = Gtk.Overlay()
+            ov.set_hexpand(True)
+            ov.set_vexpand(True)
             col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             col.set_halign(Gtk.Align.CENTER)
             col.set_valign(Gtk.Align.CENTER)
@@ -1834,7 +1855,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             lbl.set_max_width_chars(8)
             col.append(ico)
             col.append(lbl)
-            b.set_child(col)
+            ov.set_child(col)
+            key_lbl = Gtk.Label(label="")
+            key_lbl.add_css_class("slot-key")
+            key_lbl.set_halign(Gtk.Align.START)
+            key_lbl.set_valign(Gtk.Align.START)
+            key_lbl.set_can_target(False)
+            ov.add_overlay(key_lbl)
+            b.set_child(ov)
             def _on_wclick(_btn, _wi=w_idx):
                 items = state.get("wing_items") or []
                 if 0 <= _wi < len(items):
@@ -1871,7 +1899,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         _open_wing_picker(_b, _wi)
             rc.connect("pressed", _on_wrclick)
             b.add_controller(rc)
-            return {"btn": b, "ico": ico, "lbl": lbl}
+            return {"btn": b, "ico": ico, "lbl": lbl, "key": key_lbl}
 
         for wi in range(3):
             ws_w = _make_wing_slot(wi)
@@ -1938,6 +1966,14 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             "Panel Edge & Adaptive Mode · Left-click: cycle Bottom/Auto/Top/Left/Right · Right-click: toggle Adaptive ranking"
         )
         mmo_frame.append(dock_btn)
+
+        # Compact Helldivers Stratagem Caller trigger right beside BOT
+        strat_btn = Gtk.Button(label="⚡↑↓")
+        strat_btn.add_css_class("dock-handle")
+        strat_btn.set_valign(Gtk.Align.CENTER)
+        strat_btn.set_tooltip_text("Stratagem Caller · Super+CapsLock · Super+Shift+Space · Super+Alt+G")
+        strat_btn.connect("clicked", lambda *_: _launch("~/.local/bin/awnix-stratagem"))
+        mmo_frame.append(strat_btn)
 
         # 10 MMO Hotkey Slots (F1..F10) using Gtk.Overlay so F1-F10 sits cleanly top-left & icon is centered!
         slots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
@@ -2337,8 +2373,20 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     ico_col = "#00E5FF" if (wit.get("id") == "sys_magnify" and mag_active) else "#CBD5E1"
                     wsw["ico"].set_markup(f"<span foreground='{ico_col}'>{wico}</span>")
                     wsw["lbl"].set_text(str(wit.get("label") or "")[:9])
+                    smeta = WING_SHORTCUT_META.get(str(wit.get("id") or ""), {})
+                    badge = str(smeta.get("badge") or "")
+                    wsw["key"].set_text(badge)
+                    wsw["key"].set_visible(bool(badge))
+                    shortcut_parts = []
+                    if smeta.get("hotkey"):
+                        shortcut_parts.append(f"Hotkey: {smeta['hotkey']}")
+                    if smeta.get("gesture"):
+                        shortcut_parts.append(f"Gesture: {smeta['gesture']}")
+                    if smeta.get("stratagem"):
+                        shortcut_parts.append(f"Stratagem: {smeta['stratagem']}")
+                    shortcut_line = (" · ".join(shortcut_parts) + "\n") if shortcut_parts else ""
                     hint_cust = "Middle-click or Shift+Right-click to customize" if wit.get("rclick_cmd") else "Right-click or Middle-click to customize"
-                    wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{hint_cust}")
+                    wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{shortcut_line}{hint_cust}")
 
             if meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
@@ -2439,7 +2487,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         lbl_txt = f"★{lbl_txt}"
                     sw["lbl"].set_text(lbl_txt)
                     heat_note = f" · heat={tier} (score {sc:.1f})" if sc > 0 else ""
-                    b.set_tooltip_text(f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}{heat_note}\n{it.get('cmd', '')}\nRight-click to pin active app here")
+                    b.set_tooltip_text(
+                        f"{meta['code']} · {it.get('key', '')} {it.get('label', '')}{heat_note}\n"
+                        f"Super+F1..F10 · 3F↓ Dock · 3F↑ Recall\n"
+                        f"{it.get('cmd', '')}\nRight-click to pin active app here"
+                    )
 
         def _hover_select(idx: int) -> None:
             state["hovered_idx"] = idx

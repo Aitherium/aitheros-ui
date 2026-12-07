@@ -470,8 +470,15 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
         return
     env = _hypr_env()
     prev_clip: Optional[bytes] = None
+    prev_mime: str = "text/plain;charset=utf-8"
     try:
-        prev_clip = subprocess.check_output(["wl-paste", "-n"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+        mimes = subprocess.check_output(["wl-paste", "--list-types"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=0.4).splitlines()
+        if any("text/plain" in m for m in mimes):
+            prev_clip = subprocess.check_output(["wl-paste", "-n", "--type", "text/plain"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+            prev_mime = "text/plain;charset=utf-8"
+        elif "image/png" in mimes:
+            prev_clip = subprocess.check_output(["wl-paste", "--type", "image/png"], env=env, stderr=subprocess.DEVNULL, timeout=0.6)
+            prev_mime = "image/png"
     except Exception:
         prev_clip = None
 
@@ -491,18 +498,18 @@ def _inject_text(text: str, target_addr: str = "", target_class: str = "") -> No
 
     if target_addr:
         _hyprctl("dispatch", "focuswindow", f"address:{target_addr}", timeout=1.0)
-        time.sleep(0.05)
+    time.sleep(0.08)
 
     is_term = any(k in (target_class or "").lower() for k in TERM_CLASSES)
     mods = "CTRL SHIFT" if is_term else "CTRL"
-    _send_shortcut(mods, "V", target_addr)
+    _send_shortcut(mods, "v", target_addr)
 
     if prev_clip is not None:
         def _restore() -> None:
-            time.sleep(0.45)
+            time.sleep(0.85)
             try:
                 rp = subprocess.Popen(
-                    ["wl-copy"],
+                    ["wl-copy", "--type", prev_mime],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -918,7 +925,8 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
     except Exception:
         ls = None
 
-    target_addr, target_class, target_title = _active_window_info(timeout=0.5)
+    _init_addr, _init_cls, _init_title = _active_window_info(timeout=0.5)
+    target_ctx = {"addr": _init_addr, "cls": _init_cls, "title": _init_title}
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     _write_state("listening", "speak now")
 
@@ -1176,19 +1184,21 @@ def _run_dictate_ui(continuous: bool = False, context_override: Optional[bool] =
 
                     transcribe_started_at["ts"] = time.monotonic()
                     ctx_on = bool(ctx_flag["on"])
-                    ctx_data = _harvest_system_context(target_class, target_title) if ctx_on else None
+                    ctx_data = _harvest_system_context(target_ctx["cls"], target_ctx["title"]) if ctx_on else None
                     _write_state("transcribing", "whisper + context" if ctx_on else "whisper")
                     _set_ui("transcribing", "Transcribing + context auto-correct…" if ctx_on else "Transcribing…", 0.55)
                     raw = _transcribe_frames(frames, prompt=(ctx_data or {}).get("prompt", "") if ctx_on else "")
                     _log_dictate(f"stt_done frames={len(frames)} chars={len(raw)}")
                     parsed = parse_dictation(raw, use_ai=ctx_on, context_enabled=ctx_on, context=ctx_data)
                     cur_addr, cur_cls, cur_title = _active_window_info(timeout=0.3)
-                    use_addr = cur_addr or target_addr
-                    use_cls = cur_cls or target_class
+                    use_addr = cur_addr or target_ctx["addr"]
+                    use_cls = cur_cls or target_ctx["cls"]
+                    if cur_addr:
+                        target_ctx["addr"] = cur_addr
                     if cur_title:
-                        target_title = cur_title
+                        target_ctx["title"] = cur_title
                     if cur_cls:
-                        target_class = cur_cls
+                        target_ctx["cls"] = cur_cls
                     summary = _execute_parsed(parsed, use_addr, use_cls)
                     transcribe_started_at["ts"] = 0.0
                     if summary:
