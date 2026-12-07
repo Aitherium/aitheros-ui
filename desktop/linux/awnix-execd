@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# awnix-execd — Portable launcher for AitherOS Adaptive Executive Assistant (Phase 3+4).
+set -euo pipefail
+
+EXEC_ROOT="${HOME}/.local/share/awnix"
+export AWNIX_CONTEXTD_URL="${AWNIX_CONTEXTD_URL:-http://127.0.0.1:9447}"
+export PYTHONPATH="${EXEC_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if [ -f "${EXEC_ROOT}/executive/execd.py" ]; then
+    exec python3 -m executive.execd "$@"
+fi
+
+echo "awnix-execd: ${EXEC_ROOT}/executive/execd.py not found" >&2
+exit 1
