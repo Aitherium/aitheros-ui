@@ -552,6 +552,158 @@ def _read_token() -> str:
         return ""
 
 
+_AUTOFIX_DIRECTIVE_RE = re.compile(
+    r"(?i)(?:^\s*(?:@[a-z0-9_-]+|/[a-z0-9_-]+)\b|"
+    r"\b(?:go\s+fix(?:\s+it|\s+this)?|fix\s+(?:it|this|that|the\s+\w+)|"
+    r"make\s+a\s+pr|open\s+a\s+pr|create\s+a\s+pr|"
+    r"open\s+an?\s+issue|file\s+an?\s+issue|"
+    r"resolve\s+(?:this|it)|handle\s+(?:it|this)|take\s+care\s+of(?:\s+it|\s+this)?|"
+    r"patch\s+(?:it|this)|remediate(?:\s+it|\s+this)?|"
+    r"investigate\s+and\s+fix|ship\s+a\s+fix|deploy\s+a\s+fix|repair\s+(?:it|this)|debug\s+and\s+fix)\b)"
+)
+
+
+def _is_autofix_directive(msg: str) -> bool:
+    """Return True when the user's card reply is an imperative autonomous-fix directive."""
+    text = (msg or "").strip()
+    if not text:
+        return False
+    return bool(_AUTOFIX_DIRECTIVE_RE.search(text))
+
+
+def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
+    """Build the full autonomous engineering contract prompt for Copilot Fusion + agents."""
+    cid = str(card_ctx.get("id") or "").strip()
+    title = str(card_ctx.get("title") or "").strip()
+    summary = str(card_ctx.get("summary") or "").strip()
+    source = str(card_ctx.get("source") or "").strip()
+    host = str(card_ctx.get("host") or NODE_ID).strip()
+    facts = [str(f).strip() for f in (card_ctx.get("facts") or []) if str(f).strip()]
+
+    lines = [
+        "AUTONOMOUS FIX DISPATCH FROM DECISION CARD",
+        f"Owner Directive: {msg.strip()}",
+        "",
+        "Card Context:",
+        f"- id: {cid or 'n/a'}",
+        f"- title: {title or 'n/a'}",
+        f"- source: {source or 'n/a'}",
+        f"- host: {host}",
+    ]
+    if summary:
+        lines.append(f"- summary: {summary[:1000]}")
+    if facts:
+        lines.append("- facts:")
+        for f in facts[:12]:
+            lines.append(f"  - {f[:260]}")
+
+    lines.extend([
+        "",
+        "Autonomous Engineering Contract (execute end-to-end without stopping early):",
+        "1. Use Copilot Fusion (local + platform routing), local + platform agents (Demiurge, Atlas, Lyra, aither), and loaded skills + MCP tools together.",
+        "2. Diagnose the live root cause from the card context above (verify live state, logs, and code).",
+        "3. File or link a GitHub issue (`gh issue list` to check duplicates first, then `gh issue create` if new).",
+        "4. Implement the verified code fix in an isolated worktree/branch (`awgit wt` or a clean feature branch) with regression/unit tests and live verification.",
+        "5. Open a PR (`gh pr create`) linking the issue and run an adversarial self-review on the diff + verification proof.",
+        "6. Notify the owner via a follow-up Decision Card (`adk decide ask`) ONLY when the verified PR is ready for review/merge or a genuine B1/B2/B3 blocker requires human input.",
+    ])
+    return "\n".join(lines)
+
+
+def _select_autonomous_harness(msg: str, installed: List[str]) -> str:
+    """Choose best available harness from health payload (prefer awdk unless claude requested)."""
+    norm = [str(h).strip().lower() for h in (installed or []) if str(h).strip()]
+    wants_claude = bool(re.search(r"(?i)\b(?:use\s+claude|with\s+claude|@claude)\b", msg or ""))
+    if wants_claude and "claude" in norm:
+        return "claude"
+    if not norm:
+        return "awdk"
+    if "awdk" in norm:
+        return "awdk"
+    if "aither" in norm:
+        return "aither"
+    return norm[0]
+
+
+def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """Dispatch a real autonomous fix session to local harness (:8362/:10002), falling back to :10001/chat."""
+    card_id = str(card_ctx.get("id") or "").strip()
+    card_title = str(card_ctx.get("title") or msg[:48] or "Card Issue").strip()
+    prompt = _build_autonomous_fix_prompt(msg, card_ctx)
+    tok = _read_token()
+    base_headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if tok:
+        base_headers["Authorization"] = f"Bearer {tok}"
+
+    for port in HARNESS_PORTS:
+        health_url = f"http://127.0.0.1:{port}/health"
+        try:
+            h_req = urllib.request.Request(health_url, headers=base_headers, method="GET")
+            with urllib.request.urlopen(h_req, timeout=2.0) as hr:
+                if not (200 <= hr.status < 300):
+                    continue
+                h_data = json.loads(hr.read().decode("utf-8", errors="replace") or "{}")
+        except Exception:
+            continue
+
+        installed = list(h_data.get("harnesses_installed") or []) if isinstance(h_data, dict) else []
+        harness = _select_autonomous_harness(msg, installed)
+        sess_payload = json.dumps({
+            "harness": harness,
+            "title": f"Fix: {card_title[:48]}",
+            "initial_prompt": prompt,
+        }).encode("utf-8")
+        try:
+            s_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/sessions",
+                data=sess_payload,
+                headers=base_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(s_req, timeout=8.0) as sr:
+                if not (200 <= sr.status < 300):
+                    continue
+                s_data = json.loads(sr.read().decode("utf-8", errors="replace") or "{}")
+            sid = str(s_data.get("id") or s_data.get("session_id") or "").strip() or "unknown"
+            if card_id:
+                _submit_steer(card_id, f"Dispatched autonomous fix session {sid}: {msg}")
+            reply = (
+                f"Dispatched autonomous fix session {sid} on :{port} "
+                "(Fusion + local/platform agents -> Issue -> Code Fix -> PR -> Review -> Notify)"
+            )
+            print(f"[awnix-fairy-voice] autofix dispatched sid={sid} port={port} harness={harness}", flush=True)
+            return {
+                "ok": True,
+                "backend": "harness",
+                "port": port,
+                "harness": harness,
+                "session_id": sid,
+                "reply": reply,
+            }
+        except Exception as exc:
+            print(f"[awnix-fairy-voice] POST :{port}/sessions failed: {exc}", flush=True)
+            continue
+
+    # Fallback ONLY when no local harness port (8362/10002) is reachable
+    if card_id:
+        _submit_steer(card_id, f"Autofix fallback via :10001/chat: {msg}")
+    res = _ask_aither_agent(
+        prompt,
+        session_id=f"fairy-fix-{card_id[:24] or 'desktop'}",
+        card_ctx=card_ctx,
+        timeout=55.0,
+    )
+    ans = str((res or {}).get("reply") or "").strip() or "Could not reach local harness (:8362/:10002) or agent (:10001/chat) — try Chat."
+    return {
+        "ok": bool(res and res.get("reply")),
+        "backend": "chat-fallback",
+        "port": 10001,
+        "harness": "awsh-agent",
+        "session_id": f"fairy-fix-{card_id[:24] or 'desktop'}",
+        "reply": ans,
+    }
+
+
 def _read_cloner_secret() -> str:
     sec = (os.environ.get("AITHER_INTERNAL_SECRET") or "").strip()
     if sec:
@@ -2072,6 +2224,13 @@ def _run_streaming_bubble(
         chat_btn.connect("clicked", _on_chat)
         ftr.append(chat_btn)
 
+        fix_btn = None
+        if card_id or title:
+            fix_btn = Gtk.Button(label="Fix with Aither")
+            fix_btn.add_css_class("fb-hbtn")
+            fix_btn.set_tooltip_text("Dispatch autonomous Copilot Fusion fix session (Issue -> Code -> PR -> Review)")
+            ftr.append(fix_btn)
+
         if card_id:
             snooze_btn = Gtk.Button(label="Snooze 15m")
             snooze_btn.add_css_class("fb-hbtn")
@@ -2124,9 +2283,9 @@ def _run_streaming_bubble(
             status_l.set_text(f"↺ history {st['hist_pos'] + 1}/{len(items)} · pinned")
         hist_btn.connect("clicked", _on_hist)
 
-        # Wire Reply / Steer submit
-        def _send_reply(*_):
-            msg = entry.get_text().strip()
+        # Wire Reply / Steer submit + 1-click Fix with Aither
+        def _submit_reply_text(msg: str, force_autofix: bool = False) -> None:
+            msg = (msg or "").strip()
             if not msg or st["busy"]:
                 return
             st["engaged"] = True
@@ -2138,6 +2297,8 @@ def _run_streaming_bubble(
             entry.set_text("")
             entry.set_sensitive(False)
             send_btn.set_sensitive(False)
+            if fix_btn is not None:
+                fix_btn.set_sensitive(False)
 
             me_l = Gtk.Label(label=f"You: {msg}")
             me_l.add_css_class("fb-msg-me")
@@ -2146,17 +2307,16 @@ def _run_streaming_bubble(
             me_l.set_selectable(True)
             thread_box.append(me_l)
 
-            ai_l = Gtk.Label(label="Thinking…")
+            is_autofix = force_autofix or _is_autofix_directive(msg)
+            ai_l = Gtk.Label(label="Dispatching autonomous fix…" if is_autofix else "Thinking…")
             ai_l.add_css_class("fb-msg-ai")
             ai_l.set_xalign(0.0)
             ai_l.set_wrap(True)
             ai_l.set_selectable(True)
             thread_box.append(ai_l)
-            status_l.set_text("● asking Aither…")
+            status_l.set_text("● dispatching autonomous fix…" if is_autofix else "● asking Aither…")
 
             def _reply_worker():
-                if card_id:
-                    _submit_steer(card_id, msg)
                 c_ctx = {
                     "id": card_id,
                     "title": title or text[:140],
@@ -2165,18 +2325,26 @@ def _run_streaming_bubble(
                     "host": host,
                     "facts": facts,
                 }
-                res = _ask_aither_agent(
-                    msg,
-                    session_id=f"fairy-card-{card_id[:24] or 'desktop'}",
-                    card_ctx=c_ctx,
-                    timeout=55.0,
-                )
-                ans = str((res or {}).get("reply") or "").strip() or "Could not reach local agent (:10001/chat) — try Chat."
+                if is_autofix:
+                    res = _dispatch_autonomous_fix(msg, c_ctx)
+                    ans = str((res or {}).get("reply") or "").strip() or "Autonomous fix dispatch failed — try Chat."
+                else:
+                    if card_id:
+                        _submit_steer(card_id, msg)
+                    res = _ask_aither_agent(
+                        msg,
+                        session_id=f"fairy-card-{card_id[:24] or 'desktop'}",
+                        card_ctx=c_ctx,
+                        timeout=55.0,
+                    )
+                    ans = str((res or {}).get("reply") or "").strip() or "Could not reach local agent (:10001/chat) — try Chat."
                 def _finish():
                     ai_l.set_text(ans)
                     st["busy"] = False
                     entry.set_sensitive(True)
                     send_btn.set_sensitive(True)
+                    if fix_btn is not None:
+                        fix_btn.set_sensitive(True)
                     entry.grab_focus()
                     status_l.set_text("● pinned · reply below or × to close")
                     adj = scroll.get_vadjustment()
@@ -2186,6 +2354,15 @@ def _run_streaming_bubble(
                 GLib.idle_add(_finish)
 
             threading.Thread(target=_reply_worker, daemon=True).start()
+
+        def _send_reply(*_):
+            _submit_reply_text(entry.get_text(), force_autofix=False)
+
+        if fix_btn is not None:
+            fix_btn.connect(
+                "clicked",
+                lambda *_: _submit_reply_text("Go fix it", force_autofix=True),
+            )
 
         entry.connect("activate", _send_reply)
         send_btn.connect("clicked", _send_reply)

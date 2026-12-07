@@ -1254,16 +1254,17 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/api/action":
             act = str(data.get("action") or "")
+            local_bin = str(Path.home() / ".local/bin")
             cmd_map = {
-                "draw-type": "/home/wzns/.local/bin/awnix-draw-type",
-                "voice": "/home/wzns/.local/bin/awnix-voice toggle",
+                "draw-type": f"{local_bin}/awnix-draw-type",
+                "voice": f"{local_bin}/awnix-voice toggle",
                 "chat": "chromium-browser --app=https://app.aitherium.com/workspace/chats",
-                "files": "/home/wzns/.local/bin/awnix-strata-files",
-                "media-director": "/home/wzns/.local/bin/awnix-media-director",
+                "files": f"{local_bin}/awnix-strata-files",
+                "media-director": f"{local_bin}/awnix-media-director",
                 "decisions": "chromium-browser --app=https://app.aitherium.com/decide",
-                "radial": "/home/wzns/.local/bin/awnix-radial",
-                "stage": "/home/wzns/.local/bin/awnix-stage",
-                "shell-toggle": "/home/wzns/.local/bin/awnix-shell-mode toggle",
+                "radial": f'sh -c \'printf "toggle\\n" | socat -T 0.1 - "UNIX-CONNECT:${{XDG_RUNTIME_DIR:-/tmp}}/awnix-radial.sock" >/dev/null 2>&1 || "{local_bin}/awnix-radial"\'',
+                "stage": f"{local_bin}/awnix-stage",
+                "shell-toggle": f"{local_bin}/awnix-shell-mode toggle",
                 "posture": "awnix-posture pick",
                 "awsh": "foot --app-id=awnix-awsh --title=awsh -e awsh",
                 "voice-remote-qr": "foot --app-id=awnix-float --title=awnix-voice-phone -e awnix-desktop-run 'awnix-voice-remote --qr; echo; read -r -p \"Press Enter to close \" _'",
