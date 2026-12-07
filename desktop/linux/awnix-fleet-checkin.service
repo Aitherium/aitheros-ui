@@ -1,0 +1,17 @@
+[Unit]
+Description=AitherOS Fleet Pull-Based Self-Checkin & Auto-Convergence (Aitherium/aitheros-ui)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/awnix-fleet-checkin run --trigger timer
+# Exit 2 means offline / git remote unreachable — never mark unit failed on an offline laptop.
+SuccessExitStatus=2
+TimeoutStartSec=120
+Nice=10
+IOSchedulingClass=idle
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
