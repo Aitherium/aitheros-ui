@@ -63,6 +63,22 @@ CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://app.
 HOME_SENTINEL_BASE = os.environ.get("AITHER_HOME_SENTINEL_URL", "https://app.aitherium.com/api/tutor").rstrip("/")
 MAKO_CONF_FILE = Path.home() / ".config/awnix/theme/mako.conf"
 FAIRY_AVATAR_PNG = Path.home() / ".local/share/awnix/avatars/aither-portrait.png"
+FAIRY_ACTIVE_CTX_FILE = Path.home() / ".local/state/awnix/fairy-active-context.json"
+FAIRY_PEEK_PID_FILE = Path.home() / ".local/state/awnix/fairy-peek.pid"
+_DEICTIC_CONTEXT_RE = re.compile(
+    r"\b("
+    r"this|here|what\s+i'?m\s+reading|what\s+is\s+this|"
+    r"fix\s+this|explain\s+this|summarize\s+this|read\s+this|"
+    r"on\s+(?:my|the)\s+screen|highlighted|selected|"
+    r"this\s+(?:error|code|line|file|page|window|text|bug|paragraph|message)"
+    r")\b",
+    re.I,
+)
+_SENSITIVE_WINDOW_RE = re.compile(
+    r"(?i)(1password|bitwarden|keepass|lastpass|dashlane|enpass|proton\s*pass|"
+    r"gnome-keyring|kwallet|pinentry|polkit|password|passphrase|secret\s*vault|"
+    r"incognito|private\s*browsing|authy|authenticator)"
+)
 NODE_ID = os.environ.get("AITHER_NODE_ID") or os.uname().nodename
 ROOM_NAME = os.environ.get("AITHER_ROOM_NAME") or NODE_ID
 CLOUD_UA = "awdk/1.0"
@@ -695,6 +711,12 @@ def _ask_aither_agent(
     session_ctx = _fetch_active_session_context(timeout=1.2)
     if session_ctx:
         parts.append(session_ctx)
+    if is_deictic_context_query(user_text):
+        fresh_peek = load_fresh_active_context(max_age_s=90.0)
+        if fresh_peek:
+            peek_block = format_active_context_block(fresh_peek)
+            if peek_block:
+                parts.append(peek_block)
     parts.append(user_text)
     msg = "\n".join(parts)
     chat_url = _resolve_agent_chat_url()
@@ -4223,9 +4245,546 @@ def _self_test() -> int:
     return 0
 
 
+def _hypr_socket_path() -> Optional[Path]:
+    """Resolve the active Hyprland Unix control socket without spawning hyprctl."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if sig:
+        cand = Path(xdg) / "hypr" / sig / ".socket.sock"
+        if cand.exists():
+            return cand
+    hypr_dir = Path(xdg) / "hypr"
+    if hypr_dir.is_dir():
+        socks = sorted(
+            (p for p in hypr_dir.glob("*/.socket.sock") if p.exists()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if socks:
+            return socks[0]
+    return None
+
+
+def _hypr_socket_query(cmd: str, timeout: float = 0.25) -> str:
+    """Query the Hyprland Unix socket directly (zero subprocess forks)."""
+    sock_path = _hypr_socket_path()
+    if sock_path is None:
+        return ""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sock_path))
+            s.sendall(cmd.encode("utf-8"))
+            chunks: List[bytes] = []
+            while True:
+                data = s.recv(8192)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def parse_cursorpos(raw: str) -> Tuple[int, int]:
+    """Parse Hyprland `cursorpos` output (`1234, 567`) into `(x, y)` ints."""
+    m = re.search(r"(-?\d+)\s*,\s*(-?\d+)", raw or "")
+    if not m:
+        return (0, 0)
+    try:
+        return (int(m.group(1)), int(m.group(2)))
+    except Exception:
+        return (0, 0)
+
+
+def query_hypr_active_context() -> Dict[str, Any]:
+    """Fetch cursor position, active window metadata, and active monitor via Hyprland Unix socket."""
+    cx, cy = parse_cursorpos(_hypr_socket_query("cursorpos"))
+    win_class = ""
+    win_title = ""
+    try:
+        raw_win = _hypr_socket_query("j/activewindow")
+        if raw_win:
+            w = json.loads(raw_win)
+            if isinstance(w, dict):
+                win_class = str(w.get("class") or w.get("initialClass") or "").strip()
+                win_title = str(w.get("title") or w.get("initialTitle") or "").strip()
+    except Exception:
+        pass
+    mon: Dict[str, Any] = {"x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0}
+    try:
+        raw_mons = _hypr_socket_query("j/monitors")
+        if raw_mons:
+            mons = json.loads(raw_mons)
+            if isinstance(mons, list) and mons:
+                chosen = None
+                for m in mons:
+                    if not isinstance(m, dict):
+                        continue
+                    mx, my = int(m.get("x") or 0), int(m.get("y") or 0)
+                    sc = float(m.get("scale") or 1.0) or 1.0
+                    mw = int(round(int(m.get("width") or 1920) / sc))
+                    mh = int(round(int(m.get("height") or 1080) / sc))
+                    if mx <= cx < mx + mw and my <= cy < my + mh:
+                        chosen = {"x": mx, "y": my, "width": mw, "height": mh, "scale": sc}
+                        break
+                if chosen is None:
+                    m0 = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0])
+                    if isinstance(m0, dict):
+                        sc = float(m0.get("scale") or 1.0) or 1.0
+                        chosen = {
+                            "x": int(m0.get("x") or 0),
+                            "y": int(m0.get("y") or 0),
+                            "width": int(round(int(m0.get("width") or 1920) / sc)),
+                            "height": int(round(int(m0.get("height") or 1080) / sc)),
+                            "scale": sc,
+                        }
+                if chosen:
+                    mon = chosen
+    except Exception:
+        pass
+    return {
+        "cursor": [cx, cy],
+        "window_class": win_class,
+        "window_title": win_title,
+        "monitor": mon,
+    }
+
+
+def compute_orb_perch(
+    cursor_xy: Tuple[int, int],
+    *,
+    mon_x: int = 0,
+    mon_y: int = 0,
+    mon_w: int = 1920,
+    mon_h: int = 1080,
+    orb_w: int = 136,
+    orb_h: int = 68,
+    offset_x: int = 28,
+    offset_y: int = -22,
+    top_pad: int = 38,
+    edge_pad: int = 12,
+) -> Tuple[int, int]:
+    """Compute a non-blocking monitor-local (left, top) perch beside the cursor/prompt."""
+    local_x = int(cursor_xy[0]) - int(mon_x)
+    local_y = int(cursor_xy[1]) - int(mon_y)
+    max_x = max(edge_pad, int(mon_w) - int(orb_w) - edge_pad)
+    max_y = max(top_pad, int(mon_h) - int(orb_h) - edge_pad)
+
+    # Prefer to the right of cursor; flip to the left if too close to right monitor edge.
+    px = local_x + offset_x
+    if px > max_x:
+        px = local_x - orb_w - offset_x
+    py = local_y + offset_y
+    px = max(edge_pad, min(max_x, px))
+    py = max(top_pad, min(max_y, py))
+    return (int(px), int(py))
+
+
+def is_sensitive_window(window_class: str, window_title: str) -> bool:
+    """Return True if the active window looks like a password manager, keyring, or private vault."""
+    return bool(_SENSITIVE_WINDOW_RE.search(f"{window_class or ''} {window_title or ''}"))
+
+
+def is_deictic_context_query(user_text: str) -> bool:
+    """Return True when the user references what they are reading or pointing at."""
+    return bool(_DEICTIC_CONTEXT_RE.search(user_text or ""))
+
+
+def _capture_primary_selection(timeout: float = 0.45) -> str:
+    try:
+        out = subprocess.check_output(
+            ["wl-paste", "--primary", "--no-newline"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _capture_cursor_ocr_fallback(
+    cursor_xy: Tuple[int, int],
+    mon: Optional[Dict[str, Any]] = None,
+    timeout: float = 2.0,
+) -> str:
+    """Bounded fast OCR fallback around the cursor if primary selection is empty."""
+    if not (shutil.which("grim") and shutil.which("tesseract")):
+        return ""
+    m = mon or {"x": 0, "y": 0, "width": 1920, "height": 1080}
+    mx, my = int(m.get("x") or 0), int(m.get("y") or 0)
+    mw, mh = max(320, int(m.get("width") or 1920)), max(200, int(m.get("height") or 1080))
+    crop_w, crop_h = min(640, mw), min(240, mh)
+    gx = max(mx, min(mx + mw - crop_w, int(cursor_xy[0]) - crop_w // 2))
+    gy = max(my, min(my + mh - crop_h, int(cursor_xy[1]) - crop_h // 2))
+    fd, tmp_png = tempfile.mkstemp(prefix="awnix-peek-", suffix=".png")
+    os.close(fd)
+    try:
+        os.chmod(tmp_png, 0o600)
+        subprocess.run(
+            ["grim", "-g", f"{gx},{gy} {crop_w}x{crop_h}", tmp_png],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=min(1.2, timeout),
+        )
+        out = subprocess.check_output(
+            ["tesseract", tmp_png, "stdout", "--psm", "6"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return " ".join(out.split()).strip()[:1200]
+    except Exception:
+        return ""
+    finally:
+        try:
+            Path(tmp_png).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def write_active_context_atomic(payload: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    """Atomically write fairy-active-context.json with strict 0600 permissions."""
+    target = path or FAIRY_ACTIVE_CTX_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(target))
+    os.chmod(str(target), 0o600)
+    return target
+
+
+def read_and_save_active_context(
+    *,
+    state_path: Optional[Path] = None,
+    allow_ocr: bool = True,
+    hypr_ctx: Optional[Dict[str, Any]] = None,
+    selection_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read active cursor/window + primary selection (or OCR fallback) and persist 0600 JSON."""
+    ctx = hypr_ctx if hypr_ctx is not None else query_hypr_active_context()
+    cursor = list(ctx.get("cursor") or [0, 0])
+    if len(cursor) != 2:
+        cursor = [0, 0]
+    win_class = str(ctx.get("window_class") or "").strip()
+    win_title = str(ctx.get("window_title") or "").strip()
+    now = time.time()
+
+    if is_sensitive_window(win_class, win_title):
+        record: Dict[str, Any] = {
+            "text": "",
+            "selection": "",
+            "window_class": win_class,
+            "window_title": "[redacted-sensitive]",
+            "cursor": [int(cursor[0]), int(cursor[1])],
+            "ts": now,
+            "redacted": True,
+        }
+        write_active_context_atomic(record, path=state_path)
+        return record
+
+    selection = (
+        str(selection_override).strip()
+        if selection_override is not None
+        else _capture_primary_selection()
+    )
+    # Clean display text only — NEVER apply TTS phonetics here!
+    selection_clean = " ".join(selection.split())[:1600]
+    text_clean = selection_clean
+    if not text_clean and allow_ocr:
+        text_clean = _capture_cursor_ocr_fallback(
+            (int(cursor[0]), int(cursor[1])),
+            mon=ctx.get("monitor") if isinstance(ctx.get("monitor"), dict) else None,
+        )
+
+    record = {
+        "text": text_clean[:2000],
+        "selection": selection_clean,
+        "window_class": win_class,
+        "window_title": win_title[:240],
+        "cursor": [int(cursor[0]), int(cursor[1])],
+        "ts": now,
+    }
+    write_active_context_atomic(record, path=state_path)
+    return record
+
+
+def load_fresh_active_context(
+    *,
+    max_age_s: float = 90.0,
+    state_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load fairy-active-context.json if it exists, is not redacted, and is < max_age_s old."""
+    target = state_path or FAIRY_ACTIVE_CTX_FILE
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("redacted"):
+        return None
+    ts = float(data.get("ts") or 0.0)
+    cur_now = time.time() if now is None else float(now)
+    age = cur_now - ts
+    if ts <= 0.0 or age < -5.0 or age >= max_age_s:
+        return None
+    if not (str(data.get("text") or "").strip() or str(data.get("selection") or "").strip() or str(data.get("window_title") or "").strip()):
+        return None
+    return data
+
+
+def format_active_context_block(ctx: Dict[str, Any]) -> str:
+    """Format fresh fairy-active-context.json into a concise prompt block for Aither."""
+    if not isinstance(ctx, dict) or ctx.get("redacted"):
+        return ""
+    lines: List[str] = ["[FAIRY ACTIVE-CONTEXT PEEK]"]
+    wc = str(ctx.get("window_class") or "").strip()
+    wt = str(ctx.get("window_title") or "").strip()
+    if wc or wt:
+        lines.append(f"Window: {wc} — {wt[:160]}".strip(" —"))
+    sel = str(ctx.get("selection") or "").strip()
+    txt = str(ctx.get("text") or "").strip()
+    if sel:
+        lines.append(f"Highlighted text: {sel[:900]}")
+    elif txt:
+        lines.append(f"Visible text near cursor: {txt[:900]}")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _run_peek_orb(ctx: Dict[str, Any], *, duration_ms: int = 1650) -> int:
+    """Fly a compact, 100% click-through GTK4 LayerShell spirit orb beside the cursor with a cyan READING aura."""
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return 0
+    try:
+        import ctypes
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+        except Exception:
+            pass
+        import cairo
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        return 0
+
+    # Replace any previous peek orb cleanly
+    try:
+        if FAIRY_PEEK_PID_FILE.is_file():
+            old_pid = int(FAIRY_PEEK_PID_FILE.read_text(encoding="utf-8").strip() or "0")
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        FAIRY_PEEK_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        FAIRY_PEEK_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    mon = ctx.get("monitor") if isinstance(ctx.get("monitor"), dict) else {}
+    mon_x = int(mon.get("x") or 0)
+    mon_y = int(mon.get("y") or 0)
+    mon_w = int(mon.get("width") or 1920)
+    mon_h = int(mon.get("height") or 1080)
+    cursor = ctx.get("cursor") or [mon_x + mon_w // 2, mon_y + mon_h // 2]
+    orb_w, orb_h = 136, 68
+    target_x, target_y = compute_orb_perch(
+        (int(cursor[0]), int(cursor[1])),
+        mon_x=mon_x,
+        mon_y=mon_y,
+        mon_w=mon_w,
+        mon_h=mon_h,
+        orb_w=orb_w,
+        orb_h=orb_h,
+    )
+    start_x = min(mon_w - orb_w - 8, target_x + 220) if target_x < mon_w - orb_w - 180 else max(8, target_x - 220)
+    start_y = max(36, target_y - 36)
+
+    avatar_surf = None
+    if FAIRY_AVATAR_PNG.is_file():
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(FAIRY_AVATAR_PNG), 42, 42, True)
+            avatar_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+            c_ctx = cairo.Context(avatar_surf)
+            Gdk.cairo_set_source_pixbuf(c_ctx, pb, 0, 0)
+            c_ctx.paint()
+        except Exception:
+            avatar_surf = None
+
+    app = Gtk.Application(application_id=None, flags=Gio.ApplicationFlags.NON_UNIQUE)
+    t0 = time.monotonic()
+    fly_ms = 360.0
+    fade_ms = 260.0
+    total_ms = max(900.0, float(duration_ms))
+
+    def _apply_click_through(win: Any) -> None:
+        try:
+            surf = win.get_surface()
+            if surf is not None:
+                surf.set_input_region(cairo.Region())
+        except Exception:
+            pass
+
+    def _on_activate(a: Any) -> None:
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_default_size(orb_w, orb_h)
+        win.set_can_focus(False)
+        win.set_focusable(False)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window, .background { background-color: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        ls.init_for_window(win)
+        ls.set_layer(win, ls.Layer.OVERLAY)
+        ls.set_namespace(win, "awnix-fairy-peek")
+        ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+        ls.set_exclusive_zone(win, -1)
+        ls.set_anchor(win, ls.Edge.TOP, True)
+        ls.set_anchor(win, ls.Edge.LEFT, True)
+        ls.set_margin(win, ls.Edge.LEFT, int(start_x))
+        ls.set_margin(win, ls.Edge.TOP, int(start_y))
+
+        state = {"alpha": 1.0, "phase": 0.0}
+        area = Gtk.DrawingArea()
+        area.set_content_width(orb_w)
+        area.set_content_height(orb_h)
+        area.set_can_target(False)
+
+        def _draw(_area: Any, cr: Any, w: int, h: int) -> None:
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+
+            alpha = max(0.0, min(1.0, state["alpha"]))
+            pulse = 0.5 + 0.5 * math.sin(state["phase"] * 4.5)
+            cx_o, cy_o = 30.0, h * 0.5
+
+            # Outer cyan READING aura
+            pat = cairo.RadialGradient(cx_o, cy_o, 8.0, cx_o, cy_o, 26.0 + 4.0 * pulse)
+            pat.add_color_stop_rgba(0.0, 0.0, 0.90, 1.0, 0.55 * alpha)
+            pat.add_color_stop_rgba(0.65, 0.0, 0.85, 1.0, 0.22 * alpha)
+            pat.add_color_stop_rgba(1.0, 0.0, 0.85, 1.0, 0.0)
+            cr.set_source(pat)
+            cr.arc(cx_o, cy_o, 29.0, 0, math.tau)
+            cr.fill()
+
+            # Compact obsidian READING pill
+            px0, py0, pw, ph, rad = 46.0, cy_o - 13.0, 82.0, 26.0, 13.0
+            cr.new_sub_path()
+            cr.arc(px0 + pw - rad, py0 + rad, rad, -math.pi / 2, 0)
+            cr.arc(px0 + pw - rad, py0 + ph - rad, rad, 0, math.pi / 2)
+            cr.arc(px0 + rad, py0 + ph - rad, rad, math.pi / 2, math.pi)
+            cr.arc(px0 + rad, py0 + rad, rad, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+            cr.set_source_rgba(0.04, 0.07, 0.12, 0.84 * alpha)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.0, 0.90, 1.0, (0.45 + 0.35 * pulse) * alpha)
+            cr.set_line_width(1.2)
+            cr.stroke()
+
+            # Label text
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(10.0)
+            cr.set_source_rgba(0.75, 0.98, 1.0, 0.95 * alpha)
+            cr.move_to(px0 + 13.0, cy_o + 3.8)
+            cr.show_text("READING")
+
+            # Spirit orb core (portrait if available, else luminous cyan orb)
+            cr.save()
+            cr.arc(cx_o, cy_o, 18.0, 0, math.tau)
+            cr.clip()
+            if avatar_surf is not None:
+                cr.set_source_surface(avatar_surf, cx_o - avatar_surf.get_width() / 2.0, cy_o - avatar_surf.get_height() / 2.0)
+                cr.paint_with_alpha(alpha)
+            else:
+                orb_grad = cairo.RadialGradient(cx_o - 4, cy_o - 4, 2, cx_o, cy_o, 18)
+                orb_grad.add_color_stop_rgba(0.0, 0.88, 1.0, 1.0, 0.98 * alpha)
+                orb_grad.add_color_stop_rgba(0.6, 0.0, 0.86, 1.0, 0.92 * alpha)
+                orb_grad.add_color_stop_rgba(1.0, 0.05, 0.25, 0.45, 0.90 * alpha)
+                cr.set_source(orb_grad)
+                cr.paint()
+            cr.restore()
+
+            # Crisp cyan ring around orb
+            cr.arc(cx_o, cy_o, 18.5, 0, math.tau)
+            cr.set_source_rgba(0.0, 0.92, 1.0, (0.72 + 0.28 * pulse) * alpha)
+            cr.set_line_width(1.8)
+            cr.stroke()
+
+        area.set_draw_func(_draw)
+        win.set_child(area)
+        win.connect("map", lambda *_: _apply_click_through(win))
+        win.present()
+        _apply_click_through(win)
+
+        def _tick() -> bool:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if elapsed_ms >= total_ms:
+                a.quit()
+                return False
+            # Cubic ease-out flight to perch
+            p_fly = min(1.0, elapsed_ms / fly_ms)
+            ease = 1.0 - (1.0 - p_fly) ** 3
+            cur_x = start_x + (target_x - start_x) * ease
+            cur_y = start_y + (target_y - start_y) * ease
+            ls.set_margin(win, ls.Edge.LEFT, int(round(cur_x)))
+            ls.set_margin(win, ls.Edge.TOP, int(round(cur_y)))
+
+            if elapsed_ms > total_ms - fade_ms:
+                state["alpha"] = max(0.0, (total_ms - elapsed_ms) / fade_ms)
+            else:
+                state["alpha"] = min(1.0, elapsed_ms / 140.0)
+            state["phase"] = elapsed_ms / 1000.0
+            _apply_click_through(win)
+            area.queue_draw()
+            return True
+
+        GLib.timeout_add(16, _tick)
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    except Exception:
+        pass
+    finally:
+        try:
+            FAIRY_PEEK_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+
+    if "--peek-context" in argv:
+        hypr_ctx = query_hypr_active_context()
+        ctx = read_and_save_active_context(allow_ocr=True, hypr_ctx=hypr_ctx)
+        print(json.dumps(ctx, ensure_ascii=False), flush=True)
+        if "--no-ui" not in argv and os.environ.get("WAYLAND_DISPLAY"):
+            _run_peek_orb({**ctx, "monitor": hypr_ctx.get("monitor")})
+        return 0
 
     if "--last" in argv:
         hist = _load_bubble_history()
