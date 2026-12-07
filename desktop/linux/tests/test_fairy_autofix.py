@@ -192,3 +192,95 @@ def test_no_hardcoded_wzns_radial_paths_in_user_conf_or_console_ui():
     console_text = CONSOLE_UI.read_text(encoding="utf-8")
     assert "/home/wzns/.local/bin/awnix-radial" not in console_text
     assert "/home/wzns/.local/bin/" not in console_text
+
+
+def test_cloud_tokens_prefers_session_bearer_and_falls_back_on_401(tmp_path):
+    mod = _load_fairy_module()
+    sb = tmp_path / "session-bearer"
+    sb.write_text("sb-tok-good\n", encoding="utf-8")
+    af = tmp_path / "auth.json"
+    af.write_text(json.dumps({"access_token": "auth-tok-backup"}), encoding="utf-8")
+
+    with mock.patch.object(mod, "SESSION_BEARER_FILE", sb), \
+         mock.patch.object(mod, "AUTH_FILE", af):
+        toks = mod._read_cloud_tokens()
+        assert toks == ["sb-tok-good", "auth-tok-backup"]
+
+    seen_auths = []
+    seen_bodies = []
+
+    class _CloudHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            seen_auths.append(self.headers.get("Authorization"))
+            length = int(self.headers.get("Content-Length") or 0)
+            seen_bodies.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            if self.headers.get("Authorization") == "Bearer sb-tok-expired":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"error":"expired"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CloudHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with mock.patch.object(mod, "HARNESS_PORTS", ()), \
+             mock.patch.object(mod, "CLOUD_DECISIONS_URL", f"http://127.0.0.1:{port}/api/decisions"), \
+             mock.patch.object(mod, "_read_cloud_tokens", return_value=["sb-tok-expired", "auth-tok-valid"]):
+            ok = mod._submit_answer("d-mock-1", "ship_now", "clicked")
+        assert ok is True
+        assert seen_auths == ["Bearer sb-tok-expired", "Bearer auth-tok-valid"]
+        assert seen_bodies[-1]["choice"] == "ship_now"
+        assert seen_bodies[-1]["answer"] == "ship_now"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_humanize_option_label_and_verbal_yes_approval():
+    mod = _load_fairy_module()
+    # Bug 1C: must strip (Recommended)/★ and NEVER split hyphenated "Non-engineering" into "Non"
+    lbl = mod._humanize_option_label({"key": "non_eng", "label": "★ (Recommended) Non-engineering / founder track"})
+    assert lbl.lower().startswith("non"), lbl
+    assert "non engineering" in lbl.lower() or "non-engineering" in lbl.lower(), f"garbled option label: {lbl!r}"
+
+    # Bug 1B: "Yeah." / "Ship it" / "Do it" must select recommended/first option
+    card = {
+        "id": "d-test",
+        "title": "Ship release?",
+        "options": [
+            {"key": "hold", "label": "Hold for later"},
+            {"key": "ship", "label": "Ship Nixmas Prod + Publish Blog", "recommended": True},
+        ],
+    }
+    for phrase in ("Yeah.", "yes", "ship it", "do it", "go ahead", "recommended"):
+        intent, opt = mod.match_voice_to_card(phrase, card)
+        assert intent == "answer", f"failed to match {phrase!r}"
+        assert opt["key"] == "ship", f"expected recommended option for {phrase!r}, got {opt}"
+
+
+def test_synthesize_chatterbox_tries_mesh_before_10004():
+    mod = _load_fairy_module()
+    tried = []
+
+    def fake_try(url, payload, hdrs, timeout):
+        tried.append(url)
+        if url == "http://100.64.0.2:8768":
+            return b"RIFF\x24\x00\x00\x00WAVEfmt "
+        raise OSError("connection refused")
+
+    with mock.patch.object(mod, "_try_cloner_url", side_effect=fake_try), \
+         mock.patch.object(mod, "_report_cloner_health"):
+        wav = mod._synthesize_chatterbox("Hello David", agent="aither")
+
+    assert wav is not None and wav.startswith(b"RIFF")
+    assert tried == [mod.CLONER_URL, "http://100.64.0.2:8768"]
+
