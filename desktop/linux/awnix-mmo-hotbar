@@ -50,6 +50,27 @@ from typing import Any, Dict, List, Optional, Tuple
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
+
+
+def build_magnify_deck_slots(mag_state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build the 10 adaptive middle-deck slots (F1..F10) when Magnify is active."""
+    zoom = float(mag_state.get("zoom") or 2.0)
+    mode = str(mag_state.get("mode") or "zoom")
+    frozen = bool(mag_state.get("frozen", False))
+    size_lbl = str(mag_state.get("loupe_size_label") or ("S" if mag_state.get("loupe_size") == 220 else ("L" if mag_state.get("loupe_size") == 360 else "M")))
+    is_loupe = mode == "loupe"
+    return [
+        {"action": "out",    "icon": "−",  "label": "Out",         "active": False,    "color": "#E2E8F0", "desc": "Zoom Out (Super + -)"},
+        {"action": "cycle",  "icon": "🔍", "label": f"{zoom:.1f}×","active": True,     "color": "#00E5FF", "desc": "Cycle zoom level (1.5× / 2× / 3× / 4×)"},
+        {"action": "in",     "icon": "+",  "label": "In",          "active": False,    "color": "#E2E8F0", "desc": "Zoom In (Super + =)"},
+        {"action": "loupe",  "icon": "◎",  "label": "Loupe" if is_loupe else "Full", "active": is_loupe, "color": "#00E5FF" if is_loupe else "#CBD5E1", "desc": "Toggle Cursor Loupe vs Full-Screen Zoom"},
+        {"action": "size",   "icon": "⬚",  "label": f"Size {size_lbl}", "active": False, "color": "#CBD5E1", "desc": "Cycle Loupe size (S 220 / M 280 / L 360)"},
+        {"action": "freeze", "icon": "❄",  "label": "Frozen" if frozen else "Freeze", "active": frozen, "color": "#FBBF24" if frozen else "#CBD5E1", "desc": "Freeze / unfreeze Loupe frame"},
+        {"action": "read",   "icon": "🔊", "label": "Read",        "active": False,    "color": "#38BDF8", "desc": "OCR under lens & read aloud via chatterbox:aither"},
+        {"action": "copy",   "icon": "📋", "label": "Copy",        "active": False,    "color": "#34D399", "desc": "OCR under lens → clipboard"},
+        {"action": "ask_ai", "icon": "✦",  "label": "Ask AI",      "active": False,    "color": "#C4B5FD", "desc": "Send magnified region to Aither Vision"},
+        {"action": "reset",  "icon": "✕",  "label": "Exit",        "active": False,    "color": "#FB7185", "desc": "Reset zoom to 1.0×, close Loupe & restore normal hotbar"},
+    ]
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
@@ -2314,10 +2335,13 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
             all_pool = list(ADAPTIVE_SKILL_POOL) + _discover_local_skill_packs()
             pool_by_id = {str(sk.get("id") or ""): dict(sk) for sk in all_pool}
-            mag_st = _read_magnify_state()
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
             mag_active = bool(mag_st.get("active"))
             mag_zoom = float(mag_st.get("zoom") or 1.0)
             mag_mode = str(mag_st.get("mode") or "zoom")
+            mag_deck_active = mag_active and not bool(state.get("magnify_deck_bypass"))
+            if mag_deck_active:
+                layer_lbl.set_text("🔍 MAGNIFY")
             _ra_watch = False
             try:
                 _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
@@ -2388,7 +2412,26 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     hint_cust = "Middle-click or Shift+Right-click to customize" if wit.get("rclick_cmd") else "Right-click or Middle-click to customize"
                     wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{shortcut_line}{hint_cust}")
 
-            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+            if mag_deck_active:
+                mag_slots = build_magnify_deck_slots(mag_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    ms = mag_slots[i]
+                    if ms.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(ms["icon"])
+                    col = ms["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(ms["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 dom_now = str(state.get("active_domain") or "web").upper()
@@ -2508,9 +2551,40 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             idx = max(0, min(9, int(idx)))
             state["selected"] = idx
             _flash_slot(idx)
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            if bool(mag_st.get("active")) and not bool(state.get("magnify_deck_bypass")):
+                mag_slots = build_magnify_deck_slots(mag_st)
+                act_m = mag_slots[idx]["action"]
+                mag_bin = str(Path.home() / ".local/bin/awnix-magnify")
+                subprocess.Popen(
+                    [mag_bin, act_m],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
-            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+            if mag_deck_active:
+                mag_slots = build_magnify_deck_slots(mag_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    ms = mag_slots[i]
+                    if ms.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(ms["icon"])
+                    col = ms["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(ms["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
@@ -2803,7 +2877,26 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
         def _right_click_slot(idx: int) -> None:
             meta = LEVEL_META[state["layer"] - 1]
-            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+            if mag_deck_active:
+                mag_slots = build_magnify_deck_slots(mag_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    ms = mag_slots[i]
+                    if ms.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(ms["icon"])
+                    col = ms["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(ms["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
@@ -2837,8 +2930,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         next_btn.set_tooltip_text("Next Category (Horizontal Swipe Right)")
         prev_btn.connect("clicked", lambda *_: _switch_category(-1))
         next_btn.connect("clicked", lambda *_: _switch_category(1))
+        def _on_cat_label_click(*_):
+            mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            if bool(mag_st.get("active")):
+                state["magnify_deck_bypass"] = not bool(state.get("magnify_deck_bypass"))
+                _render()
+                return
+            _switch_page_in_category(1)
+
         lbl_click = Gtk.GestureClick.new()
-        lbl_click.connect("pressed", lambda *_: _switch_page_in_category(1))
+        lbl_click.connect("pressed", _on_cat_label_click)
         layer_lbl.add_controller(lbl_click)
         layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Vertical scroll / click: switch Page")
 
@@ -2954,7 +3055,26 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             idx = state["selected"]
             _flash_slot(idx)
             meta = LEVEL_META[state["layer"] - 1]
-            if meta["kind"] in ("adaptive_skills", "skills_packs"):
+            if mag_deck_active:
+                mag_slots = build_magnify_deck_slots(mag_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    ms = mag_slots[i]
+                    if ms.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(ms["icon"])
+                    col = ms["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(ms["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
                 if idx < len(chunk):
@@ -3070,10 +3190,26 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _set_dock_mode(str(cmd.get("value") or "bottom"), announce=True)
             elif act == "adaptive":
                 _set_adaptive_mode(str(cmd.get("value") or "on"), announce=True)
+            elif act == "magnify_update":
+                m_active = bool(cmd.get("active", False))
+                state["magnify_state"] = {
+                    "active": m_active,
+                    "zoom": float(cmd.get("zoom") or 1.0),
+                    "mode": str(cmd.get("mode") or "zoom"),
+                    "frozen": bool(cmd.get("frozen", False)),
+                    "loupe_size": int(cmd.get("loupe_size") or 280),
+                    "loupe_size_label": str(cmd.get("loupe_size_label") or "M"),
+                }
+                if not m_active:
+                    state["magnify_deck_bypass"] = False
+                _render()
+            mag_cur = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
+            mag_deck_on = bool(mag_cur.get("active")) and not bool(state.get("magnify_deck_bypass"))
             return {
                 "ok": True,
                 "layer": state["layer"],
-                "level_code": "SMART 1/2" if (state["layer"] == 1 and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"],
+                "level_code": "🔍 MAGNIFY" if mag_deck_on else ("SMART 1/2" if (state["layer"] == 1 and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"]),
+                "magnify_deck_active": mag_deck_on,
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,
                 "docked_count": len(state["docked"]),
