@@ -1439,10 +1439,11 @@ def _run_left_rail() -> int:
         strip.append(strip_lbl)
         strip.set_visible(False)
 
-        # Full Left Rail content
+        # Full Left Rail content (strictly clamped to w - 6 so no long child label can bloat sidebar width)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         root.add_css_class("rail-left")
         root.set_size_request(DEFAULT_LEFT_W - 6, -1)
+        root.set_overflow(Gtk.Overflow.HIDDEN)
 
         # Draggable right-edge resize handle (drag to resize 180..360px, drag <125px to minimize!)
         grip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1534,6 +1535,22 @@ def _run_left_rail() -> int:
                 pass
             return False
 
+        def _sync_push_exclusive_zone() -> bool:
+            """Guarantee reserved[0] >= actual rendered width whenever Pinned + Push is active."""
+            try:
+                if ls is None or not ls.is_supported():
+                    return False
+                if st["expanded"] and st["pinned"] and st["mode"] == "push":
+                    actual_w = max(int(st["width"]), int(win.get_width() or 0), int(outer.get_allocated_width() or 0))
+                    if hasattr(ls, "auto_exclusive_zone_enable"):
+                        ls.auto_exclusive_zone_enable(win)
+                    else:
+                        ls.set_exclusive_zone(win, actual_w)
+                    st["last_ez"] = actual_w
+            except Exception:
+                pass
+            return False
+
         def _apply_geometry(persist: bool = False):
             w = max(180, min(360, int(st["width"])))
             spec = compute_left_rail_layer_spec(st["expanded"], st["pinned"], st["mode"], w)
@@ -1565,7 +1582,10 @@ def _run_left_rail() -> int:
                     ls.set_margin(win, ls.Edge.LEFT, 0)
                     ls.set_layer(win, ls.Layer.TOP if spec["layer"] == "top" else ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
-                    ls.set_exclusive_zone(win, int(spec["exclusive_zone"]))
+                    if spec["layer"] == "top" and spec["exclusive_zone"] >= 180 and hasattr(ls, "auto_exclusive_zone_enable"):
+                        ls.auto_exclusive_zone_enable(win)
+                    else:
+                        ls.set_exclusive_zone(win, int(spec["exclusive_zone"]))
                     if need_remap:
                         win.set_visible(True)
                     win.queue_resize()
@@ -1591,7 +1611,8 @@ def _run_left_rail() -> int:
                     rev_box.remove_css_class("rail-dematerialize")
                     rev_box.add_css_class("rail-materialize")
                 if spec["exclusive_zone"] >= 180:
-                    GLib.timeout_add(120, _nudge_overlapping_windows_for_push, int(spec["exclusive_zone"]))
+                    GLib.timeout_add(140, _sync_push_exclusive_zone)
+                    GLib.timeout_add(180, _nudge_overlapping_windows_for_push, int(spec["exclusive_zone"]))
             else:
                 # Drop keyboard focus, fire dematerialize particles, fade opacity at full width, then collapse to 8px strip
                 if ls is not None and ls.is_supported():
@@ -1817,6 +1838,7 @@ def _run_left_rail() -> int:
         scroll = Gtk.ScrolledWindow()
         scroll.set_vexpand(True)
         scroll.set_propagate_natural_width(False)
+        scroll.set_max_content_width(DEFAULT_LEFT_W - 10)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         nav = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
@@ -1889,11 +1911,17 @@ def _run_left_rail() -> int:
                 t_lbl.set_xalign(0.0)
                 t_lbl.set_wrap(True)
                 t_lbl.set_wrap_mode(Pango.WrapMode.WORD)
-                t_lbl.set_max_width_chars(28)
-                t_clean = truncate_word_boundary(str(item.get("title") or "Expedition"), 72)
+                t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                t_lbl.set_lines(2)
+                t_lbl.set_width_chars(1)
+                t_lbl.set_max_width_chars(22)
+                t_clean = truncate_word_boundary(str(item.get("title") or "Expedition"), 64)
                 t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(t_clean)}</b>")
                 s_lbl = Gtk.Label()
                 s_lbl.set_xalign(0.0)
+                s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                s_lbl.set_width_chars(1)
+                s_lbl.set_max_width_chars(24)
                 s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(str(item.get('id') or ''))}</span>")
                 eb_box.append(t_lbl)
                 eb_box.append(s_lbl)
@@ -2275,7 +2303,10 @@ def _run_left_rail() -> int:
                     l2.set_xalign(0.0)
                     l2.set_wrap(True)
                     l2.set_wrap_mode(Pango.WrapMode.WORD)
-                    l2.set_max_width_chars(28)
+                    l2.set_ellipsize(Pango.EllipsizeMode.END)
+                    l2.set_lines(2)
+                    l2.set_width_chars(1)
+                    l2.set_max_width_chars(22)
                     l2.set_markup(f"<span foreground='#94A3B8' size='x-small'>{icon} {GLib.markup_escape_text(ht)}</span>")
                     hb.set_child(l2)
                     hb.set_tooltip_text(f"{ht_full}\nClick: Open Tracked Thread · Right-click: Replay aloud")
