@@ -1,0 +1,1478 @@
+#!/usr/bin/env python3
+"""awnix-aitherone-server — Local-first AitherOne Microsoft Office Replacement (:8224).
+
+Zero external dependencies (Python 3 stdlib + SQLite). Runs locally on awnix0 and every
+fleet laptop with instant offline Docs (Word), Sheets (Excel + live formulas), Slides
+(PowerPoint + Presenter Mode), Notebooks (OneNote), Tables, Agent Proposals (via local
+awsh-agent :10001/chat), and bidirectional openAW (s/aitherium) cloud sync.
+"""
+
+from __future__ import annotations
+
+import csv
+import html
+import http.server
+import io
+import json
+import os
+import re
+import sqlite3
+import socketserver
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOST = os.environ.get("AITHERONE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AITHERONE_PORT", "8224"))
+DATA_DIR = Path(os.environ.get("AITHERONE_DATA_DIR", str(Path.home() / ".local" / "share" / "aitherone")))
+DB_PATH = DATA_DIR / "aitherone.db"
+OPENAW_BASE = os.environ.get("OPENAW_API_URL", "https://www.openaw.org").rstrip("/")
+AWSH_AGENT_URL = os.environ.get("AWNIX_AGENT_URL", "http://127.0.0.1:10001/chat")
+UI_ASSETS_DIR = Path(os.environ.get("AITHERONE_UI_DIR", str(Path.home() / ".local" / "share" / "aitherone" / "ui")))
+
+_DB_LOCK = threading.RLock()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def make_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:14]}"
+
+
+def slugify(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", str(raw or "").lower()).strip("-")
+    return (s[:72] or "untitled")
+
+
+# ── Deterministic Safe Spreadsheet Formula Engine (zero eval) ────────────────
+
+def col_index_to_letters(idx: int) -> str:
+    n = int(idx)
+    out = ""
+    while n >= 0:
+        out = chr(65 + (n % 26)) + out
+        n = (n // 26) - 1
+    return out
+
+
+def letters_to_col_index(letters: str) -> int:
+    n = 0
+    for ch in str(letters or "").upper():
+        n = n * 26 + (ord(ch) - 64)
+    return n - 1
+
+
+_CELL_RE = re.compile(r"^([A-Z]{1,2})([1-9][0-9]{0,2})$")
+
+
+def expand_range(a: str, b: str) -> List[str]:
+    ma = _CELL_RE.match(a.upper())
+    mb = _CELL_RE.match(b.upper())
+    if not ma or not mb:
+        return []
+    c1, c2 = sorted((letters_to_col_index(ma.group(1)), letters_to_col_index(mb.group(1))))
+    r1, r2 = sorted((int(ma.group(2)), int(mb.group(2))))
+    out: List[str] = []
+    for r in range(r1, r2 + 1):
+        for c in range(c1, c2 + 1):
+            out.append(f"{col_index_to_letters(c)}{r}")
+            if len(out) >= 500:
+                return out
+    return out
+
+
+def split_top_args(raw: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    in_q = False
+    for ch in raw:
+        if ch == '"':
+            in_q = not in_q
+            cur.append(ch)
+        elif not in_q and ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif not in_q and ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif not in_q and depth == 0 and ch == ",":
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def to_num(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    s = re.sub(r"[$,%\s]", "", str(val if val is not None else "").strip())
+    if not s:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def eval_arith(expr: str) -> Optional[float]:
+    toks: List[Tuple[str, Optional[float]]] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch in "+-*/()":
+            toks.append((ch, None))
+            i += 1
+            continue
+        if ch.isdigit() or ch == ".":
+            j = i
+            while j < n and (expr[j].isdigit() or expr[j] == "."):
+                j += 1
+            try:
+                toks.append(("num", float(expr[i:j])))
+            except ValueError:
+                return None
+            i = j
+            continue
+        return None
+    pos = [0]
+
+    def parse_expr() -> Optional[float]:
+        left = parse_term()
+        if left is None:
+            return None
+        while pos[0] < len(toks) and toks[pos[0]][0] in ("+", "-"):
+            op = toks[pos[0]][0]
+            pos[0] += 1
+            right = parse_term()
+            if right is None:
+                return None
+            left = left + right if op == "+" else left - right
+        return left
+
+    def parse_term() -> Optional[float]:
+        left = parse_factor()
+        if left is None:
+            return None
+        while pos[0] < len(toks) and toks[pos[0]][0] in ("*", "/"):
+            op = toks[pos[0]][0]
+            pos[0] += 1
+            right = parse_factor()
+            if right is None:
+                return None
+            if op == "/":
+                if right == 0:
+                    return None
+                left = left / right
+            else:
+                left = left * right
+        return left
+
+    def parse_factor() -> Optional[float]:
+        if pos[0] >= len(toks):
+            return None
+        t, v = toks[pos[0]]
+        if t == "+":
+            pos[0] += 1
+            return parse_factor()
+        if t == "-":
+            pos[0] += 1
+            sub = parse_factor()
+            return -sub if sub is not None else None
+        if t == "(":
+            pos[0] += 1
+            val = parse_expr()
+            if pos[0] < len(toks) and toks[pos[0]][0] == ")":
+                pos[0] += 1
+            return val
+        if t == "num":
+            pos[0] += 1
+            return v
+        return None
+
+    res = parse_expr()
+    if res is None or pos[0] != len(toks):
+        return None
+    rounded = round(res, 9)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def evaluate_sheet_cells(raw_cells: Dict[str, Any]) -> Dict[str, Any]:
+    cells: Dict[str, str] = {}
+    for k, v in (raw_cells or {}).items():
+        key = str(k or "").upper().strip()
+        if _CELL_RE.match(key):
+            cells[key] = str(v if v is not None else "")
+    cache: Dict[str, Any] = {}
+    visiting: set[str] = set()
+
+    def eval_cell(key: str) -> Any:
+        if key in cache:
+            return cache[key]
+        if key in visiting:
+            return "#CYCLE!"
+        raw = cells.get(key)
+        if not raw:
+            cache[key] = ""
+            return ""
+        if not raw.startswith("="):
+            t = raw.strip()
+            if t and not re.match(r"^0[0-9]", t):
+                try:
+                    num = float(t)
+                    val: Any = int(num) if num == int(num) and "." not in t else num
+                    cache[key] = val
+                    return val
+                except ValueError:
+                    pass
+            cache[key] = raw
+            return raw
+        visiting.add(key)
+        try:
+            res = eval_formula(raw[1:].strip())
+        except Exception:
+            res = "#ERR!"
+        visiting.discard(key)
+        cache[key] = res
+        return res
+
+    def range_nums(args: List[str]) -> List[float]:
+        nums: List[float] = []
+        for arg in args:
+            rm = re.match(r"^([A-Z]{1,2}[1-9][0-9]{0,2}):([A-Z]{1,2}[1-9][0-9]{0,2})$", arg.strip(), re.I)
+            if rm:
+                for ref in expand_range(rm.group(1), rm.group(2)):
+                    v = eval_cell(ref)
+                    if v != "":
+                        num = to_num(v)
+                        if num is not None:
+                            nums.append(num)
+            else:
+                num = to_num(eval_formula(arg))
+                if num is not None:
+                    nums.append(num)
+        return nums
+
+    def fmt_num(x: float) -> Any:
+        r = round(x, 9)
+        return int(r) if r == int(r) else r
+
+    def eval_cond(cond: str) -> bool:
+        m = re.match(r"^(.+?)(>=|<=|<>|!=|=|>|<)(.+)$", cond)
+        if not m:
+            return bool(eval_formula(cond))
+        lv = eval_formula(m.group(1).strip())
+        op = m.group(2)
+        rv = eval_formula(m.group(3).strip())
+        ln, rn = to_num(lv), to_num(rv)
+        if ln is not None and rn is not None and str(lv) != "" and str(rv) != "":
+            a: Any = ln
+            b: Any = rn
+        else:
+            a, b = str(lv), str(rv)
+        if op == ">=":
+            return a >= b
+        if op == "<=":
+            return a <= b
+        if op == ">":
+            return a > b
+        if op == "<":
+            return a < b
+        if op == "=":
+            return a == b
+        return a != b
+
+    def eval_formula(s: str) -> Any:
+        s = s.strip()
+        if not s:
+            return ""
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"' and '"' not in s[1:-1]:
+            return s[1:-1]
+        fm = re.match(r"^([A-Z]+)\(([\s\S]*)\)$", s, re.I)
+        if fm:
+            depth = 0
+            balanced = True
+            for idx in range(s.index("("), len(s)):
+                if s[idx] == "(":
+                    depth += 1
+                elif s[idx] == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        balanced = False
+                        break
+            if balanced:
+                fn = fm.group(1).upper()
+                args = split_top_args(fm.group(2))
+                if fn == "SUM":
+                    return fmt_num(sum(range_nums(args)))
+                if fn in ("AVERAGE", "AVG"):
+                    ns = range_nums(args)
+                    return fmt_num(sum(ns) / len(ns)) if ns else 0
+                if fn == "MIN":
+                    ns = range_nums(args)
+                    return fmt_num(min(ns)) if ns else 0
+                if fn == "MAX":
+                    ns = range_nums(args)
+                    return fmt_num(max(ns)) if ns else 0
+                if fn == "COUNT":
+                    return len(range_nums(args))
+                if fn == "ABS":
+                    n = to_num(eval_formula(args[0] if args else "0"))
+                    return fmt_num(abs(n)) if n is not None else "#VALUE!"
+                if fn == "ROUND":
+                    n = to_num(eval_formula(args[0] if args else "0"))
+                    dp = int(to_num(eval_formula(args[1] if len(args) > 1 else "0")) or 0)
+                    dp = max(0, min(8, dp))
+                    if n is None:
+                        return "#VALUE!"
+                    r = round(n, dp)
+                    return int(r) if dp == 0 else r
+                if fn == "IF":
+                    ok = eval_cond(args[0] if args else "")
+                    return eval_formula(args[1] if ok and len(args) > 1 else (args[2] if not ok and len(args) > 2 else ""))
+        resolved = s
+        inner_re = re.compile(r"\b(SUM|AVERAGE|AVG|MIN|MAX|COUNT|ABS|ROUND)\(([^()]*)\)", re.I)
+        for _ in range(16):
+            if not inner_re.search(resolved):
+                break
+            resolved = inner_re.sub(lambda m: str(eval_formula(m.group(0))), resolved)
+        if _CELL_RE.match(resolved.upper()):
+            return eval_cell(resolved.upper())
+
+        def _sub(m: re.Match[str]) -> str:
+            v = eval_cell(m.group(1).upper())
+            if v == "#CYCLE!":
+                raise RuntimeError("cycle")
+            num = to_num(v)
+            return str(num if num is not None else 0)
+
+        subst = re.sub(r"\b([A-Z]{1,2}[1-9][0-9]{0,2})\b", _sub, resolved, flags=re.I)
+        val = eval_arith(subst)
+        return val if val is not None else "#ERR!"
+
+    return {k: eval_cell(k) for k in cells}
+
+
+# ── SQLite Local Store ───────────────────────────────────────────────────────
+
+def get_db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+_CONN: Optional[sqlite3.Connection] = None
+
+
+def db() -> sqlite3.Connection:
+    global _CONN
+    with _DB_LOCK:
+        if _CONN is None:
+            _CONN = get_db()
+            init_db(_CONN)
+        return _CONN
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS notebooks (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            icon TEXT NOT NULL DEFAULT '📓',
+            color TEXT NOT NULL DEFAULT '#5FA8FF',
+            owner_id TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS docs (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            icon TEXT NOT NULL DEFAULT '📄',
+            content_md TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1,
+            created_by TEXT NOT NULL DEFAULT 'local',
+            updated_by TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS doc_revisions (
+            id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            content_md TEXT NOT NULL,
+            edited_by TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS doc_comments (
+            id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            project_slug TEXT NOT NULL,
+            author_login TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS doc_proposals (
+            id TEXT PRIMARY KEY,
+            doc_id TEXT NOT NULL,
+            project_slug TEXT NOT NULL,
+            proposer TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            proposed_md TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reviewer TEXT,
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS sheets (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            icon TEXT NOT NULL DEFAULT '▦',
+            rows_count INTEGER NOT NULL DEFAULT 16,
+            cols_count INTEGER NOT NULL DEFAULT 8,
+            cells_json TEXT NOT NULL DEFAULT '{}',
+            owner_id TEXT NOT NULL DEFAULT 'local',
+            updated_by TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS slides (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            theme TEXT NOT NULL DEFAULT 'obsidian',
+            slides_json TEXT NOT NULL DEFAULT '[]',
+            owner_id TEXT NOT NULL DEFAULT 'local',
+            updated_by TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS databases (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL DEFAULT 'aitherium',
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            icon TEXT NOT NULL DEFAULT '📊',
+            columns_json TEXT NOT NULL DEFAULT '[]',
+            owner_id TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS db_rows (
+            id TEXT PRIMARY KEY,
+            database_id TEXT NOT NULL,
+            project_slug TEXT NOT NULL,
+            cells_json TEXT NOT NULL DEFAULT '{}',
+            created_by TEXT NOT NULL DEFAULT 'local',
+            updated_by TEXT NOT NULL DEFAULT 'local',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    ts = now_iso()
+    user = os.environ.get("USER") or "owner"
+    conn.execute(
+        "INSERT OR IGNORE INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("nb_local_aitherium", "aitherium", "Aitherium Editorial & Local Notes", "Offline-first notebook synced with s/aitherium on openAW.org (Lyra · Vera · Hera).", "✦", "#5FA8FF", user, ts, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("nb_local_personal", "local", "Local Device Scratchpad", "Fast offline notes, meeting summaries & drafts stored directly in ~/.local/share/aitherone.", "📓", "#38D39F", user, ts, ts),
+    )
+    welcome_md = (
+        "# AitherOne Local-First Office Suite\n\n"
+        "Running natively on **127.0.0.1:8224** — zero cloud login wall, zero lag, 100% offline capable.\n\n"
+        "## What Lives Here (Microsoft Office Replacement)\n"
+        "- **Docs (Word):** Versioned Markdown docs, `.doc` Word export, `.md` export, Print-to-PDF, and 1-click Send to openAW Blog Studio.\n"
+        "- **Sheets (Excel):** Interactive grid with live formulas (`=SUM`, `=AVERAGE`, `=MIN`, `=MAX`, `=COUNT`, `=ROUND`, `=IF`), CSV import/export, and `.xls` Excel export.\n"
+        "- **Slides (PowerPoint):** Obsidian slide builder, speaker notes, full-screen Presenter Mode (`←`/`→`), and HTML/PDF deck export.\n"
+        "- **Local Spirit Co-Writer:** Ask **Lyra**, **Vera**, or **Hera** right here via your local `awsh-agent` (`127.0.0.1:10001/chat`).\n"
+        "- **ArtCraft stays separate:** Use ArtCraft (`~/.local/bin/artcraft`) for Photoshop-class image editing, diffusion & 3D.\n"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("doc_local_welcome", "aitherium", "aitherone-local-guide", "AitherOne Local Office Guide", "✦", welcome_md, 1, user, user, ts, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO sheets (id, project_slug, title, description, icon, rows_count, cols_count, cells_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "sheet_local_kpis",
+            "aitherium",
+            "Aitherium Content & Blog Cadence",
+            "Local Excel workbook with live formulas — syncs with openAW s/aitherium.",
+            "▦",
+            14,
+            7,
+            json.dumps({
+                "A1": "Channel / Track", "B1": "Lead Spirit", "C1": "Weekly Target", "D1": "Drafted", "E1": "Published", "F1": "Completion %",
+                "A2": "Engineering Blog", "B2": "Vera", "C2": "2", "D2": "3", "E2": "2", "F2": "=ROUND((E2/C2)*100,1)",
+                "A3": "Journal + Substack", "B3": "Vera + Hera", "C3": "2", "D3": "2", "E3": "1", "F3": "=ROUND((E3/C3)*100,1)",
+                "A4": "Lyra Research Briefs", "B4": "Lyra", "C4": "3", "D4": "4", "E4": "3", "F4": "=ROUND((E4/C4)*100,1)",
+                "A5": "LinkedIn & X Threads", "B5": "Hera", "C5": "5", "D5": "5", "E5": "4", "F5": "=ROUND((E5/C5)*100,1)",
+                "A7": "Total Weekly Volume", "C7": "=SUM(C2:C5)", "D7": "=SUM(D2:D5)", "E7": "=SUM(E2:E5)", "F7": "=ROUND((E7/C7)*100,1)",
+                "A8": "Average Completion %", "F8": "=ROUND(AVERAGE(F2:F5),1)",
+                "A9": "Cadence Gate", "F9": '=IF(F7>=75,"On Track","Needs Triage")',
+            }),
+            user, user, ts, ts,
+        ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO slides (id, project_slug, title, description, theme, slides_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            "deck_local_aitherium",
+            "aitherium",
+            "AitherOne — Local-First Sovereign Office Suite",
+            "Instant local presentations on awnix with full-screen Presenter Mode.",
+            "obsidian",
+            json.dumps([
+                {"id": "s1", "layout": "title", "title": "AitherOne Local Office", "subtitle": "Docs · Sheets · Slides · Notebooks · Tables on awnix (:8224)", "bullets": ["Offline-first SQLite + openAW Cloud Sync + Lyra / Vera / Hera"], "notes": "Runs locally on awnix0 with zero cloud login friction."},
+                {"id": "s2", "layout": "two-col", "title": "AitherOne vs. ArtCraft", "subtitle": "Purpose-built suites", "bullets": ["AitherOne: Microsoft Office replacement (Word, Excel, PowerPoint, OneNote, CMS)", "ArtCraft: Photoshop / Adobe Creative replacement (2D/3D canvas, ComfyUI, video)"], "notes": "Clean separation between productivity and GPU creative apps."},
+            ]),
+            user, user, ts, ts,
+        ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO databases (id, project_slug, name, description, icon, columns_json, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            "db_local_cms",
+            "aitherium",
+            "Editorial & Distribution Pipeline",
+            "Tracks Engineering vs. Journal blog posts across Vera, Lyra & Hera.",
+            "📰",
+            json.dumps([
+                {"key": "stream", "label": "Stream", "type": "text"},
+                {"key": "track", "label": "Track", "type": "badge"},
+                {"key": "owner", "label": "Spirit", "type": "text"},
+                {"key": "status", "label": "Status", "type": "badge"},
+            ]),
+            user, ts, ts,
+        ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO db_rows (id, database_id, project_slug, cells_json, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("row_local_1", "db_local_cms", "aitherium", json.dumps({"stream": "Engineering Deep-Dives", "track": "Engineering", "owner": "Vera", "status": "Active"}), user, user, ts, ts),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO db_rows (id, database_id, project_slug, cells_json, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("row_local_2", "db_local_cms", "aitherium", json.dumps({"stream": "Founder Essays -> Substack", "track": "Journal", "owner": "Vera + Hera", "status": "Active"}), user, user, ts, ts),
+    )
+    conn.commit()
+
+
+# ── Local Helpers: openAW Token, Local Spirit Chat (:10001/chat), Exports ────
+
+def _openaw_token() -> str:
+    env_tok = (os.environ.get("OPENAW_PAT") or "").strip()
+    if env_tok:
+        return env_tok
+    for p in (Path.home() / ".aitheros" / "openaw.pat", Path.home() / ".config" / "openaw" / "token"):
+        if p.is_file():
+            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                return raw.splitlines()[0].strip()
+    auth_f = Path.home() / ".aither" / "auth.json"
+    if auth_f.is_file():
+        try:
+            d = json.loads(auth_f.read_text(encoding="utf-8"))
+            profs = d.get("profiles") or {}
+            for k in ("idp.aitherium.com", d.get("active_profile") or ""):
+                prof = profs.get(k) or {}
+                t = str(prof.get("access_token") or "").strip()
+                if t and str(prof.get("endpoint") or "").lower() != "local":
+                    return t
+        except Exception:
+            pass
+    return ""
+
+
+def _local_agent_token() -> str:
+    for p in (
+        Path.home() / ".aither" / "local-token",
+        Path.home() / ".config" / "awnix" / "local-token",
+        Path("/run/user") / str(os.getuid()) / "awnix-local-token",
+    ):
+        if p.is_file():
+            tok = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if tok:
+                return tok
+    return (os.environ.get("AITHER_LOCAL_TOKEN") or "").strip()
+
+
+def ask_local_spirit(spirit: str, prompt: str, context: str = "") -> Dict[str, Any]:
+    """Call local persistent awsh-agent (:10001/chat) for co-writing assistance."""
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    tok = _local_agent_token()
+    if tok:
+        headers["X-Aither-Local-Token"] = tok
+    full_prompt = f"[AitherOne Office Co-Writer · Spirit: {spirit}]\n{prompt}"
+    if context:
+        full_prompt += f"\n\nCurrent document/context:\n{context[:6000]}"
+    payload = json.dumps({"message": full_prompt, "agent": spirit, "session_id": f"aitherone-{spirit}"}).encode("utf-8")
+    req = urllib.request.Request(AWSH_AGENT_URL, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            reply = data.get("reply") or data.get("response") or data.get("text") or json.dumps(data)
+            return {"ok": True, "spirit": spirit, "reply": str(reply)}
+    except Exception as exc:
+        return {"ok": False, "spirit": spirit, "error": f"Local awsh-agent (:10001/chat) unavailable: {exc}"}
+
+
+def sync_pull_openaw(project: str) -> Dict[str, Any]:
+    """Pull public/org AitherOne Docs, Notebooks, Sheets, Slides & Tables from openAW.org into local SQLite."""
+    headers = {"Accept": "application/json", "User-Agent": "awnix-aitherone/1.0"}
+    tok = _openaw_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    def _get(path: str) -> Optional[Dict[str, Any]]:
+        req = urllib.request.Request(f"{OPENAW_BASE}{path}", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    proj_q = urllib.parse.quote(project)
+    nbs = _get(f"/api/one/notebooks?project={proj_q}") or {}
+    docs = _get(f"/api/one/docs?project={proj_q}") or {}
+    sheets = _get(f"/api/one/sheets?project={proj_q}") or {}
+    slides = _get(f"/api/one/slides?project={proj_q}") or {}
+    dbs = _get(f"/api/one/databases?project={proj_q}") or {}
+
+    counts = {"notebooks": 0, "docs": 0, "sheets": 0, "slides": 0, "databases": 0}
+    ts = now_iso()
+    with _DB_LOCK:
+        c = db()
+        for nb in nbs.get("notebooks") or []:
+            c.execute(
+                "INSERT OR REPLACE INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (nb["id"], project, nb.get("title", ""), nb.get("description", ""), nb.get("icon", "📓"), nb.get("color", "#5FA8FF"), nb.get("owner_id", "openaw"), nb.get("created_at", ts), nb.get("updated_at", ts)),
+            )
+            counts["notebooks"] += 1
+        for d in docs.get("docs") or []:
+            c.execute(
+                "INSERT OR REPLACE INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (d["id"], project, d.get("slug", slugify(d.get("title", ""))), d.get("title", ""), d.get("icon", "📄"), d.get("content_md", ""), int(d.get("version") or 1), d.get("created_by", "openaw"), d.get("updated_by", "openaw"), d.get("created_at", ts), d.get("updated_at", ts)),
+            )
+            counts["docs"] += 1
+        for sh in sheets.get("sheets") or []:
+            full = _get(f"/api/one/sheets/{urllib.parse.quote(sh['id'])}") or {}
+            s_obj = full.get("sheet") or sh
+            c.execute(
+                "INSERT OR REPLACE INTO sheets (id, project_slug, title, description, icon, rows_count, cols_count, cells_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (s_obj["id"], project, s_obj.get("title", ""), s_obj.get("description", ""), s_obj.get("icon", "▦"), int(s_obj.get("rows") or 16), int(s_obj.get("cols") or 8), json.dumps(s_obj.get("cells") or {}), s_obj.get("owner_id", "openaw"), s_obj.get("updated_by", "openaw"), s_obj.get("created_at", ts), s_obj.get("updated_at", ts)),
+            )
+            counts["sheets"] += 1
+        for dk in slides.get("decks") or []:
+            full = _get(f"/api/one/slides/{urllib.parse.quote(dk['id'])}") or {}
+            d_obj = full.get("deck") or dk
+            c.execute(
+                "INSERT OR REPLACE INTO slides (id, project_slug, title, description, theme, slides_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (d_obj["id"], project, d_obj.get("title", ""), d_obj.get("description", ""), d_obj.get("theme", "obsidian"), json.dumps(d_obj.get("slides") or []), d_obj.get("owner_id", "openaw"), d_obj.get("updated_by", "openaw"), d_obj.get("created_at", ts), d_obj.get("updated_at", ts)),
+            )
+            counts["slides"] += 1
+        for db_item in dbs.get("databases") or []:
+            c.execute(
+                "INSERT OR REPLACE INTO databases (id, project_slug, name, description, icon, columns_json, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (db_item["id"], project, db_item.get("name", ""), db_item.get("description", ""), db_item.get("icon", "📊"), json.dumps(db_item.get("columns") or []), db_item.get("owner_id", "openaw"), db_item.get("created_at", ts), db_item.get("updated_at", ts)),
+            )
+            counts["databases"] += 1
+        c.commit()
+    return {"ok": True, "project": project, "source": OPENAW_BASE, "pulled": counts}
+
+
+def md_to_html(md: str) -> str:
+    out: List[str] = []
+    ul = False
+    for raw in str(md or "").replace("\r\n", "\n").split("\n"):
+        t = raw.strip()
+        if not t:
+            if ul:
+                out.append("</ul>")
+                ul = False
+            continue
+        esc = html.escape(t)
+        esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
+        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        if t.startswith("### "):
+            if ul:
+                out.append("</ul>"); ul = False
+            out.append(f"<h3>{esc[4:]}</h3>")
+        elif t.startswith("## "):
+            if ul:
+                out.append("</ul>"); ul = False
+            out.append(f"<h2>{esc[3:]}</h2>")
+        elif t.startswith("# "):
+            if ul:
+                out.append("</ul>"); ul = False
+            out.append(f"<h1>{esc[2:]}</h1>")
+        elif t.startswith("- ") or t.startswith("* "):
+            if not ul:
+                out.append("<ul>"); ul = True
+            out.append(f"<li>{esc[2:]}</li>")
+        else:
+            if ul:
+                out.append("</ul>"); ul = False
+            out.append(f"<p>{esc}</p>")
+    if ul:
+        out.append("</ul>")
+    return "\n".join(out)
+
+
+def render_word_doc(row: sqlite3.Row) -> str:
+    return (
+        '<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" '
+        'xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">'
+        f'<head><meta charset="utf-8"><title>{html.escape(row["title"])}</title>'
+        '<style>body{font-family:Calibri,Segoe UI,Arial,sans-serif;margin:48px;color:#111827;line-height:1.55}'
+        'h1{border-bottom:1px solid #cbd5e1;padding-bottom:6px}code{background:#f1f5f9;padding:1px 4px}</style>'
+        f'</head><body>{md_to_html(row["content_md"])}</body></html>'
+    )
+
+
+def render_excel_xml(row: sqlite3.Row, evaluated: Dict[str, Any]) -> str:
+    rows_n = int(row["rows_count"] or 16)
+    cols_n = int(row["cols_count"] or 8)
+    body_rows: List[str] = []
+    for r in range(1, rows_n + 1):
+        cells_xml: List[str] = []
+        for c in range(cols_n):
+            ref = f"{col_index_to_letters(c)}{r}"
+            v = evaluated.get(ref, "")
+            dt = "Number" if isinstance(v, (int, float)) and not isinstance(v, bool) else "String"
+            cells_xml.append(f'<Cell><Data ss:Type="{dt}">{html.escape(str(v))}</Data></Cell>')
+        body_rows.append(f"<Row>{''.join(cells_xml)}</Row>")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?><?mso-application progid="Excel.Sheet"?>'
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
+        f'<Worksheet ss:Name="{html.escape(row["title"][:28])}"><Table>'
+        + "\n".join(body_rows)
+        + "</Table></Worksheet></Workbook>"
+    )
+
+
+def render_slides_html(row: sqlite3.Row) -> str:
+    slides = json.loads(row["slides_json"] or "[]")
+    theme = row["theme"] or "obsidian"
+    pal = {
+        "obsidian": ("#07080B", "#0C0E13", "#5FA8FF"),
+        "cobalt": ("#060B16", "#0D1629", "#60A5FA"),
+        "emerald": ("#06100D", "#0C1C17", "#38D39F"),
+        "amber": ("#100C06", "#1A140B", "#F0B44C"),
+    }.get(theme, ("#07080B", "#0C0E13", "#5FA8FF"))
+    secs: List[str] = []
+    for i, s in enumerate(slides):
+        bul = "".join(f"<li>{html.escape(str(b))}</li>" for b in (s.get("bullets") or []))
+        secs.append(
+            f'<section class="slide"><div class="k">AitherOne Slides · {html.escape(row["title"])} · {i+1}/{len(slides)}</div>'
+            f'<h1>{html.escape(str(s.get("title") or ""))}</h1>'
+            f'<p class="sub">{html.escape(str(s.get("subtitle") or ""))}</p>'
+            f'{"<ul>"+bul+"</ul>" if bul else ""}</section>'
+        )
+    return (
+        f'<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(row["title"])}</title>'
+        f'<style>body{{margin:0;background:{pal[0]};color:#E6EAF2;font-family:Inter,system-ui,sans-serif}}'
+        f'.slide{{min-height:100vh;padding:64px 80px;display:flex;flex-direction:column;justify-content:center;background:{pal[1]};border-bottom:1px solid #202532}}'
+        f'.k{{font-family:monospace;font-size:12px;color:{pal[2]};text-transform:uppercase;margin-bottom:16px}}'
+        f'h1{{font-size:44px;margin:0 0 12px}}.sub{{font-size:20px;color:#939DB3;margin:0 0 24px}}ul{{font-size:21px;line-height:1.6}}'
+        f'@media print{{.slide{{page-break-after:always;height:100vh;min-height:0}}}}</style></head><body>'
+        + "".join(secs)
+        + "</body></html>"
+    )
+
+
+# ── Local-First SPA Shell (uses synced openAW assets if present, plus local bar) ──
+
+LOCAL_BRIDGE_JS = r"""
+(() => {
+  // Inject Local-First toolbar (Sync from openAW + Ask Local Spirit) into AitherOne header
+  window.addEventListener("DOMContentLoaded", () => {
+    const brand = document.querySelector(".one-brand");
+    if (brand) {
+      const b = brand.querySelector(".one-badge");
+      if (b) b.textContent = "Local-First · :8224";
+      const home = brand.querySelector(".one-home-link");
+      if (home) { home.textContent = "◈ awnix Local"; home.href = "#"; home.onclick = (e) => { e.preventDefault(); location.reload(); }; }
+    }
+    const topStrip = document.querySelector(".one-top-strip");
+    if (topStrip) {
+      const bar = document.createElement("div");
+      bar.className = "one-card";
+      bar.style.marginBottom = "12px";
+      bar.style.padding = "10px 14px";
+      bar.innerHTML = `
+        <div class="one-row-between" style="margin-bottom:0">
+          <div class="one-btn-group">
+            <span class="one-pill one-pill-ok">SQLite Local · Offline Ready</span>
+            <button type="button" id="btn-local-sync-pull" class="one-btn-ghost">↓ Pull s/aitherium from openAW</button>
+            <a href="https://www.openaw.org/one?project=aitherium" target="_blank" rel="noopener" class="one-btn-link">openAW Cloud ↗</a>
+            <a href="https://www.openaw.org/blogs" target="_blank" rel="noopener" class="one-btn-link">Blog Studio ↗</a>
+          </div>
+          <div class="one-btn-group" style="flex:1;max-width:560px">
+            <select id="sel-local-spirit" style="flex:0 0 92px;padding:6px 8px">
+              <option value="vera">Vera</option>
+              <option value="lyra">Lyra</option>
+              <option value="hera">Hera</option>
+            </select>
+            <input id="inp-local-spirit" type="text" placeholder="Ask local Lyra/Vera/Hera to draft or propose an edit…" style="padding:6px 10px">
+            <button type="button" id="btn-local-spirit" class="one-btn-ok">Ask Spirit</button>
+          </div>
+        </div>
+        <pre id="out-local-spirit" class="one-pre" style="margin-top:8px;display:none"></pre>
+      `;
+      topStrip.parentNode.insertBefore(bar, topStrip.nextSibling);
+
+      const syncBtn = document.getElementById("btn-local-sync-pull");
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = "Syncing…";
+        try {
+          const sel = document.getElementById("sel-project");
+          const proj = (sel && sel.value) || "aitherium";
+          const res = await fetch("/api/one/sync/openaw", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ project: proj })
+          });
+          const data = await res.json();
+          const toast = document.getElementById("one-toast");
+          if (toast) {
+            toast.textContent = data.ok
+              ? `Synced s/${proj} from openAW: ${data.pulled.docs} docs, ${data.pulled.sheets} sheets, ${data.pulled.slides} decks.`
+              : (data.error || "Sync failed");
+            toast.hidden = false;
+          }
+          if (data.ok) location.reload();
+        } finally {
+          syncBtn.disabled = false;
+          syncBtn.textContent = "↓ Pull s/aitherium from openAW";
+        }
+      });
+
+      const askBtn = document.getElementById("btn-local-spirit");
+      askBtn.addEventListener("click", async () => {
+        const prompt = document.getElementById("inp-local-spirit").value.trim();
+        const spirit = document.getElementById("sel-local-spirit").value;
+        if (!prompt) return;
+        const out = document.getElementById("out-local-spirit");
+        out.style.display = "block";
+        out.textContent = `Asking local ${spirit} (:10001/chat)…`;
+        askBtn.disabled = true;
+        try {
+          const ctxEl = document.getElementById("inp-edit-md");
+          const res = await fetch("/api/one/local-spirit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ spirit, prompt, context: ctxEl ? ctxEl.value : "" })
+          });
+          const data = await res.json();
+          out.textContent = data.ok ? data.reply : (data.error || "Spirit unavailable");
+        } finally {
+          askBtn.disabled = false;
+        }
+      });
+    }
+  });
+})();
+"""
+
+
+class AitherOneHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return  # quiet daemon logs
+
+    def _send(self, status: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data: Any, status: int = 200) -> None:
+        self._send(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0 or length > 5_000_000:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _serve_ui(self, path: str) -> bool:
+        if path in ("/", "/one", "/one.html"):
+            f = UI_ASSETS_DIR / "one.html"
+            if f.is_file():
+                html_txt = f.read_text(encoding="utf-8")
+                html_txt = html_txt.replace("</body>", '<script src="/local-bridge.js" defer></script>\n</body>')
+                self._send(200, html_txt.encode("utf-8"), "text/html; charset=utf-8")
+                return True
+            self._send(200, b"<h1>AitherOne Local (:8224)</h1><p>UI assets missing in ~/.local/share/aitherone/ui</p>", "text/html; charset=utf-8")
+            return True
+        if path == "/local-bridge.js":
+            self._send(200, LOCAL_BRIDGE_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            return True
+        for name, ctype in (
+            ("/one.css", "text/css; charset=utf-8"),
+            ("/one.js", "application/javascript; charset=utf-8"),
+            ("/openaw-themes.css", "text/css; charset=utf-8"),
+            ("/openaw-themes.js", "application/javascript; charset=utf-8"),
+            ("/favicon.svg", "image/svg+xml"),
+        ):
+            if path == name:
+                f = UI_ASSETS_DIR / name.lstrip("/")
+                if f.is_file():
+                    self._send(200, f.read_bytes(), ctype)
+                else:
+                    self._send(200, b"", ctype)
+                return True
+        if path == "/constellation-bar.js":
+            self._send(200, b"", "application/javascript; charset=utf-8")
+            return True
+        return False
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        p = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        proj = slugify((qs.get("project") or ["aitherium"])[0])
+
+        if p == "/health":
+            self._json({"ok": True, "service": "AitherOne-Local", "port": PORT, "db": str(DB_PATH)})
+            return
+
+        if self._serve_ui(p):
+            return
+
+        with _DB_LOCK:
+            c = db()
+            if p == "/api/one/status":
+                counts = {
+                    "notebooks": c.execute("SELECT COUNT(*) FROM notebooks WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "docs": c.execute("SELECT COUNT(*) FROM docs WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "sheets": c.execute("SELECT COUNT(*) FROM sheets WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "slides": c.execute("SELECT COUNT(*) FROM slides WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "databases": c.execute("SELECT COUNT(*) FROM databases WHERE project_slug=?", (proj,)).fetchone()[0],
+                    "pending_proposals": c.execute("SELECT COUNT(*) FROM doc_proposals WHERE project_slug=? AND status='pending'", (proj,)).fetchone()[0],
+                }
+                self._json({
+                    "ok": True,
+                    "service": "AitherOne",
+                    "mode": "local-first-sqlite",
+                    "project": proj,
+                    "counts": counts,
+                    "agents": ["lyra", "vera", "hera", "vesta"],
+                    "mcp_tools": [
+                        "one_status", "one_list_notebooks", "one_create_notebook",
+                        "one_list_docs", "one_create_doc", "one_promote_doc_to_blog",
+                        "one_list_sheets", "one_create_sheet", "one_get_sheet", "one_update_sheet_cells",
+                        "one_list_slides", "one_create_slides", "one_get_slides", "one_update_slides",
+                        "one_list_databases", "one_create_database", "one_list_database_rows", "one_add_database_row",
+                        "one_propose_doc_edit",
+                    ],
+                })
+                return
+
+            if p == "/api/one/notebooks":
+                rows = [dict(r) for r in c.execute("SELECT * FROM notebooks WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall()]
+                self._json({"ok": True, "project": proj, "notebooks": rows})
+                return
+
+            if p == "/api/one/docs":
+                rows = []
+                for r in c.execute("SELECT * FROM docs WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall():
+                    d = dict(r)
+                    d["excerpt"] = re.sub(r"[#>*_`\[\]()!-]+", " ", d.get("content_md") or "").strip()[:180]
+                    rows.append(d)
+                self._json({"ok": True, "project": proj, "docs": rows})
+                return
+
+            m_exp_md = re.match(r"^/api/one/docs/([^/]+)/export/markdown$", p)
+            if m_exp_md:
+                did = urllib.parse.unquote(m_exp_md.group(1))
+                r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                md = f"---\ntitle: \"{r['title']}\"\nversion: {r['version']}\n---\n\n{r['content_md']}\n"
+                self._send(200, md.encode("utf-8"), "text/markdown; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["title"])}.md"'})
+                return
+
+            m_exp_doc = re.match(r"^/api/one/docs/([^/]+)/export/doc$", p)
+            if m_exp_doc:
+                did = urllib.parse.unquote(m_exp_doc.group(1))
+                r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                self._send(200, render_word_doc(r).encode("utf-8"), "application/msword; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["title"])}.doc"'})
+                return
+
+            m_doc = re.match(r"^/api/one/docs/([^/]+)$", p)
+            if m_doc:
+                did = urllib.parse.unquote(m_doc.group(1))
+                r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                revs = [dict(x) for x in c.execute("SELECT * FROM doc_revisions WHERE doc_id=? ORDER BY version DESC LIMIT 20", (r["id"],)).fetchall()]
+                cmts = [dict(x) for x in c.execute("SELECT * FROM doc_comments WHERE doc_id=? ORDER BY created_at ASC LIMIT 50", (r["id"],)).fetchall()]
+                props = [dict(x) for x in c.execute("SELECT * FROM doc_proposals WHERE doc_id=? ORDER BY created_at DESC LIMIT 20", (r["id"],)).fetchall()]
+                self._json({"ok": True, "doc": dict(r), "revisions": revs, "comments": cmts, "proposals": props})
+                return
+
+            if p == "/api/one/sheets":
+                out = []
+                for r in c.execute("SELECT * FROM sheets WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall():
+                    cells = json.loads(r["cells_json"] or "{}")
+                    out.append({
+                        "id": r["id"], "project_slug": r["project_slug"], "title": r["title"],
+                        "description": r["description"], "icon": r["icon"], "rows": r["rows_count"],
+                        "cols": r["cols_count"], "cell_count": len(cells), "owner_id": r["owner_id"],
+                        "updated_by": r["updated_by"], "updated_at": r["updated_at"],
+                    })
+                self._json({"ok": True, "project": proj, "sheets": out})
+                return
+
+            m_sh_exp = re.match(r"^/api/one/sheets/([^/]+)/export/(csv|xls)$", p)
+            if m_sh_exp:
+                sid, fmt = urllib.parse.unquote(m_sh_exp.group(1)), m_sh_exp.group(2)
+                r = c.execute("SELECT * FROM sheets WHERE id=? LIMIT 1", (sid,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Sheet not found"}}, 404); return
+                cells = json.loads(r["cells_json"] or "{}")
+                ev = evaluate_sheet_cells(cells)
+                if fmt == "xls":
+                    self._send(200, render_excel_xml(r, ev).encode("utf-8"), "application/vnd.ms-excel; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["title"])}.xls"'})
+                    return
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                for row_i in range(1, int(r["rows_count"]) + 1):
+                    w.writerow([ev.get(f"{col_index_to_letters(ci)}{row_i}", "") for ci in range(int(r["cols_count"]))])
+                self._send(200, buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["title"])}.csv"'})
+                return
+
+            m_sh = re.match(r"^/api/one/sheets/([^/]+)$", p)
+            if m_sh:
+                sid = urllib.parse.unquote(m_sh.group(1))
+                r = c.execute("SELECT * FROM sheets WHERE id=? LIMIT 1", (sid,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Sheet not found"}}, 404); return
+                cells = json.loads(r["cells_json"] or "{}")
+                self._json({
+                    "ok": True,
+                    "sheet": {
+                        "id": r["id"], "project_slug": r["project_slug"], "title": r["title"],
+                        "description": r["description"], "icon": r["icon"], "rows": r["rows_count"],
+                        "cols": r["cols_count"], "cells": cells, "evaluated": evaluate_sheet_cells(cells),
+                        "owner_id": r["owner_id"], "updated_by": r["updated_by"], "updated_at": r["updated_at"],
+                    },
+                })
+                return
+
+            if p == "/api/one/slides":
+                out = []
+                for r in c.execute("SELECT * FROM slides WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall():
+                    sl = json.loads(r["slides_json"] or "[]")
+                    out.append({
+                        "id": r["id"], "project_slug": r["project_slug"], "title": r["title"],
+                        "description": r["description"], "theme": r["theme"], "slide_count": len(sl),
+                        "owner_id": r["owner_id"], "updated_by": r["updated_by"], "updated_at": r["updated_at"],
+                    })
+                self._json({"ok": True, "project": proj, "decks": out})
+                return
+
+            m_sl_exp = re.match(r"^/api/one/slides/([^/]+)/export/html$", p)
+            if m_sl_exp:
+                did = urllib.parse.unquote(m_sl_exp.group(1))
+                r = c.execute("SELECT * FROM slides WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Deck not found"}}, 404); return
+                self._send(200, render_slides_html(r).encode("utf-8"), "text/html; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["title"])}-slides.html"'})
+                return
+
+            m_sl = re.match(r"^/api/one/slides/([^/]+)$", p)
+            if m_sl:
+                did = urllib.parse.unquote(m_sl.group(1))
+                r = c.execute("SELECT * FROM slides WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Deck not found"}}, 404); return
+                sl = json.loads(r["slides_json"] or "[]")
+                self._json({
+                    "ok": True,
+                    "deck": {
+                        "id": r["id"], "project_slug": r["project_slug"], "title": r["title"],
+                        "description": r["description"], "theme": r["theme"], "slides": sl,
+                        "slide_count": len(sl), "owner_id": r["owner_id"], "updated_by": r["updated_by"], "updated_at": r["updated_at"],
+                    },
+                })
+                return
+
+            if p == "/api/one/databases":
+                out = []
+                for r in c.execute("SELECT * FROM databases WHERE project_slug=? ORDER BY updated_at DESC", (proj,)).fetchall():
+                    cnt = c.execute("SELECT COUNT(*) FROM db_rows WHERE database_id=?", (r["id"],)).fetchone()[0]
+                    out.append({
+                        "id": r["id"], "project_slug": r["project_slug"], "name": r["name"],
+                        "description": r["description"], "icon": r["icon"], "columns": json.loads(r["columns_json"] or "[]"),
+                        "row_count": cnt, "owner_id": r["owner_id"], "updated_at": r["updated_at"],
+                    })
+                self._json({"ok": True, "project": proj, "databases": out})
+                return
+
+            m_db_csv = re.match(r"^/api/one/databases/([^/]+)/export/csv$", p)
+            if m_db_csv:
+                did = urllib.parse.unquote(m_db_csv.group(1))
+                r = c.execute("SELECT * FROM databases WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Table not found"}}, 404); return
+                cols = json.loads(r["columns_json"] or "[]")
+                rows = c.execute("SELECT cells_json FROM db_rows WHERE database_id=? ORDER BY updated_at DESC", (did,)).fetchall()
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow([col.get("label") or col.get("key") for col in cols])
+                for row in rows:
+                    cells = json.loads(row["cells_json"] or "{}")
+                    w.writerow([cells.get(col.get("key"), "") for col in cols])
+                self._send(200, buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{slugify(r["name"])}.csv"'})
+                return
+
+            m_rows = re.match(r"^/api/one/databases/([^/]+)/rows$", p)
+            if m_rows:
+                did = urllib.parse.unquote(m_rows.group(1))
+                r = c.execute("SELECT * FROM databases WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Table not found"}}, 404); return
+                rows = [
+                    {"id": x["id"], "cells": json.loads(x["cells_json"] or "{}"), "created_by": x["created_by"], "updated_at": x["updated_at"]}
+                    for x in c.execute("SELECT * FROM db_rows WHERE database_id=? ORDER BY updated_at DESC", (did,)).fetchall()
+                ]
+                self._json({
+                    "ok": True,
+                    "database": {"id": r["id"], "project_slug": r["project_slug"], "name": r["name"], "description": r["description"], "icon": r["icon"], "columns": json.loads(r["columns_json"] or "[]")},
+                    "rows": rows,
+                })
+                return
+
+            if p == "/api/one/proposals":
+                rows = [
+                    dict(x)
+                    for x in c.execute(
+                        "SELECT p.*, d.title AS doc_title FROM doc_proposals p LEFT JOIN docs d ON d.id=p.doc_id WHERE p.project_slug=? ORDER BY p.created_at DESC",
+                        (proj,),
+                    ).fetchall()
+                ]
+                self._json({"ok": True, "project": proj, "proposals": rows})
+                return
+
+        self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        p = parsed.path
+        body = self._read_json()
+        ts = now_iso()
+        actor = os.environ.get("USER") or "local"
+
+        if p == "/api/one/sync/openaw":
+            proj = slugify(body.get("project") or "aitherium")
+            self._json(sync_pull_openaw(proj))
+            return
+
+        if p == "/api/one/local-spirit":
+            spirit = str(body.get("spirit") or "vera").strip().lower()
+            prompt = str(body.get("prompt") or "").strip()
+            if not prompt:
+                self._json({"ok": False, "error": "prompt is required"}, 400); return
+            self._json(ask_local_spirit(spirit, prompt, str(body.get("context") or "")))
+            return
+
+        with _DB_LOCK:
+            c = db()
+            if p == "/api/one/notebooks":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                nid = make_id("nb")
+                c.execute(
+                    "INSERT INTO notebooks (id, project_slug, title, description, icon, color, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (nid, proj, title, str(body.get("description") or ""), str(body.get("icon") or "📓"), "#5FA8FF", actor, ts, ts),
+                )
+                c.commit()
+                self._json({"ok": True, "notebook": {"id": nid, "project_slug": proj, "title": title, "owner_id": actor}}, 201)
+                return
+
+            if p == "/api/one/docs":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                did = make_id("doc")
+                sl = f"{slugify(title)}-{did[-4:]}"
+                md = str(body.get("content_md") or f"# {title}\n\n")
+                c.execute(
+                    "INSERT INTO docs (id, project_slug, slug, title, icon, content_md, version, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (did, proj, sl, title, "📄", md, 1, actor, actor, ts, ts),
+                )
+                c.execute(
+                    "INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (make_id("rev"), did, 1, title, md, actor, "Created locally", ts),
+                )
+                c.commit()
+                self._json({"ok": True, "doc": {"id": did, "project_slug": proj, "slug": sl, "title": title, "content_md": md, "version": 1}}, 201)
+                return
+
+            m_blog = re.match(r"^/api/one/docs/([^/]+)/to-blog$", p)
+            if m_blog:
+                did = urllib.parse.unquote(m_blog.group(1))
+                r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                track = "journal" if str(body.get("track") or "").lower() == "journal" else "engineering"
+                tok = _openaw_token()
+                if tok:
+                    payload = json.dumps({
+                        "slug": r["slug"], "title": body.get("title") or r["title"],
+                        "content_md": r["content_md"], "track": track, "status": "draft", "author": actor,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{OPENAW_BASE}/api/blogs",
+                        data=payload,
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}", "User-Agent": "awnix-aitherone/1.0"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            if 200 <= resp.status < 300:
+                                self._json({"ok": True, "blog": {"slug": r["slug"], "title": r["title"], "track": track, "track_label": track.title(), "synced_remote": True}}, 201)
+                                return
+                    except Exception:
+                        pass
+                # Local draft export fallback into ~/Documents/AitherOne-Blogs/
+                out_dir = Path.home() / "Documents" / "AitherOne-Blogs"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_file = out_dir / f"{r['slug']}.md"
+                out_file.write_text(f"---\ntitle: \"{r['title']}\"\ntrack: {track}\nstatus: draft\n---\n\n{r['content_md']}\n", encoding="utf-8")
+                self._json({"ok": True, "blog": {"slug": r["slug"], "title": r["title"], "track": track, "track_label": f"{track.title()} (saved to {out_file})"}}, 201)
+                return
+
+            m_cmt = re.match(r"^/api/one/docs/([^/]+)/comments$", p)
+            if m_cmt:
+                did = urllib.parse.unquote(m_cmt.group(1))
+                r = c.execute("SELECT id, project_slug FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                txt = str(body.get("body") or "").strip()
+                if not txt:
+                    self._json({"ok": False, "error": {"message": "Comment required"}}, 400); return
+                cid = make_id("cmt")
+                c.execute("INSERT INTO doc_comments (id, doc_id, project_slug, author_login, body, created_at) VALUES (?,?,?,?,?,?)", (cid, r["id"], r["project_slug"], actor, txt, ts))
+                c.commit()
+                self._json({"ok": True, "comment": {"id": cid, "author_login": actor, "body": txt, "created_at": ts}}, 201)
+                return
+
+            m_prop = re.match(r"^/api/one/docs/([^/]+)/proposals$", p)
+            if m_prop:
+                did = urllib.parse.unquote(m_prop.group(1))
+                r = c.execute("SELECT id, project_slug FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Document not found"}}, 404); return
+                pid = make_id("prop")
+                c.execute(
+                    "INSERT INTO doc_proposals (id, doc_id, project_slug, proposer, summary, proposed_md, status, created_at) VALUES (?,?,?,?,?,?,'pending',?)",
+                    (pid, r["id"], r["project_slug"], str(body.get("proposer") or actor), str(body.get("summary") or "Proposed edit"), str(body.get("proposed_md") or ""), ts),
+                )
+                c.commit()
+                self._json({"ok": True, "proposal": {"id": pid, "status": "pending"}}, 201)
+                return
+
+            m_act = re.match(r"^/api/one/docs/([^/]+)/proposals/([^/]+)/(accept|reject)$", p)
+            if m_act:
+                did, pid, act = urllib.parse.unquote(m_act.group(1)), urllib.parse.unquote(m_act.group(2)), m_act.group(3)
+                doc = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                prop = c.execute("SELECT * FROM doc_proposals WHERE id=? LIMIT 1", (pid,)).fetchone()
+                if not doc or not prop:
+                    self._json({"ok": False, "error": {"message": "Not found"}}, 404); return
+                if act == "accept":
+                    nv = int(doc["version"] or 1) + 1
+                    c.execute("UPDATE docs SET content_md=?, version=?, updated_by=?, updated_at=? WHERE id=?", (prop["proposed_md"], nv, actor, ts, doc["id"]))
+                    c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), doc["id"], nv, doc["title"], prop["proposed_md"], actor, f"Accepted ({prop['proposer']}): {prop['summary']}", ts))
+                    c.execute("UPDATE doc_proposals SET status='accepted', reviewer=?, reviewed_at=? WHERE id=?", (actor, ts, pid))
+                    c.commit()
+                    self._json({"ok": True, "status": "accepted", "new_version": nv})
+                    return
+                c.execute("UPDATE doc_proposals SET status='rejected', reviewer=?, reviewed_at=? WHERE id=?", (actor, ts, pid))
+                c.commit()
+                self._json({"ok": True, "status": "rejected"})
+                return
+
+            if p == "/api/one/sheets":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                sid = make_id("sh")
+                cells = body.get("cells") if isinstance(body.get("cells"), dict) else {}
+                rows_n = max(4, min(100, int(body.get("rows") or 16)))
+                cols_n = max(2, min(26, int(body.get("cols") or 8)))
+                c.execute(
+                    "INSERT INTO sheets (id, project_slug, title, description, icon, rows_count, cols_count, cells_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, proj, title, str(body.get("description") or ""), "▦", rows_n, cols_n, json.dumps(cells), actor, actor, ts, ts),
+                )
+                c.commit()
+                self._json({"ok": True, "sheet": {"id": sid, "project_slug": proj, "title": title, "rows": rows_n, "cols": cols_n, "cells": cells, "evaluated": evaluate_sheet_cells(cells)}}, 201)
+                return
+
+            if p == "/api/one/slides":
+                proj = slugify(body.get("project") or "aitherium")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._json({"ok": False, "error": {"message": "Title required"}}, 400); return
+                did = make_id("deck")
+                theme = str(body.get("theme") or "obsidian")
+                sl = body.get("slides") if isinstance(body.get("slides"), list) and body.get("slides") else [{"id": "s1", "layout": "title", "title": title, "subtitle": "AitherOne Slides", "bullets": [], "notes": ""}]
+                c.execute(
+                    "INSERT INTO slides (id, project_slug, title, description, theme, slides_json, owner_id, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (did, proj, title, str(body.get("description") or ""), theme, json.dumps(sl), actor, actor, ts, ts),
+                )
+                c.commit()
+                self._json({"ok": True, "deck": {"id": did, "project_slug": proj, "title": title, "theme": theme, "slides": sl, "slide_count": len(sl)}}, 201)
+                return
+
+            if p == "/api/one/databases":
+                proj = slugify(body.get("project") or "aitherium")
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    self._json({"ok": False, "error": {"message": "Name required"}}, 400); return
+                cols = body.get("columns") if isinstance(body.get("columns"), list) and body.get("columns") else [{"key": "title", "label": "Title", "type": "text"}, {"key": "status", "label": "Status", "type": "badge"}]
+                did = make_id("db")
+                c.execute(
+                    "INSERT INTO databases (id, project_slug, name, description, icon, columns_json, owner_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (did, proj, name, str(body.get("description") or ""), "📊", json.dumps(cols), actor, ts, ts),
+                )
+                c.commit()
+                self._json({"ok": True, "database": {"id": did, "project_slug": proj, "name": name, "columns": cols, "row_count": 0}}, 201)
+                return
+
+            m_rows = re.match(r"^/api/one/databases/([^/]+)/rows$", p)
+            if m_rows:
+                did = urllib.parse.unquote(m_rows.group(1))
+                r = c.execute("SELECT id, project_slug FROM databases WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Table not found"}}, 404); return
+                cells = body.get("cells") if isinstance(body.get("cells"), dict) else body
+                rid = make_id("row")
+                c.execute("INSERT INTO db_rows (id, database_id, project_slug, cells_json, created_by, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)", (rid, did, r["project_slug"], json.dumps(cells), actor, actor, ts, ts))
+                c.commit()
+                self._json({"ok": True, "row": {"id": rid, "cells": cells}}, 201)
+                return
+
+        self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
+
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        p = parsed.path
+        body = self._read_json()
+        ts = now_iso()
+        actor = os.environ.get("USER") or "local"
+
+        with _DB_LOCK:
+            c = db()
+            m_doc = re.match(r"^/api/one/docs/([^/]+)$", p)
+            if m_doc:
+                did = urllib.parse.unquote(m_doc.group(1))
+                r = c.execute("SELECT * FROM docs WHERE id=? OR slug=? LIMIT 1", (did, did)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Doc not found"}}, 404); return
+                title = str(body.get("title") if body.get("title") is not None else r["title"]).strip() or r["title"]
+                md = str(body.get("content_md") if body.get("content_md") is not None else r["content_md"])
+                nv = int(r["version"] or 1) + 1
+                c.execute("UPDATE docs SET title=?, content_md=?, version=?, updated_by=?, updated_at=? WHERE id=?", (title, md, nv, actor, ts, r["id"]))
+                c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), r["id"], nv, title, md, actor, str(body.get("summary") or "Edited locally"), ts))
+                c.commit()
+                self._json({"ok": True, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "updated_by": actor, "updated_at": ts}})
+                return
+
+            m_sh = re.match(r"^/api/one/sheets/([^/]+)$", p)
+            if m_sh:
+                sid = urllib.parse.unquote(m_sh.group(1))
+                r = c.execute("SELECT * FROM sheets WHERE id=? LIMIT 1", (sid,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Sheet not found"}}, 404); return
+                title = str(body.get("title") or r["title"]).strip()
+                desc = str(body.get("description") if body.get("description") is not None else r["description"])
+                rows_n = max(4, min(100, int(body.get("rows") or r["rows_count"])))
+                cols_n = max(2, min(26, int(body.get("cols") or r["cols_count"])))
+                cells = body.get("cells") if isinstance(body.get("cells"), dict) else json.loads(r["cells_json"] or "{}")
+                c.execute("UPDATE sheets SET title=?, description=?, rows_count=?, cols_count=?, cells_json=?, updated_by=?, updated_at=? WHERE id=?", (title, desc, rows_n, cols_n, json.dumps(cells), actor, ts, sid))
+                c.commit()
+                self._json({"ok": True, "sheet": {"id": sid, "project_slug": r["project_slug"], "title": title, "description": desc, "rows": rows_n, "cols": cols_n, "cells": cells, "evaluated": evaluate_sheet_cells(cells), "updated_by": actor, "updated_at": ts}})
+                return
+
+            m_sl = re.match(r"^/api/one/slides/([^/]+)$", p)
+            if m_sl:
+                did = urllib.parse.unquote(m_sl.group(1))
+                r = c.execute("SELECT * FROM slides WHERE id=? LIMIT 1", (did,)).fetchone()
+                if not r:
+                    self._json({"ok": False, "error": {"message": "Deck not found"}}, 404); return
+                title = str(body.get("title") or r["title"]).strip()
+                desc = str(body.get("description") if body.get("description") is not None else r["description"])
+                theme = str(body.get("theme") or r["theme"])
+                sl = body.get("slides") if isinstance(body.get("slides"), list) else json.loads(r["slides_json"] or "[]")
+                c.execute("UPDATE slides SET title=?, description=?, theme=?, slides_json=?, updated_by=?, updated_at=? WHERE id=?", (title, desc, theme, json.dumps(sl), actor, ts, did))
+                c.commit()
+                self._json({"ok": True, "deck": {"id": did, "project_slug": r["project_slug"], "title": title, "description": desc, "theme": theme, "slides": sl, "slide_count": len(sl), "updated_by": actor, "updated_at": ts}})
+                return
+
+        self._json({"ok": False, "error": {"message": f"Not found: {p}"}}, 404)
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main() -> None:
+    db()
+    server = ThreadedHTTPServer((HOST, PORT), AitherOneHandler)
+    print(f"awnix-aitherone-server listening on http://{HOST}:{PORT} (db={DB_PATH})", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

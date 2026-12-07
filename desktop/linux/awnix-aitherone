@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# awnix-aitherone — Launch local-first AitherOne Microsoft Office Suite (:8224)
+# Ensures aither-one.service is awake, then opens a chromeless Wayland app window
+# via awnix-open-app (no raw chromium-browser or browser tabs).
+set -euo pipefail
+
+HASH="${1:-}"
+BASE="http://127.0.0.1:8224"
+
+if ! curl -sf --max-time 0.8 "${BASE}/health" >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user start aither-one.service >/dev/null 2>&1 || true
+    fi
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        curl -sf --max-time 0.4 "${BASE}/health" >/dev/null 2>&1 && break
+        sleep 0.15
+    done
+fi
+
+TARGET="${BASE}/${HASH}"
+exec "$HOME/.local/bin/awnix-open-app" "$TARGET" "aitherone"
