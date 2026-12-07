@@ -1283,11 +1283,24 @@ def _run_daemon() -> int:
         win.present()
         GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
 
-    def _handle_open(addr: str, cls: str, title: str) -> None:
+    def _handle_open(addr: str, cls: str, title: str, ws_name: str = "") -> None:
         if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
             return
+        if ws_name.startswith("special:") and ws_name != "special:awnix-right":
+            # Never play a phantom materialize animation for a window born on a hidden special workspace
+            cache.sync_clients(_hypr_clients())
+            return
         time.sleep(0.025)
-        cache.sync_clients(_hypr_clients())
+        clients = _hypr_clients()
+        cache.sync_clients(clients)
+        # Re-check actual workspace after sync (avoid phantom burst if moved/born on special:hotbar)
+        norm_addr = _normalize_addr(addr)
+        for c in clients:
+            if _normalize_addr(str(c.get("address") or "")) == norm_addr:
+                c_ws = str((c.get("workspace") or {}).get("name") or "")
+                if c_ws.startswith("special:") and c_ws != "special:awnix-right":
+                    return
+                break
         box = cache.get(addr)
         if box is not None:
             engine.spawn_in(box.x, box.y, box.w, box.h)
@@ -1318,11 +1331,12 @@ def _run_daemon() -> int:
                             if ev == "openwindow":
                                 parts = data.split(",", 3)
                                 addr = parts[0] if len(parts) > 0 else ""
+                                ws_name = parts[1] if len(parts) > 1 else ""
                                 cls = parts[2] if len(parts) > 2 else ""
                                 title = parts[3] if len(parts) > 3 else ""
                                 threading.Thread(
                                     target=_handle_open,
-                                    args=(addr, cls, title),
+                                    args=(addr, cls, title, ws_name),
                                     daemon=True,
                                 ).start()
                             elif ev == "closewindow":
