@@ -63,7 +63,35 @@ AVATAR_PNG = (
 NOTES_PATH = Path.home() / ".local/share/awnix/notes.md"
 
 AWCONNECT_CLASS = "chrome-127.0.0.1__copilot_sidepanel.html-Default"
+AWCONNECT_CLASSES = (
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+)
 AWCONNECT_URL = "http://127.0.0.1:9446/copilot/sidepanel.html"
+
+
+def _is_awconnect_class(cls_name: Any) -> bool:
+    c = str(cls_name or "")
+    if c in AWCONNECT_CLASSES:
+        return True
+    return c.startswith("chrome-") and ("__sidepanel.html" in c or "__copilot_sidepanel.html" in c)
+
+
+def _fire_window_fx(x: float, y: float, w: float, h: float, kind: str) -> None:
+    """Trigger instant materialize ('in') or dematerialize ('out') particle burst via awnix-window-fx."""
+    if w < 16 or h < 16 or kind not in ("in", "out"):
+        return
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt / "awnix-window-fx.sock"
+    if not sock_path.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(sock_path))
+            s.sendall(f"{int(x)},{int(y)},{int(w)},{int(h)},{kind}\n".encode("utf-8"))
+    except OSError:
+        pass
 AWCONNECT_EXT_DIR = (
     Path.home() / ".local/share/awconnect-awnix"
     if (Path.home() / ".local/share/awconnect-awnix/manifest.json").is_file()
@@ -760,7 +788,7 @@ def _compute_right_panel_geometry(
 def _find_awconnect_addr() -> Optional[str]:
     try:
         for c in json.loads(_hyprctl("clients", "-j") or "[]"):
-            if c.get("class") == AWCONNECT_CLASS:
+            if _is_awconnect_class(c.get("class")):
                 return str(c.get("address") or "")
     except Exception:
         pass
@@ -790,7 +818,13 @@ def _find_client_by_class(cls_name: str) -> Optional[Dict[str, Any]]:
 
 
 def _awconnect_client_info() -> Optional[Dict[str, Any]]:
-    return _find_client_by_class(AWCONNECT_CLASS)
+    try:
+        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
+            if _is_awconnect_class(c.get("class")):
+                return c
+    except Exception:
+        pass
+    return None
 
 
 def _taskbar_clients() -> List[Dict[str, Any]]:
@@ -954,37 +988,45 @@ def _place_awconnect(
         actual_w = w
         if addr and info:
             cur_ws = (info.get("workspace") or {}).get("id", 1)
-            if cur_ws < 0:
+            was_hidden = cur_ws < 0
+            batch_cmds: List[str] = []
+            if was_hidden:
                 if info.get("pinned"):
-                    _hyprctl("dispatch", "pin", f"address:{addr}")
-                _hyprctl("dispatch", "movetoworkspacesilent", f"{_active_workspace_id()},address:{addr}")
-                time.sleep(0.08)
-                info = _awconnect_client_info() or info
+                    batch_cmds.append(f"dispatch pin address:{addr}")
+                batch_cmds.append(f"dispatch movetoworkspacesilent {_active_workspace_id()},address:{addr}")
             if not info.get("floating"):
-                _hyprctl("dispatch", "setfloating", f"address:{addr}")
-            if not info.get("pinned"):
-                _hyprctl("dispatch", "pin", f"address:{addr}")
-            _hyprctl(
-                "--batch",
-                f"dispatch resizewindowpixel exact {w} {rh},address:{addr};"
-                f"dispatch movewindowpixel exact {rx} {ry},address:{addr}",
-            )
+                batch_cmds.append(f"dispatch setfloating address:{addr}")
+            batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
+            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
+            if not info.get("pinned") or was_hidden:
+                batch_cmds.append(f"dispatch pin address:{addr}")
+            _hyprctl("--batch", ";".join(batch_cmds))
             post = _awconnect_client_info()
+            final_rx = rx
             if post and isinstance(post.get("size"), list) and len(post["size"]) == 2:
                 aw = int(post["size"][0] or w)
                 if aw >= 280:
                     actual_w = aw
                     if actual_w != w:
-                        actual_rx = mx + max(0, mw - actual_w)
-                        _hyprctl("dispatch", "movewindowpixel", f"exact {actual_rx} {ry},address:{addr}")
+                        final_rx = mx + max(0, mw - actual_w)
+                        _hyprctl("dispatch", "movewindowpixel", f"exact {final_rx} {ry},address:{addr}")
+            if was_hidden:
+                _fire_window_fx(final_rx, ry, actual_w, rh, "in")
         _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
         return actual_w
     else:
         if addr and info:
+            cur_ws = (info.get("workspace") or {}).get("id", 1)
+            if cur_ws >= 0:
+                at = info.get("at") or [rx, ry]
+                sz = info.get("size") or [w, rh]
+                _fire_window_fx(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out")
             # Unpin FIRST and move cleanly to special:awnix-right so Hyprland truly hides it off workspace!
+            batch_hide: List[str] = []
             if info.get("pinned"):
-                _hyprctl("dispatch", "pin", f"address:{addr}")
-            _hyprctl("dispatch", "movetoworkspacesilent", f"special:awnix-right,address:{addr}")
+                batch_hide.append(f"dispatch pin address:{addr}")
+            batch_hide.append(f"dispatch movetoworkspacesilent special:awnix-right,address:{addr}")
+            _hyprctl("--batch", ";".join(batch_hide))
         _set_right_reserve(0, monitor_name=mon)
         return 0
 
@@ -2339,8 +2381,8 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         emotion.connect("leave", _on_edge_leave)
         edge_strip.add_controller(emotion)
 
-        # Auto-hide cursor watchdog when unpinned — stays open while you move into it, then
-        # cleanly auto-hides ~450ms after your pointer leaves! Click 📌 only if you want it locked.
+        # Auto-hide watchdog when unpinned — stays open while pointer is inside rail, then
+        # dematerializes cleanly (~360ms) when pointer leaves or another window takes focus!
         def _watch_autohide() -> bool:
             if st["pinned"] or not st["visible"]:
                 st["outside_ticks"] = 0
@@ -2354,17 +2396,26 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                     if inside:
                         st["entered_once"] = True
                         st["outside_ticks"] = 0
-                    elif st.get("entered_once") or (time.monotonic() - float(st.get("opened_at") or 0.0)) > 4.0:
-                        st["outside_ticks"] += 1
-                        if st["outside_ticks"] >= 2:
-                            st["visible"] = False
-                            st["outside_ticks"] = 0
-                            _sync_handle()
+                    else:
+                        active_cls = ""
+                        try:
+                            aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                            active_cls = str(aw.get("class") or "")
+                        except Exception:
+                            pass
+                        focus_elsewhere = bool(active_cls) and not _is_awconnect_class(active_cls)
+                        elapsed = time.monotonic() - float(st.get("opened_at") or 0.0)
+                        if st.get("entered_once") or (focus_elsewhere and elapsed > 0.45) or elapsed > 2.2:
+                            st["outside_ticks"] += 1
+                            if st["outside_ticks"] >= 2:
+                                st["visible"] = False
+                                st["outside_ticks"] = 0
+                                _sync_handle()
             except Exception:
                 pass
             return True
 
-        GLib.timeout_add(240, _watch_autohide)
+        GLib.timeout_add(180, _watch_autohide)
 
         def _sig_toggle(_sn, _fr):
             def _do():
@@ -2409,7 +2460,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                         cls = str(c.get("class") or "")
                         title = str(c.get("title") or "")
                         addr = str(c.get("address") or "")
-                        if cls == AWCONNECT_CLASS:
+                        if _is_awconnect_class(cls):
                             if title.startswith("chrome-extension://"):
                                 _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
                                 continue
@@ -2473,7 +2524,7 @@ def _start_window_bridge() -> None:
                 cls_name = str(c.get("class") or "")
                 title = str(c.get("title") or cls_name or "window").strip()
                 ws_id = (c.get("workspace") or {}).get("id", 0)
-                if cls_name in (AWCONNECT_CLASS, TASKBAR_CLASS) or cls_name == "Desk":
+                if _is_awconnect_class(cls_name) or cls_name == TASKBAR_CLASS or cls_name == "Desk":
                     continue
                 if ws_id < 0:
                     continue

@@ -100,6 +100,7 @@ class WindowBox:
     cls: str = ""
     title: str = ""
     workspace_id: int = 1
+    workspace_name: str = ""
 
 
 class WindowGeometryCache:
@@ -128,6 +129,7 @@ class WindowGeometryCache:
             addr = _normalize_addr(str(c.get("address") or ""))
             ws = c.get("workspace") or {}
             ws_id = int(ws.get("id", 1)) if isinstance(ws, dict) else 1
+            ws_name = str(ws.get("name") or "") if isinstance(ws, dict) else ""
             fresh[addr] = WindowBox(
                 address=addr,
                 x=float(at[0]),
@@ -137,6 +139,7 @@ class WindowGeometryCache:
                 cls=cls,
                 title=title,
                 workspace_id=ws_id,
+                workspace_name=ws_name,
             )
         with self._lock:
             self._boxes = fresh
@@ -237,7 +240,7 @@ def create_materialize_burst(
                 y0=sy,
                 x1=bx,
                 y1=by,
-                radius=rng.uniform(1.6, 2.8),
+                radius=rng.uniform(2.4, 4.6),
                 color_rgb=color,
                 delay_s=rng.uniform(0.0, 0.022),
                 duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.022),
@@ -283,7 +286,7 @@ def create_dematerialize_burst(
                 y0=by,
                 x1=ex,
                 y1=ey,
-                radius=rng.uniform(1.6, 2.9),
+                radius=rng.uniform(2.4, 4.6),
                 color_rgb=color,
                 delay_s=rng.uniform(0.0, 0.020),
                 duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.020),
@@ -373,6 +376,53 @@ class BurstEngine:
     def snapshot(self) -> List[ParticleBurst]:
         with self._lock:
             return list(self.bursts)
+
+
+def handle_movewindowv2(
+    cache: WindowGeometryCache,
+    engine: BurstEngine,
+    address: str,
+    ws_name: str,
+    *,
+    refresh_clients_fn: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+    now_t: Optional[float] = None,
+) -> Optional[str]:
+    """Trigger materialize/dematerialize bursts when windows move to/from special:* workspaces."""
+    prev = cache.get(address)
+    prev_special = bool(prev and (prev.workspace_id < 0 or prev.workspace_name.startswith("special:")))
+    dest_special = str(ws_name or "").strip().startswith("special:")
+
+    if dest_special and not prev_special:
+        if prev is not None:
+            engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
+            cache.upsert(
+                WindowBox(
+                    address=prev.address,
+                    x=prev.x,
+                    y=prev.y,
+                    w=prev.w,
+                    h=prev.h,
+                    cls=prev.cls,
+                    title=prev.title,
+                    workspace_id=-99,
+                    workspace_name=ws_name,
+                )
+            )
+            return "out"
+        return None
+
+    if not dest_special and prev_special:
+        if refresh_clients_fn is not None:
+            cache.sync_clients(refresh_clients_fn())
+        cur = cache.get(address) or prev
+        if cur is not None:
+            engine.spawn_in(cur.x, cur.y, cur.w, cur.h, now_t=now_t)
+            return "in"
+        return None
+
+    if refresh_clients_fn is not None:
+        cache.sync_clients(refresh_clients_fn())
+    return None
 
 
 def parse_socket2_line(line: str) -> Optional[Tuple[str, str]]:
@@ -477,9 +527,13 @@ def _run_daemon() -> int:
             hl_a = hairline_alpha(burst, elapsed)
             if hl_a > 0.01:
                 r, g, b = CYAN_RGB if burst.kind == "in" else VIOLET_RGB
+                cr.set_source_rgba(r, g, b, hl_a * 0.35)
+                cr.set_line_width(5.0)
+                cr.rectangle(burst.x + 1.0, burst.y + 1.0, max(1.0, burst.w - 2.0), max(1.0, burst.h - 2.0))
+                cr.stroke()
                 cr.set_source_rgba(r, g, b, hl_a)
-                cr.set_line_width(1.5)
-                cr.rectangle(burst.x + 0.75, burst.y + 0.75, max(1.0, burst.w - 1.5), max(1.0, burst.h - 1.5))
+                cr.set_line_width(2.0)
+                cr.rectangle(burst.x + 1.0, burst.y + 1.0, max(1.0, burst.w - 2.0), max(1.0, burst.h - 2.0))
                 cr.stroke()
 
             for p in burst.particles:
@@ -490,6 +544,11 @@ def _run_daemon() -> int:
                 if alpha <= 0.01:
                     continue
                 r, g, b = p.color_rgb
+                # Soft outer glow halo (2.2x radius at 0.28*alpha)
+                cr.set_source_rgba(r, g, b, alpha * 0.28)
+                cr.arc(px, py, rad * 2.2, 0.0, math.tau)
+                cr.fill()
+                # Crisp bright core particle
                 cr.set_source_rgba(r, g, b, alpha)
                 cr.arc(px, py, rad, 0.0, math.tau)
                 cr.fill()
@@ -590,7 +649,18 @@ def _run_daemon() -> int:
                                 box = cache.pop(data)
                                 if box is not None:
                                     engine.spawn_out(box.x, box.y, box.w, box.h)
-                            elif ev in ("movewindowv2", "changefloatingmode", "fullscreen"):
+                            elif ev == "movewindowv2":
+                                parts = data.split(",", 2)
+                                addr = parts[0] if len(parts) > 0 else ""
+                                ws_name = parts[2] if len(parts) > 2 else ""
+                                handle_movewindowv2(
+                                    cache,
+                                    engine,
+                                    addr,
+                                    ws_name,
+                                    refresh_clients_fn=_hypr_clients,
+                                )
+                            elif ev in ("changefloatingmode", "fullscreen"):
                                 cache.sync_clients(_hypr_clients())
             except OSError:
                 time.sleep(1.0)

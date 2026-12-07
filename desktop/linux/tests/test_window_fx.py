@@ -122,3 +122,32 @@ def test_self_test_and_config_portability(capsys: pytest.CaptureFixture[str]):
     svc = SERVICE_PATH.read_text(encoding="utf-8")
     assert "/home/wzns" not in svc
     assert "ExecStart=%h/.local/bin/awnix-window-fx" in svc
+
+
+def test_special_workspace_movewindowv2_triggers_dematerialize_and_materialize():
+    cache = fx.WindowGeometryCache()
+    cache.sync_clients(
+        [
+            {
+                "address": "0xaa11",
+                "at": [1500, 72],
+                "size": [420, 960],
+                "class": "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+                "title": "awcopilot",
+                "workspace": {"id": 1, "name": "1"},
+            }
+        ]
+    )
+    engine = fx.BurstEngine()
+
+    # Moving to special:awnix-right fires dematerialize ("out")
+    res_out = fx.handle_movewindowv2(cache, engine, "aa11", "special:awnix-right", now_t=1.0)
+    assert res_out == "out"
+    assert len(engine.snapshot()) == 1
+    assert engine.snapshot()[0].kind == "out"
+    assert all(2.4 <= p.radius <= 4.6 for p in engine.snapshot()[0].particles)
+
+    # Moving back from special:awnix-right to workspace 1 fires materialize ("in")
+    res_in = fx.handle_movewindowv2(cache, engine, "aa11", "1", now_t=2.0)
+    assert res_in == "in"
+    assert any(b.kind == "in" for b in engine.snapshot())
