@@ -569,9 +569,17 @@ def _match_toml_desc(
         if e.get("key") == key and tuple(e.get("mods") or ()) == mods and e.get("desc"):
             return str(e["desc"])
     arg_l = (arg or "").strip().lower()
+    disp_l = (dispatcher or "").strip().lower()
     for e in toml_entries:
         cmd_l = str(e.get("cmd") or "").strip().lower()
-        if cmd_l and arg_l and (cmd_l == arg_l or cmd_l in arg_l) and e.get("desc"):
+        e_disp = str(e.get("dispatch") or "").strip().lower()
+        if not cmd_l or not arg_l or not e.get("desc"):
+            continue
+        if e_disp and disp_l and e_disp != disp_l:
+            continue
+        if cmd_l == arg_l:
+            return str(e["desc"])
+        if len(cmd_l) >= 4 and re.search(rf"(?<![a-z0-9_-]){re.escape(cmd_l)}(?![a-z0-9_-])", arg_l):
             return str(e["desc"])
     return ""
 

@@ -121,12 +121,17 @@ def validate_url(url: str) -> str:
     u = (url or "").strip()
     if not u:
         raise ValueError("URL cannot be empty")
-    if not re.match(r"^https?://", u, re.IGNORECASE):
-        if "://" in u:
+    if "://" in u:
+        scheme = u.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported URL scheme (expected http:// or https://): {u}")
+    else:
+        head = u.split("/", 1)[0]
+        if ":" in head and not re.match(r"^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):\d+$", head):
             raise ValueError(f"Unsupported URL scheme (expected http:// or https://): {u}")
         u = f"https://{u}"
     parsed = urllib.parse.urlsplit(u)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid URL: {u}")
     return u
 
@@ -520,7 +525,7 @@ def pin_to_hotbar_inplace(
     if target_idx is None:
         target_idx = 9  # Replace last slot F10 in-place, never append!
 
-    # Save previous slot for clean restore on uninstall
+    # Save previous slot for clean restore on uninstall (carry forward original non-webapp backup across multi-pin)
     backups: Dict[str, Any] = {}
     if backups_path.is_file():
         try:
@@ -529,8 +534,29 @@ def pin_to_hotbar_inplace(
                 backups = loaded_b
         except Exception:
             backups = {}
-    if slug not in backups and str(apps2[target_idx].get("id") or "") != target_id:
-        backups[slug] = {"index": target_idx, "slot": dict(apps2[target_idx])}
+    prev_slot = dict(apps2[target_idx])
+    prev_id = str(prev_slot.get("id") or "")
+    if slug not in backups and prev_id != target_id:
+        if prev_id.startswith("webapp-"):
+            prev_slug = prev_id[len("webapp-") :]
+            carried = backups.pop(prev_slug, None)
+            if isinstance(carried, dict) and isinstance(carried.get("slot"), dict):
+                backups[slug] = {"index": target_idx, "slot": dict(carried["slot"])}
+            else:
+                backups[slug] = {
+                    "index": target_idx,
+                    "slot": {
+                        "key": str(prev_slot.get("key") or f"F{target_idx + 1}"),
+                        "id": "",
+                        "icon": "\uf0ac",
+                        "color": "#00E5FF",
+                        "label": f"Slot{target_idx + 1}",
+                        "cmd": "",
+                        "match": "",
+                    },
+                }
+        else:
+            backups[slug] = {"index": target_idx, "slot": prev_slot}
         _atomic_write_json(backups_path, backups)
 
     key_name = str(apps2[target_idx].get("key") or f"F{target_idx + 1}")
@@ -722,6 +748,8 @@ def install_webapp(
 
 def _normalize_slug_arg(slug_or_id: str) -> str:
     s = (slug_or_id or "").strip()
+    if re.match(r"^https?://", s, re.IGNORECASE):
+        return compute_slug(s)
     if s.endswith(".desktop"):
         s = s[:-8]
     if s.startswith("awnix-webapp-"):
@@ -1116,19 +1144,25 @@ def _run_gui() -> int:
                 return
             status_lbl.set_label("Fetching title & icon...")
 
+            def _apply_fetch_ok(title: str, icon_url: str) -> bool:
+                if not name_entry.get_text().strip():
+                    name_entry.set_text(title)
+                if icon_url and not icon_entry.get_text().strip():
+                    icon_entry.set_text(icon_url)
+                status_lbl.set_label(f"Detected: {title}")
+                return False
+
+            def _apply_fetch_err(msg: str) -> bool:
+                status_lbl.set_label(f"Fetch note: {msg}")
+                return False
+
             def _worker() -> None:
                 try:
                     t, icons = fetch_page_metadata(raw, timeout=2.5)
                     best_icon = icons[0] if icons else ""
-                    GLib.idle_add(
-                        lambda: (
-                            name_entry.set_text(t) if not name_entry.get_text().strip() else None,
-                            icon_entry.set_text(best_icon) if (best_icon and not icon_entry.get_text().strip()) else None,
-                            status_lbl.set_label(f"Detected: {t}"),
-                        )
-                    )
+                    GLib.idle_add(_apply_fetch_ok, t, best_icon)
                 except Exception as exc:
-                    GLib.idle_add(lambda: status_lbl.set_label(f"Fetch note: {exc}"))
+                    GLib.idle_add(_apply_fetch_err, str(exc))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -1145,21 +1179,26 @@ def _run_gui() -> int:
             install_btn.set_sensitive(False)
             status_lbl.set_label("Installing web app...")
 
+            def _apply_install_ok(app_name: str) -> bool:
+                install_btn.set_sensitive(True)
+                url_entry.set_text("")
+                name_entry.set_text("")
+                icon_entry.set_text("")
+                status_lbl.set_label(f"Installed & launched: {app_name}")
+                _refresh_list()
+                return False
+
+            def _apply_install_err(msg: str) -> bool:
+                install_btn.set_sensitive(True)
+                status_lbl.set_label(f"Install failed: {msg}")
+                return False
+
             def _worker() -> None:
                 try:
                     res = install_webapp(raw, name=nm, icon=ic, deck=deck, pin_hotbar=pin, launch=True)
-                    GLib.idle_add(
-                        lambda: (
-                            install_btn.set_sensitive(True),
-                            url_entry.set_text(""),
-                            name_entry.set_text(""),
-                            icon_entry.set_text(""),
-                            status_lbl.set_label(f"Installed & launched: {res['name']}"),
-                            _refresh_list(),
-                        )
-                    )
+                    GLib.idle_add(_apply_install_ok, res["name"])
                 except Exception as exc:
-                    GLib.idle_add(lambda: (install_btn.set_sensitive(True), status_lbl.set_label(f"Install failed: {exc}")))
+                    GLib.idle_add(_apply_install_err, str(exc))
 
             threading.Thread(target=_worker, daemon=True).start()
 

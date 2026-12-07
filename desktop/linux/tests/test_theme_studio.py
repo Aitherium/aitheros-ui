@@ -174,3 +174,56 @@ def test_theme_studio_hygiene_and_desktop_entry():
         assert "/home/wzns" not in txt
         assert "/run/user/1000" not in txt
         assert "Aether" not in txt
+
+
+def test_preview_does_not_mutate_desktop_json_and_gargbot_preserved():
+    from unittest import mock
+
+    mod = _load("awnix_theme_studio_garg", STUDIO_BIN)
+    shim = _load("awnix_theme_shim_garg", SHIM_BIN)
+    with tempfile.TemporaryDirectory(prefix="awnix-garg-test-") as td:
+        home = Path(td)
+        rt = home / "rt"
+        cfg_dir = home / ".config" / "awnix"
+        cfg_dir.mkdir(parents=True)
+        initial_cfg = {
+            "schema": 1,
+            "brand": "GargBot",
+            "tenant": "tnt_garg",
+            "theme": "gargbot",
+            "top_bar_mode": "single",
+        }
+        (cfg_dir / "desktop.json").write_text(json.dumps(initial_cfg, indent=2) + "\n", encoding="utf-8")
+
+        # 1. preview_only=True must NOT mutate desktop.json or POST /theme
+        with mock.patch.object(mod.urllib.request, "urlopen", side_effect=AssertionError("preview must not POST /theme")):
+            res = mod.apply_theme("tokyo-night", home=home, rt_dir=rt, tokens_path=TOKENS_JSON, live_reload=False, async_bg=True, preview_only=True)
+            assert res["ok"] is True
+            assert res["preview"] is True
+        after_preview = json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8"))
+        assert after_preview == initial_cfg
+
+        # 2. Esc cancel via restore_initial_theme preserves "gargbot" without clobbering desktop.json
+        reloaded = []
+        with mock.patch.object(mod, "_delegate_aither_desktop_reload", side_effect=lambda: (reloaded.append(True), True)[1]):
+            rest = mod.restore_initial_theme(
+                mod.read_desktop_theme_raw(home=home),
+                mod.get_current_theme_id(home=home, tokens_path=TOKENS_JSON),
+                home=home,
+                rt_dir=rt,
+                tokens_path=TOKENS_JSON,
+                live_reload=True,
+                async_bg=False,
+            )
+        assert rest["preserved"] is True
+        assert reloaded == [True]
+        assert json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8"))["theme"] == "gargbot"
+
+        # 3. awnix-theme ensure preserves "gargbot" and delegates to aither-desktop reload
+        shim_reloaded = []
+        rc, lbl = shim.handle_ensure(mod, home=home, reload_fn=lambda: shim_reloaded.append(True))
+        assert rc == 0
+        assert lbl == "gargbot"
+        assert shim_reloaded == [True]
+        assert json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8"))["theme"] == "gargbot"
+

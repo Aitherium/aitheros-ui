@@ -134,3 +134,20 @@ def test_hyprland_dropin_and_user_conf_hygiene():
     for combo in ("SUPER, K", "SUPER, slash", ", Print", "SUPER SHIFT, S", "SUPER CTRL, C", "SUPER CTRL, T", "SUPER SHIFT, H", "SUPER ALT, W"):
         assert f"unbind = {combo}" in wave_txt
     assert "SUPER ALT, W, exec, $HOME/.local/bin/awnix-appify" in wave_txt
+
+
+def test_match_toml_desc_does_not_mislabel_toggle_layout_as_vim_focus():
+    kh = _load_keyhud()
+    toml_entries = [
+        {"id": "focus-vim-left", "mods": ("SUPER",), "key": "h", "dispatch": "movefocus", "cmd": "l", "desc": "Vim focus left"},
+        {"id": "focus-u", "mods": ("SUPER",), "key": "k", "dispatch": "movefocus", "cmd": "u", "desc": "Focus up"},
+    ]
+    resolved = kh.resolve_bindings(
+        [
+            {"modmask": 65, "key": "A", "dispatcher": "exec", "arg": "$HOME/.local/bin/aither-desktop toggle-layout", "submap": ""},
+        ],
+        toml_entries=toml_entries,
+    )
+    assert len(resolved) == 1
+    assert resolved[0]["desc"] == "Toggle Zen / Command Mode"
+    assert resolved[0]["desc"] != "Vim focus left"

@@ -360,6 +360,9 @@ def _cmd_status(waybar: bool = False) -> int:
 
 
 def main(argv: List[str]) -> int:
+    if any(a in ("-h", "--help") for a in argv[1:]):
+        print(__doc__.strip())
+        return 0
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
         assert "-a" in build_headless_cmd("wf-recorder", "/tmp/a.mp4", audio=True)
@@ -373,7 +376,13 @@ def main(argv: List[str]) -> int:
         return _cmd_status(waybar="--waybar" in argv)
     if cmd == "stop":
         return _cmd_stop()
-    if cmd in ("toggle", "start", "region") or cmd.startswith("--"):
+    if cmd in ("toggle", "start", "region") or cmd.startswith("-"):
+        allowed_flags = {"--region", "--audio"}
+        bad_flags = [a for a in argv[1:] if a.startswith("-") and a not in allowed_flags]
+        if bad_flags:
+            print(f"awnix-record: unknown option(s): {' '.join(bad_flags)}", file=sys.stderr)
+            print("Usage: awnix-record [start|stop|status|toggle|region] [--region] [--audio] [--waybar] [--self-test]", file=sys.stderr)
+            return 2
         if cmd == "toggle" and _read_state() is not None:
             return _cmd_stop()
         region = cmd == "region" or "--region" in argv
@@ -386,8 +395,10 @@ def main(argv: List[str]) -> int:
             _notify("Screen recording started", f"Headless {mode_lbl}({st['backend']}{aud_lbl}) — click ● REC Stop in top bar")
             return 0
         return _start_kooha([])
-    # Unknown flags passed directly through to Kooha fallback
-    return _start_kooha(argv[1:])
+    # Unknown subcommand
+    print(f"awnix-record: unknown command: {cmd}", file=sys.stderr)
+    print("Usage: awnix-record [start|stop|status|toggle|region] [--region] [--audio] [--waybar] [--self-test]", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

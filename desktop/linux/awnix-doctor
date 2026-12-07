@@ -81,7 +81,28 @@ def _run_cmd(argv: Sequence[str], timeout: float = 2.0) -> Tuple[int, str]:
         return 1, str(exc)
 
 
+def _ensure_wayland_hypr_env() -> None:
+    """Populate XDG_RUNTIME_DIR, WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE when invoked over SSH/awrise."""
+    rt_str = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ.setdefault("XDG_RUNTIME_DIR", rt_str)
+    rt_dir = Path(rt_str)
+    if not os.environ.get("WAYLAND_DISPLAY") and rt_dir.is_dir():
+        for cand in sorted(rt_dir.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            os.environ["WAYLAND_DISPLAY"] = cand.name
+            break
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt_dir / "hypr"
+        if hypr_dir.is_dir():
+            for cand in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                if cand.is_dir() and (cand / ".socket.sock").exists():
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+
+
 def check_hyprland_layers(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> Dict[str, Any]:
+    _ensure_wayland_hypr_env()
     if not shutil.which("hyprctl"):
         return {"id": "hyprland_layers", "title": "Hyprland Layers & Config", "status": "warn", "summary": "hyprctl not installed", "detail": "", "fixable": False}
     rc_e, errs = run_fn(["hyprctl", "configerrors"], timeout=1.5)
@@ -142,15 +163,41 @@ def check_hyprland_layers(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> 
     }
 
 
-def check_chatterbox_voice(http_fn: Callable[[str, float], Tuple[bool, str]] = _http_probe) -> Dict[str, Any]:
+def check_chatterbox_voice(
+    http_fn: Callable[[str, float], Tuple[bool, str]] = _http_probe,
+    run_fn: Optional[Callable[..., Tuple[int, str]]] = None,
+) -> Dict[str, Any]:
     ok, msg = http_fn("http://127.0.0.1:8768/health", 1.0)
+    if ok:
+        return {
+            "id": "chatterbox_voice",
+            "title": "Chatterbox Voice (:8768)",
+            "status": "pass",
+            "summary": msg,
+            "detail": "aitheros-addon-voice-cloner.service (chatterbox:aither)",
+            "fixable": False,
+            "fix_unit": "aitheros-addon-voice-cloner.service",
+        }
+    runner = run_fn or _run_cmd
+    if run_fn is not None or shutil.which("systemctl"):
+        rc, out = runner(["systemctl", "--user", "cat", "aitheros-addon-voice-cloner.service"], timeout=1.5)
+        low = out.lower()
+        if rc != 0 and ("no files found" in low or "not found" in low or "no such file" in low):
+            return {
+                "id": "chatterbox_voice",
+                "title": "Chatterbox Voice (:8768)",
+                "status": "warn",
+                "summary": "Chatterbox skipped (aitheros-addon-voice-cloner.service not installed on host)",
+                "detail": out[:180],
+                "fixable": False,
+            }
     return {
         "id": "chatterbox_voice",
         "title": "Chatterbox Voice (:8768)",
-        "status": "pass" if ok else "fail",
-        "summary": msg if ok else f"Chatterbox offline: {msg}",
+        "status": "fail",
+        "summary": f"Chatterbox offline: {msg}",
         "detail": "aitheros-addon-voice-cloner.service (chatterbox:aither)",
-        "fixable": not ok,
+        "fixable": True,
         "fix_unit": "aitheros-addon-voice-cloner.service",
     }
 
@@ -451,6 +498,7 @@ def ask_aither_fix(
 
 
 def _run_gui() -> int:
+    _ensure_wayland_hypr_env()
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -621,8 +669,16 @@ def self_test() -> int:
     )
     assert c_mesh["status"] == "pass"
 
-    c_cb = check_chatterbox_voice(http_fn=lambda _u, _t: (False, "connection refused"))
+    c_cb = check_chatterbox_voice(
+        http_fn=lambda _u, _t: (False, "connection refused"),
+        run_fn=lambda argv, timeout=1.5: (0, "[Unit]"),
+    )
     assert c_cb["status"] == "fail" and c_cb["fixable"] is True
+    c_cb_skip = check_chatterbox_voice(
+        http_fn=lambda _u, _t: (False, "connection refused"),
+        run_fn=lambda argv, timeout=1.5: (1, "No files found for aitheros-addon-voice-cloner.service."),
+    )
+    assert c_cb_skip["status"] == "warn" and c_cb_skip["fixable"] is False
 
     cmds: List[List[str]] = []
     with tempfile.TemporaryDirectory(prefix="awnix-doc-test-") as td:

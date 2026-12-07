@@ -537,6 +537,37 @@ def install_item(
     }
 
 
+def _webapp_slug(target: str) -> str:
+    """Normalize a web app URL or slug using awnix-appify's compute_slug algorithm."""
+    raw = (target or "").strip()
+    if re.match(r"^https?://", raw, re.IGNORECASE) or "/" in raw or "." in raw:
+        stripped = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE)
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", stripped).strip("-")[:40]
+        return slug or "webapp"
+    return raw
+
+
+def _is_item_present(
+    item: Dict[str, str],
+    installed_ids: set[str],
+    *,
+    home: Optional[Path] = None,
+) -> bool:
+    iid = item["id"].lower()
+    tgt = item["target"].lower()
+    if iid in installed_ids or tgt in installed_ids:
+        return True
+    if item["lane"] == "webapp":
+        slug = _webapp_slug(item["target"]).lower()
+        if slug in installed_ids:
+            return True
+    if item["lane"] in ("ghbin", "mise", "uv") and (
+        shutil.which(iid) or (local_bin_dir(home) / iid).is_file()
+    ):
+        return True
+    return False
+
+
 def remove_item(
     name: str,
     *,
@@ -573,7 +604,7 @@ def remove_item(
         cmds.append([adk_exe, "pack", "remove", target])
     elif resolved_lane == "webapp":
         appify_exe = str(local_bin_dir(home) / "awnix-appify") if (local_bin_dir(home) / "awnix-appify").is_file() else "awnix-appify"
-        cmds.append([appify_exe, "remove", target])
+        cmds.append([appify_exe, "remove", _webapp_slug(target)])
     elif resolved_lane == "quadlet":
         cfile = quadlet_dir(home) / f"{target.lower()}.container"
         svc_name = f"{target.lower()}.service"
@@ -737,13 +768,7 @@ def _run_gui() -> int:
         shell.append(log_lbl)
 
         def _is_present(item: Dict[str, str], installed_ids: set[str]) -> bool:
-            iid = item["id"].lower()
-            tgt = item["target"].lower()
-            if iid in installed_ids or tgt in installed_ids:
-                return True
-            if item["lane"] in ("ghbin", "mise", "uv") and (shutil.which(iid) or (local_bin_dir() / iid).is_file()):
-                return True
-            return False
+            return _is_item_present(item, installed_ids)
 
         def _run_action(fn: Callable[[], Dict[str, Any]], label: str) -> None:
             log_lbl.set_text(f"● Running: {label}…")
@@ -896,21 +921,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if cmd == "remove":
         if len(ns.args) < 2:
-            print("Usage: awnix-install remove <name>", file=sys.stderr)
+            print("Usage: awnix-install remove <name> [<name2> ...]", file=sys.stderr)
             return 2
-        res = remove_item(ns.args[1], lane=ns.lane, dry_run=ns.dry_run)
+        targets = ns.args[1:]
+        results = [remove_item(t, lane=ns.lane, dry_run=ns.dry_run) for t in targets]
+        if len(results) == 1:
+            res = results[0]
+            if ns.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(res.get("output") or res)
+            return 0 if res.get("ok") else 1
+        agg = {"ok": all(bool(r.get("ok")) for r in results), "results": results}
+        if ns.json:
+            print(json.dumps(agg, indent=2))
+        else:
+            for r in results:
+                print(r.get("output") or r)
+        return 0 if agg["ok"] else 1
+
+    targets = ns.args
+    results = [install_item(t, lane=ns.lane, dry_run=ns.dry_run) for t in targets]
+    if len(results) == 1:
+        res = results[0]
         if ns.json:
             print(json.dumps(res, indent=2))
         else:
-            print(res.get("output") or res)
+            print(res.get("output") or res.get("message") or res)
         return 0 if res.get("ok") else 1
-
-    res = install_item(cmd, lane=ns.lane, dry_run=ns.dry_run)
+    agg = {"ok": all(bool(r.get("ok")) for r in results), "results": results}
     if ns.json:
-        print(json.dumps(res, indent=2))
+        print(json.dumps(agg, indent=2))
     else:
-        print(res.get("output") or res.get("message") or res)
-    return 0 if res.get("ok") else 1
+        for r in results:
+            print(r.get("output") or r.get("message") or r)
+    return 0 if agg["ok"] else 1
 
 
 if __name__ == "__main__":

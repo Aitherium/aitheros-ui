@@ -272,6 +272,45 @@ def _extract_pw_volume(props: Dict[str, Any]) -> Tuple[int, bool]:
     return 100, mute
 
 
+def _extract_pw_default_names(items: List[Dict[str, Any]]) -> Tuple[str, str]:
+    """Extract default.audio.sink / default.audio.source from PipeWire:Interface:Metadata."""
+    sink_name = ""
+    source_name = ""
+    cfg_sink = ""
+    cfg_source = ""
+    for obj in items:
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Metadata":
+            continue
+        props = obj.get("props") or {}
+        if props and str(props.get("metadata.name") or "default") != "default":
+            continue
+        entries = obj.get("metadata") or []
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("key") or "")
+            val = entry.get("value")
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    val = {"name": val}
+            name = str(val.get("name") or "") if isinstance(val, dict) else ""
+            if not name:
+                continue
+            if key == "default.audio.sink":
+                sink_name = name
+            elif key == "default.audio.source":
+                source_name = name
+            elif key == "default.configured.audio.sink":
+                cfg_sink = name
+            elif key == "default.configured.audio.source":
+                cfg_source = name
+    return (sink_name or cfg_sink), (source_name or cfg_source)
+
+
 def parse_pw_dump(
     raw: str,
     default_sink_name: str = "",
@@ -287,6 +326,13 @@ def parse_pw_dump(
             items = []
     except Exception:
         items = []
+
+    if not default_sink_name or not default_source_name:
+        meta_sink, meta_source = _extract_pw_default_names(items)
+        if not default_sink_name:
+            default_sink_name = meta_sink
+        if not default_source_name:
+            default_source_name = meta_source
 
     for obj in items:
         if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
@@ -484,8 +530,21 @@ def read_top_bar_mode(desktop_cfg: Optional[Path] = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _wpctl_default_id(target: str) -> str:
+    """Resolve default sink/source numeric node id via `wpctl inspect` when pactl & metadata miss."""
+    if not shutil.which("wpctl"):
+        return ""
+    rc, out = _run_cmd(["wpctl", "inspect", target], timeout=1.0)
+    if rc == 0 and out:
+        m = re.search(r"^id\s+(\d+),", out, flags=re.MULTILINE)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def collect_live_telemetry() -> Dict[str, Any]:
     """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
+    _ensure_wayland_hypr_env()
     # Wi-Fi & Tailscale
     wifi_on = False
     wifi_nets: List[Dict[str, Any]] = []
@@ -548,6 +607,18 @@ def collect_live_telemetry() -> Dict[str, Any]:
             sinks = parsed_pw["sinks"]
             sources = parsed_pw["sources"]
             streams = parsed_pw["streams"]
+    if sinks and not any(s.get("is_default") for s in sinks):
+        def_sink_id = _wpctl_default_id("@DEFAULT_AUDIO_SINK@")
+        if def_sink_id:
+            for s in sinks:
+                if s.get("id") == def_sink_id:
+                    s["is_default"] = True
+    if sources and not any(s.get("is_default") for s in sources):
+        def_src_id = _wpctl_default_id("@DEFAULT_AUDIO_SOURCE@")
+        if def_src_id:
+            for s in sources:
+                if s.get("id") == def_src_id:
+                    s["is_default"] = True
     if not sinks and shutil.which("wpctl"):
         _, wst = _run_cmd(["wpctl", "status"], timeout=1.5)
         sinks, sources = parse_wpctl_status_devices(wst)

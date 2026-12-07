@@ -141,3 +141,28 @@ def test_quadlet_write_and_self_test_and_desktop():
     assert legacy_home not in src
     assert "Ae" + "ther" not in src
     assert "\r\n" not in src
+
+
+def test_multi_target_install_and_remove_cli(capsys):
+    mod = _load_install()
+    assert mod.main(["--dry-run", "--json", "btop", "lazygit", "lazydocker", "mise"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert [r["tool"] for r in payload["results"]] == ["btop", "lazygit", "lazydocker", "mise"]
+
+    assert mod.main(["--dry-run", "--json", "remove", "btop", "lazygit"]) == 0
+    rm_payload = json.loads(capsys.readouterr().out)
+    assert rm_payload["ok"] is True
+    assert [r["target"] for r in rm_payload["results"]] == ["btop", "lazygit"]
+
+
+def test_webapp_slug_matching_for_presence_and_remove():
+    mod = _load_install()
+    assert mod._webapp_slug("https://www.openaw.org/") == "www-openaw-org"
+    openaw_item = mod.CATALOG_BY_ID["openaw-web"]
+    assert mod._is_item_present(openaw_item, {"www-openaw-org"}) is True
+    assert mod._is_item_present(openaw_item, {"other-app"}) is False
+
+    rm = mod.remove_item("openaw-web", dry_run=True)
+    assert rm["ok"] is True
+    assert rm["commands"][0][-2:] == ["remove", "www-openaw-org"]

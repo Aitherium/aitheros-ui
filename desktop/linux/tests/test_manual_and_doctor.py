@@ -130,3 +130,40 @@ def test_manual_and_doctor_portability_and_brand():
         assert "\r\n" not in txt
     assert "Exec=awnix-manual" in MANUAL_DESKTOP.read_text(encoding="utf-8")
     assert "Exec=awnix-doctor --gui" in DOCTOR_DESKTOP.read_text(encoding="utf-8")
+
+
+def test_doctor_chatterbox_missing_unit_warns_not_fails():
+    mod = _load("awnix_doctor_cb_mod", DOCTOR_BIN)
+    res_skip = mod.check_chatterbox_voice(
+        http_fn=lambda _u, _t: (False, "connection refused"),
+        run_fn=lambda argv, timeout=1.5: (1, "No files found for aitheros-addon-voice-cloner.service."),
+    )
+    assert res_skip["status"] == "warn"
+    assert res_skip["fixable"] is False
+    assert "not installed" in res_skip["summary"]
+
+    res_fail = mod.check_chatterbox_voice(
+        http_fn=lambda _u, _t: (False, "connection refused"),
+        run_fn=lambda argv, timeout=1.5: (0, "[Unit]\nDescription=Voice Cloner"),
+    )
+    assert res_fail["status"] == "fail"
+    assert res_fail["fixable"] is True
+
+
+def test_doctor_ensure_wayland_hypr_env(monkeypatch):
+    mod = _load("awnix_doctor_env_mod", DOCTOR_BIN)
+    with tempfile.TemporaryDirectory(prefix="awnix-rt-") as td:
+        rt = Path(td)
+        (rt / "wayland-1").write_text("", encoding="utf-8")
+        (rt / "wayland-1.lock").write_text("", encoding="utf-8")
+        hdir = rt / "hypr" / "sig-abc123"
+        hdir.mkdir(parents=True)
+        (hdir / ".socket.sock").write_text("", encoding="utf-8")
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+
+        mod._ensure_wayland_hypr_env()
+        assert os.environ.get("WAYLAND_DISPLAY") == "wayland-1"
+        assert os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") == "sig-abc123"

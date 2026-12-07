@@ -189,3 +189,42 @@ def test_m1_all_files_portability_brand_and_lf_endings():
         assert "/home/wzns" not in txt, f"/home/wzns found in {p}"
         assert "/run/user/1000" not in txt, f"/run/user/1000 found in {p}"
         assert "Aether" not in txt, f"Misspelled Aether found in {p}"
+
+
+def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
+    from unittest import mock
+
+    ad = _load("aither_desktop_zen_stop_test", AITHER_DESKTOP_BIN)
+    with tempfile.TemporaryDirectory(prefix="awnix-zen-live-") as td:
+        home = Path(td)
+        cfg_path = home / ".config" / "awnix" / "desktop.json"
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps({"schema": 1, "layout_mode": "command", "top_bar_mode": "single"}), encoding="utf-8")
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res = ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
+
+        assert res["zen"] is True
+        stop_cmds = [c for c in calls if c[:3] == ["systemctl", "--user", "stop"]]
+        assert stop_cmds, f"Expected systemctl --user stop, got {calls}"
+        flat_stopped = [arg for cmd in stop_cmds for arg in cmd]
+        assert "awnix-mmo-hotbar.service" in flat_stopped
+        assert "awnix-right-handle.service" in flat_stopped
+        assert "awnix-taskbar-top.service" in flat_stopped
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+

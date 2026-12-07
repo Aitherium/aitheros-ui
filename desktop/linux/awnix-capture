@@ -304,13 +304,22 @@ def encode_png_rgba(width: int, height: int, rgba: bytes, out_path: Path) -> Pat
     return out_path
 
 
-def sample_png_pixel_hex(png_path: Path, px: int, py: int) -> str:
-    w, h, rgba = decode_png_rgba(png_path)
+def sample_rgba_hex(rgba: Any, w: int, h: int, px: int, py: int) -> str:
+    """O(1) hex pixel sampler from an already-decoded RGBA buffer."""
+    if w <= 0 or h <= 0 or not rgba:
+        return "#000000"
     cx = max(0, min(w - 1, int(px)))
     cy = max(0, min(h - 1, int(py)))
     off = (cy * w + cx) * 4
+    if off + 2 >= len(rgba):
+        return "#000000"
     r, g, b = rgba[off], rgba[off + 1], rgba[off + 2]
     return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def sample_png_pixel_hex(png_path: Path, px: int, py: int) -> str:
+    w, h, rgba = decode_png_rgba(png_path)
+    return sample_rgba_hex(rgba, w, h, px, py)
 
 
 def crop_png_rect(
@@ -726,9 +735,14 @@ def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = 
             ask_b.set_sensitive(False)
             backend_lbl.set_label("thinking...")
 
+            def _finish_vision_ui(res: Dict[str, Any]) -> bool:
+                _set_answer(res)
+                ask_b.set_sensitive(True)
+                return False
+
             def _worker() -> None:
                 res = ask_aither_vision(png_path, prompt=prompt_txt)
-                GLib.idle_add(lambda: (_set_answer(res), ask_b.set_sensitive(True)))
+                GLib.idle_add(_finish_vision_ui, res)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -1000,7 +1014,7 @@ def _run_bar_overlay() -> int:
             ly = hy + 76 if hy + 150 < h else hy - 76
             px_x = max(0, min(img_w - 1, int(hx / sx)))
             px_y = max(0, min(img_h - 1, int(hy / sy)))
-            hex_col = sample_png_pixel_hex(freeze_png, px_x, px_y)
+            hex_col = sample_rgba_hex(img_rgba, img_w, img_h, px_x, px_y)
 
             ctx.save()
             ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
@@ -1045,7 +1059,7 @@ def _run_bar_overlay() -> int:
             if state["tool"] == "color":
                 px_x = int(round(x * scale))
                 px_y = int(round(y * scale))
-                hx = sample_png_pixel_hex(freeze_png, px_x, px_y)
+                hx = sample_rgba_hex(img_rgba, img_w, img_h, px_x, px_y)
                 _wl_copy_text(hx)
                 _notify("Color Picked", hx)
                 win.close()

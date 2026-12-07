@@ -134,3 +134,33 @@ def test_screenshot_shim_and_record_audio_and_selftests():
         txt = p.read_text(encoding="utf-8")
         assert bad_home not in txt
         assert bad_brand not in txt
+
+
+def test_sample_rgba_hex_no_per_frame_png_decode_and_idle_add_returns_false():
+    cap = _load("awnix_capture_rgba_test", CAPTURE_BIN)
+    buf = bytes([0x10, 0x20, 0x30, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF])
+    assert cap.sample_rgba_hex(buf, 2, 1, 0, 0) == "#102030"
+    assert cap.sample_rgba_hex(buf, 2, 1, 1, 0) == "#AABBCC"
+    # Clamped out-of-bounds coordinates
+    assert cap.sample_rgba_hex(buf, 2, 1, 99, 99) == "#AABBCC"
+
+    src_txt = CAPTURE_BIN.read_text(encoding="utf-8")
+    # Ensure on_draw and on_drag_begin never call sample_png_pixel_hex on disk PNG
+    draw_section = src_txt.split("def on_draw(", 1)[1].split("def on_drag_update(", 1)[0]
+    assert "sample_png_pixel_hex" not in draw_section
+    assert "sample_rgba_hex(img_rgba" in draw_section
+    # Ensure zero truthy tuple lambdas inside GLib.idle_add
+    for line in src_txt.splitlines():
+        if "GLib.idle_add" in line:
+            assert "lambda:" not in line
+
+
+def test_awnix_record_help_and_unknown_flags():
+    for args in (["--help"], ["-h"], ["--audio", "--help"], ["start", "--help"]):
+        r = subprocess.run([sys.executable, str(RECORD_BIN), *args], capture_output=True, text=True, check=False)
+        assert r.returncode == 0
+        assert "awnix-record" in r.stdout
+
+    bad = subprocess.run([sys.executable, str(RECORD_BIN), "--definitely-unknown-flag"], capture_output=True, text=True, check=False)
+    assert bad.returncode == 2
+    assert "unknown option" in bad.stderr.lower()

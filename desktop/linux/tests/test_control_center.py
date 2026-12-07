@@ -236,3 +236,66 @@ def test_control_center_service_and_hygiene():
 def mod_self_test_passes(path: Path) -> bool:
     r = subprocess.run([sys.executable, str(path), "--self-test"], capture_output=True, text=True, check=False)
     return r.returncode == 0
+
+
+def test_pw_dump_extracts_metadata_defaults_without_pactl():
+    mod = _load_cc()
+    dump = json.dumps([
+        {
+            "id": 0,
+            "type": "PipeWire:Interface:Metadata",
+            "props": {"metadata.name": "default"},
+            "metadata": [
+                {"subject": 0, "key": "default.audio.sink", "type": "Spa:String:JSON", "value": {"name": "alsa_out_2"}},
+                {"subject": 0, "key": "default.audio.source", "type": "Spa:String:JSON", "value": "{\"name\": \"alsa_in_2\"}"},
+            ],
+        },
+        {
+            "id": 10,
+            "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_out_1", "node.description": "HDMI"}, "params": {}},
+        },
+        {
+            "id": 11,
+            "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_out_2", "node.description": "Speakers"}, "params": {}},
+        },
+        {
+            "id": 20,
+            "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Audio/Source", "node.name": "alsa_in_2", "node.description": "Mic"}, "params": {}},
+        },
+    ])
+    parsed = mod.parse_pw_dump(dump, default_sink_name="", default_source_name="")
+    assert [s["is_default"] for s in parsed["sinks"]] == [False, True]
+    assert parsed["sources"][0]["is_default"] is True
+
+
+def test_collect_live_telemetry_populates_hypr_env_before_hyprctl(monkeypatch):
+    mod = _load_cc()
+    with tempfile.TemporaryDirectory(prefix="awnix-cc-rt-") as td:
+        rt = Path(td)
+        hypr_inst = rt / "hypr" / "sig123"
+        hypr_inst.mkdir(parents=True)
+        (hypr_inst / ".socket.sock").write_text("", encoding="utf-8")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", td)
+        monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+        seen_sig = []
+
+        def fake_which(name: str):
+            return f"/usr/bin/{name}" if name == "hyprctl" else None
+
+        def fake_run_cmd(cmd, timeout=2.0):
+            if cmd[:2] == ["hyprctl", "monitors"]:
+                seen_sig.append(mod.os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""))
+                return 0, json.dumps([{"name": "eDP-1", "width": 2560, "height": 1600, "refreshRate": 165.0, "scale": 1.33, "focused": True}])
+            return 1, ""
+
+        with mock.patch.object(mod.shutil, "which", side_effect=fake_which), mock.patch.object(mod, "_run_cmd", side_effect=fake_run_cmd):
+            snap = mod.collect_live_telemetry()
+        assert seen_sig == ["sig123"]
+        assert len(snap["display"]["monitors"]) == 1
+        assert snap["display"]["monitors"][0]["name"] == "eDP-1"
+

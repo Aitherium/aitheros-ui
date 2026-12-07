@@ -44,14 +44,32 @@ def translate_args(argv: List[str]) -> List[str]:
     return argv
 
 
+def handle_ensure(
+    studio: Any,
+    *,
+    home: Optional[Path] = None,
+    reload_fn: Optional[Any] = None,
+) -> Tuple[int, str]:
+    raw_th = studio.read_desktop_theme_raw(home=home)
+    if studio.is_custom_or_preserved_theme(raw_th):
+        if reload_fn is not None:
+            reload_fn()
+        else:
+            studio._delegate_aither_desktop_reload()
+        label = raw_th if isinstance(raw_th, str) else str((raw_th or {}).get("preset") or "custom")
+        return 0, label
+    cur = studio.get_current_theme_id(home=home)
+    res = studio.apply_theme(cur, home=home, preview_only=False)
+    return 0, res["id"]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     studio = _load_studio()
     if raw and raw[0].lower() == "ensure":
-        cur = studio.get_current_theme_id()
-        res = studio.apply_theme(cur, preview_only=False)
-        print(res["id"])
-        return 0
+        rc, label = handle_ensure(studio)
+        print(label)
+        return rc
     translated = translate_args(raw)
     return int(studio.main(translated))
 

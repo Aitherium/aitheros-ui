@@ -1144,21 +1144,22 @@ def _live_reload(theme: Dict[str, Any], wallpaper_path: Path, rt_dir: Path) -> N
         threading.Thread(target=_swap_wp, daemon=True, name="awnix-swaybg-swap").start()
 
 
-def _async_post_desk_and_gsettings(theme: Dict[str, Any], home: Path) -> None:
+def _async_post_desk_and_gsettings(theme: Dict[str, Any], home: Path, *, preview_only: bool = False) -> None:
     def _worker() -> None:
-        # 1. Notify aither-desktop HTTP IPC (non-blocking)
-        try:
-            payload = json.dumps({"source": "awnix-theme-studio", "preset": theme["id"], **theme}).encode("utf-8")
-            req = urllib.request.Request(
-                "http://127.0.0.1:47936/theme",
-                data=payload,
-                method="POST",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=0.35):
+        # 1. Notify aither-desktop HTTP IPC (skip when preview_only so desktop.json is never mutated)
+        if not preview_only:
+            try:
+                payload = json.dumps({"source": "awnix-theme-studio", "preset": theme["id"], **theme}).encode("utf-8")
+                req = urllib.request.Request(
+                    "http://127.0.0.1:47936/theme",
+                    data=payload,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=0.35):
+                    pass
+            except Exception:
                 pass
-        except Exception:
-            pass
         # 2. gsettings color-scheme + GTK3/4 CSS
         if shutil.which("gsettings"):
             scheme = "prefer-light" if theme.get("is_light") else "prefer-dark"
@@ -1267,15 +1268,16 @@ def apply_theme(
     chrom_updated = _update_chromium_prefs(h / ".config" / "chromium" / "Default" / "Preferences", theme)
 
     # 8. ~/.aither/darkglass-theme.json & ~/.config/Desk/theme.json
-    aither_json = json.dumps(live_json, indent=2) + "\n"
-    atomic_write_text(h / ".aither" / "darkglass-theme.json", aither_json)
-    atomic_write_text(h / ".config" / "Desk" / "theme.json", aither_json)
+    if not preview_only:
+        aither_json = json.dumps(live_json, indent=2) + "\n"
+        atomic_write_text(h / ".aither" / "darkglass-theme.json", aither_json)
+        atomic_write_text(h / ".config" / "Desk" / "theme.json", aither_json)
 
     # 9. Live reload & background sync
     if live_reload:
         _live_reload(theme, live_wp, rt)
     if async_bg:
-        _async_post_desk_and_gsettings(theme, h)
+        _async_post_desk_and_gsettings(theme, h, preview_only=preview_only)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
@@ -1288,6 +1290,69 @@ def apply_theme(
         "elapsed_ms": elapsed_ms,
         "preview": preview_only,
     }
+
+
+def read_desktop_theme_raw(home: Optional[Path] = None) -> Any:
+    h = home or Path.home()
+    dcfg = h / ".config" / "awnix" / "desktop.json"
+    if dcfg.is_file():
+        try:
+            d = json.loads(dcfg.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d.get("theme")
+        except Exception:
+            pass
+    return None
+
+
+def is_custom_or_preserved_theme(raw_theme: Any, themes: Optional[List[Dict[str, Any]]] = None) -> bool:
+    """Return True for custom/host string themes like 'gargbot' not managed as a 12-theme ID."""
+    if isinstance(raw_theme, str):
+        s = raw_theme.strip()
+        return bool(s) and resolve_theme_id(s, themes) is None
+    if isinstance(raw_theme, dict):
+        preset = str(raw_theme.get("preset") or "").strip()
+        if preset and resolve_theme_id(preset, themes) is None:
+            return True
+    return False
+
+
+def _delegate_aither_desktop_reload() -> bool:
+    for cand in (
+        Path.home() / ".local" / "bin" / "aither-desktop",
+        SCRIPT_DIR / "aither-desktop",
+        shutil.which("aither-desktop"),
+    ):
+        if cand and Path(str(cand)).is_file():
+            r = subprocess.run([str(cand), "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            return r.returncode == 0
+    return False
+
+
+def restore_initial_theme(
+    initial_raw_theme: Any,
+    initial_id: str,
+    *,
+    home: Optional[Path] = None,
+    rt_dir: Optional[Path] = None,
+    tokens_path: Optional[Path] = None,
+    live_reload: bool = True,
+    async_bg: bool = True,
+) -> Dict[str, Any]:
+    """Restore initial theme on Esc cancel without clobbering custom/host themes like 'gargbot'."""
+    themes = load_themes(tokens_path)
+    if is_custom_or_preserved_theme(initial_raw_theme, themes):
+        reloaded = _delegate_aither_desktop_reload() if live_reload else False
+        return {"ok": True, "preserved": True, "theme": initial_raw_theme, "reloaded": reloaded}
+    return apply_theme(
+        initial_id,
+        home=home,
+        rt_dir=rt_dir,
+        tokens_path=tokens_path,
+        live_reload=live_reload,
+        async_bg=async_bg,
+        preview_only=False,
+    )
 
 
 def get_current_theme_id(home: Optional[Path] = None, tokens_path: Optional[Path] = None) -> str:
@@ -1381,6 +1446,7 @@ def run_studio_ui() -> int:
         LayerShell = None
 
     themes = load_themes()
+    initial_raw_theme = read_desktop_theme_raw()
     initial_id = get_current_theme_id()
     state: Dict[str, Any] = {
         "selected_idx": next((i for i, t in enumerate(themes) if t["id"] == initial_id), 0),
@@ -1525,7 +1591,7 @@ def run_studio_ui() -> int:
                 GLib.source_remove(state["preview_timer"])
                 state["preview_timer"] = 0
             if not state["committed"]:
-                apply_theme(initial_id, preview_only=False)
+                restore_initial_theme(initial_raw_theme, initial_id)
             a.quit()
 
         for idx, th in enumerate(themes):

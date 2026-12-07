@@ -795,6 +795,8 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             hb_pid = _proc_running(r"awnix-mmo-hotbar$")
         st["mmo_hotbar"] = bool(hb_pid)
     else:
+        if _unit_active("awnix-mmo-hotbar.service"):
+            subprocess.run(["systemctl", "--user", "stop", "awnix-mmo-hotbar.service"], stderr=subprocess.DEVNULL, check=False)
         if hb_pid:
             try:
                 os.kill(hb_pid, signal.SIGTERM)
@@ -826,6 +828,14 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if not rh_pid:
             _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
             rh_pid = _proc_running("awnix-shell-mode --right-handle")
+    else:
+        if _unit_active("awnix-right-handle.service"):
+            subprocess.run(["systemctl", "--user", "stop", "awnix-right-handle.service"], stderr=subprocess.DEVNULL, check=False)
+        if rh_pid:
+            try:
+                os.kill(rh_pid, signal.SIGTERM)
+            except Exception:
+                pass
     st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
     # 6. Keep Desk fairies pinned on top
@@ -1050,15 +1060,22 @@ def run_daemon() -> int:
 
             with lock:
                 if path == "/theme":
-                    _merge_theme_patch(state["config"], data)
-                    save_config(state["config"])
-                    from_studio = data.get("source") == "awnix-theme-studio"
-                    apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(not from_studio), reload_waybar=(not from_studio))
-                    watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
-                    if DARKGLASS_LIVE_JSON.is_file():
-                        watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
-                    state["last_theme_sync"] = time.time()
-                    self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
+                    is_preview = bool(data.get("preview"))
+                    if is_preview:
+                        tmp_cfg = copy.deepcopy(state["config"])
+                        _merge_theme_patch(tmp_cfg, data)
+                        apply_theme(resolve_theme_dict(tmp_cfg), sync_live_file=False, reload_waybar=True)
+                        self._send(200, json.dumps({"ok": True, "preview": True, "theme": tmp_cfg["theme"]}).encode())
+                    else:
+                        _merge_theme_patch(state["config"], data)
+                        save_config(state["config"])
+                        from_studio = data.get("source") == "awnix-theme-studio"
+                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(not from_studio), reload_waybar=(not from_studio))
+                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
+                        if DARKGLASS_LIVE_JSON.is_file():
+                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                        state["last_theme_sync"] = time.time()
+                        self._send(200, json.dumps({"ok": True, "theme": state["config"]["theme"]}).encode())
                 elif path == "/config":
                     topbar_changed = False
                     layout_changed = False
@@ -1215,7 +1232,16 @@ def apply_layout_command(
             subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if zen:
             if shutil.which("systemctl"):
-                subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(
+                    [
+                        "systemctl", "--user", "stop",
+                        "awnix-taskbar-top.service",
+                        "awnix-desktop-canvas.service",
+                        "awnix-mmo-hotbar.service",
+                        "awnix-right-handle.service",
+                    ],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             try:
                 out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
                 for ln in out_ps.splitlines():
