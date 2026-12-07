@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""awnix-window-fx — Click-through GTK4 LayerShell particle materialize/dematerialize daemon.
+
+Listens to Hyprland socket2 (`openwindow`, `closewindow`) while maintaining a live
+window bounding-box cache from `hyprctl clients -j`:
+- Materialize (`openwindow`): 32 cyan/ice-white micro-particles converge inward onto
+  the window border over 180ms with a crisp 1.5px cyan hairline flash.
+- Dematerialize (`closewindow`): 38 cyan/violet micro-particles burst along the closing
+  perimeter and disperse outward over 190ms.
+- 100% click-through via empty `cairo.Region()` input region on `Layer.OVERLAY`.
+- 0% idle CPU: frame timer runs ONLY while active bursts exist.
+
+Usage:
+  awnix-window-fx                     # Run click-through overlay daemon
+  awnix-window-fx --self-test         # Verify physics, cache, timer cleanup & GTK4LayerShell
+  awnix-window-fx --burst x,y,w,h,in  # Trigger a live particle burst (in|out)
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import random
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+CONTROL_SOCK = RUNTIME_DIR / "awnix-window-fx.sock"
+
+MATERIALIZE_DURATION_S = 0.180
+DEMATERIALIZE_DURATION_S = 0.190
+MATERIALIZE_COUNT = 32
+DEMATERIALIZE_COUNT = 38
+
+CYAN_RGB = (0.0, 0.898, 1.0)       # #00E5FF
+ICE_WHITE_RGB = (0.886, 0.973, 1.0) # #E2F8FF
+VIOLET_RGB = (0.506, 0.549, 0.973)  # #818CF8
+
+IGNORED_CLASSES = frozenset(
+    {
+        "awnix-window-fx",
+        "awnix-radial",
+        "awnix-desktop-scrubber",
+        "awnix-palette",
+        "awnix-stage",
+        "awnix-draw-type",
+        "xdg-desktop-portal-gtk",
+        "xdg-desktop-portal-hyprland",
+        "org.freedesktop.impl.portal.desktop.gtk",
+    }
+)
+IGNORED_TITLES = frozenset(
+    {
+        "Aither spirit",
+        "Aither swarm",
+        "Aither spirit trail",
+        "Aither pinned fairy",
+    }
+)
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
+        hypr_dir = RUNTIME_DIR / "hypr"
+        if hypr_dir.is_dir():
+            cands = sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    if "WAYLAND_DISPLAY" not in env:
+        for sock in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    return env
+
+
+def _normalize_addr(addr: str) -> str:
+    s = str(addr or "").strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    return s.lstrip("0") or "0"
+
+
+@dataclass(frozen=True)
+class WindowBox:
+    address: str
+    x: float
+    y: float
+    w: float
+    h: float
+    cls: str = ""
+    title: str = ""
+    workspace_id: int = 1
+
+
+class WindowGeometryCache:
+    """Live address -> WindowBox cache so `closewindow` knows the closing perimeter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._boxes: Dict[str, WindowBox] = {}
+
+    def sync_clients(self, clients: Sequence[Dict[str, Any]]) -> int:
+        fresh: Dict[str, WindowBox] = {}
+        for c in clients or []:
+            if not isinstance(c, dict):
+                continue
+            cls = str(c.get("class") or c.get("initialClass") or "")
+            title = str(c.get("title") or c.get("initialTitle") or "")
+            if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+                continue
+            at = c.get("at") or [0, 0]
+            size = c.get("size") or [0, 0]
+            if len(at) < 2 or len(size) < 2:
+                continue
+            w, h = float(size[0]), float(size[1])
+            if w < 16 or h < 16:
+                continue
+            addr = _normalize_addr(str(c.get("address") or ""))
+            ws = c.get("workspace") or {}
+            ws_id = int(ws.get("id", 1)) if isinstance(ws, dict) else 1
+            fresh[addr] = WindowBox(
+                address=addr,
+                x=float(at[0]),
+                y=float(at[1]),
+                w=w,
+                h=h,
+                cls=cls,
+                title=title,
+                workspace_id=ws_id,
+            )
+        with self._lock:
+            self._boxes = fresh
+            return len(self._boxes)
+
+    def upsert(self, box: WindowBox) -> None:
+        with self._lock:
+            self._boxes[_normalize_addr(box.address)] = box
+
+    def get(self, address: str) -> Optional[WindowBox]:
+        with self._lock:
+            return self._boxes.get(_normalize_addr(address))
+
+    def pop(self, address: str) -> Optional[WindowBox]:
+        with self._lock:
+            return self._boxes.pop(_normalize_addr(address), None)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._boxes)
+
+
+@dataclass(frozen=True)
+class Particle:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    radius: float
+    color_rgb: Tuple[float, float, float]
+    delay_s: float = 0.0
+    duration_s: float = MATERIALIZE_DURATION_S
+
+
+@dataclass
+class ParticleBurst:
+    kind: str  # "in" (materialize) | "out" (dematerialize)
+    x: float
+    y: float
+    w: float
+    h: float
+    start_t: float
+    duration_s: float
+    particles: List[Particle] = field(default_factory=list)
+
+    @property
+    def end_t(self) -> float:
+        return self.start_t + self.duration_s + 0.025
+
+
+def _perimeter_point_and_outward_normal(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    t: float,
+) -> Tuple[float, float, float, float]:
+    """Map normalized perimeter coordinate t in [0, 1) to (px, py, nx, ny)."""
+    perim = 2.0 * (w + h)
+    d = (t % 1.0) * perim
+    if d < w:
+        return x + d, y, 0.0, -1.0
+    d -= w
+    if d < h:
+        return x + w, y + d, 1.0, 0.0
+    d -= h
+    if d < w:
+        return x + w - d, y + h, 0.0, 1.0
+    d -= w
+    return x, y + h - d, -1.0, 0.0
+
+
+def create_materialize_burst(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    now_t: Optional[float] = None,
+    count: int = MATERIALIZE_COUNT,
+    seed: Optional[int] = None,
+) -> ParticleBurst:
+    """Spawn 32 cyan/ice-white micro-particles 24-48px outside border converging inward."""
+    rng = random.Random(seed)
+    t0 = time.monotonic() if now_t is None else float(now_t)
+    particles: List[Particle] = []
+    for i in range(max(1, count)):
+        frac = (i + rng.uniform(-0.3, 0.3)) / float(max(1, count))
+        bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+        dist = rng.uniform(24.0, 48.0)
+        tangent = rng.uniform(-10.0, 10.0)
+        sx = bx + nx * dist - ny * tangent
+        sy = by + ny * dist + nx * tangent
+        color = CYAN_RGB if (i % 3 != 0) else ICE_WHITE_RGB
+        particles.append(
+            Particle(
+                x0=sx,
+                y0=sy,
+                x1=bx,
+                y1=by,
+                radius=rng.uniform(1.6, 2.8),
+                color_rgb=color,
+                delay_s=rng.uniform(0.0, 0.022),
+                duration_s=MATERIALIZE_DURATION_S - rng.uniform(0.0, 0.022),
+            )
+        )
+    return ParticleBurst(
+        kind="in",
+        x=x,
+        y=y,
+        w=w,
+        h=h,
+        start_t=t0,
+        duration_s=MATERIALIZE_DURATION_S,
+        particles=particles,
+    )
+
+
+def create_dematerialize_burst(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    now_t: Optional[float] = None,
+    count: int = DEMATERIALIZE_COUNT,
+    seed: Optional[int] = None,
+) -> ParticleBurst:
+    """Spawn 38 cyan/violet micro-particles along perimeter dispersing outward."""
+    rng = random.Random(seed)
+    t0 = time.monotonic() if now_t is None else float(now_t)
+    particles: List[Particle] = []
+    for i in range(max(1, count)):
+        frac = (i + rng.uniform(-0.35, 0.35)) / float(max(1, count))
+        bx, by, nx, ny = _perimeter_point_and_outward_normal(x, y, w, h, frac)
+        dist = rng.uniform(28.0, 62.0)
+        tangent = rng.uniform(-14.0, 14.0)
+        ex = bx + nx * dist - ny * tangent
+        ey = by + ny * dist + nx * tangent
+        color = CYAN_RGB if (i % 2 == 0) else VIOLET_RGB
+        particles.append(
+            Particle(
+                x0=bx,
+                y0=by,
+                x1=ex,
+                y1=ey,
+                radius=rng.uniform(1.6, 2.9),
+                color_rgb=color,
+                delay_s=rng.uniform(0.0, 0.020),
+                duration_s=DEMATERIALIZE_DURATION_S - rng.uniform(0.0, 0.020),
+            )
+        )
+    return ParticleBurst(
+        kind="out",
+        x=x,
+        y=y,
+        w=w,
+        h=h,
+        start_t=t0,
+        duration_s=DEMATERIALIZE_DURATION_S,
+        particles=particles,
+    )
+
+
+def sample_particle(p: Particle, elapsed_s: float, kind: str) -> Optional[Tuple[float, float, float, float]]:
+    """Return (x, y, radius, alpha) at *elapsed_s*, or None if not visible."""
+    local = elapsed_s - p.delay_s
+    if local < 0.0 or local > p.duration_s:
+        return None
+    u = max(0.0, min(1.0, local / max(0.001, p.duration_s)))
+    if kind == "in":
+        # Fast snap inward (ease-out cubic), bright peak near arrival then fade
+        eased = 1.0 - (1.0 - u) ** 3
+        alpha = min(1.0, u * 3.5) * (1.0 - max(0.0, (u - 0.65) / 0.35))
+        radius = p.radius * (1.15 - 0.35 * u)
+    else:
+        # Fast burst outward (ease-out quad) + dissolve
+        eased = 1.0 - (1.0 - u) ** 2
+        alpha = (1.0 - u) ** 1.35
+        radius = p.radius * (1.0 - 0.45 * u)
+    px = p.x0 + (p.x1 - p.x0) * eased
+    py = p.y0 + (p.y1 - p.y0) * eased
+    return px, py, max(0.4, radius), max(0.0, min(1.0, alpha))
+
+
+def hairline_alpha(burst: ParticleBurst, elapsed_s: float) -> float:
+    """Thin 1.5px cyan flash hairline alpha that peaks early and fades smoothly."""
+    if elapsed_s < 0.0 or elapsed_s > burst.duration_s:
+        return 0.0
+    u = elapsed_s / max(0.001, burst.duration_s)
+    if burst.kind == "in":
+        return max(0.0, math.sin(min(1.0, u) * math.pi) * 0.85)
+    return max(0.0, (1.0 - u) ** 1.8 * 0.70)
+
+
+class BurstEngine:
+    """Tracks active particle bursts with explicit zero-idle-timer semantics."""
+
+    def __init__(self, on_timer_start: Optional[Callable[[], None]] = None) -> None:
+        self._lock = threading.Lock()
+        self.bursts: List[ParticleBurst] = []
+        self.timer_running: bool = False
+        self._on_timer_start = on_timer_start
+
+    def spawn_in(self, x: float, y: float, w: float, h: float, *, now_t: Optional[float] = None) -> ParticleBurst:
+        burst = create_materialize_burst(x, y, w, h, now_t=now_t)
+        return self._add(burst)
+
+    def spawn_out(self, x: float, y: float, w: float, h: float, *, now_t: Optional[float] = None) -> ParticleBurst:
+        burst = create_dematerialize_burst(x, y, w, h, now_t=now_t)
+        return self._add(burst)
+
+    def _add(self, burst: ParticleBurst) -> ParticleBurst:
+        should_start = False
+        with self._lock:
+            self.bursts.append(burst)
+            if not self.timer_running:
+                self.timer_running = True
+                should_start = True
+        if should_start and self._on_timer_start is not None:
+            self._on_timer_start()
+        return burst
+
+    def prune(self, now_t: Optional[float] = None) -> bool:
+        """Drop expired bursts. Returns True while bursts remain, False when idle."""
+        now = time.monotonic() if now_t is None else float(now_t)
+        with self._lock:
+            self.bursts = [b for b in self.bursts if now <= b.end_t]
+            if not self.bursts:
+                self.timer_running = False
+                return False
+            return True
+
+    def snapshot(self) -> List[ParticleBurst]:
+        with self._lock:
+            return list(self.bursts)
+
+
+def parse_socket2_line(line: str) -> Optional[Tuple[str, str]]:
+    if ">>" not in line:
+        return None
+    ev, data = line.split(">>", 1)
+    return ev.strip(), data.strip()
+
+
+def parse_burst_spec(spec: str) -> Tuple[float, float, float, float, str]:
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 5:
+        raise ValueError("expected x,y,w,h,in|out")
+    x, y, w, h = float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+    kind = parts[4].lower()
+    if kind not in ("in", "out"):
+        raise ValueError("kind must be 'in' or 'out'")
+    return x, y, w, h, kind
+
+
+def _hypr_clients() -> List[Dict[str, Any]]:
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _send_control_burst(spec: str) -> bool:
+    if not CONTROL_SOCK.exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(str(CONTROL_SOCK))
+            s.sendall((spec.strip() + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+
+
+def _preload_layer_shell() -> None:
+    for lib_name in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+        try:
+            ctypes.CDLL(lib_name, mode=ctypes.RTLD_GLOBAL)
+            return
+        except OSError:
+            continue
+
+
+def _run_daemon() -> int:
+    _preload_layer_shell()
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell
+
+    cache = WindowGeometryCache()
+    cache.sync_clients(_hypr_clients())
+
+    app = Gtk.Application(application_id="ai.aitheros.awnix.windowfx")
+    area_ref: List[Any] = []
+
+    def _schedule_timer() -> None:
+        GLib.idle_add(_start_tick)
+
+    engine = BurstEngine(on_timer_start=_schedule_timer)
+
+    def _tick() -> bool:
+        alive = engine.prune()
+        if area_ref:
+            area_ref[0].queue_draw()
+        return alive
+
+    def _start_tick() -> bool:
+        if area_ref:
+            area_ref[0].queue_draw()
+        GLib.timeout_add(16, _tick)
+        return False
+
+    def _draw(_area: Any, cr: Any, _w: int, _h: int) -> None:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        now = time.monotonic()
+        for burst in engine.snapshot():
+            elapsed = now - burst.start_t
+            if elapsed < 0.0:
+                continue
+            hl_a = hairline_alpha(burst, elapsed)
+            if hl_a > 0.01:
+                r, g, b = CYAN_RGB if burst.kind == "in" else VIOLET_RGB
+                cr.set_source_rgba(r, g, b, hl_a)
+                cr.set_line_width(1.5)
+                cr.rectangle(burst.x + 0.75, burst.y + 0.75, max(1.0, burst.w - 1.5), max(1.0, burst.h - 1.5))
+                cr.stroke()
+
+            for p in burst.particles:
+                sampled = sample_particle(p, elapsed, burst.kind)
+                if sampled is None:
+                    continue
+                px, py, rad, alpha = sampled
+                if alpha <= 0.01:
+                    continue
+                r, g, b = p.color_rgb
+                cr.set_source_rgba(r, g, b, alpha)
+                cr.arc(px, py, rad, 0.0, math.tau)
+                cr.fill()
+
+    def _apply_click_through(win: Any) -> None:
+        try:
+            native = win.get_native()
+            surface = native.get_surface() if native else None
+            if surface is not None:
+                surface.set_input_region(cairo.Region())
+        except Exception:
+            pass
+
+    def _on_activate(application: Any) -> None:
+        win = Gtk.ApplicationWindow(application=application)
+        win.set_decorated(False)
+        win.set_can_focus(False)
+        win.set_focusable(False)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window, window.background { background: transparent; background-color: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_namespace(win, "awnix-window-fx")
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, True)
+
+        area = Gtk.DrawingArea()
+        area.set_can_target(False)
+        area.set_can_focus(False)
+        area.set_draw_func(_draw)
+        win.set_child(area)
+        area_ref.append(area)
+
+        win.connect("realize", lambda w: _apply_click_through(w))
+        win.connect("map", lambda w: _apply_click_through(w))
+        area.connect("resize", lambda _a, _w, _h: _apply_click_through(win))
+        win.present()
+        GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
+
+    def _handle_open(addr: str, cls: str, title: str) -> None:
+        if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+            return
+        # Brief delay so Hyprland assigns final tiled geometry before sampling
+        time.sleep(0.025)
+        cache.sync_clients(_hypr_clients())
+        box = cache.get(addr)
+        if box is not None:
+            engine.spawn_in(box.x, box.y, box.w, box.h)
+
+    def _socket2_loop() -> None:
+        while True:
+            env = _hypr_env()
+            sig = env.get("HYPRLAND_INSTANCE_SIGNATURE")
+            sock_path = RUNTIME_DIR / "hypr" / sig / ".socket2.sock" if sig else None
+            if not sock_path or not sock_path.exists():
+                time.sleep(1.0)
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    buf = ""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            parsed = parse_socket2_line(line)
+                            if not parsed:
+                                continue
+                            ev, data = parsed
+                            if ev == "openwindow":
+                                parts = data.split(",", 3)
+                                addr = parts[0] if len(parts) > 0 else ""
+                                cls = parts[2] if len(parts) > 2 else ""
+                                title = parts[3] if len(parts) > 3 else ""
+                                threading.Thread(
+                                    target=_handle_open,
+                                    args=(addr, cls, title),
+                                    daemon=True,
+                                ).start()
+                            elif ev == "closewindow":
+                                box = cache.pop(data)
+                                if box is not None:
+                                    engine.spawn_out(box.x, box.y, box.w, box.h)
+                            elif ev in ("movewindowv2", "changefloatingmode", "fullscreen"):
+                                cache.sync_clients(_hypr_clients())
+            except OSError:
+                time.sleep(1.0)
+
+    def _control_loop() -> None:
+        try:
+            CONTROL_SOCK.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(CONTROL_SOCK))
+                srv.listen(8)
+                while True:
+                    conn, _ = srv.accept()
+                    with conn:
+                        raw = conn.recv(256).decode("utf-8", errors="replace").strip()
+                        if not raw:
+                            continue
+                        try:
+                            x, y, w, h, kind = parse_burst_spec(raw)
+                            if kind == "in":
+                                engine.spawn_in(x, y, w, h)
+                            else:
+                                engine.spawn_out(x, y, w, h)
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+
+    threading.Thread(target=_socket2_loop, daemon=True).start()
+    threading.Thread(target=_control_loop, daemon=True).start()
+    app.connect("activate", _on_activate)
+    return int(app.run([]))
+
+
+def run_self_test() -> int:
+    """Headless verification of particle physics, cache, zero-idle-timer & GTK4LayerShell."""
+    cache = WindowGeometryCache()
+    cache.sync_clients(
+        [
+            {"address": "0xabc123", "at": [100, 80], "size": [800, 600], "class": "foot", "title": "Term", "workspace": {"id": 1}},
+            {"address": "0xdead", "at": [0, 0], "size": [1920, 1080], "class": "awnix-window-fx", "title": ""},
+        ]
+    )
+    assert len(cache) == 1
+    box = cache.pop("abc123")
+    assert box is not None and box.w == 800 and box.h == 600
+    assert len(cache) == 0
+
+    starts = []
+    eng = BurstEngine(on_timer_start=lambda: starts.append(1))
+    b_in = eng.spawn_in(100, 80, 800, 600, now_t=10.0)
+    b_out = eng.spawn_out(100, 80, 800, 600, now_t=10.0)
+    assert len(b_in.particles) == MATERIALIZE_COUNT
+    assert len(b_out.particles) == DEMATERIALIZE_COUNT
+    assert eng.timer_running is True and len(starts) == 1
+    assert eng.prune(10.05) is True
+    assert eng.prune(10.50) is False
+    assert eng.timer_running is False
+
+    gtk_note = "headless-core-only"
+    try:
+        _preload_layer_shell()
+        import cairo  # noqa: F401
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell  # noqa: F401
+
+        gtk_note = "Gtk4LayerShell + Cairo verified"
+    except Exception:
+        pass
+
+    print(
+        f"awnix-window-fx --self-test: PASS "
+        f"(materialize={MATERIALIZE_COUNT}p/{int(MATERIALIZE_DURATION_S*1000)}ms, "
+        f"dematerialize={DEMATERIALIZE_COUNT}p/{int(DEMATERIALIZE_DURATION_S*1000)}ms, "
+        f"zero-idle-timer verified, {gtk_note})"
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-window-fx")
+    parser.add_argument("--self-test", action="store_true", help="Run headless physics + LayerShell self-test")
+    parser.add_argument("--burst", help="Trigger a live burst on running daemon: x,y,w,h,in|out")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.burst:
+        parse_burst_spec(args.burst)  # validate syntax first
+        if _send_control_burst(args.burst):
+            print(f"awnix-window-fx: burst dispatched ({args.burst})")
+            return 0
+        print("awnix-window-fx: daemon socket not active", file=sys.stderr)
+        return 1
+    return _run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

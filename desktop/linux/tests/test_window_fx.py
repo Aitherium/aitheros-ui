@@ -1,0 +1,124 @@
+"""Unit tests for desktop/linux/awnix-window-fx particle physics, cache, and zero-idle timer."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import math
+from pathlib import Path
+import sys
+
+import pytest
+
+LINUX_DIR = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = LINUX_DIR / "awnix-window-fx"
+CONF_PATH = LINUX_DIR / "awnix-user.conf"
+SERVICE_PATH = LINUX_DIR / "awnix-window-fx.service"
+
+
+def _load_window_fx():
+    loader = importlib.machinery.SourceFileLoader("awnix_window_fx", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_loader("awnix_window_fx", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["awnix_window_fx"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+fx = _load_window_fx()
+
+
+def _dist_to_rect(px: float, py: float, x: float, y: float, w: float, h: float) -> float:
+    dx = max(x - px, 0.0, px - (x + w))
+    dy = max(y - py, 0.0, py - (y + h))
+    return math.hypot(dx, dy)
+
+
+def test_materialize_particles_start_outside_and_converge_to_perimeter():
+    x, y, w, h = 200.0, 120.0, 900.0, 600.0
+    burst = fx.create_materialize_burst(x, y, w, h, now_t=0.0, seed=42)
+    assert burst.kind == "in"
+    assert len(burst.particles) == 32
+    assert burst.duration_s == pytest.approx(0.180)
+
+    for p in burst.particles:
+        d0 = _dist_to_rect(p.x0, p.y0, x, y, w, h)
+        d1 = _dist_to_rect(p.x1, p.y1, x, y, w, h)
+        assert d0 >= 23.0, f"expected spawn 24-48px outside border, got {d0}"
+        assert d1 <= 1e-6, f"expected convergence onto border, got {d1}"
+        mid = fx.sample_particle(p, p.delay_s + p.duration_s * 0.5, "in")
+        assert mid is not None
+        assert _dist_to_rect(mid[0], mid[1], x, y, w, h) < d0
+
+
+def test_dematerialize_particles_start_on_perimeter_and_disperse_outward():
+    x, y, w, h = 150.0, 100.0, 800.0, 500.0
+    burst = fx.create_dematerialize_burst(x, y, w, h, now_t=0.0, seed=7)
+    assert burst.kind == "out"
+    assert len(burst.particles) == 38
+    assert burst.duration_s == pytest.approx(0.190)
+
+    for p in burst.particles:
+        d0 = _dist_to_rect(p.x0, p.y0, x, y, w, h)
+        d1 = _dist_to_rect(p.x1, p.y1, x, y, w, h)
+        assert d0 <= 1e-6
+        assert d1 >= 27.0
+        early = fx.sample_particle(p, p.delay_s + p.duration_s * 0.1, "out")
+        late = fx.sample_particle(p, p.delay_s + p.duration_s * 0.9, "out")
+        assert early is not None and late is not None
+        assert late[3] < early[3]  # dissolves smoothly
+
+
+def test_geometry_cache_normalizes_addresses_and_ignores_overlays():
+    cache = fx.WindowGeometryCache()
+    count = cache.sync_clients(
+        [
+            {"address": "0x00ff10", "at": [40, 60], "size": [1000, 700], "class": "chromium-browser", "title": "Docs"},
+            {"address": "0x00ff20", "at": [0, 0], "size": [1920, 1080], "class": "awnix-window-fx", "title": ""},
+            {"address": "0x00ff30", "at": [10, 10], "size": [100, 100], "class": "Desk", "title": "Aither spirit"},
+        ]
+    )
+    assert count == 1
+    box = cache.pop("ff10")
+    assert box is not None
+    assert (box.x, box.y, box.w, box.h) == (40.0, 60.0, 1000.0, 700.0)
+    assert cache.get("0x00ff10") is None
+
+
+def test_burst_engine_zero_idle_timer_cleanup():
+    starts = []
+    engine = fx.BurstEngine(on_timer_start=lambda: starts.append(1))
+    assert engine.timer_running is False
+
+    engine.spawn_in(100, 100, 500, 400, now_t=1.0)
+    engine.spawn_out(100, 100, 500, 400, now_t=1.02)
+    assert engine.timer_running is True
+    assert len(starts) == 1  # single timer shared across bursts
+
+    assert engine.prune(1.10) is True
+    assert engine.timer_running is True
+
+    assert engine.prune(1.50) is False
+    assert engine.timer_running is False
+    assert engine.snapshot() == []
+
+    # Subsequent burst restarts timer cleanly
+    engine.spawn_in(10, 10, 200, 200, now_t=5.0)
+    assert engine.timer_running is True
+    assert len(starts) == 2
+
+
+def test_self_test_and_config_portability(capsys: pytest.CaptureFixture[str]):
+    assert fx.run_self_test() == 0
+    out = capsys.readouterr().out
+    assert "awnix-window-fx --self-test: PASS" in out
+
+    conf = CONF_PATH.read_text(encoding="utf-8")
+    assert "bezier = materialize, 0.16, 1.0, 0.3, 1.0" in conf
+    assert "bezier = dematerialize, 0.4, 0.0, 1.0, 1.0" in conf
+    assert "animation = windowsIn, 1, 1.8, materialize, popin 94%" in conf
+    assert "animation = windowsOut, 1, 1.5, dematerialize, popin 94%" in conf
+
+    svc = SERVICE_PATH.read_text(encoding="utf-8")
+    assert "/home/wzns" not in svc
+    assert "ExecStart=%h/.local/bin/awnix-window-fx" in svc
