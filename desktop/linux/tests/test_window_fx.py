@@ -151,3 +151,14 @@ def test_special_workspace_movewindowv2_triggers_dematerialize_and_materialize()
     res_in = fx.handle_movewindowv2(cache, engine, "aa11", "1", now_t=2.0)
     assert res_in == "in"
     assert any(b.kind == "in" for b in engine.snapshot())
+
+
+def test_left_rail_uses_materialize_not_slide_right():
+    shell_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "RevealerTransitionType.SLIDE_RIGHT" not in shell_src
+    assert "RevealerTransitionType.NONE" in shell_src
+    assert "rail-materialize" in shell_src
+    assert "rail-dematerialize" in shell_src
+    assert "_left_rail_fx_rect" in shell_src
+    conf_src = CONF_PATH.read_text(encoding="utf-8")
+    assert "layerrule = noanim, awnix-shell-left" in conf_src

@@ -244,6 +244,14 @@ window, .background {
     border-right: 1px solid #1E2433;
     padding: 9px 8px 9px 9px;
 }
+.rail-materialize {
+    opacity: 1.0;
+    transition: opacity 110ms cubic-bezier(0.16, 1.0, 0.3, 1.0);
+}
+.rail-dematerialize {
+    opacity: 0.0;
+    transition: opacity 90ms ease-in;
+}
 .rail-right {
     background-color: #07080B;
     border-left: 1px solid #1E2433;
@@ -1280,24 +1288,37 @@ def _run_left_rail() -> int:
         grip.set_size_request(6, -1)
         grip.set_cursor(Gdk.Cursor.new_from_name("ew-resize", None))
 
-        # Smooth GPU-composited slide via Gtk.Revealer (ZERO negative-margin configure storms,
-        # ZERO Hyprland surface stretching/smearing — fixed child width glides cleanly!).
+        # Instant full-width materialize/dematerialize container (ZERO SLIDE_RIGHT,
+        # ZERO width-stretching — snaps to full width and cross-fades opacity with particle FX!).
         rev = Gtk.Revealer()
-        rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_RIGHT)
-        rev.set_transition_duration(150)
+        rev.set_transition_type(Gtk.RevealerTransitionType.NONE)
+        rev.set_transition_duration(0)
         rev.set_reveal_child(True)
         rev.set_vexpand(True)
         rev.set_hexpand(False)
         rev_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        rev_box.add_css_class("rail-materialize")
         rev.set_child(rev_box)
 
         st["anim_id"] = 0
         strip.set_visible(False)
 
+        def _left_rail_fx_rect(width_px: int) -> Tuple[int, int, int, int]:
+            try:
+                mon_name, mx, my, _mw, mh = _get_monitor_rect()
+                top_y = _get_top_reserved(mon_name)
+                bot_r = BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0
+                rail_h = max(320, int(mh) - int(top_y) - int(bot_r))
+                return int(mx), int(my) + int(top_y), int(width_px), rail_h
+            except Exception:
+                return 0, 56, int(width_px), 900
+
         def _finish_collapse() -> bool:
             st["anim_id"] = 0
             if not st["expanded"]:
                 rev.set_visible(False)
+                rev_box.remove_css_class("rail-materialize")
+                rev_box.add_css_class("rail-dematerialize")
                 strip.set_visible(True)
                 win.set_size_request(EDGE_STRIP_W, -1)
                 win.set_default_size(EDGE_STRIP_W, 900)
@@ -1331,23 +1352,38 @@ def _run_left_rail() -> int:
                 root.set_size_request(max(174, w - 6), -1)
                 win.set_size_request(w, -1)
                 win.set_default_size(w, 900)
+                rev.set_reveal_child(True)
                 if was_collapsed:
-                    rev.set_reveal_child(False)
+                    rev_box.remove_css_class("rail-materialize")
+                    rev_box.add_css_class("rail-dematerialize")
                     rev.set_visible(True)
-                    GLib.idle_add(lambda: (rev.set_reveal_child(True), False)[1])
+                    fx_x, fx_y, fx_w, fx_h = _left_rail_fx_rect(w)
+                    _fire_window_fx(fx_x, fx_y, fx_w, fx_h, "in")
+
+                    def _fade_in() -> bool:
+                        if st["expanded"]:
+                            rev_box.remove_css_class("rail-dematerialize")
+                            rev_box.add_css_class("rail-materialize")
+                        return False
+
+                    GLib.idle_add(_fade_in)
                 else:
                     rev.set_visible(True)
-                    rev.set_reveal_child(True)
+                    rev_box.remove_css_class("rail-dematerialize")
+                    rev_box.add_css_class("rail-materialize")
             else:
-                # Immediately drop keyboard focus & glide shut cleanly via Gtk.Revealer (no stretch!)
+                # Drop keyboard focus, fire dematerialize particles, fade opacity at full width, then collapse to 8px strip
                 if ls is not None and ls.is_supported():
                     ls.set_margin(win, ls.Edge.LEFT, 0)
                     ls.set_layer(win, ls.Layer.OVERLAY)
                     ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
                     ls.set_exclusive_zone(win, EDGE_STRIP_W)
                 if rev.get_visible():
-                    rev.set_reveal_child(False)
-                    st["anim_id"] = GLib.timeout_add(165, _finish_collapse)
+                    fx_x, fx_y, fx_w, fx_h = _left_rail_fx_rect(w)
+                    _fire_window_fx(fx_x, fx_y, fx_w, fx_h, "out")
+                    rev_box.remove_css_class("rail-materialize")
+                    rev_box.add_css_class("rail-dematerialize")
+                    st["anim_id"] = GLib.timeout_add(95, _finish_collapse)
                 else:
                     _finish_collapse()
             if st["pinned"]:
