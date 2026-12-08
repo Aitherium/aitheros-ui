@@ -2611,6 +2611,236 @@ def _humanize_card_fast(c: Dict[str, Any]) -> str:
 _DECISIONS_LAST_GOOD: List[Dict[str, Any]] = []
 
 
+def _mc_cloud_json(api_path: str, timeout: float = 8.0) -> Dict[str, Any]:
+    """Authenticated fail-soft GET against app.aitherium.com using ~/.aither/auth.json."""
+    ctok = _read_cloud_auth_token()
+    url = api_path if api_path.startswith("http") else f"https://app.aitherium.com{api_path}"
+    hdrs = {"Accept": "application/json", "User-Agent": "awdk/1.0"}
+    if ctok:
+        hdrs["Authorization"] = f"Bearer {ctok}"
+    try:
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return {"ok": True, "status": r.status, "data": json.loads(r.read().decode("utf-8", "ignore"))}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _mc_local_json(url: str, timeout: float = 2.0) -> Dict[str, Any]:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return {"ok": True, "status": r.status, "data": json.loads(r.read().decode("utf-8", "ignore"))}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _native_ops_state() -> Dict[str, Any]:
+    decisions = _fetch_all_open_decisions()
+    aitherone = _mc_local_json("http://127.0.0.1:8224/api/publish/social", timeout=2.5)
+    awsh_agent = _mc_local_json("http://127.0.0.1:10001/health", timeout=2.0)
+    strata = _mc_local_json("http://127.0.0.1:9445/health", timeout=2.0)
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "open_decisions": len(decisions),
+        "decisions": decisions[:12],
+        "daemons": {
+            "mission_control_9446": True,
+            "aitherone_8224": bool(aitherone.get("ok")),
+            "strata_9445": bool(strata.get("ok")),
+            "awsh_agent_10001": bool(awsh_agent.get("ok")),
+        },
+        "scheduled_social_items": len(((aitherone.get("data") or {}).get("items") or [])) if aitherone.get("ok") and isinstance(aitherone.get("data"), dict) else None,
+        "cloud_auth_present": bool(_read_cloud_auth_token()),
+    }
+
+
+def _native_swarm_state() -> Dict[str, Any]:
+    cloud_swarms = _mc_cloud_json("/api/swarm/list", timeout=6.0)
+    local_sessions = _mc_local_json("http://127.0.0.1:8362/sessions", timeout=2.0)
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "cloud_swarms": cloud_swarms,
+        "local_awsh": local_sessions,
+        "cloud_auth_present": bool(_read_cloud_auth_token()),
+    }
+
+
+def _native_fusion_state() -> Dict[str, Any]:
+    local_router = _mc_local_json("http://127.0.0.1:8150/v1/models", timeout=2.0)
+    local_policy = _mc_local_json("http://127.0.0.1:8150/api/router/policy", timeout=2.0)
+    cloud_policy = _mc_cloud_json("/api/router/policy", timeout=6.0)
+    local_llm = _mc_local_json(f"http://127.0.0.1:{LLM_PORT}/v1/models", timeout=2.0)
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "local_llm_port": LLM_PORT,
+        "local_llm": local_llm,
+        "local_router": local_router,
+        "local_policy": local_policy,
+        "cloud_policy": cloud_policy,
+    }
+
+
+def _native_studio_state() -> Dict[str, Any]:
+    draw_status = _kids_draw_status()
+    gallery = _kids_draw_gallery()[:12]
+    iris = _mc_local_json("http://127.0.0.1:8786/health", timeout=1.5)
+    comfy = _mc_local_json("http://127.0.0.1:8188/system_stats", timeout=1.5)
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "draw_status": draw_status,
+        "gallery_count": len(gallery),
+        "gallery": gallery,
+        "iris_local_8786": bool(iris.get("ok")),
+        "comfyui_local_8188": bool(comfy.get("ok")),
+        "web_studio_url": "https://app.aitherium.com/studio?mode=media",
+    }
+
+
+def _render_native_obsidian_hub(mode: str) -> str:
+    cfg_map = {
+        "ops": ("Ops Board", "Live fleet health, local sovereign daemons, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status and top open decisions"),
+        "swarm": ("Swarm Board", "Active AitherOS swarms, local awsh harness sessions & live orchestration", "/api/swarm/state", "atlas", "Summarize active swarms and local awsh sessions"),
+        "fusion": ("Fusion Center", "Local MicroScheduler, AitherZeal/DGX Spark routing policy & zero-cost tier telemetry", "/api/fusion/state", "aither", "Check active local models, Fusion policy, and GPU routing"),
+        "studio": ("Iris & Media Studio", "Local draw studio, ComfyUI / embedded Iris :8786 health & creative gallery", "/api/studio/state", "iris", "Check local image generation readiness and gallery"),
+    }
+    title, subtitle, api_url, default_agent, default_prompt = cfg_map.get(mode, cfg_map["ops"])
+    nav = [
+        ("/", "Mission Control"),
+        ("/ops", "Ops"),
+        ("/swarm", "Swarm"),
+        ("/fusion", "Fusion"),
+        ("/brain", "Brain"),
+        ("/decisions", "Decisions"),
+        ("/studio", "Studio"),
+        ("/draw", "Draw"),
+        ("http://127.0.0.1:8224/#publish", "AitherOne"),
+    ]
+    nav_html = "".join(
+        f'<a class="nav-pill{" active" if href == "/" + mode else ""}" href="{href}">{label}</a>'
+        for href, label in nav
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{title} · AitherOS Native</title>
+<style>
+  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#F3F4F6; --dim:#8B92A5; --cyan:#00E5FF; --gold:#F59E0B; --ok:#34D399; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; }}
+  .topbar {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
+  .brand {{ font:600 11px/1 "JetBrains Mono",ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--cyan); margin-right:8px; }}
+  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 10px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
+  .nav-pill:hover {{ color:var(--ink); border-color:var(--line); }}
+  .nav-pill.active {{ color:var(--ink); background:rgba(0,229,255,.1); border-color:rgba(0,229,255,.35); }}
+  .wrap {{ max-width:1180px; margin:0 auto; padding:18px 16px 40px; }}
+  .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:16px; }}
+  h1 {{ margin:0; font-size:20px; font-weight:600; }}
+  .sub {{ color:var(--dim); font-size:12px; margin-top:4px; }}
+  .btn {{ background:#111520; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 12px; cursor:pointer; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+  .btn:hover {{ border-color:rgba(0,229,255,.45); }}
+  .btn.primary {{ background:rgba(0,229,255,.12); border-color:rgba(0,229,255,.4); color:var(--cyan); }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin-bottom:16px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }}
+  .k {{ font:500 10px/1 "JetBrains Mono",monospace; letter-spacing:.12em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
+  .v {{ font-size:18px; font-weight:600; }}
+  .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }}
+  pre {{ margin:0; background:#050608; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; max-height:420px; font:12px/1.45 "JetBrains Mono",ui-monospace,monospace; color:#CBD5E1; }}
+  .askbar {{ display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }}
+  .askbar input {{ flex:1; min-width:220px; background:#050608; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:13px/1.3 Inter,sans-serif; }}
+  .reply {{ margin-top:10px; white-space:pre-wrap; font-size:12.5px; color:#E2E8F0; background:#090C12; border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:none; }}
+</style>
+</head>
+<body data-awnix-native-hub="{mode}">
+  <div class="topbar">
+    <span class="brand">AITHEROS · NATIVE</span>
+    {nav_html}
+  </div>
+  <div class="wrap">
+    <div class="hdr">
+      <div><h1>{title}</h1><div class="sub">{subtitle}</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn primary" onclick="refreshState()">Refresh</button>
+        <a class="btn" href="https://app.aitherium.com/{'settings/fusion' if mode=='fusion' else 'studio?mode=media' if mode=='studio' else 'swarm' if mode=='swarm' else 'workspace/ops'}" target="_blank" rel="noreferrer">Open Cloud Surface ↗</a>
+      </div>
+    </div>
+    <div id="cards" class="grid"></div>
+    <div class="card">
+      <div class="k">Live State ({api_url})</div>
+      <pre id="raw">Loading…</pre>
+    </div>
+    <div class="card" style="margin-top:14px;">
+      <div class="k">Direct Local Agent Spine (:10001/chat · {default_agent})</div>
+      <div class="askbar">
+        <input id="prompt" value="{default_prompt}" />
+        <button class="btn primary" onclick="askLocal()">Ask {default_agent.title()}</button>
+      </div>
+      <div id="reply" class="reply"></div>
+    </div>
+  </div>
+<script>
+const API_URL = {json.dumps(api_url)};
+const MODE = {json.dumps(mode)};
+async function refreshState() {{
+  try {{
+    const r = await fetch(API_URL, {{ cache: 'no-store' }});
+    const d = await r.json();
+    document.getElementById('raw').textContent = JSON.stringify(d, null, 2);
+    const cards = [];
+    if (d.host) cards.push(['Host', d.host, 'ok']);
+    if (MODE === 'ops' && d.daemons) {{
+      for (const [k, v] of Object.entries(d.daemons)) cards.push([k, v ? 'LIVE' : 'OFFLINE', v ? 'ok' : 'warn']);
+      cards.push(['Open Decisions', String(d.open_decisions ?? 0), d.open_decisions ? 'warn' : 'ok']);
+      if (d.scheduled_social_items !== null && d.scheduled_social_items !== undefined) cards.push(['Scheduled Social', String(d.scheduled_social_items), 'ok']);
+    }} else if (MODE === 'swarm') {{
+      cards.push(['Cloud Swarm API', d.cloud_swarms?.ok ? 'CONNECTED' : 'LOCAL-ONLY', d.cloud_swarms?.ok ? 'ok' : 'warn']);
+      cards.push(['Local awsh (:8362)', d.local_awsh?.ok ? 'LIVE' : 'OFFLINE', d.local_awsh?.ok ? 'ok' : 'warn']);
+    }} else if (MODE === 'fusion') {{
+      cards.push(['Local LLM (:' + d.local_llm_port + ')', d.local_llm?.ok ? 'LIVE' : 'IDLE', d.local_llm?.ok ? 'ok' : 'warn']);
+      cards.push(['MicroScheduler (:8150)', d.local_router?.ok ? 'LIVE' : 'CLOUD-ROUTED', d.local_router?.ok ? 'ok' : 'warn']);
+      cards.push(['Cloud Router Policy', d.cloud_policy?.ok ? 'SYNCED' : 'OFFLINE', d.cloud_policy?.ok ? 'ok' : 'warn']);
+    }} else if (MODE === 'studio') {{
+      cards.push(['Local Iris (:8786)', d.iris_local_8786 ? 'LIVE' : 'FLEET-ROUTED', d.iris_local_8786 ? 'ok' : 'warn']);
+      cards.push(['Local ComfyUI (:8188)', d.comfyui_local_8188 ? 'LIVE' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn']);
+      cards.push(['Local Gallery Items', String(d.gallery_count ?? 0), 'ok']);
+    }}
+    document.getElementById('cards').innerHTML = cards.map(([k,v,c]) =>
+      `<div class="card"><div class="k">${{k}}</div><div class="v ${{c}}">${{v}}</div></div>`
+    ).join('');
+  }} catch (e) {{
+    document.getElementById('raw').textContent = 'Error: ' + e;
+  }}
+}}
+async function askLocal() {{
+  const box = document.getElementById('reply');
+  const q = document.getElementById('prompt').value.trim();
+  if (!q) return;
+  box.style.display = 'block';
+  box.textContent = 'Running via local persistent agent…';
+  try {{
+    const r = await fetch('/api/room/send', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ text: q, target: {json.dumps(default_agent)} }})
+    }});
+    const d = await r.json();
+    box.textContent = d.reply || d.response || JSON.stringify(d, null, 2);
+  }} catch (e) {{
+    box.textContent = 'Agent dispatch error: ' + e;
+  }}
+}}
+refreshState();
+</script>
+</body>
+</html>"""
+
+
 def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
     global _DECISIONS_LAST_GOOD
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -5509,6 +5739,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/draw":
             self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p in ("/ops", "/swarm", "/fusion", "/studio"):
+            self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/ops/summary":
+            self._json(200, _native_ops_state())
+            return
+        if p == "/api/swarm/state":
+            self._json(200, _native_swarm_state())
+            return
+        if p == "/api/fusion/state":
+            self._json(200, _native_fusion_state())
+            return
+        if p == "/api/studio/state":
+            self._json(200, _native_studio_state())
             return
         if p == "/api/draw/status":
             self._json(200, _kids_draw_status())
