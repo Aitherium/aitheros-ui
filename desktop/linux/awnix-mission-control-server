@@ -3273,6 +3273,21 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                     ],
                 }
             else:
+                # 2b-i. GargBot's own unified /api/decisions (Film Desk approval + briefing questions)
+                try:
+                    gd_req = urllib.request.Request(
+                        "https://garg-api.aitherium.com/api/decisions?status=open&order=queue",
+                        headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
+                    )
+                    with urllib.request.urlopen(gd_req, timeout=8.0) as gr:
+                        gd = json.loads(gr.read().decode("utf-8", "ignore"))
+                    gitems = gd if isinstance(gd, list) else (gd.get("decisions") or gd.get("items") or [])
+                    for gc in gitems:
+                        if isinstance(gc, dict) and gc.get("id"):
+                            by_id.setdefault(str(gc["id"]), gc)
+                except Exception:
+                    pass
+                # 2b-ii. Open Iris Film Desk questions on the active blocking proposal
                 fq_req = urllib.request.Request(
                     "https://garg-api.aitherium.com/api/film/projects/garg-union-station/questions",
                     headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
