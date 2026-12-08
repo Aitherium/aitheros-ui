@@ -47,6 +47,7 @@ EXIT_OFFLINE = 2
 # Managed artifact groups under desktop/linux/ in Aitherium/aitheros-ui
 BIN_FILES: Tuple[str, ...] = (
     "aither-desktop",
+    "awnix-desktop-canvas",
     "awnix-fairy-voice",
     "awnix-aitherone-server",
     "awnix-aitherone",
@@ -465,6 +466,7 @@ def run_checkin(
     nexus_changed = False
     fairy_changed = False
     desktop_changed = False
+    canvas_changed = False
     hypr_changed = False
 
     for src, dst, mode, group in plan:
@@ -501,6 +503,8 @@ def run_checkin(
             fairy_changed = True
         if dst.name == "aither-desktop":
             desktop_changed = True
+        if dst.name == "awnix-desktop-canvas":
+            canvas_changed = True
         if group == "hypr":
             hypr_changed = True
 
@@ -574,6 +578,12 @@ def run_checkin(
             if rc_ad == 0 and out_ad.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
                 reloaded_units.append("aither-desktop.service")
+
+        if canvas_changed:
+            rc_cv, out_cv, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-desktop-canvas.service"], timeout=10, env=s_env)
+            if rc_cv == 0 and out_cv.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "awnix-desktop-canvas.service"], timeout=15, env=s_env)
+                reloaded_units.append("awnix-desktop-canvas.service")
 
         if hypr_changed and shutil.which("hyprctl"):
             h_env = dict(s_env)

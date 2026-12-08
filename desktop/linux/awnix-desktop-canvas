@@ -252,6 +252,9 @@ class DesktopCanvasApp(Gtk.Application):
         }
         self.beads: List[Dict[str, Any]] = self._init_beads()
         self._tick_t: float = 0.0
+        self._bead_tick_count: int = 0
+        self._on_battery_cache: bool = False
+        self._battery_check_ts: float = 0.0
 
     def _brand_name(self) -> str:
         try:
@@ -657,9 +660,26 @@ class DesktopCanvasApp(Gtk.Application):
         if any_moved:
             self._schedule_save()
 
-        # 2. Step Bead Space agent trajectories
+        # 2. Step Bead Space agent trajectories (battery-aware throttling to protect laptop battery)
         if self.bead_space:
-            self._tick_t += 0.033
+            now_mono = time.monotonic()
+            if (now_mono - self._battery_check_ts) >= 5.0:
+                self._battery_check_ts = now_mono
+                on_batt = False
+                try:
+                    for ac_p in Path("/sys/class/power_supply").glob("AC*/online"):
+                        if ac_p.read_text(encoding="utf-8", errors="ignore").strip() == "0":
+                            on_batt = True
+                            break
+                except Exception:
+                    on_batt = False
+                self._on_battery_cache = on_batt
+            self._bead_tick_count += 1
+            stride = 30 if self._on_battery_cache else 3
+            if (self._bead_tick_count % stride) != 0:
+                return True
+            dt = 0.033 * stride
+            self._tick_t += dt
             centers = self._island_centers(self._canvas_w, self._canvas_h)
             routes = [
                 ("agents", "kb",     "querying KB"),
@@ -670,7 +690,7 @@ class DesktopCanvasApp(Gtk.Application):
                 ("kb",     "status", "verifying health"),
             ]
             for bead in self.beads:
-                bead["progress"] += bead["speed"] * 0.033
+                bead["progress"] += bead["speed"] * dt
                 if bead["progress"] >= 1.0:
                     bead["progress"] = 0.0
                     bead["pulse"] = 1.0
