@@ -232,10 +232,10 @@ AWCONNECT_CLASS = "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Defau
 TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
 
 LEVEL_META: List[Dict[str, str]] = [
-    {"id": "1",  "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#00E5FF", "css": "lvl-1"},
-    {"id": "2",  "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#38BDF8", "css": "lvl-2"},
-    {"id": "3",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#FACC15", "css": "lvl-3"},
-    {"id": "4",  "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#FB923C", "css": "lvl-4"},
+    {"id": "1",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#00E5FF", "css": "lvl-1"},
+    {"id": "2",  "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#38BDF8", "css": "lvl-2"},
+    {"id": "3",  "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#FACC15", "css": "lvl-3"},
+    {"id": "4",  "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#FB923C", "css": "lvl-4"},
     {"id": "5",  "code": "INPUT 1/2",  "cat": "INPUT",   "cat_idx": "2", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "input1",      "color": "#FB7185", "css": "lvl-10"},
     {"id": "6",  "code": "NAV 2/2",    "cat": "INPUT",   "cat_idx": "2", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "input2",      "color": "#38BDF8", "css": "lvl-11"},
     {"id": "7",  "code": "SKL 1/2",    "cat": "SKILLS",  "cat_idx": "3", "page_idx": "0", "page_cnt": "2", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
@@ -244,10 +244,13 @@ LEVEL_META: List[Dict[str, str]] = [
     {"id": "10", "code": "SPIRIT 1/2", "cat": "SPIRITS", "cat_idx": "5", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
     {"id": "11", "code": "CREW 2/2",   "cat": "SPIRITS", "cat_idx": "5", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "crew",        "color": "#FB7185", "css": "lvl-9"},
 ]
+DOCK_LAYER_1 = 1
+DOCK_LAYER_2 = 2
+SMART_APPS_LAYER = 3
 # 2D Category -> list of 1-based layer indices (Horizontal scroll switches Category; Vertical scroll switches Page!)
 CATEGORY_LAYERS: List[List[int]] = [
-    [1, 2],    # APPS
-    [3, 4],    # DOCK
+    [1, 2],    # DOCK (Default first layer: live + minimized/docked windows)
+    [3, 4],    # APPS (SMART adaptive + Studio apps)
     [5, 6],    # INPUT (Voice Dictate + Control/Nav Keys — zero screen overlap!)
     [7, 8],    # SKILLS (Live Adaptive + Packs)
     [9],       # 6-PILLARS BRAIN
@@ -472,7 +475,7 @@ window, .background {
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     border-right: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px 10px 0 0;
-    padding: 3px 7px;
+    padding: 2px 6px;
     box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.65);
 }
 .mmo-frame.lvl-1, .mmo-frame.lvl-2, .mmo-frame.lvl-3, .mmo-frame.lvl-4,
@@ -538,9 +541,9 @@ button.mmo-slot {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-bottom: 2px solid rgba(255, 255, 255, 0.05);
     border-radius: 8px;
-    padding: 0;
+    padding: 1px 2px;
     min-width: 68px;
-    min-height: 46px;
+    min-height: 42px;
     color: #E2E8F0;
     transition: all 100ms ease;
 }
@@ -550,13 +553,19 @@ button.mmo-slot:hover {
     color: #FFFFFF;
 }
 button.mmo-slot.running {
-    border-bottom: 2px solid rgba(255, 255, 255, 0.45);
+    border-bottom: 2px solid rgba(56, 189, 248, 0.55);
     background: rgba(255, 255, 255, 0.055);
 }
+button.mmo-slot.focused-win {
+    border-color: rgba(0, 229, 255, 0.72);
+    border-bottom: 2px solid #00E5FF;
+    background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(10, 18, 28, 0.98) 100%);
+    color: #FFFFFF;
+}
 button.mmo-slot.docked {
-    border-color: rgba(250, 204, 21, 0.55);
+    border-color: rgba(250, 204, 21, 0.62);
     border-bottom: 2px solid #FACC15;
-    background: linear-gradient(180deg, rgba(39, 33, 16, 0.95) 0%, rgba(18, 15, 9, 0.98) 100%);
+    background: linear-gradient(180deg, rgba(44, 36, 15, 0.96) 0%, rgba(20, 16, 9, 0.98) 100%);
 }
 button.mmo-slot.empty-slot {
     background: rgba(9, 12, 20, 0.55);
@@ -646,13 +655,15 @@ button.dock-handle.adaptive-on {
 }
 .slot-ico {
     font-family: "Symbols Nerd Font Mono", "Font Awesome 6 Free Solid", "Font Awesome 6 Free", "JetBrains Mono", sans-serif;
-    font-size: 17px;
+    font-size: 14px;
     font-weight: 900;
     color: #F1F5F9;
+    margin-top: 1px;
+    margin-bottom: -1px;
 }
 .slot-lbl {
     font-family: "Inter", sans-serif;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
     color: #E2E8F0;
 }
@@ -1001,17 +1012,51 @@ def _save_cfg(cfg: Dict[str, Any]) -> None:
         pass
 
 
+REGULAR_BROWSER_CLASSES = {
+    "chromium-browser",
+    "chromium",
+    "google-chrome",
+    "firefox",
+    "brave-browser",
+}
+
+
+def _is_regular_browser(cls_name: str) -> bool:
+    return cls_name.strip().lower() in REGULAR_BROWSER_CLASSES
+
+
 def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
-    c = (cls_name + " " + title).lower()
-    if "antigravity" in c:
+    cl = cls_name.strip().lower()
+    tl = title.strip().lower()
+    c = f"{cl} {tl}"
+    # Regular web browsers ALWAYS keep a distinct browser icon — never impersonate standalone AGY app
+    if _is_regular_browser(cl):
+        if "youtube" in tl:
+            return ("\uf167", "#F87171")
+        if "github" in tl:
+            return ("\uf121", "#E2E8F0")
+        if "discord" in tl:
+            return ("\uf075", "#818CF8")
+        if "mail" in tl or "gmail" in tl:
+            return ("\uf0e0", "#38BDF8")
+        return ("\uf0ac", "#60A5FA")
+    if "antigravity" in cl:
         return ("\uf0e7", "#FACC15")
-    if "awconnect" in c or "sidepanel" in c or "hlmfknhcfhjjngckfpacg" in c:
+    if "awconnect" in c or "awcopilot" in c or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in c:
         return ("\uf1e6", "#22D3EE")
+    if "aitherone" in c:
+        return ("\uf15c", "#38BDF8")
+    if "fusion" in c:
+        return ("\uf0e8", "#A78BFA")
+    if "dreams" in c or "daydream" in c or "slumber" in c:
+        return ("\uf186", "#C084FC")
+    if "six pillars" in c or "6-pillars" in c or "cognitive" in c or "__brain" in cl:
+        return ("\uf5dc", "#34D399")
     if "strata" in c or "thunar" in c or "files" in c:
         return ("\uf07c", "#38BDF8")
-    if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c:
+    if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c or "artcraft" in c:
         return ("\uf008", "#F472B6")
-    if "command center" in c or "mission" in c:
+    if "command center" in c or "mission" in c or cl == "chrome-127.0.0.1__-default":
         return ("\uf14e", "#00E5FF")
     if "control center" in c:
         return ("\uf1de", "#94A3B8")
@@ -1046,20 +1091,49 @@ def _short_label(cls_name: str, title: str) -> str:
     t = title.strip()
     cl = cls_name.strip().lower()
     tl = t.lower()
-    if "antigravity" in cl or "antigravity" in tl:
-        # Distinguish multiple Antigravity windows by their project/tab title instead of repeating "AGY"
-        cleaned = re.sub(r"\s*[-—·]\s*(Google\s+Antigravity|Chromium|Google\s+Chrome)\b.*", "", t, flags=re.I)
-        cleaned = re.sub(r"^Google\s+Antigravity\s*[-—·]\s*", "", cleaned, flags=re.I).strip()
-        if cleaned and cleaned.lower() not in ("antigravity", "google antigravity", "chromium"):
-            return cleaned[:10]
+    # Check regular web browsers FIRST so an Antigravity tab inside Chromium NEVER displays as "AGY"
+    if _is_regular_browser(cl):
+        if "antigravity" in tl:
+            return "Web·AGY"
+        if "kaggle" in tl:
+            return "Kaggle"
+        if "github" in tl:
+            return "GitHub"
+        if "linkedin" in tl:
+            return "LinkedIn"
+        if "openaw" in tl:
+            return "openAW"
+        if "youtube" in tl:
+            return "YouTube"
+        if "discord" in tl:
+            return "Discord"
+        if "gmail" in tl or "mail" in tl:
+            return "Mail"
+        clean = re.sub(r"\s*[-—·]\s*(Chromium|Google Chrome|Mozilla Firefox|Brave)\b.*", "", t, flags=re.I).strip()
+        if not clean or clean.lower() in ("new tab", "chromium", "google chrome") or clean.startswith("chrome-extension://"):
+            return "Browser"
+        return clean[:9]
+    if "antigravity" in cl:
         return "AGY"
     if "awconnect" in cl or "awconnect" in tl or "awcopilot" in cl or "awcopilot" in tl or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in tl:
         return "Copilot"
-    if "strata" in tl:
+    if "aitherone" in cl or "aitherone" in tl:
+        return "AitherOne"
+    if "fusion" in cl or "fusion" in tl:
+        return "Fusion"
+    if "dreams" in cl or "dreams" in tl or "daydream" in tl:
+        return "Dreams"
+    if "six pillars" in tl or "6-pillars" in tl:
+        return "6-Pillars"
+    if "strata" in cl or "strata" in tl:
         return "Strata"
-    if "mediadirector" in cl or "media director" in tl:
+    if "mediadirector" in cl or "media director" in tl or "iris" in tl:
         return "Iris"
-    if "command center" in tl:
+    if "eusyra" in cl or "eusyra" in tl:
+        return "Eusyra"
+    if "artcraft" in cl or "artcraft" in tl:
+        return "ArtCraft"
+    if "command center" in tl or cl == "chrome-127.0.0.1__-default":
         return "CmdCtr"
     if "control center" in tl:
         return "CtrlCtr"
@@ -1078,26 +1152,14 @@ def _short_label(cls_name: str, title: str) -> str:
     if "foot" in cl:
         return t[:9] if t and tl != "foot" else "Terminal"
     if "chromium" in cl or "chrome" in cl:
-        if "kaggle" in tl:
-            return "Kaggle"
-        if "github" in tl:
-            return "GitHub"
-        if "linkedin" in tl:
-            return "LinkedIn"
-        if "openaw" in tl:
-            return "openAW"
-        if "youtube" in tl:
-            return "YouTube"
-        if "gmail" in tl or "mail" in tl:
-            return "Mail"
-        clean = t.replace(" - Chromium", "").strip()
+        clean = re.sub(r"\s*[-—·]\s*(Chromium|Google Chrome)\b.*", "", t, flags=re.I).strip()
         if not clean or clean.startswith("chrome-extension://"):
             if "127.0.0.1" in cl:
                 return "LocalApp"
             if "aitherium" in cl:
                 return "Aither"
             return "Browser"
-        return (clean[:9] or "Browser")
+        return clean[:9]
     return (t.split()[0][:9] if t else cls_name[:9]) or "Window"
 
 
@@ -1515,7 +1577,14 @@ def _list_hypr_clients() -> List[Dict[str, Any]]:
         out = []
         for c in clients:
             cls = str(c.get("class") or "")
+            cl = cls.lower()
+            ws_name = str((c.get("workspace") or {}).get("name") or "")
             if cls in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                continue
+            # Exclude internal shell rails/drawers so they never clutter the DOCK slots
+            if ws_name in ("special:awnix-right", "special:awnix-left", "special:desk-nudge-muted"):
+                continue
+            if "copilot_sidepanel" in cl or "sidepanel.html" in cl:
                 continue
             out.append(c)
         return out
@@ -1580,9 +1649,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     _init_edge = _init_dock_mode if _init_dock_mode in ("bottom", "top", "left", "right") else "bottom"
     _init_adaptive = bool(cfg.get("adaptive_mode", True))
     state: Dict[str, Any] = {
-        "layer": 1,  # 1..11 across 6 Categories x Pages
+        "layer": DOCK_LAYER_1,  # Default to DOCK 1/2 (live + minimized/docked windows first)
         "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 9, 5: 10},
         "selected": 0,
+        "active_win_addr": "",
+        "active_ws_id": 1,
         "hovered_idx": -1,
         "hover_ts": 0.0,
         "docked": [],
@@ -1619,7 +1690,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         prov = Gtk.CssProvider()
         prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 100
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
 
         win = Gtk.ApplicationWindow(application=a)
@@ -1859,15 +1930,15 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             b.add_css_class("mmo-slot")
             b.set_hexpand(True)
             b.set_valign(Gtk.Align.CENTER)
-            b.set_size_request(58, 46)
+            b.set_size_request(58, 42)
             ov = Gtk.Overlay()
             ov.set_hexpand(True)
             ov.set_vexpand(True)
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             col.set_halign(Gtk.Align.CENTER)
             col.set_valign(Gtk.Align.CENTER)
             ico = Gtk.Label()
-            ico.add_css_class("slot-icon")
+            ico.add_css_class("slot-ico")
             ico.set_halign(Gtk.Align.CENTER)
             lbl = Gtk.Label()
             lbl.add_css_class("slot-lbl")
@@ -1943,17 +2014,17 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         mmo_frame.set_size_request(MIDDLE_W, BAR_H)
 
         # Level switcher pod (◀ 1/6 APPS I ▶ + 6 clickable level pips)
-        lpod = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        lpod = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         lpod.add_css_class("layer-ctrl")
         lpod.set_valign(Gtk.Align.CENTER)
-        lpod.set_size_request(POD_W, 44)
+        lpod.set_size_request(POD_W, 42)
 
         ltop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         ltop.set_halign(Gtk.Align.CENTER)
         prev_btn = Gtk.Button(label="◀")
         prev_btn.add_css_class("layer-arrow")
         prev_btn.set_tooltip_text("Previous level (Super+F11 or Scroll Up)")
-        layer_lbl = Gtk.Label(label="1/6 APPS I")
+        layer_lbl = Gtk.Label(label="DOCK 1/2")
         layer_lbl.add_css_class("layer-badge")
         layer_lbl.set_hexpand(True)
         next_btn = Gtk.Button(label="▶")
@@ -2011,7 +2082,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ov.set_hexpand(True)
             ov.set_vexpand(True)
 
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             vb.set_valign(Gtk.Align.CENTER)
             vb.set_halign(Gtk.Align.CENTER)
 
@@ -2119,20 +2190,43 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             clients = state["live_clients"]
             by_addr = {str(c.get("address") or ""): c for c in clients}
             state["docked"] = [d for d in state["docked"] if d["address"] in by_addr]
+            active_addr = str(state.get("active_win_addr") or "")
             entries: List[Dict[str, Any]] = []
             seen = set()
-            for d in state["docked"]:
-                c = by_addr[d["address"]]
-                seen.add(d["address"])
-                ws_id = (c.get("workspace") or {}).get("id", 1)
-                entries.append({
+
+            def _make_entry(c: Dict[str, Any]) -> Dict[str, Any]:
+                addr_c = str(c.get("address") or "")
+                ws_obj = c.get("workspace") or {}
+                ws_id = int(ws_obj.get("id") or 0)
+                ws_name = str(ws_obj.get("name") or "")
+                return {
                     "kind": "window",
-                    "address": d["address"],
+                    "address": addr_c,
                     "class": str(c.get("class") or ""),
                     "title": str(c.get("title") or ""),
+                    "ws_id": ws_id,
+                    "ws_name": ws_name,
                     "docked": ws_id < 0,
+                    "focused": bool(active_addr and addr_c == active_addr and ws_id > 0),
                     "running": True,
-                })
+                }
+
+            # 1) Most recently gesture-docked windows FIRST so minimized apps never vanish
+            for d in state["docked"]:
+                c = by_addr[d["address"]]
+                ws_id = int((c.get("workspace") or {}).get("id") or 0)
+                if ws_id < 0:
+                    seen.add(d["address"])
+                    entries.append(_make_entry(c))
+            # 2) Any other minimized/special-workspace windows (e.g. special:scratch / special:minimized)
+            for c in clients:
+                addr = str(c.get("address") or "")
+                ws_id = int((c.get("workspace") or {}).get("id") or 0)
+                if addr not in seen and ws_id < 0:
+                    seen.add(addr)
+                    entries.append(_make_entry(c))
+
+            # 3) Live visible windows sorted by workspace then spatial position
             def _spatial_key(c: Dict[str, Any]) -> Tuple[int, int, int, str]:
                 ws_id = int((c.get("workspace") or {}).get("id") or 0)
                 at = c.get("at") or [0, 0]
@@ -2144,27 +2238,20 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 addr = str(c.get("address") or "")
                 if addr in seen:
                     continue
-                ws_id = (c.get("workspace") or {}).get("id", 1)
-                entries.append({
-                    "kind": "window",
-                    "address": addr,
-                    "class": str(c.get("class") or ""),
-                    "title": str(c.get("title") or ""),
-                    "docked": ws_id < 0,
-                    "running": True,
-                })
+                seen.add(addr)
+                entries.append(_make_entry(c))
                 if len(entries) >= 20:
                     break
-            return entries
+            return entries[:20]
 
         def _get_dock_page(page_num: int) -> List[Optional[Dict[str, Any]]]:
             all_e = _get_all_dock_entries()
-            start = 0 if page_num == 3 else 10
+            start = 0 if page_num == DOCK_LAYER_1 else 10
             chunk: List[Optional[Dict[str, Any]]] = list(all_e[start:start + 10])
             while len(chunk) < 10:
                 chunk.append(None)
-            # On DOCK II (level 4), fill trailing slots F6..F10 with instant Workspace 1..5 jumps if empty!
-            if page_num == 4:
+            # On DOCK 2/2, fill trailing slots F6..F10 with instant Workspace 1..5 jumps if empty!
+            if page_num == DOCK_LAYER_2:
                 for ws_i in range(5):
                     slot_i = 5 + ws_i
                     if chunk[slot_i] is None:
@@ -2303,7 +2390,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if meta["kind"] == "adaptive_skills":
                 dom_tag = str(state.get("active_domain") or "web").upper()[:4]
                 layer_lbl.set_text(f"SKL·{dom_tag} 1/2")
-            elif layer == 1 and state.get("adaptive_mode", True):
+            elif layer == SMART_APPS_LAYER and state.get("adaptive_mode", True):
                 layer_lbl.set_text("SMART 1/2")
             else:
                 layer_lbl.set_text(meta["code"])
@@ -2461,13 +2548,25 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     b.set_tooltip_text(f"{it.get('label', '')} — {it.get('desc', '')}\n{why}")
             elif meta["kind"] == "dock":
                 entries = _get_dock_page(layer)
+                active_ws_now = int(state.get("active_ws_id") or 1)
+                # Count base labels to disambiguate duplicate windows cleanly
+                base_counts: Dict[str, int] = {}
+                for _e in entries:
+                    if _e and _e.get("kind") == "window":
+                        bl = _short_label(_e["class"], _e["title"])
+                        base_counts[bl] = base_counts.get(bl, 0) + 1
+                seen_counts: Dict[str, int] = {}
                 for i, sw in enumerate(slot_widgets):
                     ent = entries[i]
                     b = sw["btn"]
                     b.remove_css_class("docked")
+                    b.remove_css_class("focused-win")
                     b.remove_css_class("running")
                     b.remove_css_class("selected")
                     b.remove_css_class("empty-slot")
+                    b.remove_css_class("heat-hot")
+                    b.remove_css_class("heat-warm")
+                    b.remove_css_class("heat-cold")
                     sw["lbl"].remove_css_class("muted")
                     if i == state["selected"]:
                         b.add_css_class("selected")
@@ -2479,20 +2578,42 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         b.set_tooltip_text("Empty dock slot · 3F Swipe Down or Super+Shift+Down docks active window here")
                     elif ent.get("kind") == "workspace":
                         ico = GLib.markup_escape_text(ent["icon"])
-                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{ico}</span>")
+                        sw["ico"].set_markup(f"<span foreground='#FB923C'>{ico}</span>")
                         sw["lbl"].set_text(ent["label"])
                         b.set_tooltip_text(f"Switch to Desktop {ent['ws']}")
                     else:
+                        ico_raw, ico_col = _icon_styled(ent["class"], ent["title"])
+                        base_lbl = _short_label(ent["class"], ent["title"])
+                        if base_counts.get(base_lbl, 0) > 1:
+                            seen_counts[base_lbl] = seen_counts.get(base_lbl, 0) + 1
+                            disp_base = f"{base_lbl[:7]}#{seen_counts[base_lbl]}"
+                        else:
+                            disp_base = base_lbl
+                        ws_id_e = int(ent.get("ws_id") or 0)
                         if ent["docked"]:
                             b.add_css_class("docked")
+                            ico_fg = "#FACC15"
+                            disp_lbl = f"↓{disp_base}"
+                            state_hdr = "⬇ MINIMIZED (Docked)"
+                            action_hint = f"Click or Super+F{i + 1} to restore · Right-click to close"
+                        elif ent.get("focused"):
+                            b.add_css_class("focused-win")
+                            ico_fg = "#00E5FF"
+                            disp_lbl = disp_base
+                            state_hdr = f"● ACTIVE (Desktop {ws_id_e})"
+                            action_hint = "Click to minimize to dock · Right-click to close"
                         else:
                             b.add_css_class("running")
-                        ico_raw, _col = _icon_styled(ent["class"], ent["title"])
-                        sw["ico"].set_markup(f"<span foreground='#CBD5E1'>{GLib.markup_escape_text(ico_raw)}</span>")
-                        sw["lbl"].set_text(_short_label(ent["class"], ent["title"]))
-                        b.set_tooltip_text(f"{ent['title'] or ent['class']}\nClick to focus/recall · Right-click to close")
+                            ico_fg = ico_col
+                            disp_lbl = f"{ws_id_e}·{disp_base}" if (ws_id_e > 0 and ws_id_e != active_ws_now) else disp_base
+                            state_hdr = f"○ OPEN (Desktop {ws_id_e})" if ws_id_e > 0 else "○ OPEN"
+                            action_hint = f"Click or Super+F{i + 1} to focus · 3F↓ to dock · Right-click to close"
+                        sw["ico"].set_markup(f"<span foreground='{ico_fg}'>{GLib.markup_escape_text(ico_raw)}</span>")
+                        sw["lbl"].set_text(disp_lbl)
+                        full_title = (ent.get("title") or ent.get("class") or "Window").strip()
+                        b.set_tooltip_text(f"{state_hdr} · {base_lbl}\n{full_title}\n{action_hint}")
             else:
-                if layer == 1:
+                if layer == SMART_APPS_LAYER:
                     items = state.get("smart_layer1") or _rank_adaptive_layer1(
                         cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
                     )
@@ -2505,6 +2626,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     it = items[i]
                     b = sw["btn"]
                     b.remove_css_class("docked")
+                    b.remove_css_class("focused-win")
                     b.remove_css_class("running")
                     b.remove_css_class("selected")
                     b.remove_css_class("empty-slot")
@@ -2584,18 +2706,22 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 elif ent and ent.get("address"):
                     addr = ent["address"]
                     active_ws = json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id", 1)
+                    if ent.get("focused") and not ent.get("docked"):
+                        # Click on the already-focused window toggles minimize -> dock cleanly
+                        _send_active_to_dock()
+                        return
                     if ent["docked"]:
                         _hyprctl("dispatch", "movetoworkspacesilent", f"{active_ws},address:{addr}")
-                    for c in state["live_clients"]:
-                        if c.get("address") == addr:
-                            sz = c.get("size") or [999, 999]
-                            if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
-                                _hyprctl("dispatch", "settiled", f"address:{addr}")
-                            break
+                        for c in state["live_clients"]:
+                            if c.get("address") == addr:
+                                sz = c.get("size") or [999, 999]
+                                if c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
+                                    _hyprctl("dispatch", "settiled", f"address:{addr}")
+                                break
                     _hyprctl("dispatch", "focuswindow", f"address:{addr}")
                     _refresh_clients()
             else:
-                if layer == 1:
+                if layer == SMART_APPS_LAYER:
                     items_l1 = state.get("smart_layer1") or _rank_adaptive_layer1(
                         cfg, state.get("hotbar_usage") or {}, adaptive_mode=bool(state.get("adaptive_mode", True))
                     )
@@ -2682,11 +2808,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             state["docked"] = [d for d in state["docked"] if d["address"] != addr]
             state["docked"].insert(0, {"address": addr, "class": cls, "title": title})
             state["docked"] = state["docked"][:20]
-            state["layer"] = 3
+            state["layer"] = DOCK_LAYER_1
             state["selected"] = 0
             _refresh_clients()
             _flash_slot(0)
-            _osd("⬇ Docked to MMO Bar", f"{_short_label(cls, title)} → 3/6 DOCK I [F1]")
+            _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK 1/2 [F1]")
 
         def _send_all_to_dock() -> int:
             try:
@@ -2710,11 +2836,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             if cmds:
                 _hyprctl("--batch", ";".join(cmds))
             state["docked"] = state["docked"][:20]
-            state["layer"] = 3
+            state["layer"] = DOCK_LAYER_1
             state["selected"] = 0
             _refresh_clients()
             _flash_slot(0)
-            _osd("⬇ Shelved to MMO Bar", f"{len(cmds)} app{'s' if len(cmds)!=1 else ''} → 3/6 DOCK I")
+            _osd("⬇ Shelved to Dock", f"{len(cmds)} app{'s' if len(cmds)!=1 else ''} → DOCK 1/2")
             return len(cmds)
 
         def _recall_all_docked() -> int:
@@ -2876,7 +3002,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _hyprctl("dispatch", "closewindow", f"address:{ent['address']}")
                     _refresh_clients()
             else:
-                if state["layer"] == 1:
+                if state["layer"] == SMART_APPS_LAYER:
                     cur_items = state.get("smart_layer1") or cfg[meta["key"]]
                 else:
                     cur_items = cfg[meta["key"]]
@@ -2909,6 +3035,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             state["live_clients"] = _list_hypr_clients()
             try:
                 aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                aws = json.loads(_hyprctl("activeworkspace", "-j") or "{}")
+                state["active_win_addr"] = str(aw.get("address") or "")
+                if isinstance(aws, dict) and aws.get("id"):
+                    state["active_ws_id"] = int(aws.get("id") or 1)
                 acls = str(aw.get("class") or "")
                 atitle = str(aw.get("title") or "")
                 if acls and acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
@@ -3061,7 +3191,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _set_layer(((state["layer"] - 2) % NUM_LEVELS) + 1)
             elif act == "layer":
                 name_map = {
-                    "apps": 1, "dock": 3, "input": 5, "nav": 6,
+                    "dock": 1, "apps": 3, "smart": 3, "input": 5, "nav": 6,
                     "skills": 7, "pillars": 9, "brain": 9, "spirits": 10, "crew": 11,
                 }
                 raw_v = str(cmd.get("value") or "1").strip().lower()
@@ -3151,7 +3281,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             return {
                 "ok": True,
                 "layer": state["layer"],
-                "level_code": "🔍 MAGNIFY" if mag_deck_on else ("SMART 1/2" if (state["layer"] == 1 and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"]),
+                "level_code": "🔍 MAGNIFY" if mag_deck_on else ("SMART 1/2" if (state["layer"] == SMART_APPS_LAYER and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"]),
                 "magnify_deck_active": mag_deck_on,
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,

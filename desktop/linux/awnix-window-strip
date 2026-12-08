@@ -70,20 +70,42 @@ def _hypr_json(cmd: str) -> Any:
         return None
 
 
+REGULAR_BROWSER_CLASSES = {
+    "chromium-browser",
+    "chromium",
+    "google-chrome",
+    "firefox",
+    "brave-browser",
+}
+
+
 def _clean_title(cls: str, title: str, max_len: int) -> str:
+    cl = (cls or "").strip().lower()
     t = (title or "").strip()
-    t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
-    t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
-    t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
-    if t.lower() == "aither — aither browser":
-        t = "Aither"
+    if cl in REGULAR_BROWSER_CLASSES:
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Mozilla Firefox|Brave)$", "", t, flags=re.I)
+        if "antigravity" in t.lower():
+            t = "Web · AGY"
+        elif not t or t.lower() in ("new tab", "chromium", "google chrome"):
+            t = "Browser"
+    else:
+        t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
+        t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
+        t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
+        if "antigravity" in cl and not t.lower().startswith("agy"):
+            t = f"AGY · {t}" if t else "AGY"
+        if t.lower() == "aither — aither browser":
+            t = "Aither"
     if not t:
         t = cls or "Window"
     return t[:max_len] + ("…" if len(t) > max_len else "")
 
 
 def _icon_for(cls: str, title: str) -> str:
-    s = f"{cls} {title}".lower()
+    cl = (cls or "").strip().lower()
+    if cl in REGULAR_BROWSER_CLASSES:
+        return "󰊯"
+    s = f"{cl} {(title or '').lower()}"
     for key, ico in ICON_MAP:
         if key in s:
             return ico
@@ -101,9 +123,9 @@ def _sorted_windows() -> List[Dict[str, Any]]:
         ws = c.get("workspace") or {}
         ws_name = str(ws.get("name") or "")
         ws_id = int(ws.get("id") or 0)
-        if title in IGNORE_TITLES or cls in IGNORE_TITLES:
+        if title in IGNORE_TITLES or cls in IGNORE_TITLES or "copilot_sidepanel" in cls.lower():
             continue
-        if ws_name in ("special:minimized", "special:desk-nudge-muted") or c.get("mapped") is False:
+        if ws_name in ("special:minimized", "special:desk-nudge-muted", "special:awnix-right", "special:awnix-left") or c.get("mapped") is False:
             continue
         at = c.get("at") or [0, 0]
         x = int(at[0]) if len(at) > 0 else 0
