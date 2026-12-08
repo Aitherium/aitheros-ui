@@ -59,6 +59,14 @@ except Exception:
     _a2a_mesh = None
     _cog = None
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+try:
+    import dreams_sense_viewer as _dreams_viewer  # type: ignore[import-not-found]
+except Exception:
+    _dreams_viewer = None
+
 ROOM_IMAGE_DIR = Path("/tmp/awnix-room-images")
 ROOM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -2051,6 +2059,7 @@ HTML_PAGE = r"""<!doctype html>
     <a class="btn" style="text-decoration:none" href="/chat">✦ AitherChat DMs</a>
     <a class="btn" style="text-decoration:none" href="/aeon">⌘ Aeon Ops</a>
     <a class="btn" style="text-decoration:none" href="/brain">◈ 6-Pillars</a>
+    <a class="btn" style="text-decoration:none" href="/dreams">☾ Dreams &amp; Sense</a>
     <a class="btn" style="text-decoration:none" href="/tasks">⚙ Processes</a>
     <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
     <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
@@ -6221,6 +6230,18 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p in ("/brain", "/tasks"):
             self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p in ("/dreams", "/sense", "/daydream", "/slumber"):
+            if _dreams_viewer is not None:
+                self._send(200, _dreams_viewer.DREAMS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            else:
+                self._send(503, b"dreams_sense_viewer module not loaded", "text/plain; charset=utf-8")
+            return
+        if p == "/api/dreams":
+            if _dreams_viewer is not None:
+                self._json(200, _dreams_viewer.build_dreams_snapshot())
+            else:
+                self._json(503, {"ok": False, "error": "dreams_sense_viewer module not loaded"})
+            return
         if p == "/chat":
             self._send(200, AITHERCHAT_DM_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -6488,6 +6509,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         n = int(self.headers.get("Content-Length", "0"))
         data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+        if p == "/api/dreams/apply":
+            if _dreams_viewer is not None:
+                res = _dreams_viewer.apply_pending_dreams()
+                self._json(200 if res.get("ok") else 500, res)
+            else:
+                self._json(503, {"ok": False, "error": "dreams_sense_viewer module not loaded"})
+            return
 
         if p in ("/api/win/drag_start", "/api/win/drag_move", "/api/win/fullscreen"):
             env = _hypr_env()

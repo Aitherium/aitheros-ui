@@ -12,7 +12,7 @@ const { spawn } = require("child_process");
 
 const MC_PORT = Number(process.env.AWNIX_MC_PORT || 9446);
 const MC_LOCAL_BASE = `http://127.0.0.1:${MC_PORT}`;
-const MC_HEALTH_URL = `${MC_LOCAL_BASE}/api/health`;
+const MC_HEALTH_URL = `${MC_LOCAL_BASE}/brain`;
 const MC_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/brain";
 
 function resolveServerScript() {
