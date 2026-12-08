@@ -479,5 +479,58 @@ def test_fetch_cloud_cards_retries_backup_token_and_reports_status():
         srv.server_close()
 
 
+def test_submit_answer_detailed_surfaces_exact_http_error_and_bubble_autodismiss_invariants():
+    mod = _load_fairy_module()
+
+    class _Err404Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"detail":"no such wake: aither-core-swarm-neurons"}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Err404Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with mock.patch.object(mod, "HARNESS_PORTS", ()), \
+             mock.patch.object(mod, "CLOUD_DECISIONS_URL", f"http://127.0.0.1:{port}/api/decisions"), \
+             mock.patch.object(mod, "_read_cloud_tokens", return_value=["tok-1"]), \
+             mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="no such card")):
+            ok, detail = mod._submit_answer_detailed("d-e39f", "fix", "clicked")
+        assert ok is False
+        assert "404" in detail
+        assert "no such wake: aither-core-swarm-neurons" in detail
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Static regression checks on awnix-fairy-voice bubble UX invariants:
+    src = FAIRY_BIN.read_text(encoding="utf-8")
+    assert 'st["answered"] = True' in src
+    assert 'st["engaged"] = False' in src
+    assert "_schedule_close(2200, after_answer=True)" in src
+    assert "_spawn_detached_ack(" in src
+    assert '"--speak-ack"' in src
+    assert "fairy-bubble.log" in src
+
+    # Broken XWayland Desk Aither swarm ring must never be pinned on awnix Linux:
+    hypr_src = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "pin, title:^(Aither spirit|Aither swarm" not in hypr_src
+    assert "special:desk-nudge-muted silent, class:^(Desk)$, title:^(Aither nudge|Aither swarm)$" in hypr_src
+
+    # Parity check: encasing-shell-bubble.html clears engaged/busy before scheduling post-answer hide:
+    win_bubble = (LINUX_DIR.parent / "windows" / "encasing-shell-bubble.html").read_text(encoding="utf-8")
+    assert "afterAnswer: true" in win_bubble
+    assert "engaged = false;" in win_bubble
+
+
+
 
 

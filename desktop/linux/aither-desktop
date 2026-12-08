@@ -1029,12 +1029,19 @@ def _enforce_fairy_pins() -> int:
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):
-            if c.get("title") == "Aither pinned fairy" and not c.get("pinned"):
-                addr = c.get("address")
-                if addr:
-                    subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    pinned += 1
+            title = str(c.get("title") or "")
+            cls = str(c.get("class") or "").lower()
+            addr = c.get("address")
+            if title == "Aither pinned fairy" and not c.get("pinned") and addr:
+                subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                pinned += 1
+            elif cls == "desk" and title == "Aither swarm" and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                if ws_name != "special:desk-nudge-muted":
+                    if c.get("pinned"):
+                        subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception:
         pass
     return pinned

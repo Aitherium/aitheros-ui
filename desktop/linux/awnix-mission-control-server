@@ -3418,20 +3418,40 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
                         return True, "answered in Iris Film Desk"
             except Exception as exc:
                 return False, f"film answer error: {exc}"
-    body = json.dumps({"choice": choice, "note": "answered via AitherOS Decision Center"}).encode("utf-8")
+    body = json.dumps({"choice": choice, "answer": choice, "note": "answered via AitherOS Decision Center"}).encode("utf-8")
     ok_ans = False
     msg_ans = ""
-    if ctok:
+    cloud_err = ""
+    cloud_tokens: List[str] = []
+    try:
+        sb_p = Path.home() / ".aither/session-bearer"
+        if sb_p.is_file():
+            sb = sb_p.read_text(encoding="utf-8", errors="replace").strip()
+            if sb:
+                cloud_tokens.append(sb)
+    except Exception:
+        pass
+    if ctok and ctok not in cloud_tokens:
+        cloud_tokens.append(ctok)
+    for tok in cloud_tokens:
         try:
             req = urllib.request.Request(
                 f"https://app.aitherium.com/api/decisions/{urllib.parse.quote(card_id, safe='')}/answer",
                 data=body,
-                headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "awdk/1.0"},
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "awdk/1.0",
+                    "Origin": "https://app.aitherium.com",
+                    "Referer": "https://app.aitherium.com/",
+                },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10.0) as r:
+            with urllib.request.urlopen(req, timeout=15.0) as r:
                 if 200 <= r.status < 300:
                     ok_ans, msg_ans = True, "answered via cloud"
+                    break
         except urllib.error.HTTPError as e:
             err_txt = ""
             try:
@@ -3440,8 +3460,20 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
                 pass
             if e.code == 409 and "already answered" in err_txt.lower():
                 ok_ans, msg_ans = True, "already answered"
-        except Exception:
-            pass
+                break
+            detail = ""
+            try:
+                ej = json.loads(err_txt)
+                if isinstance(ej, dict):
+                    detail = str(ej.get("detail") or ej.get("error") or "").strip()[:120]
+            except Exception:
+                detail = err_txt.strip()[:120]
+            cloud_err = f"HTTP {e.code}" + (f": {detail}" if detail else "")
+            if e.code in (401, 403):
+                continue
+            break
+        except Exception as exc:
+            cloud_err = str(exc)[:120]
     if not ok_ans:
         try:
             adk_bin = str(Path.home() / ".local/bin/adk") if (Path.home() / ".local/bin/adk").is_file() else "adk"
@@ -3450,9 +3482,11 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             if res.returncode == 0 or "already answered" in out_low:
                 ok_ans, msg_ans = True, "answered via adk"
             else:
-                msg_ans = (res.stderr or res.stdout or "adk decide failed")[:160]
+                tail_lines = [ln.strip() for ln in (res.stderr or res.stdout or "").splitlines() if ln.strip()]
+                cli_err = (tail_lines[-1] if tail_lines else "adk decide failed")[:160]
+                msg_ans = cloud_err or cli_err
         except Exception as exc:
-            msg_ans = str(exc)
+            msg_ans = cloud_err or str(exc)
     if ok_ans:
         try:
             _threads_interact(card_id, {"choice": choice, "actor": "david"})

@@ -293,6 +293,7 @@
   let hideTimer = null;
   let hovered = false;
   let engaged = false;
+  let answered = false;
   let pinned = false;
   let busy = false;
   let activePayload = null;
@@ -366,20 +367,32 @@
   function cancelHide() {
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
   }
-  function scheduleHide(ms = 12000) {
+  function scheduleHide(ms = 12000, { afterAnswer = false } = {}) {
     cancelHide();
+    if (afterAnswer) {
+      if (pinned || busy) return;
+      hideTimer = setTimeout(() => {
+        if (answered && !pinned && !busy) api.run?.("bubble.close");
+      }, ms);
+      return;
+    }
     if (hovered || engaged || pinned || busy) return;
     hideTimer = setTimeout(() => {
       if (!hovered && !engaged && !pinned && !busy) api.run?.("bubble.close");
     }, ms);
   }
 
-  bubble.addEventListener("mouseenter", () => { hovered = true; cancelHide(); });
-  bubble.addEventListener("mouseleave", () => { hovered = false; scheduleHide(4500); });
-  replyIn.addEventListener("focus", () => { engaged = true; setPinned(true); subEl.textContent = "replying · pinned"; });
+  bubble.addEventListener("mouseenter", () => { hovered = true; if (!(answered && !pinned)) cancelHide(); });
+  bubble.addEventListener("mouseleave", () => {
+    hovered = false;
+    if (answered && !pinned && !busy) { if (!hideTimer) scheduleHide(1200, { afterAnswer: true }); return; }
+    scheduleHide(4500);
+  });
+  replyIn.addEventListener("focus", () => { engaged = true; answered = false; setPinned(true); subEl.textContent = "replying · pinned"; });
   document.getElementById("closeBtn").addEventListener("click", () => api.run?.("bubble.close"));
   pinBtn.addEventListener("click", () => {
     setPinned(!pinned);
+    if (pinned) answered = false;
     subEl.textContent = pinned ? "pinned — stays until ×" : "unpinned";
     if (!pinned) scheduleHide(5000);
   });
@@ -476,32 +489,43 @@
       btn.textContent = (o.recommended ? "★ " : "") + (lbl.length > 42 ? lbl.slice(0, 39) + "…" : lbl);
       if (o.consequence) btn.title = String(o.consequence);
       btn.addEventListener("click", async () => {
-        engaged = true; busy = true; cancelHide();
+        engaged = true; answered = false; busy = true; cancelHide();
         optsRow.querySelectorAll("button").forEach((b) => { b.disabled = true; });
         subEl.textContent = `submitting '${lbl}'…`;
+        appendMsg("me", `You: ${lbl}`);
+        const ackDiv = appendMsg("ai", `Aither: Submitting '${lbl}'…`);
+        let didAnswer = false;
         try {
           const ok = payload.cardId
             ? await Promise.race([
                 Promise.resolve(api.answerCard?.(payload.cardId, String(o.key || ""))),
-                new Promise((resolve) => setTimeout(() => resolve("__timeout__"), 10000)),
+                new Promise((resolve) => setTimeout(() => resolve("__timeout__"), 15000)),
               ])
             : false;
           if (ok === "__timeout__") {
+            ackDiv.textContent = `Aither: Timed out submitting '${lbl}' — try again or reply below.`;
             subEl.textContent = "! Timed out — try again or reply below";
             optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
-          } else if (ok !== false) {
-            subEl.textContent = `✓ Answered: ${lbl}`;
+          } else if (ok !== false && !(ok && typeof ok === "object" && ok.ok === false)) {
+            didAnswer = true;
+            ackDiv.textContent = `Aither: Got it — '${lbl}' submitted.`;
+            subEl.textContent = `✓ Answered: ${lbl} · Closing…`;
+            answered = true;
+            engaged = false;
             setPinned(false);
-            scheduleHide(3500);
           } else {
-            subEl.textContent = `! Submit failed — reply below`;
+            const errTxt = (ok && typeof ok === "object" && (ok.error || ok.detail)) ? ` (${String(ok.error || ok.detail).slice(0, 80)})` : "";
+            ackDiv.textContent = `Aither: Couldn't submit '${lbl}'${errTxt} — retry or reply below.`;
+            subEl.textContent = `! Submit failed${errTxt} — reply below`;
             optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
           }
-        } catch {
+        } catch (err) {
+          ackDiv.textContent = `Aither: Submit error (${String(err?.message || err || "error").slice(0, 80)}) — retry or reply below.`;
           subEl.textContent = `! Submit error — reply below`;
           optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
         } finally {
           busy = false;
+          if (didAnswer) scheduleHide(2400, { afterAnswer: true });
         }
       });
       optsRow.appendChild(btn);

@@ -2384,6 +2384,7 @@ def _run_streaming_bubble(
             "idx": 0,
             "hovered": False,
             "engaged": False,
+            "answered": False,
             "pinned": must_persist,
             "busy": False,
             "close_id": 0,
@@ -2404,8 +2405,18 @@ def _run_streaming_bubble(
             GLib.timeout_add(230, lambda: (a.quit(), False)[1])
             return False
 
-        def _schedule_close(ms: int = linger_ms):
+        def _schedule_close(ms: int = linger_ms, after_answer: bool = False):
             _cancel_close()
+            if after_answer:
+                if st["pinned"] or st["busy"]:
+                    return
+                def _post_answer_close():
+                    st["close_id"] = 0
+                    if st["pinned"] or st["busy"] or not st["answered"]:
+                        return False
+                    return _fly_out_and_quit(force=True)
+                st["close_id"] = GLib.timeout_add(ms, _post_answer_close)
+                return
             if st["hovered"] or st["engaged"] or st["pinned"] or st["busy"]:
                 return
             st["close_id"] = GLib.timeout_add(ms, _fly_out_and_quit)
@@ -2556,6 +2567,7 @@ def _run_streaming_bubble(
 
             def _on_option_click(_btn, opt_obj):
                 st["engaged"] = True
+                st["answered"] = False
                 st["busy"] = True
                 _cancel_close()
                 for b in opt_buttons:
@@ -2565,13 +2577,32 @@ def _run_streaming_bubble(
                 short_lbl = opt_lbl[:28] + ("…" if len(opt_lbl) > 28 else "")
                 status_l.set_text(f"● submitting '{short_lbl}'…")
 
+                me_l = Gtk.Label(label=f"You: {opt_lbl}")
+                me_l.add_css_class("fb-msg-me")
+                me_l.set_xalign(0.0)
+                me_l.set_wrap(True)
+                me_l.set_selectable(True)
+                thread_box.append(me_l)
+
+                ack_l = Gtk.Label(label=f"{sp_lbl}: Submitting '{short_lbl}'…")
+                ack_l.add_css_class("fb-msg-ai")
+                ack_l.set_xalign(0.0)
+                ack_l.set_wrap(True)
+                ack_l.set_selectable(True)
+                thread_box.append(ack_l)
+                adj0 = scroll.get_vadjustment()
+                if adj0 is not None:
+                    GLib.idle_add(lambda: (adj0.set_value(adj0.get_upper()), False)[1])
+
                 def _worker():
                     ok = False
                     err_msg = ""
                     thread_url = f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(card_id, safe='')}" if card_id else ""
                     try:
                         if card_id:
-                            ok = bool(_submit_answer(card_id, opt_key, f"clicked on fairy bubble: {opt_lbl}"))
+                            ok, detail = _submit_answer_detailed(card_id, opt_key, f"clicked on fairy bubble: {opt_lbl}")
+                            if not ok:
+                                err_msg = detail or "submit failed"
                             c_ctx = {
                                 "id": card_id,
                                 "title": title or text[:140],
@@ -2581,36 +2612,41 @@ def _run_streaming_bubble(
                                 "facts": facts,
                                 "options": options,
                             }
-                            t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
-                            if t_res.get("thread_url"):
-                                thread_url = str(t_res["thread_url"])
                             if ok:
-                                threading.Thread(
-                                    target=lambda: _speak_ack_brief(f"Got it — {short_lbl} submitted and tracking in Command Center."),
-                                    daemon=True,
-                                ).start()
+                                t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
+                                if t_res.get("thread_url"):
+                                    thread_url = str(t_res["thread_url"])
+                                _mark_cards_announced([card_id])
+                                _spawn_detached_ack(f"Got it — {short_lbl} submitted.", agent=agent)
                         else:
                             err_msg = "missing card_id"
                     except Exception as exc:
                         ok = False
-                        err_msg = str(exc)[:60]
+                        err_msg = str(exc)[:80]
                     finally:
                         def _done():
                             st["busy"] = False
                             if ok:
-                                status_l.set_text("✓ Submitted · Tracking in Command Center")
+                                ack_l.set_text(f"{sp_lbl}: Got it — '{opt_lbl}' submitted and tracking in Command Center.")
+                                status_l.set_text("✓ Submitted · Closing…")
                                 if open_thread_btn is not None:
                                     open_thread_btn.set_visible(True)
                                     st["thread_url"] = thread_url
+                                st["answered"] = True
+                                st["engaged"] = False
                                 st["pinned"] = False
                                 pin_btn.remove_css_class("pinned")
                                 pin_btn.set_label("Pin")
-                                _schedule_close(5500)
+                                _schedule_close(2200, after_answer=True)
                             else:
                                 reason = f" ({err_msg})" if err_msg else ""
-                                status_l.set_text(f"! Submit failed{reason} — retry or Chat")
+                                ack_l.set_text(f"{sp_lbl}: Couldn't submit '{opt_lbl}'{reason} — retry, click Fix with Aither, or reply below.")
+                                status_l.set_text(f"! Submit failed{reason}")
                                 for b in opt_buttons:
                                     b.set_sensitive(True)
+                            adj = scroll.get_vadjustment()
+                            if adj is not None:
+                                GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
                             return False
                         GLib.idle_add(_done)
 
@@ -2730,6 +2766,7 @@ def _run_streaming_bubble(
         def _on_pin(*_):
             st["pinned"] = not st["pinned"]
             if st["pinned"]:
+                st["answered"] = False
                 _cancel_close()
                 pin_btn.add_css_class("pinned")
                 pin_btn.set_label("PIN")
@@ -2773,6 +2810,7 @@ def _run_streaming_bubble(
             if not msg or st["busy"]:
                 return
             st["engaged"] = True
+            st["answered"] = False
             st["pinned"] = True
             st["busy"] = True
             _cancel_close()
@@ -2969,9 +3007,14 @@ def _run_streaming_bubble(
         mot = Gtk.EventControllerMotion.new()
         def _hold_hover(*_):
             st["hovered"] = True
-            _cancel_close()
+            if not (st.get("answered") and not st["pinned"]):
+                _cancel_close()
         def _leave(*_):
             st["hovered"] = False
+            if st.get("answered") and not st["pinned"] and not st["busy"]:
+                if not st["close_id"]:
+                    _schedule_close(1200, after_answer=True)
+                return
             if st["idx"] >= len(words) and not st["pinned"] and not st["engaged"]:
                 _schedule_close(4500)
         mot.connect("enter", _hold_hover)
@@ -3042,19 +3085,30 @@ def _surface_visual_fairy_bubble(
     payload["ts"] = int(time.time())
     _record_bubble_history(payload)
     payload_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"awnix-fairy-bubble-payload-{os.getpid()}-{int(time.time()*1000)}.json"
+    bubble_log = Path.home() / ".local/state/awnix/fairy-bubble.log"
     try:
         payload_file.write_text(json.dumps(payload), encoding="utf-8")
-        subprocess.Popen(
-            [
-                sys.executable, str(Path(__file__).resolve()),
-                "--bubble",
-                "--payload-file", str(payload_file),
-            ],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        bubble_log.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if bubble_log.exists() and bubble_log.stat().st_size > 262144:
+                bubble_log.write_text(bubble_log.read_text(encoding="utf-8", errors="ignore")[-65536:], encoding="utf-8")
+        except Exception:
+            pass
+        log_fh = bubble_log.open("a", encoding="utf-8")
+        try:
+            subprocess.Popen(
+                [
+                    sys.executable, str(Path(__file__).resolve()),
+                    "--bubble",
+                    "--payload-file", str(payload_file),
+                ],
+                env=env,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+            )
+        finally:
+            log_fh.close()
     except Exception:
         pass
     # Also raise any Desk avatar / nudge window to top so the fairy stays visually present!
@@ -3410,25 +3464,68 @@ def _notify_command_center_thread(
     return {"ok": False, "thread_url": f"http://127.0.0.1:9446/threads?id={q_cid}"}
 
 
-def _speak_ack_brief(text: str) -> None:
+def _speak_ack_brief(text: str, agent: str = "aither") -> None:
     """Speak a brief 1-sentence confirmation via Chatterbox-Turbo without opening a new card."""
     try:
-        wav = _synthesize_chatterbox(text, agent="aither")
+        wav = _synthesize_chatterbox(text, agent=agent or "aither")
         if wav:
-            _play_via_fairy_or_local(wav, agent="aither")
+            _play_via_fairy_or_local(wav, agent=agent or "aither")
     except Exception:
         pass
 
 
-def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
+def _spawn_detached_ack(text: str, agent: str = "aither") -> None:
+    """Launch a detached --speak-ack child so Aither's voice ack survives bubble exit."""
+    clean = (text or "").strip()
+    if not clean:
+        return
+    try:
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--speak-ack",
+                "--agent",
+                str(agent or "aither").strip().lower() or "aither",
+                clean,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        threading.Thread(target=lambda: _speak_ack_brief(clean, agent=agent), daemon=True).start()
+
+
+def _extract_http_error_detail(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            for k in ("detail", "error", "message", "msg"):
+                v = obj.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()[:120]
+                if isinstance(v, dict) and v.get("error"):
+                    return str(v["error"]).strip()[:120]
+    except Exception:
+        pass
+    first = txt.splitlines()[0].strip() if txt.splitlines() else txt
+    return first[:120]
+
+
+def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> Tuple[bool, str]:
     cid = str(card_id or "").strip()
     ck = str(choice_key or "").strip()
     if not cid or not ck:
-        return False
+        return False, "missing card_id or choice"
     q_cid = urllib.parse.quote(cid, safe="")
     note = f"answered hands-free by voice: {transcript}" if transcript else "answered via fairy bubble"
     local_body = json.dumps({"choice": ck, "answer": ck, "note": note}).encode("utf-8")
     cloud_body = json.dumps({"choice": ck, "answer": ck, "note": note}).encode("utf-8")
+    last_err = ""
 
     # 1. Local harness ports (:8362, :10002) — tightly bounded 1.5s
     tok = _read_token()
@@ -3444,7 +3541,7 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
                 with urllib.request.urlopen(req, timeout=1.5) as r:
                     if 200 <= r.status < 300:
                         _CLOUD_CACHE["ts"] = 0.0
-                        return True
+                        return True, f"local:{port}"
             except urllib.error.HTTPError as e:
                 err_txt = ""
                 try:
@@ -3453,12 +3550,16 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
                     pass
                 if e.code == 409 and "already answered" in err_txt.lower():
                     _CLOUD_CACHE["ts"] = 0.0
-                    return True
+                    return True, "already answered"
+                detail = _extract_http_error_detail(err_txt)
+                if e.code != 404 or not last_err:
+                    last_err = f"local:{port} HTTP {e.code}" + (f": {detail}" if detail else "")
             except Exception:
                 continue
 
-    # 2. Cloud API (https://app.aitherium.com/api/decisions/<id>/answer) — try session-bearer + auth.json (6s)
+    # 2. Cloud API (https://app.aitherium.com/api/decisions/<id>/answer) — try session-bearer + auth.json (15s)
     origin = CLOUD_DECISIONS_URL.split("/api/")[0]
+    cloud_err = ""
     for ctok in _read_cloud_tokens():
         headers = {
             "Authorization": f"Bearer {ctok}",
@@ -3475,10 +3576,10 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=6.0) as r:
+            with urllib.request.urlopen(req, timeout=15.0) as r:
                 if 200 <= r.status < 300:
                     _CLOUD_CACHE["ts"] = 0.0
-                    return True
+                    return True, "cloud"
         except urllib.error.HTTPError as e:
             err_txt = ""
             try:
@@ -3488,16 +3589,22 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
             if e.code == 409 and "already answered" in err_txt.lower():
                 print(f"[awnix-fairy-voice] card {cid} already answered (409 idempotent ok)", flush=True)
                 _CLOUD_CACHE["ts"] = 0.0
-                return True
+                return True, "already answered"
+            detail = _extract_http_error_detail(err_txt)
+            cloud_err = f"HTTP {e.code}" + (f": {detail}" if detail else "")
             print(f"[awnix-fairy-voice] cloud answer HTTP {e.code} for {cid}: {err_txt[:180]}", flush=True)
             if e.code in (401, 403):
                 continue  # try next candidate token (auth.json <-> session-bearer)
             break
         except Exception as exc:
+            cloud_err = f"cloud error: {exc}"[:120]
             print(f"[awnix-fairy-voice] cloud answer failed for {cid}: {exc}", flush=True)
             continue
 
-    # 3. Local Mission Control fallback (:9446/api/decisions/answer) — 4s
+    if cloud_err:
+        last_err = cloud_err
+
+    # 3. Local Mission Control fallback (:9446/api/decisions/answer) — 6s
     try:
         mc_body = json.dumps({"id": cid, "choice": ck, "answer": ck}).encode("utf-8")
         req = urllib.request.Request(
@@ -3506,12 +3613,14 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=4.0) as r:
+        with urllib.request.urlopen(req, timeout=6.0) as r:
             if 200 <= r.status < 300:
                 res_obj = json.loads(r.read().decode("utf-8", errors="ignore") or "{}")
                 if res_obj.get("ok"):
                     _CLOUD_CACHE["ts"] = 0.0
-                    return True
+                    return True, "mission-control"
+                if not last_err and res_obj.get("error"):
+                    last_err = str(res_obj["error"])[:120]
     except Exception as exc:
         print(f"[awnix-fairy-voice] local :9446 answer fallback failed for {cid}: {exc}", flush=True)
 
@@ -3532,11 +3641,21 @@ def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
         out_low = f"{res.stdout}\n{res.stderr}".lower()
         if res.returncode == 0 or "already answered" in out_low:
             _CLOUD_CACHE["ts"] = 0.0
-            return True
+            return True, "adk"
         print(f"[awnix-fairy-voice] adk decide answer rc={res.returncode} for {cid}: {out_low.strip()[:180]}", flush=True)
+        if not last_err:
+            tail = [ln.strip() for ln in (res.stderr or res.stdout or "").splitlines() if ln.strip()]
+            last_err = (tail[-1] if tail else f"adk rc={res.returncode}")[:120]
     except Exception as exc:
         print(f"[awnix-fairy-voice] adk decide answer exception for {cid}: {exc}", flush=True)
-    return False
+        if not last_err:
+            last_err = str(exc)[:120]
+    return False, last_err or "answer rejected"
+
+
+def _submit_answer(card_id: str, choice_key: str, transcript: str) -> bool:
+    ok, _ = _submit_answer_detailed(card_id, choice_key, transcript)
+    return ok
 
 
 def _submit_steer(card_id: str, note: str) -> bool:
@@ -4849,6 +4968,23 @@ def main(argv: List[str]) -> int:
             card_id=card_id,
             payload=loaded_payload,
         )
+
+    if "--speak-ack" in argv:
+        agent = "aither"
+        parts: List[str] = []
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a == "--speak-ack":
+                i += 1
+            elif a == "--agent" and i + 1 < len(argv):
+                agent = argv[i + 1].strip().lower() or "aither"
+                i += 2
+            else:
+                parts.append(a)
+                i += 1
+        _speak_ack_brief(" ".join(parts).strip(), agent=agent)
+        return 0
 
     if "--say" in argv:
         idx = argv.index("--say")
