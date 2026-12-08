@@ -11,6 +11,7 @@
         "custom/awsh",
         "custom/vision",
         "hyprland/workspaces",
+        "custom/workspace",
         "custom/nav-left",
         "custom/win-0",
         "custom/win-1",
@@ -71,6 +72,12 @@
         "on-click": "activate",
         "on-scroll-up": "hyprctl dispatch workspace e-1",
         "on-scroll-down": "hyprctl dispatch workspace e+1"
+    },
+    "custom/workspace": {
+        "exec": "python3 -c 'import json,pathlib; p=pathlib.Path.home()/\".aither/workspace.json\"; d=json.loads(p.read_text()) if p.is_file() else {}; n=d.get(\"brand\") or d.get(\"name\") or \"Aitherium\"; print(json.dumps({\"text\": f\"◈ {n} ▾\", \"tooltip\": f\"Active Workspace: {d.get(\\\"name\\\", n)} ({d.get(\\\"tenant_id\\\", \\\"local\\\")}) — Click to switch\"}))'",
+        "return-type": "json",
+        "interval": 5,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode user-hub"
     },
     "custom/nav-left": {
         "exec": "$HOME/.local/bin/awnix-window-strip nav-left",
