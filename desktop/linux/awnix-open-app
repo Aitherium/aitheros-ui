@@ -26,11 +26,13 @@ raw_url, slug, hint = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
 sp = urlsplit(raw_url)
 host = (sp.hostname or "").lower()
 path_slug = sp.path.strip("/").replace("/", "_").lower()
+is_loopback = host in ("127.0.0.1", "localhost", "::1")
 expected_classes = {
-    f"chrome-{host}__{path_slug}-default",
     f"awnix-app-{slug}",
 }
-if not path_slug:
+if path_slug:
+    expected_classes.add(f"chrome-{host}__{path_slug}-default")
+elif not is_loopback:
     expected_classes.add(f"chrome-{host}__-default")
     expected_classes.add(f"chrome-{host}__index.html-default")
 
@@ -46,6 +48,7 @@ except Exception:
 
 def matches(c):
     cls = str(c.get("class") or "").lower()
+    title = str(c.get("title") or "").lower()
     if cls in expected_classes:
         return True
     # Match same host+path prefix even when Chromium adds query/profile suffixes
@@ -53,6 +56,12 @@ def matches(c):
         return True
     if hint and hint in cls:
         return True
+    # For loopback bare-root URLs (where Chromium strips the port number in Wayland app_id,
+    # e.g. :8224 AitherOne vs :9446 Command Center both yielding chrome-127.0.0.1__-default),
+    # ONLY match an existing window if `hint` also matches its window title.
+    if is_loopback and not path_slug and hint:
+        if cls in (f"chrome-{host}__-default", f"chrome-{host}__index.html-default") and hint in title:
+            return True
     return False
 
 for c in cs:

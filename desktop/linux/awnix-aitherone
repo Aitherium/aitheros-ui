@@ -18,13 +18,13 @@ if ! curl -sf --max-time 0.8 "${BASE}/health" >/dev/null 2>&1; then
 fi
 
 if [[ -z "${ARG}" ]]; then
-    TARGET="${BASE}/"
+    TARGET="${BASE}/aitherone"
 elif [[ "${ARG}" == \#* || "${ARG}" == \?* ]]; then
-    TARGET="${BASE}/${ARG}"
+    TARGET="${BASE}/aitherone${ARG}"
 else
     FILE_PATH="${ARG#file://}"
     ENCODED="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "${FILE_PATH}")"
-    TARGET="${BASE}/?open=${ENCODED}"
+    TARGET="${BASE}/aitherone?open=${ENCODED}"
 fi
 
 exec "$HOME/.local/bin/awnix-open-app" "$TARGET" "aitherone"
