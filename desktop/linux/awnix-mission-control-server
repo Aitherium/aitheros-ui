@@ -2636,10 +2636,15 @@ def _mc_local_json(url: str, timeout: float = 2.0) -> Dict[str, Any]:
 
 
 def _native_ops_state() -> Dict[str, Any]:
-    decisions = _fetch_all_open_decisions()
-    aitherone = _mc_local_json("http://127.0.0.1:8224/api/publish/social", timeout=2.5)
-    awsh_agent = _mc_local_json("http://127.0.0.1:10001/health", timeout=2.0)
-    strata = _mc_local_json("http://127.0.0.1:9445/health", timeout=2.0)
+    local_dec = _mc_local_json("http://127.0.0.1:47931/decisions", timeout=0.8)
+    decisions = list(_DECISIONS_LAST_GOOD)
+    if local_dec.get("ok") and isinstance(local_dec.get("data"), dict):
+        local_list = [c for c in (local_dec["data"].get("decisions") or []) if isinstance(c, dict)]
+        if local_list:
+            decisions = local_list
+    aitherone = _mc_local_json("http://127.0.0.1:8224/api/publish/social", timeout=1.5)
+    awsh_agent = _mc_local_json("http://127.0.0.1:10001/health", timeout=0.8)
+    strata = _mc_local_json("http://127.0.0.1:9445/health", timeout=0.8)
     return {
         "ok": True,
         "host": socket.gethostname(),
@@ -2657,8 +2662,8 @@ def _native_ops_state() -> Dict[str, Any]:
 
 
 def _native_swarm_state() -> Dict[str, Any]:
-    cloud_swarms = _mc_cloud_json("/api/swarm/list", timeout=6.0)
-    local_sessions = _mc_local_json("http://127.0.0.1:8362/sessions", timeout=2.0)
+    cloud_swarms = _mc_cloud_json("/api/swarm/list", timeout=3.0)
+    local_sessions = _mc_local_json("http://127.0.0.1:8362/sessions", timeout=0.8)
     return {
         "ok": True,
         "host": socket.gethostname(),
@@ -2669,10 +2674,10 @@ def _native_swarm_state() -> Dict[str, Any]:
 
 
 def _native_fusion_state() -> Dict[str, Any]:
-    local_router = _mc_local_json("http://127.0.0.1:8150/v1/models", timeout=2.0)
-    local_policy = _mc_local_json("http://127.0.0.1:8150/api/router/policy", timeout=2.0)
-    cloud_policy = _mc_cloud_json("/api/router/policy", timeout=6.0)
-    local_llm = _mc_local_json(f"http://127.0.0.1:{LLM_PORT}/v1/models", timeout=2.0)
+    local_router = _mc_local_json("http://127.0.0.1:8150/v1/models", timeout=0.8)
+    local_policy = _mc_local_json("http://127.0.0.1:8150/api/router/policy", timeout=0.8)
+    cloud_policy = _mc_cloud_json("/api/router/policy", timeout=3.0)
+    local_llm = _mc_local_json(f"http://127.0.0.1:{LLM_PORT}/v1/models", timeout=0.8)
     return {
         "ok": True,
         "host": socket.gethostname(),
