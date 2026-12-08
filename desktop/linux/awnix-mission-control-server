@@ -3216,6 +3216,36 @@ refreshState();
 </html>"""
 
 
+def _garg_endpoints() -> tuple[bool, str, str]:
+    """Return (is_garg_workspace, api_base_url, portal_url) from ~/.aither/workspace.json.
+    Supports untethered sovereign appliances (e.g. https://garg-core.aithr.net) as well as
+    hybrid cloud fallback (https://garg-api.aitherium.com / https://garg.aitherium.com)."""
+    ws_data: Dict[str, Any] = {}
+    ws_txt = ""
+    for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+        if wp.is_file():
+            raw = wp.read_text(encoding="utf-8", errors="replace")
+            ws_txt += raw.lower()
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and wp.name == "workspace.json":
+                    ws_data = parsed
+            except Exception:
+                pass
+    is_garg = "garg" in ws_txt
+    portal = (
+        os.environ.get("GARGBOT_PORTAL_URL")
+        or str(ws_data.get("portal_url") or "")
+        or "https://garg.aitherium.com"
+    ).rstrip("/")
+    api = (
+        os.environ.get("GARGBOT_API_URL")
+        or str(ws_data.get("api_base_url") or "")
+        or (portal if ("aithr.net" in portal or ".internal" in portal or ".local" in portal) else "https://garg-api.aitherium.com")
+    ).rstrip("/")
+    return is_garg, api, portal
+
+
 def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
     global _DECISIONS_LAST_GOOD
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -3246,19 +3276,16 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                     by_id.setdefault(str(c["id"]), c)
         except Exception:
             pass
-    # 2b. Tenant Film Desk open questions (e.g., Garg Union Station V12 questions holding the render)
+    # 2b. Tenant Film Desk open questions (sovereign garg-core.aithr.net OR hybrid garg-api.aitherium.com)
     try:
-        ws_txt = ""
-        for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
-            if wp.is_file():
-                ws_txt += wp.read_text(encoding="utf-8", errors="replace").lower()
-        if "garg" in ws_txt:
+        is_garg, garg_api, garg_portal = _garg_endpoints()
+        if is_garg:
             need_signin = not ctok
             if ctok:
                 # 2b-i. GargBot's own unified /api/decisions (Film Desk approval + briefing questions)
                 try:
                     gd_req = urllib.request.Request(
-                        "https://garg-api.aitherium.com/api/decisions?status=open&order=queue",
+                        f"{garg_api}/api/decisions?status=open&order=queue",
                         headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
                     )
                     with urllib.request.urlopen(gd_req, timeout=8.0) as gr:
@@ -3276,7 +3303,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                 if not need_signin:
                     try:
                         fq_req = urllib.request.Request(
-                            "https://garg-api.aitherium.com/api/film/projects/garg-union-station/questions",
+                            f"{garg_api}/api/film/projects/garg-union-station/questions",
                             headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
                         )
                         with urllib.request.urlopen(fq_req, timeout=8.0) as fr:
@@ -3321,10 +3348,10 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                     "summary": "This GargBot laptop needs an active Aitherium sign-in (~/.aither/auth.json missing or expired). Sign in via User Hub (top-right) or click below to load open Union Station V12 script questions.",
                     "facts": [
                         "Workspace: GargBot · Garg Consulting Services (tnt_garg)",
-                        "Portal: https://garg.aitherium.com",
+                        f"Portal: {garg_portal}",
                     ],
                     "options": [
-                        {"key": "open_portal", "label": "Open garg.aitherium.com"},
+                        {"key": "open_portal", "label": f"Open {garg_portal.replace('https://', '')}"},
                         {"key": "open_login", "label": "Run Sign-In (adk login)"},
                     ],
                 }
@@ -3354,11 +3381,12 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
 
 
 def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
+    _, garg_api, garg_portal = _garg_endpoints()
     if str(card_id) == "auth:garg:signin":
         try:
             if choice == "open_portal":
-                subprocess.Popen(["xdg-open", "https://garg.aitherium.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True, "opened https://garg.aitherium.com"
+                subprocess.Popen(["xdg-open", garg_portal], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, f"opened {garg_portal}"
             subprocess.Popen(["foot", "-e", "bash", "-lc", "adk login; echo 'Press Enter to close'; read"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True, "launched adk login"
         except Exception as exc:
@@ -3371,7 +3399,7 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             try:
                 fbody = json.dumps({"question": qid, "choice": choice}).encode("utf-8")
                 freq = urllib.request.Request(
-                    f"https://garg-api.aitherium.com/api/film/projects/{urllib.parse.quote(proj, safe='')}/proposals/{urllib.parse.quote(pid, safe='')}/answer",
+                    f"{garg_api}/api/film/projects/{urllib.parse.quote(proj, safe='')}/proposals/{urllib.parse.quote(pid, safe='')}/answer",
                     data=fbody,
                     headers={"Authorization": f"Bearer {ctok}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
                     method="POST",
