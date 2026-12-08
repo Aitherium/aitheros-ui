@@ -160,7 +160,7 @@
     <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
     <div class="btn-row">
       <button class="pill-dim" data-cmd="shell.sidecar" title="Toggle awcopilot sidecar">✦ awcopilot</button>
-      <button class="pill-cyan" data-cmd="display.mode.both" title="Show 3D Desktop Avatar + Fairy">✦ 3D</button>
+      <button class="pill-cyan" data-cmd="avatar.toggle" title="Toggle draggable 3D Desktop Avatar">✦ 3D</button>
       <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
     </div>
   </div>
@@ -267,51 +267,9 @@
   (async () => {
     const wrap = document.getElementById("avWrap");
     if (!wrap) return;
-    // Always mount the crisp Aither portrait immediately at z-index 1 so the box is NEVER black/blank.
+    // Always mount the crisp Aither V2 portrait directly — do NOT mount a file:// iframe
+    // (Chromium blocks file:// VRM fetches via CORS and paints a solid black canvas over the portrait).
     mountPortraitBase(wrap);
-    if (!hasWebGL()) return;
-    let stageUrl = "";
-    try { stageUrl = String((await api.getAvatarStageUrl?.()) || ""); } catch { stageUrl = ""; }
-    if (!stageUrl) return;
-    const frame = document.createElement("iframe");
-    frame.className = "av-stage";
-    frame.title = "Aither 3D VRM";
-    frame.src = stageUrl;
-    let settled = false;
-    let probeTimer = null;
-    const revealStage = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(guardTimer);
-      if (probeTimer) clearInterval(probeTimer);
-      window.removeEventListener("message", onStageMsg);
-      frame.classList.add("ready");
-    };
-    const dropStage = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(guardTimer);
-      if (probeTimer) clearInterval(probeTimer);
-      window.removeEventListener("message", onStageMsg);
-      try { frame.remove(); } catch {}
-    };
-    const onStageMsg = (ev) => {
-      if (ev.source !== frame.contentWindow) return;
-      const t = ev.data && typeof ev.data === "object" ? String(ev.data.type || "") : "";
-      if (t === "vrm-ready" || t === "avatar-ready" || t === "aither-vrm-ready") revealStage();
-    };
-    window.addEventListener("message", onStageMsg);
-    const guardTimer = setTimeout(dropStage, 14000);
-    frame.addEventListener("load", () => {
-      if (settled) return;
-      if (frameHasLiveCanvas(frame)) { revealStage(); return; }
-      probeTimer = setInterval(() => {
-        if (settled) { clearInterval(probeTimer); return; }
-        if (frameHasLiveCanvas(frame)) revealStage();
-      }, 400);
-    });
-    frame.addEventListener("error", dropStage);
-    wrap.appendChild(frame);
   })();
 
   async function refresh() {
