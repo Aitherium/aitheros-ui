@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; frame-src file: 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
 <title>AitherOS Shell Rail</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
@@ -32,13 +32,22 @@
     display: inline-flex; align-items: center; justify-content: center;
   }
   .icon-btn:hover { color: #F8FAFC; border-color: #00E5FF; }
+  .icon-btn.active { color: #00E5FF; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.12); }
   .av-img-wrap {
-    width: 100%; height: 108px; border-radius: 8px; overflow: hidden;
+    position: relative; width: 100%; height: 156px; border-radius: 8px; overflow: hidden;
     background: radial-gradient(circle at 50% 35%, rgba(0,229,255,0.16), #07090F 72%);
     border: 1px solid #1A2233; display: flex; align-items: center; justify-content: center;
   }
-  .av-img-wrap img { width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block; }
-  .av-fallback { font-size: 34px; color: #00E5FF; }
+  .av-img-wrap img.av-portrait {
+    position: absolute; inset: 0; z-index: 1;
+    width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block;
+  }
+  .av-stage {
+    position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; border: 0; display: block;
+    background: transparent; opacity: 0; pointer-events: none; transition: opacity 240ms ease;
+  }
+  .av-stage.ready { opacity: 1; pointer-events: auto; }
+  .av-fallback { position: relative; z-index: 0; font-size: 34px; color: #00E5FF; }
   .btn-row { display: flex; gap: 6px; }
   .pill-cyan {
     all: unset; box-sizing: border-box; cursor: pointer; flex: 1;
@@ -143,13 +152,16 @@
     <div class="av-hdr">
       <span class="dot">●</span>
       <div class="av-title">Aither <span>Prime</span></div>
-      <button class="icon-btn" title="Toggle Auto-Hide (hover left edge to slide out)" data-cmd="shell.autohide-left">◧</button>
+      <button class="icon-btn active" id="modeBtn" title="Push mode: reserves screen space so apps never get covered (click to float over apps)">◧</button>
+      <button class="icon-btn" id="pinBtn" title="Toggle Auto-Hide (hover left edge to slide out)" data-cmd="shell.autohide-left">📌</button>
+      <button class="icon-btn" id="settingsBtn" title="Settings (Click: Workspace Settings · Right-click: awsettings)" data-cmd="settings.open">⚙</button>
       <button class="icon-btn" title="Minimize Rail to edge handle" data-cmd="shell.minimize-left">—</button>
     </div>
-    <div class="av-img-wrap" id="avWrap"><div class="av-fallback">✦</div></div>
+    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
     <div class="btn-row">
       <button class="pill-dim" data-cmd="shell.sidecar" title="Toggle awcopilot sidecar">✦ awcopilot</button>
-      <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Rolodex</button>
+      <button class="pill-cyan" data-cmd="display.mode.both" title="Show 3D Desktop Avatar + Fairy">✦ 3D</button>
+      <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
     </div>
   </div>
 
@@ -217,14 +229,90 @@
     if (tab === "__left_min") document.body.classList.add("minimized");
     else if (tab === "__left_max") document.body.classList.remove("minimized");
   });
-  api.getAvatarUrl?.().then((url) => {
-    if (!url) return;
+  function mountPortraitBase(wrap) {
+    if (!wrap || wrap.querySelector("img.av-portrait")) return;
+    api.getAvatarUrl?.().then((url) => {
+      if (!url || !wrap || wrap.querySelector("img.av-portrait")) return;
+      const img = document.createElement("img");
+      img.className = "av-portrait";
+      img.src = url;
+      img.alt = "Aither";
+      img.onload = () => {
+        wrap.querySelector(".av-fallback")?.remove();
+        wrap.prepend(img);
+      };
+    }).catch(() => {});
+  }
+
+  function hasWebGL() {
+    try {
+      const c = document.createElement("canvas");
+      return Boolean(c.getContext("webgl2") || c.getContext("webgl"));
+    } catch {
+      return false;
+    }
+  }
+
+  function frameHasLiveCanvas(frame) {
+    try {
+      const doc = frame.contentDocument;
+      if (!doc) return false;
+      const cvs = doc.querySelector("canvas");
+      return Boolean(cvs && cvs.width >= 16 && cvs.height >= 16);
+    } catch {
+      return false;
+    }
+  }
+
+  (async () => {
     const wrap = document.getElementById("avWrap");
-    const img = document.createElement("img");
-    img.src = url;
-    img.alt = "Aither";
-    img.onload = () => { wrap.innerHTML = ""; wrap.appendChild(img); };
-  }).catch(() => {});
+    if (!wrap) return;
+    // Always mount the crisp Aither portrait immediately at z-index 1 so the box is NEVER black/blank.
+    mountPortraitBase(wrap);
+    if (!hasWebGL()) return;
+    let stageUrl = "";
+    try { stageUrl = String((await api.getAvatarStageUrl?.()) || ""); } catch { stageUrl = ""; }
+    if (!stageUrl) return;
+    const frame = document.createElement("iframe");
+    frame.className = "av-stage";
+    frame.title = "Aither 3D VRM";
+    frame.src = stageUrl;
+    let settled = false;
+    let probeTimer = null;
+    const revealStage = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guardTimer);
+      if (probeTimer) clearInterval(probeTimer);
+      window.removeEventListener("message", onStageMsg);
+      frame.classList.add("ready");
+    };
+    const dropStage = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guardTimer);
+      if (probeTimer) clearInterval(probeTimer);
+      window.removeEventListener("message", onStageMsg);
+      try { frame.remove(); } catch {}
+    };
+    const onStageMsg = (ev) => {
+      if (ev.source !== frame.contentWindow) return;
+      const t = ev.data && typeof ev.data === "object" ? String(ev.data.type || "") : "";
+      if (t === "vrm-ready" || t === "avatar-ready" || t === "aither-vrm-ready") revealStage();
+    };
+    window.addEventListener("message", onStageMsg);
+    const guardTimer = setTimeout(dropStage, 14000);
+    frame.addEventListener("load", () => {
+      if (settled) return;
+      if (frameHasLiveCanvas(frame)) { revealStage(); return; }
+      probeTimer = setInterval(() => {
+        if (settled) { clearInterval(probeTimer); return; }
+        if (frameHasLiveCanvas(frame)) revealStage();
+      }, 400);
+    });
+    frame.addEventListener("error", dropStage);
+    wrap.appendChild(frame);
+  })();
 
   async function refresh() {
     try {
@@ -324,6 +412,37 @@
       }
     } catch {}
   }
+  const modeBtn = document.getElementById("modeBtn");
+  const pinBtn = document.getElementById("pinBtn");
+  function syncLeftModeUi(st) {
+    if (!st || typeof st !== "object") return;
+    const isOverlay = Boolean(st.leftOverlay);
+    if (modeBtn) {
+      modeBtn.textContent = isOverlay ? "❐" : "◧";
+      modeBtn.classList.toggle("active", !isOverlay);
+      modeBtn.title = isOverlay
+        ? "Float/Overlay mode: draws over apps without reflowing (click to push apps aside)"
+        : "Push mode: reserves screen space so apps never get covered (click to float over apps)";
+    }
+    if (pinBtn) {
+      pinBtn.classList.toggle("active", !st.autoHideLeft);
+      pinBtn.title = st.autoHideLeft
+        ? "Auto-Hide ON (hover left edge to slide out — click to pin)"
+        : "Pinned ON (click to auto-hide on edge hover)";
+    }
+  }
+  modeBtn?.addEventListener("click", async () => {
+    try {
+      const next = await api.toggleLeftOverlay?.();
+      if (next) syncLeftModeUi(next);
+      else api.run?.("shell.left-overlay");
+    } catch {
+      api.run?.("shell.left-overlay");
+    }
+  });
+  api.onShellState?.((st) => syncLeftModeUi(st));
+  api.getShellState?.().then((st) => syncLeftModeUi(st)).catch(() => {});
+
   refresh();
   setInterval(refresh, 5000);
 })();
