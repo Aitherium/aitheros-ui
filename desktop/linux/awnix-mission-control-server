@@ -2706,6 +2706,360 @@ def _native_studio_state() -> Dict[str, Any]:
     }
 
 
+def _find_tailscale_bin() -> str:
+    for cand in (shutil.which("tailscale"), "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/var/usrlocal/bin/tailscale"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _native_mesh_status() -> dict:
+    """Live AitherMesh (Tailscale/Headscale) topology + local network interfaces."""
+    ts_bin = _find_tailscale_bin()
+    mesh: dict = {
+        "installed": bool(ts_bin),
+        "backend_state": "NotInstalled" if not ts_bin else "Unknown",
+        "self": None,
+        "peers": [],
+        "health": [],
+        "magic_dns_suffix": "",
+    }
+    if ts_bin:
+        try:
+            raw = subprocess.check_output([ts_bin, "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=4.0)
+            ts = json.loads(raw)
+            mesh["backend_state"] = str(ts.get("BackendState") or "Unknown")
+            mesh["health"] = [str(h) for h in (ts.get("Health") or [])]
+            mesh["magic_dns_suffix"] = str(ts.get("MagicDNSSuffix") or "")
+            s = ts.get("Self") or {}
+            mesh["self"] = {
+                "hostname": str(s.get("HostName") or socket.gethostname()),
+                "dns_name": str(s.get("DNSName") or "").rstrip("."),
+                "ips": [str(x) for x in (s.get("TailscaleIPs") or [])],
+                "ip4": next((str(x) for x in (s.get("TailscaleIPs") or []) if "." in str(x)), ""),
+                "os": str(s.get("OS") or "linux"),
+                "online": bool(s.get("Online", True)),
+                "relay": str(s.get("Relay") or ""),
+                "tags": [str(t) for t in (s.get("Tags") or [])],
+            }
+            peers = []
+            for _k, p in (ts.get("Peer") or {}).items():
+                ips = [str(x) for x in (p.get("TailscaleIPs") or [])]
+                ip4 = next((x for x in ips if "." in x), ips[0] if ips else "")
+                cur_addr = str(p.get("CurAddr") or "")
+                relay = str(p.get("Relay") or "")
+                online = bool(p.get("Online", False))
+                link_mode = "offline" if not online else ("direct" if cur_addr else ("relay" if relay else "idle"))
+                peers.append({
+                    "hostname": str(p.get("HostName") or "peer"),
+                    "dns_name": str(p.get("DNSName") or "").rstrip("."),
+                    "ip4": ip4,
+                    "ips": ips,
+                    "os": str(p.get("OS") or ""),
+                    "online": online,
+                    "active": bool(p.get("Active", False)),
+                    "cur_addr": cur_addr,
+                    "relay": relay,
+                    "link_mode": link_mode,
+                    "rx_bytes": int(p.get("RxBytes") or 0),
+                    "tx_bytes": int(p.get("TxBytes") or 0),
+                    "last_seen": str(p.get("LastSeen") or ""),
+                    "tags": [str(t) for t in (p.get("Tags") or [])],
+                })
+            peers.sort(key=lambda x: (not x["online"], x["hostname"].lower()))
+            mesh["peers"] = peers
+        except Exception as exc:
+            mesh["error"] = str(exc)
+
+    # Local network interfaces (ip -j addr)
+    interfaces = []
+    try:
+        raw_ip = subprocess.check_output(["ip", "-j", "addr"], text=True, stderr=subprocess.DEVNULL, timeout=2.5)
+        for iface in json.loads(raw_ip):
+            name = str(iface.get("ifname") or "")
+            if name == "lo" or name.startswith("veth") or name.startswith("cni-"):
+                continue
+            addrs = [
+                f"{a.get('local')}/{a.get('prefixlen')}"
+                for a in (iface.get("addr_info") or [])
+                if a.get("family") in ("inet", "inet6") and a.get("scope") != "link"
+            ]
+            interfaces.append({
+                "name": name,
+                "state": str(iface.get("operstate") or "UNKNOWN"),
+                "mac": str(iface.get("address") or ""),
+                "addrs": addrs,
+            })
+    except Exception:
+        pass
+
+    # Active Wi-Fi / NetworkManager connections
+    wifi = []
+    if shutil.which("nmcli"):
+        try:
+            raw_nm = subprocess.check_output(
+                ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY,RATE", "dev", "wifi", "list", "--rescan", "no"],
+                text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+            )
+            for ln in raw_nm.splitlines():
+                parts = ln.split(":")
+                if len(parts) >= 4 and parts[0] == "yes":
+                    wifi.append({
+                        "ssid": parts[1],
+                        "signal": int(parts[2]) if parts[2].isdigit() else 0,
+                        "security": parts[3],
+                        "rate": parts[4] if len(parts) > 4 else "",
+                    })
+        except Exception:
+            pass
+
+    ws = {}
+    try:
+        wsp = Path.home() / ".aither/workspace.json"
+        if wsp.is_file():
+            ws = json.loads(wsp.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "workspace": ws.get("name") or ws.get("brand") or "Aitherium",
+        "tenant_id": ws.get("tenant_id") or "local",
+        "mesh": mesh,
+        "interfaces": interfaces,
+        "wifi": wifi,
+        "timestamp": time.time(),
+    }
+
+
+def _native_mesh_ping(target: str) -> dict:
+    if not target or not re.match(r"^[a-zA-Z0-9._:-]+$", target):
+        return {"ok": False, "error": "Invalid target"}
+    ts_bin = _find_tailscale_bin()
+    if ts_bin and target.startswith("100."):
+        try:
+            p = subprocess.run([ts_bin, "ping", "-c", "1", "--timeout=3s", target], capture_output=True, text=True, timeout=5.0)
+            out = (p.stdout or p.stderr or "").strip()
+            m = re.search(r"in\s+([0-9.]+)\s*ms", out)
+            via = "direct" if "via " in out and "DERP" not in out else ("derp" if "DERP" in out else "mesh")
+            return {"ok": p.returncode == 0, "target": target, "rtt_ms": float(m.group(1)) if m else None, "via": via, "raw": out[:240]}
+        except Exception as exc:
+            return {"ok": False, "target": target, "error": str(exc)}
+    try:
+        p = subprocess.run(["ping", "-c", "1", "-W", "2", target], capture_output=True, text=True, timeout=4.0)
+        out = (p.stdout or p.stderr or "").strip()
+        m = re.search(r"time=([0-9.]+)\s*ms", out)
+        return {"ok": p.returncode == 0, "target": target, "rtt_ms": float(m.group(1)) if m else None, "via": "icmp", "raw": out[:240]}
+    except Exception as exc:
+        return {"ok": False, "target": target, "error": str(exc)}
+
+
+def _native_mesh_action(action: str) -> dict:
+    adk_bin = shutil.which("adk") or "/usr/local/bin/adk"
+    env = dict(os.environ)
+    env["PATH"] = f"/var/usrlocal/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}"
+    cmd_map = {
+        "join": [adk_bin, "mesh", "join"],
+        "ssh_sync": [adk_bin, "mesh", "ssh-sync"],
+        "status": [adk_bin, "mesh", "status"],
+    }
+    cmd = cmd_map.get(action)
+    if not cmd:
+        return {"ok": False, "error": f"Unknown mesh action: {action}"}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25.0)
+        return {"ok": p.returncode == 0, "action": action, "rc": p.returncode, "output": ((p.stdout or "") + "\n" + (p.stderr or "")).strip()[:800]}
+    except Exception as exc:
+        return {"ok": False, "action": action, "error": str(exc)}
+
+
+MESH_NETWORK_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AitherMesh &amp; Network Manager</title>
+<style>
+  :root {
+    --bg: #07080B; --surf: #0C0E13; --elev: #11151E; --line: #1E2433;
+    --fg: #F1F5F9; --dim: #94A3B8; --muted: #64748B;
+    --cyan: #00E5FF; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 Inter, system-ui, -apple-system, sans-serif; }
+  code, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--surf); position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font: 600 11px/1 "JetBrains Mono", monospace; border: 1px solid var(--line); background: var(--elev); color: var(--dim); }
+  .pill.good { color: var(--good); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .pill.bad { color: var(--bad); border-color: rgba(248,113,113,0.35); background: rgba(248,113,113,0.1); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button, a.btn { background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 11px; font: 600 12px/1 Inter, sans-serif; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover, a.btn:hover { border-color: var(--cyan); color: #fff; }
+  button.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 16px 18px 28px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+  @media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .card.full { grid-column: 1 / -1; }
+  .chdr { display: flex; align-items: center; justify-content: space-between; font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; }
+  #topo { width: 100%; height: 320px; background: #080A0F; border: 1px solid var(--line); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font: 600 10.5px/1 "JetBrains Mono", monospace; text-transform: uppercase; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid rgba(30,36,51,0.65); vertical-align: middle; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .if-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+  .if-box { background: var(--elev); border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 4px; }
+  #toast { font: 12px/1.4 "JetBrains Mono", monospace; color: var(--dim); background: var(--elev); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; display: none; max-height: 140px; overflow: auto; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">
+    <span style="color:var(--cyan)">◈</span>
+    <span>AitherMesh &amp; Network Manager</span>
+    <span id="statePill" class="pill">Loading…</span>
+    <span id="selfIpPill" class="pill mono">—</span>
+  </div>
+  <div class="actions">
+    <button class="primary" onclick="refresh()">↻ Refresh</button>
+    <button onclick="runAction('join')">⚡ Join / Sync Mesh</button>
+    <button onclick="runAction('ssh_sync')">🔑 SSH Matrix Sync</button>
+    <a class="btn" href="/">← Mission Control</a>
+  </div>
+</div>
+<div class="wrap">
+  <div class="card">
+    <div class="chdr"><span>Live Mesh Topology</span><span id="peerCount" class="mono">0 peers</span></div>
+    <svg id="topo" viewBox="0 0 640 320"></svg>
+    <div id="toast"></div>
+  </div>
+  <div class="card">
+    <div class="chdr"><span>Local Network &amp; Wi-Fi</span><span id="wsLabel" class="mono">—</span></div>
+    <div id="wifiBox" class="if-grid"></div>
+    <div class="chdr" style="margin-top:4px"><span>Interfaces</span></div>
+    <div id="ifaceBox" class="if-grid"></div>
+  </div>
+  <div class="card full">
+    <div class="chdr"><span>AitherMesh Peers</span><span class="mono">Click Ping for live RTT</span></div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Node</th><th>Mesh IP</th><th>Link</th><th>Tags</th><th>Traffic (RX / TX)</th><th>Ping</th></tr></thead>
+        <tbody id="peerRows"><tr><td colspan="6" style="color:var(--muted)">Loading peers…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<script>
+const fmtBytes = (b) => {
+  if (!b) return "0 B";
+  const u = ["B","KB","MB","GB"]; let i = 0; let v = b;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i ? 1 : 0) + " " + u[i];
+};
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.style.display = "block";
+  t.textContent = msg;
+}
+async function pingPeer(ip, btn) {
+  const prev = btn.textContent;
+  btn.textContent = "…";
+  try {
+    const r = await fetch("/api/mesh/ping", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({target: ip}),
+    }).then(x => x.json());
+    btn.textContent = r.ok && r.rtt_ms != null ? `${r.rtt_ms.toFixed(1)} ms (${r.via})` : (r.ok ? "OK" : "Timeout");
+    if (r.raw) showToast(`ping ${ip}: ${r.raw}`);
+  } catch (e) {
+    btn.textContent = "Err";
+  }
+}
+async function runAction(action) {
+  showToast(`Running adk mesh ${action}…`);
+  const r = await fetch("/api/mesh/action", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action}),
+  }).then(x => x.json());
+  showToast(r.output || r.error || JSON.stringify(r));
+  await refresh();
+}
+function renderTopo(selfNode, peers) {
+  const svg = document.getElementById("topo");
+  const cx = 320, cy = 160, rad = 112;
+  let html = "";
+  const list = peers.slice(0, 12);
+  list.forEach((p, idx) => {
+    const ang = (Math.PI * 2 * idx) / Math.max(list.length, 1) - Math.PI / 2;
+    const x = cx + Math.cos(ang) * rad;
+    const y = cy + Math.sin(ang) * rad;
+    const col = !p.online ? "#334155" : (p.link_mode === "direct" ? "#34D399" : "#F59E0B");
+    const dash = p.link_mode === "direct" ? "" : 'stroke-dasharray="4 4"';
+    html += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="${col}" stroke-width="1.5" ${dash} opacity="0.75"/>`;
+    html += `<g style="cursor:pointer" onclick="showToast('Peer ${p.hostname} (${p.ip4}) · ${p.link_mode}')">`;
+    html += `<circle cx="${x}" cy="${y}" r="18" fill="#0C0E13" stroke="${col}" stroke-width="1.8"/>`;
+    html += `<text x="${x}" y="${y+3}" text-anchor="middle" fill="#F1F5F9" font-size="9" font-family="JetBrains Mono,monospace">${p.hostname.slice(0,10)}</text>`;
+    html += `<text x="${x}" y="${y+30}" text-anchor="middle" fill="#94A3B8" font-size="8.5" font-family="JetBrains Mono,monospace">${p.ip4 || ""}</text>`;
+    html += `</g>`;
+  });
+  const sname = (selfNode && selfNode.hostname) || "this-node";
+  const sip = (selfNode && selfNode.ip4) || "offline";
+  html += `<circle cx="${cx}" cy="${cy}" r="28" fill="#11151E" stroke="#00E5FF" stroke-width="2.2"/>`;
+  html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="#00E5FF" font-size="10" font-weight="700" font-family="JetBrains Mono,monospace">${sname.slice(0,11)}</text>`;
+  html += `<text x="${cx}" y="${cy+11}" text-anchor="middle" fill="#CBD5E1" font-size="8.5" font-family="JetBrains Mono,monospace">${sip}</text>`;
+  svg.innerHTML = html;
+}
+async function refresh() {
+  const d = await fetch("/api/mesh/status").then(x => x.json());
+  const m = d.mesh || {};
+  const st = document.getElementById("statePill");
+  st.textContent = m.backend_state || "Unknown";
+  st.className = "pill " + (m.backend_state === "Running" ? "good" : (m.installed ? "warn" : "bad"));
+  document.getElementById("selfIpPill").textContent = (m.self && m.self.ip4) || "no mesh IP";
+  document.getElementById("wsLabel").textContent = `${d.workspace} · ${d.tenant_id}`;
+  const peers = m.peers || [];
+  const onlineCount = peers.filter(p => p.online).length;
+  document.getElementById("peerCount").textContent = `${onlineCount}/${peers.length} online`;
+  renderTopo(m.self, peers);
+
+  const tbody = document.getElementById("peerRows");
+  tbody.innerHTML = peers.length ? peers.map(p => {
+    const cls = !p.online ? "bad" : (p.link_mode === "direct" ? "good" : "warn");
+    const tags = (p.tags || []).join(", ") || "—";
+    return `<tr>
+      <td><b>${p.hostname}</b><div class="mono" style="font-size:10.5px;color:var(--muted)">${p.os}</div></td>
+      <td class="mono">${p.ip4 || "—"}</td>
+      <td><span class="pill ${cls}">${p.link_mode}${p.relay ? " · " + p.relay : ""}</span></td>
+      <td class="mono" style="font-size:11px;color:var(--dim)">${tags}</td>
+      <td class="mono" style="font-size:11px;color:var(--dim)">${fmtBytes(p.rx_bytes)} / ${fmtBytes(p.tx_bytes)}</td>
+      <td>${p.ip4 ? `<button onclick="pingPeer('${p.ip4}', this)">Ping</button>` : "—"}</td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="6" style="color:var(--muted)">No peers visible (join AitherMesh first).</td></tr>`;
+
+  const wbox = document.getElementById("wifiBox");
+  wbox.innerHTML = (d.wifi && d.wifi.length) ? d.wifi.map(w => `
+    <div class="if-box">
+      <div style="display:flex;justify-content:space-between"><b>📶 ${w.ssid}</b><span class="pill good">${w.signal}%</span></div>
+      <div class="mono" style="font-size:11px;color:var(--dim)">${w.security || "open"} · ${w.rate}</div>
+    </div>`).join("") : `<div class="if-box"><span style="color:var(--muted)">No active Wi-Fi reported (wired or nmcli idle)</span></div>`;
+
+  const ibox = document.getElementById("ifaceBox");
+  ibox.innerHTML = (d.interfaces || []).map(i => `
+    <div class="if-box">
+      <div style="display:flex;justify-content:space-between"><b class="mono">${i.name}</b><span class="pill ${i.state==='UP'?'good':''}">${i.state}</span></div>
+      <div class="mono" style="font-size:11px;color:var(--dim)">${(i.addrs || []).join(", ") || "no IP"}</div>
+    </div>`).join("");
+}
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>
+"""
+
+
 def _render_native_obsidian_hub(mode: str) -> str:
     cfg_map = {
         "ops": ("Ops Board", "Live fleet health, local sovereign daemons, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status and top open decisions"),
@@ -2721,6 +3075,7 @@ def _render_native_obsidian_hub(mode: str) -> str:
         ("/fusion", "Fusion"),
         ("/brain", "Brain"),
         ("/decisions", "Decisions"),
+        ("/mesh", "Mesh & Net"),
         ("/studio", "Studio"),
         ("/draw", "Draw"),
         ("http://127.0.0.1:8224/#publish", "AitherOne"),
@@ -5736,6 +6091,12 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/decisions":
             self._send(200, DECISIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/mesh":
+            self._send(200, MESH_NETWORK_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/mesh/status":
+            self._json(200, _native_mesh_status())
+            return
         if p == "/expeditions":
             self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -6013,6 +6374,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/tasks/action":
             res = _cog.run_task_action(data if isinstance(data, dict) else {})
             self._json(200 if res.get("ok") else 400, res)
+            return
+        if p == "/api/mesh/ping":
+            target = str((data or {}).get("target") or "").strip()
+            self._json(200, _native_mesh_ping(target))
+            return
+        if p == "/api/mesh/action":
+            action = str((data or {}).get("action") or "").strip()
+            self._json(200, _native_mesh_action(action))
             return
 
         if p == "/api/decisions/answer":
