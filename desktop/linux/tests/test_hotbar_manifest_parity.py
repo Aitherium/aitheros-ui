@@ -61,7 +61,22 @@ def test_awnix_mmo_hotbar_matches_manifest():
     assert m.DEFAULT_LEFT_WING_PAGES[0] == [it["id"] for it in data["left_wing"]]
     assert m.DOMAIN_WING_ORDER["code"][:4] == [it["id"] for it in data["right_wing"]["CODE"]]
 
-    # If Windows D:\desk has a vendored copy, assert exact byte/JSON parity
+    # If Windows D:\desk has a vendored copy, assert strict parity on shared fields/slots
+    # while allowing Windows's intentional apps_2[3] (AitherOne) and apps_2[9] (Dreams).
     win_vendor = Path("/var/mnt/d/desk/vendor/hotbar-manifest.json")
     if win_vendor.is_file():
-        assert json.loads(win_vendor.read_text(encoding="utf-8")) == data
+        win_data = json.loads(win_vendor.read_text(encoding="utf-8"))
+        assert win_data["version"] == data["version"]
+        assert win_data["left_wing"] == data["left_wing"]
+        assert win_data["layers"]["apps_1"] == data["layers"]["apps_1"]
+        assert win_data["right_wing"] == data["right_wing"]
+        win_apps2 = win_data["layers"]["apps_2"]
+        linux_apps2 = data["layers"]["apps_2"]
+        assert len(win_apps2) == len(linux_apps2)
+        for idx, (w_slot, l_slot) in enumerate(zip(win_apps2, linux_apps2)):
+            if idx == 3:
+                assert (w_slot.get("id"), w_slot.get("label")) == ("slot_aitherone", "AitherOne")
+            elif idx == 9:
+                assert (w_slot.get("id"), w_slot.get("label")) == ("slot_dreams", "Dreams")
+            else:
+                assert w_slot == l_slot, f"apps_2[{idx}] diverged: {w_slot} != {l_slot}"

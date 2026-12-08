@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS awcopilot</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #07080B; color: #E8F0F8;
+    font: 12px/1.4 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .side {
+    display: flex; flex-direction: column; height: 100%;
+    padding: 10px; gap: 8px; border-left: 1px solid #1E2433;
+  }
+  .hdr {
+    display: flex; align-items: center; gap: 6px;
+    -webkit-app-region: drag; cursor: grab; user-select: none;
+  }
+  .hdr:active { cursor: grabbing; }
+  .hdr button { -webkit-app-region: no-drag; }
+  .hdr-title { flex: 1; font-weight: 700; font-size: 13px; }
+  .hdr-title span { color: #00E5FF; font-weight: 500; font-size: 11px; margin-left: 5px; }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    transition: background 90ms ease, border-color 90ms ease;
+  }
+  .icon-btn { padding: 4px 8px; border-radius: 7px; color: #8A94B0; border: 1px solid transparent; }
+  .icon-btn:hover { background: #141824; color: #FFF; border-color: #1E2433; }
+  .tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .tab {
+    background: #0C0E13; border: 1px solid #1E2433; border-radius: 7px;
+    padding: 5px 4px; color: #8A94B0; font-weight: 600; font-size: 11px;
+  }
+  .tab.active { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.60); color: #00E5FF; }
+  .pane { flex: 1; display: none; flex-direction: column; gap: 7px; min-height: 0; overflow-y: auto; }
+  .pane.on { display: flex; }
+  .pane::-webkit-scrollbar, .thread::-webkit-scrollbar { width: 5px; }
+  .pane::-webkit-scrollbar-thumb, .thread::-webkit-scrollbar-thumb { background: #252D40; border-radius: 4px; }
+  .row { display: flex; gap: 6px; }
+  .action-btn {
+    flex: 1; background: #0C0E13; border: 1px solid #1E2433; border-radius: 8px;
+    padding: 6px 8px; color: #DCE6F2; font-size: 11.5px;
+  }
+  .action-btn:hover { background: #141824; border-color: rgba(0,229,255,0.40); color: #FFF; }
+  .thread {
+    flex: 1; overflow-y: auto; background: #0C0E13; border: 1px solid #1E2433;
+    border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .msg { padding: 7px 9px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+  .msg.sys { color: #8A94B0; font-size: 11.5px; padding: 2px; }
+  .msg.me { align-self: flex-end; background: #141A29; border: 1px solid #25304A; }
+  .msg.ai { align-self: flex-start; background: rgba(0,229,255,0.08); border: 1px solid rgba(0,229,255,0.22); }
+  .chk { display: flex; align-items: center; gap: 6px; color: #8A94B0; font-size: 11.5px; cursor: pointer; }
+  .composer { display: flex; gap: 6px; }
+  input[type="text"], textarea {
+    background: #0C0E13; color: #E8F0F8; border: 1px solid #1E2433;
+    border-radius: 8px; padding: 7px 9px; font: inherit; outline: none;
+  }
+  input[type="text"] { flex: 1; }
+  input[type="text"]:focus, textarea:focus { border-color: #00E5FF; }
+  .primary {
+    background: rgba(0,229,255,0.16); border: 1px solid rgba(0,229,255,0.55);
+    border-radius: 8px; padding: 7px 14px; color: #00E5FF; font-weight: 700;
+  }
+  .primary:hover { background: rgba(0,229,255,0.28); }
+  .card {
+    background: #0C0E13; border: 1px solid #1E2433; border-radius: 10px;
+    padding: 9px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .spirit-btn {
+    width: 100%; background: #0C0E13; border: 1px solid #1E2433; border-radius: 10px;
+    padding: 8px 10px; justify-content: flex-start; gap: 9px;
+  }
+  .spirit-btn:hover { background: #141824; border-color: rgba(0,229,255,0.42); }
+  .mono { font: 11px/1.45 "JetBrains Mono", "Consolas", monospace; }
+  .muted { color: #8A94B0; font-size: 11px; }
+  .sec { color: #6B7694; font: 700 10px/1.2 "JetBrains Mono", monospace; letter-spacing: 0.7px; margin-top: 4px; }
+  textarea#notesBox { flex: 1; resize: none; line-height: 1.5; }
+  .mini-handle {
+    display: none; width: 100%; height: 100%; cursor: pointer;
+    background: linear-gradient(180deg, rgba(0,229,255,0.16), rgba(0,229,255,0.48), rgba(0,229,255,0.16));
+    border-left: 2px solid #00E5FF;
+  }
+  body.minimized .side { display: none; }
+  body.minimized .mini-handle { display: block; }
+</style>
+</head>
+<body>
+<div class="mini-handle" id="miniHandle" title="Hover or click to expand awcopilot"></div>
+<div class="side">
+  <div class="hdr">
+    <div class="hdr-title">✦ awcopilot <span id="hostBadge">● AitherOS</span></div>
+    <button class="icon-btn" id="autoHideBtn" title="Toggle Auto-Hide (hover right edge to slide out)">◨ Auto-Hide</button>
+    <button class="icon-btn" id="closeBtn" title="Hide awcopilot">✕</button>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="connect">Copilot</button>
+    <button class="tab" data-tab="spirits">Spirits</button>
+    <button class="tab" data-tab="system">System</button>
+    <button class="tab" data-tab="inbox">Inbox</button>
+    <button class="tab" data-tab="notes">Notes</button>
+  </div>
+
+  <!-- TAB 1: AWCOPILOT -->
+  <div class="pane on" id="pane-connect">
+    <div class="row">
+      <button class="action-btn" data-cmd="input.dictate">🎙 Dictate</button>
+      <button class="action-btn" data-cmd="app.expeditions">✦ Expeditions</button>
+      <button class="action-btn" data-cmd="spirit.atlas">◈ Atlas PM</button>
+    </div>
+    <div class="thread" id="thread">
+      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or open Living OS.</div>
+    </div>
+    <label class="chk"><input type="checkbox" id="speakChk" /> Speak replies (Chatterbox-Turbo)</label>
+    <div class="composer">
+      <input type="text" id="chatInput" placeholder="Ask Aither…" />
+      <button class="primary" id="askBtn">Ask</button>
+    </div>
+  </div>
+
+  <!-- TAB 2: SPIRITS -->
+  <div class="pane" id="pane-spirits"></div>
+
+  <!-- TAB 3: REAL SYSTEM + FLEET PULSE -->
+  <div class="pane" id="pane-system">
+    <div class="card mono" id="hwCard">Reading GPU & host telemetry…</div>
+    <div class="card mono" id="fleetCard">Querying pulse.aitherium.com…</div>
+    <div class="sec">TOP PROCESSES</div>
+    <div class="card mono" id="procCard">Loading…</div>
+  </div>
+
+  <!-- TAB 4: INBOX -->
+  <div class="pane" id="pane-inbox">
+    <div class="sec" id="inbTitle">PENDING DECISIONS</div>
+    <div id="inbList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <button class="primary" data-cmd="inbox.open" style="margin-top:4px;">↗ Open Full Inbox</button>
+  </div>
+
+  <!-- TAB 5: NOTES -->
+  <div class="pane" id="pane-notes">
+    <textarea id="notesBox" placeholder="Obsidian scratchpad — auto-saved to ~/.aither/notes.md…"></textarea>
+    <div class="muted" id="notesStatus">Auto-saved to ~/.aither/notes.md</div>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const SPIRITS = [
+    ["Aither", "Prime Orchestrator", "#00E5FF", "app.cmdctr"],
+    ["Atlas", "PM · Expeditions & Ops", "#F59E0B", "spirit.atlas"],
+    ["Demiurge", "Code Forge & Builds", "#8B5CF6", "spirit.demiurge"],
+    ["Lyra", "Deep Research", "#38BDF8", "spirit.lyra"],
+    ["Iris", "Media & ArtCraft", "#EC4899", "app.artcraft"],
+    ["Vera", "Specs & Docs", "#4ADE80", "app.aitherone"],
+    ["Saga", "Worlds & Story", "#FACC15", "spirit.saga"],
+    ["Hera", "Newsroom & Pulse", "#FB7185", "app.pulse"],
+  ];
+
+  function selectTab(id) {
+    const raw = String(id || "").trim().toLowerCase();
+    const norm = (raw === "chat" || raw === "messenger") ? "connect" : raw;
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === norm));
+    document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${norm}`));
+    if (raw === "chat" || raw === "messenger") {
+      setTimeout(() => { try { document.getElementById("chatInput")?.focus(); } catch {} }, 40);
+    }
+  }
+  document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
+  api.onTab?.((t) => {
+    if (t === "__right_min") { document.body.classList.add("minimized"); return; }
+    if (t === "__right_max") { document.body.classList.remove("minimized"); return; }
+    if (t) selectTab(t);
+  });
+
+  document.getElementById("closeBtn").addEventListener("click", () => api.run?.("shell.sidecar-close"));
+  document.getElementById("autoHideBtn")?.addEventListener("click", () => api.run?.("shell.autohide-right"));
+  document.getElementById("miniHandle")?.addEventListener("click", () => api.run?.("shell.autohide-right"));
+  document.querySelectorAll("[data-cmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+
+  // Populate Spirits
+  const spPane = document.getElementById("pane-spirits");
+  for (const [name, role, col, cmd] of SPIRITS) {
+    const b = document.createElement("button");
+    b.className = "spirit-btn";
+    b.innerHTML = `<span style="color:${col};font-size:15px">✦</span><div style="flex:1;text-align:left"><b>${name}</b><div class="muted">${role}</div></div><span class="muted">→</span>`;
+    b.addEventListener("click", () => api.run?.(cmd));
+    spPane.appendChild(b);
+  }
+
+  // Chat
+  const thread = document.getElementById("thread");
+  const input = document.getElementById("chatInput");
+  const speakChk = document.getElementById("speakChk");
+  function appendMsg(cls, txt) {
+    const d = document.createElement("div");
+    d.className = `msg ${cls}`;
+    d.textContent = txt;
+    thread.appendChild(d);
+    thread.scrollTop = thread.scrollHeight;
+  }
+  async function sendChat() {
+    const q = input.value.trim();
+    if (!q) return;
+    input.value = "";
+    appendMsg("me", q);
+    const ans = await api.ask?.(q, speakChk.checked).catch((e) => `(error: ${e})`);
+    appendMsg("ai", ans || "(no reply)");
+  }
+  document.getElementById("askBtn").addEventListener("click", sendChat);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
+
+  // Notes
+  const notesBox = document.getElementById("notesBox");
+  api.loadNotes?.().then((t) => { if (typeof t === "string") notesBox.value = t; }).catch(() => {});
+  let noteTimer = null;
+  notesBox.addEventListener("input", () => {
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => api.saveNotes?.(notesBox.value), 350);
+  });
+
+  // Live Telemetry + Pulse + Inbox
+  async function refresh() {
+    try {
+      const t = await api.getTelemetry?.();
+      if (t) {
+        document.getElementById("hostBadge").textContent = `● ${t.hostname || "host"}`;
+        document.getElementById("hwCard").innerHTML =
+          `<b>${(t.platform || "").toUpperCase()} · ${t.hostname || "host"}</b><br>` +
+          `RAM: <b>${t.ramUsedGb}/${t.ramTotGb} GB</b> (${t.ramPct}%) · CPUs: ${t.cpus || "?"}<br>` +
+          `GPU: <span style="color:#4ADE80">${t.gpuName || "GPU"}</span> ${t.vramUsed || 0}/${t.vramTot || 0} MiB · ${t.gpuUtil || 0}% · ${t.gpuTemp || 0}°C`;
+        const procs = (t.procs || []).slice(0, 12);
+        document.getElementById("procCard").textContent = procs.length
+          ? procs.map((p) => `${String(p.pid).padStart(6)}  ${String(p.mb).padStart(5)}M  ${p.name}`).join("\n")
+          : "No process rows";
+      }
+      const p = await api.getPulse?.();
+      const fc = document.getElementById("fleetCard");
+      if (p && Array.isArray(p.hosts) && p.hosts.length) {
+        fc.innerHTML = "<b>FLEET PULSE (LIVE)</b><br>" + p.hosts.map((h) => {
+          const col = h.stale ? "#F59E0B" : "#4ADE80";
+          return `<span style="color:${col}">●</span> <b>${h.host}</b> ${h.units_active ?? "?"}/${h.units_total ?? "?"} up · fail ${h.failed ?? 0} · ${h.age_s ?? "?"}s`;
+        }).join("<br>");
+      } else {
+        fc.textContent = `Fleet Pulse: ${(p && p.error) || "offline"}`;
+      }
+      const inb = await api.getInbox?.();
+      const list = document.getElementById("inbList");
+      document.getElementById("inbTitle").textContent = `PENDING DECISIONS (${(inb || []).length})`;
+      list.innerHTML = "";
+      if (!inb || !inb.length) {
+        const d = document.createElement("div"); d.className = "muted"; d.textContent = "No pending decision cards."; list.appendChild(d);
+      } else {
+        for (const item of inb.slice(0, 10)) {
+          const c = document.createElement("div"); c.className = "card";
+          c.innerHTML = `<div>${String(item.summary || item.id).replace(/</g, "&lt;")}</div><div class="muted">${item.id || ""} · ${item.status || "waiting"}</div>`;
+          list.appendChild(c);
+        }
+      }
+    } catch {}
+  }
+  refresh();
+  setInterval(refresh, 6000);
+})();
+</script>
+</body>
+</html>

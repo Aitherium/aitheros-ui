@@ -14,7 +14,7 @@
   }
   .bar {
     height: 100%; width: 100%; display: flex; align-items: center; justify-content: space-between;
-    padding: 3px 10px; gap: 8px;
+    padding: 3px 10px; gap: 8px; overflow: hidden;
     background: linear-gradient(180deg, #090C12 0%, #05070B 100%);
     border-top: 1px solid #1B2333;
   }
@@ -37,9 +37,9 @@
   .q-ic:hover { color: #F1F5F9; background: #111725; border-color: #222D44; }
   .wing {
     display: flex; align-items: center; gap: 5px; height: 100%; max-height: 52px; padding: 2px 5px; border-radius: 9px;
-    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08); flex: none;
+    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08); flex: 0 1 auto; min-width: 0;
   }
-  .wing .slot { min-width: 78px; max-width: 94px; flex: 0 0 84px; }
+  .wing .slot { min-width: 72px; max-width: 94px; flex: 0 1 84px; }
   .wing-badge {
     font: 700 9px/1 var(--font-mono, "JetBrains Mono", monospace);
     letter-spacing: 0.8px; color: #00E5FF; padding: 0 6px; text-transform: uppercase;
@@ -68,7 +68,7 @@
     padding: 1px 5px; border-radius: 4px; pointer-events: none; letter-spacing: 0.15px;
   }
   .deck {
-    display: flex; align-items: center; gap: 5px; flex: 1; height: 100%; max-height: 52px; max-width: 1260px; margin: 0 auto;
+    display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: 100%; max-height: 52px; max-width: 1260px; margin: 0 auto;
     padding: 2px 5px; border-radius: 9px;
     background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08);
   }
@@ -84,7 +84,8 @@
   }
   .pager-lbl.apps { color: #38BDF8; }
   .pager-lbl.input { color: #FB7185; }
-  .pager-lbl.spirits { color: #34D399; }
+  .pager-lbl.brain { color: #34D399; }
+  .pager-lbl.spirits { color: #F472B6; }
   .arr { color: #64748B; font-size: 9px; padding: 2px 4px; border-radius: 4px; }
   .arr:hover { color: #F8FAFC; background: #182133; }
   .axis-tag {
@@ -97,7 +98,8 @@
   .dot.on { width: 14px; border-radius: 999px; background: #A855F7; box-shadow: 0 0 8px rgba(168,85,247,0.65); }
   .dot.apps.on { background: #38BDF8; box-shadow: 0 0 8px rgba(56,189,248,0.65); }
   .dot.input.on { background: #FB7185; box-shadow: 0 0 8px rgba(251,113,133,0.65); }
-  .dot.spirits.on { background: #34D399; box-shadow: 0 0 8px rgba(52,211,153,0.65); }
+  .dot.brain.on { background: #34D399; box-shadow: 0 0 8px rgba(52,211,153,0.65); }
+  .dot.spirits.on { background: #F472B6; box-shadow: 0 0 8px rgba(244,114,182,0.65); }
   .slots { display: flex; flex: 1; height: 100%; align-items: stretch; gap: 5px; min-width: 0; }
   .slot {
     flex: 1; min-width: 0; height: 100%; min-height: 0; max-height: 48px; padding: 2px 4px;
@@ -140,6 +142,21 @@
   .user-btn:hover { background: #111725; color: #FFF; }
   .user-btn svg { width: 13px; height: 13px; color: #38BDF8; }
   .clock-box { text-align: right; font-size: 10px; line-height: 1.25; color: #CBD5E1; min-width: 58px; }
+  @media (max-width: 1840px) {
+    .bar { padding: 3px 6px; gap: 6px; }
+    .wing { gap: 4px; padding: 2px 4px; }
+    .wing .slot { min-width: 64px; max-width: 82px; flex: 0 1 74px; }
+    .pager { min-width: 128px; padding: 0 6px; }
+    .pager-lbl { min-width: 70px; font-size: 9.5px; }
+  }
+  @media (max-width: 1480px) {
+    .wing .slot { min-width: 54px; flex: 0 1 64px; }
+    .wing-badge { display: none; }
+    .pager { min-width: 112px; padding: 0 5px; }
+    .slots { gap: 3px; }
+    .slot .k { font-size: 8px; padding: 1px 3px; }
+    .slot .lb { font-size: 8.5px; }
+  }
 </style>
 </head>
 <body>
@@ -214,11 +231,11 @@
     brain_pillars: { id: "brain_pillars", ic: "brain",  lb: "6-Pillars", cmd: "app.pillars",     hk: "C+A+S+2", seq: "←→↑↑",     title: "6-Pillars Brain (matches awnix0 :9446/brain) · Hotkey: Ctrl+Alt+Shift+2 · Stratagem: ←→↑↑" },
     copilot:       { id: "copilot",       ic: "chat",   lb: "Copilot",   cmd: "shell.sidecar",   hk: "C+A+S+C", gesture: "4F↘", seq: "→→↑", title: "Copilot Rail · Hotkey: Ctrl+Alt+Shift+C · Gesture: 4F↘ · Stratagem: →→↑" },
     deep_research: { id: "deep_research", ic: "search", lb: "Research",  cmd: "spirit.lyra",     hk: "C+A+S+3", seq: "Shift+↑←←", title: "Research (Lyra) · Hotkey: Ctrl+Alt+Shift+3 · Stratagem: Shift+↑←←" },
-    voice_council: { id: "voice_council", ic: "users",  lb: "Council",   cmd: "spirit.aither",   hk: "C+A+S+4", gesture: "4F↑", seq: "↑↓→←↑", title: "8-Way Council · Hotkey: Ctrl+Alt+Shift+4 · Gesture: 4F↑ · Stratagem: ↑↓→←↑" },
+    voice_council: { id: "voice_council", ic: "users",  lb: "Council",   cmd: "app.cmdctr",      hk: "C+A+S+4", gesture: "4F↑", seq: "↑↓→←↑", title: "8-Way Council · Hotkey: Ctrl+Alt+Shift+4 · Gesture: 4F↑ · Stratagem: ↑↓→←↑" },
     read_card:     { id: "read_card",     ic: "volume", lb: "ReadCard",  cmd: "read.aloud",      hk: "C+A+V",   seq: "Alt+↑←→",  title: "ReadCard · Hotkey: Ctrl+Alt+V · Stratagem: Alt+↑←→" },
     decisions_hub: { id: "decisions_hub", ic: "check",  lb: "Decisions", cmd: "inbox.open",      hk: "C+A+S+5", seq: "↓↓←↑→",    title: "Decision Cards · Hotkey: Ctrl+Alt+Shift+5 · Stratagem: ↓↓←↑→" },
     media_gen:     { id: "media_gen",     ic: "image",  lb: "Studio",    cmd: "spirit.iris",     hk: "C+A+S+6", seq: "Shift+→↑→", title: "Iris Media Studio · Hotkey: Ctrl+Alt+Shift+6 · Stratagem: Shift+→↑→" },
-    strata_files:  { id: "strata_files",  ic: "folder", lb: "Strata",    cmd: "files.open",      hk: "Win+E",   seq: "→↓→",      title: "AitherStrata Files · Hotkey: Win+E · Stratagem: →↓→" },
+    strata_files:  { id: "strata_files",  ic: "folder", lb: "Strata",    cmd: "app.strata",      hk: "Win+E",   seq: "→↓→",      title: "AitherStrata Files · Hotkey: Win+E · Stratagem: →↓→" },
     fleet_pulse:   { id: "fleet_pulse",   ic: "heart",  lb: "Pulse",     cmd: "app.pulse",       hk: "C+A+S+7", seq: "Shift+↓↓↑", title: "Fleet Pulse · Hotkey: Ctrl+Alt+Shift+7 · Stratagem: Shift+↓↓↑" },
   };
   const DOMAIN_WING_ORDER = {
@@ -262,20 +279,13 @@
     return u.count * Math.exp(-Math.LN2 * (age / HALF_LIFE_MS));
   }
 
-  const CATEGORIES = [
-    { id: "apps",    levels: [0, 1] },
-    { id: "skills",  levels: [2, 3, 4] },
-    { id: "input",   levels: [5, 6] },
-    { id: "spirits", levels: [7] },
-  ];
-
   // Canonical APPS I & APPS II slots (1:1 parity with awnix0)
   const CANONICAL_APPS_1 = [
     { id: "agy",        k: "F1",  ic: "code",     lb: "AGY",        cmd: "app.agy",        c: "#00E5FF", hi: true },
     { id: "cmdctr",     k: "F2",  ic: "grid",     lb: "CmdCtr",     cmd: "app.cmdctr",     c: "#38BDF8" },
     { id: "awsh",       k: "F3",  ic: "term",     lb: "awsh",       cmd: "terminal.open",  c: "#A855F7" },
     { id: "browser",    k: "F4",  ic: "globe",    lb: "Browser",    cmd: "browser.open",   c: "#22D3EE" },
-    { id: "strata",     k: "F5",  ic: "folder",   lb: "Strata",     cmd: "files.open",     c: "#F59E0B" },
+    { id: "strata",     k: "F5",  ic: "folder",   lb: "Strata",     cmd: "app.strata",     c: "#F59E0B" },
     { id: "iris",       k: "F6",  ic: "image",    lb: "Iris",       cmd: "spirit.iris",    c: "#EC4899" },
     { id: "draw",       k: "F7",  ic: "edit",     lb: "Draw",       cmd: "app.draw",       c: "#F472B6", hk: "C+A+D" },
     { id: "snip",       k: "F8",  ic: "scissors", lb: "Snip",       cmd: "snip.region",    c: "#22D3EE", hk: "Win+S+S" },
@@ -283,7 +293,7 @@
     { id: "rolodex",    k: "F10", ic: "layers",   lb: "Rolodex",    cmd: "rolodex.open",   c: "#00E5FF" },
   ];
   const CANONICAL_APPS_2 = [
-    { id: "aitherchat", k: "F1",  ic: "chat",     lb: "AitherChat", cmd: "spirit.aither",  c: "#38BDF8" },
+    { id: "aitherchat", k: "F1",  ic: "chat",     lb: "AitherChat", cmd: "chat.open",      c: "#38BDF8" },
     { id: "eusyra",     k: "F2",  ic: "sparkles", lb: "Eusyra",     cmd: "app.eusyra",     c: "#A855F7" },
     { id: "mediaforge", k: "F3",  ic: "image",    lb: "MediaForge", cmd: "app.mediaforge", c: "#FB923C" },
     { id: "aitherone",  k: "F4",  ic: "layers",   lb: "AitherOne",  cmd: "app.aitherone",  c: "#34D399" },
@@ -303,13 +313,13 @@
       items: [
         { k: "F1", ic: "search", lb: "Research", cmd: "spirit.lyra", c: "#CBD5E1" },
         { k: "F2", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#CBD5E1" },
-        { k: "F3", ic: "eye", lb: "ScreenAI", cmd: "snip.region", c: "#CBD5E1" },
+        { k: "F3", ic: "eye", lb: "ScreenAI", cmd: "orb.ask-screen", c: "#CBD5E1" },
         { k: "F4", ic: "keyboard", lb: "TouchKeys", cmd: "input.qwerty", c: "#CBD5E1" },
         { k: "F5", ic: "brain", lb: "6-Pillars", cmd: "app.pillars", c: "#CBD5E1" },
-        { k: "F6", ic: "users", lb: "Council", cmd: "spirit.aither", c: "#CBD5E1", hi: true },
-        { k: "F7", ic: "share", lb: "SkillHub", cmd: "app.expeditions", c: "#CBD5E1" },
+        { k: "F6", ic: "users", lb: "Council", cmd: "app.cmdctr", c: "#CBD5E1", hi: true },
+        { k: "F7", ic: "share", lb: "SkillHub", cmd: "app.skills", c: "#CBD5E1" },
         { k: "F8", ic: "image", lb: "Studio", cmd: "spirit.iris", c: "#CBD5E1" },
-        { k: "F9", ic: "volume", lb: "ReadCard", cmd: "talk.toggle", c: "#CBD5E1" },
+        { k: "F9", ic: "volume", lb: "ReadCard", cmd: "read.aloud", c: "#CBD5E1" },
         { k: "F10", ic: "check", lb: "VeraSpec", cmd: "spirit.vera", c: "#CBD5E1" },
       ],
     },
@@ -321,9 +331,9 @@
         { k: "F3", ic: "keyboard", lb: "TouchKeys", cmd: "input.qwerty", c: "#22D3EE" },
         { k: "F4", ic: "brain", lb: "6-Pillars", cmd: "app.pillars", c: "#34D399" },
         { k: "F5", ic: "code", lb: "CodeFix", cmd: "spirit.demiurge", c: "#A855F7" },
-        { k: "F6", ic: "flame", lb: "FlameGraph", cmd: "shell.system", c: "#F59E0B", hi: true },
-        { k: "F7", ic: "zap", lb: "WarmKV", cmd: "app.pulse", c: "#22D3EE" },
-        { k: "F8", ic: "grid", lb: "Compact", cmd: "shell.autohide-left", c: "#8B5CF6" },
+        { k: "F6", ic: "flame", lb: "FlameGraph", cmd: "app.flamegraph", c: "#F59E0B", hi: true },
+        { k: "F7", ic: "zap", lb: "WarmKV", cmd: "brain.warm_kv", c: "#22D3EE" },
+        { k: "F8", ic: "grid", lb: "Compact", cmd: "brain.compact", c: "#8B5CF6" },
         { k: "F9", ic: "check", lb: "VeraSpec", cmd: "spirit.vera", c: "#34D399" },
         { k: "F10", ic: "search", lb: "Research", cmd: "spirit.lyra", c: "#38BDF8" },
       ],
@@ -337,7 +347,7 @@
         { k: "F4", ic: "sparkles", lb: "Iris", cmd: "spirit.iris", c: "#C084FC" },
         { k: "F5", ic: "scissors", lb: "Snip/Vis", cmd: "snip.region", c: "#22D3EE" },
         { k: "F6", ic: "mic", lb: "Dictate", cmd: "input.dictate", c: "#FB7185" },
-        { k: "F7", ic: "chat", lb: "Talk", cmd: "talk.toggle", c: "#34D399" },
+        { k: "F7", ic: "chat", lb: "Talk", cmd: "voice.talk", c: "#34D399" },
         { k: "F8", ic: "compass", lb: "Expeditions", cmd: "app.expeditions", c: "#FACC15" },
         { k: "F9", ic: "edit", lb: "Notes", cmd: "note.new", c: "#F59E0B" },
         { k: "F10", ic: "check", lb: "Decisions", cmd: "inbox.open", c: "#34D399" },
@@ -374,9 +384,24 @@
       ],
     },
     {
-      cat: "spirits", label: "SPIRITS 1/1",
+      cat: "brain", label: "6-PILLARS",
       items: [
-        { k: "F1", ic: "sparkles", lb: "Aither", cmd: "spirit.aither", c: "#22D3EE", hi: true },
+        { k: "F1", ic: "brain", lb: "6-Pillars", cmd: "app.pillars", c: "#34D399", hi: true },
+        { k: "F2", ic: "flame", lb: "FlameGraph", cmd: "app.flamegraph", c: "#F59E0B" },
+        { k: "F3", ic: "share", lb: "Neurons", cmd: "app.neurons", c: "#00E5FF" },
+        { k: "F4", ic: "zap", lb: "WarmKV", cmd: "brain.warm_kv", c: "#38BDF8" },
+        { k: "F5", ic: "layers", lb: "Compact", cmd: "brain.compact", c: "#C084FC" },
+        { k: "F6", ic: "scissors", lb: "PruneCtx", cmd: "brain.prune_stale", c: "#FB7185" },
+        { k: "F7", ic: "volume", lb: "ReadCard", cmd: "read.aloud", c: "#A78BFA" },
+        { k: "F8", ic: "check", lb: "Decisions", cmd: "inbox.open", c: "#FACC15" },
+        { k: "F9", ic: "users", lb: "Council", cmd: "app.cmdctr", c: "#22D3EE" },
+        { k: "F10", ic: "grid", lb: "Tasks", cmd: "app.tasks", c: "#4ADE80" },
+      ],
+    },
+    {
+      cat: "spirits", label: "SPIRIT 1/2",
+      items: [
+        { k: "F1", ic: "sparkles", lb: "Aither", cmd: "app.cmdctr", c: "#22D3EE", hi: true },
         { k: "F2", ic: "compass", lb: "Atlas", cmd: "spirit.atlas", c: "#38BDF8" },
         { k: "F3", ic: "code", lb: "Demi", cmd: "spirit.demiurge", c: "#F59E0B" },
         { k: "F4", ic: "search", lb: "Lyra", cmd: "spirit.lyra", c: "#A855F7" },
@@ -388,7 +413,31 @@
         { k: "F10", ic: "chat", lb: "Copilot", cmd: "shell.sidecar", c: "#38BDF8" },
       ],
     },
+    {
+      cat: "spirits", label: "CREW 2/2",
+      items: [
+        { k: "F1", ic: "check", lb: "Athena", cmd: "spirit.athena", c: "#38BDF8" },
+        { k: "F2", ic: "zap", lb: "Apollo", cmd: "spirit.apollo", c: "#FACC15" },
+        { k: "F3", ic: "flame", lb: "Chaos", cmd: "spirit.chaos", c: "#FB7185" },
+        { k: "F4", ic: "flame", lb: "Prometheus", cmd: "spirit.prometheus", c: "#FB923C" },
+        { k: "F5", ic: "layers", lb: "Genesis", cmd: "spirit.genesis", c: "#22D3EE" },
+        { k: "F6", ic: "edit", lb: "Scribe", cmd: "spirit.scribe", c: "#C084FC" },
+        { k: "F7", ic: "globe", lb: "Terra", cmd: "spirit.terra", c: "#4ADE80" },
+        { k: "F8", ic: "flame", lb: "Ignis", cmd: "spirit.ignis", c: "#F87171" },
+        { k: "F9", ic: "git", lb: "Hydra", cmd: "spirit.hydra", c: "#60A5FA" },
+        { k: "F10", ic: "sparkles", lb: "Aeros", cmd: "spirit.aeros", c: "#34D399" },
+      ],
+    },
   ];
+
+  const CAT_ORDER = ["apps", "skills", "input", "brain", "spirits"];
+  const CATEGORIES = CAT_ORDER.map((id) => ({
+    id,
+    levels: ROWS.reduce((acc, r, i) => {
+      if (r.cat === id) acc.push(i);
+      return acc;
+    }, []),
+  })).filter((c) => c.levels.length > 0);
 
   let idx = Number(localStorage.getItem("aitheros-hotbar-row") || "0");
   if (!Number.isFinite(idx) || idx < 0 || idx >= ROWS.length) idx = 0;
@@ -611,11 +660,19 @@
     const n = String(name || "").toLowerCase();
     if (n === "__cat_next") stepCategory(1);
     else if (n === "__cat_prev") stepCategory(-1);
-    else if (n === "apps") setIdx(0, true);
-    else if (n === "skills") setIdx(2, true);
-    else if (n === "input") setIdx(5, true);
-    else if (n === "nav") setIdx(6, true);
-    else if (n === "spirits") setIdx(7, true);
+    else {
+      let target = -1;
+      if (n === "apps" || n === "apps1") target = ROWS.findIndex((r) => r.cat === "apps");
+      else if (n === "apps2") target = ROWS.findIndex((r) => r.cat === "apps" && r.smartPage === 1);
+      else if (n === "skills") target = ROWS.findIndex((r) => r.cat === "skills");
+      else if (n === "input") target = ROWS.findIndex((r) => r.cat === "input");
+      else if (n === "nav") target = ROWS.findIndex((r) => r.cat === "input" && /nav/i.test(r.label));
+      else if (n === "brain" || n === "pillars" || n === "6-pillars") target = ROWS.findIndex((r) => r.cat === "brain");
+      else if (n === "spirits") target = ROWS.findIndex((r) => r.cat === "spirits");
+      else if (n === "crew") target = ROWS.findIndex((r) => r.cat === "spirits" && /crew/i.test(r.label));
+      else target = ROWS.findIndex((r) => r.cat === n || r.label.toLowerCase() === n);
+      if (target >= 0) setIdx(target, true);
+    }
   });
 
   function tickClock() {
@@ -656,10 +713,19 @@
     }
     const syncLayer = (manifestArr, targetArr) => {
       if (!Array.isArray(manifestArr) || !manifestArr.length) return;
-      manifestArr.forEach((ms, i) => {
-        if (targetArr[i] && ms && ms.label) {
-          targetArr[i].lb = String(ms.label);
-          if (ms.color) targetArr[i].c = String(ms.color);
+      const byId = new Map();
+      manifestArr.forEach((ms) => {
+        if (!ms || !ms.id) return;
+        const rawId = String(ms.id);
+        byId.set(rawId, ms);
+        byId.set(rawId.replace(/^slot_/, ""), ms);
+      });
+      targetArr.forEach((slot) => {
+        if (!slot || !slot.id) return;
+        const ms = byId.get(slot.id) || byId.get(`slot_${slot.id}`);
+        if (ms && ms.label) {
+          slot.lb = String(ms.label);
+          if (ms.color) slot.c = String(ms.color);
         }
       });
     };

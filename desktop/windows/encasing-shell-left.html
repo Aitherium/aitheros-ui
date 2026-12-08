@@ -183,7 +183,7 @@
     </div>
 
     <div class="btn-row" style="margin-top:auto;padding-top:4px;">
-      <button class="mini-btn" style="flex:1" data-cmd="talk.toggle">Read</button>
+      <button class="mini-btn" style="flex:1" data-cmd="read.aloud" title="Read top card or highlighted text aloud">Read</button>
       <button class="mini-btn" style="flex:1" data-cmd="inbox.open">✓ Cards</button>
       <button class="mini-btn" style="flex:1" data-cmd="app.mail">Mail</button>
     </div>
@@ -231,7 +231,7 @@
   });
   function mountPortraitBase(wrap) {
     if (!wrap || wrap.querySelector("img.av-portrait")) return;
-    api.getAvatarUrl?.().then((url) => {
+    const attach = (url, allowFallback = true) => {
       if (!url || !wrap || wrap.querySelector("img.av-portrait")) return;
       const img = document.createElement("img");
       img.className = "av-portrait";
@@ -239,9 +239,16 @@
       img.alt = "Aither";
       img.onload = () => {
         wrap.querySelector(".av-fallback")?.remove();
-        wrap.prepend(img);
+        if (!img.parentNode) wrap.prepend(img);
       };
-    }).catch(() => {});
+      img.onerror = () => {
+        img.remove();
+        if (allowFallback) attach("../characters/aither-v2/preview.png", false);
+      };
+    };
+    Promise.resolve(api.getAvatarUrl?.())
+      .then((url) => attach(url || "../characters/aither-v2/preview.png", Boolean(url)))
+      .catch(() => attach("../characters/aither-v2/preview.png", false));
   }
 
   function hasWebGL() {

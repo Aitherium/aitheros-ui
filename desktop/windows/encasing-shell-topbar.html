@@ -13,57 +13,70 @@
     font: 11.5px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace);
   }
   .bar {
-    height: 100%; width: 100%; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 10px; gap: 8px;
+    height: 100%; width: 100%;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center; padding: 0 8px; gap: 6px;
     background: linear-gradient(180deg, #0B0E15 0%, #07080B 100%);
     border-bottom: 1px solid #1C2333;
   }
-  .grp { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .grp { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+  .grp-left { justify-self: start; }
+  .grp-right { justify-self: end; }
   .center {
-    position: absolute; left: 50%; transform: translateX(-50%);
+    justify-self: center; white-space: nowrap; flex: 0 0 auto;
     color: #E2E8F0; font-weight: 600; font-size: 11.5px; letter-spacing: 0.3px; cursor: pointer;
+    padding: 4px 8px; border-radius: 5px;
   }
   button {
     all: unset; box-sizing: border-box; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 5px;
-    padding: 4px 6px; border-radius: 5px;
+    display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto;
+    padding: 4px 5px; border-radius: 5px; white-space: nowrap;
     color: #CBD5E1; font-size: 11.5px; font-weight: 600;
     transition: background 90ms ease, color 90ms ease, border-color 90ms ease;
     border: 1px solid transparent;
   }
   button:hover { background: #141A28; color: #FFF; border-color: #25304A; }
   button svg { width: 13px; height: 13px; display: block; flex: none; }
-  .brand { color: #F9A8D4; font-weight: 700; gap: 6px; }
+  .brand { color: #F9A8D4; font-weight: 700; gap: 5px; padding: 4px 6px; }
   .brand-orb {
     width: 15px; height: 15px; border-radius: 50%;
     background: radial-gradient(circle at 35% 35%, #FCE7F3, #F472B6);
     display: inline-flex; align-items: center; justify-content: center;
     color: #07080B; font-size: 9px; font-weight: 800; box-shadow: 0 0 8px rgba(244,114,182,0.6);
   }
-  .ws { padding: 4px 7px; color: #64748B; border-radius: 0; border-bottom: 2px solid transparent; }
+  .ws { padding: 4px 6px; color: #64748B; border-radius: 0; border-bottom: 2px solid transparent; }
   .ws.on { color: var(--accent-primary, #00E5FF); border-bottom-color: var(--accent-primary, #00E5FF); }
   .ws:hover { background: transparent; border-color: transparent; border-bottom-color: color-mix(in srgb, var(--accent-primary, #00E5FF) 45%, transparent); color: #E2E8F0; }
-  .vdesk-grp { display: inline-flex; align-items: center; gap: 1px; }
+  .vdesk-grp { display: inline-flex; align-items: center; gap: 1px; min-width: 0; overflow: hidden; }
   .ws-add { padding: 3px 6px; color: #64748B; font-weight: 700; font-size: 12px; }
   .ws-add:hover { color: var(--accent-primary, #00E5FF); background: #141A28; }
   .ws-pill {
-    padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    padding: 3px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
     color: #E2E8F0; background: #0E1320; border: 1px solid #1E293B;
-    max-width: 138px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .ws-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; }
   .ws-pill .ws-ic { color: var(--accent-primary, #00E5FF); }
+  .rec-pill {
+    display: none; align-items: center; gap: 4px;
+    padding: 3px 7px; border-radius: 5px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px;
+    background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.52); color: #FCA5A5;
+  }
+  .rec-pill.on { display: inline-flex; }
+  .rec-pill:hover { background: rgba(239, 68, 68, 0.28); color: #FFF; border-color: #EF4444; }
+  .rec-dot { width: 6px; height: 6px; border-radius: 50%; background: #EF4444; box-shadow: 0 0 6px #EF4444; }
   .ic-btn { padding: 4px 5px; color: #CBD5E1; }
   .ic-btn:hover { color: var(--accent-primary, #00E5FF); }
+  .ic-btn.muted { color: #F87171; }
   .ic-pink { color: #F9A8D4; }
   .ic-green { color: #34D399; }
-  .vol-btn { gap: 4px; padding: 3px 6px; font-size: 11px; }
+  .vol-btn { gap: 4px; padding: 3px 5px; font-size: 11px; }
   .vol-btn.muted { color: #64748B; }
-  .vol-pct { min-width: 28px; text-align: left; }
-  .stat { padding: 3px 6px; color: #E2E8F0; font-size: 11.5px; }
+  .vol-pct { min-width: 26px; text-align: left; }
+  .stat { padding: 3px 5px; color: #E2E8F0; font-size: 11px; }
   .stat.ok { color: #E2E8F0; }
   .stat.warn { color: #F59E0B; }
-  .badge-btn { position: relative; padding: 4px 6px; color: #CBD5E1; }
+  .badge-btn { position: relative; padding: 4px 5px; color: #CBD5E1; }
   .badge-btn:hover { color: var(--accent-primary, #00E5FF); }
   .badge-ct {
     position: absolute; top: 1px; right: 0; min-width: 13px; height: 13px; padding: 0 3px;
@@ -71,23 +84,35 @@
     text-align: center; display: none;
   }
   .badge-ct.on { display: inline-block; }
+  .user-hub-btn {
+    padding: 3px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+    color: #E2E8F0; background: #0E1320; border: 1px solid #1E293B; gap: 4px;
+  }
+  .user-hub-btn:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; background: #141A28; }
   .mode {
     background: #0D111A; border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 35%, transparent); color: var(--accent-primary, #00E5FF);
-    padding: 3px 7px; border-radius: 5px; font-size: 9.5px; letter-spacing: 0.4px;
+    padding: 3px 6px; border-radius: 5px; font-size: 9.5px; letter-spacing: 0.4px;
+  }
+  @media (max-width: 1520px) {
+    .bar { padding: 0 5px; gap: 4px; }
+    .grp { gap: 2px; }
+    .btn-lbl { display: none; }
+    .ws-pill { max-width: 102px; padding: 3px 5px; }
+    .stat { font-size: 10.5px; padding: 3px 4px; }
   }
 </style>
 </head>
 <body>
 <div class="bar">
-  <div class="grp">
-    <button class="brand" data-cmd="launcher.open" title="Aither Launcher (Super)"><span class="brand-orb">✦</span> aitheros</button>
-    <button data-cmd="files.open" title="AitherStrata Mesh File Manager (Win+E)">
+  <div class="grp grp-left">
+    <button class="brand" id="brandBtn" data-cmd="launcher.open" title="Aither Launcher (Super) · Right-click: Radial Menu"><span class="brand-orb">✦</span> aitheros</button>
+    <button id="filesBtn" data-cmd="files.open" title="Files (Click: Aither Files · Right-click: AitherStrata :9445)">
       <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M3 6a2 2 0 0 1 2-2h4.6l2 2H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/></svg>
-      <span>files</span>
+      <span class="btn-lbl">files</span>
     </button>
-    <button data-cmd="terminal.open" title="Windows Terminal / awsh">
+    <button id="termBtn" data-cmd="terminal.open" title="Terminal (Click: Windows Terminal · Right-click: PowerShell / awsh)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 9 11 12 7 15"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
-      <span>term</span>
+      <span class="btn-lbl">term</span>
     </button>
     <div class="vdesk-grp" id="vdeskGrp">
       <button class="ws on" data-vdesk="1" title="Desktop 1">1</button>
@@ -98,30 +123,33 @@
     </button>
   </div>
 
-  <button class="center" id="clock" data-cmd="app.calendar" title="Open Calendar">--</button>
+  <button class="center" id="clock" data-cmd="app.calendar" title="Click: Calendar · Right-click: Mission Control Calendar (:9446/calendar)">--</button>
 
-  <div class="grp">
-    <button class="ic-btn" data-cmd="snip.region" title="Vision / Freeze-Frame Snip">
+  <div class="grp grp-right">
+    <button class="rec-pill" id="recBtn" title="Screen Recording Active — Click to Stop / Toggle">
+      <span class="rec-dot"></span><span id="recLabel">REC</span>
+    </button>
+    <button class="ic-btn" id="visionBtn" data-cmd="snip.region" title="Vision &amp; Freeze-Frame Snip (Click: Region Snip · Right-click: Ask Screen / Watch · Middle-click: Full)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
     </button>
     <button class="ic-btn" data-cmd="avatar.toggle" title="Toggle 3D Desktop Avatar (Aither VRM) — Right-click: Avatar + Fairy" id="avatar3dBtn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="7" r="4"/><path d="M5.5 21a6.5 6.5 0 0 1 13 0"/></svg>
     </button>
-    <button class="ic-btn" data-cmd="input.dictate" title="AI Voice Dictate">
+    <button class="ic-btn" id="voiceBtn" data-cmd="input.dictate" title="AI Voice Dictate (Click: Dictate · Right-click: Toggle Mic Mute)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
     </button>
     <button class="ic-btn ic-pink" data-cmd="shell.model-posture" title="Model Posture Quick-Switcher (Router / Local Spine)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
     </button>
-    <button class="ic-btn ic-green" data-cmd="app.expeditions" title="Agent Status & Active Expeditions">
+    <button class="ic-btn ic-green" data-cmd="app.expeditions" title="Agent Status &amp; Active Expeditions">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="7" width="16" height="12" rx="3"/><circle cx="9.5" cy="13" r="1.3" fill="currentColor"/><circle cx="14.5" cy="13" r="1.3" fill="currentColor"/><line x1="12" y1="3" x2="12" y2="7"/></svg>
     </button>
-    <button class="ic-btn" id="themeBtn" title="DarkGlass Theme (Click to cycle presets)">
+    <button class="ic-btn" id="themeBtn" title="DarkGlass Theme (Click / Right-click: Cycle next preset)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h4a5 5 0 0 0 0-9h-4Z"/></svg>
     </button>
     <button class="stat" id="hwPill" data-cmd="shell.system" title="Local GPU VRAM · Temp · RAM">✦ --</button>
     <button class="stat ok" id="pulsePill" data-cmd="app.pulse" title="Live Fleet Pulse (pulse.aitherium.com)">♡ --</button>
-    <button class="ic-btn vol-btn" id="volBtn" data-cmd="input.key.volume_mute" title="Audio (Click: Mute · Scroll: Volume)">
+    <button class="ic-btn vol-btn" id="volBtn" data-cmd="input.key.volume_mute" title="Audio (Click: Mute · Scroll: Volume · Right-click: Audio Settings)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
       <span class="vol-pct" id="volPct">--%</span>
     </button>
@@ -134,6 +162,10 @@
     <button class="badge-btn" data-cmd="inbox.open" title="Decision Cards Inbox" id="inboxBtn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
       <span class="badge-ct" id="inboxCt">0</span>
+    </button>
+    <button class="user-hub-btn" id="userHubBtn" title="User Hub &amp; Workspace Account (Click: User Hub · Right-click: Profile Settings)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+      <span class="btn-lbl" id="userHubLabel">Hub</span>
     </button>
     <button class="ic-btn" id="settingsBtn" data-cmd="settings.open" title="Settings (Click: Workspace Settings · Right-click: awsettings)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
@@ -152,6 +184,8 @@
     { name: "Obsidian Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#A78BFA", accent_secondary: "#38BDF8" },
   ];
   let themeIdx = 0;
+  let micMuted = false;
+  let visionWatching = false;
 
   function applyPalette(p) {
     if (!p || typeof p !== "object") return;
@@ -166,18 +200,24 @@
     if (tb) {
       if (p.accent_primary) tb.style.color = p.accent_primary;
       const presetName = p.name || DARKGLASS_PRESETS[themeIdx]?.name || "Custom";
-      tb.title = `DarkGlass Theme: ${presetName} (Click to cycle)`;
+      tb.title = `DarkGlass Theme: ${presetName} (Click / Right-click: Next theme)`;
     }
+  }
+
+  async function cycleNextTheme() {
+    themeIdx = (themeIdx + 1) % DARKGLASS_PRESETS.length;
+    const next = DARKGLASS_PRESETS[themeIdx];
+    applyPalette(next);
+    try { await api.setTheme?.(next); } catch {}
   }
 
   api.getTheme?.().then(applyPalette).catch(() => {});
   api.onTheme?.(applyPalette);
 
-  document.getElementById("themeBtn")?.addEventListener("click", async () => {
-    themeIdx = (themeIdx + 1) % DARKGLASS_PRESETS.length;
-    const next = DARKGLASS_PRESETS[themeIdx];
-    applyPalette(next);
-    try { await api.setTheme?.(next); } catch {}
+  document.getElementById("themeBtn")?.addEventListener("click", () => { void cycleNextTheme(); });
+  document.getElementById("themeBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    void cycleNextTheme();
   });
 
   document.querySelectorAll("[data-cmd]").forEach((b) => {
@@ -187,11 +227,116 @@
       if (cmd === "input.key.volume_mute") setTimeout(() => refreshVolume(true), 220);
     });
   });
+
+  // Right-click & secondary actions (waybar.jsonc parity)
+  document.getElementById("brandBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("radial.open");
+  });
+  document.getElementById("filesBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.strata");
+  });
+  document.getElementById("termBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("terminal.pwsh");
+  });
+  document.getElementById("clock")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.calendar.web");
+  });
+  document.getElementById("visionBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    visionWatching = !visionWatching;
+    if (typeof api.toggleVisionWatch === "function") {
+      void api.toggleVisionWatch();
+    } else {
+      api.run?.("orb.ask-screen");
+    }
+  });
+  document.getElementById("visionBtn")?.addEventListener("mousedown", (e) => {
+    if (e.button === 1) e.preventDefault();
+  });
+  document.getElementById("visionBtn")?.addEventListener("auxclick", (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      api.run?.("snip.screen");
+    }
+  });
+  document.getElementById("avatar3dBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("avatar.both");
+  });
+  document.getElementById("voiceBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    micMuted = !micMuted;
+    const vb = document.getElementById("voiceBtn");
+    if (vb) {
+      vb.classList.toggle("muted", micMuted);
+      vb.title = micMuted
+        ? "Mic MUTED — Click: Dictate · Right-click: Unmute Mic"
+        : "Mic LIVE — Click: Dictate · Right-click: Mute Mic";
+    }
+    api.run?.("audio.mic.mute");
+  });
+  document.getElementById("volBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.audio");
+  });
   document.getElementById("volBtn")?.addEventListener("wheel", (e) => {
     e.preventDefault();
     api.run?.(e.deltaY < 0 ? "input.key.volume_up" : "input.key.volume_down");
     setTimeout(() => refreshVolume(true), 220);
   }, { passive: false });
+  document.getElementById("netBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.network-settings");
+  });
+  document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.awsettings");
+  });
+
+  // Recording pill (waybar.jsonc custom/recording parity)
+  function renderRecording(rec) {
+    const btn = document.getElementById("recBtn");
+    const lbl = document.getElementById("recLabel");
+    if (!btn || !lbl) return;
+    const active = Boolean(rec && (rec.recording || rec.active || (rec.state && rec.state !== "idle")));
+    btn.classList.toggle("on", active);
+    if (active) {
+      const paused = rec.paused || rec.state === "paused";
+      lbl.textContent = paused ? "PAUSED" : "REC";
+      btn.title = paused ? "Recording paused — Click to stop/toggle" : "Recording active — Click to stop";
+    }
+  }
+  document.getElementById("recBtn")?.addEventListener("click", async () => {
+    try {
+      if (typeof api.stopRecording === "function") await api.stopRecording();
+      else api.run?.("record.stop");
+    } catch {
+      api.run?.("record.stop");
+    }
+  });
+  document.getElementById("recBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("record.pause");
+  });
+  api.onRecordingState?.(renderRecording);
+
+  // User Hub pill/button (waybar.jsonc custom/user parity)
+  document.getElementById("userHubBtn")?.addEventListener("click", async () => {
+    try {
+      if (typeof api.openUserHub === "function") await api.openUserHub();
+      else api.run?.("shell.user-hub");
+    } catch {
+      api.run?.("shell.user-hub");
+    }
+  });
+  document.getElementById("userHubBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.profile");
+  });
 
   async function refreshVolume(force = false) {
     try {
@@ -201,7 +346,12 @@
       if (v && v.ok && typeof v.volume === "number" && vp && vb) {
         vp.textContent = v.muted ? "MUTE" : `${v.volume}%`;
         vb.classList.toggle("muted", Boolean(v.muted));
-        vb.title = `Audio: ${v.muted ? `Muted (${v.volume}%)` : `${v.volume}%`} (Click: Mute · Scroll: Volume)`;
+        vb.title = `Audio: ${v.muted ? `Muted (${v.volume}%)` : `${v.volume}%`} (Click: Mute · Scroll: Volume · Right-click: Audio Settings)`;
+      }
+      if (v && typeof v.micMuted === "boolean") {
+        micMuted = v.micMuted;
+        const micBtn = document.getElementById("voiceBtn");
+        micBtn?.classList.toggle("muted", micMuted);
       }
     } catch {}
   }
@@ -217,11 +367,6 @@
   tickClock();
   setInterval(tickClock, 10000);
 
-  document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    api.run?.("app.awsettings");
-  });
-
   function renderVirtualDesktops(data) {
     const grp = document.getElementById("vdeskGrp");
     if (!grp || !data || !Array.isArray(data.desktops)) return;
@@ -233,7 +378,6 @@
       btn.textContent = String(d.index || idx + 1);
       btn.title = `${d.name || `Desktop ${idx + 1}`}${idx === activeIdx ? " (Active)" : " — click to switch"}`;
       btn.addEventListener("click", async () => {
-        // Optimistic highlight immediately while Windows switches virtual desktop
         grp.querySelectorAll(".ws").forEach((el, j) => el.classList.toggle("on", j === idx));
         const next = await api.switchDesktop?.(d.index || idx + 1);
         if (next) renderVirtualDesktops(next);
@@ -260,6 +404,8 @@
       const det = ws.detected && ws.detected !== ws.active ? ` · detected: ${ws.detected}` : "";
       pill.title = `Workspace: ${ws.active}${det} (Click: switch · Right-click: Workspace Settings)`;
     }
+    const hubLbl = document.getElementById("userHubLabel");
+    if (hubLbl && ws.userLabel) hubLbl.textContent = String(ws.userLabel).slice(0, 12);
   }
 
   document.getElementById("workspacePill")?.addEventListener("click", async () => {
@@ -273,36 +419,46 @@
   api.onWorkspaceChanged?.(renderWorkspace);
   api.onVirtualDesktopsChanged?.(renderVirtualDesktops);
 
+  function renderTelemetry(t) {
+    if (!t) return;
+    const vramG = t.vramTot ? (t.vramUsed / 1024).toFixed(1) + "G" : "";
+    const temp = t.gpuTemp ? ` ${t.gpuTemp}°` : "";
+    const hw = document.getElementById("hwPill");
+    if (hw) hw.textContent = `✦ ${vramG}${temp} · ${t.ramPct}%`;
+  }
+  api.onTelemetry?.(renderTelemetry);
+
   async function refresh() {
+    if (document.hidden) return;
     try {
-      const vd = await api.getVirtualDesktops?.();
+      const [vd, ws, t, p, inb, inp, rec] = await Promise.all([
+        api.getVirtualDesktops?.().catch(() => null),
+        api.getWorkspaces?.().catch(() => null),
+        api.getTelemetry?.().catch(() => null),
+        api.getPulse?.().catch(() => null),
+        api.getInbox?.().catch(() => null),
+        api.getInputState?.().catch(() => null),
+        api.getRecordingState?.().catch(() => null),
+      ]);
       if (vd) renderVirtualDesktops(vd);
-      const ws = await api.getWorkspaces?.();
       if (ws) renderWorkspace(ws);
-      const t = await api.getTelemetry?.();
-      if (t) {
-        const vramG = t.vramTot ? (t.vramUsed / 1024).toFixed(1) + "G" : "";
-        const temp = t.gpuTemp ? ` ${t.gpuTemp}°` : "";
-        document.getElementById("hwPill").textContent = `✦ ${vramG}${temp} · ${t.ramPct}%`;
-      }
-      const p = await api.getPulse?.();
+      if (t) renderTelemetry(t);
       const pp = document.getElementById("pulsePill");
-      if (p && Array.isArray(p.hosts) && p.hosts.length) {
+      if (pp && p && Array.isArray(p.hosts) && p.hosts.length) {
         const up = p.hosts.filter((h) => !h.stale).length;
         pp.textContent = `♡ ${up}/${p.hosts.length}`;
         pp.className = "stat " + (up === p.hosts.length ? "ok" : "warn");
       }
-      const inb = await api.getInbox?.();
       const ct = document.getElementById("inboxCt");
       if (ct && Array.isArray(inb)) {
         ct.textContent = String(inb.length);
         ct.classList.toggle("on", inb.length > 0);
       }
-      const inp = await api.getInputState?.();
       const mp = document.getElementById("modePill");
       if (inp && mp) {
         mp.textContent = String(inp.mouse_mode || "browse").toUpperCase();
       }
+      if (rec) renderRecording(rec);
       await refreshVolume();
     } catch {}
   }
