@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -456,6 +457,161 @@ def parse_brightness(raw: str) -> int:
     return 80
 
 
+_KBD_STATE_FILE = Path.home() / ".cache/awnix/kbd-backlight.json"
+_HIDIOCSFEATURE_BASE = 0xC0004806  # _IOWR('H', 0x06, len)
+
+
+def find_kbd_backlight_backend(
+    leds_root: Path = Path("/sys/class/leds"),
+    hid_root: Path = Path("/sys/bus/hid/devices"),
+) -> Optional[Dict[str, Any]]:
+    """Detect keyboard backlight backend: standard sysfs *kbd_backlight* or ASUS HID 0x5A (Zenbook Duo 0B05:1BF2/1B2C)."""
+    if leds_root.is_dir():
+        for entry in sorted(leds_root.iterdir()):
+            if "kbd_backlight" in entry.name.lower():
+                b_file = entry / "brightness"
+                m_file = entry / "max_brightness"
+                if b_file.exists():
+                    try:
+                        mx = max(1, int(m_file.read_text(encoding="utf-8").strip())) if m_file.exists() else 3
+                    except Exception:
+                        mx = 3
+                    return {"kind": "sysfs", "path": str(entry), "name": entry.name, "max": mx}
+    if hid_root.is_dir():
+        for dev in sorted(hid_root.iterdir()):
+            if ":0B05:" not in dev.name.upper():
+                continue
+            rd_file = dev / "report_descriptor"
+            hr_dir = dev / "hidraw"
+            if not (rd_file.is_file() and hr_dir.is_dir()):
+                continue
+            try:
+                rd = rd_file.read_bytes()
+            except OSError:
+                continue
+            # ASUS vendor usage page 0xFF31 (06 31 ff) + Feature Report ID 0x5A (85 5a)
+            if b"\x06\x31\xff" in rd and b"\x85\x5a" in rd:
+                nodes = sorted(hr_dir.glob("hidraw*"))
+                if nodes:
+                    return {
+                        "kind": "asus_hid_0x5a",
+                        "hidraw": f"/dev/{nodes[0].name}",
+                        "device": dev.name,
+                        "max": 3,
+                    }
+    return None
+
+
+def _load_kbd_state(state_file: Path = _KBD_STATE_FILE) -> Dict[str, Any]:
+    try:
+        if state_file.is_file():
+            d = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"level": 1, "last_nonzero": 2}
+
+
+def _save_kbd_state(level: int, *, state_file: Path = _KBD_STATE_FILE) -> None:
+    st = _load_kbd_state(state_file)
+    st["level"] = int(level)
+    if level > 0:
+        st["last_nonzero"] = int(level)
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_kbd_backlight(
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}
+    mx = max(1, int(be.get("max") or 3))
+    if be["kind"] == "sysfs":
+        try:
+            lvl = int((Path(be["path"]) / "brightness").read_text(encoding="utf-8").strip())
+        except Exception:
+            lvl = int(_load_kbd_state(state_file).get("level") or 0)
+        return {"available": True, "kind": "sysfs", "level": max(0, min(mx, lvl)), "max": mx, "device": be["name"]}
+    st = _load_kbd_state(state_file)
+    lvl = max(0, min(mx, int(st.get("level", 1))))
+    return {"available": True, "kind": "asus_hid_0x5a", "level": lvl, "max": mx, "device": be["hidraw"]}
+
+
+def set_kbd_backlight(
+    level: int,
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"ok": False, "error": "no keyboard backlight backend detected"}
+    mx = max(1, int(be.get("max") or 3))
+    lvl = max(0, min(mx, int(level)))
+    if be["kind"] == "sysfs":
+        b_file = Path(be["path"]) / "brightness"
+        try:
+            b_file.write_text(f"{lvl}\n", encoding="utf-8")
+        except OSError:
+            if shutil.which("brightnessctl"):
+                rc, out = _run_cmd(["brightnessctl", "-d", be["name"], "set", str(lvl)], timeout=1.5)
+                if rc != 0:
+                    return {"ok": False, "error": out or "brightnessctl failed"}
+            else:
+                return {"ok": False, "error": f"cannot write {b_file}"}
+        _save_kbd_state(lvl, state_file=state_file)
+        return {"ok": True, "kind": "sysfs", "level": lvl, "max": mx, "device": be["name"]}
+
+    # ASUS HID Feature Report 0x5A: [0x5A, 0xBA, 0xC5, 0xC4, level, 0..0] (16 bytes)
+    buf = bytearray(16)
+    buf[0:5] = bytes((0x5A, 0xBA, 0xC5, 0xC4, lvl))
+    try:
+        with open(be["hidraw"], "rb+", buffering=0) as fh:
+            fcntl.ioctl(fh, _HIDIOCSFEATURE_BASE | (len(buf) << 16), buf)
+    except OSError as exc:
+        return {"ok": False, "error": f"hidraw ioctl failed ({be['hidraw']}): {exc}"}
+    _save_kbd_state(lvl, state_file=state_file)
+    return {"ok": True, "kind": "asus_hid_0x5a", "level": lvl, "max": mx, "device": be["hidraw"]}
+
+
+def step_kbd_backlight(
+    action: str,
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"ok": False, "error": "no keyboard backlight backend detected"}
+    cur = read_kbd_backlight(backend=be, state_file=state_file)
+    act = (action or "status").strip().lower()
+    if act == "status":
+        return {"ok": True, **cur}
+    if act == "off":
+        return set_kbd_backlight(0, backend=be, state_file=state_file)
+    if act == "up":
+        return set_kbd_backlight(min(cur["max"], cur["level"] + 1), backend=be, state_file=state_file)
+    if act == "down":
+        return set_kbd_backlight(max(0, cur["level"] - 1), backend=be, state_file=state_file)
+    if act == "toggle":
+        if cur["level"] > 0:
+            return set_kbd_backlight(0, backend=be, state_file=state_file)
+        st = _load_kbd_state(state_file)
+        restore = max(1, min(cur["max"], int(st.get("last_nonzero") or 2)))
+        return set_kbd_backlight(restore, backend=be, state_file=state_file)
+    if act.isdigit():
+        return set_kbd_backlight(int(act), backend=be, state_file=state_file)
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
 def render_nightlight_shader(temp_k: int = 3800) -> str:
     """Warm blue-light filter fragment shader for Hyprland `decoration:screen_shader`."""
     return (
@@ -623,12 +779,13 @@ def collect_live_telemetry() -> Dict[str, Any]:
         _, wst = _run_cmd(["wpctl", "status"], timeout=1.5)
         sinks, sources = parse_wpctl_status_devices(wst)
 
-    # Display, Night Light, Monitors, Top Bar
+    # Display, Night Light, Monitors, Top Bar, Keyboard Backlight
     brightness = 80
     if shutil.which("brightnessctl"):
         rc_b, b_out = _run_cmd(["brightnessctl", "-m"], timeout=1.2)
         if rc_b == 0:
             brightness = parse_brightness(b_out)
+    kbd_backlight = read_kbd_backlight()
 
     monitors: List[Dict[str, Any]] = []
     if shutil.which("hyprctl"):
@@ -687,6 +844,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "nightlight": nightlight,
             "monitors": monitors,
             "top_bar_mode": top_bar_mode,
+            "kbd_backlight": kbd_backlight,
         },
         "hardware": {
             "battery": battery,
@@ -702,7 +860,7 @@ def _default_telemetry() -> Dict[str, Any]:
         "wifi": {"enabled": True, "networks": [], "tailscale": {"installed": False, "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0}},
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
-        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode()},
+        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}},
         "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}},
     }
 
@@ -1409,6 +1567,23 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 brow.append(nl_btn)
                 body_box.append(brow)
 
+                kbd = dp.get("kbd_backlight") or {}
+                if kbd.get("available"):
+                    _section_lbl("KEYBOARD BACKLIGHT")
+                    krow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    krow.set_homogeneous(True)
+                    kmax = max(1, int(kbd.get("max") or 3))
+                    kcur = int(kbd.get("level") or 0)
+                    level_labels = {0: "Off", 1: "Low", 2: "Med", 3: "High"} if kmax == 3 else {i: ("Off" if i == 0 else str(i)) for i in range(kmax + 1)}
+                    for lv in range(kmax + 1):
+                        kb = Gtk.Button(label=("● " if kcur == lv else "") + level_labels.get(lv, str(lv)))
+                        kb.add_css_class("cc-pill")
+                        if kcur == lv:
+                            kb.add_css_class("accent")
+                        kb.connect("clicked", lambda _b, _lv=lv: (set_kbd_backlight(_lv), GLib.timeout_add(120, lambda: (cache.refresh_async(), False)[1])))
+                        krow.append(kb)
+                    body_box.append(krow)
+
                 _section_lbl("TOP BAR MODE")
                 tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 tb_row.set_homogeneous(True)
@@ -1607,11 +1782,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--show", action="store_true", help="Show control center")
     ap.add_argument("--hide", action="store_true", help="Hide control center")
     ap.add_argument("--bench", action="store_true", help="Benchmark daemon summon latency (<20ms target)")
+    ap.add_argument("--kbd-backlight", choices=("status", "up", "down", "off", "toggle", "0", "1", "2", "3"), default=None, help="Control keyboard backlight (sysfs *kbd_backlight* or ASUS HID 0x5A)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.kbd_backlight is not None:
+        res = step_kbd_backlight(args.kbd_backlight)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if args.bench:
         return run_bench(args.tab)
     if args.daemon:

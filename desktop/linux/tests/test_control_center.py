@@ -299,3 +299,45 @@ def test_collect_live_telemetry_populates_hypr_env_before_hyprctl(monkeypatch):
         assert len(snap["display"]["monitors"]) == 1
         assert snap["display"]["monitors"][0]["name"] == "eDP-1"
 
+
+def test_kbd_backlight_detects_sysfs_and_asus_hid_0x5a():
+    mod = _load_cc()
+    with tempfile.TemporaryDirectory(prefix="awnix-kbd-test-") as td:
+        root = Path(td)
+        leds = root / "leds"
+        hid = root / "hid"
+        leds.mkdir()
+        hid.mkdir()
+
+        # 1. ASUS Zenbook Duo 0B05:1BF2 HID 0x5A detection when no sysfs kbd_backlight exists
+        dev = hid / "0003:0B05:1BF2.0005"
+        (dev / "hidraw" / "hidraw4").mkdir(parents=True)
+        (dev / "report_descriptor").write_bytes(
+            bytes.fromhex("0631ff0976a101855a0976150026ff00750895058102855a09767508950fb102c0")
+        )
+        be = mod.find_kbd_backlight_backend(leds_root=leds, hid_root=hid)
+        assert be is not None
+        assert be["kind"] == "asus_hid_0x5a"
+        assert be["hidraw"] == "/dev/hidraw4"
+        assert be["max"] == 3
+
+        # 2. sysfs *kbd_backlight* takes priority when present + supports set/up/down/off/toggle
+        kbd_led = leds / "asus::kbd_backlight"
+        kbd_led.mkdir()
+        (kbd_led / "brightness").write_text("2\n", encoding="utf-8")
+        (kbd_led / "max_brightness").write_text("3\n", encoding="utf-8")
+        be_sys = mod.find_kbd_backlight_backend(leds_root=leds, hid_root=hid)
+        assert be_sys is not None and be_sys["kind"] == "sysfs"
+
+        st_file = root / "kbd-state.json"
+        r0 = mod.step_kbd_backlight("off", backend=be_sys, state_file=st_file)
+        assert r0["ok"] is True and r0["level"] == 0
+        assert (kbd_led / "brightness").read_text(encoding="utf-8").strip() == "0"
+        r1 = mod.step_kbd_backlight("up", backend=be_sys, state_file=st_file)
+        assert r1["ok"] is True and r1["level"] == 1
+        r2 = mod.step_kbd_backlight("toggle", backend=be_sys, state_file=st_file)
+        assert r2["ok"] is True and r2["level"] == 0
+        r3 = mod.step_kbd_backlight("toggle", backend=be_sys, state_file=st_file)
+        assert r3["ok"] is True and r3["level"] == 1
+
+
