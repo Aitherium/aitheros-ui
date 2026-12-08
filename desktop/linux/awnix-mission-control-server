@@ -2921,7 +2921,7 @@ MESH_NETWORK_HTML = """<!DOCTYPE html>
 <div class="top">
   <div class="brand">
     <span style="color:var(--cyan)">◈</span>
-    <span>AitherMesh &amp; Network Manager</span>
+    <span id="brandTitle">AitherMesh &amp; Network Manager</span>
     <span id="statePill" class="pill">Loading…</span>
     <span id="selfIpPill" class="pill mono">—</span>
   </div>
@@ -3009,13 +3009,25 @@ function renderTopo(selfNode, peers) {
   });
   const sname = (selfNode && selfNode.hostname) || "this-node";
   const sip = (selfNode && selfNode.ip4) || "offline";
-  html += `<circle cx="${cx}" cy="${cy}" r="28" fill="#11151E" stroke="#00E5FF" stroke-width="2.2"/>`;
-  html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="#00E5FF" font-size="10" font-weight="700" font-family="JetBrains Mono,monospace">${sname.slice(0,11)}</text>`;
+  const accentCol = getComputedStyle(document.documentElement).getPropertyValue("--cyan").trim() || "#00E5FF";
+  html += `<circle cx="${cx}" cy="${cy}" r="28" fill="#11151E" stroke="${accentCol}" stroke-width="2.2"/>`;
+  html += `<text x="${cx}" y="${cy-2}" text-anchor="middle" fill="${accentCol}" font-size="10" font-weight="700" font-family="JetBrains Mono,monospace">${sname.slice(0,11)}</text>`;
   html += `<text x="${cx}" y="${cy+11}" text-anchor="middle" fill="#CBD5E1" font-size="8.5" font-family="JetBrains Mono,monospace">${sip}</text>`;
   svg.innerHTML = html;
 }
 async function refresh() {
   const d = await fetch("/api/mesh/status").then(x => x.json());
+  const isGarg = (d.tenant_id || "").toLowerCase().includes("garg") || (d.workspace || "").toLowerCase().includes("garg");
+  if (isGarg) {
+    document.documentElement.style.setProperty("--bg", "#0D1117");
+    document.documentElement.style.setProperty("--surf", "#111827");
+    document.documentElement.style.setProperty("--elev", "#161F30");
+    document.documentElement.style.setProperty("--line", "#263248");
+    document.documentElement.style.setProperty("--cyan", "#F4B740");
+    document.title = "GargBot — Mesh & Network Manager";
+    const bt = document.getElementById("brandTitle");
+    if (bt) bt.textContent = "GargBot · Mesh & Network";
+  }
   const m = d.mesh || {};
   const st = document.getElementById("statePill");
   st.textContent = m.backend_state || "Unknown";
