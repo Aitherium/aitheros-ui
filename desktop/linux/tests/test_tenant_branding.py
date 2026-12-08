@@ -113,3 +113,114 @@ def test_shell_mode_brand_profile_and_css_override():
         css = mod.render_brand_css_override(prof1).decode("utf-8")
         assert "#F4B740" in css
         assert "#0D1117" in css
+
+
+def test_customer_tenant_strips_dark_matters_and_saga_across_surfaces():
+    desktop_mod = _load("aither_desktop_hygiene_test", DESKTOP_BIN)
+    palette_mod = _load("awnix_palette_hygiene_test", ROOT / "awnix-palette")
+    radial_mod = _load("awnix_radial_hygiene_test", ROOT / "awnix-radial")
+    hotbar_mod = _load("awnix_hotbar_hygiene_test", ROOT / "awnix-mmo-hotbar")
+
+    assert palette_mod.ROLODEX_SCHEMA_VERSION >= 8
+
+    # Palette Rolodex: customer tenant strips darkmatters/saga-studio/world-studio-web; platform keeps them
+    cust_items = palette_mod.migrate_rolodex_list(palette_mod.DEFAULT_AWNIX_ROLODEX, version=7, customer_tenant=True)
+    cust_ids = {it["id"] for it in cust_items}
+    assert "darkmatters" not in cust_ids
+    assert "saga-studio" not in cust_ids
+    assert "world-studio-web" not in cust_ids
+    assert "aitherone" in cust_ids
+
+    plat_items = palette_mod.migrate_rolodex_list(palette_mod.DEFAULT_AWNIX_ROLODEX, version=7, customer_tenant=False)
+    assert any(it["id"] == "darkmatters" for it in plat_items)
+
+    # Radial: customer tenant strips app-darkmatters and saga fairy
+    c_fairies, c_tiers = radial_mod.filter_radial_for_tenant(
+        radial_mod.SPIRIT_FAIRIES, radial_mod.RADIAL_TIERS, customer_tenant=True
+    )
+    assert all(sp["id"] != "saga" for sp in c_fairies)
+    apps_tier = next(t for t in c_tiers if t["id"] == "apps")
+    assert all(ch["id"] != "app-darkmatters" for ch in apps_tier["children"])
+
+    # MMO Hotbar: replaces darkmatters and saga slots for customer tenants without hardcoding garg.aitherium.com
+    s_dm = {"label": "DarkMatter", "cmd": "~/.local/bin/awnix-open-app https://aitherium.com/?app=darkmatters"}
+    s_saga_acme = {"label": "Saga", "cmd": "~/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"}
+    s_saga_nourl = {"label": "Saga", "cmd": "~/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"}
+    assert hotbar_mod.sanitize_slot_for_tenant(s_dm, customer_tenant=True, portal_url="https://acme.aitherium.com") is True
+    assert "darkmatter" not in s_dm["cmd"].lower()
+    assert hotbar_mod.sanitize_slot_for_tenant(s_saga_acme, customer_tenant=True, portal_url="https://acme.aitherium.com") is True
+    assert "acme.aitherium.com" in s_saga_acme["cmd"]
+    assert "garg.aitherium.com" not in s_saga_acme["cmd"]
+    assert hotbar_mod.sanitize_slot_for_tenant(s_saga_nourl, customer_tenant=True, portal_url="") is True
+    assert s_saga_nourl["cmd"] == "/usr/bin/awdesk"
+    assert "garg.aitherium.com" not in s_saga_nourl["cmd"]
+
+    # aither-desktop apply_customer_tenant_hygiene scrubs existing files on disk (and never hardcodes garg.aitherium.com)
+    with tempfile.TemporaryDirectory(prefix="awnix-acme-hygiene-") as td:
+        home = Path(td)
+        apps_dir = home / ".local/share/applications"
+        apps_dir.mkdir(parents=True)
+        (apps_dir / "dark-matters.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Dark Matters\nExec=awnix-open-app https://aitherium.com/?app=darkmatters\n",
+            encoding="utf-8",
+        )
+        (apps_dir / "saga-studio.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Saga + World Studio\nExec=awnix-open-app https://saga.aitherium.com/?view=creative\n",
+            encoding="utf-8",
+        )
+        (apps_dir / "foot.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Foot Terminal\nExec=foot\n",
+            encoding="utf-8",
+        )
+        # Palette build_catalog must filter dark-matters.desktop & saga-studio.desktop even before apply-brand runs
+        orig_cust = palette_mod.is_customer_tenant
+        try:
+            palette_mod.is_customer_tenant = lambda home=None: True
+            cat = palette_mod.build_catalog(app_dirs=[apps_dir])
+            app_titles = [c["title"].lower() for c in cat if c.get("badge") == "APP"]
+            assert all("dark matters" not in t and not t.startswith("saga") for t in app_titles)
+            assert any("foot" in t for t in app_titles)
+        finally:
+            palette_mod.is_customer_tenant = orig_cust
+
+        cfg_dir = home / ".config/awnix"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "rolodex.json").write_text(
+            json.dumps({"version": 7, "items": list(palette_mod.DEFAULT_AWNIX_ROLODEX)}),
+            encoding="utf-8",
+        )
+        (cfg_dir / "mmo-hotbar-v2.json").write_text(
+            json.dumps({"spirits": [{"label": "Saga", "cmd": "https://saga.aitherium.com/?view=creative"}]}),
+            encoding="utf-8",
+        )
+        res = desktop_mod.apply_customer_tenant_hygiene(
+            {"is_branded": True, "brand": "AcmeBot", "accent": "#38bdf8", "portal_url": ""},
+            home=home,
+        )
+        assert not (apps_dir / "dark-matters.desktop").exists()
+        assert not (apps_dir / "saga-studio.desktop").exists()
+        assert res["rolodex_updated"] is True
+        assert res["hotbar_updated"] is True
+        rol = json.loads((cfg_dir / "rolodex.json").read_text(encoding="utf-8"))
+        assert rol["version"] >= 8
+        assert all(it["id"] not in ("darkmatters", "saga-studio", "world-studio-web") for it in rol["items"])
+        hb = json.loads((cfg_dir / "mmo-hotbar-v2.json").read_text(encoding="utf-8"))
+        assert hb["spirits"][0]["cmd"] == "/usr/bin/awdesk"
+        assert "garg.aitherium.com" not in hb["spirits"][0]["cmd"].lower()
+
+
+def test_shell_mode_desk_overlay_never_hides_browser_or_login_window():
+    shell_mod = _load("awnix_shell_desk_overlay_test", SHELL_BIN)
+    # Branded customer tenant omits saga from active_spirits
+    assert all(sp[0] != "saga" for sp in shell_mod.active_spirits({"is_branded": True}))
+    assert any(sp[0] == "saga" for sp in shell_mod.active_spirits({"is_branded": False}))
+    # Floating overlays ARE hidden from the taskbar window list
+    assert shell_mod._is_desk_overlay("Desk", "Aither spirit") is True
+    assert shell_mod._is_desk_overlay("Desk", "Aither spirit trail") is True
+    assert shell_mod._is_desk_overlay("Desk", "Aither nudge") is True
+    assert shell_mod._is_desk_overlay("Desk", "Aither swarm") is True
+    assert shell_mod._is_desk_overlay("Desk", "AitherOS Top Bar") is True
+    # Main Desk / Aionyn browser & login windows MUST remain visible and closable
+    assert shell_mod._is_desk_overlay("Desk", "Sign in to GargBot Professional — Aionyn") is False
+    assert shell_mod._is_desk_overlay("Desk", "Aither Browser") is False
+    assert shell_mod._is_desk_overlay("chromium-browser", "GargBot") is False

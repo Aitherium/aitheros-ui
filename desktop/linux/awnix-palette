@@ -1251,8 +1251,66 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 7
+ROLODEX_SCHEMA_VERSION = 8
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
+
+_PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
+_PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
+_CUSTOMER_HIDDEN_IDS = frozenset({
+    "darkmatters",
+    "ctrl-darkmatters",
+    "saga-studio",
+    "ctrl-saga",
+    "world-studio-web",
+    "saga",
+})
+
+
+def is_customer_tenant(home: Optional[Path] = None) -> bool:
+    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    h = home or Path.home()
+    for rel, brand_keys, tenant_keys in (
+        (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
+        (".aither/desk-tenant.json", ("name", "brand"), ("tenant_id", "tenant")),
+        (".aither/workspace.json", ("brand", "name"), ("tenant_id", "tenant")),
+    ):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("theme") or "").strip().lower() == "gargbot":
+                return True
+            for tk in tenant_keys:
+                tv = str(data.get(tk) or "").strip().lower()
+                if tv and tv not in _PLATFORM_TENANTS:
+                    return True
+            for bk in brand_keys:
+                bv = str(data.get(bk) or "").strip().lower()
+                if bv and bv not in _PLATFORM_BRANDS:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def is_internal_game_item(item: Dict[str, Any]) -> bool:
+    """True for Aitherium-internal RPG/game launchers (Dark Matters, Saga, World Studio)."""
+    if not isinstance(item, dict):
+        return False
+    rid = str(item.get("id") or "").strip().lower()
+    target = str(item.get("target") or "").strip().lower()
+    title = str(item.get("title") or item.get("label") or item.get("short") or "").strip().lower()
+    cmd = str(item.get("cmd") or "").strip().lower()
+    if rid in _CUSTOMER_HIDDEN_IDS or target in _CUSTOMER_HIDDEN_IDS:
+        return True
+    if "darkmatter" in title or "dark matters" in title or "darkmatters" in cmd or "dark-matters" in cmd:
+        return True
+    if "saga.aitherium.com" in cmd or title == "saga" or title.startswith("saga +"):
+        return True
+    return False
 
 DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "darkmatters", "title": "Dark Matters", "subtitle": "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", "kind": "app", "target": "darkmatters", "deck": "Play", "favorite": True, "openMode": "window", "adminOnly": True, "order": 0},
@@ -1338,11 +1396,19 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
     return app_map.get(t) or _open_web_cmd(f"https://aitherium.com/?app={t}")
 
 
-def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) -> List[Dict[str, Any]]:
+def migrate_rolodex_list(
+    raw_items: Sequence[Dict[str, Any]],
+    version: int = 1,
+    *,
+    customer_tenant: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
     seen: set[str] = set()
     upgraded: List[Dict[str, Any]] = []
     for i, r in enumerate(raw_items):
         if not isinstance(r, dict):
+            continue
+        if is_cust and is_internal_game_item(r):
             continue
         rid = str(r.get("id") or f"item-{i}").strip()[:64]
         if not rid or rid in seen:
@@ -1388,6 +1454,8 @@ def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) 
         })
     if version < ROLODEX_SCHEMA_VERSION:
         for d in DEFAULT_AWNIX_ROLODEX:
+            if is_cust and is_internal_game_item(d):
+                continue
             if d["id"] not in seen:
                 seen.add(d["id"])
                 upgraded.append({**d, "order": len(upgraded)})
@@ -1396,24 +1464,29 @@ def migrate_rolodex_list(raw_items: Sequence[Dict[str, Any]], version: int = 1) 
     return upgraded[:120]
 
 
-def load_rolodex_items(cfg_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+def load_rolodex_items(
+    cfg_dir: Optional[Path] = None,
+    *,
+    customer_tenant: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
     p = _rolodex_file(cfg_dir)
     if p.is_file():
         try:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, dict) and isinstance(data.get("items"), list):
                 ver = int(data.get("version") or 1)
-                items = migrate_rolodex_list(data["items"], ver)
-                if ver < ROLODEX_SCHEMA_VERSION:
+                items = migrate_rolodex_list(data["items"], ver, customer_tenant=is_cust)
+                if ver < ROLODEX_SCHEMA_VERSION or (is_cust and len(items) != len(data["items"])):
                     save_rolodex_items(items, cfg_dir=cfg_dir)
                 return items
             if isinstance(data, list):
-                items = migrate_rolodex_list(data, 1)
+                items = migrate_rolodex_list(data, 1, customer_tenant=is_cust)
                 save_rolodex_items(items, cfg_dir=cfg_dir)
                 return items
         except Exception:
             pass
-    return [dict(x) for x in DEFAULT_AWNIX_ROLODEX]
+    return [dict(x) for x in DEFAULT_AWNIX_ROLODEX if not (is_cust and is_internal_game_item(x))]
 
 
 def save_rolodex_items(items: Sequence[Dict[str, Any]], cfg_dir: Optional[Path] = None) -> None:
@@ -1518,10 +1591,15 @@ def build_catalog(
             "dispatch": "exec",
             "cmd": rolodex_cmd_for_item(r),
         })
+    _cust = is_customer_tenant()
     for q in QUICK_CONTROLS:
+        if _cust and is_internal_game_item(q):
+            continue
         kind_tag = {"web": "WEB", "agent": "AGENT"}.get(q.get("kind", ""), "CMD")
         items.append({**q, "badge": kind_tag, "dispatch": "exec"})
     for a in load_desktop_apps(app_dirs):
+        if _cust and is_internal_game_item(a):
+            continue
         items.append({**a, "badge": "APP"})
     for b in load_bindings_items(bindings_path):
         items.append({**b, "badge": "KEY"})
@@ -3458,7 +3536,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         last_frame_us: List[int] = [0]
 
         def current_ring_slices() -> List[Dict[str, str]]:
-            return RADIAL_RINGS[ring_physics.active_index]["slices"]
+            raw_sl = RADIAL_RINGS[ring_physics.active_index]["slices"]
+            if is_customer_tenant():
+                return [sl for sl in raw_sl if not is_internal_game_item(sl)]
+            return raw_sl
 
         rtitle = Gtk.Label(label="", xalign=1.0)
         rtitle.add_css_class("obsidian-hint")
@@ -3467,7 +3548,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         def refresh_ring_pills() -> None:
             active = ring_physics.active_index
             rlabel = RADIAL_RINGS[active]["label"]
-            scount = len(RADIAL_RINGS[active]["slices"])
+            scount = len(current_ring_slices())
             rtitle.set_text(f"{rlabel.upper()}  ·  {scount} SLICES  ·  RING {active + 1}/{len(RADIAL_RINGS)}")
             for ri, btn in enumerate(ring_pills):
                 btn.remove_css_class("ring-pill")

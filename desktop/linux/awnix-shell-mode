@@ -305,6 +305,13 @@ SPIRITS = [
 ]
 
 # Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents -> verified Agents Talk, right-click: awsh)
+def active_spirits(brand: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str, str, str, str]]:
+    b = brand if brand is not None else load_brand_profile()
+    if isinstance(b, dict) and b.get("is_branded"):
+        return [sp for sp in SPIRITS if sp[0] != "saga"]
+    return list(SPIRITS)
+
+
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
@@ -3083,9 +3090,6 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                                 _hyprctl("dispatch", "alterzorder", f"top,address:{addr}")
                         elif cls == "Desk" and ("spirit" in title.lower() or "swarm" in title.lower()):
                             _hyprctl("dispatch", "alterzorder", f"top,address:{addr}")
-                        elif cls in ("Desk", "desk") and "aither browser" in title.lower():
-                            if (c.get("workspace") or {}).get("id", 0) > 0:
-                                _hyprctl("dispatch", "movetoworkspacesilent", f"special:awdesk-browser,address:{addr}")
                 except Exception:
                     pass
             return True
@@ -3110,6 +3114,30 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
 #    + Loopback-only (127.0.0.1:47935) Hyprland Open-Windows Bridge so the REAL
 #      aitherium.com/os <Taskbar/> shows & controls every open native Linux window!
 # =============================================================================
+_DESK_OVERLAY_TITLES = frozenset({
+    "aither spirit",
+    "aither spirit trail",
+    "aither pinned fairy",
+    "aither nudge",
+    "aither swarm",
+    "aither radial constellation",
+    "aither launcher",
+})
+
+
+def _is_desk_overlay(cls_name: str, title: str) -> bool:
+    """True ONLY for Electron Desk floating overlays (spirit/nudge/swarm/shell bars),
+    NEVER for the main Desk / Aionyn browser window (which must stay visible & closable)."""
+    if cls_name.strip().lower() != "desk":
+        return False
+    tl = (title or "").strip().lower()
+    return (
+        tl in _DESK_OVERLAY_TITLES
+        or tl.startswith("aither spirit")
+        or tl.startswith("aitheros ")
+    )
+
+
 def _start_window_bridge() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3123,7 +3151,7 @@ def _start_window_bridge() -> None:
                 cls_name = str(c.get("class") or "")
                 title = str(c.get("title") or cls_name or "window").strip()
                 ws_id = (c.get("workspace") or {}).get("id", 0)
-                if _is_awconnect_class(cls_name) or cls_name == TASKBAR_CLASS or cls_name == "Desk":
+                if _is_awconnect_class(cls_name) or cls_name == TASKBAR_CLASS or _is_desk_overlay(cls_name, title):
                     continue
                 if ws_id < 0:
                     continue

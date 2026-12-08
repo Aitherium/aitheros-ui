@@ -1722,6 +1722,101 @@ def apply_layout_command(
     return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "theme": cfg.get("theme")}
 
 
+_CUSTOMER_INTERNAL_GAME_IDS = frozenset({
+    "darkmatters",
+    "ctrl-darkmatters",
+    "saga-studio",
+    "ctrl-saga",
+    "world-studio-web",
+    "saga",
+})
+
+
+def _is_customer_hidden_game_entry(entry: Dict[str, Any]) -> bool:
+    rid = str(entry.get("id") or "").strip().lower()
+    target = str(entry.get("target") or "").strip().lower()
+    label = str(entry.get("label") or entry.get("title") or "").strip().lower()
+    cmd = str(entry.get("cmd") or "").strip().lower()
+    if rid in _CUSTOMER_INTERNAL_GAME_IDS or target in _CUSTOMER_INTERNAL_GAME_IDS:
+        return True
+    if "darkmatter" in label or "dark matters" in label or "darkmatters" in cmd or "dark-matters" in cmd:
+        return True
+    if "saga.aitherium.com" in cmd or label == "saga" or label.startswith("saga +"):
+        return True
+    return False
+
+
+def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Strip internal Aitherium game/RPG launchers (Dark Matters, Saga, World Studio) for customer tenants."""
+    result = {"removed_desktops": [], "hotbar_updated": False, "rolodex_updated": False}
+    if not (isinstance(binfo, dict) and binfo.get("is_branded")):
+        return result
+    h = home or Path.home()
+    apps_dir = h / ".local/share/applications"
+    for fname in ("dark-matters.desktop", "saga-studio.desktop"):
+        p = apps_dir / fname
+        if p.exists():
+            try:
+                p.unlink()
+                result["removed_desktops"].append(fname)
+            except OSError:
+                pass
+
+    brand_name = str(binfo.get("brand") or "Workspace").strip() or "Workspace"
+    accent = str(binfo.get("accent") or "#F4B740").strip() or "#F4B740"
+    portal_url = str(binfo.get("portal_url") or "").strip()
+
+    hb_path = h / ".config/awnix/mmo-hotbar-v2.json"
+    if hb_path.is_file():
+        try:
+            hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+            changed = False
+            if isinstance(hb, dict):
+                for _k, items in list(hb.items()):
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict) and _is_customer_hidden_game_entry(it):
+                                lbl = str(it.get("label") or "").lower()
+                                cmd = str(it.get("cmd") or "").lower()
+                                if ("saga" in lbl or "saga.aitherium.com" in cmd) and portal_url:
+                                    it["label"] = brand_name
+                                    it["cmd"] = f"~/.local/bin/awnix-open-app {portal_url}"
+                                    it["color"] = accent
+                                    it["match"] = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+                                else:
+                                    it["label"] = f"{brand_name} Desk"
+                                    it["cmd"] = "/usr/bin/awdesk"
+                                    it["color"] = accent
+                                    it["match"] = "Desk"
+                                changed = True
+            if changed:
+                hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
+                result["hotbar_updated"] = True
+        except Exception:
+            pass
+
+    rol_path = h / ".config/awnix/rolodex.json"
+    if rol_path.is_file():
+        try:
+            raw = json.loads(rol_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("items") if isinstance(raw, dict) else (raw if isinstance(raw, list) else None)
+            if isinstance(items, list):
+                filtered = [it for it in items if not (isinstance(it, dict) and _is_customer_hidden_game_entry(it))]
+                ver = int(raw.get("version") or 1) if isinstance(raw, dict) else 1
+                if len(filtered) != len(items) or ver < 8:
+                    for idx, it in enumerate(filtered):
+                        if isinstance(it, dict):
+                            it["order"] = idx
+                    rol_path.write_text(
+                        json.dumps({"version": max(ver, 8), "items": filtered}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    result["rolodex_updated"] = True
+        except Exception:
+            pass
+    return result
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
@@ -1795,35 +1890,7 @@ def main(argv: List[str]) -> int:
         binfo = resolve_brand_info(cfg)
         apply_theme(resolve_theme_dict(cfg), sync_live_file=(args.cmd == "apply-brand"), brand_info=binfo)
         if args.cmd == "apply-brand" and binfo.get("is_branded"):
-            # Customer-tenant hygiene: strip internal game launchers (Dark Matters) and ensure branded Desk shortcut exists
-            apps_dir = Path.home() / ".local/share/applications"
-            dm_desktop = apps_dir / "dark-matters.desktop"
-            if dm_desktop.exists():
-                try:
-                    dm_desktop.unlink()
-                except OSError:
-                    pass
-            hb_path = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
-            if hb_path.is_file():
-                try:
-                    hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
-                    changed = False
-                    for _k, items in list(hb.items()):
-                        if isinstance(items, list):
-                            for it in items:
-                                if isinstance(it, dict) and (
-                                    "darkmatter" in str(it.get("label", "")).lower()
-                                    or "darkmatters" in str(it.get("cmd", "")).lower()
-                                ):
-                                    it["label"] = f"{binfo.get('brand') or 'Workspace'} Desk"
-                                    it["cmd"] = "/usr/bin/awdesk"
-                                    it["color"] = binfo.get("accent") or "#F4B740"
-                                    it["match"] = "Desk"
-                                    changed = True
-                    if changed:
-                        hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
-                except Exception:
-                    pass
+            apply_customer_tenant_hygiene(binfo)
         apply_topbar_mode(cfg, reload_services=True)
         apply_monitor_reserved(is_zen_mode(cfg))
         res = _api("POST", "/reload", {})

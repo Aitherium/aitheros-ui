@@ -36,6 +36,66 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+_PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
+_PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
+
+
+def is_customer_tenant(home: Optional[Path] = None) -> bool:
+    """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
+    h = home or Path.home()
+    for rel, brand_keys, tenant_keys in (
+        (".config/awnix/desktop.json", ("brand",), ("tenant", "tenant_id")),
+        (".aither/desk-tenant.json", ("name", "brand"), ("tenant_id", "tenant")),
+        (".aither/workspace.json", ("brand", "name"), ("tenant_id", "tenant")),
+    ):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("theme") or "").strip().lower() == "gargbot":
+                return True
+            for tk in tenant_keys:
+                tv = str(data.get(tk) or "").strip().lower()
+                if tv and tv not in _PLATFORM_TENANTS:
+                    return True
+            for bk in brand_keys:
+                bv = str(data.get(bk) or "").strip().lower()
+                if bv and bv not in _PLATFORM_BRANDS:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def filter_radial_for_tenant(
+    fairies: List[Dict[str, Any]],
+    tiers: List[Dict[str, Any]],
+    *,
+    customer_tenant: Optional[bool] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Strip internal game/RPG entries (Dark Matters, Saga) for non-platform customer tenants."""
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
+    if not is_cust:
+        return list(fairies), [dict(t) for t in tiers]
+    clean_fairies = [sp for sp in fairies if str(sp.get("id") or "").strip().lower() != "saga"]
+    clean_tiers: List[Dict[str, Any]] = []
+    for t in tiers:
+        nt = dict(t)
+        if isinstance(nt.get("children"), list):
+            nt["children"] = [
+                ch for ch in nt["children"]
+                if "darkmatter" not in str(ch.get("id") or "").lower()
+                and "darkmatter" not in str(ch.get("label") or "").lower()
+                and "darkmatters" not in str(ch.get("cmd") or "").lower()
+                and "saga.aitherium.com" not in str(ch.get("cmd") or "").lower()
+            ]
+        clean_tiers.append(nt)
+    return clean_fairies, clean_tiers
+
+
 # 8 Spirit Fairies orbiting the center Aither Prime orb (live-QA verified AitherChat + Agents Talk — ZERO AitherRelay!)
 SPIRIT_FAIRIES: List[Dict[str, Any]] = [
     {"id": "aither", "name": "Aither", "role": "Prime Chat & Orchestrator", "color": (0.00, 0.90, 1.00), "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats"},
@@ -152,6 +212,11 @@ RADIAL_TIERS: List[Dict[str, Any]] = [
         ],
     },
 ]
+
+if is_customer_tenant():
+    SPIRIT_FAIRIES, RADIAL_TIERS = filter_radial_for_tenant(
+        SPIRIT_FAIRIES, RADIAL_TIERS, customer_tenant=True
+    )
 
 
 def _resolve_cmd(cmd: str) -> str:
