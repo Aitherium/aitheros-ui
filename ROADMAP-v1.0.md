@@ -7,7 +7,7 @@
 ## M1 (Dec 8–12) — Single Source of Truth (End `aitheros-ui` ↔ `awdesk` Drift)
 - [x] Fold Windows 11 native parity (`encasing-shell-mesh.html`, `encasing-shell-winfx.html`, `window-fx-win.cjs`) into `desktop/windows/` (`07735d3`).
 - [x] Ship Windows parity in `Aitherium/awdesk` `v0.1.49` (`#216`, `#220`).
-- [ ] Wire `Aitherium/awdesk` CI & Release workflows to sync/verify `desktop/windows/` directly from `Aitherium/aitheros-ui` `main` so Windows UI changes are authored once in `aitheros-ui`.
+- [x] Wire `Aitherium/awdesk` CI & Release workflows to sync/verify `desktop/windows/` directly from `Aitherium/aitheros-ui` `main` so Windows UI changes are authored once in `aitheros-ui` (`Aitherium/awdesk#221`, 4/4 CI green `47984860812`).
 - [ ] Add automated parity drift gate (`desktop/windows/` vs `awdesk/electron/`) in CI.
 
 ## M2 (Dec 15–19) — Declarative Tenant Profiles & Fleet Auto-Rollout
