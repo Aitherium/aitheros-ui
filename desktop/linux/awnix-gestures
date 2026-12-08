@@ -414,6 +414,7 @@ PINCH_IGNORED_CLASSES = {
     "xdg-desktop-portal-hyprland",
     "zenity",
     "kdialog",
+    "chrome-app.aitherium.com__embed_taskbar-Default",
 }
 
 DIALOG_CLASSES = {
@@ -423,6 +424,7 @@ DIALOG_CLASSES = {
     "xdg-desktop-portal-hyprland",
     "zenity",
     "kdialog",
+    "chrome-app.aitherium.com__embed_taskbar-Default",
 }
 
 
@@ -672,7 +674,7 @@ def _scrubber_ipc(payload: Dict[str, Any], *, auto_start: bool = False) -> bool:
 _LAST_MIN_TS: float = 0.0
 
 
-def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
+def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> None:
     global _LAST_MIN_TS
     dist = math.hypot(dx, dy)
     if dist < 26.0:
@@ -732,21 +734,23 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
     if fingers == 3:
         if d in ("L", "R"):
             # If special:hotbar got opened accidentally (e.g. external URL focus),
-            # dismiss it so native 3F horizontal workspace swipe is never trapped behind it.
+            # dismiss it so 3F horizontal workspace swipe is never trapped behind it.
             mons = _hypr_json(["monitors"]) or []
             for m in mons if isinstance(mons, list) else []:
                 sp = str((m.get("specialWorkspace") or {}).get("name") or "")
                 if sp.startswith("special:"):
                     hypr_dispatch("togglespecialworkspace", sp.split(":", 1)[1])
                     hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
+                    _osd("→ Next Desktop" if d == "R" else "← Prev Desktop")
                     return
-            # Allow 3F Swipe Right to advance to a fresh new desktop even when current workspace is empty
-            if d == "R":
-                aw = _hypr_json(["activeworkspace"]) or {}
-                if isinstance(aw, dict) and int(aw.get("windows", 1) or 0) == 0:
-                    hypr_dispatch("workspace", "r+1")
-                    return
-            # Native Hyprland 3F horizontal workspace swipe handles non-empty workspaces smoothly 1:1
+            # Check whether Hyprland's native workspace_swipe already switched workspaces.
+            # If it did NOT move (e.g., single populated workspace or native swipe ignored it),
+            # dispatch explicitly so 3F L/R ALWAYS works reliably!
+            aw = _hypr_json(["activeworkspace"]) or {}
+            cur_ws = int(aw.get("id") or 0) if isinstance(aw, dict) else 0
+            if ws_before <= 0 or cur_ws == ws_before:
+                hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
+                _osd("→ Next Desktop" if d == "R" else "← Prev Desktop")
             return
         if d == "U":
             # 1) Hovering bottom MMO Hotbar + 3F Up -> bring up THAT exact hovered app/slot!
@@ -791,11 +795,32 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
                 return
             aw = _hypr_json(["activewindow"]) or {}
             addr = str(aw.get("address") or "")
+            cls = str(aw.get("class") or "")
             ws_name = str((aw.get("workspace") or {}).get("name") or "")
             if ws_name.startswith("special:"):
                 hypr_dispatch("togglespecialworkspace", ws_name.split(":", 1)[1])
                 _osd("⬇ Dismissed Dock Overlay")
                 return
+            if addr and cls in PINCH_IGNORED_CLASSES:
+                # Never swallow 3F Down onto a pinned helper/taskbar window; pick a real window on this workspace.
+                clients = _hypr_json(["clients"]) or []
+                active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+                real = next(
+                    (
+                        c for c in clients
+                        if isinstance(c, dict)
+                        and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
+                        and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
+                        and not c.get("pinned")
+                    ),
+                    None,
+                )
+                if real and real.get("address"):
+                    hypr_dispatch("focuswindow", f"address:{real['address']}")
+                    aw = real
+                    addr = str(real["address"])
+                else:
+                    return
             if addr and int(aw.get("fullscreen") or 0) > 0:
                 hypr_dispatch("fullscreen", "1")
                 _osd("⬇ Exit Full Screen")
@@ -830,11 +855,11 @@ def trigger_swipe(fingers: int, dx: float, dy: float) -> None:
             _osd("Move Window ← Prev Desktop")
             hypr_dispatch("movetoworkspace", "r-1")
         elif d == "UR":
-            _osd("Snap Window → Right Half")
-            hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap right")
+            _osd("◨ Snap Window → Right Half")
+            _snap_active_half("right")
         elif d == "UL":
-            _osd("Snap Window ← Left Half")
-            hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap left")
+            _osd("◧ Snap Window ← Left Half")
+            _snap_active_half("left")
         elif d == "DR":
             _osd("◨ Toggle awcopilot Rail")
             hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} copilot")
@@ -1506,6 +1531,7 @@ def main() -> int:
     fingers = 0
     dx = dy = 0.0
     swipe_t0 = 0.0
+    swipe_ws_begin = 0
     scrub_active = False
     scrub_accum = 0.0
     hold_3f_ts = 0.0
@@ -1525,6 +1551,11 @@ def main() -> int:
             fingers = int(m.group(1))
             dx = dy = 0.0
             swipe_t0 = time.monotonic()
+            if fingers == 3:
+                aw0 = _hypr_json(["activeworkspace"]) or {}
+                swipe_ws_begin = int(aw0.get("id") or 0) if isinstance(aw0, dict) else 0
+            else:
+                swipe_ws_begin = 0
             scrub_active = False
             scrub_accum = 0.0
             continue
@@ -1537,12 +1568,13 @@ def main() -> int:
             dy += step_dy
             if fingers == 3 and not _is_super_held():
                 now = time.monotonic()
-                dwell_ok = (now - swipe_t0) >= 0.24 or (hold_3f_ts > 0 and (now - hold_3f_ts) < 0.85)
-                if not scrub_active and dwell_ok and abs(dx) >= 22.0 and abs(dx) > abs(dy) * 1.35:
+                # Only enter desktop scrubber when preceded by an intentional 3F hold (never hijack normal 3F L/R swipes!)
+                dwell_ok = hold_3f_ts > 0 and 0.28 <= (now - hold_3f_ts) < 0.90
+                if not scrub_active and dwell_ok and abs(dx) >= 26.0 and abs(dx) > abs(dy) * 1.45:
                     scrub_active = True
                     scrub_accum = 0.0
                     _scrubber_ipc({"cmd": "open"}, auto_start=True)
-                    print(f"[gesture] 3F hold+scrub open (dx={dx:.1f}, dwell={now - swipe_t0:.2f}s)", flush=True)
+                    print(f"[gesture] 3F hold+scrub open (dx={dx:.1f}, hold_dt={now - hold_3f_ts:.2f}s)", flush=True)
                 elif scrub_active:
                     scrub_accum += step_dx
                     while abs(scrub_accum) >= 38.0:
@@ -1561,12 +1593,13 @@ def main() -> int:
                 scrub_accum = 0.0
                 hold_3f_ts = 0.0
                 last_fire = now
-            elif not cancelled and fingers >= 3 and (now - last_fire) > 0.30:
-                trigger_swipe(fingers, dx, dy)
+            elif not cancelled and fingers >= 3 and (now - last_fire) > 0.25:
+                trigger_swipe(fingers, dx, dy, ws_before=swipe_ws_begin)
                 last_fire = now
             fingers = 0
             dx = dy = 0.0
             swipe_t0 = 0.0
+            swipe_ws_begin = 0
             continue
 
         m = PINCH_BEGIN_RE.search(line)

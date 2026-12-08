@@ -60,11 +60,11 @@ def sync_waybar_files(top_bar_mode: str, home: Optional[Path] = None, script_dir
 def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
     p = desktop_cfg or (Path.home() / ".config" / "awnix" / "desktop.json")
     if not p.is_file():
-        return False, "single"
+        return False, "dual"
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(d, dict):
-            return False, "single"
+            return False, "dual"
         lm = str(d.get("layout_mode") or "").strip().lower()
         mods = d.get("modules") or {}
         is_zen = (lm in ("minimal", "zen")) or (
@@ -73,12 +73,12 @@ def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
             and not mods.get("left_rail", True)
             and not mods.get("mmo_hotbar", True)
         )
-        tbm = str(d.get("top_bar_mode") or "single").strip().lower()
+        tbm = str(d.get("top_bar_mode") or "dual").strip().lower()
         if tbm not in ("single", "dual"):
-            tbm = "single"
+            tbm = "dual"
         return is_zen, tbm
     except Exception:
-        return False, "single"
+        return False, "dual"
 
 
 def main(argv: Optional[list[str]] = None) -> int:
