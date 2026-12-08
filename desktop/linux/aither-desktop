@@ -1646,6 +1646,36 @@ def main(argv: List[str]) -> int:
         cfg = load_config()
         binfo = resolve_brand_info(cfg)
         apply_theme(resolve_theme_dict(cfg), sync_live_file=(args.cmd == "apply-brand"), brand_info=binfo)
+        if args.cmd == "apply-brand" and binfo.get("is_branded"):
+            # Customer-tenant hygiene: strip internal game launchers (Dark Matters) and ensure branded Desk shortcut exists
+            apps_dir = Path.home() / ".local/share/applications"
+            dm_desktop = apps_dir / "dark-matters.desktop"
+            if dm_desktop.exists():
+                try:
+                    dm_desktop.unlink()
+                except OSError:
+                    pass
+            hb_path = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
+            if hb_path.is_file():
+                try:
+                    hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+                    changed = False
+                    for _k, items in list(hb.items()):
+                        if isinstance(items, list):
+                            for it in items:
+                                if isinstance(it, dict) and (
+                                    "darkmatter" in str(it.get("label", "")).lower()
+                                    or "darkmatters" in str(it.get("cmd", "")).lower()
+                                ):
+                                    it["label"] = f"{binfo.get('brand') or 'Workspace'} Desk"
+                                    it["cmd"] = "/usr/bin/awdesk"
+                                    it["color"] = binfo.get("accent") or "#F4B740"
+                                    it["match"] = "Desk"
+                                    changed = True
+                    if changed:
+                        hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
         apply_topbar_mode(cfg, reload_services=True)
         apply_monitor_reserved(is_zen_mode(cfg))
         res = _api("POST", "/reload", {})
