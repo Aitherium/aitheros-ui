@@ -59,6 +59,7 @@ function spawnLocalServer(scriptPath) {
         windowsHide: true,
         env: { ...process.env, AITHERONE_PORT: String(AITHERONE_PORT) },
       });
+      child.on("error", () => {});
       child.unref();
       return true;
     } catch (_) {}
@@ -66,25 +67,37 @@ function spawnLocalServer(scriptPath) {
   return false;
 }
 
-async function ensureAitherOneUrl({ waitMs = 3500 } = {}) {
+function buildAitherOneUrl(baseUrl, tab) {
+  const cleanTab = typeof tab === "string" ? tab.trim() : "";
+  if (!cleanTab) return baseUrl;
+  const u = new URL(baseUrl);
+  u.searchParams.set("tab", cleanTab);
+  return u.toString();
+}
+
+async function ensureAitherOneUrl({ waitMs = 3500, tab, fallbackUrl } = {}) {
+  const remoteFallback = (typeof fallbackUrl === "string" && fallbackUrl.trim())
+    ? fallbackUrl.trim()
+    : AITHERONE_REMOTE_FALLBACK;
+
   if (await probeHealth(450)) {
-    return AITHERONE_LOCAL_URL;
+    return buildAitherOneUrl(AITHERONE_LOCAL_URL, tab);
   }
   const scriptPath = resolveServerScript();
   if (!scriptPath) {
-    return AITHERONE_REMOTE_FALLBACK;
+    return remoteFallback;
   }
   if (!spawnLocalServer(scriptPath)) {
-    return AITHERONE_REMOTE_FALLBACK;
+    return remoteFallback;
   }
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 250));
     if (await probeHealth(400)) {
-      return AITHERONE_LOCAL_URL;
+      return buildAitherOneUrl(AITHERONE_LOCAL_URL, tab);
     }
   }
-  return AITHERONE_REMOTE_FALLBACK;
+  return remoteFallback;
 }
 
 module.exports = {
@@ -94,5 +107,7 @@ module.exports = {
   AITHERONE_REMOTE_FALLBACK,
   resolveServerScript,
   probeHealth,
+  spawnLocalServer,
+  buildAitherOneUrl,
   ensureAitherOneUrl,
 };
