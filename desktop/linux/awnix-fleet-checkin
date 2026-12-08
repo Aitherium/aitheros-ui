@@ -47,6 +47,7 @@ EXIT_OFFLINE = 2
 # Managed artifact groups under desktop/linux/ in Aitherium/aitheros-ui
 BIN_FILES: Tuple[str, ...] = (
     "aither-desktop",
+    "awnix-fairy-voice",
     "awnix-aitherone-server",
     "awnix-aitherone",
     "awnix-nexus-server",
@@ -70,7 +71,7 @@ UI_SUBDIR = "aitherone-ui"
 
 AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
 TEXT_SUFFIXES = frozenset(
-    {"", ".py", ".sh", ".service", ".timer", ".desktop", ".html", ".css", ".js", ".svg", ".json", ".yaml", ".yml", ".md", ".txt"}
+    {"", ".py", ".sh", ".service", ".timer", ".desktop", ".html", ".css", ".js", ".svg", ".json", ".yaml", ".yml", ".md", ".txt", ".conf"}
 )
 
 
@@ -327,6 +328,11 @@ def _collect_artifact_plan(source_linux_dir: Path, home: Path) -> List[Tuple[Pat
             if src.is_file() and not src.name.startswith("."):
                 plan.append((src, ui_dst_dir / src.name, 0o644, "ui"))
 
+    hypr_dir = home / ".config" / "hypr"
+    hypr_src = source_linux_dir / "awnix-user.conf"
+    if hypr_dir.is_dir() and hypr_src.is_file():
+        plan.append((hypr_src, hypr_dir / "awnix-user.conf", 0o644, "hypr"))
+
     return plan
 
 
@@ -457,6 +463,9 @@ def run_checkin(
     mc_changed = False
     strata_changed = False
     nexus_changed = False
+    fairy_changed = False
+    desktop_changed = False
+    hypr_changed = False
 
     for src, dst, mode, group in plan:
         src_bytes = _normalize_bytes(src.read_bytes(), src)
@@ -488,6 +497,12 @@ def run_checkin(
             strata_changed = True
         if dst.name in ("awnix-nexus-server", "aither-nexus.service"):
             nexus_changed = True
+        if dst.name == "awnix-fairy-voice":
+            fairy_changed = True
+        if dst.name == "aither-desktop":
+            desktop_changed = True
+        if group == "hypr":
+            hypr_changed = True
 
         if not dry_run:
             _atomic_write_bytes(dst, src_bytes, mode=mode)
@@ -547,6 +562,36 @@ def run_checkin(
             if rc_nx == 0 and out_nx.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", "aither-nexus.service"], timeout=15, env=s_env)
                 reloaded_units.append("aither-nexus.service")
+
+        if fairy_changed:
+            rc_fv, out_fv, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fairy-voice.service"], timeout=10, env=s_env)
+            if rc_fv == 0 and out_fv.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "awnix-fairy-voice.service"], timeout=15, env=s_env)
+                reloaded_units.append("awnix-fairy-voice.service")
+
+        if desktop_changed:
+            rc_ad, out_ad, _ = run_cmd(["systemctl", "--user", "is-active", "aither-desktop.service"], timeout=10, env=s_env)
+            if rc_ad == 0 and out_ad.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
+                reloaded_units.append("aither-desktop.service")
+
+        if hypr_changed and shutil.which("hyprctl"):
+            h_env = dict(s_env)
+            rt_dir = Path(h_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            if not h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                h_root = rt_dir / "hypr"
+                if h_root.is_dir():
+                    sigs = sorted((p for p in h_root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if sigs:
+                        h_env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+            if not h_env.get("WAYLAND_DISPLAY"):
+                w_socks = sorted(p.name for p in rt_dir.glob("wayland-*") if not p.name.endswith(".lock") and p.is_socket())
+                if w_socks:
+                    h_env["WAYLAND_DISPLAY"] = w_socks[0]
+            if h_env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                rc_hy, _, _ = run_cmd(["hyprctl", "reload"], timeout=8, env=h_env)
+                if rc_hy == 0:
+                    reloaded_units.append("hyprctl-reload")
 
     status = "converged" if changed_files else "up_to_date"
     receipt = {

@@ -201,3 +201,51 @@ def test_systemd_units_and_portability():
     wake = CHECKIN_WAKE.read_text(encoding="utf-8")
     assert "%h/.local/bin/awnix-fleet-checkin watch-wake" in wake
     assert "Restart=always" in wake
+
+
+def test_checkin_converges_fairy_voice_and_hypr_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_fairy_hypr")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    (ld / "awnix-fairy-voice").write_text("#!/usr/bin/env python3\r\nprint('fairy v2')\r\n", encoding="utf-8")
+    (ld / "aither-desktop").write_text("#!/usr/bin/env python3\nprint('desktop v2')\n", encoding="utf-8")
+    (ld / "awnix-user.conf").write_text("windowrulev2 = workspace special:desk-nudge-muted silent, class:^(Desk)$, title:^(Aither nudge|Aither swarm)$\r\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add fairy + hypr rules")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "hypr").mkdir(parents=True)
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+
+    restarted: List[str] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                return (0, "active", "")
+            if "restart" in argv:
+                restarted.append(argv[-1])
+            return (0, "", "")
+        if argv and argv[0] == "hyprctl":
+            restarted.append("hyprctl-reload")
+            return (0, "ok", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert "bin/awnix-fairy-voice" in rec["changed_files"]
+    assert "bin/aither-desktop" in rec["changed_files"]
+    assert "hypr/awnix-user.conf" in rec["changed_files"]
+    assert "awnix-fairy-voice.service" in rec["reloaded_units"]
+    assert "aither-desktop.service" in rec["reloaded_units"]
+    assert b"\r" not in (fake_home / ".local" / "bin" / "awnix-fairy-voice").read_bytes()
+    assert b"\r" not in (fake_home / ".config" / "hypr" / "awnix-user.conf").read_bytes()
+
