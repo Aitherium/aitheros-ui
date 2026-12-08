@@ -186,17 +186,22 @@ def test_health_and_html_markers(aitherone_env):
     with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
         assert resp.status == 200
         body = resp.read().decode("utf-8")
-    assert 'data-aitherone-desktop="unified-v2"' in body
-    assert "#07080B" in body and "#0C0E13" in body
-    assert "Build with Fusion" in body
-    assert "Company Room" in body
-    assert "Aither Chat" in body
-    assert "data-tab=\"brain\"" in body
-    assert "data-tab=\"roadmap\"" in body
-    assert "data-tab=\"canvas\"" in body
-    assert "data-tab=\"docs\"" in body
-    assert "data-tab=\"sheets\"" in body
-    assert "data-tab=\"slides\"" in body
+    assert "one.js" in body and "/local-bridge.js" in body and "AitherOne" in body
+
+    with urllib.request.urlopen(f"{base}/spine", timeout=5) as resp:
+        assert resp.status == 200
+        spine_body = resp.read().decode("utf-8")
+    assert 'data-aitherone-desktop="unified-v2"' in spine_body
+    assert "#07080B" in spine_body and "#0C0E13" in spine_body
+    assert "Build with Fusion" in spine_body
+    assert "Company Room" in spine_body
+    assert "Aither Chat" in spine_body
+    assert "data-tab=\"brain\"" in spine_body
+    assert "data-tab=\"roadmap\"" in spine_body
+    assert "data-tab=\"canvas\"" in spine_body
+    assert "data-tab=\"docs\"" in spine_body
+    assert "data-tab=\"sheets\"" in spine_body
+    assert "data-tab=\"slides\"" in spine_body
 
 
 def test_fusion_presets_usage_and_run_proxy(aitherone_env):
