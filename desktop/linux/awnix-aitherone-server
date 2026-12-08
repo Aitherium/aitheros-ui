@@ -5544,6 +5544,81 @@ LOCAL_BRIDGE_JS = r"""
         }
       });
     }
+
+    // Inject Live Aither Agent Notebooks (Genesis /notebooks/*) into #panel-notebooks
+    const nbPanel = document.getElementById("panel-notebooks");
+    if (nbPanel && !document.getElementById("aither-agent-notebooks-card")) {
+      const card = document.createElement("div");
+      card.id = "aither-agent-notebooks-card";
+      card.className = "one-card";
+      card.style.marginTop = "14px";
+      card.innerHTML = `
+        <div class="one-row-between" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <div>
+            <h2 style="margin:0;font-size:15px">Aither Agent Notebooks (Live Fleet)</h2>
+            <div style="font-size:12px;opacity:.75">Genesis plans, research briefs, PR lesson-mining &amp; replayable runs</div>
+          </div>
+          <div class="one-btn-group" style="gap:6px">
+            <button type="button" id="btn-refresh-agent-nb" class="one-btn-secondary">↻ Refresh</button>
+            <a href="https://app.aitherium.com/agent-notebooks" target="_blank" rel="noopener" class="one-btn-secondary">Open Web ↗</a>
+          </div>
+        </div>
+        <div id="agent-nb-list" class="one-feed one-compact" style="max-height:320px;overflow:auto">Loading live Agent Notebooks…</div>
+        <pre id="agent-nb-detail" style="display:none;margin-top:10px;padding:10px;border-radius:8px;background:#07080B;border:1px solid #1E2430;max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px"></pre>
+      `;
+      nbPanel.appendChild(card);
+
+      async function loadAgentNotebooks() {
+        const listEl = document.getElementById("agent-nb-list");
+        const detailEl = document.getElementById("agent-nb-detail");
+        if (!listEl) return;
+        try {
+          const r = await fetch("/api/agent-notebooks");
+          const d = await r.json();
+          const items = Array.isArray(d.notebooks) ? d.notebooks : [];
+          if (!items.length) {
+            listEl.innerHTML = `<div style="opacity:.7;font-size:12px">No Agent Notebooks returned (${d.source || "offline"}).</div>`;
+            return;
+          }
+          listEl.innerHTML = "";
+          for (const nb of items.slice(0, 30)) {
+            const id = nb.notebook || nb.id || "";
+            const name = nb.name || nb.title || id;
+            const st = nb.status || "draft";
+            const row = document.createElement("div");
+            row.className = "one-item";
+            row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid rgba(255,255,255,.06)";
+            row.innerHTML = `
+              <div style="min-width:0;flex:1">
+                <div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${name.replace(/</g,"&lt;")}</div>
+                <div style="font-size:11px;opacity:.65">${id} · ${st} · ${nb.source || "genesis"}</div>
+              </div>
+              <div class="one-btn-group" style="gap:4px;flex-shrink:0">
+                <button type="button" class="one-btn-secondary btn-nb-view" data-id="${id}">Inspect</button>
+              </div>
+            `;
+            listEl.appendChild(row);
+          }
+          listEl.querySelectorAll(".btn-nb-view").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const id = btn.getAttribute("data-id");
+              detailEl.style.display = "block";
+              detailEl.textContent = `Loading ${id}…`;
+              const r2 = await fetch(`/api/agent-notebooks/${encodeURIComponent(id)}`);
+              const d2 = await r2.json();
+              detailEl.textContent = JSON.stringify(d2, null, 2).slice(0, 8000);
+            });
+          });
+        } catch (err) {
+          listEl.textContent = `Agent Notebooks unavailable: ${err}`;
+        }
+      }
+      document.getElementById("btn-refresh-agent-nb")?.addEventListener("click", loadAgentNotebooks);
+      loadAgentNotebooks();
+      if (window.location.hash === "#agent-notebooks") {
+        setTimeout(() => card.scrollIntoView({ behavior: "smooth", block: "start" }), 350);
+      }
+    }
   });
 })();
 """
@@ -5702,6 +5777,70 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/publish/blogs":
             st_code, data = _app_proxy("GET", "/api/blog?drafts=true")
             self._json(data, st_code)
+            return
+
+        # ── Live Aither Agent Notebooks (Genesis /notebooks/* + Veil /api/notebooks fallback) ──
+        if p == "/api/agent-notebooks":
+            notebooks: List[Dict[str, Any]] = []
+            source = "offline"
+            # 1. Try control-plane /api/notebooks (uses ~/.aither/auth.json Bearer)
+            st_code, data = _app_proxy("GET", "/api/notebooks?limit=30")
+            if st_code == 200 and isinstance(data, dict) and isinstance(data.get("notebooks"), list):
+                notebooks = data["notebooks"]
+                source = "aitherium-api"
+            elif st_code == 200 and isinstance(data, list):
+                notebooks = data
+                source = "aitherium-api"
+            # 2. Fallback to local/mesh Genesis :8001/notebooks/
+            if not notebooks:
+                ctx = ssl._create_unverified_context()
+                for g_base in (
+                    os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"),
+                    "https://127.0.0.1:8001",
+                    "https://100.64.0.2:8001",
+                ):
+                    if not g_base:
+                        continue
+                    try:
+                        req = urllib.request.Request(f"{g_base}/notebooks/?limit=30", method="GET")
+                        with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
+                            gd = json.loads(resp.read().decode("utf-8"))
+                            nbs = gd.get("notebooks") if isinstance(gd, dict) else (gd if isinstance(gd, list) else [])
+                            if nbs:
+                                notebooks = nbs
+                                source = g_base
+                                break
+                    except Exception:
+                        continue
+            # 3. Also merge any local ~/.aither/briefs/index.json entries
+            brief_idx = Path.home() / ".aither" / "briefs" / "index.json"
+            if brief_idx.is_file():
+                try:
+                    bd = json.loads(brief_idx.read_text(encoding="utf-8"))
+                    if isinstance(bd, list):
+                        notebooks = bd + notebooks
+                        source = f"{source}+local" if source != "offline" else "local-briefs"
+                except Exception:
+                    pass
+            self._json({"ok": True, "source": source, "count": len(notebooks), "notebooks": notebooks})
+            return
+
+        if p.startswith("/api/agent-notebooks/") and p.count("/") == 3:
+            nb_id = urllib.parse.unquote(p.split("/", 3)[3])
+            st_code, data = _app_proxy("GET", f"/api/notebooks/{urllib.parse.quote(nb_id)}")
+            if st_code != 200:
+                ctx = ssl._create_unverified_context()
+                for g_base in (os.environ.get("AITHER_GENESIS_URL", "").rstrip("/"), "https://127.0.0.1:8001", "https://100.64.0.2:8001"):
+                    if not g_base:
+                        continue
+                    try:
+                        with urllib.request.urlopen(f"{g_base}/notebooks/{urllib.parse.quote(nb_id)}", timeout=3.0, context=ctx) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                            st_code = 200
+                            break
+                    except Exception:
+                        continue
+            self._json(data if isinstance(data, dict) else {"ok": st_code == 200, "data": data}, st_code if st_code in (200, 404) else 200)
             return
 
         if p == "/api/lyrawiki/projects":
