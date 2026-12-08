@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Window FX</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="fx"></canvas>
+<script>
+const canvas = document.getElementById("fx");
+const ctx = canvas.getContext("2d");
+let dpr = window.devicePixelRatio || 1;
+let accent = "#00E5FF";
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+const particles = [];
+const rings = [];
+let rafId = 0;
+
+function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return [0, 229, 255];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function spawnBurst(ev) {
+  const { kind, x, y, w, h } = ev || {};
+  if (!w || !h || w < 80 || h < 60) return;
+  const isClose = kind === "close";
+  const [r, g, b] = hexToRgb(ev.accent || accent);
+  rings.push({ x, y, w, h, r, g, b, t: 0, dur: isClose ? 0.24 : 0.28, isClose });
+  const count = Math.min(72, Math.max(24, Math.floor((w + h) / 28)));
+  for (let i = 0; i < count; i++) {
+    const side = i % 4;
+    let px = x, py = y;
+    if (side === 0) { px = x + Math.random() * w; py = y; }
+    else if (side === 1) { px = x + w; py = y + Math.random() * h; }
+    else if (side === 2) { px = x + Math.random() * w; py = y + h; }
+    else { px = x; py = y + Math.random() * h; }
+    const cx = x + w * 0.5, cy = y + h * 0.5;
+    const dx = px - cx, dy = py - cy;
+    const len = Math.hypot(dx, dy) || 1;
+    const spd = (isClose ? 1 : -1) * (28 + Math.random() * 68);
+    particles.push({
+      x: isClose ? px : px - (dx / len) * (10 + Math.random() * 20),
+      y: isClose ? py : py - (dy / len) * (10 + Math.random() * 20),
+      vx: (dx / len) * spd + (Math.random() - 0.5) * 18,
+      vy: (dy / len) * spd + (Math.random() - 0.5) * 18,
+      size: 1.5 + Math.random() * 2.2,
+      r, g, b,
+      life: 0,
+      maxLife: 0.24 + Math.random() * 0.16,
+    });
+  }
+  if (!rafId) {
+    lastTs = performance.now();
+    rafId = requestAnimationFrame(tick);
+  }
+}
+
+let lastTs = 0;
+function tick(now) {
+  const dt = Math.min(0.05, (now - lastTs) / 1000);
+  lastTs = now;
+  ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const rg = rings[i];
+    rg.t += dt;
+    const p = rg.t / rg.dur;
+    if (p >= 1) { rings.splice(i, 1); continue; }
+    const alpha = (1 - p) * 0.65;
+    const pad = rg.isClose ? p * 14 : (1 - p) * 14;
+    ctx.strokeStyle = `rgba(${rg.r},${rg.g},${rg.b},${alpha.toFixed(3)})`;
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(rg.x - pad, rg.y - pad, rg.w + pad * 2, rg.h + pad * 2);
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.life += dt;
+    if (pt.life >= pt.maxLife) { particles.splice(i, 1); continue; }
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vx *= 0.94;
+    pt.vy *= 0.94;
+    const alpha = Math.max(0, 1 - pt.life / pt.maxLife);
+    ctx.fillStyle = `rgba(${pt.r},${pt.g},${pt.b},${alpha.toFixed(3)})`;
+    ctx.fillRect(pt.x, pt.y, pt.size, pt.size);
+  }
+
+  if (particles.length || rings.length) {
+    rafId = requestAnimationFrame(tick);
+  } else {
+    rafId = 0;
+  }
+}
+
+if (window.aitherShell?.onWinFxEvent) {
+  window.aitherShell.onWinFxEvent(spawnBurst);
+}
+if (window.aitherShell?.onTheme) {
+  window.aitherShell.onTheme((p) => { if (p && p.accent_primary) accent = p.accent_primary; });
+}
+</script>
+</body>
+</html>

@@ -79,7 +79,9 @@ function startWinFxOverlay() {
     });
     fxWin.setIgnoreMouseEvents(true, { forward: true });
     fxWin.setAlwaysOnTop(true, "screen-saver");
-    fxWin.loadFile(path.join(__dirname, "encasing-shell-winfx.html"));
+    const fs = require("fs");
+    const awkitWinFx = path.join(__dirname, "..", "vendor", "awkit-shell", "surfaces", "encasing-shell-winfx.html");
+    fxWin.loadFile(fs.existsSync(awkitWinFx) ? awkitWinFx : path.join(__dirname, "encasing-shell-winfx.html"));
     fxWin.on("closed", () => { fxWin = null; });
 
     const b64 = Buffer.from(PS_HOOK_SCRIPT, "utf16le").toString("base64");

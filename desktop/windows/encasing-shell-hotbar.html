@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>AitherOS 2D MMO Hotbar</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
+<script src="../shared/window-classifier.js"></script>
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -82,7 +83,8 @@
     font: 700 10px/1 var(--font-mono, "JetBrains Mono", monospace);
     letter-spacing: 0.7px; color: #C084FC; min-width: 82px; text-align: center; cursor: pointer;
   }
-  .pager-lbl.apps { color: #38BDF8; }
+  .pager-lbl.dock { color: #00E5FF; }
+  .pager-lbl.apps { color: #FACC15; }
   .pager-lbl.input { color: #FB7185; }
   .pager-lbl.brain { color: #34D399; }
   .pager-lbl.spirits { color: #F472B6; }
@@ -96,7 +98,8 @@
   .dots { display: flex; gap: 4px; align-items: center; }
   .dot { width: 5px; height: 5px; border-radius: 50%; background: #2A344B; cursor: pointer; transition: width 120ms ease; }
   .dot.on { width: 14px; border-radius: 999px; background: #A855F7; box-shadow: 0 0 8px rgba(168,85,247,0.65); }
-  .dot.apps.on { background: #38BDF8; box-shadow: 0 0 8px rgba(56,189,248,0.65); }
+  .dot.dock.on { background: #00E5FF; box-shadow: 0 0 8px rgba(0,229,255,0.7); }
+  .dot.apps.on { background: #FACC15; box-shadow: 0 0 8px rgba(250,204,21,0.65); }
   .dot.input.on { background: #FB7185; box-shadow: 0 0 8px rgba(251,113,133,0.65); }
   .dot.brain.on { background: #34D399; box-shadow: 0 0 8px rgba(52,211,153,0.65); }
   .dot.spirits.on { background: #F472B6; box-shadow: 0 0 8px rgba(244,114,182,0.65); }
@@ -109,6 +112,25 @@
   }
   .slot:hover { background: #141822; border-color: rgba(255, 255, 255, 0.25); transform: translateY(-1px); opacity: 1 !important; }
   .slot.hi { border-color: rgba(255, 255, 255, 0.28); background: #121620; }
+  .slot.docked {
+    border-color: rgba(250, 204, 21, 0.68);
+    border-bottom: 2px solid #FACC15;
+    background: linear-gradient(180deg, rgba(44, 36, 15, 0.96) 0%, rgba(18, 15, 9, 0.98) 100%);
+  }
+  .slot.focused-win {
+    border-color: rgba(0, 229, 255, 0.78);
+    border-bottom: 2px solid #00E5FF;
+    background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(10, 18, 28, 0.98) 100%);
+  }
+  .slot.running {
+    border-bottom: 2px solid rgba(56, 189, 248, 0.50);
+    background: #101520;
+  }
+  .slot.empty-slot {
+    opacity: 0.45;
+    background: #080A10;
+    border-color: rgba(71, 85, 105, 0.22);
+  }
   .slot.heat-hot { border-color: rgba(0, 229, 255, 0.65); background: #0D141D; }
   .slot.heat-warm { border-color: rgba(245, 158, 11, 0.58); background: #14110C; }
   .slot.heat-cold { opacity: 0.65; }
@@ -167,7 +189,7 @@
     <div class="pager" title="Wheel or ◄/► = Levels · Click label / Shift+Wheel / Right+Wheel = Category">
       <div class="pager-row">
         <button class="arr" id="prev" title="Previous level in category">◄</button>
-        <span class="pager-lbl" id="rowLbl">SMART 1/2</span>
+        <span class="pager-lbl dock" id="rowLbl">DOCK 1/2</span>
         <button class="arr" id="next" title="Next level in category">►</button>
         <span class="adapt-tag" id="adaptBtn" title="Toggle Adaptive SMART Frequency+Recency Ranking (ON/OFF)">SMART</span>
         <button class="strat-tag" id="stratagemBtn" title="Stratagem Caller · Alt+Shift+Space · Ctrl+Alt+G">⚡↑↓</button>
@@ -269,7 +291,7 @@
     const decayed = prev.count * Math.exp(-Math.LN2 * (age / HALF_LIFE_MS));
     usageMap[slotId] = { count: Number((decayed + 1).toFixed(3)), last: now };
     try { localStorage.setItem(USAGE_KEY, JSON.stringify(usageMap)); } catch {}
-    if (adaptiveMode && idx <= 1) render();
+    if (adaptiveMode && ROWS[idx] && ROWS[idx].cat === "apps") render();
   }
 
   function heatScore(slotId) {
@@ -306,6 +328,8 @@
   ];
 
   const ROWS = [
+    { cat: "dock", label: "DOCK 1/2", dockPage: 0, items: [] },
+    { cat: "dock", label: "DOCK 2/2", dockPage: 1, items: [] },
     { cat: "apps", label: "SMART 1/2", staticLabel: "APPS 1/2", smartPage: 0, items: CANONICAL_APPS_1 },
     { cat: "apps", label: "SMART 2/2", staticLabel: "APPS 2/2", smartPage: 1, items: CANONICAL_APPS_2 },
     {
@@ -430,7 +454,7 @@
     },
   ];
 
-  const CAT_ORDER = ["apps", "skills", "input", "brain", "spirits"];
+  const CAT_ORDER = ["dock", "apps", "skills", "input", "brain", "spirits"];
   const CATEGORIES = CAT_ORDER.map((id) => ({
     id,
     levels: ROWS.reduce((acc, r, i) => {
@@ -439,14 +463,20 @@
     }, []),
   })).filter((c) => c.levels.length > 0);
 
-  let idx = Number(localStorage.getItem("aitheros-hotbar-row") || "0");
+  let dockWindows = [];
+  let activeWorkspaceNum = 1;
+  let lastDockSig = "";
+
+  // v4 key ensures both OSes boot directly onto DOCK 1/2 (idx 0)
+  const ROW_KEY = "aitheros-hotbar-row-v4";
+  let idx = Number(localStorage.getItem(ROW_KEY) || "0");
   if (!Number.isFinite(idx) || idx < 0 || idx >= ROWS.length) idx = 0;
 
   let manualLockUntil = 0;
   function setIdx(nextIdx, manual = false) {
     if (manual) manualLockUntil = Date.now() + 25000;
     idx = ((nextIdx % ROWS.length) + ROWS.length) % ROWS.length;
-    try { localStorage.setItem("aitheros-hotbar-row", String(idx)); } catch {}
+    try { localStorage.setItem(ROW_KEY, String(idx)); } catch {}
     render();
   }
 
@@ -465,11 +495,30 @@
     setIdx(nextCat.levels[0], true);
   }
 
-  // Progressive context-aware skill discovery: adapts Left & Right Skill Wings (+ SKL layer) to active foreground app
+  // Progressive context-aware skill discovery + live DOCK window state
   let lastCtx = "";
+  function updateDockWindows(wins) {
+    const arr = Array.isArray(wins) ? wins : [];
+    const sig = arr.map((w) => `${w.hwnd || w.address}:${w.active ? 1 : 0}:${w.minimized || w.docked ? 1 : 0}:${w.workspace || 1}:${w.title || ""}`).join("|");
+    dockWindows = arr;
+    if (sig !== lastDockSig) {
+      lastDockSig = sig;
+      if (ROWS[idx] && ROWS[idx].cat === "dock") render();
+    }
+  }
+  api.onWindowsChanged?.(updateDockWindows);
+  api.onVirtualDesktopsChanged?.((vd) => {
+    const nextWs = Number((vd && vd.activeIndex) || 0) + 1;
+    if (nextWs !== activeWorkspaceNum) {
+      activeWorkspaceNum = nextWs;
+      if (ROWS[idx] && ROWS[idx].cat === "dock") render();
+    }
+  });
+
   async function syncContextSkills() {
     try {
       const wins = await api.listWindows?.();
+      if (Array.isArray(wins)) updateDockWindows(wins);
       const fg = Array.isArray(wins) ? wins.find((w) => w && w.active) : null;
       const t = String(fg?.title || "").toLowerCase();
       if (!t) return;
@@ -529,7 +578,53 @@
     }
   }
 
+  function resolveDockItems(pageIdx) {
+    const clf = window.AwkitWindowClassifier;
+    const formatted = clf
+      ? clf.formatDockSlots(dockWindows, { activeWorkspace: activeWorkspaceNum })
+      : dockWindows.map((w, i) => ({
+          hwnd: String(w.hwnd || w.address || ""),
+          k: `F${(i % 10) + 1}`,
+          ic: "grid",
+          lb: String(w.title || "Window").slice(0, 9),
+          color: "#CBD5E1",
+          stateClass: w.minimized ? "docked" : (w.active ? "focused-win" : "running"),
+          docked: Boolean(w.minimized),
+          focused: Boolean(w.active && !w.minimized),
+          title: String(w.title || "Window"),
+        }));
+    const start = pageIdx * 10;
+    const slice = formatted.slice(start, start + 10).map((s, i) => ({ ...s, k: `F${i + 1}`, isDockWindow: true }));
+    while (slice.length < 10) {
+      const slotPos = slice.length;
+      if (pageIdx === 1 && slotPos >= 5) {
+        const wsNum = slotPos - 4;
+        slice.push({
+          k: `F${slotPos + 1}`,
+          ic: "layers",
+          lb: `Desk ${wsNum}`,
+          color: "#FB923C",
+          isDeskJump: true,
+          wsNum,
+          title: `Switch to Desktop ${wsNum}`,
+        });
+      } else {
+        slice.push({
+          k: `F${slotPos + 1}`,
+          ic: "",
+          lb: "—",
+          isEmpty: true,
+          title: "Empty dock slot · Minimize a window or swipe down to dock here",
+        });
+      }
+    }
+    return slice;
+  }
+
   function resolveRowItems(row) {
+    if (row.cat === "dock") {
+      return resolveDockItems(row.dockPage || 0);
+    }
     if (typeof row.smartPage !== "number" || !adaptiveMode) {
       return row.items.map((it, i) => ({ ...it, k: `F${i + 1}`, heat: "" }));
     }
@@ -586,16 +681,41 @@
     const items = resolveRowItems(row);
     items.forEach((it) => {
       const b = document.createElement("button");
-      b.className = "slot" + (it.hi ? " hi" : "") + (it.heat ? " " + it.heat : "");
+      const extraCls = it.isEmpty ? " empty-slot" : (it.stateClass ? " " + it.stateClass : "");
+      b.className = "slot" + (it.hi ? " hi" : "") + (it.heat ? " " + it.heat : "") + extraCls;
       const keyBadge = it.hk || it.k;
       const keyCls = it.hk ? "k combo" : "k";
-      b.title = `${it.lb} · ${keyBadge}${it.seq ? "\nStratagem: " + it.seq : ""}`;
+      b.title = it.title || `${it.lb} · ${keyBadge}${it.seq ? "\nStratagem: " + it.seq : ""}`;
       const barHtml = (it.heat === "heat-hot" || it.heat === "heat-warm") ? '<span class="heat-bar"></span>' : "";
-      b.innerHTML = `<span class="${keyCls}">${keyBadge}</span><span class="ic">${SVG[it.ic] || SVG.sparkles}</span><span class="lb">${it.lb}</span>${barHtml}`;
-      b.addEventListener("click", () => {
-        if (it.id) recordUsage(it.id);
-        api.run?.(it.cmd);
-      });
+      const icStyle = it.color ? ` style="color:${it.color}"` : "";
+      const icHtml = it.isEmpty ? '<span class="ic" style="color:#334155">·</span>' : `<span class="ic"${icStyle}>${SVG[it.ic] || SVG.sparkles}</span>`;
+      const safeLb = String(it.lb ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      b.innerHTML = `<span class="${keyCls}">${keyBadge}</span>${icHtml}<span class="lb">${safeLb}</span>${barHtml}`;
+      if (it.isDockWindow) {
+        b.addEventListener("click", async () => {
+          if (it.focused && !it.docked) {
+            await api.minimizeWindow?.(it.hwnd);
+          } else {
+            await api.focusWindow?.(it.hwnd);
+          }
+          setTimeout(syncContextSkills, 150);
+        });
+        b.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void api.closeWindow?.(it.hwnd);
+          setTimeout(syncContextSkills, 200);
+        });
+      } else if (it.isDeskJump) {
+        b.addEventListener("click", () => {
+          void api.switchDesktop?.(it.wsNum);
+        });
+      } else if (!it.isEmpty) {
+        b.addEventListener("click", () => {
+          if (it.id) recordUsage(it.id);
+          api.run?.(it.cmd);
+        });
+      }
       el.appendChild(b);
     });
     renderWings();
@@ -662,7 +782,9 @@
     else if (n === "__cat_prev") stepCategory(-1);
     else {
       let target = -1;
-      if (n === "apps" || n === "apps1") target = ROWS.findIndex((r) => r.cat === "apps");
+      if (n === "dock" || n === "dock1") target = ROWS.findIndex((r) => r.cat === "dock" && r.dockPage === 0);
+      else if (n === "dock2") target = ROWS.findIndex((r) => r.cat === "dock" && r.dockPage === 1);
+      else if (n === "apps" || n === "apps1" || n === "smart") target = ROWS.findIndex((r) => r.cat === "apps");
       else if (n === "apps2") target = ROWS.findIndex((r) => r.cat === "apps" && r.smartPage === 1);
       else if (n === "skills") target = ROWS.findIndex((r) => r.cat === "skills");
       else if (n === "input") target = ROWS.findIndex((r) => r.cat === "input");

@@ -1,0 +1,51 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const classifier = require("./shared/window-classifier.js");
+
+const PACKAGE_ROOT = __dirname;
+const SURFACES_DIR = path.join(PACKAGE_ROOT, "surfaces");
+const SHARED_DIR = path.join(PACKAGE_ROOT, "shared");
+const MANIFEST_PATH = path.join(SHARED_DIR, "hotbar-manifest.json");
+
+const SURFACE_MAP = Object.freeze({
+  hotbar: "encasing-shell-hotbar.html",
+  winstrip: "encasing-shell-winstrip.html",
+  topbar: "encasing-shell-topbar.html",
+  left: "encasing-shell-left.html",
+  right: "encasing-shell-right.html",
+  bubble: "encasing-shell-bubble.html",
+  radial: "radial-constellation.html",
+  launcher: "encasing-shell-launcher.html",
+  missionControl: "encasing-shell-mission-control.html",
+  mesh: "encasing-shell-mesh.html",
+  winfx: "encasing-shell-winfx.html",
+  gargbot: "gargbot-shell.html",
+});
+
+function resolveSurfacePath(nameOrFilename) {
+  const mapped = SURFACE_MAP[nameOrFilename] || String(nameOrFilename || "");
+  const clean = path.basename(mapped);
+  const full = path.join(SURFACES_DIR, clean);
+  return fs.existsSync(full) ? full : null;
+}
+
+function readHotbarManifest() {
+  try {
+    return JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+module.exports = {
+  PACKAGE_ROOT,
+  SURFACES_DIR,
+  SHARED_DIR,
+  MANIFEST_PATH,
+  SURFACE_MAP,
+  resolveSurfacePath,
+  readHotbarManifest,
+  ...classifier,
+};

@@ -160,7 +160,7 @@
     <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
     <div class="btn-row">
       <button class="pill-dim" data-cmd="shell.sidecar" title="Toggle awcopilot sidecar">✦ awcopilot</button>
-      <button class="pill-cyan" data-cmd="avatar.toggle" title="Toggle draggable 3D Desktop Avatar">✦ 3D</button>
+      <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Singular Fairy · Right-click: cycle 3D / Fairy / Both">✦ 3D+Fairy</button>
       <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
     </div>
   </div>
@@ -407,6 +407,18 @@
   });
   api.onShellState?.((st) => syncLeftModeUi(st));
   api.getShellState?.().then((st) => syncLeftModeUi(st)).catch(() => {});
+
+  const modeCycle = ["both", "avatar", "fairy"];
+  const modeLabels = { both: "✦ 3D+Fairy", avatar: "✦ 3D Only", fairy: "✦ Fairy" };
+  let modeIdx = 0;
+  const avBtn = document.getElementById("avatarModeBtn");
+  avBtn?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    modeIdx = (modeIdx + 1) % modeCycle.length;
+    const m = modeCycle[modeIdx];
+    avBtn.textContent = modeLabels[m];
+    api.run?.(`display.mode.${m}`);
+  });
 
   refresh();
   setInterval(refresh, 5000);

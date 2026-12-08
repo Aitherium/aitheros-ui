@@ -1,0 +1,169 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const awkit = require("../index.cjs");
+const syncTool = require("../sync-awkit-shell.cjs");
+
+test("window-classifier separates Web·AGY Chrome tab from native standalone AGY app", () => {
+  const webAgyWin = {
+    hwnd: "101",
+    className: "chrome",
+    title: "Antigravity — Google Chrome",
+    active: false,
+    minimized: false,
+    workspace: 1,
+  };
+  const webAgyLinux = {
+    address: "0xaaa1",
+    class: "google-chrome",
+    title: "Antigravity Workspace - Google Chrome",
+    active: false,
+    workspace: 1,
+  };
+  const nativeAgyWin = {
+    hwnd: "102",
+    className: "Antigravity.exe",
+    title: "Scenario — Antigravity",
+    active: true,
+    minimized: false,
+    workspace: 1,
+  };
+  const nativeAgyLinux = {
+    address: "0xbbb2",
+    class: "antigravity",
+    title: "Scenario - Google Antigravity",
+    active: false,
+    workspace: 2,
+  };
+
+  assert.equal(awkit.isRegularBrowser(webAgyWin), true);
+  assert.equal(awkit.isNativeAntigravity(webAgyWin), false);
+  assert.equal(awkit.isRegularBrowser(webAgyLinux), true);
+  assert.equal(awkit.isNativeAntigravity(webAgyLinux), false);
+
+  assert.equal(awkit.isRegularBrowser(nativeAgyWin), false);
+  assert.equal(awkit.isNativeAntigravity(nativeAgyWin), true);
+  assert.equal(awkit.isRegularBrowser(nativeAgyLinux), false);
+  assert.equal(awkit.isNativeAntigravity(nativeAgyLinux), true);
+
+  const webMeta = awkit.classifyWindow(webAgyWin);
+  assert.equal(webMeta.kind, "browser");
+  assert.equal(webMeta.label, "Web·AGY");
+  assert.equal(webMeta.stripLabel, "Web · AGY");
+  assert.equal(webMeta.icon, "globe");
+  assert.equal(webMeta.color, "#60A5FA");
+
+  const agyMeta = awkit.classifyWindow(nativeAgyWin);
+  assert.equal(agyMeta.kind, "agy");
+  assert.equal(agyMeta.label, "AGY");
+  assert.equal(agyMeta.icon, "zap");
+  assert.equal(agyMeta.color, "#FACC15");
+  assert.match(agyMeta.stripLabel, /^AGY · Scenario/);
+});
+
+test("window-classifier gives local AitherOS apps distinct non-browser icons and colors", () => {
+  const cases = [
+    [{ className: "chrome-127.0.0.1__aitherone-Default", title: "AitherOne" }, "AitherOne", "layers", "#38BDF8"],
+    [{ className: "chrome-127.0.0.1__fusion-Default", title: "AitherOS Fusion" }, "Fusion", "share", "#A78BFA"],
+    [{ className: "chrome-127.0.0.1__-Default", title: "AitherOS Command Center" }, "CmdCtr", "compass", "#00E5FF"],
+    [{ className: "chrome-127.0.0.1__brain-Default", title: "Six Pillars Cognitive Spine" }, "6-Pillars", "brain", "#34D399"],
+    [{ className: "chrome-127.0.0.1__dreams-Default", title: "Aither Dreams" }, "Dreams", "brain", "#C084FC"],
+    [{ className: "chrome-127.0.0.1__strata-Default", title: "Strata Files" }, "Strata", "folder", "#38BDF8"],
+    [{ className: "chrome-127.0.0.1__iris-Default", title: "Iris MediaDirector" }, "Iris", "image", "#F472B6"],
+    [{ className: "chrome-127.0.0.1__eusyra-Default", title: "Eusyra Studio" }, "Eusyra", "sparkles", "#A855F7"],
+    [{ className: "chrome-127.0.0.1__artcraft-Default", title: "ArtCraft Studio" }, "ArtCraft", "sparkles", "#EC4899"],
+  ];
+  for (const [win, label, icon, color] of cases) {
+    assert.equal(awkit.isRegularBrowser(win), false, `${label} must not be classified as generic browser`);
+    const m = awkit.classifyWindow(win);
+    assert.equal(m.label, label);
+    assert.equal(m.icon, icon);
+    assert.equal(m.color, color);
+  }
+});
+
+test("formatDockSlots puts minimized windows first with ↓, active cyan, other-workspace 2·, and #1/#2 duplicates", () => {
+  const wins = [
+    { hwnd: "1", className: "antigravity", title: "Repo A — Antigravity", active: true, minimized: false, workspace: 1 },
+    { hwnd: "2", className: "chrome", title: "Antigravity — Google Chrome", active: false, minimized: true, workspace: 1 },
+    { hwnd: "3", className: "antigravity", title: "Repo B — Antigravity", active: false, minimized: false, workspace: 2 },
+    { hwnd: "4", address: "0x4", class: "foot", title: "Terminal", active: false, workspace: -98 },
+  ];
+
+  const slots = awkit.formatDockSlots(wins, { activeWorkspace: 1 });
+  assert.equal(slots.length, 4);
+
+  // Minimized windows ALWAYS first (Win32 IsIconic + Hyprland ws < 0)
+  assert.equal(slots[0].hwnd, "2");
+  assert.equal(slots[0].docked, true);
+  assert.equal(slots[0].stateClass, "docked");
+  assert.equal(slots[0].lb, "↓Web·AGY");
+
+  assert.equal(slots[1].hwnd, "4");
+  assert.equal(slots[1].docked, true);
+  assert.equal(slots[1].lb, "↓Terminal");
+
+  // Active focused window next (cyan click-to-minimize) with duplicate #1
+  assert.equal(slots[2].hwnd, "1");
+  assert.equal(slots[2].focused, true);
+  assert.equal(slots[2].stateClass, "focused-win");
+  assert.equal(slots[2].color, "#00E5FF");
+  assert.equal(slots[2].lb, "AGY#1");
+
+  // Other-workspace window carries 2· prefix + duplicate #2
+  assert.equal(slots[3].hwnd, "3");
+  assert.equal(slots[3].lb, "2·AGY#2");
+});
+
+test("hotbar-manifest.json v2 puts DOCK 1/2 & DOCK 2/2 first and matches tokens/ and desk/vendor/", () => {
+  const manifest = awkit.readHotbarManifest();
+  assert.ok(manifest, "hotbar-manifest.json must parse");
+  assert.equal(manifest.default_layer, "dock1");
+  assert.equal(manifest.bank_order[0], "dock1");
+  assert.equal(manifest.bank_order[1], "dock2");
+
+  const canonical = fs.readFileSync(awkit.MANIFEST_PATH);
+  const tokensPath = path.join(syncTool.UI_ROOT, "tokens", "hotbar-manifest.json");
+  assert.equal(Buffer.compare(canonical, fs.readFileSync(tokensPath)), 0, "tokens/hotbar-manifest.json drifted");
+});
+
+test("canonical surfaces include DOCK 1/2 default hotbar, classifier winstrip, and 3D+Fairy toggle", () => {
+  for (const [key, filename] of Object.entries(awkit.SURFACE_MAP)) {
+    const p = awkit.resolveSurfacePath(key);
+    assert.ok(p && fs.existsSync(p), `Missing canonical surface for ${key} (${filename})`);
+  }
+
+  const hotbar = fs.readFileSync(awkit.resolveSurfacePath("hotbar"), "utf8");
+  assert.match(hotbar, /src="\.\.\/shared\/window-classifier\.js"/);
+  assert.match(hotbar, /DOCK 1\/2/);
+  assert.match(hotbar, /DOCK 2\/2/);
+  assert.match(hotbar, /aitheros-hotbar-row-v4/);
+
+  const winstrip = fs.readFileSync(awkit.resolveSurfacePath("winstrip"), "utf8");
+  assert.match(winstrip, /src="\.\.\/shared\/window-classifier\.js"/);
+  assert.match(winstrip, /sortDockWindows/);
+
+  const left = fs.readFileSync(awkit.resolveSurfacePath("left"), "utf8");
+  assert.match(left, /id="avatarModeBtn"/);
+  assert.match(left, /display\.mode\.both/);
+  assert.match(left, /3D\+Fairy/);
+});
+
+test("zero-drift gate: sync-awkit-shell --check passes with 0 drifted files", () => {
+  const deskRoot = syncTool.resolveDeskRoot();
+  if (!fs.existsSync(path.join(deskRoot, "package.json"))) {
+    return; // skip cross-repo check only if D:\desk isn't checked out beside aitheros-ui
+  }
+  const res = syncTool.runSync({ check: true, deskRoot });
+  assert.equal(
+    res.ok,
+    true,
+    `Drift detected between aitheros-ui and desk:\n${res.drifted.map((d) => `${d.group}: ${d.dst}`).join("\n")}`,
+  );
+  assert.equal(res.drifted.length, 0);
+  assert.ok(res.total >= 40);
+});

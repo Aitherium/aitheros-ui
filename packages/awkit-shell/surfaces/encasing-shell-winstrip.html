@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
+<title>AitherOS Window Strip</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<script src="../shared/window-classifier.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #06080D; color: #CBD5E1; user-select: none;
+    font: 11px/1 "Inter", "Segoe UI Variable Text", system-ui, sans-serif;
+  }
+  .bar {
+    height: 100%; width: 100%; display: flex; align-items: center; gap: 6px;
+    padding: 3px 8px; overflow: hidden;
+    background: #06080D; border-bottom: 1px solid #182030;
+  }
+  .strip {
+    flex: 1 1 auto; min-width: 0; height: 100%;
+    display: flex; align-items: center; gap: 5px;
+    overflow-x: auto; overflow-y: hidden;
+  }
+  .strip::-webkit-scrollbar { height: 0; }
+  .win-btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 24px; max-width: 220px; min-width: 82px; flex: 0 1 190px;
+    padding: 0 9px; border-radius: 6px;
+    background: #0D111B; border: 1px solid #1C2436; color: #94A3B8;
+    font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+  }
+  .win-btn:hover { background: #141B2B; color: #E2E8F0; border-color: #2C3A57; }
+  .win-btn.active {
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent-primary, #00E5FF) 82%, transparent);
+    color: var(--accent-primary, #00E5FF); font-weight: 650;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-primary, #00E5FF) 22%, transparent);
+  }
+  .strip.compact .win-btn {
+    min-width: 30px; max-width: 34px; flex: 0 0 32px; justify-content: center; padding: 0 6px;
+  }
+  .strip.compact .win-btn .lbl { display: none; }
+  .ic { width: 13px; height: 13px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; color: #64748B; }
+  .win-btn.active .ic { color: var(--accent-primary, #00E5FF); }
+  .ic.browser { color: #38BDF8; }
+  .ic.code { color: #A78BFA; }
+  .ic.files { color: #F59E0B; }
+  .ic.term { color: #34D399; }
+  .ic.aither { color: #00E5FF; }
+  .ic svg { width: 13px; height: 13px; display: block; }
+  .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { color: #64748B; font-size: 11px; padding-left: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ctls {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 3px;
+    padding-left: 6px; border-left: 1px solid #182030;
+  }
+  .ctl-btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 22px; border-radius: 5px;
+    background: #0D111B; border: 1px solid #1C2436; color: #94A3B8;
+    font-size: 11.5px; font-weight: 700; line-height: 1;
+    transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+  }
+  .ctl-btn:hover { background: #141B2B; color: #FFFFFF; border-color: #2C3A57; }
+  .ctl-btn.on {
+    color: var(--accent-primary, #00E5FF);
+    border-color: color-mix(in srgb, var(--accent-primary, #00E5FF) 55%, transparent);
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 12%, transparent);
+  }
+  .ctl-btn.close:hover {
+    background: rgba(239, 68, 68, 0.20); border-color: rgba(239, 68, 68, 0.55); color: #FCA5A5;
+  }
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="strip" id="strip"><span class="empty">AitherOS · scanning open windows…</span></div>
+  <div class="ctls" id="ctls">
+    <button class="ctl-btn" id="winCompactBtn" title="Compact Window Chips (collapse titles to icons)">⬚</button>
+    <button class="ctl-btn" id="winMinBtn" title="Minimize Active Window">─</button>
+    <button class="ctl-btn" id="winMaxBtn" title="Maximize / Restore Active Window">□</button>
+    <button class="ctl-btn close" id="winCloseBtn" title="Close Active Window">✕</button>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const strip = document.getElementById("strip");
+  const compactBtn = document.getElementById("winCompactBtn");
+  let lastKey = "";
+  let lastActiveHwnd = "";
+  let compactMode = false;
+  try { compactMode = localStorage.getItem("awdesk.winstrip.compact") === "1"; } catch {}
+
+  function applyCompactState() {
+    strip.classList.toggle("compact", compactMode);
+    if (compactBtn) {
+      compactBtn.classList.toggle("on", compactMode);
+      compactBtn.title = compactMode
+        ? "Compact Mode ON (click to expand window titles)"
+        : "Compact Mode OFF (click to collapse chips to icons)";
+    }
+  }
+  applyCompactState();
+
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v && k !== "name") r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+    }
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+
+  const ICONS = {
+    browser: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>',
+    agy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+    files: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    term: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    aither: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>',
+    comms: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    app: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
+  };
+
+  function classifyWin(w) {
+    const clf = window.AwkitWindowClassifier;
+    if (clf) {
+      const m = clf.classifyWindow(w);
+      return { kind: ICONS[m.kind] ? m.kind : "app", label: m.stripLabel || m.label, color: m.color, minimized: clf.isMinimized(w) };
+    }
+    const t = String(w?.title || "").toLowerCase();
+    if (/chrome|edge|firefox|brave|vivaldi|opera|chromium/.test(t)) return { kind: "browser", label: w?.title || "Browser", color: "#60A5FA", minimized: Boolean(w?.minimized) };
+    if (/antigravity|visual studio|code|cursor|zed|windsurf/.test(t)) return { kind: "code", label: w?.title || "Code", color: "#FACC15", minimized: Boolean(w?.minimized) };
+    if (/file explorer|aitherstrata|aither files/.test(t)) return { kind: "files", label: w?.title || "Files", color: "#38BDF8", minimized: Boolean(w?.minimized) };
+    if (/terminal|powershell|cmd|wsl|bash|awsh|ubuntu|awnix/.test(t)) return { kind: "term", label: w?.title || "Terminal", color: "#4ADE80", minimized: Boolean(w?.minimized) };
+    if (/aither|expedition|gargbot|iris/.test(t)) return { kind: "aither", label: w?.title || "Aither", color: "#00E5FF", minimized: Boolean(w?.minimized) };
+    return { kind: "app", label: w?.title || "Window", color: "#CBD5E1", minimized: Boolean(w?.minimized) };
+  }
+
+  function render(wins) {
+    const clf = window.AwkitWindowClassifier;
+    const arr = clf ? clf.sortDockWindows(wins) : (Array.isArray(wins) ? wins : []);
+    const activeWin = arr.find((w) => w && w.active) || arr[0] || null;
+    if (activeWin && activeWin.hwnd) lastActiveHwnd = String(activeWin.hwnd);
+    const key = arr.map((w) => `${w.hwnd}:${w.active ? 1 : 0}:${w.minimized ? 1 : 0}:${w.title}`).join("|");
+    if (key === lastKey) return;
+    lastKey = key;
+    strip.innerHTML = "";
+    if (!arr.length) {
+      lastActiveHwnd = "";
+      strip.innerHTML = `<span class="empty">Desktop clear — open an app from the left rail or hotbar</span>`;
+      return;
+    }
+    for (const w of arr.slice(0, 14)) {
+      const meta = classifyWin(w);
+      const b = document.createElement("button");
+      b.className = "win-btn" + (w.active && !meta.minimized ? " active" : "") + (meta.minimized ? " minimized" : "");
+      if (meta.minimized) b.style.borderColor = "rgba(250, 204, 21, 0.55)";
+      b.title = `${meta.minimized ? "⬇ MINIMIZED · " : ""}${w.title}\nClick to ${w.active && !meta.minimized ? "minimize" : "focus/restore"} · Right-click or Middle-click to close`;
+      b.innerHTML = `<span class="ic ${meta.kind}" style="color:${meta.minimized ? "#FACC15" : meta.color}">${ICONS[meta.kind]}</span><span class="lbl"></span>`;
+      b.querySelector(".lbl").textContent = (meta.minimized ? "↓ " : "") + meta.label;
+      b.addEventListener("click", () => {
+        lastActiveHwnd = String(w.hwnd || "");
+        const act = (w.active && !meta.minimized) ? api.minimizeWindow?.(w.hwnd) : api.focusWindow?.(w.hwnd);
+        void Promise.resolve(act).then(() => setTimeout(poll, 120));
+      });
+      const closeWin = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void api.closeWindow?.(w.hwnd);
+        setTimeout(poll, 220);
+      };
+      b.addEventListener("contextmenu", closeWin);
+      b.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+      b.addEventListener("auxclick", (e) => { if (e.button === 1) closeWin(e); });
+      strip.appendChild(b);
+    }
+  }
+
+  async function actOnActive(action) {
+    try {
+      if (action === "minimize") {
+        if (lastActiveHwnd && typeof api.minimizeWindow === "function") await api.minimizeWindow(lastActiveHwnd);
+        else if (typeof api.controlActiveWindow === "function") await api.controlActiveWindow("minimize", lastActiveHwnd);
+        else api.run?.("window.active.minimize", lastActiveHwnd);
+      } else if (action === "maximize") {
+        if (lastActiveHwnd && typeof api.maximizeWindow === "function") await api.maximizeWindow(lastActiveHwnd);
+        else if (typeof api.controlActiveWindow === "function") await api.controlActiveWindow("maximize", lastActiveHwnd);
+        else api.run?.("window.active.maximize", lastActiveHwnd);
+      } else if (action === "close") {
+        if (lastActiveHwnd && typeof api.closeWindow === "function") await api.closeWindow(lastActiveHwnd);
+        else if (typeof api.controlActiveWindow === "function") await api.controlActiveWindow("close", lastActiveHwnd);
+        else api.run?.("window.active.close", lastActiveHwnd);
+      }
+    } catch {
+      api.run?.(`window.active.${action}`, lastActiveHwnd);
+    }
+    setTimeout(poll, 180);
+  }
+
+  compactBtn?.addEventListener("click", () => {
+    compactMode = !compactMode;
+    try { localStorage.setItem("awdesk.winstrip.compact", compactMode ? "1" : "0"); } catch {}
+    applyCompactState();
+    api.run?.("winstrip.compact", compactMode);
+  });
+  document.getElementById("winMinBtn")?.addEventListener("click", () => { void actOnActive("minimize"); });
+  document.getElementById("winMaxBtn")?.addEventListener("click", () => { void actOnActive("maximize"); });
+  document.getElementById("winCloseBtn")?.addEventListener("click", () => { void actOnActive("close"); });
+
+  api.onWindowsChanged?.(render);
+
+  async function poll() {
+    if (document.hidden) return;
+    try {
+      const wins = await api.listWindows?.();
+      render(wins);
+    } catch {}
+  }
+  poll();
+  setInterval(poll, 2500);
+})();
+</script>
+</body>
+</html>

@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>AitherOS Window Strip</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
+<script src="../shared/window-classifier.js"></script>
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -119,28 +120,36 @@
 
   const ICONS = {
     browser: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>',
+    agy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
     code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
     files: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
     term: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
     aither: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>',
+    comms: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
     app: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
   };
 
-  function iconKind(title) {
-    const t = String(title || "").toLowerCase();
-    if (/chrome|edge|firefox|brave|vivaldi|opera|chromium/.test(t)) return "browser";
-    if (/antigravity|visual studio|code|cursor|zed|windsurf/.test(t)) return "code";
-    if (/file explorer|aitherstrata|aither files/.test(t)) return "files";
-    if (/terminal|powershell|cmd|wsl|bash|awsh|ubuntu|awnix/.test(t)) return "term";
-    if (/aither|expedition|gargbot|iris/.test(t)) return "aither";
-    return "app";
+  function classifyWin(w) {
+    const clf = window.AwkitWindowClassifier;
+    if (clf) {
+      const m = clf.classifyWindow(w);
+      return { kind: ICONS[m.kind] ? m.kind : "app", label: m.stripLabel || m.label, color: m.color, minimized: clf.isMinimized(w) };
+    }
+    const t = String(w?.title || "").toLowerCase();
+    if (/chrome|edge|firefox|brave|vivaldi|opera|chromium/.test(t)) return { kind: "browser", label: w?.title || "Browser", color: "#60A5FA", minimized: Boolean(w?.minimized) };
+    if (/antigravity|visual studio|code|cursor|zed|windsurf/.test(t)) return { kind: "code", label: w?.title || "Code", color: "#FACC15", minimized: Boolean(w?.minimized) };
+    if (/file explorer|aitherstrata|aither files/.test(t)) return { kind: "files", label: w?.title || "Files", color: "#38BDF8", minimized: Boolean(w?.minimized) };
+    if (/terminal|powershell|cmd|wsl|bash|awsh|ubuntu|awnix/.test(t)) return { kind: "term", label: w?.title || "Terminal", color: "#4ADE80", minimized: Boolean(w?.minimized) };
+    if (/aither|expedition|gargbot|iris/.test(t)) return { kind: "aither", label: w?.title || "Aither", color: "#00E5FF", minimized: Boolean(w?.minimized) };
+    return { kind: "app", label: w?.title || "Window", color: "#CBD5E1", minimized: Boolean(w?.minimized) };
   }
 
   function render(wins) {
-    const arr = Array.isArray(wins) ? wins : [];
+    const clf = window.AwkitWindowClassifier;
+    const arr = clf ? clf.sortDockWindows(wins) : (Array.isArray(wins) ? wins : []);
     const activeWin = arr.find((w) => w && w.active) || arr[0] || null;
     if (activeWin && activeWin.hwnd) lastActiveHwnd = String(activeWin.hwnd);
-    const key = arr.map((w) => `${w.hwnd}:${w.active ? 1 : 0}:${w.title}`).join("|");
+    const key = arr.map((w) => `${w.hwnd}:${w.active ? 1 : 0}:${w.minimized ? 1 : 0}:${w.title}`).join("|");
     if (key === lastKey) return;
     lastKey = key;
     strip.innerHTML = "";
@@ -150,15 +159,17 @@
       return;
     }
     for (const w of arr.slice(0, 14)) {
-      const k = iconKind(w.title);
+      const meta = classifyWin(w);
       const b = document.createElement("button");
-      b.className = "win-btn" + (w.active ? " active" : "");
-      b.title = `${w.title} (Right-click or Middle-click to close)`;
-      b.innerHTML = `<span class="ic ${k}">${ICONS[k]}</span><span class="lbl"></span>`;
-      b.querySelector(".lbl").textContent = w.title;
+      b.className = "win-btn" + (w.active && !meta.minimized ? " active" : "") + (meta.minimized ? " minimized" : "");
+      if (meta.minimized) b.style.borderColor = "rgba(250, 204, 21, 0.55)";
+      b.title = `${meta.minimized ? "⬇ MINIMIZED · " : ""}${w.title}\nClick to ${w.active && !meta.minimized ? "minimize" : "focus/restore"} · Right-click or Middle-click to close`;
+      b.innerHTML = `<span class="ic ${meta.kind}" style="color:${meta.minimized ? "#FACC15" : meta.color}">${ICONS[meta.kind]}</span><span class="lbl"></span>`;
+      b.querySelector(".lbl").textContent = (meta.minimized ? "↓ " : "") + meta.label;
       b.addEventListener("click", () => {
         lastActiveHwnd = String(w.hwnd || "");
-        void Promise.resolve(api.focusWindow?.(w.hwnd)).then(() => setTimeout(poll, 110));
+        const act = (w.active && !meta.minimized) ? api.minimizeWindow?.(w.hwnd) : api.focusWindow?.(w.hwnd);
+        void Promise.resolve(act).then(() => setTimeout(poll, 120));
       });
       const closeWin = (e) => {
         e.preventDefault();

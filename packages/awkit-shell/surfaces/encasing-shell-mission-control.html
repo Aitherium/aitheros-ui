@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Mission Control</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: #E2E8F0;
+    font: 12px/1.35 "Inter", "Segoe UI Variable Text", system-ui, sans-serif;
+    user-select: none;
+  }
+  .shell {
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    background: rgba(7, 9, 14, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.26);
+    border-radius: 14px; overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  /* Draggable header */
+  .hdr {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 14px; flex: none;
+    background: linear-gradient(90deg, rgba(0, 229, 255, 0.08), rgba(139, 92, 246, 0.06), rgba(7, 9, 14, 0.9));
+    border-bottom: 1px solid #182235;
+    -webkit-app-region: drag; cursor: grab;
+  }
+  .hdr:active { cursor: grabbing; }
+  .hdr-brand {
+    display: flex; align-items: center; gap: 8px; font-weight: 750; font-size: 13px;
+    letter-spacing: 0.06em; text-transform: uppercase; color: #F1F5F9;
+  }
+  .hdr-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--accent-primary, #00E5FF);
+    box-shadow: 0 0 10px var(--accent-primary, #00E5FF);
+  }
+  .hdr-pills { display: flex; align-items: center; gap: 6px; margin-left: 8px; flex-wrap: wrap; }
+  .pill {
+    font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace;
+    padding: 4px 8px; border-radius: 999px;
+    background: #0D1320; border: 1px solid #1D2940; color: #94A3B8;
+  }
+  .pill.ok { color: #34D399; border-color: rgba(52, 211, 153, 0.35); background: rgba(16, 185, 129, 0.08); }
+  .pill.warn { color: #FBBF24; border-color: rgba(251, 191, 36, 0.38); background: rgba(245, 158, 11, 0.1); }
+  .pill.crit { color: #FB7185; border-color: rgba(251, 113, 133, 0.45); background: rgba(244, 63, 94, 0.12); }
+  .hdr-sp { flex: 1; }
+  .hdr-acts { display: flex; align-items: center; gap: 6px; -webkit-app-region: no-drag; }
+  .btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    height: 25px; padding: 0 10px; border-radius: 7px;
+    display: inline-flex; align-items: center; gap: 5px;
+    background: #0E1422; border: 1px solid #202C45; color: #CBD5E1;
+    font-size: 11px; font-weight: 600; transition: all 90ms ease;
+  }
+  .btn:hover { background: #162036; border-color: var(--accent-primary, #00E5FF); color: #FFF; }
+  .btn.primary { background: rgba(0, 229, 255, 0.14); border-color: rgba(0, 229, 255, 0.5); color: #67E8F9; }
+  .btn.close:hover { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.45); color: #FCA5A5; }
+
+  /* Visual Fleet Pulse Gauge Ribbon */
+  .gauges {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+    padding: 9px 14px; flex: none;
+    background: #090C13; border-bottom: 1px solid #162032;
+  }
+  .gauge {
+    background: #0D121D; border: 1px solid #1A253A; border-radius: 10px;
+    padding: 8px 10px; display: flex; align-items: center; gap: 10px;
+    cursor: pointer; transition: border-color 100ms ease, background 100ms ease;
+  }
+  .gauge:hover { border-color: rgba(0, 229, 255, 0.45); background: #101828; }
+  .gauge-ring { width: 38px; height: 38px; flex: none; }
+  .gauge-meta { min-width: 0; flex: 1; }
+  .gauge-lbl { font: 700 9.5px/1 "JetBrains Mono", monospace; text-transform: uppercase; letter-spacing: 0.08em; color: #64748B; }
+  .gauge-val { font: 700 15px/1.2 "JetBrains Mono", monospace; color: #F1F5F9; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gauge-sub { font-size: 10.5px; color: #8B9BB4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Main Split: Left Radial Wheel + Right Square Command Grid */
+  .main {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 310px minmax(0, 1fr); gap: 12px;
+    padding: 12px 14px; overflow: hidden;
+  }
+  .radial-pane {
+    background: radial-gradient(circle at 50% 50%, rgba(0, 229, 255, 0.08), rgba(10, 14, 24, 0.92) 70%);
+    border: 1px solid #192439; border-radius: 12px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 8px; position: relative; overflow: hidden;
+  }
+  .radial-svg { width: 280px; height: 280px; overflow: visible; }
+  .wedge {
+    fill: rgba(14, 20, 34, 0.9); stroke: #1E2C46; stroke-width: 1.2;
+    cursor: pointer; transition: fill 110ms ease, stroke 110ms ease, transform 110ms ease;
+  }
+  .wedge:hover, .wedge.active {
+    fill: rgba(0, 229, 255, 0.16); stroke: #00E5FF;
+  }
+  .w-lbl {
+    fill: #CBD5E1; font: 700 10px/1 "Inter", system-ui, sans-serif;
+    pointer-events: none; text-anchor: middle; dominant-baseline: central;
+  }
+  .w-ic {
+    fill: #67E8F9; font: 700 13px/1 "Segoe UI Symbol", system-ui, sans-serif;
+    pointer-events: none; text-anchor: middle; dominant-baseline: central;
+  }
+  .core-circle { fill: #070B13; stroke: rgba(0, 229, 255, 0.55); stroke-width: 1.8; cursor: pointer; }
+  .core-title { fill: #F8FAFC; font: 700 11px/1 "Inter", sans-serif; text-anchor: middle; pointer-events: none; }
+  .core-sub { fill: #67E8F9; font: 600 9px/1 "JetBrains Mono", monospace; text-anchor: middle; pointer-events: none; }
+  .radial-hint { font-size: 10px; color: #64748B; margin-top: 4px; font-family: "JetBrains Mono", monospace; }
+
+  /* Right Square Menu + Live Detail */
+  .square-pane { display: flex; flex-direction: column; gap: 9px; min-height: 0; overflow: hidden; }
+  .search-row { display: flex; gap: 7px; flex: none; }
+  .search-in {
+    flex: 1; height: 32px; padding: 0 11px; border-radius: 8px;
+    background: #0C111C; border: 1px solid #202E48; color: #F1F5F9;
+    font: 12px/1 "Inter", system-ui, sans-serif; outline: none;
+  }
+  .search-in:focus { border-color: var(--accent-primary, #00E5FF); box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.14); }
+  .sq-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px;
+    flex: none;
+  }
+  .sq-tile {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    background: #0D121D; border: 1px solid #1A253A; border-radius: 10px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 3px;
+    transition: all 95ms ease; min-width: 0;
+  }
+  .sq-tile:hover, .sq-tile.active {
+    background: #121B2D; border-color: var(--accent-primary, #00E5FF); transform: translateY(-1px);
+  }
+  .sq-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .sq-name { font-weight: 700; font-size: 12px; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sq-tag { font: 600 9.5px/1 "JetBrains Mono", monospace; padding: 2px 5px; border-radius: 5px; background: #141E32; color: #67E8F9; flex: none; }
+  .sq-sub { font-size: 10.5px; color: #8B9BB4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Visual Live Blade (GPUs / Alerts / Decisions / Models) */
+  .blade {
+    flex: 1; min-height: 0; overflow-y: auto;
+    background: #0A0E17; border: 1px solid #182338; border-radius: 10px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .blade::-webkit-scrollbar { width: 5px; }
+  .blade::-webkit-scrollbar-thumb { background: #22304C; border-radius: 4px; }
+  .blade-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .blade-title { font: 700 10.5px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; color: #67E8F9; }
+  .row-item {
+    display: flex; align-items: center; gap: 10px; padding: 6px 8px;
+    background: #0E1422; border: 1px solid #19243A; border-radius: 8px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: #64748B; }
+  .dot.ok { background: #34D399; box-shadow: 0 0 6px #34D399; }
+  .dot.warn { background: #FBBF24; }
+  .dot.crit { background: #FB7185; box-shadow: 0 0 6px #FB7185; }
+  .ri-main { flex: 1; min-width: 0; }
+  .ri-t { font-weight: 600; font-size: 11.5px; color: #E2E8F0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ri-s { font-size: 10px; color: #8B9BB4; font-family: "JetBrains Mono", monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { width: 88px; height: 6px; border-radius: 999px; background: #172033; overflow: hidden; flex: none; }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #00E5FF, #8B5CF6); }
+
+  /* Attached Tinted awsh Terminal at Bottom */
+  .term-dock {
+    flex: none; display: flex; flex-direction: column;
+    height: 158px;
+    background: linear-gradient(180deg, rgba(0, 229, 255, 0.065) 0%, rgba(5, 9, 16, 0.97) 26%);
+    border-top: 1px solid rgba(0, 229, 255, 0.32);
+    transition: height 130ms ease;
+  }
+  .term-dock.compact { height: 34px; }
+  .term-dock.tall { height: 260px; }
+  .term-hdr {
+    height: 30px; flex: none; display: flex; align-items: center; gap: 7px;
+    padding: 0 12px; border-bottom: 1px solid rgba(0, 229, 255, 0.14);
+  }
+  .term-badge {
+    font: 700 10.5px/1 "JetBrains Mono", Consolas, monospace; color: #00E5FF;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .term-presets { display: flex; align-items: center; gap: 4px; margin-left: 6px; }
+  .t-chip {
+    all: unset; cursor: pointer; font: 600 10px/1 "JetBrains Mono", monospace;
+    padding: 3px 7px; border-radius: 5px;
+    background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.22); color: #9CEEFF;
+  }
+  .t-chip:hover { background: rgba(0, 229, 255, 0.18); color: #FFF; }
+  .term-out {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 6px 12px;
+    font: 11px/1.45 "JetBrains Mono", Consolas, monospace; color: #C7D7EA;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
+  }
+  .term-out::-webkit-scrollbar { width: 5px; }
+  .term-out::-webkit-scrollbar-thumb { background: rgba(0, 229, 255, 0.28); border-radius: 4px; }
+  .term-in-row {
+    height: 32px; flex: none; display: flex; align-items: center; gap: 7px;
+    padding: 0 12px; border-top: 1px solid rgba(0, 229, 255, 0.15);
+    background: rgba(0, 229, 255, 0.04);
+  }
+  .prompt { font: 700 11.5px/1 "JetBrains Mono", monospace; color: #00E5FF; flex: none; }
+  .term-in {
+    flex: 1; background: transparent; border: 0; outline: none; color: #F1F5F9;
+    font: 11.5px/1 "JetBrains Mono", Consolas, monospace;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hdr">
+    <div class="hdr-brand"><span class="hdr-dot"></span>Mission Control</div>
+    <div class="hdr-pills">
+      <span class="pill" id="pBeat">pulse: --</span>
+      <span class="pill" id="pAlerts">alerts: --</span>
+      <span class="pill" id="pVram">GPU: --</span>
+      <span class="pill ok" id="pAwsh">awsh: ready</span>
+    </div>
+    <span class="hdr-sp"></span>
+    <div class="hdr-acts">
+      <button class="btn" id="btnRefresh" title="Refresh live telemetry">↻ Refresh</button>
+      <button class="btn primary" id="btnFullWeb" title="Open Full Web Mission Control">Full Board ↗</button>
+      <button class="btn close" id="btnClose" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+
+  <!-- Visual Fleet Pulse Gauges (replaces hard-to-read monospace wall) -->
+  <div class="gauges">
+    <div class="gauge" data-blade="gpus">
+      <svg class="gauge-ring" viewBox="0 0 40 40">
+        <circle cx="20" cy="20" r="16" fill="none" stroke="#182235" stroke-width="4" />
+        <circle id="gGpuArc" cx="20" cy="20" r="16" fill="none" stroke="#00E5FF" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5" transform="rotate(-90 20 20)" />
+      </svg>
+      <div class="gauge-meta">
+        <div class="gauge-lbl">RTX 5090 VRAM</div>
+        <div class="gauge-val" id="gGpuVal">-- / -- GiB</div>
+        <div class="gauge-sub" id="gGpuSub">probing local compute…</div>
+      </div>
+    </div>
+    <div class="gauge" data-blade="pulse">
+      <svg class="gauge-ring" viewBox="0 0 40 40">
+        <circle cx="20" cy="20" r="16" fill="none" stroke="#182235" stroke-width="4" />
+        <circle id="gSvcArc" cx="20" cy="20" r="16" fill="none" stroke="#34D399" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5" transform="rotate(-90 20 20)" />
+      </svg>
+      <div class="gauge-meta">
+        <div class="gauge-lbl">Fleet Services</div>
+        <div class="gauge-val" id="gSvcVal">-- / --</div>
+        <div class="gauge-sub" id="gSvcSub">loading pulse…</div>
+      </div>
+    </div>
+    <div class="gauge" data-blade="alerts">
+      <svg class="gauge-ring" viewBox="0 0 40 40">
+        <circle cx="20" cy="20" r="16" fill="none" stroke="#182235" stroke-width="4" />
+        <circle id="gAlertArc" cx="20" cy="20" r="16" fill="none" stroke="#FB7185" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5" transform="rotate(-90 20 20)" />
+      </svg>
+      <div class="gauge-meta">
+        <div class="gauge-lbl">Alerts &amp; Decisions</div>
+        <div class="gauge-val" id="gAlertVal">-- active</div>
+        <div class="gauge-sub" id="gAlertSub">0 waiting decisions</div>
+      </div>
+    </div>
+    <div class="gauge" data-blade="agents">
+      <svg class="gauge-ring" viewBox="0 0 40 40">
+        <circle cx="20" cy="20" r="16" fill="none" stroke="#182235" stroke-width="4" />
+        <circle id="gEdgeArc" cx="20" cy="20" r="16" fill="none" stroke="#A78BFA" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5" transform="rotate(-90 20 20)" />
+      </svg>
+      <div class="gauge-meta">
+        <div class="gauge-lbl">Edge &amp; Swarms</div>
+        <div class="gauge-val" id="gEdgeVal">-- / --</div>
+        <div class="gauge-sub" id="gEdgeSub">checking mesh…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Combined Radial (Alt+Space) + Square (Super+Space) Center -->
+  <div class="main">
+    <div class="radial-pane">
+      <svg class="radial-svg" id="radialSvg" viewBox="-140 -140 280 280"></svg>
+      <div class="radial-hint" id="radialHint">Click a wedge to inspect or launch · Esc closes</div>
+    </div>
+
+    <div class="square-pane">
+      <div class="search-row">
+        <input class="search-in" id="q" placeholder="Filter panels, agents, alerts, or commands… (Enter to run)" />
+        <button class="btn" id="btnRunSearch">Go</button>
+      </div>
+      <div class="sq-grid" id="sqGrid"></div>
+      <div class="blade" id="blade">
+        <div class="blade-hdr">
+          <span class="blade-title" id="bladeTitle">LIVE FLEET PULSE &amp; ACTION QUEUE</span>
+          <div style="display:flex;gap:5px">
+            <button class="btn" id="btnTriage">Triage Alerts</button>
+            <button class="btn" id="btnOpenBlade">Open Native ↗</button>
+          </div>
+        </div>
+        <div id="bladeBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Attached Tinted awsh Mini-Terminal -->
+  <div class="term-dock" id="termDock">
+    <div class="term-hdr">
+      <span class="term-badge">❯_ awsh · attached</span>
+      <div class="term-presets">
+        <button class="t-chip" data-cmd="awsh status">status</button>
+        <button class="t-chip" data-cmd="gpu">gpu</button>
+        <button class="t-chip" data-cmd="adk doctor">doctor</button>
+        <button class="t-chip" data-cmd="fleet">fleet</button>
+        <button class="t-chip" data-cmd="clear">clear</button>
+      </div>
+      <span class="hdr-sp"></span>
+      <button class="t-chip" id="btnTermSize" title="Toggle terminal height">⇕ Size</button>
+    </div>
+    <div class="term-out" id="termOut">✦ AitherOS Mission Control awsh ready. Type any command (e.g. status, gpu, adk doctor, awsh ...) or click a quick chip above.</div>
+    <div class="term-in-row">
+      <span class="prompt">awsh ❯</span>
+      <input class="term-in" id="termIn" placeholder="Run awsh / adk / fleet command…" autocomplete="off" />
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const WEDGES = [
+    { id: "pulse",     label: "Pulse",     ic: "♡", sub: "Fleet health",   cmd: "blade:pulse" },
+    { id: "gpus",      label: "GPUs",      ic: "⚡", sub: "Models & VRAM",  cmd: "blade:gpus" },
+    { id: "alerts",    label: "Alerts",    ic: "▲", sub: "Triage & Watch", cmd: "blade:alerts" },
+    { id: "decisions", label: "Decisions", ic: "◈", sub: "Approval cards", cmd: "blade:decisions" },
+    { id: "agents",    label: "Agents",    ic: "✦", sub: "Fleet & Talk",   cmd: "spirit.demiurge" },
+    { id: "dreams",    label: "Dreams",    ic: "☾", sub: "Dream & Sense",  cmd: "app.dreams" },
+    { id: "board",     label: "Atlas",     ic: "▦", sub: "Work board",     cmd: "spirit.atlas" },
+    { id: "mesh",      label: "Mesh",      ic: "◎", sub: "Nodes & LAN",    cmd: "app.mesh" },
+  ];
+
+  const TILES = [
+    { id: "pulse",     name: "Fleet Pulse",     tag: "LIVE",  sub: "Visual GPUs, services & edge",   act: "blade:pulse" },
+    { id: "decisions", name: "Decision Cards",  tag: "INBOX", sub: "Approve & answer waiting cards", act: "blade:decisions" },
+    { id: "agents",    name: "Agents & Talk",   tag: "CREW",  sub: "Unified roster + live chat",     act: "spirit.demiurge" },
+    { id: "dreams",    name: "Dreams & Sense",  tag: "MIND",  sub: "Dream, Daydream, Slumber & Sense", act: "app.dreams" },
+    { id: "fusion",    name: "Router & Fusion", tag: "LLM",   sub: "AitherZeal-35B & Spark lanes",   act: "app.fusion" },
+    { id: "artcraft",  name: "ArtCraft Studio", tag: "MEDIA", sub: "Sovereign local 2D/3D & Comfy",  act: "app.artcraft" },
+  ];
+
+  let activeBlade = "pulse";
+  let snap = null;
+
+  function polar(r, deg) {
+    const rad = (deg - 90) * Math.PI / 180;
+    return [r * Math.cos(rad), r * Math.sin(rad)];
+  }
+
+  function wedgePath(rIn, rOut, a0, a1) {
+    const [x0, y0] = polar(rOut, a0), [x1, y1] = polar(rOut, a1);
+    const [x2, y2] = polar(rIn, a1),  [x3, y3] = polar(rIn, a0);
+    return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${rOut} ${rOut} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)} A ${rIn} ${rIn} 0 0 0 ${x3.toFixed(1)} ${y3.toFixed(1)} Z`;
+  }
+
+  function renderRadial() {
+    const svg = document.getElementById("radialSvg");
+    const step = 360 / WEDGES.length;
+    let html = "";
+    WEDGES.forEach((w, idx) => {
+      const a0 = idx * step - step / 2 + 1.5;
+      const a1 = (idx + 1) * step - step / 2 - 1.5;
+      const mid = idx * step;
+      const [ix, iy] = polar(84, mid);
+      const [lx, ly] = polar(105, mid);
+      const active = w.id === activeBlade ? " active" : "";
+      html += `<path class="wedge${active}" data-id="${w.id}" d="${wedgePath(48, 128, a0, a1)}" />`;
+      html += `<text class="w-ic" x="${ix.toFixed(1)}" y="${iy.toFixed(1)}">${w.ic}</text>`;
+      html += `<text class="w-lbl" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}">${w.label}</text>`;
+    });
+    const cur = WEDGES.find((w) => w.id === activeBlade) || WEDGES[0];
+    html += `<circle class="core-circle" id="radialCore" cx="0" cy="0" r="42" />`;
+    html += `<text class="core-title" x="0" y="-4" id="coreTitle">${cur.label}</text>`;
+    html += `<text class="core-sub" x="0" y="12" id="coreSub">${cur.sub}</text>`;
+    svg.innerHTML = html;
+
+    svg.querySelectorAll(".wedge").forEach((el) => {
+      const w = WEDGES.find((x) => x.id === el.dataset.id);
+      el.addEventListener("mouseenter", () => {
+        document.getElementById("coreTitle").textContent = w.label;
+        document.getElementById("coreSub").textContent = w.sub;
+      });
+      el.addEventListener("click", () => runAct(w.cmd));
+    });
+    document.getElementById("radialCore")?.addEventListener("click", () => {
+      api.run?.("launcher.open");
+    });
+  }
+
+  function renderTiles(filter = "") {
+    const grid = document.getElementById("sqGrid");
+    const f = filter.trim().toLowerCase();
+    const list = f ? TILES.filter((t) => (t.name + " " + t.sub + " " + t.tag).toLowerCase().includes(f)) : TILES;
+    grid.innerHTML = list.map((t) => `
+      <button type="button" class="sq-tile${t.act === "blade:" + activeBlade ? " active" : ""}" data-act="${t.act}">
+        <div class="sq-top"><span class="sq-name">${t.name}</span><span class="sq-tag">${t.tag}</span></div>
+        <div class="sq-sub">${t.sub}</div>
+      </button>
+    `).join("");
+    grid.querySelectorAll(".sq-tile").forEach((b) => {
+      b.addEventListener("click", () => runAct(b.dataset.act));
+    });
+  }
+
+  function setArc(id, ratio, color) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+    el.setAttribute("stroke-dashoffset", String((100.5 * (1 - clamped)).toFixed(1)));
+    if (color) el.setAttribute("stroke", color);
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function renderBlade() {
+    const title = document.getElementById("bladeTitle");
+    const body = document.getElementById("bladeBody");
+    const s = snap || {};
+    if (activeBlade === "gpus") {
+      title.textContent = "LOCAL GPU & MODEL SLOTS (VISUAL)";
+      const units = s.gpuUnits || [];
+      if (!units.length) {
+        body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">${esc(s.gpuName || "RTX 5090")} · ${esc(s.vramUsed || "--")}/${esc(s.vramTotal || "--")} GiB</div><div class="ri-s">Posture: ${esc(s.posture || "awzeal-fusion")} · Run "gpu" in awsh below for nvidia-smi detail</div></div></div>`;
+        return;
+      }
+      body.innerHTML = units.map((u) => {
+        const pct = Math.min(100, Math.round((Number(u.memGib || 0) / Math.max(1, Number(s.vramTotal || 32))) * 100));
+        const st = /serv|load|run|active/i.test(u.state || "") ? "ok" : /fail|err/i.test(u.state || "") ? "crit" : "warn";
+        return `<div class="row-item"><span class="dot ${st}"></span><div class="ri-main"><div class="ri-t">${esc(u.unit)} <span style="color:#67E8F9;font-weight:500">${esc(u.model || "")}</span></div><div class="ri-s">${esc(u.state || "")} · ${esc(u.memGib != null ? u.memGib + " GiB" : "")} ${esc(u.detail || "")}</div></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+      }).join("");
+      return;
+    }
+    if (activeBlade === "decisions") {
+      title.textContent = "WAITING DECISION CARDS";
+      const cards = s.decisions || [];
+      if (!cards.length) {
+        body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">No pending decision cards</div><div class="ri-s">Fleet is autonomous and nominal.</div></div></div>`;
+        return;
+      }
+      body.innerHTML = cards.slice(0, 8).map((c) => `
+        <div class="row-item">
+          <span class="dot warn"></span>
+          <div class="ri-main"><div class="ri-t">${esc(c.summary || c.title || c.id)}</div><div class="ri-s">${esc(c.source || c.id || "")}</div></div>
+          <button class="btn primary" data-open-dec="1">Review</button>
+        </div>`).join("");
+      body.querySelectorAll("[data-open-dec]").forEach((b) => b.addEventListener("click", () => api.run?.("inbox.open")));
+      return;
+    }
+    if (activeBlade === "alerts") {
+      title.textContent = "ACTIVE ALERTS & PRIORITY ACTIONS";
+      const items = s.todo || [];
+      if (!items.length) {
+        body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">All clear — zero firing alerts</div><div class="ri-s">Pulse nominal across services and edge.</div></div></div>`;
+        return;
+      }
+      body.innerHTML = items.slice(0, 8).map((a) => `
+        <div class="row-item">
+          <span class="dot ${a.crit ? "crit" : "warn"}"></span>
+          <div class="ri-main"><div class="ri-t">${esc(a.title)}</div><div class="ri-s">${esc(a.sub || "")}</div></div>
+          ${a.cmd ? `<button class="btn" data-tcmd="${esc(a.cmd)}">Run</button>` : ""}
+        </div>`).join("");
+      body.querySelectorAll("[data-tcmd]").forEach((b) => b.addEventListener("click", () => execTerm(b.dataset.tcmd)));
+      return;
+    }
+    // Default: Visual Fleet Pulse overview
+    title.textContent = "VISUAL FLEET PULSE & TOP ACTIONS";
+    const rows = [
+      ...(s.todo || []).slice(0, 4).map((a) => ({ dot: a.crit ? "crit" : "warn", t: a.title, s: a.sub || "Action needed", cmd: a.cmd })),
+      ...(s.expeditions || []).slice(0, 3).map((e) => ({ dot: "ok", t: e.title || e.id, s: `Expedition · ${e.status || "active"}`, act: "app.expeditions" })),
+    ];
+    if (!rows.length) {
+      rows.push({ dot: "ok", t: "Fleet nominal — all watched lanes responding", s: "Use the radial wheel or awsh terminal below to command the fleet." });
+    }
+    body.innerHTML = rows.map((r) => `
+      <div class="row-item">
+        <span class="dot ${r.dot}"></span>
+        <div class="ri-main"><div class="ri-t">${esc(r.t)}</div><div class="ri-s">${esc(r.s)}</div></div>
+        ${r.cmd ? `<button class="btn" data-tcmd="${esc(r.cmd)}">Run</button>` : r.act ? `<button class="btn" data-act="${esc(r.act)}">Open</button>` : ""}
+      </div>`).join("");
+    body.querySelectorAll("[data-tcmd]").forEach((b) => b.addEventListener("click", () => execTerm(b.dataset.tcmd)));
+    body.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => runAct(b.dataset.act)));
+  }
+
+  function applySnapshot(s) {
+    snap = s || {};
+    const vramUsed = Number(snap.vramUsed || 0);
+    const vramTotal = Number(snap.vramTotal || 32);
+    const vramPct = vramTotal > 0 ? vramUsed / vramTotal : 0;
+    document.getElementById("gGpuVal").textContent = vramTotal ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GiB` : "Local GPU";
+    document.getElementById("gGpuSub").textContent = `${snap.gpuName || "RTX 5090"} · ${snap.gpuTemp ? snap.gpuTemp + "°C" : snap.posture || "active"}`;
+    setArc("gGpuArc", vramPct, vramPct > 0.9 ? "#FB7185" : vramPct > 0.72 ? "#FBBF24" : "#00E5FF");
+    document.getElementById("pVram").textContent = `GPU: ${vramUsed.toFixed(1)}/${vramTotal.toFixed(0)}G`;
+
+    const svcUp = Number(snap.servicesUp || 0), svcTot = Number(snap.servicesTotal || 0);
+    document.getElementById("gSvcVal").textContent = svcTot ? `${svcUp} / ${svcTot}` : (snap.pulseSummary || "online");
+    document.getElementById("gSvcSub").textContent = snap.posture ? `posture: ${snap.posture}` : "systemd & podman";
+    setArc("gSvcArc", svcTot ? svcUp / svcTot : 0.85, "#34D399");
+
+    const al = Number(snap.alertsCount || 0), dec = (snap.decisions || []).length;
+    document.getElementById("gAlertVal").textContent = `${al} alert${al === 1 ? "" : "s"}`;
+    document.getElementById("gAlertSub").textContent = `${dec} waiting decision${dec === 1 ? "" : "s"}`;
+    setArc("gAlertArc", al > 0 ? Math.min(1, al / 12) : 0.05, al > 0 ? "#FB7185" : "#34D399");
+    const pAl = document.getElementById("pAlerts");
+    pAl.textContent = `alerts: ${al}`;
+    pAl.className = "pill " + (al > 0 ? "crit" : "ok");
+
+    const edgeUp = Number(snap.edgeUp || 0), edgeTot = Number(snap.edgeTotal || 0);
+    document.getElementById("gEdgeVal").textContent = edgeTot ? `${edgeUp} / ${edgeTot}` : `${(snap.expeditions || []).length} active`;
+    document.getElementById("gEdgeSub").textContent = snap.diskNote || "edge + expeditions";
+    setArc("gEdgeArc", edgeTot ? edgeUp / edgeTot : 0.9, "#A78BFA");
+
+    document.getElementById("pBeat").textContent = `pulse: ${snap.updatedLabel || "live"}`;
+    renderBlade();
+  }
+
+  async function refresh() {
+    try {
+      const res = await api.mcSnapshot?.();
+      if (res) applySnapshot(res);
+    } catch {}
+  }
+
+  function runAct(act) {
+    if (!act) return;
+    if (act.startsWith("blade:")) {
+      activeBlade = act.slice(6);
+      renderRadial();
+      renderTiles(document.getElementById("q").value);
+      renderBlade();
+      return;
+    }
+    api.run?.(act);
+  }
+
+  const termOut = document.getElementById("termOut");
+  const termIn = document.getElementById("termIn");
+  function appendTerm(text) {
+    termOut.textContent += (termOut.textContent ? "\n" : "") + text;
+    termOut.scrollTop = termOut.scrollHeight;
+  }
+
+  async function execTerm(raw) {
+    const cmd = String(raw || "").trim();
+    if (!cmd) return;
+    if (cmd === "clear") { termOut.textContent = ""; return; }
+    appendTerm(`awsh ❯ ${cmd}`);
+    try {
+      const res = await api.mcExec?.(cmd);
+      appendTerm((res && (res.output || res.error)) || "(done)");
+    } catch (err) {
+      appendTerm(`error: ${err?.message || err}`);
+    }
+  }
+
+  termIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const v = termIn.value;
+      termIn.value = "";
+      void execTerm(v);
+    }
+  });
+  document.querySelectorAll(".t-chip[data-cmd]").forEach((b) => {
+    b.addEventListener("click", () => void execTerm(b.dataset.cmd));
+  });
+  let termState = 0;
+  document.getElementById("btnTermSize").addEventListener("click", () => {
+    termState = (termState + 1) % 3;
+    const dock = document.getElementById("termDock");
+    dock.classList.toggle("tall", termState === 1);
+    dock.classList.toggle("compact", termState === 2);
+  });
+
+  document.querySelectorAll(".gauge").forEach((g) => {
+    g.addEventListener("click", () => runAct("blade:" + g.dataset.blade));
+  });
+  document.getElementById("q").addEventListener("input", (e) => renderTiles(e.target.value));
+  document.getElementById("q").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const first = document.querySelector(".sq-tile");
+      if (first) first.click();
+      else void execTerm(e.target.value);
+    }
+  });
+  document.getElementById("btnRunSearch").addEventListener("click", () => {
+    const first = document.querySelector(".sq-tile");
+    if (first) first.click();
+  });
+  document.getElementById("btnRefresh").addEventListener("click", () => void refresh());
+  document.getElementById("btnTriage").addEventListener("click", () => void execTerm("awsh status"));
+  document.getElementById("btnFullWeb").addEventListener("click", () => api.run?.("app.cmdctr.web"));
+  document.getElementById("btnOpenBlade").addEventListener("click", () => {
+    if (activeBlade === "decisions") api.run?.("inbox.open");
+    else if (activeBlade === "gpus") api.run?.("app.fusion");
+    else api.run?.("app.pulse.web");
+  });
+  document.getElementById("btnClose").addEventListener("click", () => api.run?.("app.cmdctr.close"));
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape") api.run?.("app.cmdctr.close"); });
+
+  renderRadial();
+  renderTiles();
+  renderBlade();
+  void refresh();
+  setInterval(refresh, 15000);
+})();
+</script>
+</body>
+</html>
