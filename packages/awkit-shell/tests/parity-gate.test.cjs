@@ -151,6 +151,14 @@ test("canonical surfaces include DOCK 1/2 default hotbar, classifier winstrip, a
   assert.match(left, /id="avatarModeBtn"/);
   assert.match(left, /display\.mode\.both/);
   assert.match(left, /3D\+Fairy/);
+
+  assert.ok(fs.existsSync(awkit.HYPR_RULES_PATH), "Missing canonical Linux Hyprland rules conf");
+  const hyprRules = fs.readFileSync(awkit.HYPR_RULES_PATH, "utf8");
+  for (const line of hyprRules.split(/\r?\n/)) {
+    if (line.trim().startsWith("windowrulev2")) {
+      assert.match(line, /title:\^\(/, `Unscoped Desk windowrulev2: ${line}`);
+    }
+  }
 });
 
 test("zero-drift gate: sync-awkit-shell --check passes with 0 drifted files", () => {

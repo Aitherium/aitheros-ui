@@ -7,7 +7,9 @@ const classifier = require("./shared/window-classifier.js");
 const PACKAGE_ROOT = __dirname;
 const SURFACES_DIR = path.join(PACKAGE_ROOT, "surfaces");
 const SHARED_DIR = path.join(PACKAGE_ROOT, "shared");
+const LINUX_DIR = path.join(PACKAGE_ROOT, "linux");
 const MANIFEST_PATH = path.join(SHARED_DIR, "hotbar-manifest.json");
+const HYPR_RULES_PATH = path.join(LINUX_DIR, "70-awkit-unified-shell.conf");
 
 const SURFACE_MAP = Object.freeze({
   hotbar: "encasing-shell-hotbar.html",
@@ -43,7 +45,9 @@ module.exports = {
   PACKAGE_ROOT,
   SURFACES_DIR,
   SHARED_DIR,
+  LINUX_DIR,
   MANIFEST_PATH,
+  HYPR_RULES_PATH,
   SURFACE_MAP,
   resolveSurfacePath,
   readHotbarManifest,

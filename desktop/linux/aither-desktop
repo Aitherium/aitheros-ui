@@ -51,6 +51,9 @@ CFG_DIR = HOME / ".config/awnix"
 THEME_DIR = CFG_DIR / "theme"
 WAYBAR_DIR = HOME / ".config/waybar"
 DESKTOP_CFG = CFG_DIR / "desktop.json"
+UNIFIED_SHELL_FLAG = CFG_DIR / "unified-shell"
+HYPR_CONFD_DIR = HOME / ".config/hypr/conf.d"
+UNIFIED_HYPR_CONF = HYPR_CONFD_DIR / "70-awkit-unified-shell.conf"
 DARKGLASS_LIVE_JSON = THEME_DIR / "darkglass-live.json"
 DESK_THEME_JSON = HOME / ".config/Desk/theme.json"
 DARKGLASS_CSS = THEME_DIR / "darkglass-themes.css"
@@ -1037,22 +1040,157 @@ def _enforce_fairy_pins() -> int:
     return pinned
 
 
-def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def is_unified_shell_enabled(cfg_dir: Optional[Path] = None) -> bool:
+    """True when @aitherium/awkit-shell (Electron awdesk) owns the desktop shell bars."""
+    if os.environ.get("AWKIT_UNIFIED_SHELL") == "1":
+        return True
+    flag = (cfg_dir / "unified-shell") if cfg_dir is not None else UNIFIED_SHELL_FLAG
+    return flag.is_file()
+
+
+UNIFIED_HYPR_RULES_FALLBACK = """# @aitherium/awkit-shell — Scoped Hyprland window rules for unified Electron shell surfaces.
+windowrulev2 = float, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = nodim, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = noinitialfocus, class:^(desk|Desk)$, title:^(AitherOS Top Bar|AitherOS Window Strip|AitherOS 2D MMO Hotbar|AitherOS Shell Rail|AitherOS awcopilot|Aither Fairy Action Card|AitherOS Voice Dictation|AitherOS Touch Keyboard|AitherOS Calendar)$
+windowrulev2 = float, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(Aither Radial Constellation|AitherOS Stratagem Caller|Aither Launcher)$
+windowrulev2 = float, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = pin, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noborder, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noshadow, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noblur, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noanim, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = rounding 0, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = noinitialfocus, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+windowrulev2 = nofocus, class:^(desk|Desk)$, title:^(AitherOS Window FX)$
+"""
+
+
+def render_unified_hypr_conf() -> str:
+    candidates = [
+        SCRIPT_DIR.parent.parent / "packages" / "awkit-shell" / "linux" / "70-awkit-unified-shell.conf",
+        HOME / ".local" / "share" / "awnix" / "awkit-shell" / "70-awkit-unified-shell.conf",
+    ]
+    for c in candidates:
+        try:
+            if c.is_file():
+                return c.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return UNIFIED_HYPR_RULES_FALLBACK
+
+
+def _stop_legacy_shell_duplicates() -> List[str]:
+    """Stop duplicate legacy Waybar/GTK4 bars when @aitherium/awkit-shell owns the shell."""
+    stopped: List[str] = []
+    if shutil.which("systemctl"):
+        for unit in (
+            "awnix-waybar-top.service",
+            "awnix-taskbar-top.service",
+            "awnix-mmo-hotbar.service",
+            "awnix-right-handle.service",
+            "awnix-radial.service",
+        ):
+            if _unit_active(unit):
+                subprocess.run(["systemctl", "--user", "stop", unit], stderr=subprocess.DEVNULL, check=False)
+                stopped.append(unit)
+    for pat, label in (
+        (r"awnix-mmo-hotbar$", "awnix-mmo-hotbar"),
+        (r"awnix-shell-mode --left-rail", "awnix-shell-mode:--left-rail"),
+        (r"awnix-shell-mode --bottom-dock", "awnix-shell-mode:--bottom-dock"),
+        (r"awnix-shell-mode --right-handle", "awnix-shell-mode:--right-handle"),
+        (r"awnix-radial --daemon", "awnix-radial"),
+        (r"app\.aitherium\.com/embed/taskbar", "embed-taskbar"),
+    ):
+        pid = _proc_running(pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append(label)
+            except Exception:
+                pass
+    return stopped
+
+
+def set_unified_shell_mode(
+    enabled: bool,
+    *,
+    cfg_dir: Optional[Path] = None,
+    hypr_confd: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    cdir = cfg_dir or CFG_DIR
+    hdir = hypr_confd or HYPR_CONFD_DIR
+    flag = cdir / "unified-shell"
+    hconf = hdir / "70-awkit-unified-shell.conf"
+    cdir.mkdir(parents=True, exist_ok=True)
+    hdir.mkdir(parents=True, exist_ok=True)
+    stopped: List[str] = []
+    if enabled:
+        _atomic_write(flag, "enabled=1\nsurface=@aitherium/awkit-shell\n")
+        _atomic_write(hconf, render_unified_hypr_conf())
+        if live:
+            if shutil.which("hyprctl"):
+                subprocess.run(["hyprctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            stopped = _stop_legacy_shell_duplicates()
+    else:
+        for p in (flag, hconf):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        if live and shutil.which("hyprctl"):
+            subprocess.run(["hyprctl", "reload"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return {
+        "ok": True,
+        "unified_shell": bool(enabled),
+        "flag_path": str(flag),
+        "flag_exists": flag.is_file(),
+        "hypr_conf_path": str(hconf),
+        "hypr_conf_exists": hconf.is_file(),
+        "stopped_legacy": stopped,
+    }
+
+
+def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
     zen = is_zen_mode(cfg)
     top_bar_mode = get_top_bar_mode(cfg)
+    unified = is_unified_shell_enabled(cfg_dir)
+    st["unified_shell"] = unified
 
-    # Top bar & Row 2 taskbar enforcement
-    sync_waybar_config(top_bar_mode, brand_info=resolve_brand_info(cfg))
-    if not _unit_active("awnix-waybar-top.service"):
-        subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
-    if top_bar_mode == "single" or zen:
-        if _unit_active("awnix-taskbar-top.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+    if unified:
+        # @aitherium/awkit-shell (Electron awdesk) owns top bar, winstrip, hotbar, rails, and radial.
+        # Stop any duplicate legacy Waybar / GTK4 bar daemons instead of respawning them.
+        _stop_legacy_shell_duplicates()
+        st["mmo_hotbar"] = False
+        st["left_rail"] = False
+        st["bottom_dock"] = False
+        st["right_rail"] = False
     else:
-        if not _unit_active("awnix-taskbar-top.service"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        # Top bar & Row 2 taskbar enforcement
+        sync_waybar_config(top_bar_mode, brand_info=resolve_brand_info(cfg))
+        if not _unit_active("awnix-waybar-top.service"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        if top_bar_mode == "single" or zen:
+            if _unit_active("awnix-taskbar-top.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        else:
+            if not _unit_active("awnix-taskbar-top.service"):
+                subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
 
     # 1. Desktop canvas (systemd user unit)
     if mods.get("canvas", True):
@@ -1084,56 +1222,57 @@ def reconcile_modules(cfg: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(["systemctl", "--user", "stop", "awnix-gestures.service"], stderr=subprocess.DEVNULL, check=False)
         st["gestures"] = False
 
-    # 4. MMO Hotbar
-    hb_pid = _proc_running(r"awnix-mmo-hotbar$")
-    if mods.get("mmo_hotbar", True):
-        if not hb_pid:
-            _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
-            hb_pid = _proc_running(r"awnix-mmo-hotbar$")
-        st["mmo_hotbar"] = bool(hb_pid)
-    else:
-        if _unit_active("awnix-mmo-hotbar.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-mmo-hotbar.service"], stderr=subprocess.DEVNULL, check=False)
-        if hb_pid:
-            try:
-                os.kill(hb_pid, signal.SIGTERM)
-            except Exception:
-                pass
-        st["mmo_hotbar"] = False
-
-    # 5. Encasing shell rails + bottom dock
-    for key, flag, logf in [
-        ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
-        ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
-    ]:
-        pid = _proc_running(f"awnix-shell-mode {flag}")
-        if mods.get(key, True):
-            if not pid:
-                _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
-                pid = _proc_running(f"awnix-shell-mode {flag}")
-            st[key] = bool(pid)
+    if not unified:
+        # 4. MMO Hotbar
+        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+        if mods.get("mmo_hotbar", True):
+            if not hb_pid:
+                _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+                hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+            st["mmo_hotbar"] = bool(hb_pid)
         else:
-            if pid:
+            if _unit_active("awnix-mmo-hotbar.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-mmo-hotbar.service"], stderr=subprocess.DEVNULL, check=False)
+            if hb_pid:
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    os.kill(hb_pid, signal.SIGTERM)
                 except Exception:
                     pass
-            st[key] = False
+            st["mmo_hotbar"] = False
 
-    rh_pid = _proc_running("awnix-shell-mode --right-handle")
-    if mods.get("right_rail", True) or not zen:
-        if not rh_pid:
-            _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
-            rh_pid = _proc_running("awnix-shell-mode --right-handle")
-    else:
-        if _unit_active("awnix-right-handle.service"):
-            subprocess.run(["systemctl", "--user", "stop", "awnix-right-handle.service"], stderr=subprocess.DEVNULL, check=False)
-        if rh_pid:
-            try:
-                os.kill(rh_pid, signal.SIGTERM)
-            except Exception:
-                pass
-    st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
+        # 5. Encasing shell rails + bottom dock
+        for key, flag, logf in [
+            ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
+            ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
+        ]:
+            pid = _proc_running(f"awnix-shell-mode {flag}")
+            if mods.get(key, True):
+                if not pid:
+                    _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
+                    pid = _proc_running(f"awnix-shell-mode {flag}")
+                st[key] = bool(pid)
+            else:
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+                st[key] = False
+
+        rh_pid = _proc_running("awnix-shell-mode --right-handle")
+        if mods.get("right_rail", True) or not zen:
+            if not rh_pid:
+                _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right.log")
+                rh_pid = _proc_running("awnix-shell-mode --right-handle")
+        else:
+            if _unit_active("awnix-right-handle.service"):
+                subprocess.run(["systemctl", "--user", "stop", "awnix-right-handle.service"], stderr=subprocess.DEVNULL, check=False)
+            if rh_pid:
+                try:
+                    os.kill(rh_pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
     # 6. Keep Desk fairies pinned on top
     if mods.get("fairy_pin", True):
@@ -1601,6 +1740,8 @@ def main(argv: List[str]) -> int:
     p_en.add_argument("module")
     p_di = sub.add_parser("disable")
     p_di.add_argument("module")
+    p_us = sub.add_parser("unified-shell")
+    p_us.add_argument("action", choices=["on", "off", "status"])
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -1705,6 +1846,22 @@ def main(argv: List[str]) -> int:
             apply_theme(resolve_theme_dict(cfg), sync_live_file=True)
             res = {"ok": True, "offline_applied": True, "theme": cfg["theme"]}
         print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "unified-shell":
+        if args.action == "status":
+            out = {
+                "ok": True,
+                "unified_shell": is_unified_shell_enabled(),
+                "flag_path": str(UNIFIED_SHELL_FLAG),
+                "flag_exists": UNIFIED_SHELL_FLAG.is_file(),
+                "hypr_conf_path": str(UNIFIED_HYPR_CONF),
+                "hypr_conf_exists": UNIFIED_HYPR_CONF.is_file(),
+            }
+            print(json.dumps(out, indent=2))
+            return 0
+        out = set_unified_shell_mode(args.action == "on", live=True)
+        _api("POST", "/reload", {})
+        print(json.dumps(out, indent=2))
         return 0
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"

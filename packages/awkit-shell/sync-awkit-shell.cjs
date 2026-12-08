@@ -62,6 +62,16 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
     pairs.push({ src, dst: path.join(deskVendorPkg, "shared", f), group: "vendor-shared" });
   }
 
+  // Linux Hyprland / platform drop-ins (synced into vendor/awkit-shell/linux/)
+  const linuxDir = path.join(PKG_ROOT, "linux");
+  if (fs.existsSync(linuxDir)) {
+    const linuxFiles = fs.readdirSync(linuxDir).filter((f) => /\.(conf|json|sh)$/i.test(f)).sort();
+    for (const f of linuxFiles) {
+      const src = path.join(linuxDir, f);
+      pairs.push({ src, dst: path.join(deskVendorPkg, "linux", f), group: "vendor-linux" });
+    }
+  }
+
   // Canonical hotbar manifest -> tokens/ and D:\desk\vendor\
   const manifestSrc = path.join(sharedDir, "hotbar-manifest.json");
   pairs.push({

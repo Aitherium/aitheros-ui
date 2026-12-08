@@ -24,7 +24,9 @@ def _load_hotbar_mod():
 def test_hotbar_manifest_schema_valid():
     assert MANIFEST_PATH.is_file(), f"missing {MANIFEST_PATH}"
     data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert data["version"] == 1
+    assert data["version"] == 2
+    assert data["default_layer"] == "dock1"
+    assert data["bank_order"][:2] == ["dock1", "dock2"]
 
     left = data["left_wing"]
     assert [it["label"] for it in left] == ["Dictate", "Read", "Magnify"]
@@ -38,7 +40,7 @@ def test_hotbar_manifest_schema_valid():
     ]
     apps2 = data["layers"]["apps_2"]
     assert [it["label"] for it in apps2] == [
-        "AitherChat", "Eusyra", "MediaForge", "Pulse", "openAW", "Artcraft", "CtrlCtr", "Audio", "Notes", "Clip"
+        "AitherChat", "Eusyra", "MediaForge", "AitherOne", "openAW", "Artcraft", "CtrlCtr", "Audio", "Notes", "Dreams"
     ]
     for it in apps1 + apps2:
         for req in ("key", "id", "label", "icon", "color", "linux_cmd", "win_cmd"):
@@ -54,29 +56,15 @@ def test_awnix_mmo_hotbar_matches_manifest():
     data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     m = _load_hotbar_mod()
     loaded = m._load_hotbar_manifest()
-    assert loaded is not None and loaded.get("version") == 1
+    assert loaded is not None and loaded.get("version") == 2
 
     assert [it["label"] for it in m.DEFAULT_PAGES["apps1"]] == [it["label"] for it in data["layers"]["apps_1"]]
     assert [it["label"] for it in m.DEFAULT_PAGES["apps2"]] == [it["label"] for it in data["layers"]["apps_2"]]
     assert m.DEFAULT_LEFT_WING_PAGES[0] == [it["id"] for it in data["left_wing"]]
     assert m.DOMAIN_WING_ORDER["code"][:4] == [it["id"] for it in data["right_wing"]["CODE"]]
 
-    # If Windows D:\desk has a vendored copy, assert strict parity on shared fields/slots
-    # while allowing Windows's intentional apps_2[3] (AitherOne) and apps_2[9] (Dreams).
+    # If Windows D:\desk has a vendored copy, assert byte-identical parity across all shared slots.
     win_vendor = Path("/var/mnt/d/desk/vendor/hotbar-manifest.json")
     if win_vendor.is_file():
         win_data = json.loads(win_vendor.read_text(encoding="utf-8"))
-        assert win_data["version"] == data["version"]
-        assert win_data["left_wing"] == data["left_wing"]
-        assert win_data["layers"]["apps_1"] == data["layers"]["apps_1"]
-        assert win_data["right_wing"] == data["right_wing"]
-        win_apps2 = win_data["layers"]["apps_2"]
-        linux_apps2 = data["layers"]["apps_2"]
-        assert len(win_apps2) == len(linux_apps2)
-        for idx, (w_slot, l_slot) in enumerate(zip(win_apps2, linux_apps2)):
-            if idx == 3:
-                assert (w_slot.get("id"), w_slot.get("label")) == ("slot_aitherone", "AitherOne")
-            elif idx == 9:
-                assert (w_slot.get("id"), w_slot.get("label")) == ("slot_dreams", "Dreams")
-            else:
-                assert w_slot == l_slot, f"apps_2[{idx}] diverged: {w_slot} != {l_slot}"
+        assert win_data == data
