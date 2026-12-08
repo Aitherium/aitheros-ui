@@ -330,6 +330,23 @@ def crop_png_rect(
     rw: int,
     rh: int,
 ) -> Path:
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(src_png) as im:
+            w, h = im.size
+            x1 = max(0, min(w - 1, int(rx)))
+            y1 = max(0, min(h - 1, int(ry)))
+            x2 = max(x1 + 1, min(w, int(rx + rw)))
+            y2 = max(y1 + 1, min(h, int(ry + rh)))
+            cropped_im = im.crop((x1, y1, x2, y2))
+            dst_png.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst_png.with_suffix(".png.tmp")
+            cropped_im.save(tmp, format="PNG")
+            tmp.replace(dst_png)
+            return dst_png
+    except Exception:
+        pass
     w, h, rgba = decode_png_rgba(src_png)
     x1 = max(0, min(w - 1, int(rx)))
     y1 = max(0, min(h - 1, int(ry)))
@@ -806,30 +823,67 @@ button.cap-cancel {
 """
 
 
+def _sample_surface_hex(data: Any, stride: int, w: int, h: int, px: int, py: int, is_bgra: bool = True) -> str:
+    if w <= 0 or h <= 0 or not data:
+        return "#000000"
+    cx = max(0, min(w - 1, int(px)))
+    cy = max(0, min(h - 1, int(py)))
+    off = cy * stride + cx * 4
+    if off + 2 >= len(data):
+        return "#000000"
+    if is_bgra:
+        b, g, r = data[off], data[off + 1], data[off + 2]
+    else:
+        r, g, b = data[off], data[off + 1], data[off + 2]
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
 def _run_bar_overlay() -> int:
-    mon = get_focused_monitor()
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    pid_file = rt / "awnix-capture-bar.pid"
+    try:
+        if pid_file.is_file():
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, 15)
+    except Exception:
+        pass
+    try:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    mon = get_focused_monitor()
     freeze_png = rt / "awnix-capture-freeze.png"
     if not capture_monitor_png(mon, freeze_png):
         _notify("Capture Failed", "Could not capture focused monitor via grim.")
         return 1
 
-    img_w, img_h, img_rgba = decode_png_rgba(freeze_png)
     scale = float(mon.get("scale") or 1.0)
     wins = get_monitor_windows(mon)
 
     Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
     import cairo
 
-    # Build Cairo ImageSurface from decoded RGBA -> ARGB32 (premultiplied)
-    argb = bytearray(len(img_rgba))
-    for i in range(0, len(img_rgba), 4):
-        r, g, b, a = img_rgba[i], img_rgba[i + 1], img_rgba[i + 2], img_rgba[i + 3]
-        argb[i] = b
-        argb[i + 1] = g
-        argb[i + 2] = r
-        argb[i + 3] = a
-    surf = cairo.ImageSurface.create_for_data(argb, cairo.FORMAT_ARGB32, img_w, img_h, img_w * 4)
+    # Fast C-level PNG load via pycairo (avoids 3-4s pure-Python pixel loop on 2560x1600)
+    is_bgra = True
+    try:
+        surf = cairo.ImageSurface.create_from_png(str(freeze_png))
+        img_w = int(surf.get_width())
+        img_h = int(surf.get_height())
+        surf_stride = int(surf.get_stride())
+        surf_data = surf.get_data()
+    except Exception:
+        img_w, img_h, img_rgba = decode_png_rgba(freeze_png)
+        argb = bytearray(len(img_rgba))
+        for i in range(0, len(img_rgba), 4):
+            argb[i] = img_rgba[i + 2]
+            argb[i + 1] = img_rgba[i + 1]
+            argb[i + 2] = img_rgba[i]
+            argb[i + 3] = img_rgba[i + 3]
+        surf = cairo.ImageSurface.create_for_data(argb, cairo.FORMAT_ARGB32, img_w, img_h, img_w * 4)
+        surf_stride = img_w * 4
+        surf_data = argb
 
     state: Dict[str, Any] = {
         "tool": "region",
@@ -898,7 +952,7 @@ def _run_bar_overlay() -> int:
         pill_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         pill_bar.add_css_class("cap-pillbar")
         pill_bar.set_halign(Gtk.Align.CENTER)
-        pill_bar.set_valign(Gtk.Align.TOP)
+        pill_bar.set_valign(Gtk.Align.START)
         pill_bar.set_margin_top(18)
         overlay.add_overlay(pill_bar)
 
@@ -1014,7 +1068,7 @@ def _run_bar_overlay() -> int:
             ly = hy + 76 if hy + 150 < h else hy - 76
             px_x = max(0, min(img_w - 1, int(hx / sx)))
             px_y = max(0, min(img_h - 1, int(hy / sy)))
-            hex_col = sample_rgba_hex(img_rgba, img_w, img_h, px_x, px_y)
+            hex_col = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
 
             ctx.save()
             ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
@@ -1059,7 +1113,7 @@ def _run_bar_overlay() -> int:
             if state["tool"] == "color":
                 px_x = int(round(x * scale))
                 px_y = int(round(y * scale))
-                hx = sample_rgba_hex(img_rgba, img_w, img_h, px_x, px_y)
+                hx = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
                 _wl_copy_text(hx)
                 _notify("Color Picked", hx)
                 win.close()
@@ -1110,8 +1164,22 @@ def _run_bar_overlay() -> int:
 
         win.present()
 
-    app.connect("activate", on_activate)
-    rc = int(app.run([]))
+    def _safe_activate(a: Any) -> None:
+        try:
+            on_activate(a)
+        except Exception as exc:
+            print(f"[awnix-capture] activate error: {exc}", file=sys.stderr, flush=True)
+            a.quit()
+
+    app.connect("activate", _safe_activate)
+    try:
+        rc = int(app.run([]))
+    finally:
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
     if state["post_action"] and state["post_action"][0] == "vision":
         return show_vision_popover(state["post_action"][1])
     return rc
