@@ -1,0 +1,2101 @@
+#!/usr/bin/env python3
+"""awnix-nexus-server — Native Cross-OS AitherNexus Desktop App (:8225).
+
+Local-first Tiered Memory (L1-L4), Fused Semantic Search, Knowledge Base & Collections,
+and Tenant-Scoped Company Brain.
+
+Zero external dependencies (Python 3 stdlib + SQLite FTS5) and zero POSIX-only imports,
+so it runs identically on awnix0 Linux and Windows.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import math
+import os
+import re
+import socketserver
+import sqlite3
+import ssl
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOST = os.environ.get("AITHER_NEXUS_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AITHER_NEXUS_PORT", "8225"))
+DATA_DIR = Path(
+    os.environ.get(
+        "AITHER_NEXUS_DATA_DIR",
+        str(Path.home() / ".local" / "share" / "aithernexus"),
+    )
+)
+DB_PATH = Path(os.environ.get("AITHER_NEXUS_DB", str(DATA_DIR / "nexus.db")))
+UPSTREAM_TIMEOUT = float(os.environ.get("AITHER_NEXUS_UPSTREAM_TIMEOUT", "0.75"))
+
+NEXUS_UPSTREAMS: List[str] = [
+    u.strip().rstrip("/")
+    for u in os.environ.get(
+        "AITHER_NEXUS_UPSTREAMS",
+        "http://127.0.0.1:8122,http://100.64.0.2:8122",
+    ).split(",")
+    if u.strip()
+]
+
+RETRIEVAL_UPSTREAMS: List[str] = [
+    u.strip().rstrip("/")
+    for u in os.environ.get(
+        "AITHER_RETRIEVAL_UPSTREAMS",
+        "https://127.0.0.1:8171,https://100.64.0.2:8171",
+    ).split(",")
+    if u.strip()
+]
+
+TIER_META: Dict[str, Dict[str, str]] = {
+    "L1": {"code": "L1", "name": "Working", "desc": "Active session scratchpad & immediate context"},
+    "L2": {"code": "L2", "name": "Episodic", "desc": "Chronological interactions, tasks & events"},
+    "L3": {"code": "L3", "name": "Semantic", "desc": "Distilled concepts, docs & structured facts"},
+    "L4": {"code": "L4", "name": "Archival", "desc": "Long-term immutable records & cold snapshots"},
+}
+
+TIER_ALIASES: Dict[str, str] = {
+    "l1": "L1",
+    "working": "L1",
+    "1": "L1",
+    "l2": "L2",
+    "episodic": "L2",
+    "2": "L2",
+    "l3": "L3",
+    "semantic": "L3",
+    "3": "L3",
+    "l4": "L4",
+    "archival": "L4",
+    "archive": "L4",
+    "4": "L4",
+}
+
+VALID_MODALITIES = {"vector", "fts", "graph", "memory", "local-fts5"}
+
+_DB_LOCK = threading.RLock()
+_SSL_UNVERIFIED = ssl._create_unverified_context()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def make_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def normalize_tier(raw: Optional[str], default: str = "L1") -> str:
+    if not raw:
+        return default
+    key = str(raw).strip().lower()
+    return TIER_ALIASES.get(key, default)
+
+
+def normalize_workspace(raw: Optional[str]) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return "tnt_aitherium"
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", val).strip("_")
+    return cleaned[:64] or "tnt_aitherium"
+
+
+def normalize_collection(raw: Optional[str]) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return "general"
+    cleaned = re.sub(r"[^a-zA-Z0-9._ -]+", "", val).strip()
+    return cleaned[:80] or "general"
+
+
+def _fts5_query(raw: str) -> str:
+    tokens = re.findall(r"[A-Za-z0-9_]+", str(raw or ""))
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"*' for t in tokens[:16])
+
+
+class NexusStore:
+    """Thread-safe local SQLite + FTS5 store for AitherNexus Desktop."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.fts5_enabled = True
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_db(self) -> None:
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS collections (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        workspace TEXT NOT NULL DEFAULT 'tnt_aitherium',
+                        description TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_ws_name
+                        ON collections(workspace, name);
+
+                    CREATE TABLE IF NOT EXISTS memories (
+                        id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        tier TEXT NOT NULL DEFAULT 'L1',
+                        collection TEXT NOT NULL DEFAULT 'general',
+                        workspace TEXT NOT NULL DEFAULT 'tnt_aitherium',
+                        kind TEXT NOT NULL DEFAULT 'memory',
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        metadata_json TEXT NOT NULL DEFAULT '{}',
+                        source TEXT NOT NULL DEFAULT 'local-sqlite',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_memories_tier ON memories(tier);
+                    CREATE INDEX IF NOT EXISTS idx_memories_ws ON memories(workspace);
+                    CREATE INDEX IF NOT EXISTS idx_memories_col ON memories(collection);
+
+                    CREATE TABLE IF NOT EXISTS brain_facts (
+                        id TEXT PRIMARY KEY,
+                        workspace TEXT NOT NULL DEFAULT 'tnt_aitherium',
+                        subject TEXT NOT NULL,
+                        predicate TEXT NOT NULL,
+                        object TEXT NOT NULL,
+                        confidence REAL NOT NULL DEFAULT 0.9,
+                        source_memory_id TEXT DEFAULT '',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_brain_ws ON brain_facts(workspace);
+                    """
+                )
+                try:
+                    conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                            memory_id UNINDEXED,
+                            title,
+                            content,
+                            tags,
+                            collection,
+                            workspace UNINDEXED,
+                            tier UNINDEXED,
+                            tokenize='porter unicode61'
+                        );
+                        """
+                    )
+                    self.fts5_enabled = True
+                except sqlite3.OperationalError:
+                    self.fts5_enabled = False
+
+                # Ensure default collection exists
+                now = now_iso()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO collections (id, name, workspace, description, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("col_general", "general", "tnt_aitherium", "Default AitherNexus knowledge collection", now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def ensure_collection(self, name: str, workspace: str, description: str = "") -> Dict[str, Any]:
+        col_name = normalize_collection(name)
+        ws = normalize_workspace(workspace)
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM collections WHERE workspace = ? AND name = ?",
+                    (ws, col_name),
+                ).fetchone()
+                if row:
+                    return dict(row)
+                cid = make_id("col")
+                now = now_iso()
+                conn.execute(
+                    """
+                    INSERT INTO collections (id, name, workspace, description, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cid, col_name, ws, str(description or "").strip(), now),
+                )
+                conn.commit()
+                return {
+                    "id": cid,
+                    "name": col_name,
+                    "workspace": ws,
+                    "description": str(description or "").strip(),
+                    "created_at": now,
+                }
+            finally:
+                conn.close()
+
+    def list_collections(self, workspace: Optional[str] = None) -> List[Dict[str, Any]]:
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                if workspace:
+                    ws = normalize_workspace(workspace)
+                    rows = conn.execute(
+                        """
+                        SELECT c.id, c.name, c.workspace, c.description, c.created_at,
+                               COUNT(m.id) AS item_count
+                        FROM collections c
+                        LEFT JOIN memories m
+                          ON m.collection = c.name AND m.workspace = c.workspace
+                        WHERE c.workspace = ?
+                        GROUP BY c.id
+                        ORDER BY item_count DESC, c.name ASC
+                        """,
+                        (ws,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT c.id, c.name, c.workspace, c.description, c.created_at,
+                               COUNT(m.id) AS item_count
+                        FROM collections c
+                        LEFT JOIN memories m
+                          ON m.collection = c.name AND m.workspace = c.workspace
+                        GROUP BY c.id
+                        ORDER BY item_count DESC, c.name ASC
+                        """
+                    ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def ingest_memory(
+        self,
+        *,
+        title: str,
+        content: str,
+        tier: str = "L1",
+        collection: str = "general",
+        workspace: str = "tnt_aitherium",
+        kind: str = "memory",
+        tags: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        source: str = "local-sqlite",
+        subject: str = "",
+        predicate: str = "",
+        obj: str = "",
+    ) -> Dict[str, Any]:
+        norm_tier = normalize_tier(tier, "L1")
+        norm_col = normalize_collection(collection)
+        norm_ws = normalize_workspace(workspace)
+        clean_title = str(title or "").strip() or (str(content or "").strip()[:64] or "Untitled Memory")
+        clean_content = str(content or "").strip()
+        clean_kind = str(kind or "memory").strip().lower()
+        if clean_kind not in {"memory", "document", "note", "fact"}:
+            clean_kind = "memory"
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:24]
+        clean_meta = metadata if isinstance(metadata, dict) else {}
+
+        mid = make_id("mem")
+        now = now_iso()
+
+        self.ensure_collection(norm_col, norm_ws)
+
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO memories (
+                        id, title, content, tier, collection, workspace, kind,
+                        tags_json, metadata_json, source, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mid,
+                        clean_title,
+                        clean_content,
+                        norm_tier,
+                        norm_col,
+                        norm_ws,
+                        clean_kind,
+                        json.dumps(clean_tags),
+                        json.dumps(clean_meta),
+                        source,
+                        now,
+                        now,
+                    ),
+                )
+                if self.fts5_enabled:
+                    conn.execute(
+                        """
+                        INSERT INTO memories_fts (
+                            memory_id, title, content, tags, collection, workspace, tier
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mid,
+                            clean_title,
+                            clean_content,
+                            " ".join(clean_tags),
+                            norm_col,
+                            norm_ws,
+                            norm_tier,
+                        ),
+                    )
+                fact_record = None
+                if subject and predicate and obj:
+                    fid = make_id("fact")
+                    conn.execute(
+                        """
+                        INSERT INTO brain_facts (
+                            id, workspace, subject, predicate, object, confidence, source_memory_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fid,
+                            norm_ws,
+                            str(subject).strip(),
+                            str(predicate).strip(),
+                            str(obj).strip(),
+                            float(clean_meta.get("confidence", 0.92)),
+                            mid,
+                            now,
+                        ),
+                    )
+                    fact_record = {
+                        "id": fid,
+                        "workspace": norm_ws,
+                        "subject": str(subject).strip(),
+                        "predicate": str(predicate).strip(),
+                        "object": str(obj).strip(),
+                        "confidence": float(clean_meta.get("confidence", 0.92)),
+                        "source_memory_id": mid,
+                        "created_at": now,
+                    }
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "id": mid,
+            "title": clean_title,
+            "content": clean_content,
+            "tier": norm_tier,
+            "tier_name": TIER_META[norm_tier]["name"],
+            "collection": norm_col,
+            "workspace": norm_ws,
+            "kind": clean_kind,
+            "tags": clean_tags,
+            "metadata": clean_meta,
+            "source": source,
+            "created_at": now,
+            "updated_at": now,
+            "fact": fact_record,
+        }
+
+    def add_brain_fact(
+        self,
+        *,
+        workspace: str,
+        subject: str,
+        predicate: str,
+        obj: str,
+        confidence: float = 0.9,
+        source_memory_id: str = "",
+    ) -> Dict[str, Any]:
+        ws = normalize_workspace(workspace)
+        fid = make_id("fact")
+        now = now_iso()
+        conf = max(0.0, min(1.0, float(confidence)))
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO brain_facts (
+                        id, workspace, subject, predicate, object, confidence, source_memory_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (fid, ws, subject.strip(), predicate.strip(), obj.strip(), conf, source_memory_id, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "id": fid,
+            "workspace": ws,
+            "subject": subject.strip(),
+            "predicate": predicate.strip(),
+            "object": obj.strip(),
+            "confidence": conf,
+            "source_memory_id": source_memory_id,
+            "created_at": now,
+        }
+
+    def tier_counts(self, workspace: Optional[str] = None) -> Dict[str, int]:
+        counts = {"L1": 0, "L2": 0, "L3": 0, "L4": 0}
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                if workspace:
+                    ws = normalize_workspace(workspace)
+                    rows = conn.execute(
+                        "SELECT tier, COUNT(*) AS cnt FROM memories WHERE workspace = ? GROUP BY tier",
+                        (ws,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT tier, COUNT(*) AS cnt FROM memories GROUP BY tier"
+                    ).fetchall()
+                for r in rows:
+                    t = normalize_tier(r["tier"], "L1")
+                    counts[t] = int(r["cnt"])
+            finally:
+                conn.close()
+        return counts
+
+    def list_memories(
+        self,
+        *,
+        tier: Optional[str] = None,
+        collection: Optional[str] = None,
+        workspace: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tier and str(tier).strip().lower() not in {"all", "*"}:
+            clauses.append("tier = ?")
+            params.append(normalize_tier(tier, "L1"))
+        if collection and str(collection).strip().lower() not in {"all", "*"}:
+            clauses.append("collection = ?")
+            params.append(normalize_collection(collection))
+        if workspace:
+            clauses.append("workspace = ?")
+            params.append(normalize_workspace(workspace))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit or 100)))
+        params.append(lim)
+
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM memories {where_sql} ORDER BY created_at DESC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+                return [self._row_to_memory(r) for r in rows]
+            finally:
+                conn.close()
+
+    def search_fts(
+        self,
+        query: str,
+        *,
+        tier: Optional[str] = None,
+        collection: Optional[str] = None,
+        workspace: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        q = str(query or "").strip()
+        if not q:
+            return []
+        lim = max(1, min(100, int(limit or 20)))
+
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                results: List[Dict[str, Any]] = []
+                fts_q = _fts5_query(q)
+                if self.fts5_enabled and fts_q:
+                    clauses = ["memories_fts MATCH ?"]
+                    params: List[Any] = [fts_q]
+                    if tier and str(tier).strip().lower() not in {"all", "*"}:
+                        clauses.append("m.tier = ?")
+                        params.append(normalize_tier(tier, "L1"))
+                    if collection and str(collection).strip().lower() not in {"all", "*"}:
+                        clauses.append("m.collection = ?")
+                        params.append(normalize_collection(collection))
+                    if workspace:
+                        clauses.append("m.workspace = ?")
+                        params.append(normalize_workspace(workspace))
+                    params.append(lim)
+                    try:
+                        rows = conn.execute(
+                            f"""
+                            SELECT m.*, bm25(memories_fts) AS rank_score
+                            FROM memories_fts
+                            JOIN memories m ON m.id = memories_fts.memory_id
+                            WHERE {' AND '.join(clauses)}
+                            ORDER BY rank_score ASC
+                            LIMIT ?
+                            """,
+                            tuple(params),
+                        ).fetchall()
+                        for r in rows:
+                            mem = self._row_to_memory(r)
+                            # bm25() in SQLite FTS5 is lower/more-negative for better matches.
+                            raw_rank = float(r["rank_score"]) if r["rank_score"] is not None else 0.0
+                            score = round(1.0 / (1.0 + math.exp(raw_rank * 0.35)), 4)
+                            results.append(
+                                {
+                                    "id": mem["id"],
+                                    "title": mem["title"],
+                                    "content": mem["content"],
+                                    "snippet": mem["content"][:260],
+                                    "score": score,
+                                    "tier": mem["tier"],
+                                    "collection": mem["collection"],
+                                    "workspace": mem["workspace"],
+                                    "tags": mem["tags"],
+                                    "modality": "local-fts5",
+                                    "source": "local-sqlite",
+                                    "created_at": mem["created_at"],
+                                }
+                            )
+                    except sqlite3.OperationalError:
+                        results = []
+
+                if not results:
+                    # Fallback LIKE search if FTS query syntax had no match
+                    like = f"%{q}%"
+                    clauses = ["(title LIKE ? OR content LIKE ? OR tags_json LIKE ?)"]
+                    params = [like, like, like]
+                    if tier and str(tier).strip().lower() not in {"all", "*"}:
+                        clauses.append("tier = ?")
+                        params.append(normalize_tier(tier, "L1"))
+                    if collection and str(collection).strip().lower() not in {"all", "*"}:
+                        clauses.append("collection = ?")
+                        params.append(normalize_collection(collection))
+                    if workspace:
+                        clauses.append("workspace = ?")
+                        params.append(normalize_workspace(workspace))
+                    params.append(lim)
+                    rows = conn.execute(
+                        f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                        tuple(params),
+                    ).fetchall()
+                    for idx, r in enumerate(rows):
+                        mem = self._row_to_memory(r)
+                        results.append(
+                            {
+                                "id": mem["id"],
+                                "title": mem["title"],
+                                "content": mem["content"],
+                                "snippet": mem["content"][:260],
+                                "score": round(max(0.45, 0.85 - idx * 0.04), 4),
+                                "tier": mem["tier"],
+                                "collection": mem["collection"],
+                                "workspace": mem["workspace"],
+                                "tags": mem["tags"],
+                                "modality": "local-fts5",
+                                "source": "local-sqlite",
+                                "created_at": mem["created_at"],
+                            }
+                        )
+                return results
+            finally:
+                conn.close()
+
+    def get_brain(self, workspace: str) -> Dict[str, Any]:
+        ws = normalize_workspace(workspace)
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                fact_rows = conn.execute(
+                    "SELECT * FROM brain_facts WHERE workspace = ? ORDER BY created_at DESC LIMIT 200",
+                    (ws,),
+                ).fetchall()
+                mem_rows = conn.execute(
+                    "SELECT * FROM memories WHERE workspace = ? ORDER BY created_at DESC LIMIT 100",
+                    (ws,),
+                ).fetchall()
+                ws_rows = conn.execute(
+                    """
+                    SELECT workspace FROM collections
+                    UNION
+                    SELECT workspace FROM memories
+                    UNION
+                    SELECT workspace FROM brain_facts
+                    ORDER BY workspace ASC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+
+        tenants = [r["workspace"] for r in ws_rows if r["workspace"]]
+        if ws not in tenants:
+            tenants.append(ws)
+        if "tnt_aitherium" not in tenants:
+            tenants.insert(0, "tnt_aitherium")
+
+        facts = [dict(r) for r in fact_rows]
+        nodes_map: Dict[str, Dict[str, Any]] = {}
+        edges: List[Dict[str, Any]] = []
+
+        for f in facts:
+            subj = f["subject"]
+            obj = f["object"]
+            if subj not in nodes_map:
+                nodes_map[subj] = {"id": subj, "label": subj, "kind": "entity", "weight": 0}
+            if obj not in nodes_map:
+                nodes_map[obj] = {"id": obj, "label": obj, "kind": "entity", "weight": 0}
+            nodes_map[subj]["weight"] += 1
+            nodes_map[obj]["weight"] += 1
+            edges.append(
+                {
+                    "id": f["id"],
+                    "source": subj,
+                    "target": obj,
+                    "relation": f["predicate"],
+                    "confidence": f["confidence"],
+                }
+            )
+
+        # Also derive concept links from tagged semantic memories in this tenant
+        for r in mem_rows:
+            mem = self._row_to_memory(r)
+            col_node = f"col:{mem['collection']}"
+            if col_node not in nodes_map:
+                nodes_map[col_node] = {
+                    "id": col_node,
+                    "label": mem["collection"],
+                    "kind": "collection",
+                    "weight": 0,
+                }
+            nodes_map[col_node]["weight"] += 1
+            for tag in mem["tags"][:4]:
+                tag_node = f"tag:{tag}"
+                if tag_node not in nodes_map:
+                    nodes_map[tag_node] = {"id": tag_node, "label": f"#{tag}", "kind": "concept", "weight": 0}
+                nodes_map[tag_node]["weight"] += 1
+                edges.append(
+                    {
+                        "id": f"{mem['id']}_{tag}",
+                        "source": col_node,
+                        "target": tag_node,
+                        "relation": "tagged",
+                        "confidence": 0.75,
+                    }
+                )
+
+        return {
+            "workspace": ws,
+            "tenant": ws,
+            "tenants": sorted(set(tenants)),
+            "facts": facts,
+            "nodes": list(nodes_map.values()),
+            "edges": edges,
+            "memory_count": len(mem_rows),
+            "fact_count": len(facts),
+        }
+
+    @staticmethod
+    def _row_to_memory(row: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            tags = json.loads(row["tags_json"] or "[]")
+        except Exception:
+            tags = []
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except Exception:
+            metadata = {}
+        tier = normalize_tier(row["tier"], "L1")
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "content": row["content"],
+            "tier": tier,
+            "tier_name": TIER_META[tier]["name"],
+            "collection": row["collection"],
+            "workspace": row["workspace"],
+            "kind": row["kind"],
+            "tags": tags if isinstance(tags, list) else [],
+            "metadata": metadata if isinstance(metadata, dict) else {},
+            "source": row["source"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+
+# ── Upstream Proxy Helpers (Fail-Soft to Local SQLite FTS5) ──────────────────
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Optional[float] = None,
+) -> Tuple[bool, Any]:
+    req_headers = {"Accept": "application/json", "User-Agent": "AitherNexus-Desktop/1.0"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    ctx = _SSL_UNVERIFIED if url.lower().startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or UPSTREAM_TIMEOUT, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return True, {}
+            return True, json.loads(raw)
+    except Exception:
+        return False, None
+
+
+def _probe_upstreams(
+    bases: List[str],
+    paths: List[str],
+    *,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[str], Any]:
+    for base in bases:
+        for path in paths:
+            url = f"{base.rstrip('/')}{path}"
+            ok, body = _http_json(url, method=method, payload=payload, headers=headers)
+            if ok and body is not None:
+                return base, body
+    return None, None
+
+
+def _normalize_upstream_hits(raw: Any, *, default_source: str, default_modality: str) -> List[Dict[str, Any]]:
+    items: List[Any] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        for key in ("results", "hits", "items", "memories", "documents", "matches"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                items = val
+                break
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        mod = str(item.get("modality") or item.get("mode") or default_modality).strip().lower()
+        if mod not in VALID_MODALITIES:
+            mod = default_modality
+        score_raw = item.get("score", item.get("similarity", item.get("relevance", max(0.5, 0.92 - idx * 0.03))))
+        try:
+            score = round(float(score_raw), 4)
+        except Exception:
+            score = 0.75
+        content = str(item.get("content") or item.get("text") or item.get("snippet") or "").strip()
+        title = str(item.get("title") or item.get("name") or content[:64] or "Untitled").strip()
+        out.append(
+            {
+                "id": str(item.get("id") or make_id("hit")),
+                "title": title,
+                "content": content,
+                "snippet": str(item.get("snippet") or content[:260]),
+                "score": score,
+                "tier": normalize_tier(item.get("tier"), "L3"),
+                "collection": normalize_collection(item.get("collection") or "nexus"),
+                "workspace": normalize_workspace(item.get("workspace") or item.get("tenant") or "tnt_aitherium"),
+                "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
+                "modality": mod,
+                "source": default_source,
+                "created_at": str(item.get("created_at") or now_iso()),
+            }
+        )
+    return out
+
+
+# ── Aitherium Obsidian UI HTML ───────────────────────────────────────────────
+
+OBSIDIAN_UI_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AitherNexus — Tiered Memory, Semantic Search & Company Brain</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg-canvas: #07080B;
+    --bg-surface: #0C0E13;
+    --bg-elevated: #11151D;
+    --bg-hover: #161B26;
+    --hairline: #1E2430;
+    --hairline-strong: #2B3344;
+    --text-primary: #EDF1F7;
+    --text-secondary: #9AA5B8;
+    --text-muted: #687387;
+    --accent: #5EEAD4;
+    --accent-dim: rgba(94, 234, 212, 0.12);
+    --blue: #60A5FA;
+    --violet: #A78BFA;
+    --amber: #FBBF24;
+    --rose: #FB7185;
+    --emerald: #34D399;
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  .shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 20px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--hairline);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border: 1px solid var(--accent);
+    background: var(--accent-dim);
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 12px;
+    color: var(--accent);
+  }
+  .brand-title {
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 3px;
+  }
+  .tab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .tab-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .tab-btn.active {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+    border-color: var(--hairline-strong);
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .source-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--bg-canvas);
+    color: var(--accent);
+  }
+  .ws-select {
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .main {
+    max-width: 1320px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 20px;
+    flex: 1;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 960px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2 { grid-template-columns: 1fr; }
+    .topbar { flex-wrap: wrap; }
+  }
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card-title {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+    margin: 0 0 10px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .tier-card {
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .tier-card:hover {
+    border-color: var(--hairline-strong);
+    background: var(--bg-elevated);
+  }
+  .tier-card.selected {
+    border-color: var(--accent);
+  }
+  .tier-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  .tier-code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .tier-count {
+    font-family: var(--font-mono);
+    font-size: 24px;
+    font-weight: 600;
+    margin: 6px 0 4px 0;
+  }
+  .tier-desc {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: var(--bg-canvas);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .pill.active, .pill:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-dim);
+  }
+  .stream {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 540px;
+    overflow-y: auto;
+  }
+  .mem-item {
+    background: var(--bg-canvas);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 11px 13px;
+  }
+  .mem-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .mem-title {
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .mem-content {
+    color: var(--text-secondary);
+    font-size: 12px;
+    white-space: pre-wrap;
+    margin-bottom: 8px;
+  }
+  .mem-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    border: 1px solid var(--hairline-strong);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+  .badge-vector { color: var(--violet); border-color: rgba(167,139,250,0.4); }
+  .badge-fts { color: var(--blue); border-color: rgba(96,165,250,0.4); }
+  .badge-graph { color: var(--amber); border-color: rgba(251,191,36,0.4); }
+  .badge-memory { color: var(--emerald); border-color: rgba(52,211,153,0.4); }
+  .badge-local-fts5 { color: var(--accent); border-color: rgba(94,234,212,0.4); }
+  .badge-score { color: var(--text-primary); border-color: var(--hairline-strong); }
+  label {
+    display: block;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    margin: 8px 0 4px 0;
+  }
+  input[type="text"], textarea, select {
+    width: 100%;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+  }
+  textarea {
+    min-height: 86px;
+    resize: vertical;
+  }
+  input:focus, textarea:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: var(--accent-dim);
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-top: 10px;
+  }
+  .btn:hover {
+    background: rgba(94, 234, 212, 0.22);
+  }
+  .search-bar {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .search-bar input { flex: 1; }
+  .search-bar .btn { margin-top: 0; }
+  .empty {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 20px;
+    text-align: center;
+    border: 1px dashed var(--hairline);
+    border-radius: 8px;
+  }
+  .graph-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 8px;
+  }
+  .fact-card {
+    background: var(--bg-canvas);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+  .fact-pred { color: var(--amber); }
+  .status-line {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">NX</div>
+      <div>
+        <div class="brand-title">AitherNexus</div>
+        <div class="brand-sub">Tiered Memory · Semantic Search · Company Brain (:8225)</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="memory" role="tab">Tiered Memory (L1–L4)</button>
+      <button class="tab-btn" data-tab="search" role="tab">Semantic Search</button>
+      <button class="tab-btn" data-tab="collections" role="tab">Knowledge Base &amp; Collections</button>
+      <button class="tab-btn" data-tab="brain" role="tab">Company Brain</button>
+    </nav>
+
+    <div class="topbar-right">
+      <select id="workspaceSelect" class="ws-select" title="X-Aither-Workspace Tenant">
+        <option value="tnt_aitherium">tnt_aitherium</option>
+      </select>
+      <span id="globalSource" class="source-pill">source: local-sqlite</span>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- TAB 1: Tiered Memory (L1-L4) -->
+    <section id="tab-memory" class="panel active">
+      <div class="grid-4" id="tierCards">
+        <div class="card tier-card" data-tier="L1">
+          <div class="tier-head"><span class="tier-code">L1 · WORKING</span></div>
+          <div class="tier-count" id="cnt-L1">0</div>
+          <div class="tier-desc">Active session scratchpad &amp; immediate context</div>
+        </div>
+        <div class="card tier-card" data-tier="L2">
+          <div class="tier-head"><span class="tier-code">L2 · EPISODIC</span></div>
+          <div class="tier-count" id="cnt-L2">0</div>
+          <div class="tier-desc">Chronological interactions, tasks &amp; events</div>
+        </div>
+        <div class="card tier-card" data-tier="L3">
+          <div class="tier-head"><span class="tier-code">L3 · SEMANTIC</span></div>
+          <div class="tier-count" id="cnt-L3">0</div>
+          <div class="tier-desc">Distilled concepts, docs &amp; structured facts</div>
+        </div>
+        <div class="card tier-card" data-tier="L4">
+          <div class="tier-head"><span class="tier-code">L4 · ARCHIVAL</span></div>
+          <div class="tier-count" id="cnt-L4">0</div>
+          <div class="tier-desc">Long-term immutable records &amp; cold snapshots</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>Live Memory Stream</span>
+            <span id="memorySource" class="badge">local-sqlite</span>
+          </div>
+          <div class="pills" id="tierPills">
+            <button class="pill active" data-tier="all">All Tiers</button>
+            <button class="pill" data-tier="L1">L1 Working</button>
+            <button class="pill" data-tier="L2">L2 Episodic</button>
+            <button class="pill" data-tier="L3">L3 Semantic</button>
+            <button class="pill" data-tier="L4">L4 Archival</button>
+          </div>
+          <div id="memoryStream" class="stream">
+            <div class="empty">No memories stored yet. Ingest one on the right.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Add Memory / Ingest</span></div>
+          <form id="ingestForm">
+            <label for="memTitle">Title</label>
+            <input id="memTitle" type="text" placeholder="e.g. AitherOS Sovereign Deployment Notes" required />
+            <label for="memTier">Memory Tier</label>
+            <select id="memTier">
+              <option value="L1">L1 — Working</option>
+              <option value="L2">L2 — Episodic</option>
+              <option value="L3" selected>L3 — Semantic</option>
+              <option value="L4">L4 — Archival</option>
+            </select>
+            <label for="memCollection">Collection</label>
+            <input id="memCollection" type="text" value="general" placeholder="general" />
+            <label for="memTags">Tags (comma-separated)</label>
+            <input id="memTags" type="text" placeholder="architecture, memory, fts5" />
+            <label for="memContent">Content</label>
+            <textarea id="memContent" placeholder="Write memory or knowledge snippet..." required></textarea>
+            <button class="btn" type="submit">Ingest into AitherNexus</button>
+            <div id="ingestStatus" class="status-line"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Semantic Search -->
+    <section id="tab-search" class="panel">
+      <div class="card">
+        <div class="card-title">
+          <span>Fused Semantic Search (AitherNexus :8122 · AitherRetrieval :8171 · Local SQLite FTS5)</span>
+          <span id="searchSource" class="badge">local-sqlite</span>
+        </div>
+        <form id="searchForm" class="search-bar">
+          <input id="searchInput" type="text" placeholder="Query across vector, fts, graph, memory, and local-fts5..." required />
+          <button class="btn" type="submit">Search</button>
+        </form>
+        <div class="pills" style="margin-bottom: 10px;">
+          <span class="badge badge-vector">vector</span>
+          <span class="badge badge-fts">fts</span>
+          <span class="badge badge-graph">graph</span>
+          <span class="badge badge-memory">memory</span>
+          <span class="badge badge-local-fts5">local-fts5</span>
+        </div>
+        <div id="searchResults" class="stream">
+          <div class="empty">Enter a query to run fused search across live Nexus, Retrieval, and local FTS5.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Knowledge Base & Collections -->
+    <section id="tab-collections" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>Collections</span>
+            <span id="collectionsSource" class="badge">local-sqlite</span>
+          </div>
+          <div id="collectionsList" class="stream">
+            <div class="empty">Loading collections...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Create Collection &amp; Ingest Document</span></div>
+          <form id="collectionForm">
+            <label for="colName">Collection Name</label>
+            <input id="colName" type="text" placeholder="e.g. runbooks" required />
+            <label for="colDesc">Description</label>
+            <input id="colDesc" type="text" placeholder="Operational guides and sovereign playbooks" />
+            <button class="btn" type="submit">Create Collection</button>
+            <div id="colStatus" class="status-line"></div>
+          </form>
+          <hr style="border: 0; border-top: 1px solid var(--hairline); margin: 16px 0;" />
+          <form id="docIngestForm">
+            <label for="docCol">Target Collection</label>
+            <input id="docCol" type="text" value="general" required />
+            <label for="docTitle">Document / Note Title</label>
+            <input id="docTitle" type="text" placeholder="Incident Postmortem #12" required />
+            <label for="docBody">Document Content</label>
+            <textarea id="docBody" placeholder="Paste markdown or notes..." required></textarea>
+            <button class="btn" type="submit">Ingest Document (L3 Semantic)</button>
+            <div id="docStatus" class="status-line"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Company Brain -->
+    <section id="tab-brain" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>Tenant-Scoped Knowledge Graph &amp; Facts</span>
+            <span id="brainSource" class="badge">local-sqlite</span>
+          </div>
+          <div id="brainStats" class="status-line" style="margin-top:0; margin-bottom:10px;"></div>
+          <div id="brainFacts" class="graph-list">
+            <div class="empty">No structured facts yet for this tenant.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Add Company Brain Fact</span></div>
+          <form id="factForm">
+            <label for="factTenant">Tenant / Workspace (X-Aither-Workspace)</label>
+            <input id="factTenant" type="text" value="tnt_aitherium" required />
+            <label for="factSubj">Subject</label>
+            <input id="factSubj" type="text" placeholder="e.g. AitherNexus" required />
+            <label for="factPred">Predicate / Relation</label>
+            <input id="factPred" type="text" placeholder="e.g. runs_on_port" required />
+            <label for="factObj">Object</label>
+            <input id="factObj" type="text" placeholder="e.g. 8225" required />
+            <button class="btn" type="submit">Commit Fact to Company Brain</button>
+            <div id="factStatus" class="status-line"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const state = {
+  workspace: 'tnt_aitherium',
+  activeTier: 'all',
+};
+
+function apiHeaders() {
+  return {
+    'Content-Type': 'application/json',
+    'X-Aither-Workspace': state.workspace,
+  };
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function setGlobalSource(src) {
+  document.getElementById('globalSource').textContent = 'source: ' + (src || 'local-sqlite');
+}
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'collections') loadCollections();
+    if (btn.dataset.tab === 'brain') loadBrain();
+  });
+});
+
+document.getElementById('workspaceSelect').addEventListener('change', e => {
+  state.workspace = e.target.value;
+  document.getElementById('factTenant').value = state.workspace;
+  refreshAll();
+});
+
+function selectTier(tier) {
+  state.activeTier = tier;
+  document.querySelectorAll('#tierPills .pill').forEach(p => {
+    p.classList.toggle('active', p.dataset.tier === tier);
+  });
+  document.querySelectorAll('.tier-card').forEach(c => {
+    c.classList.toggle('selected', c.dataset.tier === tier);
+  });
+  loadMemories();
+}
+
+document.querySelectorAll('#tierPills .pill').forEach(p => {
+  p.addEventListener('click', () => selectTier(p.dataset.tier));
+});
+document.querySelectorAll('.tier-card').forEach(c => {
+  c.addEventListener('click', () => selectTier(c.dataset.tier));
+});
+
+async function loadTiers() {
+  const res = await fetch('/api/nexus/tiers', { headers: apiHeaders() });
+  const data = await res.json();
+  const counts = data.counts || {};
+  ['L1', 'L2', 'L3', 'L4'].forEach(t => {
+    const el = document.getElementById('cnt-' + t);
+    if (el) el.textContent = counts[t] ?? 0;
+  });
+  setGlobalSource(data.source);
+}
+
+async function loadMemories() {
+  const q = state.activeTier && state.activeTier !== 'all' ? '?tier=' + encodeURIComponent(state.activeTier) : '';
+  const res = await fetch('/api/nexus/memories' + q, { headers: apiHeaders() });
+  const data = await res.json();
+  document.getElementById('memorySource').textContent = data.source || 'local-sqlite';
+  const list = data.memories || [];
+  const root = document.getElementById('memoryStream');
+  if (!list.length) {
+    root.innerHTML = '<div class="empty">No memories in this tier yet.</div>';
+    return;
+  }
+  root.innerHTML = list.map(m => `
+    <div class="mem-item">
+      <div class="mem-head">
+        <span class="mem-title">${esc(m.title)}</span>
+        <span class="badge badge-memory">${esc(m.tier)} · ${esc(m.tier_name || '')}</span>
+      </div>
+      <div class="mem-content">${esc(m.content)}</div>
+      <div class="mem-meta">
+        <span>col:${esc(m.collection)}</span>
+        <span>ws:${esc(m.workspace)}</span>
+        <span>src:${esc(m.source)}</span>
+        ${(m.tags || []).map(t => `<span class="badge">#${esc(t)}</span>`).join('')}
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadCollections() {
+  const res = await fetch('/api/nexus/collections', { headers: apiHeaders() });
+  const data = await res.json();
+  document.getElementById('collectionsSource').textContent = data.source || 'local-sqlite';
+  const cols = data.collections || [];
+  const root = document.getElementById('collectionsList');
+  if (!cols.length) {
+    root.innerHTML = '<div class="empty">No collections found.</div>';
+    return;
+  }
+  root.innerHTML = cols.map(c => `
+    <div class="mem-item">
+      <div class="mem-head">
+        <span class="mem-title">${esc(c.name)}</span>
+        <span class="badge">${esc(c.item_count ?? 0)} items</span>
+      </div>
+      <div class="mem-content">${esc(c.description || 'Knowledge collection')}</div>
+      <div class="mem-meta"><span>ws:${esc(c.workspace)}</span><span>id:${esc(c.id)}</span></div>
+    </div>
+  `).join('');
+}
+
+async function loadBrain() {
+  const res = await fetch('/api/nexus/brain?workspace=' + encodeURIComponent(state.workspace), { headers: apiHeaders() });
+  const data = await res.json();
+  document.getElementById('brainSource').textContent = data.source || 'local-sqlite';
+  const sel = document.getElementById('workspaceSelect');
+  const tenants = data.tenants || [state.workspace];
+  sel.innerHTML = tenants.map(t => `<option value="${esc(t)}" ${t === state.workspace ? 'selected' : ''}>${esc(t)}</option>`).join('');
+  document.getElementById('brainStats').textContent =
+    `tenant=${data.workspace} · nodes=${(data.nodes || []).length} · edges=${(data.edges || []).length} · facts=${(data.facts || []).length}`;
+  const facts = data.facts || [];
+  const root = document.getElementById('brainFacts');
+  if (!facts.length) {
+    root.innerHTML = '<div class="empty">No structured facts yet for ' + esc(data.workspace) + '.</div>';
+    return;
+  }
+  root.innerHTML = facts.map(f => `
+    <div class="fact-card">
+      <div><strong>${esc(f.subject)}</strong> <span class="fact-pred">→ ${esc(f.predicate)} →</span> <strong>${esc(f.object)}</strong></div>
+      <div class="status-line">conf=${esc(f.confidence)} · ws=${esc(f.workspace)}</div>
+    </div>
+  `).join('');
+}
+
+document.getElementById('ingestForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const payload = {
+    title: document.getElementById('memTitle').value.trim(),
+    tier: document.getElementById('memTier').value,
+    collection: document.getElementById('memCollection').value.trim() || 'general',
+    tags: document.getElementById('memTags').value.split(',').map(s => s.trim()).filter(Boolean),
+    content: document.getElementById('memContent').value.trim(),
+    workspace: state.workspace,
+  };
+  const res = await fetch('/api/nexus/ingest', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  document.getElementById('ingestStatus').textContent = data.ok
+    ? `Saved ${data.memory.id} (${data.source})`
+    : `Error: ${data.error || 'failed'}`;
+  if (data.ok) {
+    document.getElementById('memTitle').value = '';
+    document.getElementById('memContent').value = '';
+    document.getElementById('memTags').value = '';
+    refreshAll();
+  }
+});
+
+document.getElementById('searchForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const query = document.getElementById('searchInput').value.trim();
+  if (!query) return;
+  const res = await fetch('/api/nexus/search', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({ query, workspace: state.workspace, limit: 25 }),
+  });
+  const data = await res.json();
+  document.getElementById('searchSource').textContent = data.source || 'local-sqlite';
+  const hits = data.results || [];
+  const root = document.getElementById('searchResults');
+  if (!hits.length) {
+    root.innerHTML = '<div class="empty">No results matched "' + esc(query) + '".</div>';
+    return;
+  }
+  root.innerHTML = hits.map(h => `
+    <div class="mem-item">
+      <div class="mem-head">
+        <span class="mem-title">${esc(h.title)}</span>
+        <div style="display:flex;gap:6px;">
+          <span class="badge badge-${esc(h.modality)}">${esc(h.modality)}</span>
+          <span class="badge badge-score">score ${Number(h.score || 0).toFixed(3)}</span>
+        </div>
+      </div>
+      <div class="mem-content">${esc(h.snippet || h.content)}</div>
+      <div class="mem-meta">
+        <span>src:${esc(h.source)}</span>
+        <span>tier:${esc(h.tier)}</span>
+        <span>col:${esc(h.collection)}</span>
+      </div>
+    </div>
+  `).join('');
+});
+
+document.getElementById('collectionForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const res = await fetch('/api/nexus/collections', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({
+      name: document.getElementById('colName').value.trim(),
+      description: document.getElementById('colDesc').value.trim(),
+      workspace: state.workspace,
+    }),
+  });
+  const data = await res.json();
+  document.getElementById('colStatus').textContent = data.ok ? `Collection "${data.collection.name}" ready` : (data.error || 'failed');
+  if (data.ok) {
+    document.getElementById('colName').value = '';
+    document.getElementById('colDesc').value = '';
+    loadCollections();
+  }
+});
+
+document.getElementById('docIngestForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const res = await fetch('/api/nexus/ingest', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({
+      title: document.getElementById('docTitle').value.trim(),
+      content: document.getElementById('docBody').value.trim(),
+      collection: document.getElementById('docCol').value.trim() || 'general',
+      tier: 'L3',
+      kind: 'document',
+      workspace: state.workspace,
+    }),
+  });
+  const data = await res.json();
+  document.getElementById('docStatus').textContent = data.ok ? `Ingested ${data.memory.id}` : (data.error || 'failed');
+  if (data.ok) {
+    document.getElementById('docTitle').value = '';
+    document.getElementById('docBody').value = '';
+    refreshAll();
+  }
+});
+
+document.getElementById('factForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const ws = document.getElementById('factTenant').value.trim() || state.workspace;
+  state.workspace = ws;
+  const res = await fetch('/api/nexus/brain', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({
+      workspace: ws,
+      subject: document.getElementById('factSubj').value.trim(),
+      predicate: document.getElementById('factPred').value.trim(),
+      object: document.getElementById('factObj').value.trim(),
+    }),
+  });
+  const data = await res.json();
+  document.getElementById('factStatus').textContent = data.ok ? `Fact ${data.fact.id} added` : (data.error || 'failed');
+  if (data.ok) {
+    document.getElementById('factSubj').value = '';
+    document.getElementById('factPred').value = '';
+    document.getElementById('factObj').value = '';
+    loadBrain();
+  }
+});
+
+function refreshAll() {
+  loadTiers();
+  loadMemories();
+  loadCollections();
+  loadBrain();
+}
+
+refreshAll();
+</script>
+</body>
+</html>
+"""
+
+
+# ── HTTP Server & Request Handler ────────────────────────────────────────────
+
+class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+        *,
+        store: NexusStore,
+        nexus_upstreams: Optional[List[str]] = None,
+        retrieval_upstreams: Optional[List[str]] = None,
+    ) -> None:
+        self.store = store
+        self.nexus_upstreams = list(NEXUS_UPSTREAMS if nexus_upstreams is None else nexus_upstreams)
+        self.retrieval_upstreams = list(RETRIEVAL_UPSTREAMS if retrieval_upstreams is None else retrieval_upstreams)
+        super().__init__(server_address, handler_cls)
+
+
+class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
+    server: ReusableThreadingHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, body: str, status: int = 200) -> None:
+        raw = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        if not raw.strip():
+            return {}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _workspace_from_request(self, query: Dict[str, List[str]], body: Optional[Dict[str, Any]] = None) -> str:
+        header_ws = self.headers.get("X-Aither-Workspace")
+        if header_ws:
+            return normalize_workspace(header_ws)
+        for key in ("workspace", "tenant"):
+            if key in query and query[key]:
+                return normalize_workspace(query[key][0])
+            if body and body.get(key):
+                return normalize_workspace(body.get(key))
+        return "tnt_aitherium"
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/health":
+            self._send_json(
+                {
+                    "ok": True,
+                    "service": "AitherNexus-Local",
+                    "port": self.server.server_address[1],
+                    "db": str(self.server.store.db_path),
+                    "fts5": self.server.store.fts5_enabled,
+                }
+            )
+            return
+
+        if path in {"/", "/nexus"}:
+            self._send_html(OBSIDIAN_UI_HTML)
+            return
+
+        if path == "/api/nexus/tiers":
+            ws_filter = self.headers.get("X-Aither-Workspace") or (qs.get("workspace") or [None])[0]
+            headers = {"X-Aither-Workspace": normalize_workspace(ws_filter)} if ws_filter else None
+            base, upstream = _probe_upstreams(
+                self.server.nexus_upstreams,
+                ["/api/nexus/tiers", "/v1/memory/tiers", "/tiers"],
+                headers=headers,
+            )
+            if base and isinstance(upstream, dict) and isinstance(upstream.get("counts"), dict):
+                counts = {t: int(upstream["counts"].get(t, 0)) for t in ("L1", "L2", "L3", "L4")}
+                source = "live-nexus"
+            else:
+                counts = self.server.store.tier_counts(workspace=ws_filter)
+                source = "local-sqlite"
+            tiers_list = [
+                {
+                    "code": code,
+                    "name": TIER_META[code]["name"],
+                    "description": TIER_META[code]["desc"],
+                    "count": counts[code],
+                }
+                for code in ("L1", "L2", "L3", "L4")
+            ]
+            self._send_json(
+                {
+                    "ok": True,
+                    "source": source,
+                    "counts": counts,
+                    "total": sum(counts.values()),
+                    "tiers": tiers_list,
+                }
+            )
+            return
+
+        if path == "/api/nexus/memories":
+            tier = (qs.get("tier") or [None])[0]
+            collection = (qs.get("collection") or [None])[0]
+            ws_filter = self.headers.get("X-Aither-Workspace") or (qs.get("workspace") or [None])[0]
+            limit = int((qs.get("limit") or ["100"])[0])
+            query_suffix = f"?{parsed.query}" if parsed.query else ""
+            headers = {"X-Aither-Workspace": normalize_workspace(ws_filter)} if ws_filter else None
+            base, upstream = _probe_upstreams(
+                self.server.nexus_upstreams,
+                [f"/api/nexus/memories{query_suffix}", f"/v1/memories{query_suffix}"],
+                headers=headers,
+            )
+            if base and isinstance(upstream, dict) and isinstance(upstream.get("memories"), list):
+                self._send_json(
+                    {
+                        "ok": True,
+                        "source": "live-nexus",
+                        "tier": tier or "all",
+                        "memories": upstream["memories"],
+                        "count": len(upstream["memories"]),
+                    }
+                )
+                return
+            memories = self.server.store.list_memories(
+                tier=tier,
+                collection=collection,
+                workspace=ws_filter,
+                limit=limit,
+            )
+            self._send_json(
+                {
+                    "ok": True,
+                    "source": "local-sqlite",
+                    "tier": tier or "all",
+                    "memories": memories,
+                    "count": len(memories),
+                }
+            )
+            return
+
+        if path == "/api/nexus/collections":
+            ws_filter = self.headers.get("X-Aither-Workspace") or (qs.get("workspace") or [None])[0]
+            headers = {"X-Aither-Workspace": normalize_workspace(ws_filter)} if ws_filter else None
+            base, upstream = _probe_upstreams(
+                self.server.nexus_upstreams,
+                ["/api/nexus/collections", "/v1/collections", "/collections"],
+                headers=headers,
+            )
+            if base and isinstance(upstream, dict) and isinstance(upstream.get("collections"), list):
+                self._send_json(
+                    {
+                        "ok": True,
+                        "source": "live-nexus",
+                        "collections": upstream["collections"],
+                        "count": len(upstream["collections"]),
+                    }
+                )
+                return
+            cols = self.server.store.list_collections(workspace=ws_filter)
+            self._send_json(
+                {
+                    "ok": True,
+                    "source": "local-sqlite",
+                    "collections": cols,
+                    "count": len(cols),
+                }
+            )
+            return
+
+        if path == "/api/nexus/brain":
+            ws = self._workspace_from_request(qs)
+            headers = {"X-Aither-Workspace": ws}
+            base, upstream = _probe_upstreams(
+                self.server.nexus_upstreams,
+                [
+                    f"/api/nexus/brain?workspace={urllib.parse.quote(ws)}",
+                    f"/v1/brain?workspace={urllib.parse.quote(ws)}",
+                ],
+                headers=headers,
+            )
+            if base and isinstance(upstream, dict) and ("facts" in upstream or "nodes" in upstream):
+                payload = dict(upstream)
+                payload.setdefault("ok", True)
+                payload.setdefault("workspace", ws)
+                payload.setdefault("tenant", ws)
+                payload["source"] = "live-nexus"
+                self._send_json(payload)
+                return
+            brain = self.server.store.get_brain(ws)
+            brain["ok"] = True
+            brain["source"] = "local-sqlite"
+            self._send_json(brain)
+            return
+
+        self._send_json({"ok": False, "error": f"Not found: {path}"}, status=404)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            body = self._read_json()
+        except Exception as exc:
+            self._send_json({"ok": False, "error": f"Invalid JSON: {exc}"}, status=400)
+            return
+
+        if path == "/api/nexus/ingest":
+            content = str(body.get("content") or body.get("text") or "").strip()
+            title = str(body.get("title") or "").strip()
+            if not content and not title:
+                self._send_json({"ok": False, "error": "content or title is required"}, status=400)
+                return
+            ws = self._workspace_from_request(qs, body)
+            tier = normalize_tier(body.get("tier"), "L1")
+            collection = normalize_collection(body.get("collection") or "general")
+            tags = body.get("tags")
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",") if t.strip()]
+            elif not isinstance(tags, list):
+                tags = []
+
+            # Best-effort forward to live AitherNexus; always persist locally too
+            upstream_base, _ = _probe_upstreams(
+                self.server.nexus_upstreams,
+                ["/api/nexus/ingest", "/v1/memories", "/ingest"],
+                method="POST",
+                payload={
+                    "title": title,
+                    "content": content,
+                    "tier": tier,
+                    "collection": collection,
+                    "workspace": ws,
+                    "tags": tags,
+                },
+                headers={"X-Aither-Workspace": ws},
+            )
+            source = "live-nexus" if upstream_base else "local-sqlite"
+            mem = self.server.store.ingest_memory(
+                title=title,
+                content=content,
+                tier=tier,
+                collection=collection,
+                workspace=ws,
+                kind=str(body.get("kind") or "memory"),
+                tags=tags,
+                metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else {},
+                source=source,
+                subject=str(body.get("subject") or "").strip(),
+                predicate=str(body.get("predicate") or "").strip(),
+                obj=str(body.get("object") or "").strip(),
+            )
+            self._send_json({"ok": True, "source": source, "memory": mem}, status=201)
+            return
+
+        if path == "/api/nexus/search":
+            query = str(body.get("query") or body.get("q") or "").strip()
+            if not query:
+                self._send_json({"ok": False, "error": "query is required"}, status=400)
+                return
+            ws = self._workspace_from_request(qs, body)
+            tier = body.get("tier")
+            collection = body.get("collection")
+            limit = max(1, min(100, int(body.get("limit") or 20)))
+            headers = {"X-Aither-Workspace": ws}
+
+            fused: List[Dict[str, Any]] = []
+            sources_used: List[str] = []
+
+            # 1. Live AitherNexus (:8122)
+            nx_base, nx_body = _probe_upstreams(
+                self.server.nexus_upstreams,
+                ["/api/nexus/search", "/v1/search", "/search"],
+                method="POST",
+                payload={"query": query, "workspace": ws, "tier": tier, "limit": limit},
+                headers=headers,
+            )
+            if nx_base and nx_body is not None:
+                nx_hits = _normalize_upstream_hits(nx_body, default_source="live-nexus", default_modality="memory")
+                if nx_hits:
+                    fused.extend(nx_hits)
+                    sources_used.append("live-nexus")
+
+            # 2. Live AitherRetrieval (:8171)
+            ret_base, ret_body = _probe_upstreams(
+                self.server.retrieval_upstreams,
+                ["/api/search", "/v1/retrieve", "/search"],
+                method="POST",
+                payload={"query": query, "workspace": ws, "limit": limit},
+                headers=headers,
+            )
+            if ret_base and ret_body is not None:
+                ret_hits = _normalize_upstream_hits(ret_body, default_source="live-retrieval", default_modality="vector")
+                if ret_hits:
+                    fused.extend(ret_hits)
+                    sources_used.append("live-retrieval")
+
+            # 3. Local SQLite FTS5 (always available)
+            local_hits = self.server.store.search_fts(
+                query,
+                tier=tier,
+                collection=collection,
+                workspace=ws if body.get("workspace") or self.headers.get("X-Aither-Workspace") else None,
+                limit=limit,
+            )
+            if local_hits:
+                fused.extend(local_hits)
+                sources_used.append("local-sqlite")
+
+            # Deduplicate by (title, snippet) keeping highest score, then sort descending
+            dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for hit in fused:
+                key = (hit["title"].lower(), hit["snippet"][:120].lower())
+                if key not in dedup or float(hit["score"]) > float(dedup[key]["score"]):
+                    dedup[key] = hit
+            ranked = sorted(dedup.values(), key=lambda x: float(x.get("score", 0.0)), reverse=True)[:limit]
+
+            if "live-nexus" in sources_used:
+                primary_source = "live-nexus"
+            elif "live-retrieval" in sources_used:
+                primary_source = "live-retrieval"
+            else:
+                primary_source = "local-sqlite"
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "query": query,
+                    "workspace": ws,
+                    "source": primary_source,
+                    "sources_used": sources_used or ["local-sqlite"],
+                    "count": len(ranked),
+                    "results": ranked,
+                }
+            )
+            return
+
+        if path == "/api/nexus/collections":
+            name = str(body.get("name") or "").strip()
+            if not name:
+                self._send_json({"ok": False, "error": "collection name is required"}, status=400)
+                return
+            ws = self._workspace_from_request(qs, body)
+            col = self.server.store.ensure_collection(name, ws, str(body.get("description") or ""))
+            self._send_json({"ok": True, "source": "local-sqlite", "collection": col}, status=201)
+            return
+
+        if path == "/api/nexus/brain":
+            ws = self._workspace_from_request(qs, body)
+            subject = str(body.get("subject") or "").strip()
+            predicate = str(body.get("predicate") or "").strip()
+            obj = str(body.get("object") or "").strip()
+            if not (subject and predicate and obj):
+                self._send_json(
+                    {"ok": False, "error": "subject, predicate, and object are required"},
+                    status=400,
+                )
+                return
+            fact = self.server.store.add_brain_fact(
+                workspace=ws,
+                subject=subject,
+                predicate=predicate,
+                obj=obj,
+                confidence=float(body.get("confidence", 0.92)),
+            )
+            self._send_json({"ok": True, "source": "local-sqlite", "fact": fact}, status=201)
+            return
+
+        self._send_json({"ok": False, "error": f"Not found: {path}"}, status=404)
+
+
+def create_server(
+    host: str = HOST,
+    port: int = PORT,
+    db_path: Optional[Path] = None,
+    nexus_upstreams: Optional[List[str]] = None,
+    retrieval_upstreams: Optional[List[str]] = None,
+) -> ReusableThreadingHTTPServer:
+    store = NexusStore(db_path or DB_PATH)
+    return ReusableThreadingHTTPServer(
+        (host, int(port)),
+        NexusRequestHandler,
+        store=store,
+        nexus_upstreams=nexus_upstreams,
+        retrieval_upstreams=retrieval_upstreams,
+    )
+
+
+def main() -> None:
+    srv = create_server(HOST, PORT, DB_PATH)
+    print(f"[awnix-nexus-server] Listening on http://{HOST}:{PORT} (db={DB_PATH})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

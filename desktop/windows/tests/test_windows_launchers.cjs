@@ -2,11 +2,11 @@
 
 /**
  * test_windows_launchers.cjs — Verification suite for Windows local-first desktop launchers:
- *   1. `node --check` syntax validation for aitherone-desktop.cjs, strata-desktop.cjs, and this test
+ *   1. `node --check` syntax validation for aitherone-desktop.cjs, strata-desktop.cjs, mission-control-desktop.cjs, nexus-desktop.cjs, and this test
  *   2. Module exports, port/URL defaults, and server script resolution
  *   3. URL tab formatting (`buildAitherOneUrl` + `ensureAitherOneUrl({ tab })`)
  *   4. Fallback URL handling when local server cannot start (default & custom `fallbackUrl`)
- *   5. Live `ensureAitherOneUrl()` and `ensureStrataUrl()` smoke checks + `/health` JSON verification
+ *   5. Live `ensureAitherOneUrl()`, `ensureStrataUrl()`, `ensureMissionControlUrl()`, and `ensureNexusUrl()` smoke checks + `/health` JSON verification
  */
 
 const assert = require("assert");
@@ -18,6 +18,7 @@ const WIN_DIR = path.resolve(__dirname, "..");
 const AITHERONE_FILE = path.join(WIN_DIR, "aitherone-desktop.cjs");
 const STRATA_FILE = path.join(WIN_DIR, "strata-desktop.cjs");
 const MISSION_CONTROL_FILE = path.join(WIN_DIR, "mission-control-desktop.cjs");
+const NEXUS_FILE = path.join(WIN_DIR, "nexus-desktop.cjs");
 const SELF_FILE = __filename;
 
 function httpGetJson(url, timeoutMs = 2000) {
@@ -66,7 +67,7 @@ async function run() {
   }
 
   // 1. Syntax checks via `node --check`
-  for (const file of [AITHERONE_FILE, STRATA_FILE, MISSION_CONTROL_FILE, SELF_FILE]) {
+  for (const file of [AITHERONE_FILE, STRATA_FILE, MISSION_CONTROL_FILE, NEXUS_FILE, SELF_FILE]) {
     execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
     ok(`node --check ${path.basename(file)}`);
   }
@@ -75,6 +76,7 @@ async function run() {
   const aitherone = require(AITHERONE_FILE);
   const strata = require(STRATA_FILE);
   const missionControl = require(MISSION_CONTROL_FILE);
+  const nexus = require(NEXUS_FILE);
 
   assert.strictEqual(aitherone.AITHERONE_PORT, Number(process.env.AITHERONE_PORT || process.env.AITHER_ONE_PORT || 8224));
   assert.strictEqual(aitherone.AITHERONE_LOCAL_URL, `http://127.0.0.1:${aitherone.AITHERONE_PORT}/`);
@@ -102,6 +104,17 @@ async function run() {
   assert.strictEqual(typeof missionControl.ensureMissionControlUrl, "function");
   assert.ok(missionControl.resolveServerScript(), "resolveServerScript() must find awnix-mission-control-server");
   ok("mission-control-desktop.cjs exports & script resolution");
+
+  assert.strictEqual(nexus.NEXUS_PORT, Number(process.env.AITHER_NEXUS_PORT || process.env.AWNIX_NEXUS_PORT || process.env.NEXUS_PORT || 8225));
+  assert.strictEqual(nexus.NEXUS_LOCAL_URL, `http://127.0.0.1:${nexus.NEXUS_PORT}/nexus`);
+  assert.strictEqual(nexus.NEXUS_HEALTH_URL, `http://127.0.0.1:${nexus.NEXUS_PORT}/health`);
+  assert.strictEqual(nexus.NEXUS_REMOTE_FALLBACK, "https://app.aitherium.com/workspace/one?tab=knowledge");
+  assert.strictEqual(typeof nexus.probeHealth, "function");
+  assert.strictEqual(typeof nexus.spawnLocalServer, "function");
+  assert.strictEqual(typeof nexus.buildNexusUrl, "function");
+  assert.strictEqual(typeof nexus.ensureNexusUrl, "function");
+  assert.ok(nexus.resolveServerScript(), "resolveServerScript() must find awnix-nexus-server");
+  ok("nexus-desktop.cjs exports & script resolution");
 
   // 3. URL tab formatting unit tests
   assert.strictEqual(
@@ -138,13 +151,16 @@ async function run() {
       const a = require(${JSON.stringify(AITHERONE_FILE)});
       const s = require(${JSON.stringify(STRATA_FILE)});
       const mc = require(${JSON.stringify(MISSION_CONTROL_FILE)});
+      const nx = require(${JSON.stringify(NEXUS_FILE)});
       const r1 = await a.ensureAitherOneUrl({ waitMs: 100 });
       const r2 = await a.ensureAitherOneUrl({ waitMs: 100, tab: "docs", fallbackUrl: "https://custom.aitherium.com/one" });
       const r3 = await s.ensureStrataUrl({ waitMs: 100 });
       const r4 = await s.ensureStrataUrl({ waitMs: 100, fallbackUrl: "https://custom.aitherium.com/strata" });
       const r5 = await mc.ensureMissionControlUrl({ waitMs: 100 });
       const r6 = await mc.ensureMissionControlUrl({ waitMs: 100, route: "/dreams", fallbackUrl: "https://custom.aitherium.com/brain" });
-      console.log(JSON.stringify({ r1, r2, r3, r4, r5, r6 }));
+      const r7 = await nx.ensureNexusUrl({ waitMs: 100 });
+      const r8 = await nx.ensureNexusUrl({ waitMs: 100, fallbackUrl: "https://custom.aitherium.com/nexus" });
+      console.log(JSON.stringify({ r1, r2, r3, r4, r5, r6, r7, r8 }));
     })().catch((e) => { console.error(e); process.exit(1); });
   `;
   const fbOut = execFileSync(process.execPath, ["-e", fallbackScript], {
@@ -153,6 +169,7 @@ async function run() {
       AITHERONE_PORT: "19424",
       AWNIX_STRATA_PORT: "19445",
       AWNIX_MC_PORT: "19446",
+      AITHER_NEXUS_PORT: "19425",
     },
     encoding: "utf8",
   }).trim();
@@ -163,7 +180,9 @@ async function run() {
   assert.strictEqual(fb.r4, "https://custom.aitherium.com/strata");
   assert.strictEqual(fb.r5, "https://app.aitherium.com/workspace/brain");
   assert.strictEqual(fb.r6, "https://custom.aitherium.com/brain");
-  ok("remote fallback (default & custom fallbackUrl) for AitherOne, Strata, and Mission Control");
+  assert.strictEqual(fb.r7, "https://app.aitherium.com/workspace/one?tab=knowledge");
+  assert.strictEqual(fb.r8, "https://custom.aitherium.com/nexus");
+  ok("remote fallback (default & custom fallbackUrl) for AitherOne, Strata, Mission Control, and AitherNexus");
 
   // 5. Live smoke checks: ensureAitherOneUrl() and ensureStrataUrl()
   const liveOneUrl = await aitherone.ensureAitherOneUrl({ waitMs: 5000 });
@@ -222,6 +241,16 @@ async function run() {
     );
     ok(`live ensureMissionControlUrl({ route: ${JSON.stringify(routeArg)} }) -> ${resolved} (HTTP 200)`);
   }
+
+  // AitherNexus (:8225) live smoke check + /health JSON verification
+  const liveNexusUrl = await nexus.ensureNexusUrl({ waitMs: 5000 });
+  assert.strictEqual(liveNexusUrl, nexus.NEXUS_LOCAL_URL, `Expected local AitherNexus URL, got ${liveNexusUrl}`);
+  assert.strictEqual(await nexus.probeHealth(1000), true, "AitherNexus health probe must succeed");
+  const nexusHealth = await httpGetJson(nexus.NEXUS_HEALTH_URL);
+  assert.strictEqual(nexusHealth.statusCode, 200);
+  assert.strictEqual(nexusHealth.json.ok, true);
+  assert.strictEqual(nexusHealth.json.service, "AitherNexus-Local");
+  ok(`live ensureNexusUrl() -> ${liveNexusUrl} (/health ok=true, service=${nexusHealth.json.service})`);
 
   console.log(`\nALL ${passed} TESTS PASSED`);
 }

@@ -27,12 +27,16 @@ for c in json.load(sys.stdin):
     fi
 fi
 
-URL="http://127.0.0.1:9445/"
+URL="http://127.0.0.1:9445/strata"
 if [ -n "${1:-}" ] && [ "${1:-}" != "--new" ]; then
     RAW="$1"
     RAW="${RAW#file://}"
     ENC=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(urllib.parse.unquote(sys.argv[1])))' "$RAW")
-    URL="http://127.0.0.1:9445/?path=${ENC}"
+    URL="http://127.0.0.1:9445/strata?path=${ENC}"
+fi
+
+if [ "${1:-}" != "--new" ] && [ -x "$HOME/.local/bin/awnix-open-app" ]; then
+    exec "$HOME/.local/bin/awnix-open-app" "$URL" "strata"
 fi
 
 exec chromium-browser --disable-pinch --window-size=1280,840 --app="$URL"

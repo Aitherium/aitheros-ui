@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# awnix-nexus — Launch Native AitherNexus Desktop App (:8225)
+# Starts aither-nexus.service or local awnix-nexus-server, waits for /health,
+# then opens http://127.0.0.1:8225/nexus via awnix-open-app with hint "nexus".
+set -euo pipefail
+
+ARG="${1:-}"
+PORT="${AITHER_NEXUS_PORT:-8225}"
+BASE="http://127.0.0.1:${PORT}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if ! curl -sf --max-time 0.8 "${BASE}/health" >/dev/null 2>&1; then
+    STARTED=0
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl --user start aither-nexus.service >/dev/null 2>&1; then
+            STARTED=1
+        fi
+    fi
+
+    if [[ "${STARTED}" -eq 0 ]]; then
+        SERVER_BIN=""
+        if [[ -x "$HOME/.local/bin/awnix-nexus-server" ]]; then
+            SERVER_BIN="$HOME/.local/bin/awnix-nexus-server"
+        elif [[ -x "${SCRIPT_DIR}/awnix-nexus-server" ]]; then
+            SERVER_BIN="${SCRIPT_DIR}/awnix-nexus-server"
+        fi
+        if [[ -n "${SERVER_BIN}" ]]; then
+            nohup "${SERVER_BIN}" >/dev/null 2>&1 &
+        fi
+    fi
+
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        curl -sf --max-time 0.4 "${BASE}/health" >/dev/null 2>&1 && break
+        sleep 0.15
+    done
+fi
+
+if [[ -z "${ARG}" ]]; then
+    TARGET="${BASE}/nexus"
+elif [[ "${ARG}" == \#* || "${ARG}" == \?* ]]; then
+    TARGET="${BASE}/nexus${ARG}"
+else
+    TARGET="${BASE}/nexus"
+fi
+
+exec "$HOME/.local/bin/awnix-open-app" "$TARGET" "nexus"

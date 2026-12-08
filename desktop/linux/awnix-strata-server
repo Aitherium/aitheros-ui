@@ -23,13 +23,17 @@ import pathlib
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
@@ -277,13 +281,352 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
 
 
 def _launch_detached(cmd: List[str], cwd: Optional[str] = None) -> None:
-    subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+    kwargs: Dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+TOKENGATE_MAX_BYTES = 32 * 1024
+_TIERS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_TIERS_LOCK = threading.Lock()
+_STOP_WORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "what", "when",
+    "where", "which", "who", "how", "why", "are", "was", "were", "have",
+    "has", "had", "does", "did", "can", "could", "should", "would", "about",
+    "into", "file", "line", "lines", "show", "tell", "give", "find",
+}
+
+
+def _strata_probe_urls() -> List[str]:
+    urls: List[str] = []
+    env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
+    if env_url:
+        urls.append(env_url)
+    for default_url in ("https://127.0.0.1:8114", "https://100.64.0.2:8114"):
+        if default_url not in urls:
+            urls.append(default_url)
+    return urls
+
+
+def _http_get_json(url: str, timeout: float = 0.65) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "awnix-strata-server/1.0"})
+    ctx = None
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"data": data}
+    except Exception:
+        return None
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "awnix-strata-server/1.0",
+        },
     )
+    ctx = None
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            raw = resp.read(262144).decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return data if isinstance(data, dict) else {"data": data}
+    except Exception:
+        return None
+
+
+def _count_local_objects(root: Path, limit: int = 5000) -> int:
+    count = 0
+    try:
+        with os.scandir(root) as it:
+            for _ in it:
+                count += 1
+                if count >= limit:
+                    break
+    except Exception:
+        return 0
+    return count
+
+
+def _probe_strata_service(timeout: float = 0.65) -> Tuple[bool, str, Dict[str, Any], List[str]]:
+    probed = _strata_probe_urls()
+    for base in probed:
+        for suffix in ("/api/tiers", "/v1/tiers", "/health"):
+            res = _http_get_json(f"{base}{suffix}", timeout=timeout)
+            if res is not None:
+                return True, base, res, probed
+    return False, "", {}, probed
+
+
+def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    with _TIERS_LOCK:
+        if not force and _TIERS_CACHE["data"] is not None and (now - _TIERS_CACHE["ts"]) < 10.0:
+            return _TIERS_CACHE["data"]
+
+    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "0.65"))
+    strata_online, strata_url, remote_data, probed = _probe_strata_service(timeout=timeout)
+
+    try:
+        du = shutil.disk_usage(str(HOME))
+        hot_used, hot_total = int(du.used), int(du.total)
+    except Exception:
+        hot_used, hot_total = 0, 0
+    hot_objs = _count_local_objects(HOME)
+
+    # Index any remote tier info by tier key if provided
+    remote_by_tier: Dict[str, Dict[str, Any]] = {}
+    if isinstance(remote_data.get("tiers"), list):
+        for entry in remote_data["tiers"]:
+            if isinstance(entry, dict) and entry.get("tier"):
+                remote_by_tier[str(entry["tier"]).lower()] = entry
+    else:
+        for key in ("hot", "warm", "cold", "archive"):
+            if isinstance(remote_data.get(key), dict):
+                remote_by_tier[key] = remote_data[key]
+
+    def _build_card(
+        tier: str,
+        label: str,
+        default_status: str,
+        used_bytes: int,
+        total_bytes: int,
+        object_count: int,
+        source: str,
+    ) -> Dict[str, Any]:
+        pct = round((used_bytes / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+        return {
+            "tier": tier,
+            "label": label,
+            "status": default_status,
+            "used_bytes": used_bytes,
+            "total_bytes": total_bytes,
+            "used_h": _human_size(used_bytes) if used_bytes >= 0 else "—",
+            "total_h": _human_size(total_bytes) if total_bytes > 0 else "—",
+            "pct": pct,
+            "object_count": object_count,
+            "source": source,
+        }
+
+    hot_status = "online" if strata_online else "local-only"
+    hot_card = _build_card("hot", "Hot NVMe", hot_status, hot_used, hot_total, hot_objs, "local-nvme")
+
+    def _remote_tier_card(tier_key: str, label: str) -> Dict[str, Any]:
+        if not strata_online:
+            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8114 (offline)")
+        rt = remote_by_tier.get(tier_key, {})
+        st = str(rt.get("status") or "online")
+        used_b = int(rt.get("used_bytes") or 0)
+        tot_b = int(rt.get("total_bytes") or 0)
+        objs = int(rt.get("object_count") or 0)
+        src = str(rt.get("source") or strata_url)
+        return _build_card(tier_key, label, st, used_b, tot_b, objs, src)
+
+    tiers = [
+        hot_card,
+        _remote_tier_card("warm", "Warm Mesh"),
+        _remote_tier_card("cold", "Cold MinIO"),
+        _remote_tier_card("archive", "Archive"),
+    ]
+
+    result = {
+        "ok": True,
+        "strata_online": strata_online,
+        "strata_url": strata_url,
+        "status": "online" if strata_online else "local-only",
+        "probed": probed,
+        "tiers": tiers,
+        "ts": now,
+    }
+    with _TIERS_LOCK:
+        _TIERS_CACHE["ts"] = now
+        _TIERS_CACHE["data"] = result
+    return result
+
+
+def _allowed_tokengate_roots() -> List[Path]:
+    roots = [HOME.resolve(strict=False), Path(tempfile.gettempdir()).resolve(strict=False)]
+    extra = os.environ.get("AWNIX_STRATA_ROOT", "").strip()
+    if extra:
+        roots.append(Path(extra).expanduser().resolve(strict=False))
+    return roots
+
+
+def _resolve_tokengate_path(raw_path: str) -> Tuple[Optional[Path], Optional[str]]:
+    raw = (raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None, "Invalid or empty file path"
+    norm_segs = raw.replace("\\", "/").split("/")
+    if any(seg == ".." for seg in norm_segs):
+        return None, "Path traversal ('..') is not allowed"
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = HOME / p
+        resolved = p.resolve(strict=False)
+    except Exception as exc:
+        return None, f"Invalid path: {exc}"
+    allowed = _allowed_tokengate_roots()
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+        return None, "Path escapes allowed home/root directories"
+    return resolved, None
+
+
+def _offline_tokengate_answer(target: Path, text: str, question: str, total_size: int, bytes_read: int, truncated: bool) -> Tuple[str, List[str]]:
+    lines = text.splitlines()
+    raw_words = [
+        "".join(ch for ch in w.lower() if ch.isalnum() or ch in ("_", "-"))
+        for w in (question or "").split()
+    ]
+    keywords = [w for w in raw_words if len(w) >= 3 and w not in _STOP_WORDS]
+
+    matched: List[str] = []
+    if keywords:
+        for idx, ln in enumerate(lines, start=1):
+            low = ln.lower()
+            if any(kw in low for kw in keywords):
+                matched.append(f"L{idx}: {ln.strip()[:180]}")
+                if len(matched) >= 12:
+                    break
+
+    try:
+        mtime = datetime.datetime.fromtimestamp(target.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        mtime = "unknown"
+
+    trunc_note = " (truncated to 32 KB)" if truncated else ""
+    header = (
+        f"[Offline TokenGate — local AI (:10001 / :8150) unreachable]\n"
+        f"File: {target.name} ({_human_size(total_size)}, read {bytes_read} B{trunc_note}, {len(lines)} lines, modified {mtime})"
+    )
+    if matched:
+        body = "Matching lines:\n" + "\n".join(matched)
+    else:
+        preview = [f"L{i}: {ln.strip()[:180]}" for i, ln in enumerate(lines[:6], start=1) if ln.strip()]
+        if preview:
+            body = "No direct keyword match; top lines:\n" + "\n".join(preview)
+        else:
+            body = "File excerpt is empty or binary."
+    return f"{header}\n\n{body}", matched
+
+
+def tokengate_ask(raw_path: str, question: str) -> Tuple[int, Dict[str, Any]]:
+    q = (question or "").strip()
+    if not q:
+        return 400, {"ok": False, "path": raw_path, "answer": "", "source": "tokengate-guard", "error": "Missing question"}
+
+    target, err = _resolve_tokengate_path(raw_path)
+    if err or target is None:
+        return 403, {"ok": False, "path": raw_path, "answer": "", "source": "tokengate-guard", "error": err or "Path rejected"}
+
+    if not target.exists() or not target.is_file():
+        return 404, {"ok": False, "path": str(target), "answer": "", "source": "tokengate-guard", "error": "Target file not found"}
+
+    try:
+        total_size = target.stat().st_size
+        with target.open("rb") as fh:
+            raw_bytes = fh.read(TOKENGATE_MAX_BYTES)
+        truncated = total_size > TOKENGATE_MAX_BYTES
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 500, {"ok": False, "path": str(target), "answer": "", "source": "tokengate-error", "error": str(exc)}
+
+    timeout = float(os.environ.get("AWNIX_TOKENGATE_TIMEOUT", "3.5"))
+    prompt = (
+        f"You are TokenGate inside AitherStrata Desktop. Answer concisely based ONLY on this file.\n"
+        f"File: {target.name}\nPath: {target}\nBytes read: {len(raw_bytes)} of {total_size}\n\n"
+        f"Question: {q}\n\n--- FILE CONTENT ---\n{text}\n--- END FILE ---"
+    )
+
+    # 1. Try local persistent awsh-agent (:10001/chat)
+    agent_url = os.environ.get("AITHER_AGENT_URL", "http://127.0.0.1:10001/chat").strip()
+    if agent_url:
+        res = _http_post_json(
+            agent_url,
+            {"message": prompt, "prompt": prompt, "context": {"path": str(target), "tool": "tokengate"}},
+            timeout=timeout,
+        )
+        if res:
+            for key in ("reply", "answer", "response", "content", "text"):
+                val = res.get(key)
+                if isinstance(val, str) and val.strip():
+                    return 200, {
+                        "ok": True,
+                        "path": str(target),
+                        "answer": val.strip(),
+                        "source": "awsh-agent:10001",
+                        "bytes_read": len(raw_bytes),
+                        "truncated": truncated,
+                    }
+
+    # 2. Try local Aither Fusion (:8150)
+    fusion_url = os.environ.get("AITHER_FUSION_URL", "http://127.0.0.1:8150/v1/chat/completions").strip()
+    if fusion_url:
+        res = _http_post_json(
+            fusion_url,
+            {
+                "model": os.environ.get("AITHER_FUSION_MODEL", "aither-fusion"),
+                "messages": [
+                    {"role": "system", "content": "You are TokenGate, a concise local file Q&A assistant."},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 512,
+                "temperature": 0.2,
+            },
+            timeout=timeout,
+        )
+        if res:
+            choices = res.get("choices")
+            if isinstance(choices, list) and choices:
+                msg = (choices[0] or {}).get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return 200, {
+                        "ok": True,
+                        "path": str(target),
+                        "answer": content.strip(),
+                        "source": "fusion:8150",
+                        "bytes_read": len(raw_bytes),
+                        "truncated": truncated,
+                    }
+
+    # 3. Honest offline fallback: file metadata + matching lines
+    answer, matched = _offline_tokengate_answer(target, text, q, total_size, len(raw_bytes), truncated)
+    return 200, {
+        "ok": True,
+        "path": str(target),
+        "answer": answer,
+        "source": "offline-fallback",
+        "bytes_read": len(raw_bytes),
+        "truncated": truncated,
+        "matched_lines": matched,
+    }
 
 
 def _wl_copy_file(p: Path) -> str:
@@ -304,10 +647,10 @@ HTML_PAGE = r"""<!doctype html>
 <title>AitherStrata — Mesh File Manager</title>
 <style>
   :root {
-    --bg: #06080E;
-    --panel: #0A0E18;
-    --card: #0F1524;
-    --card-h: #151E33;
+    --bg: #07080B;
+    --panel: #0C0E13;
+    --card: #0C0E13;
+    --card-h: #131722;
     --line: rgba(148,163,184,0.14);
     --line-hi: rgba(0,229,255,0.42);
     --text: #E8F0F8;
@@ -428,8 +771,72 @@ HTML_PAGE = r"""<!doctype html>
   }
   .subbar {
     display: flex; align-items: center; gap: 6px; padding: 6px 12px;
-    border-bottom: 1px solid var(--line); background: rgba(10,14,24,0.7);
+    border-bottom: 1px solid var(--line); background: #0C0E13;
     flex-wrap: wrap;
+  }
+  .tiers-bar {
+    display: flex; flex-direction: column; gap: 8px; padding: 8px 12px;
+    background: #07080B; border-bottom: 1px solid var(--line);
+  }
+  .tiers-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .tier-card {
+    background: #0C0E13; border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 9px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+    transition: border-color .12s ease, background .12s ease;
+  }
+  .tier-card:hover { background: var(--card-h); border-color: var(--line-hi); }
+  .tier-card.active { border-color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(0,229,255,0.22); }
+  .tier-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 600; }
+  .tier-badge {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 4px; text-transform: uppercase;
+    letter-spacing: .06em; border: 1px solid var(--line);
+  }
+  .tier-badge.online { color: var(--green); border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.08); }
+  .tier-badge.local-only { color: var(--cyan); border-color: rgba(0,229,255,0.38); background: rgba(0,229,255,0.08); }
+  .tier-badge.offline { color: var(--muted); border-color: rgba(148,163,184,0.22); background: rgba(148,163,184,0.06); }
+  .tier-track { height: 4px; background: #161B26; border-radius: 3px; overflow: hidden; }
+  .tier-fill { height: 100%; border-radius: 3px; transition: width .25s ease; }
+  .tier-fill.hot { background: linear-gradient(90deg, #00E5FF, #38BDF8); }
+  .tier-fill.warm { background: linear-gradient(90deg, #8B5CF6, #C084FC); }
+  .tier-fill.cold { background: linear-gradient(90deg, #3B82F6, #60A5FA); }
+  .tier-fill.archive { background: linear-gradient(90deg, #F59E0B, #FBBF24); }
+  .tier-meta { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); gap: 6px; }
+  .tier-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .tier-pill {
+    font-size: 10.5px; padding: 2px 8px; border-radius: 999px; cursor: pointer;
+    background: #0C0E13; border: 1px solid var(--line); color: var(--muted);
+    transition: all .12s ease;
+  }
+  .tier-pill:hover { border-color: var(--line-hi); color: var(--text); }
+  .tier-pill.active { background: rgba(0,229,255,0.14); border-color: var(--cyan); color: var(--cyan); }
+  .tokengate-box {
+    background: #0C0E13; border: 1px solid var(--line); border-radius: 9px;
+    padding: 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .tg-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tg-title { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--cyan); }
+  .tg-src { font-size: 9.5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+  .tg-row { display: flex; gap: 6px; }
+  .tg-input {
+    flex: 1; min-width: 0; background: #07080B; border: 1px solid var(--line);
+    border-radius: 6px; color: var(--text); padding: 6px 8px; font-size: 11.5px; outline: none;
+  }
+  .tg-input:focus { border-color: var(--cyan); }
+  .tg-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tg-chip {
+    font-size: 10px; padding: 2px 7px; border-radius: 5px; cursor: pointer;
+    background: #07080B; border: 1px solid var(--line); color: var(--muted);
+  }
+  .tg-chip:hover { border-color: var(--cyan); color: var(--cyan); }
+  .tg-answer {
+    background: #07080B; border: 1px solid var(--line); border-radius: 6px;
+    padding: 8px; font-size: 11px; color: #CBD5E1; max-height: 180px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+  }
+  @media (max-width: 960px) {
+    .tiers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .content { flex: 1; overflow-y: auto; padding: 12px; position: relative; }
   .content.drop-over { outline: 2px dashed var(--cyan); outline-offset: -8px; background: rgba(0,229,255,0.06); }
@@ -608,6 +1015,20 @@ HTML_PAGE = r"""<!doctype html>
 
   <!-- MAIN PANE -->
   <main class="main">
+    <section class="tiers-bar" id="tiers-bar" aria-label="Tiered Storage Overview">
+      <div class="tiers-grid" id="tiers-grid"></div>
+      <div class="tier-pills" id="tier-pills">
+        <span style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-right:2px">Tier Filter</span>
+        <button class="tier-pill active" data-tier="all">All Tiers</button>
+        <button class="tier-pill" data-tier="hot">Hot NVMe</button>
+        <button class="tier-pill" data-tier="warm">Warm Mesh</button>
+        <button class="tier-pill" data-tier="cold">Cold MinIO</button>
+        <button class="tier-pill" data-tier="archive">Archive</button>
+        <span style="flex:1"></span>
+        <span class="mono" id="tiers-status-label" style="font-size:10px;color:var(--muted)">Probing tiers…</span>
+        <button class="tier-pill" id="btn-tiers-refresh" title="Re-probe AitherStrata tiers">↻ Tiers</button>
+      </div>
+    </section>
     <div class="subbar">
       <button class="btn primary" id="btn-mkdir">+ New Folder</button>
       <button class="btn" id="btn-rename">✎ Rename</button>
@@ -639,6 +1060,23 @@ HTML_PAGE = r"""<!doctype html>
         <button class="btn violet" id="act-iris">✦ Edit w/ Iris</button>
         <button class="btn" id="act-term">>_ Term</button>
       </div>
+      <div class="tokengate-box" id="tokengate-panel">
+        <div class="tg-hdr">
+          <span class="tg-title">TokenGate · Ask-a-File</span>
+          <span class="tg-src mono" id="tg-source">ready</span>
+        </div>
+        <div class="mono" id="tg-file" style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select a file to query (up to 32 KB)</div>
+        <div class="tg-row">
+          <input class="tg-input" id="tg-question" placeholder="Ask a question about this file…" />
+          <button class="btn primary" id="tg-ask" style="padding:5px 10px">Ask</button>
+        </div>
+        <div class="tg-chips">
+          <button class="tg-chip" data-tg-q="Summarize this file">Summarize</button>
+          <button class="tg-chip" data-tg-q="List key functions, classes, or config keys">Key symbols</button>
+          <button class="tg-chip" data-tg-q="Find any errors, warnings, or TODOs">Errors/TODOs</button>
+        </div>
+        <div class="tg-answer mono" id="tg-answer">Select a file and ask a question to inspect via TokenGate.</div>
+      </div>
       <div class="mesh-send">
         <div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--cyan)">
           Send Across AitherMesh
@@ -669,6 +1107,8 @@ const state = {
   desc: false,
   query: "",
   mesh: null,
+  tiers: null,
+  tierFilter: "all",
 };
 
 function toast(msg) {
@@ -874,6 +1314,104 @@ function renderPlaces(places) {
   });
 }
 
+function _itemMatchesTier(it) {
+  if (!state.tierFilter || state.tierFilter === "all" || state.tierFilter === "hot") return true;
+  const ext = (it.ext || "").toLowerCase();
+  const archiveExts = new Set(["tar", "gz", "tgz", "zip", "zst", "7z", "xz", "bz2", "bak", "iso"]);
+  const coldExts = new Set(["parquet", "db", "sqlite", "sqlite3", "mp4", "mkv", "mov", "wav", "flac", "bin", "gguf", "safetensors"]);
+  if (state.tierFilter === "archive") return !it.is_dir && archiveExts.has(ext);
+  if (state.tierFilter === "cold") return !it.is_dir && (coldExts.has(ext) || it.size >= 5 * 1024 * 1024);
+  if (state.tierFilter === "warm") {
+    const inInbox = (state.path || "").toLowerCase().includes("stratainbox");
+    return inInbox || it.kind === "image" || it.kind === "text";
+  }
+  return true;
+}
+
+function renderTiers(data) {
+  state.tiers = data;
+  const grid = document.getElementById("tiers-grid");
+  const stLbl = document.getElementById("tiers-status-label");
+  if (!grid) return;
+  grid.innerHTML = "";
+  const cards = (data && data.tiers) ? data.tiers : [];
+  if (stLbl) {
+    stLbl.textContent = data && data.strata_online
+      ? `Strata Live · ${data.strata_url}`
+      : `Local-Only · Strata :8114 offline`;
+  }
+  cards.forEach(t => {
+    const card = document.createElement("div");
+    card.className = "tier-card" + (state.tierFilter === t.tier ? " active" : "");
+    const stCls = t.status === "online" ? "online" : (t.status === "local-only" ? "local-only" : "offline");
+    const pct = Math.max(0, Math.min(100, Number(t.pct || 0)));
+    card.innerHTML = `
+      <div class="tier-top">
+        <span>${t.label}</span>
+        <span class="tier-badge mono ${stCls}">${t.status}</span>
+      </div>
+      <div class="tier-track"><div class="tier-fill ${t.tier}" style="width:${pct}%"></div></div>
+      <div class="tier-meta mono">
+        <span>${t.used_h} / ${t.total_h}</span>
+        <span>${t.object_count} obj</span>
+      </div>
+    `;
+    card.title = `${t.label} (${t.status}) · source: ${t.source}`;
+    card.onclick = () => setTierFilter(state.tierFilter === t.tier ? "all" : t.tier);
+    grid.appendChild(card);
+  });
+}
+
+function setTierFilter(tier) {
+  state.tierFilter = tier || "all";
+  document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
+    p.classList.toggle("active", p.dataset.tier === state.tierFilter);
+  });
+  if (state.tiers) renderTiers(state.tiers);
+  renderItems();
+}
+
+async function loadTiers(force = false) {
+  try {
+    const d = await api("/api/strata/tiers" + (force ? "?force=1" : ""));
+    if (d && d.ok) renderTiers(d);
+  } catch (e) {
+    const stLbl = document.getElementById("tiers-status-label");
+    if (stLbl) stLbl.textContent = "Tier probe error";
+  }
+}
+
+async function askTokenGate(customQ) {
+  const qEl = document.getElementById("tg-question");
+  const ansEl = document.getElementById("tg-answer");
+  const srcEl = document.getElementById("tg-source");
+  if (!state.selected || state.selected.is_dir) {
+    toast("Select a file first for TokenGate");
+    return;
+  }
+  const question = (customQ !== undefined ? customQ : (qEl ? qEl.value : "")).trim();
+  if (!question) {
+    toast("Enter a question for TokenGate");
+    if (qEl) qEl.focus();
+    return;
+  }
+  if (qEl && customQ !== undefined) qEl.value = question;
+  if (srcEl) srcEl.textContent = "querying…";
+  if (ansEl) ansEl.textContent = `Reading up to 32 KB of ${state.selected.name}…`;
+  try {
+    const r = await api("/api/strata/tokengate/ask", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path: state.selected.path, question}),
+    });
+    if (srcEl) srcEl.textContent = r.source || (r.ok ? "ok" : "error");
+    if (ansEl) ansEl.textContent = r.ok ? (r.answer || "(no answer)") : (r.error || "TokenGate request failed");
+  } catch (e) {
+    if (srcEl) srcEl.textContent = "error";
+    if (ansEl) ansEl.textContent = `TokenGate error: ${e}`;
+  }
+}
+
 function renderItems() {
   const el = document.getElementById("content");
   el.innerHTML = "";
@@ -884,15 +1422,19 @@ function renderItems() {
     b.classList.toggle("active", b.dataset.sort === state.sort);
   });
 
-  if (!state.items.length) {
-    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">Empty directory — drag &amp; drop files or folders here</div>`;
+  const visibleItems = state.items.filter(_itemMatchesTier);
+  if (!visibleItems.length) {
+    const msg = state.tierFilter !== "all"
+      ? `No items matching tier filter "${state.tierFilter}" in this directory`
+      : "Empty directory — drag &amp; drop files or folders here";
+    el.innerHTML = `<div style="padding:40px;text-align:center;color:var(--muted)">${msg}</div>`;
     return;
   }
 
   if (state.view === "grid") {
     const g = document.createElement("div");
     g.className = "grid";
-    state.items.forEach(it => {
+    visibleItems.forEach(it => {
       const t = document.createElement("div");
       t.className = "tile" + (state.selected && state.selected.path === it.path ? " sel" : "");
       const thumbHtml = it.kind === "image"
@@ -917,7 +1459,7 @@ function renderItems() {
     el.appendChild(hdr);
     const l = document.createElement("div");
     l.className = "list";
-    state.items.forEach(it => {
+    visibleItems.forEach(it => {
       const r = document.createElement("div");
       r.className = "row" + (state.selected && state.selected.path === it.path ? " sel" : "");
       r.innerHTML = `
@@ -939,6 +1481,10 @@ function renderItems() {
 async function selectItem(it) {
   state.selected = it;
   renderItems();
+  const tgFile = document.getElementById("tg-file");
+  if (tgFile) {
+    tgFile.textContent = it.is_dir ? `${it.name}/ (select a file to ask)` : `${it.name} · ${it.size_h}`;
+  }
   document.getElementById("insp-name").textContent = it.name;
   document.getElementById("insp-kind").textContent = it.is_dir ? "FOLDER" : (it.ext || it.kind).toUpperCase();
   document.getElementById("insp-kv").innerHTML = `
@@ -1072,7 +1618,19 @@ document.getElementById("btn-up").onclick = () => {
   parts.pop();
   navigate("/" + parts.join("/"));
 };
-document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); };
+document.getElementById("btn-refresh").onclick = () => { loadDir(state.path); loadMesh(true); loadTiers(true); };
+document.querySelectorAll(".tier-pill[data-tier]").forEach(p => {
+  p.onclick = () => setTierFilter(p.dataset.tier);
+});
+const btnTiersRefresh = document.getElementById("btn-tiers-refresh");
+if (btnTiersRefresh) btnTiersRefresh.onclick = () => { toast("Probing AitherStrata storage tiers…"); loadTiers(true); };
+const btnTgAsk = document.getElementById("tg-ask");
+if (btnTgAsk) btnTgAsk.onclick = () => askTokenGate();
+const inpTgQ = document.getElementById("tg-question");
+if (inpTgQ) inpTgQ.addEventListener("keydown", (e) => { if (e.key === "Enter") askTokenGate(); });
+document.querySelectorAll("[data-tg-q]").forEach(ch => {
+  ch.onclick = () => askTokenGate(ch.dataset.tgQ);
+});
 document.getElementById("btn-grid").onclick = () => { state.view = "grid"; localStorage.setItem("strata_view", "grid"); renderItems(); };
 document.getElementById("btn-list").onclick = () => { state.view = "list"; localStorage.setItem("strata_view", "list"); renderItems(); };
 document.getElementById("btn-hidden").onclick = () => { state.hidden = !state.hidden; loadDir(state.path); };
@@ -1152,7 +1710,7 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     document.getElementById("search").focus();
-  } else if (e.key === "Backspace" && document.activeElement.tagName !== "INPUT") {
+  } else if (e.key === "Backspace" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
     document.getElementById("btn-up").click();
   } else if (e.key === "F2" && state.selected) {
     document.getElementById("btn-rename").click();
@@ -1224,7 +1782,9 @@ document.addEventListener("keydown", (e) => {
 const initPath = new URLSearchParams(location.search).get("path") || "";
 loadDir(initPath);
 loadMesh(false);
+loadTiers(false);
 setInterval(() => loadMesh(false), 20000);
+setInterval(() => loadTiers(false), 30000);
 </script>
 </body>
 </html>
@@ -1236,7 +1796,8 @@ _WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
 
 def _strata_hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
-    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    uid = getattr(os, "getuid", lambda: 0)()
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
     env["XDG_RUNTIME_DIR"] = rt
     hd = Path(rt) / "hypr"
     if hd.is_dir():
@@ -1300,12 +1861,17 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if parsed.path in ("/", "/index.html"):
+        if parsed.path in ("/", "/index.html", "/strata", "/strata/"):
             self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
 
         if parsed.path == "/health":
             self._send_json(200, {"ok": True, "service": "awnix-strata-server", "port": PORT})
+            return
+
+        if parsed.path == "/api/strata/tiers":
+            force = (qs.get("force") or ["0"])[0] == "1"
+            self._send_json(200, get_strata_tiers(force=force))
             return
 
         if parsed.path == "/api/ls":
@@ -1415,6 +1981,16 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "path": str(dst), "msg": f"Dropped {dst.name}"})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+        if parsed.path == "/api/strata/tokengate/ask":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "path": "", "answer": "", "source": "tokengate-guard", "error": "Invalid JSON body"})
+                return
+            code, payload = tokengate_ask(str(data.get("path") or ""), str(data.get("question") or ""))
+            self._send_json(code, payload)
             return
         if parsed.path != "/api/action":
             self._send_json(404, {"ok": False, "error": "Not found"})
