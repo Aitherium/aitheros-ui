@@ -3247,13 +3247,32 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
         except Exception:
             pass
     # 2b. Tenant Film Desk open questions (e.g., Garg Union Station V12 questions holding the render)
-    if ctok:
-        try:
-            ws_txt = ""
-            for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
-                if wp.is_file():
-                    ws_txt += wp.read_text(encoding="utf-8", errors="replace").lower()
-            if "garg" in ws_txt:
+    try:
+        ws_txt = ""
+        for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if wp.is_file():
+                ws_txt += wp.read_text(encoding="utf-8", errors="replace").lower()
+        if "garg" in ws_txt:
+            if not ctok:
+                by_id["auth:garg:signin"] = {
+                    "id": "auth:garg:signin",
+                    "status": "open",
+                    "kind": "auth_required",
+                    "source": "GargBot Film Desk",
+                    "agent": "gargbot",
+                    "priority": "high",
+                    "title": "Sign in to GargBot to load Film Desk questions",
+                    "summary": "This GargBot laptop is not signed in yet (~/.aither/auth.json missing). Sign in via User Hub (top-right) or click below to load open Union Station V12 script questions.",
+                    "facts": [
+                        "Workspace: GargBot · Garg Consulting Services (tnt_garg)",
+                        "Portal: https://garg.aitherium.com",
+                    ],
+                    "options": [
+                        {"key": "open_portal", "label": "Open garg.aitherium.com"},
+                        {"key": "open_login", "label": "Run Sign-In (adk login)"},
+                    ],
+                }
+            else:
                 fq_req = urllib.request.Request(
                     "https://garg-api.aitherium.com/api/film/projects/garg-union-station/questions",
                     headers={"Authorization": f"Bearer {ctok}", "Accept": "application/json", "User-Agent": "AitherOS-GargBot/1.0"},
@@ -3283,8 +3302,8 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                             "facts": [f"Proposal: {pid}", f"Quote: {q.get('quote') or ''}"],
                             "options": opts,
                         }
-        except Exception:
-            pass
+    except Exception:
+        pass
     # 3. Fallback to `adk decide list --json` if cloud timed out
     if not by_id and not cloud_ok:
         try:
@@ -3309,6 +3328,15 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
 
 
 def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
+    if str(card_id) == "auth:garg:signin":
+        try:
+            if choice == "open_portal":
+                subprocess.Popen(["xdg-open", "https://garg.aitherium.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, "opened https://garg.aitherium.com"
+            subprocess.Popen(["foot", "-e", "bash", "-lc", "adk login; echo 'Press Enter to close'; read"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, "launched adk login"
+        except Exception as exc:
+            return False, f"launch error: {exc}"
     ctok = _read_cloud_auth_token()
     if str(card_id).startswith("film:") and ctok:
         parts = str(card_id).split(":", 3)
