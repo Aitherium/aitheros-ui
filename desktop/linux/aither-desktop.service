@@ -1,0 +1,16 @@
+[Unit]
+Description=AitherDesktop Consolidated Shell Supervisor & Live DarkGlass Theme Sync (:47936)
+After=graphical-session.target awsh-agent.service
+Wants=awsh-agent.service
+
+[Service]
+Type=simple
+KillMode=process
+Environment=WAYLAND_DISPLAY=wayland-1
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -S "${XDG_RUNTIME_DIR:-%t}/${WAYLAND_DISPLAY:-wayland-1}" ] && exit 0; sleep 0.5; done'
+ExecStart=/usr/bin/python3 %h/.local/bin/aither-desktop daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

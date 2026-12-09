@@ -316,12 +316,22 @@ if command -v hyprctl >/dev/null 2>&1; then
     ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
 fi
 
-chromium-browser \
-    --ozone-platform=wayland \
-    --disable-pinch \
-    --class="awnix-app-${SLUG}" \
-    --app="$URL" \
-    --window-size="${TARGET_W},${TARGET_H}" >/dev/null 2>&1 &
+if command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --user --scope --quiet --collect -- \
+        chromium-browser \
+        --ozone-platform=wayland \
+        --disable-pinch \
+        --class="awnix-app-${SLUG}" \
+        --app="$URL" \
+        --window-size="${TARGET_W},${TARGET_H}" >/dev/null 2>&1 &
+else
+    chromium-browser \
+        --ozone-platform=wayland \
+        --disable-pinch \
+        --class="awnix-app-${SLUG}" \
+        --app="$URL" \
+        --window-size="${TARGET_W},${TARGET_H}" >/dev/null 2>&1 &
+fi
 
 # Rescue newly spawned Chromium --app window if Chromium IPC routed it onto special:hotbar
 # AND clamp [x, y, w, h] cleanly inside [wx, wy + top_reserved, ww, wh].

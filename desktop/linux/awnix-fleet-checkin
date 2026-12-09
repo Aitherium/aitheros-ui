@@ -115,6 +115,7 @@ BIN_FILES: Tuple[str, ...] = (
     "voice_room/cognitive_console.py",
 )
 SYSTEMD_USER_FILES: Tuple[str, ...] = (
+    "aither-desktop.service",
     "aither-execd.service",
     "aither-nexus.service",
     "aither-one.service",
@@ -172,6 +173,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         frozenset(
             {
                 "aither-desktop",
+                "aither-desktop.service",
                 "awnix-bars-sync",
                 "awnix-layout-mode",
                 "awnix_sso.py",
@@ -871,11 +873,35 @@ def run_checkin(
         if not dry_run:
             _atomic_write_bytes(dst, src_bytes, mode=mode)
 
+    # Remove stale legacy environment.d/awconnect.conf that sorts after 60-awnix.conf
+    # and re-enables WaylandLinuxDrmSyncobj (causing Chromium SIGTRAP crashes on Hyprland).
+    env_d_dir = h / ".config" / "environment.d"
+    legacy_awconnect_env = env_d_dir / "awconnect.conf"
+    canonical_env = env_d_dir / "60-awnix.conf"
+    legacy_env_removed = False
+    if legacy_awconnect_env.is_file() and canonical_env.is_file():
+        if not dry_run:
+            try:
+                legacy_awconnect_env.unlink()
+                legacy_env_removed = True
+                changed_files.append("environment.d/awconnect.conf(removed)")
+            except OSError:
+                pass
+        else:
+            legacy_env_removed = True
+            changed_files.append("environment.d/awconnect.conf(would-remove)")
+
     reloaded_units: List[str] = []
     aither_one_active: Optional[bool] = None
 
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
         s_env = _systemd_env()
+        if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
+            for line in canonical_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("CHROMIUM_USER_FLAGS="):
+                    val = line.split("=", 1)[1].replace("$HOME", str(h))
+                    run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
+                    break
         if systemd_changed:
             rc_dr, _, _ = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
             if rc_dr == 0:

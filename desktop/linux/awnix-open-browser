@@ -115,9 +115,16 @@ def _browser_bin() -> str:
     return "chromium-browser"
 
 
+def _detached_cmd(cmd: List[str]) -> List[str]:
+    """Run Chromium in its own transient systemd user scope so shell service restarts never kill it."""
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
+    return list(cmd)
+
+
 def _spawn(cmd: List[str]) -> None:
     subprocess.Popen(
-        cmd,
+        _detached_cmd(cmd),
         env=_hypr_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

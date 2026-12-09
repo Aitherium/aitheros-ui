@@ -1776,11 +1776,20 @@ def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
     return cmd
 
 
+def _detached_launch_cmd(cmd: List[str]) -> List[str]:
+    """Detach user app launches (especially Chromium) into their own transient systemd user scope.
+    Without this, Chromium's zygote/gpu/renderer processes remain trapped inside aither-desktop.service
+    or awnix-right-handle.service cgroups and get killed (SIGTRAP) whenever a shell service restarts."""
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
+    return list(cmd)
+
+
 def _heal_blocked_awconnect(old_addr: str) -> Optional[Dict[str, Any]]:
     """Recover from Chromium cold-start --load-extension race (ERR_BLOCKED_BY_CLIENT) by opening
     a warm window in the already-running chromium-awconnect process and closing the stale one."""
     subprocess.Popen(
-        [*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"],
+        _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"]),
         env=_hypr_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1807,7 +1816,7 @@ def _place_awconnect(
     if visible:
         if not addr:
             subprocess.Popen(
-                [*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"],
+                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=True), f"--app={AWCONNECT_URL}"]),
                 env=_hypr_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -3803,7 +3812,7 @@ def _run_bottom_dock() -> int:
         info = _taskbar_client_info()
         if not info:
             subprocess.Popen(
-                [*_chromium_base_cmd(for_awconnect=False), f"--app={TASKBAR_URL}"],
+                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), f"--app={TASKBAR_URL}"]),
                 env=_hypr_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -3895,7 +3904,7 @@ def _run_bottom_dock() -> int:
             info = _taskbar_client_info()
             if not info:
                 subprocess.Popen(
-                    [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={TASKBAR_URL}"],
+                    _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={TASKBAR_URL}"]),
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -4237,7 +4246,7 @@ def _toggle_pulse_dropdown() -> int:
         pass
     py = 30  # Flush directly beneath the 30px top Waybar
     subprocess.Popen(
-        [*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=https://pulse.aitherium.com/"],
+        _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=https://pulse.aitherium.com/"]),
         env=_hypr_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

@@ -510,3 +510,47 @@ def test_ring_branch_alignment_and_checkout(tmp_path: Path, monkeypatch: pytest.
     assert "develop-branch" in (fake_home / ".local" / "bin" / "awnix-aitherone").read_text(encoding="utf-8")
 
 
+def test_desktop_units_use_killmode_process_and_detach_chromium():
+    # Every desktop bar/launcher unit must use KillMode=process so restarts NEVER kill user apps
+    for unit_name in (
+        "aither-desktop.service",
+        "awnix-right-handle.service",
+        "awnix-palette.service",
+        "awnix-radial.service",
+        "awnix-control-center.service",
+        "awnix-waybar-top.service",
+        "awnix-taskbar-top.service",
+        "awnix-gestures.service",
+    ):
+        txt = (LINUX_DIR / unit_name).read_text(encoding="utf-8")
+        assert "KillMode=process" in txt, f"{unit_name} missing KillMode=process"
+
+    assert "systemd-run" in (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "systemd-run" in (LINUX_DIR / "awnix-open-browser").read_text(encoding="utf-8")
+    assert "systemd-run" in (LINUX_DIR / "awnix-open-app").read_text(encoding="utf-8")
+
+
+def test_fleet_checkin_removes_stale_awconnect_env_shadowing_60_awnix(tmp_path: Path):
+    mod = _load_checkin_module("awnix_fleet_checkin_env_cleanup")
+    fake_home = tmp_path / "home"
+    env_dir = fake_home / ".config" / "environment.d"
+    env_dir.mkdir(parents=True)
+    stale = env_dir / "awconnect.conf"
+    stale.write_text("CHROMIUM_USER_FLAGS=--enable-features=WaylandLinuxDrmSyncobj\n", encoding="utf-8")
+
+    cmds: list[list[str]] = []
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=fake_home,
+        run_cmd=lambda argv, timeout=45, env=None: (cmds.append(list(argv)) or (0, "", "")),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert not stale.exists()
+    assert (env_dir / "60-awnix.conf").is_file()
+    assert "environment.d/awconnect.conf(removed)" in rec["changed_files"]
+    assert any(c[:3] == ["systemctl", "--user", "set-environment"] and "WaylandLinuxDrmSyncobj" in c[3] for c in cmds)
+
+
+
