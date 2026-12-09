@@ -1639,6 +1639,14 @@ def _match_window_to_slot(
     return None
 
 
+def exclusive_zone_for_edge(edge: str) -> int:
+    """Return Hyprland LayerShell exclusive_zone px so tiled/maximized windows never slide under the dock."""
+    e = str(edge or "bottom").strip().lower()
+    if e in ("left", "right"):
+        return int(SIDE_RAIL_W)
+    return int(BAR_H)
+
+
 def _choose_dynamic_edge(
     dock_mode: str,
     active_win: Optional[Dict[str, Any]],
@@ -1932,7 +1940,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         ls.set_anchor(win, ls.Edge.BOTTOM, True)
         ls.set_anchor(win, ls.Edge.LEFT, True)
         ls.set_anchor(win, ls.Edge.RIGHT, True)
-        ls.set_exclusive_zone(win, -1)
+        ls.set_exclusive_zone(win, exclusive_zone_for_edge("bottom"))
         ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
         fixed = Gtk.Fixed()
@@ -2498,6 +2506,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             ls.set_anchor(win, ls.Edge.TOP, e in ("top", "left", "right"))
             ls.set_anchor(win, ls.Edge.LEFT, e in ("bottom", "top", "left"))
             ls.set_anchor(win, ls.Edge.RIGHT, e in ("bottom", "top", "right"))
+            ls.set_exclusive_zone(win, exclusive_zone_for_edge(e))
 
             mw, mh = state.get("monitor_geom") or (BAR_W, 1080)
             bridge_rects.clear()

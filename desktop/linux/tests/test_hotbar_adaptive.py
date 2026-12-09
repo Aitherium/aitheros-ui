@@ -131,3 +131,17 @@ def test_dynamic_edge_selection_and_hysteresis():
     fs2 = {"fullscreen": 2, "at": [0, 0], "size": [1920, 1080]}
     edge5, _, ch5 = m._choose_dynamic_edge("auto", fs2, (1920, 1080), edge4, ts4, t0 + 8.0)
     assert edge5 == "right" and ch5 is True
+
+
+def test_hotbar_reserves_exclusive_zone_never_negative():
+    m = _load_hotbar_mod()
+    assert m.exclusive_zone_for_edge("bottom") == m.BAR_H
+    assert m.exclusive_zone_for_edge("top") == m.BAR_H
+    assert m.exclusive_zone_for_edge("left") == m.SIDE_RAIL_W
+    assert m.exclusive_zone_for_edge("right") == m.SIDE_RAIL_W
+    assert m.exclusive_zone_for_edge("bottom") >= 56
+    src = (Path(__file__).resolve().parent.parent / "awnix-mmo-hotbar").read_text(encoding="utf-8")
+    assert "ls.set_exclusive_zone(win, -1)" not in src
+    assert 'ls.set_exclusive_zone(win, exclusive_zone_for_edge("bottom"))' in src
+    assert "ls.set_exclusive_zone(win, exclusive_zone_for_edge(e))" in src
+
