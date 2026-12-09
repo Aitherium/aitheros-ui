@@ -74,6 +74,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
+        assert saved_zen["modules"]["bottom_dock"] is True
         assert saved_zen["modules"]["canvas"] is False
 
         # Toggling back to Command restores rail/hotbar/canvas & preserves theme!
@@ -198,7 +199,7 @@ def test_m1_all_files_portability_brand_and_lf_endings():
         assert "Aether" not in txt, f"Misspelled Aether found in {p}"
 
 
-def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
+def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_taskbar():
     from unittest import mock
 
     ad = _load("aither_desktop_zen_stop_test", AITHER_DESKTOP_BIN)
@@ -233,11 +234,12 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
-        assert any(
+        # Zen Mode keeps the real 56px AitherOS/GargBot bottom Taskbar alive with 56px reserved (no overlap).
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
+        assert not any(
             c[:3] == ["hyprctl", "dispatch", "closewindow"] and "embed_taskbar" in c[3]
             for c in calls
-        ), f"Expected Zen mode to close embed_taskbar window, got {calls}"
+        ), f"Zen Mode must keep embed_taskbar bottom AitherOS Taskbar alive, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
@@ -354,6 +356,32 @@ def test_workspace_pill_tooltip_escapes_pango_ampersand():
         tip = payload["tooltip"]
         assert "&amp;" in tip
         ET.fromstring(f"<markup>{tip}</markup>")
+
+
+def test_tenant_taskbar_url_and_hypr_rules():
+    """GargBot resolves garg.aitherium.com/embed/taskbar/?host=awnix and Hyprland rules match both tenants."""
+    import re
+
+    sm = _load("awnix_shell_mode_tb_url_test", LINUX_DIR / "awnix-shell-mode")
+    with tempfile.TemporaryDirectory(prefix="awnix-tb-url-") as td:
+        home = Path(td)
+        cfg = home / ".config" / "awnix" / "desktop.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://app.aitherium.com/embed/taskbar?host=awnix"
+
+        cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
+
+    assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True
+    assert sm._is_taskbar_class("chrome-garg.aitherium.com__embed_taskbar_-Default") is True
+
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
+    assert m is not None
+    pat = re.compile(f"^{m.group(1)}$")
+    assert pat.match("chrome-app.aitherium.com__embed_taskbar-Default")
+    assert pat.match("chrome-garg.aitherium.com__embed_taskbar_-Default")
 
 
 

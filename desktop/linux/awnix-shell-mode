@@ -1673,22 +1673,40 @@ def _awconnect_client_info() -> Optional[Dict[str, Any]]:
     return None
 
 
+def resolve_taskbar_url(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> str:
+    """Return the active tenant's real Living OS bottom Taskbar URL (?host=awnix)."""
+    brand = load_brand_profile(cfg_path=cfg_path, home=home)
+    if brand.get("is_branded"):
+        portal = str(brand.get("portal_url") or "").strip().rstrip("/")
+        m = re.match(r"^(https://[a-z0-9-]+\.aitherium\.com)(?:/|$)", portal, flags=re.IGNORECASE)
+        if m:
+            return f"{m.group(1)}/embed/taskbar/?host=awnix"
+    return TASKBAR_URL
+
+
+def _is_taskbar_class(cls_name: str) -> bool:
+    cl = str(cls_name or "").strip().lower()
+    if not cl:
+        return False
+    return cl == TASKBAR_CLASS.lower() or ("aitherium.com" in cl and "embed_taskbar" in cl)
+
+
 def _taskbar_clients() -> List[Dict[str, Any]]:
-    """Return all Hyprland clients belonging to the Aither taskbar embed (including auth-redirected clones)."""
+    """Return all Hyprland clients belonging to the Aither/tenant taskbar embed (including auth-redirected clones)."""
     found: List[Dict[str, Any]] = []
     try:
         for c in json.loads(_hyprctl("clients", "-j") or "[]"):
             cls_name = str(c.get("class") or "")
             title = str(c.get("title") or "").strip()
-            if cls_name == TASKBAR_CLASS or (
+            if _is_taskbar_class(cls_name) or (
                 title.startswith("Aither taskbar")
                 and ("local-handoff" in cls_name or "embed_taskbar" in cls_name or "aitherium.com" in cls_name)
             ):
                 found.append(c)
     except Exception:
         pass
-    # Prefer the canonical TASKBAR_CLASS window first so duplicates close cleanly.
-    found.sort(key=lambda c: (0 if c.get("class") == TASKBAR_CLASS else 1, str(c.get("address") or "")))
+    # Prefer the canonical embed_taskbar window first so duplicates close cleanly.
+    found.sort(key=lambda c: (0 if _is_taskbar_class(str(c.get("class") or "")) else 1, str(c.get("address") or "")))
     return found
 
 
@@ -3733,7 +3751,7 @@ def _start_window_bridge() -> None:
                 cls_name = str(c.get("class") or "")
                 title = str(c.get("title") or cls_name or "window").strip()
                 ws_id = (c.get("workspace") or {}).get("id", 0)
-                if _is_awconnect_class(cls_name) or cls_name == TASKBAR_CLASS or _is_desk_overlay(cls_name, title):
+                if _is_awconnect_class(cls_name) or _is_taskbar_class(cls_name) or _is_desk_overlay(cls_name, title):
                     continue
                 if ws_id < 0:
                     continue
@@ -3755,7 +3773,10 @@ def _start_window_bridge() -> None:
 
         def _cors(self):
             origin = self.headers.get("Origin") or ""
-            allow = origin if origin in ("https://app.aitherium.com", "https://aitherium.com", "http://127.0.0.1:3000") else "https://app.aitherium.com"
+            if origin == "http://127.0.0.1:3000" or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin, flags=re.IGNORECASE):
+                allow = origin
+            else:
+                allow = "https://app.aitherium.com"
             self.send_header("Access-Control-Allow-Origin", allow)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -3838,10 +3859,11 @@ def _run_bottom_dock() -> int:
     signal.signal(signal.SIGINT, _on_term)
 
     try:
+        taskbar_url = resolve_taskbar_url()
         info = _taskbar_client_info()
         if not info:
             subprocess.Popen(
-                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), f"--app={TASKBAR_URL}"]),
+                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
                 env=_hypr_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -3931,9 +3953,16 @@ def _run_bottom_dock() -> int:
                 _lr, _th, _, _ = _get_monitor_reserved(_mon_n)
                 _snap_nudge_to_fairy(_mx, _my, _mw, _mh, _lr, _th)
             info = _taskbar_client_info()
+            taskbar_url = resolve_taskbar_url()
+            want_host = (urllib.parse.urlparse(taskbar_url).hostname or "app.aitherium.com").lower()
+            if info:
+                cur_cls = str(info.get("class") or "").lower()
+                if "embed_taskbar" in cur_cls and want_host not in cur_cls:
+                    _hyprctl("dispatch", "closewindow", f"address:{info.get('address') or ''}")
+                    info = None
             if not info:
                 subprocess.Popen(
-                    _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={TASKBAR_URL}"]),
+                    _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

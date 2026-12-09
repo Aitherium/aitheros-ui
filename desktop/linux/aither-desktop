@@ -304,6 +304,10 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
+                # Auto-heal legacy Zen Mode configs written by older builds that disabled bottom_dock:
+                # Zen Mode always keeps the real bottom AitherOS/GargBot <Taskbar/> unless user explicitly disabled it.
+                if is_zen_mode(cfg) and not cfg["modules"].get("bottom_dock", True) and not cfg.get("bottom_dock_user_disabled"):
+                    cfg["modules"]["bottom_dock"] = True
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
                     cfg["theme"] = raw["theme"]
@@ -1052,6 +1056,7 @@ def apply_monitor_reserved(
     monitor_name: Optional[str] = None,
     *,
     hotbar_reserves_native: bool = True,
+    bottom_dock_active: bool = False,
 ) -> None:
     if not shutil.which("hyprctl"):
         return
@@ -1059,9 +1064,11 @@ def apply_monitor_reserved(
     mon = monitor_name or focused_monitor_name(env)
     # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when running,
     # so keep monitor addreserved at 0,0,0,0 to prevent double-reserving 112px (56 + 56).
-    effective_zen = True if (zen or hotbar_reserves_native) else False
+    # In Zen Mode (mmo_hotbar stopped, bottom_dock AitherOS Taskbar active), reserve 56px
+    # at the bottom via addreserved so tiled/maximized windows never slide behind the taskbar.
+    reserve_bottom = (not hotbar_reserves_native) and (bottom_dock_active or not zen)
     subprocess.run(
-        build_addreserved_cmd(effective_zen, mon),
+        build_addreserved_cmd(not reserve_bottom, mon),
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1069,22 +1076,37 @@ def apply_monitor_reserved(
     )
 
 
+def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
+    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock addreserved)."""
+    zen = is_zen_mode(cfg)
+    mods = cfg.get("modules") or {}
+    has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
+    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    dock_on = bool(mods.get("bottom_dock", True))
+    apply_monitor_reserved(
+        zen,
+        monitor_name=monitor_name,
+        hotbar_reserves_native=hotbar_on,
+        bottom_dock_active=dock_on,
+    )
+
+
 def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
-    """Close pinned floating AitherVeil embed/taskbar Chromium windows so Zen Mode leaves zero bottom strip."""
+    """Close pinned floating AitherVeil/tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
     if shutil.which("hyprctl"):
         subprocess.run(
             [
                 "hyprctl",
                 "dispatch",
                 "closewindow",
-                r"class:^(chrome-app\.aitherium\.com__embed_taskbar-Default)$",
+                r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
             ],
             env=env or _hypr_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
-    pid = _proc_running(r"app\.aitherium\.com/embed/taskbar")
+    pid = _proc_running(r"\.aitherium\.com/embed/taskbar")
     if pid:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -1771,7 +1793,7 @@ def run_daemon() -> int:
     }
     save_config(state["config"])
     apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
-    apply_monitor_reserved(is_zen_mode(state["config"]))
+    apply_monitor_reserved_for_cfg(state["config"])
     state["modules"] = reconcile_modules(state["config"])
     state["last_theme_sync"] = time.time()
 
@@ -1960,6 +1982,11 @@ def run_daemon() -> int:
                     if isinstance(data.get("modules"), dict):
                         for k, v in data["modules"].items():
                             state["config"]["modules"][k] = bool(v)
+                            if k == "bottom_dock":
+                                if bool(v):
+                                    state["config"].pop("bottom_dock_user_disabled", None)
+                                elif "layout_mode" not in data:
+                                    state["config"]["bottom_dock_user_disabled"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
@@ -1968,8 +1995,8 @@ def run_daemon() -> int:
                         apply_theme(resolve_theme_dict(state["config"]), sync_live_file=True)
                     if topbar_changed:
                         apply_topbar_mode(state["config"], reload_services=True)
-                    if layout_changed:
-                        apply_monitor_reserved(is_zen_mode(state["config"]))
+                    if layout_changed or isinstance(data.get("modules"), dict):
+                        apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
@@ -1979,7 +2006,7 @@ def run_daemon() -> int:
                     state["config"] = load_config()
                     apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
                     apply_topbar_mode(state["config"], reload_services=True)
-                    apply_monitor_reserved(is_zen_mode(state["config"]))
+                    apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     self._send(200, json.dumps({"ok": True, "modules": state["modules"]}).encode())
                 else:
@@ -2016,7 +2043,7 @@ def run_daemon() -> int:
                             watch_mtimes[DESKTOP_CFG] = mt
                             state["config"] = load_config()
                             apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
-                            apply_monitor_reserved(is_zen_mode(state["config"]))
+                            apply_monitor_reserved_for_cfg(state["config"])
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
                                 watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
@@ -2082,7 +2109,7 @@ def apply_layout_command(
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["bottom_dock"] = True
             cfg["modules"]["canvas"] = False
         else:
             cfg["modules"]["left_rail"] = True
@@ -2121,17 +2148,23 @@ def apply_layout_command(
             try:
                 out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
                 for ln in out_ps.splitlines():
-                    if any(k in ln for k in ("awnix-shell-mode", "awnix-mmo-hotbar")) and "awk" not in ln:
+                    if (
+                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-mmo-hotbar"))
+                        and "awk" not in ln
+                    ):
                         try:
                             os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
                         except Exception:
                             pass
             except Exception:
                 pass
-            _close_embed_taskbar_windows()
-            apply_monitor_reserved(True)
+            lbin = HOME / ".local/bin"
+            # Keep the real AitherOS / GargBot bottom Taskbar alive in Zen Mode with 56px bottom reserve.
+            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=True)
+            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --bottom-dock"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
             if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Full-bleed apps · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "AitherOS Taskbar + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             if shutil.which("systemctl"):
                 if top_bar_mode == "single":
@@ -2331,7 +2364,7 @@ def main(argv: List[str]) -> int:
         if args.cmd == "apply-brand" and binfo.get("is_branded"):
             apply_customer_tenant_hygiene(binfo)
         apply_topbar_mode(cfg, reload_services=True)
-        apply_monitor_reserved(is_zen_mode(cfg))
+        apply_monitor_reserved_for_cfg(cfg)
         res = _api("POST", "/reload", {})
         if res is None:
             res = {"ok": True, "offline_reloaded": True, "top_bar_mode": get_top_bar_mode(cfg), "brand": binfo.get("brand")}
