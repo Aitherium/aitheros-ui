@@ -3089,6 +3089,533 @@ setInterval(refresh, 10000);
 """
 
 
+_SHARE_VAULT_BASE = os.environ.get("AITHER_SHARE_URL", "https://share.aitherium.com").rstrip("/")
+_SHARE_VAULT_MAX_BYTES = 25 * 1024 * 1024
+
+
+def _share_vault_token() -> str:
+    for env_key in ("SHARE_ADMIN_TOKEN", "AITHER_SHARE_TOKEN"):
+        v = str(os.environ.get(env_key) or "").strip()
+        if v:
+            return v
+    return _read_cloud_auth_token()
+
+
+def _share_vault_headers(content_type: Optional[str] = None) -> Dict[str, str]:
+    hdrs: Dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "awdk/1.0",
+    }
+    if content_type:
+        hdrs["Content-Type"] = content_type
+    tok = _share_vault_token()
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    return hdrs
+
+
+def _share_vault_proxy_json(
+    method: str,
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 25.0,
+) -> Tuple[int, Dict[str, Any]]:
+    url = f"{_SHARE_VAULT_BASE}{path}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    hdrs = _share_vault_headers("application/json" if body is not None else None)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {"ok": True}
+            except Exception:
+                parsed = {"ok": True, "raw": raw[:400]}
+            if isinstance(parsed, list):
+                parsed = {"ok": True, "grants": parsed, "items": parsed}
+            elif isinstance(parsed, dict) and "ok" not in parsed:
+                parsed["ok"] = True
+            return int(getattr(r, "status", 200)), parsed
+    except urllib.error.HTTPError as exc:
+        err_raw = ""
+        try:
+            err_raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        try:
+            err_obj = json.loads(err_raw) if err_raw.strip() else {}
+        except Exception:
+            err_obj = {}
+        msg = str(err_obj.get("error") or err_obj.get("message") or err_raw[:300] or f"HTTP {exc.code}").strip()
+        return int(exc.code or 502), {"ok": False, "status": int(exc.code or 502), "error": msg}
+    except Exception as exc:
+        return 502, {"ok": False, "status": 502, "error": str(exc)}
+
+
+def _share_vault_list() -> Tuple[int, Dict[str, Any]]:
+    tok_present = bool(_share_vault_token())
+    code, res = _share_vault_proxy_json("GET", "/api/share", timeout=15.0)
+    if isinstance(res, dict):
+        grants = res.get("grants")
+        if grants is None:
+            grants = res.get("items")
+        if not isinstance(grants, list):
+            grants = []
+        res.setdefault("grants", grants)
+        res.setdefault("items", grants)
+        res["endpoint"] = _SHARE_VAULT_BASE
+        res["authenticated"] = tok_present
+    return code, res
+
+
+def _share_vault_create(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    import base64
+    import mimetypes
+
+    if not isinstance(payload, dict):
+        return 400, {"ok": False, "error": "Invalid JSON body"}
+
+    local_path = str(payload.get("local_path") or "").strip()
+    filename = str(payload.get("filename") or "").strip()
+    content_type = str(payload.get("content_type") or "").strip()
+    content_b64 = str(payload.get("content_base64") or "").strip()
+    raw_text = payload.get("content")
+
+    if local_path:
+        try:
+            fp = Path(local_path).expanduser().resolve()
+        except Exception as exc:
+            return 400, {"ok": False, "error": f"Invalid local path: {exc}"}
+        if not fp.is_file():
+            return 404, {"ok": False, "error": f"Local file not found: {fp}"}
+        size = fp.stat().st_size
+        if size <= 0:
+            return 400, {"ok": False, "error": "Local file is empty"}
+        if size > _SHARE_VAULT_MAX_BYTES:
+            return 413, {"ok": False, "error": f"File exceeds 25 MiB limit ({size} bytes)"}
+        raw_bytes = fp.read_bytes()
+        content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        if not filename:
+            filename = fp.name
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(fp.name)
+            content_type = guessed or "application/octet-stream"
+    else:
+        if not content_b64 and isinstance(raw_text, str) and raw_text:
+            content_b64 = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+        if not content_b64:
+            return 400, {"ok": False, "error": "Provide either local_path or an uploaded file"}
+        if not filename:
+            filename = "artifact.html"
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(filename)
+            content_type = guessed or "application/octet-stream"
+
+    mode = str(payload.get("mode") or "email-gate").strip().lower()
+    if mode not in ("public", "signed-link", "email-gate", "sso"):
+        return 400, {"ok": False, "error": f"Unsupported access mode: {mode}"}
+
+    raw_emails = payload.get("allowed_emails")
+    if isinstance(raw_emails, str):
+        allowed_emails = [e.strip() for e in raw_emails.split(",") if e.strip()]
+    elif isinstance(raw_emails, list):
+        allowed_emails = [str(e).strip() for e in raw_emails if str(e).strip()]
+    else:
+        allowed_emails = []
+
+    upstream: Dict[str, Any] = {
+        "filename": os.path.basename(filename),
+        "content_type": content_type,
+        "content_base64": content_b64,
+        "encoding": "base64",
+        "mode": mode,
+        "nda_required": bool(payload.get("nda_required", mode == "email-gate")),
+    }
+    if allowed_emails:
+        upstream["allowed_emails"] = allowed_emails
+    slug = str(payload.get("slug") or "").strip()
+    if slug:
+        upstream["slug"] = slug
+    ttl = str(payload.get("ttl") or "").strip()
+    if ttl and ttl != "none":
+        upstream["ttl"] = ttl
+
+    return _share_vault_proxy_json("POST", "/api/share", payload=upstream, timeout=45.0)
+
+
+def _share_vault_revoke(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    slug = str((payload or {}).get("slug") or "").strip()
+    if not slug:
+        return 400, {"ok": False, "error": "slug is required"}
+    quoted = urllib.parse.quote(slug, safe="")
+    return _share_vault_proxy_json("POST", f"/api/share/{quoted}/revoke", payload={}, timeout=15.0)
+
+
+SHARE_VAULT_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Share Vault · AitherOS Native</title>
+<style>
+  :root {
+    --bg: #07080B; --surf: #0C0E13; --elev: #11151E; --line: #1E2433;
+    --fg: #F1F5F9; --dim: #94A3B8; --muted: #64748B;
+    --cyan: #00E5FF; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 Inter, system-ui, -apple-system, sans-serif; min-height: 100vh; }
+  code, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--surf); position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font: 600 11px/1 "JetBrains Mono", monospace; border: 1px solid var(--line); background: var(--elev); color: var(--dim); }
+  .pill.good { color: var(--good); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .pill.bad { color: var(--bad); border-color: rgba(248,113,113,0.35); background: rgba(248,113,113,0.1); }
+  .pill.accent { color: var(--cyan); border-color: rgba(0,229,255,0.35); background: rgba(0,229,255,0.1); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button, a.btn { background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 11px; font: 600 12px/1 Inter, sans-serif; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover, a.btn:hover { border-color: var(--cyan); color: #fff; }
+  button.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  button.danger { background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.4); color: var(--bad); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 18px 28px; display: grid; grid-template-columns: 430px 1fr; gap: 14px; }
+  @media (max-width: 980px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .chdr { display: flex; align-items: center; justify-content: space-between; font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font: 600 11px/1 "JetBrains Mono", monospace; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  input[type=text], select { width: 100%; background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font: 12.5px/1.3 Inter, sans-serif; outline: none; }
+  input[type=text]:focus, select:focus { border-color: var(--cyan); }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tab { text-align: center; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--elev); color: var(--dim); font: 600 12px/1 Inter, sans-serif; cursor: pointer; }
+  .tab.active { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+  .tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tier { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--elev); cursor: pointer; display: flex; flex-direction: column; gap: 3px; text-align: left; }
+  .tier b { font-size: 12px; color: var(--fg); }
+  .tier span { font-size: 11px; color: var(--muted); }
+  .tier.active { border-color: var(--cyan); background: rgba(0,229,255,0.09); }
+  .tier.active b { color: var(--cyan); }
+  .drop { border: 1px dashed var(--line); border-radius: 8px; background: var(--elev); padding: 14px; text-align: center; cursor: pointer; color: var(--dim); transition: border-color .15s; }
+  .drop:hover, .drop.over { border-color: var(--cyan); color: var(--fg); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); cursor: pointer; }
+  .minted { background: var(--elev); border: 1px solid rgba(52,211,153,0.4); border-radius: 8px; padding: 10px; display: none; flex-direction: column; gap: 8px; }
+  .minted-row { display: flex; align-items: center; gap: 6px; }
+  .minted-row input { flex: 1; font-family: "JetBrains Mono", monospace; font-size: 11.5px; }
+  #toast { font: 12px/1.4 "JetBrains Mono", monospace; color: var(--dim); background: var(--elev); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; display: none; max-height: 130px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font: 600 10.5px/1 "JetBrains Mono", monospace; text-transform: uppercase; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid rgba(30,36,51,0.65); vertical-align: middle; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .tbl-wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">
+    <span style="color:var(--cyan)">◈</span>
+    <span id="brandTitle">Share Vault</span>
+    <span id="authPill" class="pill">Checking auth…</span>
+    <span id="epPill" class="pill mono">share.aitherium.com</span>
+  </div>
+  <div class="actions">
+    <button class="primary" onclick="loadGrants()">↻ Refresh</button>
+    <a class="btn" href="/decisions">Decisions</a>
+    <a class="btn" href="/mesh">Mesh &amp; Net</a>
+    <a class="btn" href="/">← Mission Control</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="card">
+    <div class="chdr"><span>Publish Secured Artifact</span><span id="wsLabel" class="mono">—</span></div>
+
+    <div class="tabs">
+      <button type="button" id="tabLocal" class="tab active" onclick="setSource('local')">Local File Path</button>
+      <button type="button" id="tabUpload" class="tab" onclick="setSource('upload')">Browser Upload</button>
+    </div>
+
+    <div id="srcLocal" class="field">
+      <label for="localPath">Local File Path</label>
+      <input id="localPath" type="text" class="mono" placeholder="~/aitherium-pitch-deck.html" value="~/aitherium-pitch-deck.html" />
+    </div>
+
+    <div id="srcUpload" class="field" style="display:none">
+      <label>Drop or Pick File (HTML, PDF, MD, PNG)</label>
+      <div id="dropZone" class="drop" onclick="document.getElementById('fileInput').click()">
+        <div id="dropLabel">Click or drop any file here (up to 25 MiB)</div>
+        <input id="fileInput" type="file" style="display:none" />
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Access Tier</label>
+      <div class="tier-grid">
+        <button type="button" class="tier" data-mode="public" onclick="setMode('public')">
+          <b>Public</b><span>Open direct link</span>
+        </button>
+        <button type="button" class="tier" data-mode="signed-link" onclick="setMode('signed-link')">
+          <b>Signed Link</b><span>Secret ?k= token</span>
+        </button>
+        <button type="button" class="tier active" data-mode="email-gate" onclick="setMode('email-gate')">
+          <b>Email + NDA</b><span>Gate + audit log</span>
+        </button>
+        <button type="button" class="tier" data-mode="sso" onclick="setMode('sso')">
+          <b>SSO</b><span>AitherIdentity OIDC</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="ndaRow" style="display:flex;flex-direction:column;gap:8px">
+      <label class="check"><input id="ndaCheck" type="checkbox" checked /> Require NDA clickwrap acceptance</label>
+      <div class="field">
+        <label for="allowedEmails">Allowed Emails (optional, comma-separated)</label>
+        <input id="allowedEmails" type="text" placeholder="investor@fund.com, partner@firm.com" />
+      </div>
+    </div>
+
+    <div class="row2">
+      <div class="field">
+        <label for="customSlug">Custom Slug (optional)</label>
+        <input id="customSlug" type="text" class="mono" placeholder="awz1-deck" />
+      </div>
+      <div class="field">
+        <label for="ttlSelect">Expiry TTL</label>
+        <select id="ttlSelect">
+          <option value="24h">24 hours</option>
+          <option value="7d">7 days</option>
+          <option value="14d" selected>14 days</option>
+          <option value="30d">30 days</option>
+          <option value="none">No expiry</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="mintBtn" class="primary" style="justify-content:center;padding:10px" onclick="mintShare()">◈ Mint Share Link</button>
+
+    <div id="mintedBox" class="minted">
+      <div class="chdr" style="color:var(--good)"><span>Minted Share Link</span><span id="mintedMode" class="mono">—</span></div>
+      <div class="minted-row">
+        <input id="mintedUrl" type="text" readonly />
+        <button type="button" onclick="copyText('mintedUrl')">Copy</button>
+      </div>
+      <div id="signedUrlRow" class="minted-row" style="display:none">
+        <input id="mintedSignedUrl" type="text" readonly />
+        <button type="button" onclick="copyText('mintedSignedUrl')">Copy VIP</button>
+      </div>
+    </div>
+
+    <div id="toast"></div>
+  </div>
+
+  <div class="card">
+    <div class="chdr"><span>Active Share Grants</span><span id="grantCount" class="mono">0 grants</span></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Slug / File</th><th>Tier</th><th>Views</th><th>Expires</th><th>Status</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="grantRows">
+          <tr><td colspan="6" style="color:var(--muted)">Loading Share Vault grants…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let sourceKind = "local";
+let accessMode = "email-gate";
+let uploadedFile = null;
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.style.display = "block";
+  t.textContent = msg;
+}
+function setSource(kind) {
+  sourceKind = kind;
+  document.getElementById("tabLocal").classList.toggle("active", kind === "local");
+  document.getElementById("tabUpload").classList.toggle("active", kind === "upload");
+  document.getElementById("srcLocal").style.display = kind === "local" ? "flex" : "none";
+  document.getElementById("srcUpload").style.display = kind === "upload" ? "flex" : "none";
+}
+function setMode(mode) {
+  accessMode = mode;
+  document.querySelectorAll(".tier").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+  document.getElementById("ndaRow").style.display = mode === "email-gate" ? "flex" : "none";
+}
+function handleFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const res = String(reader.result || "");
+    const b64 = res.includes(",") ? res.split(",", 2)[1] : res;
+    uploadedFile = { name: file.name, type: file.type || "application/octet-stream", base64: b64, size: file.size };
+    document.getElementById("dropLabel").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+  };
+  reader.readAsDataURL(file);
+}
+const fi = document.getElementById("fileInput");
+fi.addEventListener("change", () => handleFile(fi.files && fi.files[0]));
+const dz = document.getElementById("dropZone");
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", e => {
+  e.preventDefault(); dz.classList.remove("over");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+
+async function copyText(idOrVal, direct) {
+  const txt = direct ? idOrVal : document.getElementById(idOrVal).value;
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("Copied to clipboard: " + txt);
+  } catch (e) {
+    showToast("URL: " + txt);
+  }
+}
+
+async function applyWorkspaceTheme() {
+  try {
+    const d = await fetch("/api/workspace").then(x => x.json());
+    const tid = (d.tenant_id || "").toLowerCase();
+    const ws = (d.workspace || d.name || "").toLowerCase();
+    document.getElementById("wsLabel").textContent = `${d.workspace || d.name || "aitherium"} · ${d.tenant_id || "platform"}`;
+    if (tid.includes("garg") || ws.includes("garg")) {
+      document.documentElement.style.setProperty("--bg", "#0D1117");
+      document.documentElement.style.setProperty("--surf", "#111827");
+      document.documentElement.style.setProperty("--elev", "#161F30");
+      document.documentElement.style.setProperty("--line", "#263248");
+      document.documentElement.style.setProperty("--cyan", "#F4B740");
+      document.title = "GargBot — Share Vault";
+      document.getElementById("brandTitle").textContent = "GargBot · Share Vault";
+    }
+  } catch (e) {}
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function loadGrants() {
+  try {
+    const r = await fetch("/api/share/list").then(x => x.json());
+    const authPill = document.getElementById("authPill");
+    authPill.textContent = r.authenticated ? "Auth OK (~/.aither/auth.json)" : "No Bearer Token";
+    authPill.className = "pill " + (r.authenticated ? "good" : "warn");
+    if (r.endpoint) document.getElementById("epPill").textContent = r.endpoint.replace(/^https?:\/\//, "");
+    const grants = Array.isArray(r.grants) ? r.grants : (Array.isArray(r.items) ? r.items : []);
+    document.getElementById("grantCount").textContent = `${grants.length} grant${grants.length === 1 ? "" : "s"}`;
+    const tbody = document.getElementById("grantRows");
+    if (!r.ok && !grants.length) {
+      tbody.innerHTML = `<tr><td colspan="6" style="color:var(--warn)">${esc(r.error || "Unable to reach share.aitherium.com")}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = grants.length ? grants.map(g => {
+      const revoked = !!g.revoked;
+      const url = g.url || `https://share.aitherium.com/s/${g.slug}`;
+      const modeLbl = g.mode === "email-gate" ? (g.nda_required ? "Email + NDA" : "Email Gate")
+        : g.mode === "signed-link" ? "Signed Link"
+        : g.mode === "sso" ? "SSO" : "Public";
+      const views = g.views != null ? g.views : (g.view_count != null ? g.view_count : 0);
+      const exp = g.expires_at ? String(g.expires_at).slice(0, 16).replace("T", " ") : "Never";
+      return `<tr>
+        <td><b>${esc(g.slug)}</b><div class="mono" style="font-size:11px;color:var(--muted)">${esc(g.filename || "")}</div></td>
+        <td><span class="pill accent">${esc(modeLbl)}</span></td>
+        <td class="mono">${esc(views)}</td>
+        <td class="mono" style="font-size:11px;color:var(--dim)">${esc(exp)}</td>
+        <td><span class="pill ${revoked ? "bad" : "good"}">${revoked ? "Revoked" : "Active"}</span></td>
+        <td style="white-space:nowrap">
+          <button type="button" onclick="copyText('${esc(url)}', true)">Copy</button>
+          ${revoked ? "" : `<button type="button" class="danger" onclick="revokeGrant('${esc(g.slug)}', this)">Revoke</button>`}
+        </td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="6" style="color:var(--muted)">No shared artifacts yet. Mint one on the left.</td></tr>`;
+  } catch (e) {
+    showToast("Load error: " + e);
+  }
+}
+
+async function mintShare() {
+  const btn = document.getElementById("mintBtn");
+  btn.disabled = true;
+  btn.textContent = "Minting…";
+  try {
+    const body = {
+      mode: accessMode,
+      nda_required: document.getElementById("ndaCheck").checked,
+      allowed_emails: document.getElementById("allowedEmails").value.trim(),
+      slug: document.getElementById("customSlug").value.trim(),
+      ttl: document.getElementById("ttlSelect").value,
+    };
+    if (sourceKind === "local") {
+      body.local_path = document.getElementById("localPath").value.trim();
+    } else {
+      if (!uploadedFile) {
+        showToast("Pick or drop a file first.");
+        return;
+      }
+      body.filename = uploadedFile.name;
+      body.content_type = uploadedFile.type;
+      body.content_base64 = uploadedFile.base64;
+    }
+    const r = await fetch("/api/share/create", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }).then(x => x.json());
+    if (!r.ok) {
+      showToast("Publish failed: " + (r.error || JSON.stringify(r)));
+      return;
+    }
+    const box = document.getElementById("mintedBox");
+    box.style.display = "flex";
+    document.getElementById("mintedMode").textContent = r.mode || accessMode;
+    document.getElementById("mintedUrl").value = r.url || `https://share.aitherium.com/s/${r.slug}`;
+    if (r.signed_url) {
+      document.getElementById("signedUrlRow").style.display = "flex";
+      document.getElementById("mintedSignedUrl").value = r.signed_url;
+    } else {
+      document.getElementById("signedUrlRow").style.display = "none";
+    }
+    showToast(`Published ${r.slug || "artifact"} (${r.mode || accessMode})`);
+    await loadGrants();
+  } catch (e) {
+    showToast("Publish error: " + e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "◈ Mint Share Link";
+  }
+}
+
+async function revokeGrant(slug, btn) {
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const r = await fetch("/api/share/revoke", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({slug}),
+    }).then(x => x.json());
+    showToast(r.ok ? `Revoked ${slug}` : `Revoke failed: ${r.error || JSON.stringify(r)}`);
+    await loadGrants();
+  } catch (e) {
+    showToast("Revoke error: " + e);
+    btn.disabled = false;
+    btn.textContent = "Revoke";
+  }
+}
+
+applyWorkspaceTheme();
+loadGrants();
+</script>
+</body>
+</html>
+"""
+
+
 def _render_native_obsidian_hub(mode: str) -> str:
     cfg_map = {
         "ops": ("Ops Board", "Live fleet health, local sovereign daemons, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status and top open decisions"),
@@ -3105,6 +3632,7 @@ def _render_native_obsidian_hub(mode: str) -> str:
         ("/brain", "Brain"),
         ("/decisions", "Decisions"),
         ("/mesh", "Mesh & Net"),
+        ("/share", "Share Vault"),
         ("/studio", "Studio"),
         ("/draw", "Draw"),
         ("http://127.0.0.1:8224/#publish", "AitherOne"),
@@ -6496,7 +7024,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", "GET") != "HEAD":
+            self.wfile.write(body)
 
     def _json(
         self,
@@ -6505,6 +7034,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
 
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
@@ -6552,6 +7084,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/mesh":
             self._send(200, MESH_NETWORK_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/share":
+            self._send(200, SHARE_VAULT_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/share/list":
+            code, res = _share_vault_list()
+            self._json(code, res)
+            return
         if p == "/api/mesh/status":
             self._json(200, _native_mesh_status())
             return
@@ -6574,7 +7113,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 nav_links = [
                     ("/", "Mission Control"), ("/ops", "Ops"), ("/swarm", "Swarm"),
                     ("/fusion", "Fusion"), ("/brain", "Brain"), ("/decisions", "Decisions"),
-                    ("/mesh", "Mesh & Net"), ("/studio", "Studio"), ("/draw", "Draw"),
+                    ("/mesh", "Mesh & Net"), ("/share", "Share Vault"), ("/studio", "Studio"), ("/draw", "Draw"),
                     ("http://127.0.0.1:8224/#publish", "AitherOne"),
                 ]
                 nav_html = "".join(
@@ -6879,6 +7418,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/mesh/action":
             action = str((data or {}).get("action") or "").strip()
             self._json(200, _native_mesh_action(action))
+            return
+        if p == "/api/share/create":
+            code, res = _share_vault_create(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/share/revoke":
+            code, res = _share_vault_revoke(data if isinstance(data, dict) else {})
+            self._json(code, res)
             return
 
         if p == "/api/decisions/answer":
