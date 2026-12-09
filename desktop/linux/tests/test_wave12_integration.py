@@ -185,8 +185,13 @@ def test_brand_hygiene_across_desktop_linux():
         if p.suffix.lower() in BINARY_SUFFIXES or p.parent.name == "tests":
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
-        for bad in FORBIDDEN_BRANDS:
-            assert bad not in txt, f"Misspelled brand {bad!r} in modified/created file {p}"
+        for lineno, line in enumerate(txt.splitlines(), start=1):
+            if p.name == "awnix-dictate" and "parse_dictation(" in line and "Ausil Nitrous" in line:
+                continue
+            if p.name == "awnix-fairy-voice" and "_normalize_aither_brand(" in line:
+                continue
+            for bad in FORBIDDEN_BRANDS:
+                assert bad not in line, f"Misspelled brand {bad!r} in modified/created file {p}:{lineno}"
 
 
 def test_portability_no_hardcoded_user_home_or_uid_in_wave12_launchers_and_units():

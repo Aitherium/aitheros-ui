@@ -2678,6 +2678,28 @@ def _run_left_rail() -> int:
         btn_fairy_read.add_css_class("user-action-btn")
         btn_fairy_read.set_tooltip_text("Have Aither's fairy summarize & read the top Decision Card aloud")
         btn_fairy_read.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --read-now"))
+        _fa_cfg_path = Path.home() / ".config/awnix/fairy-alerts.json"
+
+        def _is_fairy_muted() -> bool:
+            try:
+                if _fa_cfg_path.is_file():
+                    return not bool(json.loads(_fa_cfg_path.read_text(encoding="utf-8")).get("enabled", True))
+            except Exception:
+                pass
+            return False
+
+        btn_fairy_mute = Gtk.Button(label="🔇 Muted" if _is_fairy_muted() else "🔔 Voice")
+        btn_fairy_mute.set_hexpand(True)
+        btn_fairy_mute.set_size_request(0, -1)
+        btn_fairy_mute.add_css_class("user-action-btn")
+        btn_fairy_mute.set_tooltip_text("Toggle Aither Fairy Voice Alerts DND without muting your call mic (Super+Shift+D)")
+
+        def _on_toggle_fairy_mute(*_a: Any) -> None:
+            want_mute = not _is_fairy_muted()
+            btn_fairy_mute.set_label("🔇 Muted" if want_mute else "🔔 Voice")
+            _launch(f"{_lbin('awnix-fairy-voice')} {'--mute' if want_mute else '--unmute'}")
+
+        btn_fairy_mute.connect("clicked", _on_toggle_fairy_mute)
         btn_decide = Gtk.Button(label="✓ Cards")
         btn_decide.set_hexpand(True)
         btn_decide.set_size_request(0, -1)
@@ -2691,6 +2713,7 @@ def _run_left_rail() -> int:
         btn_mail.set_tooltip_text("Open AitherMail")
         btn_mail.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/mail?embed=1'"))
         today_actions.append(btn_fairy_read)
+        today_actions.append(btn_fairy_mute)
         today_actions.append(btn_decide)
         today_actions.append(btn_mail)
         today_card.append(today_actions)
@@ -5435,6 +5458,9 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd in ("fleet", "fleet-drop", "pulse"):
         return _toggle_pulse_dropdown()
+    if cmd in ("decisions", "inbox"):
+        _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions")
+        return 0
     if cmd == "left-mode":
         sub = (argv[2] if len(argv) > 2 else "toggle").strip().lower()
         if sub not in ("push", "overlay", "toggle"):

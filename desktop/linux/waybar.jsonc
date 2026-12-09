@@ -96,12 +96,13 @@
         "on-click-middle": "awnix-vision full"
     },
     "custom/voice": {
-        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Mic MUTED — Left: Voice Dictate | Right: Unmute\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Mic LIVE — Left: Voice Dictate | Right: Mute\"}'",
+        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Hardware Mic MUTED (mutes you on calls) — Left: Voice Dictate | Right: Unmute Mic | Middle: Mute Aither Alerts\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Hardware Mic LIVE — Left: Voice Dictate | Right: Mute Mic | Middle: Mute Aither Alerts\"}'",
         "return-type": "json",
         "interval": 3,
         "signal": 10,
         "on-click": "$HOME/.local/bin/awnix-dictate toggle",
-        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
+        "on-click-middle": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
     },
     "custom/posture": {
         "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
@@ -174,10 +175,12 @@
         "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
     },
     "custom/inbox": {
-        "exec": "python3 -c \"import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:10001/decisions?status=open',timeout=1.5).read()); n=len(d.get('decisions',d) if isinstance(d,dict) else d); print(json.dumps({'text':f' {n}' if n else '','class':'waiting' if n else 'clear','tooltip':f'{n} pending decision cards — Click to open Inbox'}))\" 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox\"}'",
+        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-inbox 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox — Left: Inbox | Right: Mute Aither Alerts (Super+Shift+D)\"}'",
         "return-type": "json",
-        "interval": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions"
+        "interval": 5,
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions",
+        "on-click-right": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
     },
     "custom/user": {
         "format": "⚙",

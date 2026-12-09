@@ -1052,6 +1052,49 @@ def write_hearth_consent(
     return {"ok": True, "child_restricted": restricted, **doc}
 
 
+def read_fairy_alerts_cfg(
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    base = home or Path.home()
+    p = path or (base / ".config" / "awnix" / "fairy-alerts.json")
+    raw = _read_json_dict(p)
+    enabled = bool(raw.get("enabled", True))
+    until = raw.get("until")
+    if not enabled and until is not None:
+        try:
+            if time.time() >= float(until):
+                enabled = True
+                until = None
+        except (TypeError, ValueError):
+            pass
+    return {
+        "enabled": enabled,
+        "muted": not enabled,
+        "until": until if not enabled else None,
+        "updated_at": raw.get("updated_at") or "",
+    }
+
+
+def write_fairy_alerts_cfg(
+    enabled: bool,
+    *,
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    notify_daemon: bool = True,
+) -> Dict[str, Any]:
+    base = home or Path.home()
+    p = path or (base / ".config" / "awnix" / "fairy-alerts.json")
+    doc: Dict[str, Any] = {
+        "enabled": bool(enabled),
+        "updated_at": round(time.time(), 3),
+    }
+    _atomic_write_json(p, doc)
+    if notify_daemon and home is None and path is None:
+        _launch_detached([_resolve_bin("awnix-fairy-voice"), "--unmute" if enabled else "--mute", "--quiet"])
+    return {"ok": True, "muted": not bool(enabled), **doc}
+
+
 def apply_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Dict[str, Any]:
     sid = str(style_id or "aither").strip().lower()
     pal = WEAR_PALETTES.get(sid)
@@ -1911,6 +1954,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             mt = read_mesh_target()
             wl = read_worker_lending()
             hc = read_hearth_consent()
+            fa = read_fairy_alerts_cfg()
             child_restricted = bool(pol.get("child_restricted"))
             mdm_strip.set_text(
                 f"MDM · Mesh: {mt.get('target', 'auto')} ({mt.get('posture', 'fleet-multi')}) · "
@@ -2086,6 +2130,18 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             elif cur == "bluetooth":
                 bt = snap["bluetooth"]
                 _section_lbl("FAIRIES, VOICE LOOP & ALERTS")
+                fa_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                fa_on = bool(fa.get("enabled", True))
+                fa_btn = Gtk.Button(label=f"Aither Voice Alerts: {'ON' if fa_on else 'MUTED (DND)'}")
+                fa_btn.add_css_class("cc-pill")
+                if fa_on:
+                    fa_btn.add_css_class("accent")
+                fa_btn.set_hexpand(True)
+                fa_btn.set_tooltip_text("Mute or unmute Aither speaking Decision Cards & desktop alerts aloud (Super+Shift+D). Auto-mutes on active calls.")
+                fa_btn.connect("clicked", lambda *_: (write_fairy_alerts_cfg(not fa_on), cache.refresh_async(), _render_tab()))
+                fa_row.append(fa_btn)
+                body_box.append(fa_row)
+
                 fv_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 cv_on = bool(hc.get("continuous_voice"))
                 cv_btn = Gtk.Button(label=f"Auto-Relisten Voice: {'ON' if cv_on else 'OFF'}")
@@ -2245,6 +2301,18 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 mrow.append(msc)
                 mrow.append(mlbl)
                 body_box.append(mrow)
+
+                farow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                fa_on = bool(fa.get("enabled", True))
+                fabtn = Gtk.Button(label=f"Aither Alerts & Cards: {'SPEAKING' if fa_on else 'MUTED (DND)'}")
+                fabtn.add_css_class("cc-pill")
+                if fa_on:
+                    fabtn.add_css_class("accent")
+                fabtn.set_hexpand(True)
+                fabtn.set_tooltip_text("Silence Aither speaking Decision Cards & alerts without muting your call mic (Super+Shift+D)")
+                fabtn.connect("clicked", lambda *_: (write_fairy_alerts_cfg(not fa_on), cache.refresh_async(), _render_tab()))
+                farow.append(fabtn)
+                body_box.append(farow)
 
                 if au["sinks"]:
                     _section_lbl("OUTPUT DEVICES")

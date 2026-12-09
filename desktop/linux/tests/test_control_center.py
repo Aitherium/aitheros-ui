@@ -413,4 +413,26 @@ def test_aitherchat_dm_composer_layout_regression():
     assert 'id="dm-input"' in dm_html
 
 
+def test_fairy_alerts_dnd_toggle_roundtrip(tmp_path):
+    cc = _load_cc()
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is True
+
+    res_off = cc.write_fairy_alerts_cfg(False, home=tmp_path, notify_daemon=False)
+    assert res_off["ok"] is True and res_off["enabled"] is False and res_off["muted"] is True
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is False
+
+    # Expired timed mute auto-restores enabled=True
+    p = tmp_path / ".config" / "awnix" / "fairy-alerts.json"
+    p.write_text(json.dumps({"enabled": False, "until": 100.0}), encoding="utf-8")
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is True
+
+    res_on = cc.write_fairy_alerts_cfg(True, home=tmp_path, notify_daemon=False)
+    assert res_on["ok"] is True and res_on["enabled"] is True and res_on["muted"] is False
+
+    src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")
+    assert "Aither Alerts & Cards:" in src
+    assert "Aither Voice Alerts:" in src
+
+
+
 

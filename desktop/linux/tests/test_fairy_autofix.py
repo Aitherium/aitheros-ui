@@ -540,6 +540,115 @@ def test_submit_answer_detailed_surfaces_exact_http_error_and_bubble_autodismiss
     assert "engaged = false;" in win_bubble
 
 
+def test_pw_dump_call_and_camera_detection_and_speech_dnd_gate(tmp_path):
+    mod = _load_fairy_module()
+
+    # 1. Idle/suspended PipeWire nodes + self echo-cancel/pw-record must NOT look busy
+    idle_pw = [
+        {
+            "id": 36,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {"media.class": "Stream/Input/Audio", "node.name": "echo-cancel-capture"},
+            },
+        },
+        {
+            "id": 53,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "pw-record",
+                    "application.process.binary": "pw-record",
+                    "application.process.id": "12345",
+                },
+            },
+        },
+        {
+            "id": 52,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "suspended",
+                "props": {"media.class": "Video/Source", "media.role": "Camera", "node.name": "v4l2_input.cam0"},
+            },
+        },
+    ]
+    assert mod._is_external_mic_busy(pw_dump_objects=idle_pw) == (False, "")
+
+    # 2. Active Chromium call input stream MUST trigger busy without pactl
+    call_pw = idle_pw + [
+        {
+            "id": 107,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "Chromium input",
+                    "application.process.binary": "chromium-browser",
+                    "application.process.id": "2182283",
+                },
+            },
+        },
+    ]
+    busy, app = mod._is_external_mic_busy(pw_dump_objects=call_pw)
+    assert busy is True and "Chromium" in app
+
+    # 3. Running webcam on video call (even if user muted mic!) MUST trigger auto-DND
+    cam_pw = [
+        {
+            "id": 52,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Video/Source",
+                    "media.role": "Camera",
+                    "node.description": "Laptop Webcam Module",
+                },
+            },
+        },
+    ]
+    cam_busy, cam_app = mod._is_external_mic_busy(pw_dump_objects=cam_pw)
+    assert cam_busy is True and "Camera" in cam_app
+
+    # 4. Manual mute + timed mute expiry + speak_as_fairy gating (unprompted blocked, force=True allowed)
+    cfg = tmp_path / "fairy-alerts.json"
+    with mock.patch.object(mod, "FAIRY_CFG_FILE", cfg), \
+         mock.patch.object(mod, "_log_history") as _log_m, \
+         mock.patch.object(mod, "_synthesize_chatterbox", return_value=b"RIFF") as synth_m, \
+         mock.patch.object(mod, "_surface_visual_fairy_bubble"), \
+         mock.patch.object(mod, "_play_via_fairy_or_local", return_value=True):
+        mod._set_alerts_enabled(False, notify_ui=False, path=cfg)
+        assert mod._alerts_enabled() is False
+        assert mod.speak_as_fairy("New decision card waiting.", force=False) is False
+        assert synth_m.call_count == 0
+
+        # Explicit user read (--read-now / force=True) still speaks
+        assert mod.speak_as_fairy("Explicit read request.", force=True) is True
+        assert synth_m.call_count == 1
+
+        # Expired timed mute auto-unmutes
+        cfg.write_text(json.dumps({"enabled": False, "until": 1.0}), encoding="utf-8")
+        assert mod._alerts_enabled() is True
+
+        # Active video call suppresses unprompted speech even when manual DND is off
+        with mock.patch.object(mod, "_cached_external_call_busy", return_value=(True, "Chromium input")):
+            assert mod.speak_as_fairy("Card during call.", force=False) is False
+            assert synth_m.call_count == 1
+
+    # 5. Waybar inbox JSON reflects active / manual DND / auto-call DND states cleanly
+    p_on = mod._waybar_inbox_payload(open_count=2, alerts_enabled=True, call_busy=(False, ""))
+    assert p_on["class"] == "waiting" and "\uf0a2" in p_on["text"] and "2" in p_on["text"]
+    p_dnd = mod._waybar_inbox_payload(open_count=2, alerts_enabled=False, call_busy=(False, ""))
+    assert p_dnd["class"] == "dnd" and "\uf1f6" in p_dnd["text"] and "MUTED" in p_dnd["tooltip"]
+    p_call = mod._waybar_inbox_payload(open_count=1, alerts_enabled=True, call_busy=(True, "Chromium input"))
+    assert p_call["class"] == "call-dnd" and "\uf1f6" in p_call["text"] and "Chromium input" in p_call["tooltip"]
+
+
+
 
 
 
