@@ -130,7 +130,7 @@ def _read_owner_bearer() -> str:
     return ""
 
 
-def _local_json_any_scheme(host_port: str, path: str, *, method: str = "GET", payload: Optional[Dict[str, Any]] = None, timeout: float = 2.0, auth: bool = False) -> Dict[str, Any]:
+def _local_json_any_scheme(host_port: str, path: str, *, method: str = "GET", payload: Optional[Dict[str, Any]] = None, timeout: float = 2.0, auth: bool = False, prefer_http: bool = False) -> Dict[str, Any]:
     hdrs: Dict[str, str] = {"Accept": "application/json"}
     if auth:
         tok = _read_owner_bearer()
@@ -142,7 +142,8 @@ def _local_json_any_scheme(host_port: str, path: str, *, method: str = "GET", pa
         hdrs["Content-Type"] = "application/json"
 
     last_err = ""
-    for scheme in ("https", "http"):
+    schemes = ("http", "https") if (prefer_http or host_port.endswith((":8797", ":8799", ":9446"))) else ("https", "http")
+    for scheme in schemes:
         url = f"{scheme}://{host_port}{path}"
         req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
         try:
