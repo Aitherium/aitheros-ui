@@ -73,10 +73,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "screen_poll_s": 3.0,
     "camera_poll_s": 1.0,
     "idle_camera_sleep_s": 120.0,
-    "surprise_threshold": 2.1,
-    "min_raw_surprise": 0.055,
-    "min_tile_delta": 0.14,
-    "min_look_floor_s": 6.0,
+    "surprise_threshold": 2.4,
+    "min_raw_surprise": 0.09,
+    "min_tile_delta": 0.18,
+    "min_look_floor_s": 10.0,
     "endpoint": "",
     "model": "",
 }
@@ -1047,15 +1047,15 @@ class VisionPredictCoordinator:
             raw_surp,
             z_score,
             t_delta,
-            surprise_threshold=float(cfg.get("surprise_threshold", 2.1)),
-            min_raw_surprise=float(cfg.get("min_raw_surprise", 0.055)),
-            min_tile_delta=float(cfg.get("min_tile_delta", 0.14)),
+            surprise_threshold=float(cfg.get("surprise_threshold", 2.4)),
+            min_raw_surprise=float(cfg.get("min_raw_surprise", 0.09)),
+            min_tile_delta=float(cfg.get("min_tile_delta", 0.18)),
         )
         wants_look = force_look or plan["action"] in ("look_vlm", "flag_attention")
         paced_ok = force_look or should_look_paced(
             ts - st.last_look_ts,
             st.last_latency_s,
-            floor_s=float(cfg.get("min_look_floor_s", 6.0)),
+            floor_s=float(cfg.get("min_look_floor_s", 10.0)),
         )
         if not wants_look or not paced_ok:
             return {

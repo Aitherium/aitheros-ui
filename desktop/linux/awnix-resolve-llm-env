@@ -35,17 +35,11 @@ else
   OFFLINE="1"
 fi
 
-EMBED_LINES=""
-if curl -sf --max-time 1.5 http://100.64.0.1:8229/v1/models >/dev/null 2>&1; then
-  EMBED_LINES="AITHER_EMBEDDINGS_URL=http://100.64.0.1:8229/v1
-AITHER_EMBED_SPACE=aither-code-embed
-AITHER_EMBED_MODEL=aither-code-embed
-AITHER_EMBED_PROBE_TIMEOUT=1.5
-AITHER_EMBED_PROBE_CONNECT_TIMEOUT=1.0"
-else
-  EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.8
-AITHER_EMBED_PROBE_CONNECT_TIMEOUT=0.5"
-fi
+# Fast-fail embedding probe budgets so interactive voice turns NEVER stall 4s+ probing
+# offline/remote embedding services (and never mismatch existing 384-d local graph vectors).
+EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.6
+AITHER_EMBED_PROBE_CONNECT_TIMEOUT=0.4
+AITHER_EMBED_PROBE_BUDGET=1.0"
 
 VISION_LINES=""
 if curl -sf --max-time 1.5 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then

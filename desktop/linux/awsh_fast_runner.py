@@ -477,7 +477,9 @@ def _install_patches() -> None:
     OpenAIProvider.chat_stream = _budgeted_chat_stream
 
     async def _fast_classify_intent(self, message: str, history=None, effort=None):
-        if effort is None and _is_trivial_turn(message):
+        is_voice = (message or "").lstrip().startswith("[Voice mode on ")
+        actual_msg = _extract_voice_utterance(message) if is_voice else (message or "")
+        if effort is None and _is_trivial_turn(actual_msg):
             return IntentDecision(
                 intent="conversation",
                 effort=1,
@@ -486,7 +488,18 @@ def _install_patches() -> None:
                 requires_grounding=False,
                 source="fast_trivial",
             )
-        return await _orig_classify(self, message, history=history, effort=effort)
+        dec = await _orig_classify(self, actual_msg, history=history, effort=effort)
+        # Keep non-deep interactive voice turns at effort<=2 so adk does NOT inject
+        # verbose [INTENT]/[PLAN+PREDICT]/[ORCHESTRATE]/[CREATE] prose into spoken replies!
+        if is_voice and effort is None and not _VOICE_DEEP_RE.search(actual_msg):
+            try:
+                if int(getattr(dec, "effort", 2) or 2) > 2:
+                    dec.effort = 2
+                if hasattr(dec, "reasoning_depth"):
+                    dec.reasoning_depth = "skip"
+            except Exception:
+                pass
+        return dec
 
     async def _fast_stream_react(
         self,
