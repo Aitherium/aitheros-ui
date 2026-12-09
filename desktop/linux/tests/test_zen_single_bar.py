@@ -268,4 +268,92 @@ def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
         assert "#custom-fairy.dnd" in raw and "#custom-fairy.call-dnd" in raw, f"{css_name} missing DND fairy styles"
 
 
+def test_dual_topbar_zen_mode_switches_to_unified_inline_taskbar_and_restores_dual_in_command():
+    """GargBot/dual-bar laptops must never lose their taskbar in Zen Mode."""
+    from unittest import mock
+
+    ad = _load("aither_desktop_dual_zen_test", AITHER_DESKTOP_BIN)
+    bs = _load("awnix_bars_sync_dual_zen_test", BARS_SYNC_BIN)
+    assert bs.effective_bar_mode(is_zen=True, top_bar_mode="dual") == "single"
+    assert bs.effective_bar_mode(is_zen=False, top_bar_mode="dual") == "dual"
+    assert bs.effective_bar_mode(is_zen=False, top_bar_mode="single") == "single"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-garg-dual-zen-") as td:
+        home = Path(td)
+        cfg_path = home / ".config" / "awnix" / "desktop.json"
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps({
+            "schema": 1,
+            "layout_mode": "command",
+            "top_bar_mode": "dual",
+            "theme": "gargbot",
+            "brand": "GargBot",
+            "tenant": "tnt_garg",
+        }), encoding="utf-8")
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res_zen = ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
+
+        assert res_zen["zen"] is True
+        assert res_zen["top_bar_mode"] == "dual"
+        assert res_zen["effective_top_bar_mode"] == "single"
+        wb_zen = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert wb_zen["height"] == 32
+        assert "custom/win-0" in wb_zen["modules-left"]
+        assert "custom/ws-add" in wb_zen["modules-left"]
+        assert "custom/minimized" in wb_zen["modules-left"]
+        assert wb_zen["custom/menu"]["format"] == "◈ GargBot"
+        assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in calls
+
+        # Returning to Command Mode restores dual waybar.jsonc + Row 2 taskbar
+        calls.clear()
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res_cmd = ad.apply_layout_command(
+                "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
+
+        assert res_cmd["zen"] is False
+        assert res_cmd["top_bar_mode"] == "dual"
+        assert res_cmd["effective_top_bar_mode"] == "dual"
+        wb_cmd = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert wb_cmd["height"] == 30
+        assert "custom/win-0" not in wb_cmd["modules-left"]
+        assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in calls
+        assert ["systemctl", "--user", "start", "awnix-taskbar-top.service"] in calls
+
+
+def test_workspace_pill_tooltip_escapes_pango_ampersand():
+    """Waybar parses custom tooltip as Pango markup; raw '&' breaks tooltip & spams logs."""
+    import xml.etree.ElementTree as ET
+
+    sm = _load("awnix_shell_mode_pango_test", LINUX_DIR / "awnix-shell-mode")
+    with tempfile.TemporaryDirectory(prefix="awnix-pango-") as td:
+        home = Path(td)
+        (home / ".config" / "awnix").mkdir(parents=True)
+        payload = sm.workspace_pill_payload(cfg_path=home / ".config" / "awnix" / "desktop.json", home=home)
+        tip = payload["tooltip"]
+        assert "&amp;" in tip
+        ET.fromstring(f"<markup>{tip}</markup>")
+
+
 

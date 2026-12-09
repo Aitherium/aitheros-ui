@@ -241,6 +241,19 @@ def get_top_bar_mode(cfg: Dict[str, Any]) -> str:
     return "dual" if mode == "dual" else "single"
 
 
+def effective_top_bar_mode(cfg: Dict[str, Any]) -> str:
+    """Return active Waybar top-bar mode ('single' or 'dual').
+
+    Zen Mode stops Row 2 (`awnix-taskbar-top.service`), so Zen Mode must always render
+    the unified 32px single bar (`waybar-unified.jsonc` with inline `custom/win-0..5`
+    open-windows taskbar) even when `desktop.json` preserves `top_bar_mode='dual'` for
+    Command Mode — otherwise Zen Mode has zero taskbar anywhere on screen.
+    """
+    if is_zen_mode(cfg):
+        return "single"
+    return get_top_bar_mode(cfg)
+
+
 def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Return a full theme dict for rendering CSS without mutating string cfg['theme']."""
     raw_th = cfg.get("theme")
@@ -821,9 +834,29 @@ tooltip {{
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
 #custom-voice, #custom-fairy, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
 #battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout,
-#custom-inbox, #custom-user, #custom-recording {{
+#custom-inbox, #custom-user, #custom-recording, #custom-ws-add, #custom-workspace,
+#custom-hw, #custom-pulse, #custom-mode, #custom-minimized {{
     padding: 0 8px;
     color: {fg_dim};
+}}
+#custom-ws-add {{
+    color: {muted};
+    font-weight: 700;
+    padding: 0 7px;
+}}
+#custom-ws-add:hover {{ color: {fg}; }}
+#custom-workspace {{
+    color: {fg};
+    font-weight: 600;
+    padding: 0 9px;
+    margin: 3px 4px;
+    border-radius: 6px;
+    background: {pill_bg};
+    border: 1px solid {border_hairline};
+}}
+#custom-workspace:hover {{
+    border-color: {_rgba(accent, 0.55)};
+    color: {fg};
 }}
 #custom-menu {{
     color: {menu_color};
@@ -915,6 +948,23 @@ tooltip {{
 }}
 #custom-win-0.empty, #custom-win-1.empty, #custom-win-2.empty,
 #custom-win-3.empty, #custom-win-4.empty, #custom-win-5.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+#custom-minimized.has-minimized {{
+    background: {_rgba(warn, 0.14)};
+    border: 1px solid {_rgba(warn, 0.45)};
+    color: {warn};
+    border-radius: 6px;
+    padding: 0 8px;
+    margin: 3px 2px;
+    font-weight: 600;
+    font-size: 9pt;
+}}
+#custom-minimized.empty {{
     background: transparent;
     border: none;
     padding: 0;
@@ -1197,14 +1247,14 @@ def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]
         return raw_text
 
 
-def sync_waybar_config(
+def _sync_waybar_config_with_change(
     top_bar_mode: str,
     *,
     waybar_dir: Optional[Path] = None,
     src_dir: Optional[Path] = None,
     brand_info: Optional[Dict[str, Any]] = None,
-) -> Optional[Path]:
-    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+) -> Tuple[Optional[Path], bool]:
+    """Atomically sync ~/.config/waybar/config.jsonc and report whether contents changed."""
     wb_dir = waybar_dir or WAYBAR_DIR
     wb_dir.mkdir(parents=True, exist_ok=True)
     fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
@@ -1217,10 +1267,32 @@ def sync_waybar_config(
     ]
     src = next((c for c in candidates if c is not None and c.is_file()), None)
     if src is None:
-        return None
+        return None, False
     dst = wb_dir / "config.jsonc"
     text = _brand_waybar_config_text(src.read_text(encoding="utf-8"), brand_info)
+    try:
+        if dst.is_file() and dst.read_text(encoding="utf-8") == text:
+            return dst, False
+    except OSError:
+        pass
     _atomic_write(dst, text)
+    return dst, True
+
+
+def sync_waybar_config(
+    top_bar_mode: str,
+    *,
+    waybar_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+    dst, _ = _sync_waybar_config_with_change(
+        top_bar_mode,
+        waybar_dir=waybar_dir,
+        src_dir=src_dir,
+        brand_info=brand_info,
+    )
     return dst
 
 
@@ -1233,15 +1305,15 @@ def apply_topbar_mode(
     src_dir: Optional[Path] = None,
 ) -> str:
     mode = get_top_bar_mode(cfg)
-    zen = is_zen_mode(cfg)
+    eff_mode = effective_top_bar_mode(cfg)
     brand_info = resolve_brand_info(cfg)
-    sync_waybar_config(mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
+    sync_waybar_config(eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
     tdir = theme_dir or THEME_DIR
     _atomic_write(tdir / "waybar.css", wb_css)
     _atomic_write(tdir / "waybar-unified.css", wb_css)
     if reload_services and shutil.which("systemctl"):
-        if mode == "single" or zen:
+        if eff_mode == "single":
             subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         else:
             subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
@@ -1527,7 +1599,7 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
     zen = is_zen_mode(cfg)
-    top_bar_mode = get_top_bar_mode(cfg)
+    eff_top_bar_mode = effective_top_bar_mode(cfg)
     unified = is_unified_shell_enabled(cfg_dir)
     st["unified_shell"] = unified
 
@@ -1540,11 +1612,13 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         st["bottom_dock"] = False
         st["right_rail"] = False
     else:
-        # Top bar & Row 2 taskbar enforcement
-        sync_waybar_config(top_bar_mode, brand_info=resolve_brand_info(cfg))
+        # Top bar & Row 2 taskbar enforcement (Zen always renders unified 32px inline taskbar)
+        _, wb_changed = _sync_waybar_config_with_change(eff_top_bar_mode, brand_info=resolve_brand_info(cfg))
         if not _unit_active("awnix-waybar-top.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        if top_bar_mode == "single" or zen:
+        elif wb_changed:
+            subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        if eff_top_bar_mode == "single":
             if _unit_active("awnix-taskbar-top.service"):
                 subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         else:
@@ -2019,7 +2093,10 @@ def apply_layout_command(
 
         save_config(cfg, cfg_path)
     top_bar_mode = get_top_bar_mode(cfg)
-    sync_waybar_config(top_bar_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg))
+    eff_mode = effective_top_bar_mode(cfg)
+    _, wb_changed = _sync_waybar_config_with_change(
+        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg)
+    )
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
     tdir = theme_dir or THEME_DIR
     _atomic_write(tdir / "waybar.css", wb_css)
@@ -2027,7 +2104,8 @@ def apply_layout_command(
 
     if live:
         if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wb_action = "restart" if wb_changed else "start"
+            subprocess.run(["systemctl", "--user", wb_action, "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if zen:
             if shutil.which("systemctl"):
                 subprocess.run(
@@ -2078,7 +2156,7 @@ def apply_layout_command(
             apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "theme": cfg.get("theme")}
+    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
 
 
 _CUSTOMER_INTERNAL_GAME_IDS = frozenset({
