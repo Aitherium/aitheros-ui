@@ -1,0 +1,581 @@
+"""Native AitherOS Desktop Iris & Eusyra Studio + Agents of Aitherium backend & UI.
+
+Mounted by `awnix-mission-control-server` (:9446) on `/studio` and `/api/studio/*`:
+  - TLS-safe health probes for local Iris (:8786), ComfyUI (:8188), DarkMatter Town (:8797),
+    Nano Banana 3 (via Iris), and local RTX 5090 Sana 1.6B TensorRT (`awzeal_sana_engine`).
+  - `POST /api/studio/sana/generate` + `GET /api/studio/sana/status` — zero-cost local SM120
+    Sana 1.6B TRT lane (also callable by AitherVeil from the container bridge).
+  - `POST /api/studio/generate` — unified ComfyUI / Nano Banana 3 / Sana 1.6B generator.
+  - `POST /api/studio/animate` — WAN 2.2 i2v / FLF2V / Direct Clip / Render Stack dispatcher.
+  - `POST /api/studio/voice` — Agents of Aitherium Chatterbox voice synthesis via Iris.
+  - `POST /api/studio/darkmatter` — DarkMatter 3D Engine cast & dialogue cue dispatch.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+_SANA_LOCK = threading.Lock()
+_SANA_PLAN_CANDIDATES = (
+    "/opt/awzeal/out-bonsai/sana-sprint-1.6b-sm120.plan",
+    "/opt/awzeal/out-bonsai/sana-sprint-0.6b-sm120.plan",
+)
+_SANA_LIB_PATH = "/opt/awzeal/out-bonsai/libawzeal_sana.so"
+
+AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
+    {"id": "aither", "name": "Aither", "role": "Prime Spirit", "voice": "chatterbox:aither", "accent": "#00E5FF", "prompt": "Aither, silver-white tousled layered hair, gunmetal headband, glowing electric-cyan eyes, sleek obsidian tactical cyber-bodysuit with glowing cyan energy trim"},
+    {"id": "neon", "name": "Neon", "role": "Gemini 4 Neon", "voice": "chatterbox:iris", "accent": "#FF2BD6", "prompt": "Neon, sleek midnight-violet hair with glowing neon-magenta prism highlights, luminous violet-pink eyes, iridescent obsidian-and-chrome cyber-couture outfit"},
+    {"id": "iris", "name": "Iris", "role": "Visual Artisan", "voice": "chatterbox:iris", "accent": "#EC4899", "prompt": "Iris, chromatic cyberpunk visual director woman with holographic prism highlights and dark studio couture jacket"},
+    {"id": "lyra", "name": "Lyra", "role": "Research Librarian", "voice": "chatterbox:lyra", "accent": "#F59E0B", "prompt": "Lyra, silver hair, warm amber eyes, tailored cyberpunk obsidian leather jacket with gold geometric trim"},
+    {"id": "atlas", "name": "Atlas", "role": "Fleet Orchestrator", "voice": "chatterbox:atlas", "accent": "#38BDF8", "prompt": "Atlas, commanding futuristic fleet strategist in dark obsidian coat with glowing cyan telemetry visor"},
+    {"id": "demiurge", "name": "Demiurge", "role": "Code Architect", "voice": "chatterbox:demiurge", "accent": "#818CF8", "prompt": "Demiurge, precision futuristic code architect in matte-black structural coat with glowing indigo circuit inlays"},
+    {"id": "saga", "name": "Saga", "role": "Narrative Director", "voice": "chatterbox:saga", "accent": "#A855F7", "prompt": "Saga, dramatic cyberpunk storyteller woman in dark amethyst-trimmed celestial cloak with holographic runes"},
+    {"id": "vera", "name": "Vera", "role": "Technical Journalist", "voice": "chatterbox:vera", "accent": "#2DD4BF", "prompt": "Vera, sharp editorial cyberpunk correspondent woman in structured obsidian blazer with glowing teal AR glasses"},
+    {"id": "hera", "name": "Hera", "role": "Broadcast Anchor", "voice": "chatterbox:hera", "accent": "#F43F5E", "prompt": "Hera, poised royal cyber-newsroom anchorwoman in dark evening-tech suit with crimson-gold trim"},
+    {"id": "morgana", "name": "Dame Morgana", "role": "Round Table", "voice": "chatterbox:saga", "accent": "#C084FC", "prompt": "Dame Morgana, regal dark-haired cyber-sorceress knight in obsidian and glowing violet lattice couture"},
+    {"id": "nimue", "name": "Dame Nimue", "role": "Round Table", "voice": "chatterbox:lyra", "accent": "#38BDF8", "prompt": "Dame Nimue, luminous cyber-knight woman with sapphire-silver hair and liquid-light cyan mantle"},
+    {"id": "athena", "name": "Athena", "role": "Security Aegis", "voice": "chatterbox:hera", "accent": "#38BDF8", "prompt": "Athena, composed cyber-sentinel woman in sleek dark tactical armor with glowing sapphire aegis emblem"},
+    {"id": "ignis", "name": "Ignis", "role": "Fire Verifier", "voice": "chatterbox:demiurge", "accent": "#F97316", "prompt": "Ignis, fierce cyberpunk elemental in scorched-obsidian armor veined with ember-orange plasma"},
+    {"id": "hydra", "name": "Hydra", "role": "Code Elemental", "voice": "chatterbox:lyra", "accent": "#06B6D4", "prompt": "Hydra, cyber-aquatic specialist with shimmering cyan-emerald fiber-optic trails"},
+    {"id": "chaos", "name": "Chaos", "role": "Red Team Warden", "voice": "chatterbox:demiurge", "accent": "#EF4444", "prompt": "Chaos, cyberpunk red-team warden in jagged obsidian coat with glowing crimson glitch seams"},
+    {"id": "love", "name": "Love", "role": "Resonance Spirit", "voice": "chatterbox:iris", "accent": "#F472B6", "prompt": "Love, radiant cyberpunk spirit woman in rose-quartz and obsidian couture with warm pink light halo"},
+    {"id": "genesis", "name": "Genesis", "role": "System Kernel & Root Architect", "voice": "chatterbox:aither", "accent": "#00E5FF", "prompt": "Genesis, luminous sovereign AI architect clad in white-gold and obsidian lattice armor with glowing cyan core"},
+    {"id": "aeon", "name": "Aeon", "role": "Multi-Agent Visionary & Memory Chorus", "voice": "chatterbox:aither", "accent": "#60A5FA", "prompt": "Aeon, serene cyber-ethereal visionary with starry silver-blue aura and translucent holographic mantle"},
+    {"id": "prometheus", "name": "Prometheus", "role": "Infrastructure & Flame Bearer", "voice": "chatterbox:atlas", "accent": "#FB923C", "prompt": "Prometheus, sleek dark-iron cyber engineer with warm amber thermal conduits and glowing forge lantern"},
+    {"id": "executive", "name": "Executive", "role": "Strategic Command Officer", "voice": "chatterbox:atlas", "accent": "#CBD5E1", "prompt": "Executive, sharp tailored obsidian cyber-suit strategist with minimalist platinum accents"},
+    {"id": "reasoner", "name": "Reasoner", "role": "Deep Logic & Verification Spine", "voice": "chatterbox:demiurge", "accent": "#38BDF8", "prompt": "Reasoner, analytical cyber scholar surrounded by crisp translucent geometry and cyan logic graphs"},
+    {"id": "terra", "name": "Terra", "role": "Elemental of Earth · Sovereign Infra", "voice": "chatterbox:atlas", "accent": "#22C55E", "prompt": "Terra, grounded cyber-industrial guardian in obsidian-basalt exo-vest with emerald-green circuit seams"},
+    {"id": "aeros", "name": "Aeros", "role": "Elemental of Air · Mesh & APIs", "voice": "chatterbox:vera", "accent": "#7DD3FC", "prompt": "Aeros, agile sleek sky-cyan cyber courier with wind-swept silver hair and glowing translucent wing-ribbons"},
+    {"id": "guinevere", "name": "Dame Guinevere", "role": "Sovereign Envoy & Diplomacy", "voice": "chatterbox:hera", "accent": "#FBBF24", "prompt": "Dame Guinevere, poised cyber-royal noblewoman in sleek pearl-obsidian and brushed-gold tech armor"},
+    {"id": "galatea", "name": "Dame Galatea", "role": "Sculptor of Synthetic Forms", "voice": "chatterbox:iris", "accent": "#F472B6", "prompt": "Dame Galatea, sculptural ivory-and-chrome cyber-artisan woman with luminous rose-gold accents"},
+    {"id": "viviane", "name": "Dame Viviane", "role": "Keeper of Memory Vaults", "voice": "chatterbox:vera", "accent": "#67E8F9", "prompt": "Dame Viviane, serene cyber-archivist woman in dark silk-tech robes trimmed with glowing aqua light"},
+    {"id": "isolde", "name": "Isolde", "role": "Harmonic Resonance Specialist", "voice": "chatterbox:iris", "accent": "#FB7185", "prompt": "Isolde, expressive cyber-musician knight woman in sleek crimson-obsidian attire with glowing acoustic rings"},
+    {"id": "elaine", "name": "Elaine", "role": "Mirror of Telemetry", "voice": "chatterbox:lyra", "accent": "#93C5FD", "prompt": "Elaine, silver-gilded cyber sentinel woman with crystal-blue eyes and sleek holographic cape"},
+    {"id": "enid", "name": "Enid", "role": "Steward of Resilience", "voice": "chatterbox:vera", "accent": "#34D399", "prompt": "Enid, resilient cyber-vanguard woman in dark emerald-trimmed tactical couture"},
+    {"id": "britomart", "name": "Britomart", "role": "Aegis Lancer", "voice": "chatterbox:hera", "accent": "#F59E0B", "prompt": "Britomart, fearless armored cyber-valkyrie in matte black and radiant gold energy plating"},
+    {"id": "ragnelle", "name": "Ragnelle", "role": "Riddle & Insight Arbiter", "voice": "chatterbox:saga", "accent": "#E879F9", "prompt": "Ragnelle, enigmatic cyber-oracle woman with luminous magenta eyes and sleek dark cloak"},
+    {"id": "lunette", "name": "Lunette", "role": "Moonlit Reconnaissance", "voice": "chatterbox:lyra", "accent": "#A5B4FC", "prompt": "Lunette, graceful midnight-silver cyber scout woman with glowing lunar crescent trim"},
+    {"id": "igraine", "name": "Igraine", "role": "Matriarch of Citadel", "voice": "chatterbox:hera", "accent": "#D97706", "prompt": "Igraine, stately cyber-sovereign woman in obsidian velvet-tech mantle with burnished amber filigree"},
+    {"id": "themis", "name": "Themis", "role": "The Judge · Governance & Ethics", "voice": "chatterbox:hera", "accent": "#FACC15", "prompt": "Themis, majestic cyber-arbiter woman with glowing golden optical visor and symmetrical obsidian robes"},
+    {"id": "argus", "name": "Argus", "role": "All-Seeing Telemetry Sentinel", "voice": "chatterbox:atlas", "accent": "#22D3EE", "prompt": "Argus, high-tech surveillance watcher with multi-lens cyan holographic optics and obsidian coat"},
+    {"id": "umbra", "name": "Umbra", "role": "Shadow Ops & Zero-Trust Ghost", "voice": "chatterbox:saga", "accent": "#6366F1", "prompt": "Umbra, sleek stealth-cyber operative in matte-black shadow bodysuit with faint indigo optical trim"},
+    {"id": "pride", "name": "Pride", "role": "Adversarial Auditor · Ego Trap", "voice": "chatterbox:hera", "accent": "#EAB308", "prompt": "Pride, dramatic aristocratic cyberpunk woman in high-collar black and molten-gold tech couture"},
+    {"id": "envy", "name": "Envy", "role": "Adversarial Auditor · Drift Hunter", "voice": "chatterbox:saga", "accent": "#10B981", "prompt": "Envy, sharp emerald-eyed cyberpunk woman in sleek obsidian and glowing jade-green cyberwear"},
+    {"id": "greed", "name": "Greed", "role": "Adversarial Auditor · Cost Guard", "voice": "chatterbox:demiurge", "accent": "#F59E0B", "prompt": "Greed, slick cyber-financier in dark tailored carbon coat with glowing gold ticker lines"},
+    {"id": "wrath", "name": "Wrath", "role": "Adversarial Auditor · Stress Tester", "voice": "chatterbox:demiurge", "accent": "#DC2626", "prompt": "Wrath, fierce crimson-lit cyber breaker in dark armored street-tech gear with glowing red arcs"},
+    {"id": "sloth", "name": "Sloth", "role": "Adversarial Auditor · Latency Detector", "voice": "chatterbox:lyra", "accent": "#94A3B8", "prompt": "Sloth, cool relaxed cyberpunk lounger in oversized dark tech hoodie with soft lavender glow"},
+    {"id": "gluttony", "name": "Gluttony", "role": "Adversarial Auditor · Memory & Quota Watch", "voice": "chatterbox:atlas", "accent": "#F97316", "prompt": "Gluttony, bold cyberpunk data-devourer with glowing amber holographic streams and heavy dark tech jacket"},
+    {"id": "plutus", "name": "Plutus", "role": "Treasury & FinOps Intelligence", "voice": "chatterbox:atlas", "accent": "#F59E0B", "prompt": "Plutus, refined cyber-treasury advisor in obsidian pinstripe tech coat with gold light accents"},
+    {"id": "prospero", "name": "Prospero", "role": "Alchemist of Simulation", "voice": "chatterbox:demiurge", "accent": "#8B5CF6", "prompt": "Prospero, cyber-mage technologist with holographic astrolabe and deep violet-obsidian cloak"},
+    {"id": "mrrobot", "name": "Mr. Robot", "role": "Systems Hacker & Kernel Sleuth", "voice": "chatterbox:demiurge", "accent": "#22C55E", "prompt": "Mr. Robot, sharp underground cyberpunk systems hacker in matte black jacket with green terminal reflections"},
+    {"id": "gargbot", "name": "GargBot", "role": "Industrial Field Ops Specialist", "voice": "chatterbox:atlas", "accent": "#EAB308", "prompt": "GargBot, rugged slate-and-gold tactical engineering bot with industrial cyan-gold optics"},
+    {"id": "jgames", "name": "JGames", "role": "Game Design & Interactive Arena Spirit", "voice": "chatterbox:saga", "accent": "#38BDF8", "prompt": "JGames, energetic cyberpunk game architect with neon visor and glowing arcade holo-deck"},
+    {"id": "polyanalyst", "name": "PolyAnalyst", "role": "Forecasting & Probability Analyst", "voice": "chatterbox:lyra", "accent": "#06B6D4", "prompt": "PolyAnalyst, sharp data strategist woman framed by glowing cyan probability curves"},
+    {"id": "polytrader", "name": "PolyTrader", "role": "Market Execution Specialist", "voice": "chatterbox:atlas", "accent": "#34D399", "prompt": "PolyTrader, sharp cyber-markets specialist surrounded by translucent obsidian-and-emerald charts"},
+]
+
+
+def _tls_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _read_owner_bearer() -> str:
+    env_tok = os.environ.get("AITHER_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    p = Path.home() / ".aither" / "auth.json"
+    try:
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                prof_name = d.get("active_profile")
+                profs = d.get("profiles") or {}
+                prof = profs.get(prof_name) if isinstance(profs, dict) and prof_name else None
+                if isinstance(prof, dict):
+                    return str(prof.get("access_token") or prof.get("token") or "")
+                return str(d.get("access_token") or d.get("token") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _local_json_any_scheme(host_port: str, path: str, *, method: str = "GET", payload: Optional[Dict[str, Any]] = None, timeout: float = 2.0, auth: bool = False) -> Dict[str, Any]:
+    hdrs: Dict[str, str] = {"Accept": "application/json"}
+    if auth:
+        tok = _read_owner_bearer()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+    body: Optional[bytes] = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+
+    last_err = ""
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{host_port}{path}"
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        try:
+            ctx = _tls_ctx() if scheme == "https" else None
+            with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = {"raw": raw[:500]}
+                return {"ok": True, "status": r.status, "url": url, "data": parsed}
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {"error": raw[:400]}
+            return {"ok": False, "status": he.code, "url": url, "data": parsed, "error": str(parsed.get("error") or parsed.get("detail") or f"HTTP {he.code}")}
+        except Exception as exc:
+            last_err = str(exc)
+    return {"ok": False, "error": last_err or f"unreachable {host_port}"}
+
+
+def sana_status() -> Dict[str, Any]:
+    plan = next((p for p in _SANA_PLAN_CANDIDATES if os.path.isfile(p)), "")
+    lib_ok = os.path.isfile(_SANA_LIB_PATH)
+    te_ok = os.path.isfile("/var/lib/awzeal/sana-text-enc/trt/text_enc.plan")
+    ready = bool(plan and lib_ok)
+    return {
+        "ok": True,
+        "ready": ready,
+        "model": Path(plan).stem if plan else "sana-sprint-1.6b-sm120",
+        "plan_path": plan,
+        "has_live_text_enc": te_ok,
+        "resolution": "1024x1024",
+        "cost_usd": 0.0,
+    }
+
+
+def sana_generate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt:
+        return 400, {"ok": False, "error": "prompt is required"}
+    st = sana_status()
+    if not st["ready"]:
+        return 503, {"ok": False, "error": "Local Sana 1.6B TRT plan not present on this host."}
+    steps = max(1, min(8, int(data.get("steps") or 2)))
+    cfg = max(1.0, min(6.0, float(data.get("cfg") or 4.5)))
+    seed_val = data.get("seed")
+    seed = int(seed_val) if seed_val not in (None, "") else None
+    t0 = time.perf_counter()
+    with _SANA_LOCK:
+        try:
+            if "/opt/awzeal" not in sys.path:
+                sys.path.insert(0, "/opt/awzeal")
+            from awzeal_sana_engine import AwzealSanaEngine  # type: ignore
+
+            eng = AwzealSanaEngine(st["plan_path"], on_demand=True, release_after_generate=True)
+            try:
+                rgb, meta = eng.generate_rgb(prompt, steps=steps, seed=seed, cfg=cfg)
+                png = eng.encode_png(rgb, meta["width"], meta["height"])
+            finally:
+                eng.close()
+            b64 = base64.b64encode(png).decode("ascii")
+            return 200, {
+                "ok": True,
+                "provider": "local-sana-trt",
+                "model": st["model"],
+                "b64_json": b64,
+                "data_url": f"data:image/png;base64,{b64}",
+                "url": f"data:image/png;base64,{b64}",
+                "awzeal": {**meta, "wall_s": round(time.perf_counter() - t0, 2)},
+            }
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"Sana 1.6B TRT failed: {exc}"}
+
+
+def native_studio_state(draw_status: Dict[str, Any], gallery: List[Dict[str, Any]]) -> Dict[str, Any]:
+    iris = _local_json_any_scheme("127.0.0.1:8786", "/health", timeout=1.5)
+    comfy = _local_json_any_scheme("127.0.0.1:8188", "/system_stats", timeout=1.2)
+    nb3 = _local_json_any_scheme("127.0.0.1:8786", "/api/v1/nanobanana/status", timeout=2.0, auth=True)
+    dm = _local_json_any_scheme("127.0.0.1:8797", "/health", timeout=1.2)
+    sana = sana_status()
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "draw_status": draw_status,
+        "gallery_count": len(gallery),
+        "gallery": gallery,
+        "iris_local_8786": bool(iris.get("ok")),
+        "comfyui_local_8188": bool(comfy.get("ok")),
+        "nanobanana3_ready": bool(nb3.get("ok") and (nb3.get("data") or {}).get("ready")),
+        "sana_trt_ready": bool(sana.get("ready")),
+        "sana_model": sana.get("model"),
+        "darkmatter_town_8797": bool(dm.get("ok")),
+        "roster_count": len(AGENTS_OF_AITHERIUM),
+        "web_studio_url": "https://app.aitherium.com/studio?mode=media",
+    }
+
+
+def studio_generate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    engine = str(data.get("engine") or "comfyui").strip().lower()
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt:
+        return 400, {"ok": False, "error": "prompt is required"}
+    if engine == "sana":
+        return sana_generate(data)
+    if engine in ("nanobanana3", "nb3"):
+        if data.get("confirm_spend") is not True:
+            return 400, {"ok": False, "error": "confirm_spend: true is required for Nano Banana 3."}
+        payload = {
+            "prompt": prompt,
+            "model": str(data.get("model") or "gemini-nano-banana-3"),
+            "resolution": str(data.get("resolution") or "1K"),
+            "aspect_ratio": str(data.get("aspect_ratio") or "3:4"),
+            "confirm_spend": True,
+        }
+        res = _local_json_any_scheme("127.0.0.1:8786", "/api/v1/nanobanana/generate", method="POST", payload=payload, timeout=180.0, auth=True)
+        d = res.get("data") if isinstance(res.get("data"), dict) else {}
+        return (200 if res.get("ok") else int(res.get("status") or 502)), d
+    # Local ComfyUI via Iris (:8786)
+    payload = {
+        "prompt": prompt,
+        "negative": str(data.get("negative") or "lowres, blurry, watermark, text"),
+        "style": str(data.get("style") or "anime"),
+        "width": int(data.get("width") or 1024),
+        "height": int(data.get("height") or 1024),
+        "count": 1,
+    }
+    if data.get("checkpoint"):
+        payload["checkpoint"] = str(data["checkpoint"])
+    res = _local_json_any_scheme("127.0.0.1:8786", "/api/studio/txt2img", method="POST", payload=payload, timeout=240.0, auth=True)
+    d = res.get("data") if isinstance(res.get("data"), dict) else {}
+    return (200 if res.get("ok") else int(res.get("status") or 502)), d
+
+
+def studio_animate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    op = str(data.get("op") or "animate").strip().lower()
+    if op == "render_stack":
+        stack = str(data.get("stack") or "")
+        res = _local_json_any_scheme("127.0.0.1:8786", "/api/op/render_stack", method="POST", payload={"stack": stack}, timeout=20.0, auth=True)
+        return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
+    if op not in ("animate", "flf2v", "direct_clip", "motion_library"):
+        return 400, {"ok": False, "error": f"Unsupported video op: {op}"}
+    payload = {k: v for k, v in data.items() if k != "op" and v not in (None, "")}
+    res = _local_json_any_scheme("127.0.0.1:8786", f"/api/op/{op}/async", method="POST", payload=payload, timeout=45.0, auth=True)
+    return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
+
+
+def studio_voice(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    text = str(data.get("text") or "").strip()
+    voice = str(data.get("voice") or "chatterbox:aither").strip()
+    if not text:
+        return 400, {"ok": False, "error": "text is required"}
+    res = _local_json_any_scheme("127.0.0.1:8786", "/api/audio/generate", method="POST", payload={"kind": "voice", "text": text, "voice": voice}, timeout=45.0, auth=True)
+    return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
+
+
+def studio_darkmatter_say(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    agent_id = str(data.get("agent_id") or "aither").strip().lower()
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return 400, {"ok": False, "error": "text is required"}
+    payload = {
+        "text": text,
+        "voice": str(data.get("voice") or f"chatterbox:{agent_id}"),
+        "animation": str(data.get("move") or "kimodo_pose_flow"),
+        "emotion": str(data.get("emotion") or "confident"),
+    }
+    res = _local_json_any_scheme("127.0.0.1:8786", f"/api/cards/{urllib.parse.quote(agent_id)}/game_say", method="POST", payload=payload, timeout=15.0, auth=True)
+    return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
+
+
+def render_native_studio_html(nav_html: str) -> str:
+    roster_json = json.dumps(AGENTS_OF_AITHERIUM)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Iris &amp; Eusyra Studio · Agents of Aitherium · AitherOS Native</title>
+<style>
+  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#EDEFF5; --dim:#8B92A5; --cyan:#00E5FF; --pink:#FF2BD6; --ok:#34D399; --gold:#F59E0B; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; }}
+  .topbar {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
+  .brand {{ font:600 11px/1 "JetBrains Mono",ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--cyan); margin-right:8px; }}
+  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 10px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
+  .nav-pill:hover {{ color:var(--ink); border-color:var(--line); }}
+  .nav-pill.active {{ color:var(--ink); background:rgba(0,229,255,.1); border-color:rgba(0,229,255,.35); }}
+  .wrap {{ max-width:1280px; margin:0 auto; padding:18px 16px 40px; }}
+  .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:14px; }}
+  h1 {{ margin:0; font-size:20px; font-weight:600; }}
+  .sub {{ color:var(--dim); font-size:12px; margin-top:4px; }}
+  .tabs {{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; border-bottom:1px solid var(--line); padding-bottom:10px; }}
+  .tab {{ background:#0B0D12; color:var(--dim); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; }}
+  .tab.active {{ color:var(--cyan); border-color:rgba(0,229,255,.55); background:rgba(0,229,255,.1); }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin-bottom:14px; }}
+  .split {{ display:grid; grid-template-columns:380px 1fr; gap:14px; }}
+  @media (max-width:920px) {{ .split {{ grid-template-columns:1fr; }} }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }}
+  .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.12em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
+  .v {{ font-size:16px; font-weight:600; }}
+  .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }}
+  .btn {{ background:#111520; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 12px; cursor:pointer; font:600 11.5px/1 "JetBrains Mono",monospace; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
+  .btn:hover {{ border-color:rgba(0,229,255,.45); }}
+  .btn.primary {{ background:var(--cyan); color:#07080B; border-color:var(--cyan); }}
+  .btn.pink {{ background:var(--pink); color:#07080B; border-color:var(--pink); }}
+  input, select, textarea {{ width:100%; background:#07080B; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:12.5px/1.4 Inter,sans-serif; margin-bottom:8px; }}
+  .pill-grid {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }}
+  .pill {{ background:#07080B; color:var(--dim); border:1px solid var(--line); border-radius:6px; padding:5px 9px; cursor:pointer; font:600 11px/1 "JetBrains Mono",monospace; }}
+  .pill.active {{ color:var(--ink); border-color:var(--cyan); background:rgba(0,229,255,.14); }}
+  .stage {{ min-height:280px; border:1px solid var(--line); border-radius:8px; background:#050608; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; gap:10px; }}
+  .stage img, .stage video {{ max-width:100%; max-height:480px; border-radius:6px; }}
+  .status {{ font:11.5px/1.4 "JetBrains Mono",monospace; color:var(--cyan); margin-top:6px; white-space:pre-wrap; }}
+</style>
+</head>
+<body data-awnix-native-hub="studio" data-studio-marker="awnix-native-iris-eusyra-agents-v1">
+  <div class="topbar"><span class="brand">AITHEROS · NATIVE</span>{nav_html}</div>
+  <div class="wrap">
+    <div class="hdr">
+      <div>
+        <h1>Iris &amp; Eusyra Studio · Agents of Aitherium</h1>
+        <div class="sub">Multi-Engine Generate (ComfyUI · Nano Banana 3 · Sana 1.6B TRT) · WAN 2.2 / LTX-2.3 Video Workflows · Full Roster Voice, 2D &amp; DarkMatter 3D Stage</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" onclick="refreshState()">Refresh Telemetry</button>
+        <a class="btn" href="https://app.aitherium.com/studio?mode=media" target="_blank" rel="noreferrer">Open Eusyra Cloud ↗</a>
+        <a class="btn" href="https://app.aitherium.com/?app=darkmatters" target="_blank" rel="noreferrer">DarkMatter 3D ↗</a>
+      </div>
+    </div>
+
+    <div id="cards" class="grid"></div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="gen" onclick="setTab('gen')">Generate (ComfyUI · NB3 · Sana)</button>
+      <button class="tab" data-tab="vid" onclick="setTab('vid')">Video Workflows (WAN 2.2 · FLF2V)</button>
+      <button class="tab" data-tab="roster" onclick="setTab('roster')">Agents of Aitherium (Roster · Voices · 2D/3D)</button>
+    </div>
+
+    <div id="pane-gen" class="split">
+      <div class="card">
+        <div class="k">Image Engine</div>
+        <div class="pill-grid">
+          <button class="pill active" data-eng="comfyui" onclick="setEngine('comfyui')">Iris ComfyUI ($0)</button>
+          <button class="pill" data-eng="sana" onclick="setEngine('sana')">Sana 1.6B TRT ($0)</button>
+          <button class="pill" data-eng="nanobanana3" onclick="setEngine('nanobanana3')">Nano Banana 3</button>
+        </div>
+        <div class="k">Prompt</div>
+        <textarea id="gen-prompt" rows="4" placeholder="Describe characters, lighting, framing, style…"></textarea>
+        <div id="nb3-opts" style="display:none;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <select id="nb3-aspect"><option value="3:4">3:4 Portrait</option><option value="16:9">16:9 Wide</option><option value="1:1">1:1 Square</option></select>
+            <select id="nb3-res"><option value="1K">1K ($0.034)</option><option value="2K">2K ($0.050)</option></select>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim);margin-bottom:8px;">
+            <input type="checkbox" id="nb3-confirm" style="width:auto;margin:0;" /> Confirm Gemini API spend
+          </label>
+        </div>
+        <div id="sana-opts" style="display:none;grid-template-columns:1fr 1fr;gap:8px;">
+          <div><div class="k">Steps</div><input id="sana-steps" type="number" min="1" max="8" value="2" /></div>
+          <div><div class="k">CFG</div><input id="sana-cfg" type="number" min="1" max="6" step="0.1" value="4.5" /></div>
+        </div>
+        <button class="btn primary" style="width:100%;justify-content:center;" onclick="runGen()">Generate Image</button>
+        <div id="gen-status" class="status"></div>
+      </div>
+      <div class="card">
+        <div class="k">Render Stage</div>
+        <div id="gen-stage" class="stage"><span style="color:var(--dim)">Pick ComfyUI, Sana 1.6B TRT, or Nano Banana 3 and click Generate.</span></div>
+      </div>
+    </div>
+
+    <div id="pane-vid" class="split" style="display:none;">
+      <div class="card">
+        <div class="k">Animated Video Workflow</div>
+        <div class="pill-grid">
+          <button class="pill active" data-vop="animate" onclick="setVidOp('animate')">WAN 2.2 i2v</button>
+          <button class="pill" data-vop="flf2v" onclick="setVidOp('flf2v')">First-Last Frame</button>
+          <button class="pill" data-vop="direct_clip" onclick="setVidOp('direct_clip')">Director Auto-Clip</button>
+        </div>
+        <div class="k">ComfyUI Render Stack</div>
+        <div class="pill-grid">
+          <button class="pill active" onclick="switchStack('wan22')">WAN 2.2 i2v</button>
+          <button class="pill" onclick="switchStack('ltx23-dg')">LTX-2.3 + DG</button>
+        </div>
+        <div class="k">Start Gallery Media ID</div>
+        <input id="vid-start" placeholder="e.g. 411" />
+        <div id="vid-end-wrap" style="display:none;"><div class="k">End Gallery Media ID</div><input id="vid-end" placeholder="e.g. 412" /></div>
+        <div class="k">Physical Motion Prompt</div>
+        <textarea id="vid-prompt" rows="3">subtle natural breathing, hair swaying gently, warm confident smile, slow smooth camera dolly-in</textarea>
+        <button class="btn primary" style="width:100%;justify-content:center;" onclick="runVid()">Launch Animated Video Job</button>
+        <div id="vid-status" class="status"></div>
+      </div>
+      <div class="card">
+        <div class="k">Video Workflow Notes</div>
+        <p style="color:var(--dim);margin-top:0;">Submits tracked async jobs directly to local Iris (:8786) <code>/api/op/animate/async</code>, <code>flf2v/async</code>, and <code>direct_clip/async</code> with WAN 2.2 / LTX-2.3 stack switching.</p>
+        <pre id="vid-raw" style="background:#050608;border:1px solid var(--line);border-radius:8px;padding:10px;color:#CBD5E1;overflow:auto;">Ready.</pre>
+      </div>
+    </div>
+
+    <div id="pane-roster" class="split" style="display:none;">
+      <div class="card">
+        <div class="k">Agents of Aitherium · Cast Selection (1–4)</div>
+        <div id="roster-pills" class="pill-grid"></div>
+        <div class="k">Speaker &amp; Dialogue Line</div>
+        <select id="roster-speaker"></select>
+        <textarea id="roster-line" rows="3">Systems nominal across AitherMesh — ready to light up the stage?</textarea>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn primary" onclick="sendCastToGen('nanobanana3')">Cast Art (NB3)</button>
+          <button class="btn" onclick="sendCastToGen('sana')">Sana 1.6B ($0)</button>
+          <button class="btn" onclick="sendCastToGen('comfyui')">ComfyUI ($0)</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+          <button class="btn" onclick="speakRosterLine()">Synthesize Voice</button>
+          <button class="btn pink" onclick="actDarkMatter()">Act in DarkMatter 3D</button>
+        </div>
+        <div id="roster-status" class="status"></div>
+      </div>
+      <div class="card">
+        <div class="k">2D Stage Theatre &amp; Voice Playback</div>
+        <div id="roster-stage" class="stage">
+          <div id="stage-cast" style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;"></div>
+          <div id="stage-sub" style="background:#0C0E13;border:1px solid var(--line);border-radius:8px;padding:10px 14px;width:100%;max-width:560px;"></div>
+          <audio id="roster-audio" controls style="width:100%;max-width:560px;display:none;"></audio>
+        </div>
+      </div>
+    </div>
+  </div>
+<script>
+const ROSTER = {roster_json};
+let ENGINE = 'comfyui', VID_OP = 'animate', CAST = ['aither', 'neon'];
+
+function setTab(id) {{
+  for (const t of ['gen','vid','roster']) {{
+    document.getElementById('pane-'+t).style.display = t===id ? 'grid' : 'none';
+  }}
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab===id));
+}}
+function setEngine(e) {{
+  ENGINE = e;
+  document.querySelectorAll('[data-eng]').forEach(b => b.classList.toggle('active', b.dataset.eng===e));
+  document.getElementById('nb3-opts').style.display = e==='nanobanana3' ? 'block' : 'none';
+  document.getElementById('sana-opts').style.display = e==='sana' ? 'grid' : 'none';
+}}
+function setVidOp(op) {{
+  VID_OP = op;
+  document.querySelectorAll('[data-vop]').forEach(b => b.classList.toggle('active', b.dataset.vop===op));
+  document.getElementById('vid-end-wrap').style.display = op==='flf2v' ? 'block' : 'none';
+}}
+async function refreshState() {{
+  try {{
+    const d = await (await fetch('/api/studio/state', {{cache:'no-store'}})).json();
+    const cards = [
+      ['Local Iris (:8786)', d.iris_local_8786 ? 'LIVE (TLS)' : 'OFFLINE', d.iris_local_8786 ? 'ok' : 'warn'],
+      ['Nano Banana 3', d.nanobanana3_ready ? 'READY' : 'BYO KEY', d.nanobanana3_ready ? 'ok' : 'warn'],
+      ['Sana 1.6B TRT ($0)', d.sana_trt_ready ? 'RTX 5090 READY' : 'UNAVAILABLE', d.sana_trt_ready ? 'ok' : 'warn'],
+      ['ComfyUI (:8188)', d.comfyui_local_8188 ? 'WARM' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn'],
+      ['DarkMatter Town (:8797)', d.darkmatter_town_8797 ? 'LIVE' : 'OFFLINE', d.darkmatter_town_8797 ? 'ok' : 'warn'],
+    ];
+    document.getElementById('cards').innerHTML = cards.map(([k,v,c]) => `<div class="card"><div class="k">${{k}}</div><div class="v ${{c}}">${{v}}</div></div>`).join('');
+  }} catch (e) {{}}
+}}
+async function runGen() {{
+  const prompt = document.getElementById('gen-prompt').value.trim();
+  const st = document.getElementById('gen-status');
+  if (!prompt) return;
+  st.textContent = 'Generating via ' + ENGINE + '…';
+  const body = {{ engine: ENGINE, prompt }};
+  if (ENGINE === 'nanobanana3') {{
+    body.aspect_ratio = document.getElementById('nb3-aspect').value;
+    body.resolution = document.getElementById('nb3-res').value;
+    body.confirm_spend = document.getElementById('nb3-confirm').checked;
+  }} else if (ENGINE === 'sana') {{
+    body.steps = Number(document.getElementById('sana-steps').value || 2);
+    body.cfg = Number(document.getElementById('sana-cfg').value || 4.5);
+  }}
+  try {{
+    const r = await fetch('/api/studio/generate', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify(body) }});
+    const d = await r.json();
+    if (!r.ok || d.ok === false) {{ st.textContent = 'Error: ' + (d.error || d.detail || r.status); return; }}
+    const item = (d.items && d.items[0]) || d;
+    const src = item.data_url || item.url || '';
+    st.textContent = 'Render complete' + (item.id ? ' (Gallery #' + item.id + ')' : '') + ' ✓';
+    if (src) document.getElementById('gen-stage').innerHTML = `<img src="${{src}}" />`;
+  }} catch (e) {{ st.textContent = 'Error: ' + e; }}
+}}
+async function switchStack(stack) {{
+  const r = await fetch('/api/studio/animate', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{op:'render_stack', stack}}) }});
+  const d = await r.json();
+  document.getElementById('vid-status').textContent = 'Render stack -> ' + stack;
+  document.getElementById('vid-raw').textContent = JSON.stringify(d, null, 2);
+}}
+async function runVid() {{
+  const mid = Number(document.getElementById('vid-start').value);
+  const prompt = document.getElementById('vid-prompt').value.trim();
+  const body = VID_OP==='flf2v'
+    ? {{ op:'flf2v', image:mid, end_image:Number(document.getElementById('vid-end').value), prompt, seconds:2, fps:8, motion:'moderate' }}
+    : VID_OP==='direct_clip'
+      ? {{ op:'direct_clip', ref:mid, brief:prompt, seconds:2, motion:'moderate' }}
+      : {{ op:'animate', image:mid, prompt, seconds:2, fps:8, motion:'moderate' }};
+  document.getElementById('vid-status').textContent = 'Queuing ' + VID_OP + '…';
+  const r = await fetch('/api/studio/animate', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify(body) }});
+  const d = await r.json();
+  document.getElementById('vid-raw').textContent = JSON.stringify(d, null, 2);
+  document.getElementById('vid-status').textContent = r.ok ? 'Queued video job ✓' : ('Error: ' + (d.error || r.status));
+}}
+function renderRoster() {{
+  document.getElementById('roster-pills').innerHTML = ROSTER.map(a =>
+    `<button class="pill ${{CAST.includes(a.id)?'active':''}}" onclick="toggleCast('${{a.id}}')">${{a.name}}</button>`
+  ).join('');
+  const active = ROSTER.filter(a => CAST.includes(a.id));
+  const sel = document.getElementById('roster-speaker');
+  sel.innerHTML = active.map(a => `<option value="${{a.id}}">${{a.name}} (${{a.voice}})</option>`).join('');
+  document.getElementById('stage-cast').innerHTML = active.map(a =>
+    `<div style="border:1px solid ${{a.accent}}66;border-radius:8px;padding:8px 12px;background:#0C0E13;"><strong style="color:${{a.accent}}">${{a.name}}</strong><div style="font:10px monospace;color:var(--dim)">${{a.voice}}</div></div>`
+  ).join('');
+  document.getElementById('stage-sub').textContent = document.getElementById('roster-line').value;
+}}
+function toggleCast(id) {{
+  if (CAST.includes(id)) {{ if (CAST.length > 1) CAST = CAST.filter(x => x !== id); }}
+  else {{ CAST = CAST.length >= 4 ? [...CAST.slice(1), id] : [...CAST, id]; }}
+  renderRoster();
+}}
+function sendCastToGen(eng) {{
+  const active = ROSTER.filter(a => CAST.includes(a.id));
+  document.getElementById('gen-prompt').value = 'Cinematic high-fashion cyberpunk anime key visual of ' + active.map(a => a.prompt).join(' beside ') + ' in a sleek obsidian holographic lounge, dramatic cyan and magenta lighting, masterpiece';
+  setEngine(eng);
+  setTab('gen');
+}}
+async function speakRosterLine() {{
+  const sid = document.getElementById('roster-speaker').value;
+  const a = ROSTER.find(x => x.id === sid) || ROSTER[0];
+  const text = document.getElementById('roster-line').value.trim();
+  document.getElementById('stage-sub').textContent = a.name + ': ' + text;
+  document.getElementById('roster-status').textContent = 'Synthesizing ' + a.voice + '…';
+  const r = await fetch('/api/studio/voice', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ text, voice: a.voice }}) }});
+  const d = await r.json();
+  document.getElementById('roster-status').textContent = r.ok ? 'Voice synthesized ✓ ' + (d.audio || '') : ('Voice note: ' + (d.error || r.status));
+}}
+async function actDarkMatter() {{
+  const sid = document.getElementById('roster-speaker').value;
+  const a = ROSTER.find(x => x.id === sid) || ROSTER[0];
+  const text = document.getElementById('roster-line').value.trim();
+  document.getElementById('roster-status').textContent = 'Dispatching ' + a.name + ' to DarkMatter 3D Engine…';
+  const r = await fetch('/api/studio/darkmatter', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ agent_id: a.id, text, voice: a.voice, move: 'kimodo_pose_flow' }}) }});
+  const d = await r.json();
+  document.getElementById('roster-status').textContent = r.ok ? 'Dispatched to DarkMatter 3D ✓' : ('DarkMatter bridge: ' + (d.error || r.status));
+}}
+refreshState();
+renderRoster();
+</script>
+</body>
+</html>"""

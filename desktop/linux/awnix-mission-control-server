@@ -2703,18 +2703,22 @@ def _native_fusion_state() -> Dict[str, Any]:
 def _native_studio_state() -> Dict[str, Any]:
     draw_status = _kids_draw_status()
     gallery = _kids_draw_gallery()[:12]
-    iris = _mc_local_json("http://127.0.0.1:8786/health", timeout=1.5)
-    comfy = _mc_local_json("http://127.0.0.1:8188/system_stats", timeout=1.5)
-    return {
-        "ok": True,
-        "host": socket.gethostname(),
-        "draw_status": draw_status,
-        "gallery_count": len(gallery),
-        "gallery": gallery,
-        "iris_local_8786": bool(iris.get("ok")),
-        "comfyui_local_8188": bool(comfy.get("ok")),
-        "web_studio_url": "https://app.aitherium.com/studio?mode=media",
-    }
+    try:
+        import awnix_studio_native as _sn
+        return _sn.native_studio_state(draw_status, gallery)
+    except Exception:
+        iris = _mc_local_json("https://127.0.0.1:8786/health", timeout=1.5)
+        comfy = _mc_local_json("https://127.0.0.1:8188/system_stats", timeout=1.5)
+        return {
+            "ok": True,
+            "host": socket.gethostname(),
+            "draw_status": draw_status,
+            "gallery_count": len(gallery),
+            "gallery": gallery,
+            "iris_local_8786": bool(iris.get("ok")),
+            "comfyui_local_8188": bool(comfy.get("ok")),
+            "web_studio_url": "https://app.aitherium.com/studio?mode=media",
+        }
 
 
 def _find_tailscale_bin() -> str:
@@ -6563,8 +6567,33 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/draw":
             self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
-        if p in ("/ops", "/swarm", "/fusion", "/studio"):
+        if p == "/studio":
+            try:
+                import awnix_studio_native as _sn
+                nav_links = [
+                    ("/", "Mission Control"), ("/ops", "Ops"), ("/swarm", "Swarm"),
+                    ("/fusion", "Fusion"), ("/brain", "Brain"), ("/decisions", "Decisions"),
+                    ("/mesh", "Mesh & Net"), ("/studio", "Studio"), ("/draw", "Draw"),
+                    ("http://127.0.0.1:8224/#publish", "AitherOne"),
+                ]
+                nav_html = "".join(
+                    f'<a class="nav-pill{" active" if href == "/studio" else ""}" href="{href}">{label}</a>'
+                    for href, label in nav_links
+                )
+                self._send(200, _sn.render_native_studio_html(nav_html).encode("utf-8"), "text/html; charset=utf-8")
+            except Exception:
+                self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p in ("/ops", "/swarm", "/fusion"):
             self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/studio/sana/status":
+            import awnix_studio_native as _sn
+            self._json(200, _sn.sana_status())
+            return
+        if p == "/api/studio/roster":
+            import awnix_studio_native as _sn
+            self._json(200, {"ok": True, "agents": _sn.AGENTS_OF_AITHERIUM})
             return
         if p == "/api/ops/summary":
             self._json(200, _native_ops_state())
@@ -6872,6 +6901,32 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             cmd = [fv, "--read-card", cid] if cid else [fv, "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
+            return
+
+        if p == "/api/studio/sana/generate":
+            import awnix_studio_native as _sn
+            code, res = _sn.sana_generate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/generate":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_generate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/animate":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_animate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/voice":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_voice(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/darkmatter":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_darkmatter_say(data if isinstance(data, dict) else {})
+            self._json(code, res)
             return
 
         if p == "/api/draw/bring-to-life":
