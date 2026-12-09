@@ -235,3 +235,17 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
         assert "awnix-taskbar-top.service" in flat_stopped
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
 
+
+def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
+    dual = json.loads(WAYBAR_JSONC.read_text(encoding="utf-8"))
+    unified = json.loads(WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8"))
+    dual_right = dual["modules-right"]
+    unified_right = unified["modules-right"]
+    assert unified_right == dual_right, (
+        f"waybar-unified.jsonc modules-right drifted from waybar.jsonc:\n"
+        f"  unified: {unified_right}\n  dual:    {dual_right}"
+    )
+    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
+        assert mod in unified, f"Missing module definition {mod} in waybar-unified.jsonc"
+
+

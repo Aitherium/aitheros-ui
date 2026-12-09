@@ -9,7 +9,6 @@
         "custom/files",
         "custom/terminal",
         "custom/awsh",
-        "custom/vision",
         "hyprland/workspaces",
         "custom/workspace",
         "custom/nav-left",
@@ -27,15 +26,20 @@
     "modules-right": [
         "custom/layout",
         "custom/recording",
+        "custom/vision",
+        "custom/voice",
         "custom/posture",
         "custom/agent",
-        "custom/voice",
+        "custom/theme",
+        "custom/hw",
+        "custom/pulse",
         "pulseaudio",
         "bluetooth",
         "network",
         "battery",
-        "custom/theme",
+        "custom/inbox",
         "custom/user",
+        "custom/mode",
         "tray"
     ],
     "custom/menu": {
@@ -241,12 +245,36 @@
         "on-click": "$HOME/.local/bin/awnix-theme-studio",
         "on-click-right": "$HOME/.local/bin/awnix-theme next"
     },
+    "custom/hw": {
+        "exec": "python3 -c \"import json,glob,os; mem={}; [mem.__setitem__(l.split(':')[0], int(l.split()[1])) for l in open('/proc/meminfo') if ':' in l]; used=(mem.get('MemTotal',0)-mem.get('MemAvailable',0))/1048576.0; tot=max(1.0, mem.get('MemTotal',1)/1048576.0); pct=int(round(used/tot*100)); ts=[int(open(p).read().strip())//1000 for p in glob.glob('/sys/class/thermal/thermal_zone*/temp') if open(p).read().strip().isdigit()]; t=max(ts) if ts else 0; txt=f'✦ {used:.1f}G {t}° · {pct}%' if t else f'✦ {used:.1f}G · {pct}%'; cls='crit' if pct>=90 or t>=88 else ('warn' if pct>=75 or t>=75 else 'ok'); print(json.dumps({'text':txt,'class':cls,'tooltip':f'RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal {t}°C — Click: Mission Control'}))\" 2>/dev/null || echo '{\"text\":\"✦ HW\",\"class\":\"ok\"}'",
+        "return-type": "json",
+        "interval": 5,
+        "on-click": "$HOME/.local/bin/awnix-mission-control"
+    },
+    "custom/pulse": {
+        "exec": "python3 -c \"import json,urllib.request; r=json.loads(urllib.request.urlopen('http://127.0.0.1:9446/api/health',timeout=1.5).read()); ok=bool(r.get('ok',True)); print(json.dumps({'text':'♡ Live' if ok else '♡ Warn','class':'ok' if ok else 'warn','tooltip':'Mission Control & Fleet Pulse — Click to open'}))\" 2>/dev/null || echo '{\"text\":\"♡ Pulse\",\"class\":\"ok\",\"tooltip\":\"Mission Control & Fleet Pulse\"}'",
+        "return-type": "json",
+        "interval": 12,
+        "on-click": "$HOME/.local/bin/awnix-mission-control"
+    },
+    "custom/inbox": {
+        "exec": "python3 -c \"import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:10001/decisions?status=open',timeout=1.5).read()); n=len(d.get('decisions',d) if isinstance(d,dict) else d); print(json.dumps({'text':f' {n}' if n else '','class':'waiting' if n else 'clear','tooltip':f'{n} pending decision cards — Click to open Inbox'}))\" 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox\"}'",
+        "return-type": "json",
+        "interval": 10,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions"
+    },
     "custom/user": {
-        "format": "",
-        "tooltip-format": "User Hub (Profile · Settings · Telemetry · Command)",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode user-hub"
+        "format": "⚙",
+        "tooltip-format": "Settings & User Hub — Left: Control Center | Right: User Hub",
+        "on-click": "$HOME/.local/bin/awnix-control-center",
+        "on-click-right": "$HOME/.local/bin/awnix-shell-mode user-hub"
+    },
+    "custom/mode": {
+        "format": "TOUCHPAD",
+        "tooltip-format": "Touchpad Gestures Active (3F: Workspaces/Dock · 4F: Mission Control/Layout) — Click: Gesture Settings",
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab input"
     },
     "tray": {
-        "spacing": 8
+        "spacing": 6
     }
 }
