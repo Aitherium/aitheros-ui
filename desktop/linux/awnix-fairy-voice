@@ -49,6 +49,7 @@ DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
 MESH_CLONER_URLS: Tuple[str, ...] = (
+    "https://100.64.0.2:8768",
     "http://100.64.0.2:8768",
     "https://100.64.0.2:8084",
     "http://100.64.0.1:8768",
@@ -140,7 +141,26 @@ LOCAL_LLM_URL = os.environ.get(
     "AWNIX_LOCAL_LLM_URL",
     f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
 )
-LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "bonsai-selfhost")
+LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "default")
+_LOCAL_LLM_MODEL_CACHE: Dict[str, Any] = {"ts": 0.0, "model": LOCAL_LLM_MODEL}
+
+
+def _resolve_local_llm_model() -> str:
+    """Resolve live model id from local 127.0.0.1:10000/health so card-converse matches RTX 5070 awzeal."""
+    now = time.monotonic()
+    if (now - float(_LOCAL_LLM_MODEL_CACHE.get("ts") or 0.0)) < 30.0 and _LOCAL_LLM_MODEL_CACHE.get("model"):
+        return str(_LOCAL_LLM_MODEL_CACHE["model"])
+    m = LOCAL_LLM_MODEL
+    try:
+        base = LOCAL_LLM_URL.split("/v1/", 1)[0].rstrip("/")
+        with urllib.request.urlopen(f"{base}/health", timeout=0.6) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict) and d.get("model"):
+            m = str(d["model"]).strip()
+    except Exception:
+        pass
+    _LOCAL_LLM_MODEL_CACHE.update({"ts": now, "model": m})
+    return m
 _ENV_AGENT_CHAT_URL = os.environ.get("AWNIX_AGENT_CHAT_URL", "").strip()
 _ENV_AGENT_PORT = os.environ.get("AWNIX_AGENT_PORT", "").strip()
 AGENT_CHAT_URL = _ENV_AGENT_CHAT_URL or f"http://127.0.0.1:{_ENV_AGENT_PORT or '10001'}/chat"
@@ -1793,7 +1813,11 @@ def _report_cloner_health(force: bool = False, reason: str = "") -> bool:
 
 def _try_cloner_url(base_url: str, payload: bytes, hdrs: Dict[str, str], timeout: float) -> Optional[bytes]:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/speech/synthesize", data=payload, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    ctx = None
+    if base_url.startswith("https://100.64.") or base_url.startswith("https://127.0.0.1"):
+        import ssl as _ssl
+        ctx = _ssl._create_unverified_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         ctype = (r.headers.get("Content-Type") or "").lower()
         raw = r.read()
     if "audio/" in ctype and raw[:4] == b"RIFF":
@@ -4455,7 +4479,7 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     msgs.append({"role": "user", "content": f"David just said aloud: {transcript}"})
 
     payload = json.dumps({
-        "model": LOCAL_LLM_MODEL,
+        "model": _resolve_local_llm_model(),
         "messages": msgs,
         "temperature": 0.2,
         "max_tokens": 520,

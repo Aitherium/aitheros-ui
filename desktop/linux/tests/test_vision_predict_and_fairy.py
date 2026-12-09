@@ -296,3 +296,21 @@ def test_awsh_fast_runner_prefix_stability_and_voice_utterance_extraction():
     assert names1 == names2 == [
         "shell_exec", "read_file", "aither_find_tools", "aither_call", "web_search", "recall", "decide"
     ]
+
+
+def test_vision_endpoints_prefer_local_rtx5070_first(monkeypatch: pytest.MonkeyPatch):
+    vp = _load_mod("awnix_vision_predict_localfirst", LINUX_DIR / "awnix_vision_predict.py")
+    monkeypatch.delenv("AWVISION_URL", raising=False)
+    monkeypatch.delenv("AWVISION_MODEL", raising=False)
+    monkeypatch.setattr(vp, "_load_awvision_config", lambda: {})
+
+    # When local :10000 reports vision=True, 127.0.0.1:10000 MUST be #1 ahead of any mesh peer
+    monkeypatch.setattr(vp, "_probe_local_vision_health", lambda timeout=0.6: (True, "aitherzeal-35b-5070"))
+    eps = vp.resolve_vision_endpoints(cfg={"endpoint": "", "model": ""})
+    assert eps[0] == ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-5070")
+
+    # When local :10000 has no vision, falls back cleanly to mesh without hitting 127.0.0.1:10000
+    monkeypatch.setattr(vp, "_probe_local_vision_health", lambda timeout=0.6: (False, "bonsai-selfhost"))
+    eps_fb = vp.resolve_vision_endpoints(cfg={"endpoint": "", "model": ""})
+    assert all("127.0.0.1:10000" not in u for u, _ in eps_fb)
+    assert eps_fb[0][0] == "http://100.64.0.1:8124/v1/chat/completions"

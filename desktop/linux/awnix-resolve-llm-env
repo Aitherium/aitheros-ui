@@ -1,9 +1,7 @@
 #!/bin/sh
-# awnix-resolve-llm-env — Resolve fastest healthy AitherMesh LLM + Embeddings + Vision endpoints for awsh-agent.
-# Priority order for text inference:
-#   1. RTX 5090 (100.64.0.2:8126, aitherzeal-35b — ~83ms TTFT, ~517 tok/s prefill, interactive_slots=2)
-#   2. DGX Spark (100.64.0.1:8124, aitherzeal-35b-dgx — ~365ms TTFT, 1M ctx + resident mmproj vision)
-#   3. Local loopback (127.0.0.1:10000, offline fallback)
+# awnix-resolve-llm-env — LOCAL-FIRST endpoint resolver for awsh-agent + awvision.
+# Always prefers the laptop's own local GPU model on 127.0.0.1:10000 (e.g. RTX 5070
+# AitherZeal-35B-v2 + 1207 MTP + mmproj) BEFORE ever falling back over AitherMesh.
 OUT="$HOME/.aither/awsh-llm-resolved.env"
 mkdir -p "$(dirname "$OUT")"
 
@@ -12,9 +10,52 @@ LLM_BASE=""
 LOCAL_URL=""
 LLM_MODEL=""
 DISPLAY_MODEL=""
-OFFLINE="1"
+OFFLINE="0"
+LOCAL_HAS_VISION="0"
 
-if curl -sf --max-time 1.5 http://100.64.0.2:8126/v1/models >/dev/null 2>&1; then
+# 1. LOCAL FIRST: probe 127.0.0.1:10000/health and /v1/models
+LOCAL_INFO="$(python3 - << 'PY' 2>/dev/null || true
+import json, urllib.request
+model = ""
+vision = "0"
+ok = "0"
+try:
+    with urllib.request.urlopen("http://127.0.0.1:10000/health", timeout=1.5) as r:
+        d = json.loads(r.read().decode("utf-8", errors="replace"))
+    if isinstance(d, dict) and d.get("status") in ("ok", "healthy", "ready", None):
+        ok = "1"
+        model = str(d.get("model") or "").strip()
+        ef = (d.get("scheduler") or {}).get("engine_features") or {}
+        if d.get("vision") or d.get("mmproj") or d.get("mmproj_ready") or ef.get("vision_ready"):
+            vision = "1"
+except Exception:
+    pass
+if not model:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:10000/v1/models", timeout=1.5) as r:
+            m = json.loads(r.read().decode("utf-8", errors="replace"))
+        data = (m.get("data") or []) if isinstance(m, dict) else []
+        if data:
+            ok = "1"
+            model = str(data[0].get("id") or "").strip()
+    except Exception:
+        pass
+print(f"{ok}|{model}|{vision}")
+PY
+)"
+
+LOCAL_OK="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f1)"
+LOCAL_MODEL="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f2)"
+LOCAL_HAS_VISION="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f3)"
+
+if [ "$LOCAL_OK" = "1" ]; then
+  LLM_URL="http://127.0.0.1:10000/v1"
+  LLM_BASE="http://127.0.0.1:10000/v1"
+  LOCAL_URL="http://127.0.0.1:10000"
+  LLM_MODEL="${LOCAL_MODEL:-aitherzeal-35b-5070}"
+  DISPLAY_MODEL="${LOCAL_MODEL:-aitherzeal-35b-5070}"
+  OFFLINE="0"
+elif curl -sf --max-time 1.5 http://100.64.0.2:8126/v1/models >/dev/null 2>&1; then
   LLM_URL="http://100.64.0.2:8126/v1"
   LLM_BASE="http://100.64.0.2:8126/v1"
   LOCAL_URL="http://100.64.0.2:8126"
@@ -41,8 +82,12 @@ EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.6
 AITHER_EMBED_PROBE_CONNECT_TIMEOUT=0.4
 AITHER_EMBED_PROBE_BUDGET=1.0"
 
+# Vision endpoint: LOCAL :10000 FIRST when resident mmproj is loaded, else AitherMesh Spark :8124
 VISION_LINES=""
-if curl -sf --max-time 1.5 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
+if [ "$LOCAL_OK" = "1" ] && [ "$LOCAL_HAS_VISION" = "1" ]; then
+  VISION_LINES="AWVISION_URL=http://127.0.0.1:10000
+AWVISION_MODEL=${LLM_MODEL}"
+elif curl -sf --max-time 1.5 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
   VISION_LINES="AWVISION_URL=http://100.64.0.1:8124
 AWVISION_MODEL=aitherzeal-35b-dgx"
 fi

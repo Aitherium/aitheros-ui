@@ -58,9 +58,9 @@ AWVISION_CONFIG_PATH = Path.home() / ".config/awvision/config.json"
 CHECKPOINT_PATH = Path.home() / ".local/state/awnix/vision-worldmodel.json"
 
 DEFAULT_VISION_CANDIDATES: Tuple[Tuple[str, str], ...] = (
+    ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b-5070"),
     ("http://100.64.0.1:8124/v1/chat/completions", "aitherzeal-35b-dgx"),
     ("http://100.64.0.2:8126/v1/chat/completions", "aitherzeal-35b"),
-    ("http://127.0.0.1:10000/v1/chat/completions", "bonsai-selfhost"),
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -148,8 +148,31 @@ def _normalize_completions_url(raw: str) -> str:
     return u + "/v1/chat/completions"
 
 
+_LOCAL_HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "has_vision": False, "model": ""}
+
+
+def _probe_local_vision_health(timeout: float = 0.6) -> Tuple[bool, str]:
+    """Fast cached probe of local 127.0.0.1:10000/health for resident mmproj vision."""
+    now = time.monotonic()
+    if (now - float(_LOCAL_HEALTH_CACHE.get("ts") or 0.0)) < 15.0:
+        return (bool(_LOCAL_HEALTH_CACHE["has_vision"]), str(_LOCAL_HEALTH_CACHE["model"]))
+    has_vis = False
+    model = ""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:10000/health", timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict):
+            ef = (d.get("scheduler") or {}).get("engine_features") or {}
+            has_vis = bool(d.get("vision") or d.get("mmproj") or d.get("mmproj_ready") or ef.get("vision_ready"))
+            model = str(d.get("model") or "").strip()
+    except Exception:
+        pass
+    _LOCAL_HEALTH_CACHE.update({"ts": now, "has_vision": has_vis, "model": model})
+    return (has_vis, model)
+
+
 def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str]]:
-    """Return ordered list of (chat_completions_url, model_id) candidates."""
+    """Return ordered list of (chat_completions_url, model_id) candidates — LOCAL :10000 FIRST."""
     out: List[Tuple[str, str]] = []
     seen: set[str] = set()
 
@@ -158,22 +181,32 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
         if not norm or norm in seen:
             return
         seen.add(norm)
-        out.append((norm, (model or "aitherzeal-35b-dgx").strip()))
+        out.append((norm, (model or "aitherzeal-35b-5070").strip()))
 
+    # 1. Explicit env / user config overrides first
     env_url = os.environ.get("AWVISION_URL", "").strip()
     env_model = os.environ.get("AWVISION_MODEL", "").strip()
     if env_url:
-        _add(env_url, env_model or "aitherzeal-35b-dgx")
+        _add(env_url, env_model or "aitherzeal-35b-5070")
 
     c = cfg or load_vision_config()
     if c.get("endpoint"):
-        _add(str(c["endpoint"]), str(c.get("model") or env_model or "aitherzeal-35b-dgx"))
+        _add(str(c["endpoint"]), str(c.get("model") or env_model or "aitherzeal-35b-5070"))
 
+    # 2. Local GPU resident mmproj on 127.0.0.1:10000 ALWAYS preferred over mesh when available!
+    local_vis, local_model = _probe_local_vision_health()
+    if local_vis:
+        _add("http://127.0.0.1:10000", local_model or "aitherzeal-35b-5070")
+
+    # 3. ~/.config/awvision/config.json
     awv = _load_awvision_config()
     if awv.get("endpoint"):
         _add(awv["endpoint"], awv.get("model") or env_model or "aitherzeal-35b-dgx")
 
+    # 4. Ordered defaults (local :10000 if vision-capable, then mesh fallback)
     for url, model in DEFAULT_VISION_CANDIDATES:
+        if "127.0.0.1:10000" in url and not local_vis:
+            continue
         _add(url, model)
     return out
 
