@@ -1249,6 +1249,33 @@ def _waybar_inbox_payload(
     }
 
 
+def _waybar_fairy_payload(
+    *,
+    alerts_enabled: Optional[bool] = None,
+    call_busy: Optional[Tuple[bool, str]] = None,
+) -> Dict[str, str]:
+    enabled = _alerts_enabled() if alerts_enabled is None else bool(alerts_enabled)
+    in_call, call_app = _is_external_mic_busy() if call_busy is None else call_busy
+    if not enabled:
+        return {
+            "text": "\U000f050b",
+            "class": "dnd",
+            "tooltip": "Aither Voice Alerts MUTED (DND) — Click: Unmute Aither (Super+Shift+D) | Right-click: Audio Controls",
+        }
+    if in_call:
+        app_lbl = call_app or "Call"
+        return {
+            "text": "\U000f050b",
+            "class": "call-dnd",
+            "tooltip": f"Aither Auto-Muted (Call active: {app_lbl}) — Click: Toggle Manual DND | Right-click: Audio Controls",
+        }
+    return {
+        "text": "\U000f050a",
+        "class": "on",
+        "tooltip": "Aither Voice Alerts ON — Click: Mute Aither (Super+Shift+D) | Right-click: Audio Controls",
+    }
+
+
 def _wayland_env() -> Dict[str, str]:
     """Build a Wayland+Hyprland child env even when launched by systemd --user before Hyprland sets env vars."""
     env = dict(os.environ)
@@ -5455,6 +5482,10 @@ def main(argv: List[str]) -> int:
 
     if "--waybar-inbox" in argv:
         print(json.dumps(_waybar_inbox_payload()))
+        return 0
+
+    if "--waybar-fairy" in argv:
+        print(json.dumps(_waybar_fairy_payload()))
         return 0
 
     if "--read-now" in argv:

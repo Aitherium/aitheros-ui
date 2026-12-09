@@ -647,6 +647,14 @@ def test_pw_dump_call_and_camera_detection_and_speech_dnd_gate(tmp_path):
     p_call = mod._waybar_inbox_payload(open_count=1, alerts_enabled=True, call_busy=(True, "Chromium input"))
     assert p_call["class"] == "call-dnd" and "\uf1f6" in p_call["text"] and "Chromium input" in p_call["tooltip"]
 
+    # 6. Dedicated 1-tap Waybar Fairy Voice button payload
+    f_on = mod._waybar_fairy_payload(alerts_enabled=True, call_busy=(False, ""))
+    assert f_on["class"] == "on" and f_on["text"] == "\U000f050a"
+    f_dnd = mod._waybar_fairy_payload(alerts_enabled=False, call_busy=(False, ""))
+    assert f_dnd["class"] == "dnd" and f_dnd["text"] == "\U000f050b"
+    f_call = mod._waybar_fairy_payload(alerts_enabled=True, call_busy=(True, "Zoom"))
+    assert f_call["class"] == "call-dnd" and f_call["text"] == "\U000f050b" and "Zoom" in f_call["tooltip"]
+
 
 
 

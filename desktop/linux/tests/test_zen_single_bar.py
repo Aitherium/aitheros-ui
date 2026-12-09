@@ -249,18 +249,23 @@ def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
         f"waybar-unified.jsonc modules-right drifted from waybar.jsonc:\n"
         f"  unified: {unified_right}\n  dual:    {dual_right}"
     )
-    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
+    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/fairy", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
         assert mod in unified, f"Missing module definition {mod} in waybar-unified.jsonc"
     for name, cfg in (("waybar.jsonc", dual), ("waybar-unified.jsonc", unified)):
         inbox = cfg["custom/inbox"]
         assert "--waybar-inbox" in inbox["exec"], f"{name} custom/inbox must use awnix-fairy-voice --waybar-inbox"
         assert "--toggle-mute" in inbox["on-click-right"], f"{name} custom/inbox right-click must toggle Fairy DND"
         assert inbox.get("signal") == 12
+        fairy = cfg["custom/fairy"]
+        assert "--waybar-fairy" in fairy["exec"], f"{name} custom/fairy must use awnix-fairy-voice --waybar-fairy"
+        assert "--toggle-mute" in fairy["on-click"], f"{name} custom/fairy must be 1-tap left-click for laptop touchpads"
+        assert fairy.get("signal") == 12
         voice = cfg["custom/voice"]
-        assert "--toggle-mute" in voice.get("on-click-middle", ""), f"{name} custom/voice middle-click must toggle Fairy DND"
+        assert "on-click-middle" not in voice, f"{name} custom/voice must NOT require middle-click (touchpad unusable)"
     for css_name in ("waybar.css", "waybar-unified.css", "aither-desktop", "awnix-theme-studio"):
         raw = (LINUX_DIR / css_name).read_text(encoding="utf-8")
         assert "#custom-inbox.dnd" in raw and "#custom-inbox.call-dnd" in raw, f"{css_name} missing DND bell styles"
+        assert "#custom-fairy.dnd" in raw and "#custom-fairy.call-dnd" in raw, f"{css_name} missing DND fairy styles"
 
 
 

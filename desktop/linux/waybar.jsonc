@@ -19,6 +19,7 @@
         "custom/recording",
         "custom/vision",
         "custom/voice",
+        "custom/fairy",
         "custom/posture",
         "custom/agent",
         "custom/theme",
@@ -96,13 +97,20 @@
         "on-click-middle": "awnix-vision full"
     },
     "custom/voice": {
-        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Hardware Mic MUTED (mutes you on calls) — Left: Voice Dictate | Right: Unmute Mic | Middle: Mute Aither Alerts\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Hardware Mic LIVE — Left: Voice Dictate | Right: Mute Mic | Middle: Mute Aither Alerts\"}'",
+        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Hardware Mic MUTED (mutes you on calls) — Left: Voice Dictate | Right: Unmute Mic\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Hardware Mic LIVE — Left: Voice Dictate | Right: Mute Mic\"}'",
         "return-type": "json",
         "interval": 3,
         "signal": 10,
         "on-click": "$HOME/.local/bin/awnix-dictate toggle",
-        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
-        "on-click-middle": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
+    },
+    "custom/fairy": {
+        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-fairy 2>/dev/null || echo '{\"text\":\"󰔊\",\"class\":\"on\",\"tooltip\":\"Aither Voice Alerts — Click: Mute/Unmute (Super+Shift+D)\"}'",
+        "return-type": "json",
+        "interval": 5,
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute",
+        "on-click-right": "$HOME/.local/bin/awnix-control-center --tab audio"
     },
     "custom/posture": {
         "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
