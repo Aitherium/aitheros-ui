@@ -198,3 +198,17 @@ def test_right_rail_autohide_state_machine():
         entered_once=True,
     )
     assert hide_pin is False
+
+
+def test_awconnect_shares_primary_chromium_profile_for_http_sidepanel(monkeypatch):
+    # Default local HTTP sidepanel MUST share ~/.config/chromium (never isolate cookies/logins)
+    assert sm._needs_isolated_awconnect_profile("http://127.0.0.1:9446/copilot/sidepanel.html") is False
+    cmd = sm._chromium_base_cmd(for_awconnect=True)
+    assert not any(arg.startswith("--user-data-dir=") for arg in cmd)
+    assert "--force-dark-mode" in cmd
+
+    # Legacy chrome-extension:// URL still isolates only when main Chromium lacks --load-extension
+    monkeypatch.setattr(sm, "_chromium_has_awconnect", lambda: False)
+    assert sm._needs_isolated_awconnect_profile("chrome-extension://hlmfknhcfhjjngckfpacgleffckpmphe/sidepanel.html") is True
+    monkeypatch.setattr(sm, "_chromium_has_awconnect", lambda: True)
+    assert sm._needs_isolated_awconnect_profile("chrome-extension://hlmfknhcfhjjngckfpacgleffckpmphe/sidepanel.html") is False

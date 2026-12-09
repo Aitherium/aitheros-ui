@@ -1745,22 +1745,30 @@ def _chromium_has_awconnect() -> bool:
     return False
 
 
+def _needs_isolated_awconnect_profile(url: str = AWCONNECT_URL) -> bool:
+    """Only isolate into ~/.config/chromium-awconnect for legacy chrome-extension:// URLs when the
+    running primary Chromium lacks --load-extension. Local HTTP/HTTPS URLs (127.0.0.1:9446) MUST
+    share the user's primary ~/.config/chromium profile so cookies and logins are never split."""
+    return str(url or "").startswith("chrome-extension://") and not _chromium_has_awconnect()
+
+
 def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
     cmd = ["chromium-browser", "--ozone-platform=wayland"]
     if AWCONNECT_EXT_DIR.joinpath("manifest.json").is_file():
         cmd.append(f"--load-extension={AWCONNECT_EXT_DIR}")
     if for_awconnect:
-        AWCONNECT_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        # Clear stale SingletonLock if no chromium-awconnect process is alive
-        try:
-            ps_out = subprocess.check_output(["ps", "-eo", "args"], text=True, stderr=subprocess.DEVNULL)
-            if "chromium-awconnect" not in ps_out:
-                for lk in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-                    (AWCONNECT_PROFILE_DIR / lk).unlink(missing_ok=True)
-        except Exception:
-            pass
+        if _needs_isolated_awconnect_profile(AWCONNECT_URL):
+            AWCONNECT_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            # Clear stale SingletonLock if no chromium-awconnect process is alive
+            try:
+                ps_out = subprocess.check_output(["ps", "-eo", "args"], text=True, stderr=subprocess.DEVNULL)
+                if "chromium-awconnect" not in ps_out:
+                    for lk in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                        (AWCONNECT_PROFILE_DIR / lk).unlink(missing_ok=True)
+            except Exception:
+                pass
+            cmd.append(f"--user-data-dir={AWCONNECT_PROFILE_DIR}")
         cmd.extend([
-            f"--user-data-dir={AWCONNECT_PROFILE_DIR}",
             "--no-first-run",
             "--no-default-browser-check",
             "--force-dark-mode",
@@ -1812,7 +1820,8 @@ def _place_awconnect(
                     addr = str(info.get("address") or "")
                     break
             # Wait briefly for Chromium to settle its initial title before checking for cold-start block
-            if addr:
+            # (only relevant for legacy chrome-extension:// URLs, not local HTTP sidepanel).
+            if addr and AWCONNECT_URL.startswith("chrome-extension://"):
                 time.sleep(0.65)
                 info = _awconnect_client_info() or info
                 if str(info.get("title") or "").strip().lower() not in ("awconnect", "awcopilot"):
