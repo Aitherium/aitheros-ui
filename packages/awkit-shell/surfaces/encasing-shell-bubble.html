@@ -715,6 +715,19 @@
   });
 
   api.onBubble?.((payload = {}) => renderPayload(payload, { instant: false, record: true }));
+  api.onBubbleResolved?.((info = {}) => {
+    const cid = String(info.cardId || info.card_id || "").trim();
+    const curId = String(activePayload?.cardId || "").trim();
+    if (cid && curId && cid !== curId) return;
+    if (busy) return;
+    answered = true;
+    engaged = false;
+    setPinned(false);
+    optsRow.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    const why = String(info.reason || "Answered on another device").trim();
+    subEl.textContent = `✓ ${why} · Closing…`;
+    scheduleHide(1200, { afterAnswer: true });
+  });
 })();
 </script>
 </body>

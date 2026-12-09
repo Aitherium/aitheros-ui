@@ -1825,10 +1825,99 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
 
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
+BUBBLE_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-state.json"
 BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
 BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 BUBBLE_ANNOUNCED_FILE = Path.home() / ".local/state/awnix/fairy-announced-cards.json"
 _ANNOUNCED_MAX_AGE_S = 30 * 86400.0
+_HOST_LOCAL_SOURCES = frozenset({"awconnect-pairing", "awcopilot-pairing"})
+
+
+def _norm_host_token(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if "." in s:
+        s = s.split(".", 1)[0]
+    return s
+
+
+def _is_foreign_host_local_card(card: Optional[Dict[str, Any]], local_host: str = "") -> bool:
+    """Return True when a strictly host-local pairing card belongs to a different machine."""
+    if not isinstance(card, dict):
+        return False
+    src_obj = card.get("source")
+    if isinstance(src_obj, dict):
+        src_name = str(src_obj.get("service") or src_obj.get("app") or src_obj.get("name") or "").strip().lower()
+        card_host = str(src_obj.get("host") or src_obj.get("node") or card.get("host") or "").strip()
+    else:
+        src_name = str(src_obj or "").strip().lower()
+        card_host = str(card.get("host") or "").strip()
+    title_l = str(card.get("title") or "").strip().lower()
+    is_local_pairing = (src_name in _HOST_LOCAL_SOURCES) or (title_l in ("allow awconnect?", "allow awcopilot?"))
+    if not is_local_pairing or not card_host:
+        return False
+    me = _norm_host_token(local_host or NODE_ID)
+    other = _norm_host_token(card_host)
+    if not me or not other or other in ("local", "localhost", "127.0.0.1"):
+        return False
+    return other != me
+
+
+def _reconcile_live_bubble(
+    raw_cards: List[Dict[str, Any]],
+    fetch_ok: bool,
+    miss_tracker: Dict[str, int],
+    *,
+    now: Optional[float] = None,
+    state_file: Path = BUBBLE_STATE_FILE,
+    kill_fn=os.kill,
+    required_misses: int = 2,
+    grace_s: float = 3.0,
+) -> Optional[str]:
+    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere."""
+    if not fetch_ok:
+        return None
+    if not state_file.is_file():
+        miss_tracker.clear()
+        return None
+    try:
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(st, dict):
+        return None
+    cid = str(st.get("card_id") or "").strip()
+    pid = int(st.get("pid") or 0)
+    shown_at = float(st.get("shown_at") or 0.0)
+    if not cid or pid <= 1:
+        return None
+    ts = time.time() if now is None else float(now)
+    if shown_at and (ts - shown_at) < grace_s:
+        return None
+    open_ids = {str(c.get("id") or "").strip() for c in (raw_cards or []) if isinstance(c, dict) and c.get("id")}
+    if cid in open_ids:
+        miss_tracker[cid] = 0
+        return None
+    misses = int(miss_tracker.get(cid, 0)) + 1
+    miss_tracker[cid] = misses
+    if misses < max(1, int(required_misses)):
+        return None
+    miss_tracker.pop(cid, None)
+    _mark_cards_announced([cid], now=ts)
+    sig = getattr(signal, "SIGUSR1", signal.SIGTERM)
+    try:
+        kill_fn(pid, sig)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            kill_fn(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        state_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return cid
 
 
 def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: str = "decision-card") -> Dict[str, Any]:
@@ -2136,6 +2225,17 @@ def _run_streaming_bubble(
         pass
     try:
         BUBBLE_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+    eff_state_cid = str((payload or {}).get("card_id") or card_id or "").strip()
+    try:
+        if eff_state_cid:
+            BUBBLE_STATE_FILE.write_text(
+                json.dumps({"pid": os.getpid(), "card_id": eff_state_cid, "shown_at": time.time()}),
+                encoding="utf-8",
+            )
+        else:
+            BUBBLE_STATE_FILE.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -3062,6 +3162,27 @@ def _run_streaming_bubble(
                 _schedule_close(linger_ms)
             return False
 
+        def _on_remote_resolved(*_):
+            if st["busy"]:
+                return GLib.SOURCE_CONTINUE
+            st["answered"] = True
+            st["engaged"] = False
+            st["pinned"] = False
+            pin_btn.set_label("Pin")
+            pin_btn.remove_css_class("pinned")
+            status_l.set_text("✓ Answered on another device · closing…")
+            _schedule_close(900, after_answer=True)
+            return GLib.SOURCE_REMOVE
+
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_remote_resolved)
+            except Exception:
+                try:
+                    signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(_on_remote_resolved))
+                except Exception:
+                    pass
+
         _tick()
         GLib.timeout_add(33, _anim_tick)
         GLib.timeout_add(step_ms, _tick)
@@ -3076,6 +3197,13 @@ def _run_streaming_bubble(
         try:
             if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
                 BUBBLE_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            if BUBBLE_STATE_FILE.is_file():
+                cur_st = json.loads(BUBBLE_STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(cur_st, dict) and int(cur_st.get("pid") or 0) == os.getpid():
+                    BUBBLE_STATE_FILE.unlink(missing_ok=True)
         except Exception:
             pass
     return 0
@@ -5162,6 +5290,24 @@ def main(argv: List[str]) -> int:
             except queue.Full:
                 pass
 
+    bubble_miss_counts: Dict[str, int] = {}
+
+    def _bubble_reconcile_worker() -> None:
+        while not stop["flag"]:
+            time.sleep(4.0)
+            if not BUBBLE_STATE_FILE.is_file():
+                bubble_miss_counts.clear()
+                continue
+            try:
+                live_cards, ok = _fetch_open_cards_with_status()
+                dismissed = _reconcile_live_bubble(live_cards, ok, bubble_miss_counts)
+                if dismissed:
+                    print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed} (answered on another device)", flush=True)
+            except Exception:
+                pass
+
+    threading.Thread(target=_bubble_reconcile_worker, daemon=True, name="fairy-card-sync").start()
+
     while not stop["flag"]:
         now = time.monotonic()
         cur_enabled = _alerts_enabled()
@@ -5175,9 +5321,14 @@ def main(argv: List[str]) -> int:
         skipped_ids = {k: v for k, v in skipped_ids.items() if v > now}
         file_snoozed = _load_snoozed_cards()
         raw_cards, fetch_ok = _fetch_open_cards_with_status()
+        dismissed_cid = _reconcile_live_bubble(raw_cards, fetch_ok, bubble_miss_counts)
+        if dismissed_cid:
+            print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed_cid} (answered on another device)", flush=True)
         cards = [
             c for c in raw_cards
-            if str(c.get("id") or "") not in skipped_ids and str(c.get("id") or "") not in file_snoozed
+            if str(c.get("id") or "") not in skipped_ids
+            and str(c.get("id") or "") not in file_snoozed
+            and not _is_foreign_host_local_card(c, NODE_ID)
         ]
 
         # Announce any brand-new Decision Card once via the fairy's Chatterbox-Turbo voice + full interactive card!

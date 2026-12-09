@@ -104,7 +104,11 @@
   .d-card:hover { border-color: #2A3854; }
   .d-title {
     font-size: 11px; font-weight: 700; color: #F1F5F9; line-height: 1.3;
-    display: flex; align-items: flex-start; gap: 5px;
+    display: flex; align-items: flex-start; gap: 5px; min-width: 0;
+  }
+  .d-title > span:last-child {
+    min-width: 0; flex: 1; overflow: hidden; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   }
   .d-dot { color: #F59E0B; font-size: 9px; margin-top: 2px; flex: none; }
   .d-dot.exp { color: #22C55E; }
@@ -347,6 +351,15 @@
         list.innerHTML = `<div class="empty-sub">No pending decisions. Fleet nominal.</div>`;
       }
 
+      function formatExpeditionTitle(raw, fallbackId) {
+        let s = String(raw || fallbackId || "Run").replace(/\s+/g, " ").trim();
+        s = s.replace(/^(?:atlas:)?task_[a-z0-9_-]+(?::run_[a-z0-9_-]+)?\s*[-:—|]*\s*/i, "");
+        s = s.replace(/^\[awrise:[^\]]+\]\s*/i, "");
+        s = s.replace(/^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*/i, "");
+        s = s.replace(/^\s*[-:—|]+\s*/, "").trim();
+        return s || String(fallbackId || raw || "Run").trim();
+      }
+
       const exps = await api.getExpeditions?.();
       const expEl = document.getElementById("expList");
       const expCt = document.getElementById("expCount");
@@ -357,18 +370,20 @@
           const card = document.createElement("div");
           card.className = "d-card";
           card.style.cursor = "pointer";
-          card.title = `Inspect ${item.title || "Expedition"} natively`;
+          const rawTitle = String(item.title || item.id || "Run");
+          const cleanTitle = formatExpeditionTitle(rawTitle, item.id);
+          card.title = `${cleanTitle}${item.id ? ` (${item.id})` : ""}`;
           const title = document.createElement("div");
           title.className = "d-title";
           const dot = document.createElement("span");
           dot.className = "d-dot" + (item.pending_gates > 0 ? "" : " exp");
           dot.textContent = "●";
           const tt = document.createElement("span");
-          tt.textContent = String(item.title || item.id || "Run");
+          tt.textContent = cleanTitle;
           title.append(dot, tt);
           const sub = document.createElement("div");
           sub.className = "d-sum";
-          sub.textContent = `${item.status || "active"}${item.id ? " · " + item.id : ""}`;
+          sub.textContent = `${item.status || "active"}${item.id ? " · " + String(item.id).slice(0, 12) : ""}`;
           card.append(title, sub);
           card.addEventListener("click", () => {
             if (item.fullId || item.kind === "expedition") api.run?.("expedition.open", item.fullId || item.id || "");
