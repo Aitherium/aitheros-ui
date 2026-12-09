@@ -1157,6 +1157,7 @@ def _set_alerts_enabled(
     *,
     duration_min: Optional[float] = None,
     notify_ui: bool = True,
+    show_osd: Optional[bool] = None,
     path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     p = path or FAIRY_CFG_FILE
@@ -1197,11 +1198,13 @@ def _set_alerts_enabled(
             except Exception:
                 pass
         _signal_waybar_dnd()
-        if enabled:
-            _osd("🔊 Aither Fairy Alerts ON", "Decision cards & alerts will be read aloud (auto-muted on calls)")
-        else:
-            dur_s = f" for {int(duration_min)}m" if (duration_min and duration_min > 0) else ""
-            _osd("🔇 Aither Fairy Alerts Muted", f"Silent DND{dur_s} — cards still wait in your Inbox")
+        want_osd = notify_ui if show_osd is None else bool(show_osd)
+        if want_osd:
+            if enabled:
+                _osd("🔊 Aither Fairy Alerts ON", "Decision cards & alerts will be read aloud (auto-muted on calls)")
+            else:
+                dur_s = f" for {int(duration_min)}m" if (duration_min and duration_min > 0) else ""
+                _osd("🔇 Aither Fairy Alerts Muted", f"Silent DND{dur_s} — cards still wait in your Inbox")
     return doc
 
 
@@ -5408,18 +5411,18 @@ def main(argv: List[str]) -> int:
                 dur = float(argv[idx + 1])
             except ValueError:
                 dur = None
-        doc = _set_alerts_enabled(False, duration_min=dur, notify_ui=("--quiet" not in argv))
+        doc = _set_alerts_enabled(False, duration_min=dur, notify_ui=True, show_osd=("--quiet" not in argv))
         print(json.dumps({"ok": True, **doc}))
         return 0
 
     if "--unmute" in argv:
-        doc = _set_alerts_enabled(True, notify_ui=("--quiet" not in argv))
+        doc = _set_alerts_enabled(True, notify_ui=True, show_osd=("--quiet" not in argv))
         print(json.dumps({"ok": True, **doc}))
         return 0
 
     if "--toggle-mute" in argv:
         cur = _alerts_enabled()
-        doc = _set_alerts_enabled(not cur, notify_ui=("--quiet" not in argv))
+        doc = _set_alerts_enabled(not cur, notify_ui=True, show_osd=("--quiet" not in argv))
         print(json.dumps({"ok": True, **doc}))
         return 0
 
