@@ -110,19 +110,23 @@ def _read_owner_bearer() -> str:
     env_tok = os.environ.get("AITHER_AUTH_TOKEN", "").strip()
     if env_tok:
         return env_tok
-    p = Path.home() / ".aither" / "auth.json"
-    try:
-        if p.is_file():
-            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(d, dict):
-                prof_name = d.get("active_profile")
-                profs = d.get("profiles") or {}
-                prof = profs.get(prof_name) if isinstance(profs, dict) and prof_name else None
-                if isinstance(prof, dict):
-                    return str(prof.get("access_token") or prof.get("token") or "")
-                return str(d.get("access_token") or d.get("token") or "")
-    except Exception:
-        pass
+    for p in (Path.home() / ".aither" / "auth.json", Path("/root/.aither/auth.json")):
+        try:
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(d, dict):
+                    prof_name = d.get("active_profile")
+                    profs = d.get("profiles") or {}
+                    prof = profs.get(prof_name) if isinstance(profs, dict) and prof_name else None
+                    if isinstance(prof, dict):
+                        tok = str(prof.get("access_token") or prof.get("token") or "")
+                        if tok:
+                            return tok
+                    tok = str(d.get("access_token") or d.get("token") or "")
+                    if tok:
+                        return tok
+        except Exception:
+            pass
     return ""
 
 
