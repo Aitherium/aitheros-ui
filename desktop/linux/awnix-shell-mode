@@ -1642,8 +1642,14 @@ def _set_edges_reserve(
     _hyprctl("keyword", "monitor", f"{mon},addreserved,0,{max(0, int(bottom_px))},0,{max(0, int(right_px))}")
 
 
+def _hotbar_reserves_bottom() -> bool:
+    """True when awnix-mmo-hotbar is alive and natively reserves the 56px bottom LayerShell exclusive_zone."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    return _pid_alive(rt / "awnix-mmo-hotbar.pid")
+
+
 def _set_right_reserve(width_px: int, monitor_name: Optional[str] = None) -> None:
-    bot = BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0
+    bot = 0 if _hotbar_reserves_bottom() else (BOTTOM_DOCK_H if _pid_alive(DOCK_PID_FILE) else 0)
     _set_edges_reserve(width_px, bot, monitor_name=monitor_name)
 
 
@@ -3963,7 +3969,8 @@ def _run_bottom_dock() -> int:
                 cur_mon = _select_monitor(mons, mon_name) if isinstance(mons, list) else None
                 cur_res = (cur_mon.get("reserved") if cur_mon else None) or [0, 0, 0, 0]
                 if int(cur_res[3]) != BOTTOM_DOCK_H:
-                    _set_edges_reserve(int(cur_res[2]), BOTTOM_DOCK_H, monitor_name=mon_name)
+                    want_bot = 0 if _hotbar_reserves_bottom() else BOTTOM_DOCK_H
+                    _set_edges_reserve(int(cur_res[2]), want_bot, monitor_name=mon_name)
                 last_open = is_open
                 last_geom = want_geom
 
