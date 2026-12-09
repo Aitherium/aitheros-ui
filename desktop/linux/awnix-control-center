@@ -1662,6 +1662,44 @@ def _focused_gdk_monitor(display: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def should_backdrop_dismiss(
+    x: float,
+    y: float,
+    card_bounds: Optional[Tuple[float, float, float, float]],
+) -> bool:
+    """Return True only when a backdrop press lands outside the Control Center card."""
+    if card_bounds is None:
+        return True
+    bx, by, bw, bh = card_bounds
+    if bx <= x <= bx + bw and by <= y <= by + bh:
+        return False
+    return True
+
+
+def dismiss_control_center_window(
+    win: Any,
+    app: Any,
+    daemon: bool,
+    layer_shell: Any = None,
+) -> str:
+    """Reliably hide (daemon) or quit (standalone) the Control Center window."""
+    if layer_shell is not None:
+        try:
+            if layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+        except Exception:
+            pass
+    if daemon:
+        win.set_visible(False)
+        return "hidden"
+    try:
+        win.set_visible(False)
+    except Exception:
+        pass
+    app.quit()
+    return "quit"
+
+
 def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     _ensure_wayland_hypr_env()
     import ctypes
@@ -1808,6 +1846,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         title_lbl.set_hexpand(True)
         close_btn = Gtk.Button(label="✕")
         close_btn.add_css_class("cc-pill")
+        close_btn.set_tooltip_text("Close Control Center (Esc)")
+        close_btn.set_can_target(True)
         hdr.append(title_lbl)
         hdr.append(close_btn)
         card.append(hdr)
@@ -1838,10 +1878,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         scroll.set_child(body_box)
 
         def _hide_window() -> None:
-            if daemon:
-                win.set_visible(False)
-            else:
-                a.quit()
+            dismiss_control_center_window(win, a, daemon, LayerShell)
 
         def _clear_body() -> None:
             child = body_box.get_first_child()
@@ -2401,17 +2438,24 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         card.append(tab_bar)
         card.append(scroll)
 
-        card_click = Gtk.GestureClick.new()
-        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
-        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
-        card.add_controller(card_click)
+        def _on_bg_press(_g: Any, _n: int, x: float, y: float) -> None:
+            ok, rect = card.compute_bounds(backdrop)
+            bounds = (
+                (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+                if ok
+                else None
+            )
+            if should_backdrop_dismiss(x, y, bounds):
+                _hide_window()
 
         bg_click = Gtk.GestureClick.new()
-        bg_click.connect("pressed", lambda *_: _hide_window())
+        bg_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        bg_click.connect("pressed", _on_bg_press)
         backdrop.add_controller(bg_click)
         backdrop.append(card)
 
         keys = Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", lambda _c, keyval, _kc, _mod: (_hide_window(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(keys)
         win.set_child(backdrop)

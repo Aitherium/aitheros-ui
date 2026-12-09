@@ -341,3 +341,76 @@ def test_kbd_backlight_detects_sysfs_and_asus_hid_0x5a():
         assert r3["ok"] is True and r3["level"] == 1
 
 
+def test_close_button_escape_and_backdrop_dismiss_regression():
+    mod = _load_cc()
+    bounds = (1400.0, 6.0, 420.0, 560.0)
+    # Click on top-right X button inside card must NOT trigger backdrop dismiss
+    assert mod.should_backdrop_dismiss(1800.0, 24.0, bounds) is False
+    # Click inside card body must NOT trigger backdrop dismiss
+    assert mod.should_backdrop_dismiss(1500.0, 300.0, bounds) is False
+    # Click outside card on transparent backdrop MUST dismiss
+    assert mod.should_backdrop_dismiss(200.0, 300.0, bounds) is True
+    assert mod.should_backdrop_dismiss(1500.0, 700.0, bounds) is True
+    assert mod.should_backdrop_dismiss(10.0, 10.0, None) is True
+
+    class FakeWin:
+        def __init__(self):
+            self.visible = True
+
+        def set_visible(self, v: bool):
+            self.visible = v
+
+    class FakeApp:
+        def __init__(self):
+            self.quit_calls = 0
+
+        def quit(self):
+            self.quit_calls += 1
+
+    class FakeLayerShell:
+        class KeyboardMode:
+            NONE = "NONE"
+
+        def __init__(self):
+            self.modes = []
+
+        def is_supported(self):
+            return True
+
+        def set_keyboard_mode(self, _w, mode):
+            self.modes.append(mode)
+
+    # Daemon mode: hides window and releases LayerShell keyboard mode without quitting app
+    w_d, a_d, ls_d = FakeWin(), FakeApp(), FakeLayerShell()
+    assert mod.dismiss_control_center_window(w_d, a_d, daemon=True, layer_shell=ls_d) == "hidden"
+    assert w_d.visible is False
+    assert a_d.quit_calls == 0
+    assert ls_d.modes == ["NONE"]
+
+    # Standalone mode: hides window, releases keyboard mode, and quits app
+    w_s, a_s, ls_s = FakeWin(), FakeApp(), FakeLayerShell()
+    assert mod.dismiss_control_center_window(w_s, a_s, daemon=False, layer_shell=ls_s) == "quit"
+    assert w_s.visible is False
+    assert a_s.quit_calls == 1
+    assert ls_s.modes == ["NONE"]
+
+    # Source invariants: no card_click CLAIMED swallowing close_btn; compute_bounds + CAPTURE Escape present
+    src = CC_BIN.read_text(encoding="utf-8")
+    assert "EventSequenceState.CLAIMED" not in src
+    assert "card.compute_bounds(backdrop)" in src
+    assert 'close_btn.connect("clicked"' in src
+    assert "keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)" in src
+
+
+def test_aitherchat_dm_composer_layout_regression():
+    mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    dm_start = mc_src.index("AITHERCHAT_DM_HTML =")
+    dm_end = mc_src.index("AEON_OPS_HTML =", dm_start)
+    dm_html = mc_src[dm_start:dm_end]
+    assert ".thread { display:flex; flex-direction:column; min-height:0; height:100%; overflow:hidden; }" in dm_html
+    assert ".msgs { flex:1 1 0; min-height:0; overflow-y:auto;" in dm_html
+    assert ".comp { flex-shrink:0; position:sticky; bottom:0;" in dm_html
+    assert 'id="dm-input"' in dm_html
+
+
+

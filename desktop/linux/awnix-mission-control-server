@@ -5020,15 +5020,15 @@ AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
 <style>
   :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --cyan:#00E5FF; }
   * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { height:100%; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
+  html,body { height:100%; height:100dvh; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
   .mono { font-family:"JetBrains Mono",monospace; }
-  .shell { display:grid; grid-template-rows:48px 1fr; height:100vh; }
-  .topbar { display:flex; align-items:center; gap:8px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+  .shell { display:flex; flex-direction:column; height:100%; height:100dvh; max-height:100vh; overflow:hidden; }
+  .topbar { flex-shrink:0; min-height:48px; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
   .brand { font-size:12px; font-weight:700; letter-spacing:0.06em; color:#E2E8F0; }
-  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; }
+  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; flex-shrink:0; }
   .btn:hover, .btn.active { border-color:rgba(255,255,255,0.3); background:rgba(255,255,255,0.09); color:#FFF; }
-  .main { display:grid; grid-template-columns:260px 1fr; min-height:0; }
-  .rail { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; overflow-y:auto; padding:10px; gap:4px; }
+  .main { flex:1 1 0; min-height:0; height:100%; display:grid; grid-template-columns:260px minmax(0,1fr); overflow:hidden; }
+  .rail { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; height:100%; overflow-y:auto; padding:10px; gap:4px; }
   .sec { font-size:10px; font-weight:700; letter-spacing:0.1em; color:var(--muted); margin:10px 4px 4px; text-transform:uppercase; }
   .peer { display:flex; align-items:center; gap:8px; padding:7px 9px; border-radius:7px; cursor:pointer; border:1px solid transparent; }
   .peer:hover { background:rgba(255,255,255,0.04); }
@@ -5036,17 +5036,18 @@ AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
   .dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
   .pname { font-size:12.5px; font-weight:600; }
   .prole { font-size:10.5px; color:var(--muted); }
-  .thread { display:flex; flex-direction:column; min-height:0; }
-  .thead { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:center; justify-content:space-between; }
-  .msgs { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .thread { display:flex; flex-direction:column; min-height:0; height:100%; overflow:hidden; }
+  .thead { flex-shrink:0; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .msgs { flex:1 1 0; min-height:0; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
   .msg { max-width:78%; padding:10px 13px; border-radius:9px; border:1px solid var(--line); background:var(--card); }
   .msg.me { align-self:flex-end; background:#141925; border-color:rgba(255,255,255,0.14); }
   .mhead { font-size:11px; color:var(--muted); margin-bottom:4px; display:flex; gap:8px; }
   .mbody { font-size:13.5px; line-height:1.5; white-space:pre-wrap; }
-  .comp { padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); display:flex; gap:8px; }
-  input { flex:1; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:9px 12px; font-size:13px; outline:none; }
+  .comp { flex-shrink:0; position:sticky; bottom:0; z-index:2; padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); display:flex; align-items:center; gap:8px; }
+  input { flex:1; min-width:0; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:9px 12px; font-size:13px; outline:none; }
   input:focus { border-color:rgba(255,255,255,0.28); }
-  .add-row { display:flex; gap:4px; margin-top:6px; }
+  .add-row { display:flex; gap:4px; margin-top:6px; flex-shrink:0; }
+  @media (max-width:720px) { .main { grid-template-columns:180px minmax(0,1fr); } }
 </style>
 </head>
 <body>
