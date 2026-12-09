@@ -994,18 +994,49 @@ def build_addreserved_cmd(zen: bool, monitor_name: str = "eDP-1") -> List[str]:
     return ["hyprctl", "keyword", "monitor", val]
 
 
-def apply_monitor_reserved(zen: bool, monitor_name: Optional[str] = None) -> None:
+def apply_monitor_reserved(
+    zen: bool,
+    monitor_name: Optional[str] = None,
+    *,
+    hotbar_reserves_native: bool = True,
+) -> None:
     if not shutil.which("hyprctl"):
         return
     env = _hypr_env()
     mon = monitor_name or focused_monitor_name(env)
+    # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when running,
+    # so keep monitor addreserved at 0,0,0,0 to prevent double-reserving 112px (56 + 56).
+    effective_zen = True if (zen or hotbar_reserves_native) else False
     subprocess.run(
-        build_addreserved_cmd(zen, mon),
+        build_addreserved_cmd(effective_zen, mon),
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     )
+
+
+def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
+    """Close pinned floating AitherVeil embed/taskbar Chromium windows so Zen Mode leaves zero bottom strip."""
+    if shutil.which("hyprctl"):
+        subprocess.run(
+            [
+                "hyprctl",
+                "dispatch",
+                "closewindow",
+                r"class:^(chrome-app\.aitherium\.com__embed_taskbar-Default)$",
+            ],
+            env=env or _hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    pid = _proc_running(r"app\.aitherium\.com/embed/taskbar")
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -1582,6 +1613,8 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                         os.kill(pid, signal.SIGTERM)
                     except Exception:
                         pass
+                if key == "bottom_dock":
+                    _close_embed_taskbar_windows()
                 st[key] = False
 
         rh_pid = _proc_running("awnix-shell-mode --right-handle")
@@ -2014,6 +2047,7 @@ def apply_layout_command(
                             pass
             except Exception:
                 pass
+            _close_embed_taskbar_windows()
             apply_monitor_reserved(True)
             if shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Full-bleed apps · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2024,12 +2058,15 @@ def apply_layout_command(
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            apply_monitor_reserved(False)
             lbin = HOME / ".local/bin"
-            if (lbin / "awnix-mmo-hotbar").exists():
+            has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
+            apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar)
+            if has_hotbar:
                 _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
             if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
                 _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
+            if (lbin / "awnix-shell-mode").exists() and cfg.get("modules", {}).get("bottom_dock", True) and not _proc_running("awnix-shell-mode --bottom-dock"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
             if shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

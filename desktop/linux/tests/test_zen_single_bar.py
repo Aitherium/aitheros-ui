@@ -234,6 +234,10 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
         assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        assert any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "embed_taskbar" in c[3]
+            for c in calls
+        ), f"Expected Zen mode to close embed_taskbar window, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
