@@ -4017,14 +4017,13 @@ def _run_bottom_dock() -> int:
                 if is_open:
                     cmds.append(f"dispatch alterzorder top,address:{addr}")
                 _hyprctl("--batch", ";".join(cmds))
-                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
-                cur_mon = _select_monitor(mons, mon_name) if isinstance(mons, list) else None
-                cur_res = (cur_mon.get("reserved") if cur_mon else None) or [0, 0, 0, 0]
-                if int(cur_res[3]) != BOTTOM_DOCK_H:
-                    want_bot = 0 if _hotbar_reserves_bottom() else BOTTOM_DOCK_H
-                    _set_edges_reserve(int(cur_res[2]), want_bot, monitor_name=mon_name)
                 last_open = is_open
                 last_geom = want_geom
+
+            # Always enforce bottom reserve even after hyprctl reload clears runtime addreserved.
+            want_bot = 0 if _hotbar_reserves_bottom() else BOTTOM_DOCK_H
+            if int(_bot_r) != want_bot:
+                _set_edges_reserve(int(_right_r), want_bot, monitor_name=mon_name)
 
             time.sleep(0.18)
     finally:
