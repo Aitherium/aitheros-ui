@@ -7140,7 +7140,89 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
+    """Strictly scoped Podman-bridge listener exposing ONLY local Sana 1.6B TRT."""
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/api/studio/sana/status":
+            try:
+                import awnix_studio_native as _sn
+                self._send_json(200, _sn.sana_status())
+            except Exception as exc:
+                self._send_json(503, {"ok": False, "ready": False, "error": f"studio native unavailable: {exc}"})
+            return
+        self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
+
+    def do_POST(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/api/studio/sana/generate":
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(min(n, 2 * 1024 * 1024)) if n > 0 else b"{}"
+            try:
+                data = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:
+                data = {}
+            try:
+                import awnix_studio_native as _sn
+                code, res = _sn.sana_generate(data if isinstance(data, dict) else {})
+                self._send_json(code, res)
+            except Exception as exc:
+                self._send_json(503, {"ok": False, "error": f"studio native unavailable: {exc}"})
+            return
+        self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
+
+
+def _detect_sana_bridge_ip() -> str:
+    explicit = os.environ.get("AWNIX_SANA_BRIDGE_HOST", "").strip()
+    if explicit:
+        return explicit
+    try:
+        import awnix_studio_native as _sn
+        if not _sn.sana_status().get("ready"):
+            return ""
+    except Exception:
+        return ""
+    ip_bin = "/usr/sbin/ip" if os.path.isfile("/usr/sbin/ip") else "ip"
+    try:
+        out = subprocess.check_output([ip_bin, "-4", "-o", "addr", "show"], text=True, timeout=1.5)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1].startswith("podman"):
+                ip = parts[3].split("/")[0]
+                if ip == "10.89.2.1":
+                    return ip
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[1].startswith("podman"):
+                ip = parts[3].split("/")[0]
+                if ip.startswith("10.89."):
+                    return ip
+    except Exception:
+        pass
+    return ""
+
+
 def main() -> None:
+    bridge_ip = _detect_sana_bridge_ip()
+    if bridge_ip and bridge_ip != HOST:
+        try:
+            bsrv = ThreadingHTTPServer((bridge_ip, PORT), _SanaBridgeHandler)
+            threading.Thread(target=bsrv.serve_forever, daemon=True, name="sana-bridge").start()
+            print(f"[awnix-mission-control] Scoped Sana TRT container bridge on http://{bridge_ip}:{PORT}/api/studio/sana/*", flush=True)
+        except Exception as exc:
+            print(f"[awnix-mission-control] Sana bridge bind skipped on {bridge_ip}:{PORT}: {exc}", flush=True)
     srv = ThreadingHTTPServer((HOST, PORT), MCHandler)
     print(f"[awnix-mission-control] Live Multi-Agent Voice Room listening on http://{HOST}:{PORT}", flush=True)
     srv.serve_forever()
