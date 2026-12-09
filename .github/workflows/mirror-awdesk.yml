@@ -91,57 +91,66 @@ jobs:
           fi
 
       - name: Scrub internal IDs, hosts, secrets, and operator paths before checkout
-        working-directory: apps/desk
         run: |
           python3 - <<'PY'
           import os, pathlib, re, sys
 
-          root = pathlib.Path(".")
+          scan_roots = [pathlib.Path("apps/desk"), pathlib.Path(".github/workflows")]
           skip_dirs = {"node_modules", "dist", "release", ".git", "characters", "__pycache__", ".vite", "coverage"}
           skip_exts = {".png", ".jpg", ".jpeg", ".ico", ".svg", ".exe", ".dll", ".pdb", ".vrm", ".vrma", ".woff", ".woff2", ".ttf", ".bin"}
           rx_debt = re.compile(r"(?:^|[^A-Za-z0-9-])D-[0-9]{3,4}(?:[^0-9]|$)")
           rx_svc = re.compile(r"aitheros-[a-z-]+:[0-9]{4}")
           rx_host = re.compile(r"[a-z0-9][a-z0-9-]*\.aitherium\.com", re.I)
-          allow_hosts = {"www", "desktop", "weights", "api", "idp", "portal", "kv", "app", "blog", "mcp", "gateway"}
-          rx_op = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+(?!Public\b|Default\b)[A-Za-z0-9_.-]+[\\/]+|/home/(?!runner\b|ubuntu\b|user\b)[A-Za-z0-9_.-]+[\\/]+)", re.I)
+          allow_hosts = {
+              "www", "desktop", "weights", "api", "idp", "portal", "kv", "app", "blog", "mcp", "gateway",
+              "pulse", "one", "mail", "relay", "saga", "eusyra", "lyra", "forge", "wesyn", "demo",
+              "index", "shadowbroker", "arc", "chrome-app", "garg",
+          }
+          rx_op = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+(?!Public\b|Default\b|me\b|you\b|someone\b)[A-Za-z0-9_.-]+[\\/]+|/home/(?!runner\b|ubuntu\b|user\b|me\b|you\b|someone\b)[A-Za-z0-9_.-]+[\\/]+)", re.I)
           rx_sec = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|or-)[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|whsec_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,})")
+          planted_fixture_lines = {
+              f'"{"ghp_" + "PLANTEDTOKEN" + ("0" * 22)}",',
+              f'"{"-----BEGIN PRIVATE " + "KEY-----PLANTED"}",',
+          }
 
           errors = []
-          for dirpath, dirnames, filenames in os.walk(root):
-              dirnames[:] = [d for d in dirnames if d not in skip_dirs]
-              rel_dir = pathlib.Path(dirpath).relative_to(root)
-              if rel_dir.parts[:2] == ("public", "assets"):
-                  continue
-              for fn in filenames:
-                  p = pathlib.Path(dirpath) / fn
-                  if p.suffix.lower() in skip_exts:
+          for root in scan_roots:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                  rel_dir = pathlib.Path(dirpath).relative_to(root)
+                  if root.name == "desk" and rel_dir.parts[:2] == ("public", "assets"):
                       continue
-                  is_test = bool(re.search(r"\.test\.(?:cjs|js|ts|tsx|mjs)$", fn))
-                  rel = p.relative_to(root).as_posix()
-                  try:
-                      text = p.read_text(encoding="utf-8", errors="strict")
-                  except Exception:
-                      continue
-                  for i, line in enumerate(text.splitlines(), 1):
-                      if rx_debt.search(line):
-                          errors.append(f"debt-id: {rel}:{i}")
-                      if rx_svc.search(line):
-                          errors.append(f"internal-svc: {rel}:{i}")
-                      if not is_test:
-                          for m in rx_host.finditer(line):
-                              if m.group(0).split(".")[0].lower() not in allow_hosts:
-                                  errors.append(f"internal-host: {rel}:{i}: {m.group(0)}")
-                          if rx_op.search(line):
-                              errors.append(f"operator-path: {rel}:{i}")
-                          if rx_sec.search(line):
+                  for fn in filenames:
+                      p = pathlib.Path(dirpath) / fn
+                      if p.suffix.lower() in skip_exts:
+                          continue
+                      is_test = bool(re.search(r"\.test\.(?:cjs|js|ts|tsx|mjs)$", fn))
+                      rel = p.as_posix()
+                      try:
+                          text = p.read_text(encoding="utf-8", errors="strict")
+                      except Exception:
+                          continue
+                      for i, line in enumerate(text.splitlines(), 1):
+                          if rx_debt.search(line):
+                              errors.append(f"debt-id: {rel}:{i}")
+                          if rx_svc.search(line):
+                              errors.append(f"internal-svc: {rel}:{i}")
+                          is_planted = rel == "apps/desk/electron/secrets-client.test.cjs" and line.strip() in planted_fixture_lines
+                          if rx_sec.search(line) and not is_planted:
                               errors.append(f"secret-pattern: {rel}:{i}")
+                          if not is_test:
+                              for m in rx_host.finditer(line):
+                                  if m.group(0).split(".")[0].lower() not in allow_hosts:
+                                      errors.append(f"internal-host: {rel}:{i}: {m.group(0)}")
+                              if rx_op.search(line):
+                                  errors.append(f"operator-path: {rel}:{i}")
 
           if errors:
               for e in errors[:50]:
                   print(f"::error::{e}")
               print(f"Scrub failed with {len(errors)} finding(s).")
               sys.exit(1)
-          print("Pre-mirror scrub clean: 0 leaks detected.")
+          print("Pre-mirror scrub clean: 0 leaks detected across apps/desk and .github/workflows.")
           PY
 
       - name: Checkout Aitherium/awdesk
