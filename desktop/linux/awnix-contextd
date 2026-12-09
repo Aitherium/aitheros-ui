@@ -37,6 +37,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    import awnix_vision_predict as _vp
+except Exception:
+    _vp = None  # type: ignore[assignment]
+
 PORT = int(os.environ.get("AWNIX_CONTEXTD_PORT", "9447"))
 HOST = os.environ.get("AWNIX_CONTEXTD_HOST", "127.0.0.1")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -216,9 +224,10 @@ class AttentionGovernor:
 class ContextBus:
     """Thread-safe OS context state + event ring buffer + SSE fanout."""
 
-    def __init__(self, governor: Optional[AttentionGovernor] = None) -> None:
+    def __init__(self, governor: Optional[AttentionGovernor] = None, vision_coord: Any = None) -> None:
         self.started_at = time.time()
         self.governor = governor or AttentionGovernor()
+        self.vision = vision_coord if vision_coord is not None else (_vp.VisionPredictCoordinator() if _vp is not None else None)
         self._lock = threading.Lock()
         self._events: Deque[Dict[str, Any]] = collections.deque(maxlen=100)
         self._subscribers: List[queue.Queue[Dict[str, Any]]] = []
@@ -328,6 +337,11 @@ class ContextBus:
             "mic_busy": st["mic_busy"],
             "recent_events": recent,
         }
+        if self.vision is not None:
+            try:
+                ctx["vision"] = self.vision.snapshot(now=ts)
+            except Exception:
+                ctx["vision"] = {"enabled": False, "error": "snapshot_failed"}
         ctx["attention"] = self.governor.evaluate(ctx, urgency="normal", now=ts, consume=False)
         return ctx
 
@@ -412,6 +426,12 @@ def _make_handler(bus: ContextBus):
                 consume = (qs.get("consume") or ["0"])[0] in ("1", "true", "yes")
                 self._send_json(200, bus.attention(urgency=urg, consume=consume))
                 return
+            if p == "/vision/config":
+                if bus.vision is None:
+                    self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
+                    return
+                self._send_json(200, {"ok": True, "config": bus.vision.config(), "vision": bus.vision.snapshot()})
+                return
             if p == "/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -453,6 +473,40 @@ def _make_handler(bus: ContextBus):
                     return
                 ev = bus.publish(etype, body.get("payload"), source=str(body.get("source") or "http"))
                 self._send_json(200, {"ok": True, "event": ev})
+                return
+            if p == "/vision/config":
+                if bus.vision is None:
+                    self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
+                    return
+                updated = bus.vision.update_config(body if isinstance(body, dict) else {})
+                bus.publish("vision.config_updated", {"config": updated}, source="vision")
+                self._send_json(200, {"ok": True, "config": updated, "vision": bus.vision.snapshot()})
+                return
+            if p == "/vision/look":
+                if bus.vision is None:
+                    self._send_json(503, {"ok": False, "error": "vision_module_unavailable"})
+                    return
+                snap = bus.snapshot()
+                res = bus.vision.look_now(
+                    source=str(body.get("source") or "camera"),
+                    prompt=str(body.get("prompt") or ""),
+                    active_app=str(snap.get("active_app") or ""),
+                    active_title=str(snap.get("active_title") or ""),
+                    voice_mode=bool(body.get("voice_mode", True)),
+                )
+                if res.get("ok"):
+                    bus.publish(
+                        "vision.looked",
+                        {
+                            "source": res.get("source"),
+                            "summary": str(res.get("answer") or "")[:220],
+                            "model": res.get("model"),
+                            "total_ms": res.get("total_ms"),
+                            "frame_sha256": res.get("frame_sha256"),
+                        },
+                        source="awvision",
+                    )
+                self._send_json(200 if res.get("ok") else 503, res)
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -513,9 +567,29 @@ def _start_hypr_sensor(bus: ContextBus) -> None:
 
     def _periodic_poll() -> None:
         mail_tick = 0
+        last_cursor = ""
         while True:
             audio_b, mic_b = detect_audio_mic_busy()
             bus.update_media(audio_b, mic_b)
+            # Track real pointer / voice activity so idle_s reflects genuine absence (not just reading one window)
+            try:
+                if shutil.which("hyprctl"):
+                    cp = subprocess.check_output(
+                        ["hyprctl", "cursorpos"],
+                        env=_hypr_env(),
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.5,
+                    ).strip()
+                    if cp and cp != last_cursor:
+                        last_cursor = cp
+                        with bus._lock:
+                            bus._state["last_activity_at"] = time.time()
+            except Exception:
+                pass
+            if mic_b:
+                with bus._lock:
+                    bus._state["last_activity_at"] = time.time()
             _reconcile()
             mail_tick += 1
             if mail_tick >= 20:  # ~60s fail-soft mail check
@@ -525,6 +599,90 @@ def _start_hypr_sensor(bus: ContextBus) -> None:
 
     threading.Thread(target=_socket2_loop, daemon=True).start()
     threading.Thread(target=_periodic_poll, daemon=True).start()
+
+
+def _start_vision_sensor(bus: ContextBus) -> None:
+    """Background awpredict visual + screen surprise sensor publishing onto ContextBus."""
+    if _vp is None or bus.vision is None:
+        return
+
+    def _vision_loop() -> None:
+        last_screen_tick = 0.0
+        last_cam_tick = 0.0
+        while True:
+            try:
+                cfg = bus.vision.config()
+                if not cfg.get("enabled", True) or _vp.sight_killed():
+                    bus.vision.stop_camera_stream()
+                    time.sleep(3.0)
+                    continue
+
+                snap = bus.snapshot()
+                locked = _vp.is_screen_locked()
+                ext_cam, _ = _vp.is_external_camera_in_use()
+                idle_s = float(snap.get("idle_s") or 0.0)
+                app = str(snap.get("active_app") or "")
+                title = str(snap.get("active_title") or "")
+                now_m = time.monotonic()
+
+                # 1. Camera watcher (awpredict latent surprise -> VLM only on salient change)
+                cam_sleep = float(cfg.get("idle_camera_sleep_s", 120.0))
+                cam_allowed = (
+                    bool(cfg.get("camera_watch_enabled", True))
+                    and not locked
+                    and not ext_cam
+                    and idle_s < cam_sleep
+                )
+                if cam_allowed:
+                    stream = bus.vision._ensure_cam_stream(cfg)
+                    if stream is not None and not stream.is_running():
+                        stream.start()
+                    cam_poll = max(0.5, float(cfg.get("camera_poll_s", 1.0)))
+                    if stream is not None and (now_m - last_cam_tick) >= cam_poll:
+                        last_cam_tick = now_m
+                        frame = stream.latest(max_age_s=2.5)
+                        if frame:
+                            act = "voice_active" if snap.get("mic_busy") else "idle"
+                            ev = bus.vision.evaluate_frame(
+                                "camera",
+                                frame,
+                                action=act,
+                                active_app=app,
+                                active_title=title,
+                            )
+                            if ev.get("looked"):
+                                bus.publish("vision.camera_changed", ev, source="awpredict")
+                                if ev.get("attention_worthy"):
+                                    bus.publish("vision.attention_flagged", ev, source="awpredict")
+                else:
+                    bus.vision.stop_camera_stream()
+
+                # 2. Screen watcher (respects sensitive-window redaction BEFORE capture)
+                scr_poll = max(1.5, float(cfg.get("screen_poll_s", 3.0)))
+                if bool(cfg.get("screen_watch_enabled", True)) and not locked and (now_m - last_screen_tick) >= scr_poll:
+                    last_screen_tick = now_m
+                    if _vp.is_sensitive_window(app, title):
+                        bus.vision.evaluate_frame("screen", b"", active_app=app, active_title=title)
+                    else:
+                        sframe = _vp.capture_screen_bytes(scale=0.45, timeout=2.5)
+                        if sframe:
+                            act = "window_switch" if float(snap.get("focus_dwell_s") or 99.0) < 4.0 else "idle"
+                            ev = bus.vision.evaluate_frame(
+                                "screen",
+                                sframe,
+                                action=act,
+                                active_app=app,
+                                active_title=title,
+                            )
+                            if ev.get("looked"):
+                                bus.publish("vision.screen_changed", ev, source="awpredict")
+                                if ev.get("attention_worthy"):
+                                    bus.publish("vision.attention_flagged", ev, source="awpredict")
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    threading.Thread(target=_vision_loop, daemon=True, name="awnix-vision-predict").start()
 
 
 def _start_unix_socket(bus: ContextBus) -> None:
@@ -575,6 +733,7 @@ def main(argv: List[str]) -> int:
         return _self_test()
     bus = ContextBus()
     _start_hypr_sensor(bus)
+    _start_vision_sensor(bus)
     _start_unix_socket(bus)
     srv = ReusableThreadingHTTPServer((HOST, PORT), _make_handler(bus))
     try:
@@ -582,6 +741,8 @@ def main(argv: List[str]) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if bus.vision is not None:
+            bus.vision.stop_camera_stream()
         srv.server_close()
         SOCK_PATH.unlink(missing_ok=True)
     return 0

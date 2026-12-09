@@ -1,0 +1,73 @@
+#!/bin/sh
+# awnix-resolve-llm-env — Resolve fastest healthy AitherMesh LLM + Embeddings + Vision endpoints for awsh-agent.
+# Priority order for text inference:
+#   1. RTX 5090 (100.64.0.2:8126, aitherzeal-35b — ~83ms TTFT, ~517 tok/s prefill, interactive_slots=2)
+#   2. DGX Spark (100.64.0.1:8124, aitherzeal-35b-dgx — ~365ms TTFT, 1M ctx + resident mmproj vision)
+#   3. Local loopback (127.0.0.1:10000, offline fallback)
+OUT="$HOME/.aither/awsh-llm-resolved.env"
+mkdir -p "$(dirname "$OUT")"
+
+LLM_URL=""
+LLM_BASE=""
+LOCAL_URL=""
+LLM_MODEL=""
+DISPLAY_MODEL=""
+OFFLINE="1"
+
+if curl -sf --max-time 1.5 http://100.64.0.2:8126/v1/models >/dev/null 2>&1; then
+  LLM_URL="http://100.64.0.2:8126/v1"
+  LLM_BASE="http://100.64.0.2:8126/v1"
+  LOCAL_URL="http://100.64.0.2:8126"
+  LLM_MODEL="aitherzeal-35b"
+  DISPLAY_MODEL="aitherzeal-35b"
+  OFFLINE="0"
+elif curl -sf --max-time 2 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
+  LLM_URL="http://100.64.0.1:8124/v1"
+  LLM_BASE="http://100.64.0.1:8124/v1"
+  LOCAL_URL="http://100.64.0.1:8124"
+  LLM_MODEL="aitherzeal-35b-dgx"
+  DISPLAY_MODEL="aitherzeal-35b-dgx"
+  OFFLINE="0"
+else
+  LLM_URL="http://127.0.0.1:10000/v1"
+  LLM_BASE="http://127.0.0.1:10000/v1"
+  LOCAL_URL="http://127.0.0.1:10000"
+  OFFLINE="1"
+fi
+
+EMBED_LINES=""
+if curl -sf --max-time 1.5 http://100.64.0.1:8229/v1/models >/dev/null 2>&1; then
+  EMBED_LINES="AITHER_EMBEDDINGS_URL=http://100.64.0.1:8229/v1
+AITHER_EMBED_SPACE=aither-code-embed
+AITHER_EMBED_MODEL=aither-code-embed
+AITHER_EMBED_PROBE_TIMEOUT=1.5
+AITHER_EMBED_PROBE_CONNECT_TIMEOUT=1.0"
+else
+  EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.8
+AITHER_EMBED_PROBE_CONNECT_TIMEOUT=0.5"
+fi
+
+VISION_LINES=""
+if curl -sf --max-time 1.5 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
+  VISION_LINES="AWVISION_URL=http://100.64.0.1:8124
+AWVISION_MODEL=aitherzeal-35b-dgx"
+fi
+
+cat > "$OUT" << INNER
+AITHER_LLM_URL=${LLM_URL}
+AITHER_LLM_BASE_URL=${LLM_BASE}
+AITHER_LOCAL_LLM_URL=${LOCAL_URL}
+AITHER_OFFLINE=${OFFLINE}
+${EMBED_LINES}
+INNER
+
+if [ -n "$LLM_MODEL" ]; then
+  cat >> "$OUT" << INNER
+AITHER_LLM_MODEL=${LLM_MODEL}
+AWNIX_DISPLAY_MODEL=${DISPLAY_MODEL}
+INNER
+fi
+
+if [ -n "$VISION_LINES" ]; then
+  printf '%s\n' "$VISION_LINES" >> "$OUT"
+fi

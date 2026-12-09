@@ -172,7 +172,157 @@ _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
 MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "http://100.64.0.2:8209/context")
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
+CONTEXTD_BASE = CONTEXTD_URL.rsplit("/", 1)[0] if "/context" in CONTEXTD_URL else CONTEXTD_URL.rstrip("/")
+VISION_LOOK_URL = f"{CONTEXTD_BASE}/vision/look"
+CONTEXTD_EVENTS_URL = f"{CONTEXTD_BASE}/events"
+CONTEXTD_ATTENTION_URL = f"{CONTEXTD_BASE}/attention"
 ACTIVE_SESSION_CTX_FILE = Path.home() / ".aither/active-session-context.json"
+_LATEST_VISION_FLAG: Dict[str, Any] = {}
+_VISION_FLAG_LOCK = threading.Lock()
+
+_CAMERA_VISION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:can|could|do|did|are)\s+you\s+(?:actually\s+|really\s+)?see\s+(?:me|my\s+(?:face|hand|hands|fingers|desk|room|shirt|head)|who'?s\s+here)|"
+    r"you\s+(?:can|actually)\s+see\s+me|"
+    r"how\s+many\s+fingers(?:\s+am\s+i|\s+do\s+you|\s+are)?|"
+    r"what\s+(?:am\s+i|is\s+in\s+my)\s+(?:holding|wearing|doing|showing|pointing\s+at)|"
+    r"am\s+i\s+(?:nodding|waving|smiling|holding|looking)|"
+    r"(?:look|take\s+a\s+look)\s+(?:at\s+me|at\s+this\s+in\s+my\s+hand|through\s+the\s+camera|on\s+camera)|"
+    r"what\s+do\s+you\s+see(?:\s+right\s+now|\s+on\s+(?:the\s+)?camera)?|"
+    r"who(?:'s|\s+is)\s+(?:behind\s+me|in\s+(?:the\s+)?room|here\s+with\s+me)|"
+    r"what(?:'s|\s+is)\s+behind\s+me"
+    r")\b"
+)
+_SCREEN_VISION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:can|could|do)\s+you\s+(?:actually\s+)?see\s+(?:my|the)\s+screen|"
+    r"what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen|"
+    r"(?:look|peek|glance)\s+at\s+(?:my|the)\s+screen|"
+    r"(?:read|check|explain|fix|debug|describe|summarize)\s+.{0,40}\bon\s+(?:my|the)\s+screen|"
+    r"read\s+(?:my|the)\s+screen|"
+    r"what\s+am\s+i\s+looking\s+at(?:\s+on\s+(?:my|the)\s+screen)?|"
+    r"what(?:'s|\s+is)\s+this\s+(?:error|popup|dialog|warning)\s+on\s+(?:my|the)\s+screen"
+    r")\b"
+)
+_VISION_ACTION_RE = re.compile(
+    r"(?i)\b(?:fix|repair|debug|patch|refactor|deploy|run|execute|restart|install|commit|push|click|open|close|search\s+the\s+web|look\s+up)\b"
+)
+_DIRECT_AITHER_Q_RE = re.compile(
+    r"(?i)(?:\b(?:can\s+you|could\s+you|do\s+you|are\s+you|did\s+you|will\s+you|how\s+many|what\s+do\s+you|who\s+are\s+you)\b)"
+)
+
+
+def classify_visual_query(text: str) -> Optional[str]:
+    """Return 'camera', 'screen', 'both', or None when an utterance asks Aither to look live."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    has_cam = bool(_CAMERA_VISION_RE.search(s))
+    has_scr = bool(_SCREEN_VISION_RE.search(s))
+    if has_cam and has_scr:
+        return "both"
+    if has_scr:
+        return "screen"
+    if has_cam:
+        return "camera"
+    return None
+
+
+def is_pure_visual_query(text: str) -> bool:
+    """True when the user is asking what Aither sees without also requesting a tool/code action."""
+    return classify_visual_query(text) is not None and not bool(_VISION_ACTION_RE.search(text or ""))
+
+
+def _format_vision_context_lines(vis: Any) -> List[str]:
+    """Format fresh awpredict camera/screen observations from contextd /context into prompt lines."""
+    if not isinstance(vis, dict) or not vis.get("enabled", True):
+        return []
+    out: List[str] = []
+    cam = vis.get("camera") if isinstance(vis.get("camera"), dict) else {}
+    scr = vis.get("screen") if isinstance(vis.get("screen"), dict) else {}
+    if cam.get("summary") and cam.get("age_s") is not None and float(cam.get("age_s")) <= 90.0:
+        gest = str(cam.get("gesture_or_cue") or "none")
+        g_tag = f", cue={gest}" if gest and gest != "none" else ""
+        out.append(f"Camera ({cam['age_s']}s ago{g_tag}, surprise={cam.get('z_score', 0)}): {str(cam['summary'])[:180]}")
+    if scr.get("summary") and not scr.get("redacted") and scr.get("age_s") is not None and float(scr.get("age_s")) <= 90.0:
+        gest = str(scr.get("gesture_or_cue") or "none")
+        g_tag = f", cue={gest}" if gest and gest != "none" else ""
+        out.append(f"Screen ({scr['age_s']}s ago{g_tag}, surprise={scr.get('z_score', 0)}): {str(scr['summary'])[:180]}")
+    flags = vis.get("recent_flags") if isinstance(vis.get("recent_flags"), list) else []
+    if flags:
+        top_f = flags[-1]
+        if isinstance(top_f, dict) and (time.time() - float(top_f.get("ts") or 0.0)) <= 60.0:
+            reason = str(top_f.get("attention_reason") or top_f.get("summary") or "").strip()
+            if reason:
+                out.append(f"Visual attention flag ({top_f.get('source', 'vision')}): {reason[:160]}")
+    with _VISION_FLAG_LOCK:
+        lf = dict(_LATEST_VISION_FLAG)
+    if lf and (time.time() - float(lf.get("ts") or 0.0)) <= 60.0:
+        reason = str(lf.get("attention_reason") or lf.get("summary") or "").strip()
+        if reason and not any(reason[:40] in ln for ln in out):
+            out.append(f"Live attention cue ({lf.get('source', 'vision')}): {reason[:160]}")
+    return out
+
+
+def _fetch_vision_context_snippet(timeout: float = 0.5) -> str:
+    """Fetch only the compact awpredict visual/screen context lines from awnix-contextd."""
+    try:
+        with urllib.request.urlopen(CONTEXTD_URL, timeout=timeout) as r:
+            ctx = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(ctx, dict):
+            lines = _format_vision_context_lines(ctx.get("vision"))
+            if lines:
+                return "[VISUAL & SCREEN CONTEXT (awpredict + awvision)]\n" + "\n".join(lines)
+    except Exception:
+        pass
+    return ""
+
+
+def _call_contextd_vision_look(
+    source: str,
+    prompt: str,
+    *,
+    voice_mode: bool = True,
+    timeout: float = 14.0,
+) -> Optional[Dict[str, Any]]:
+    """Request an immediate fresh live frame + VLM answer via awnix-contextd POST /vision/look."""
+    payload = json.dumps(
+        {
+            "source": source,
+            "prompt": prompt,
+            "voice_mode": voice_mode,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        VISION_LOOK_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            res = json.loads(r.read().decode("utf-8", errors="replace"))
+            if isinstance(res, dict):
+                return res
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8", errors="replace"))
+            if isinstance(body, dict):
+                return body
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] contextd /vision/look unavailable ({exc}); trying in-process fallback", flush=True)
+        try:
+            _here = str(Path(__file__).resolve().parent)
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            import awnix_vision_predict as _vp
+
+            return _vp.VisionPredictCoordinator().look_now(source=source, prompt=prompt, voice_mode=voice_mode)
+        except Exception as exc2:
+            print(f"[awnix-fairy-voice] in-process vision fallback error: {exc2}", flush=True)
+    return None
 
 
 def _is_cold_wake_utterance(txt: str) -> bool:
@@ -648,7 +798,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
     """Fetch compact live workspace (awnix-contextd) + mirrored Antigravity session context from Relay."""
     lines: List[str] = []
 
-    # 1. Local awnix-contextd (:9447/context) -> active app + window title
+    # 1. Local awnix-contextd (:9447/context) -> active app + window title + awpredict visual context
     try:
         with urllib.request.urlopen(CONTEXTD_URL, timeout=min(0.45, timeout)) as r:
             ctx = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -657,6 +807,8 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
             title = str(ctx.get("active_title") or "").strip()
             if app or title:
                 lines.append(f"Active window: {app} — {title[:120]}")
+            vis_lines = _format_vision_context_lines(ctx.get("vision"))
+            lines.extend(vis_lines)
     except Exception:
         pass
 
@@ -739,7 +891,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
 
     if not lines:
         return ""
-    return "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]\n" + "\n".join(lines)[:760]
+    return "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]\n" + "\n".join(lines)[:1050]
 
 
 def _read_daemon_token() -> str:
@@ -771,13 +923,19 @@ def _ask_aither_agent(
     session_id: str = "fairy-desktop",
     card_ctx: Optional[Dict[str, Any]] = None,
     recalled: str = "",
+    extra_context: str = "",
     timeout: float = 95.0,
 ) -> Optional[Dict[str, Any]]:
     """Call persistent awsh-agent (:10001/chat) with 2,060 MCP tools, shell_exec, and Anti-Lazy Stop-Gate."""
     tok = _read_daemon_token()
     if not tok:
         return None
-    parts = [f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown.]"]
+    parts = [
+        f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown. "
+        "Sight rule: NEVER claim you see David, a gesture, or his screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
+    ]
+    if extra_context:
+        parts.append(extra_context[:900])
     if card_ctx:
         parts.append(f"Active card [{card_ctx.get('id', '')}]: {card_ctx.get('title', '')}")
         if card_ctx.get("summary"):
@@ -4256,18 +4414,22 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     sys_prompt = (
         "You are Aither (Prime Spirit of AitherOS), David's direct, sharp desktop voice companion.\n"
         "Voice rules: NEVER use corporate filler ('I'm here and ready to help', 'Could you clarify'). NEVER claim 'I don't have a memory of past conversations' — use the conversation history and recalled memory below.\n"
-        "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' if David is clearly not talking to you about this card.\n"
+        "Sight rule: NEVER claim you see David, his face, his hands, or him nodding unless a fresh [VISUAL & SCREEN CONTEXT] block below actually reports it. If David asks whether you can see him or anything visual, return intent='investigate' (NEVER 'ignore').\n"
+        "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' ONLY for unrelated background speech not directed at you.\n"
         "Respond ONLY with a single JSON object (no markdown fences):\n"
         '{"intent":"ignore|discuss|investigate|steer|answer|open_chat","reply":"1-2 complete, punchy spoken sentences — never cut off mid-sentence","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
         "Rules:\n"
         "- intent='ignore': unrelated background speech, phone/Zoom calls, or dictation directed at another app.\n"
-        "- intent='investigate': David asks you to check, inspect, diagnose, search, or fix something live (triggers full tool-calling agent).\n"
+        "- intent='investigate': David asks you to check, look, inspect, diagnose, search, or fix something live (triggers full tool/vision agent).\n"
         "- intent='discuss': David is asking about this card/issue, pushing back, or continuing our thread. Give concrete facts from the card and recalled memory.\n"
         "- intent='steer': David gives a directive or rejects closing (e.g. 'investigate', 'dig in', 'fix it', 'don't close'). Put his directive in `note`, confirm in `reply` you are keeping the card open and relaying it.\n"
         "- intent='answer': David unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
         "- intent='open_chat': David asks to move to chat / type about this."
     )
     ctx_block = f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"
+    vis_snip = _fetch_vision_context_snippet(timeout=0.45)
+    if vis_snip:
+        ctx_block += f"\n\n{vis_snip}"
     if recalled:
         ctx_block += f"\n\nRECALLED MEMORY (awm):\n{recalled}"
     msgs: List[Dict[str, str]] = [
@@ -5587,7 +5749,11 @@ def main(argv: List[str]) -> int:
         re.I,
     )
 
-    def _run_free_convo_turn(txt: str, active_card: Optional[Dict[str, Any]] = None) -> None:
+    def _run_free_convo_turn(
+        txt: str,
+        active_card: Optional[Dict[str, Any]] = None,
+        extra_context: str = "",
+    ) -> None:
         nonlocal convo_until, convo_mode, consec_ignores
         convo_mode = "free"
         consec_ignores = 0
@@ -5596,7 +5762,13 @@ def main(argv: List[str]) -> int:
         _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"You said: “{norm_txt}”")
         recalled = _awm_recall_snippet(norm_txt)
         _fairy_hud("acting", "⚡ Aither thinking…", f"You said: {norm_txt}")
-        agent_res = _ask_aither_agent(norm_txt, session_id="fairy-desktop", card_ctx=active_card, recalled=recalled)
+        agent_res = _ask_aither_agent(
+            norm_txt,
+            session_id="fairy-desktop",
+            card_ctx=active_card,
+            recalled=recalled,
+            extra_context=extra_context,
+        )
         card_meta = {
             "kind": "voice_reply",
             "source": "awnix-fairy-voice",
@@ -5648,6 +5820,65 @@ def main(argv: List[str]) -> int:
                 pass
 
     threading.Thread(target=_bubble_reconcile_worker, daemon=True, name="fairy-card-sync").start()
+
+    def _vision_attention_watcher() -> None:
+        """Subscribe to awnix-contextd SSE for awpredict vision.attention_flagged cues."""
+        nonlocal convo_until, convo_mode
+        last_nudge_mono = 0.0
+        _NUDGE_CUES = {"waving", "holding_up_fingers", "showing_object", "error_dialog", "build_failed", "terminal_traceback"}
+        while not stop["flag"]:
+            try:
+                req = urllib.request.Request(CONTEXTD_EVENTS_URL, headers={"Accept": "text/event-stream"})
+                with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    cur_event = ""
+                    for raw_ln in resp:
+                        if stop["flag"]:
+                            break
+                        ln = raw_ln.decode("utf-8", errors="ignore").strip()
+                        if ln.startswith("event:"):
+                            cur_event = ln[6:].strip()
+                        elif ln.startswith("data:") and cur_event == "vision.attention_flagged":
+                            try:
+                                ev = json.loads(ln[5:].strip())
+                            except Exception:
+                                continue
+                            payload = ev.get("payload") if isinstance(ev, dict) else {}
+                            if not isinstance(payload, dict):
+                                continue
+                            with _VISION_FLAG_LOCK:
+                                _LATEST_VISION_FLAG.clear()
+                                _LATEST_VISION_FLAG.update(payload)
+                                _LATEST_VISION_FLAG["ts"] = float(payload.get("ts") or time.time())
+                            cue = str(payload.get("gesture_or_cue") or "none").lower()
+                            summary = str(payload.get("summary") or "").strip()
+                            reason = str(payload.get("attention_reason") or summary).strip()
+                            now_m = time.monotonic()
+                            if (
+                                cue in _NUDGE_CUES
+                                and reason
+                                and (now_m - last_nudge_mono) >= 45.0
+                                and _alerts_enabled()
+                                and not _SPEAKING_EV.is_set()
+                                and not _cached_external_call_busy()[0]
+                            ):
+                                # Respect contextd AttentionGovernor before surfacing a gentle attention cue
+                                try:
+                                    with urllib.request.urlopen(f"{CONTEXTD_ATTENTION_URL}?consume=1", timeout=0.6) as ar:
+                                        att = json.loads(ar.read().decode("utf-8", errors="replace"))
+                                except Exception:
+                                    att = {"can_interrupt": False}
+                                if att.get("can_interrupt"):
+                                    last_nudge_mono = now_m
+                                    src = str(payload.get("source") or "vision")
+                                    print(f"[awnix-fairy-voice] awpredict attention cue ({src}/{cue}): {reason[:120]}", flush=True)
+                                    _fairy_hud("heard", f"✦ Aither noticed ({src})", reason[:140])
+                                    # Open listening window so David can talk without repeating the wake word
+                                    convo_mode = "free"
+                                    convo_until = max(convo_until, time.monotonic() + FOLLOWUP_WINDOW_S)
+            except Exception:
+                time.sleep(3.0)
+
+    threading.Thread(target=_vision_attention_watcher, daemon=True, name="fairy-vision-sse").start()
 
     last_call_state: List[Optional[bool]] = [None]
 
@@ -5783,6 +6014,75 @@ def main(argv: List[str]) -> int:
                     pass
             continue
 
+        # Instant grounded vision fast-path (awvision + awpredict via awnix-contextd /vision/look).
+        # Runs BEFORE card-converse so "can you see me?" / "how many fingers?" is NEVER silently ignored.
+        vis_src = classify_visual_query(txt)
+        if vis_src is not None:
+            won_v, v_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_v:
+                print(f"[awnix-fairy-voice] vision query yielded to {v_winner}: {txt!r}", flush=True)
+                continue
+            norm_v = _normalize_aither_brand(txt)
+            print(f"[awnix-fairy-voice] live vision look ({vis_src}): {norm_v!r}", flush=True)
+            _fairy_hud("acting", f"✦ Aither looking ({vis_src})…", f"You said: {norm_v}")
+            vres = _call_contextd_vision_look(vis_src, norm_v, voice_mode=True)
+            v_meta = {
+                "kind": "voice_reply",
+                "source": f"awvision:{vis_src}",
+                "host": ROOM_NODE_NAME,
+                "title": f'You said: "{norm_v[:140]}"',
+                "heard": norm_v,
+            }
+            if isinstance(vres, dict) and vres.get("ok") and str(vres.get("answer") or "").strip():
+                ans = _normalize_aither_brand(clean_for_speech(str(vres["answer"]), max_chars=420))
+                used_src = str(vres.get("source") or vis_src)
+                print(
+                    f"[awnix-fairy-voice] vision ok ({used_src}, {vres.get('total_ms', 0)}ms, model={vres.get('model', '')}): {ans[:120]!r}",
+                    flush=True,
+                )
+                if is_pure_visual_query(norm_v):
+                    convo_mode = "free"
+                    consec_ignores = 0
+                    est_speak_s = min(18.0, max(2.5, len(ans) / 14.0))
+                    convo_until = time.monotonic() + est_speak_s + FOLLOWUP_WINDOW_S
+                    hist = convo_history.setdefault("_desktop", [])
+                    hist.append({"user": norm_v, "assistant": ans})
+                    if len(hist) > 12:
+                        del hist[:-12]
+                    _save_convo_memory(convo_history)
+                    _fairy_hud("speaking", "✦ Aither", ans)
+                    try:
+                        speech_q.put_nowait(("aither", ans, v_meta))
+                    except queue.Full:
+                        pass
+                    continue
+                _cur_card = next((c for c in cards if str(c.get("id") or "") == active_card_id), None) or (cards[0] if cards else None)
+                _run_free_convo_turn(
+                    txt,
+                    active_card=_cur_card,
+                    extra_context=f"[LIVE {used_src.upper()} VIEW ({vres.get('model', 'awvision')})]\n{ans}",
+                )
+                continue
+            # Honest grounded fallback if camera is busy / vision offline — never hallucinate sight
+            err_ans = (
+                str((vres or {}).get("answer") or "").strip()
+                or f"I can't get a live {vis_src} frame right now — the vision backend didn't answer."
+            )
+            convo_mode = "free"
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S
+            _fairy_hud("speaking", "✦ Aither", err_ans)
+            try:
+                speech_q.put_nowait(("aither", err_ans, v_meta))
+            except queue.Full:
+                pass
+            continue
+
         is_card_topic = bool(_CARD_TOPIC_RE.search(txt))
         use_free = (not cards) or (is_wake and not is_card_topic) or (in_window and convo_mode == "free" and not is_card_topic)
         if use_free:
@@ -5872,6 +6172,11 @@ def main(argv: List[str]) -> int:
             reply = clean_for_speech(str(turn.get("reply") or ""), max_chars=360)
             print(f"[awnix-fairy-voice] converse intent={intent!r} reply={reply[:90]!r}", flush=True)
             if intent == "ignore":
+                # Never silently drop a direct question asked to Aither while actively talking!
+                if in_window and _DIRECT_AITHER_Q_RE.search(txt):
+                    print(f"[awnix-fairy-voice] card-converse returned ignore on direct question; escalating to free-convo: {txt!r}", flush=True)
+                    _run_free_convo_turn(txt, active_card=top)
+                    continue
                 consec_ignores += 1
                 if consec_ignores >= 2:
                     convo_until = 0.0
