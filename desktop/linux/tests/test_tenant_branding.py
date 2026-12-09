@@ -224,3 +224,136 @@ def test_shell_mode_desk_overlay_never_hides_browser_or_login_window():
     assert shell_mod._is_desk_overlay("Desk", "Sign in to GargBot Professional — Aionyn") is False
     assert shell_mod._is_desk_overlay("Desk", "Aither Browser") is False
     assert shell_mod._is_desk_overlay("chromium-browser", "GargBot") is False
+
+
+def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
+    desktop_mod = _load("aither_desktop_ws_test", DESKTOP_BIN)
+    shell_mod = _load("awnix_shell_ws_test", SHELL_BIN)
+    mc_mod = _load("awnix_mc_ws_test", ROOT / "awnix-mission-control-server")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-ws-unified-") as td:
+        home = Path(td)
+        cfg_p = home / ".config/awnix/desktop.json"
+        cfg_p.parent.mkdir(parents=True)
+        cfg_p.write_text(json.dumps({
+            "schema": 1,
+            "layout_mode": "zen",
+            "top_bar_mode": "single",
+            "modules": {"left_rail": False, "mmo_hotbar": False},
+        }), encoding="utf-8")
+
+        # 1. Default unbranded top-bar pill shows "◫ Aitherium ▾" (never bare "Aither"),
+        #    while left-rail companion load_brand_profile()["name"] remains "Aither".
+        pill0 = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
+        assert pill0["text"] == "◫ Aitherium ▾"
+        assert pill0["workspace"] == "Aitherium"
+        assert pill0["oidc_issuer"] == "https://idp.aitherium.com"
+        assert shell_mod.load_brand_profile(cfg_path=cfg_p, home=home)["name"] == "Aither"
+
+        # 2. Switching workspace via aither-desktop writes unified workspace.json (w/ oidc_issuer,
+        #    NO layout_mode), mirrors active-workspace.json + desk-tenant.json, and preserves Zen mode!
+        ws_garg = desktop_mod.save_workspace_record("GargBot", home=home, cfg_path=cfg_p)
+        assert ws_garg["slug"] == "garg"
+        assert ws_garg["oidc_issuer"] == "https://idp.aitherium.com"
+        ws_disk = json.loads((home / ".aither/workspace.json").read_text(encoding="utf-8"))
+        assert ws_disk["oidc_issuer"] == "https://idp.aitherium.com"
+        assert "layout_mode" not in ws_disk
+        aw_disk = json.loads((home / ".aither/active-workspace.json").read_text(encoding="utf-8"))
+        assert aw_disk["slug"] == "garg"
+        assert aw_disk["oidc_issuer"] == "https://idp.aitherium.com"
+        dt_disk = json.loads((home / ".aither/desk-tenant.json").read_text(encoding="utf-8"))
+        assert dt_disk["tenant_id"] == "tnt_garg"
+        cfg_after = json.loads(cfg_p.read_text(encoding="utf-8"))
+        assert cfg_after["layout_mode"] == "zen"
+        assert cfg_after["top_bar_mode"] == "single"
+        assert cfg_after["brand"] == "GargBot"
+
+        pill_garg = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
+        assert pill_garg["text"] == "◫ GargBot ▾"
+        assert pill_garg["class"] == "garg"
+
+        # 3. Mission Control server reads the same unified workspace + oidc_issuer and mirrors back to Aitherium
+        mc_ws = mc_mod._load_workspace_record(home=home, cfg_path=cfg_p)
+        assert mc_ws["tenant_id"] == "tnt_garg"
+        assert mc_ws["oidc_issuer"] == "https://idp.aitherium.com"
+        mc_back = mc_mod._save_workspace_record("Aitherium", home=home, cfg_path=cfg_p)
+        assert mc_back["slug"] == "aitherium"
+        assert not (home / ".aither/desk-tenant.json").exists()
+        assert json.loads(cfg_p.read_text(encoding="utf-8"))["layout_mode"] == "zen"
+        assert shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)["text"] == "◫ Aitherium ▾"
+
+        # 4. auth.json profiles surface in list_available_workspaces()
+        (home / ".aither/auth.json").write_text(json.dumps({
+            "active_profile": "portal",
+            "profiles": {
+                "portal": {"endpoint": "https://idp.aitherium.com", "tenant_id": "tnt_aitherium"},
+                "api.aitherium.com::garg": {"endpoint": "https://api.aitherium.com", "tenant_slug": "garg"},
+            },
+        }), encoding="utf-8")
+        avail = shell_mod.list_available_workspaces(home=home, cfg_path=cfg_p)
+        avail_slugs = {w["slug"] for w in avail}
+        assert {"aitherium", "garg"}.issubset(avail_slugs)
+
+    # 5. GTK4 popup bounds clamping keeps popouts strictly inside compact/scaled work-area height
+    w_small, h_small = shell_mod.compute_popup_bounds(380, 720, mon_w=1366, mon_h=768, top_reserved=32, margin=24)
+    assert w_small == 380
+    assert h_small <= 768 - 32 - 24
+    w_scaled, h_scaled = shell_mod.compute_popup_bounds(380, 900, mon_w=1536, mon_h=864, top_reserved=32, margin=24)
+    assert w_scaled == 380
+    assert h_scaled == 864 - 32 - 24
+
+    # 6. Left-rail "Aither" title is wired to click -> awnix-mission-control (not an inert label)
+    sm_src = SHELL_BIN.read_text(encoding="utf-8")
+    assert 'brand_btn.connect("clicked"' in sm_src
+    assert 'awnix-mission-control' in sm_src
+    assert 'def _run_workspace_menu_popup' in sm_src
+
+
+def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_offsets():
+    desktop_mod = _load("aither_desktop_theme_reset_test", DESKTOP_BIN)
+    shell_mod = _load("awnix_shell_theme_reset_test", SHELL_BIN)
+    mc_mod = _load("awnix_mc_theme_reset_test", ROOT / "awnix-mission-control-server")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-theme-reset-") as td:
+        home = Path(td)
+        cfg_p = home / ".config/awnix/desktop.json"
+        cfg_p.parent.mkdir(parents=True)
+        # Start with a full aither-desktop theme dict (all hex keys populated)
+        cfg_p.write_text(json.dumps({
+            "schema": 1,
+            "layout_mode": "zen",
+            "top_bar_mode": "single",
+            "theme": {"preset": "aitherium-obsidian", **desktop_mod.PRESETS["aitherium-obsidian"]},
+        }), encoding="utf-8")
+
+        # Switching to GargBot via shell_mod must NOT leave stale aitherium-obsidian bg_deep/accent_alt keys
+        shell_mod.save_workspace_record("GargBot", home=home, cfg_path=cfg_p)
+        cfg_garg = desktop_mod.load_config(cfg_p)
+        th_garg = desktop_mod.resolve_theme_dict(cfg_garg)
+        assert th_garg["preset"] == "gargbot"
+        assert th_garg["bg_deep"] == desktop_mod.PRESETS["gargbot"]["bg_deep"]
+        assert th_garg["bg_surface"] == desktop_mod.PRESETS["gargbot"]["bg_surface"]
+        assert th_garg["accent"] == "#f4b740"
+        assert th_garg["accent_alt"] == desktop_mod.PRESETS["gargbot"]["accent_alt"]
+
+        # Switching back to Aitherium via mc_mod must cleanly restore aitherium-obsidian palette
+        mc_mod._save_workspace_record("Aitherium", home=home, cfg_path=cfg_p)
+        cfg_plat = desktop_mod.load_config(cfg_p)
+        th_plat = desktop_mod.resolve_theme_dict(cfg_plat)
+        assert th_plat["preset"] == "aitherium-obsidian"
+        assert th_plat["bg_deep"] == desktop_mod.PRESETS["aitherium-obsidian"]["bg_deep"]
+        assert th_plat["accent"] == "#00e5ff"
+        assert th_plat["accent_alt"] == desktop_mod.PRESETS["aitherium-obsidian"]["accent_alt"]
+
+    # Negative-offset monitor (e.g. left-of primary at x=-1920, y=0, 1920x1080)
+    start_m = shell_mod.compute_popup_start_margin(cursor_x=-1500, mon_x=-1920, mon_w=1920, pop_w=330)
+    assert start_m == (-1500 - (-1920)) - 165  # 255px monitor-local, NOT clamped to 12
+    right_m = shell_mod.compute_popup_right_margin(cursor_x=-300, mon_x=-1920, mon_w=1920, pop_w=380)
+    assert right_m == 1920 - (-300 - (-1920)) - 190  # 110px from right edge of -1920 monitor
+
+    dock_closed = shell_mod.compute_bottom_dock_rect(-1920, 0, 1920, 1080, is_open=False)
+    assert dock_closed == (-1920, 1080 - shell_mod.BOTTOM_DOCK_H, 1920, shell_mod.BOTTOM_DOCK_H)
+    dock_open = shell_mod.compute_bottom_dock_rect(-1920, 0, 1920, 1080, is_open=True, left_r=248, top_h=32, cursor_x=-1800)
+    assert -1920 < dock_open[0] < 0
+    assert dock_open[0] + dock_open[2] <= 0
+    assert dock_open[1] >= 32 and dock_open[1] + dock_open[3] <= 1080 - shell_mod.BOTTOM_DOCK_H

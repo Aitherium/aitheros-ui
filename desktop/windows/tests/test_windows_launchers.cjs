@@ -10,9 +10,10 @@
  */
 
 const assert = require("assert");
+const fs = require("fs");
 const http = require("http");
 const path = require("path");
-const { execFileSync } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 
 const WIN_DIR = path.resolve(__dirname, "..");
 const AITHERONE_FILE = path.join(WIN_DIR, "aitherone-desktop.cjs");
@@ -20,6 +21,7 @@ const STRATA_FILE = path.join(WIN_DIR, "strata-desktop.cjs");
 const MISSION_CONTROL_FILE = path.join(WIN_DIR, "mission-control-desktop.cjs");
 const NEXUS_FILE = path.join(WIN_DIR, "nexus-desktop.cjs");
 const SELF_FILE = __filename;
+const OFFLINE = process.env.AITHER_TEST_OFFLINE === "1";
 
 function httpGetJson(url, timeoutMs = 2000) {
   return new Promise((resolve, reject) => {
@@ -183,6 +185,104 @@ async function run() {
   assert.strictEqual(fb.r7, "https://app.aitherium.com/workspace/one?tab=knowledge");
   assert.strictEqual(fb.r8, "https://custom.aitherium.com/nexus");
   ok("remote fallback (default & custom fallbackUrl) for AitherOne, Strata, Mission Control, and AitherNexus");
+
+  if (OFFLINE) {
+    // 5a. Offline structural & contract assertions (no live daemon ports required)
+    assert.strictEqual(strata.buildStrataUrl("http://127.0.0.1:9445/", ""), "http://127.0.0.1:9445/");
+    assert.strictEqual(strata.buildStrataUrl("http://127.0.0.1:9445/", "/projects"), "http://127.0.0.1:9445/?path=%2Fprojects");
+    assert.strictEqual(nexus.buildNexusUrl("http://127.0.0.1:8225/nexus", ""), "http://127.0.0.1:8225/nexus");
+    assert.strictEqual(nexus.buildNexusUrl("http://127.0.0.1:8225/nexus", "graph"), "http://127.0.0.1:8225/nexus?tab=graph");
+    ok("offline URL builders for Strata and AitherNexus");
+
+    const serverExpectations = [
+      ["aitherone", aitherone.resolveServerScript(), ["/health"]],
+      ["strata", strata.resolveServerScript(), ["/health", "awnix-strata-server"]],
+      ["mission-control", missionControl.resolveServerScript(), ["/health", "/brain", "/dreams", "/decisions", "/tasks", "awnix-mission-control"]],
+      ["nexus", nexus.resolveServerScript(), ["/health", "/nexus", "AitherNexus-Local"]],
+    ];
+    for (const [label, scriptPath, markers] of serverExpectations) {
+      assert.ok(scriptPath && fs.existsSync(scriptPath), `${label} server script missing: ${scriptPath}`);
+      const raw = fs.readFileSync(scriptPath);
+      assert.strictEqual(raw.includes(Buffer.from("\r\n")), false, `${label} server script must use LF line endings`);
+      const text = raw.toString("utf8");
+      for (const m of markers) {
+        assert.ok(text.includes(m), `${label} server script missing contract marker ${m}`);
+      }
+      execFileSync("python3", ["-c", "import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))", scriptPath], { stdio: "pipe" });
+      ok(`offline server script contract & syntax (${label})`);
+    }
+
+    // Ephemeral loopback mock server to test probeHealth + route normalization without hitting real :8224/:9445/:9446/:8225
+    const mockSrv = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html><body>flame ok</body></html>");
+    });
+    await new Promise((resolve) => mockSrv.listen(0, "127.0.0.1", resolve));
+    const mockPort = String(mockSrv.address().port);
+    try {
+      const mockCheckScript = `
+        (async () => {
+          const a = require(${JSON.stringify(AITHERONE_FILE)});
+          const s = require(${JSON.stringify(STRATA_FILE)});
+          const mc = require(${JSON.stringify(MISSION_CONTROL_FILE)});
+          const nx = require(${JSON.stringify(NEXUS_FILE)});
+          const oneUrl = await a.ensureAitherOneUrl({ waitMs: 500, tab: "docs" });
+          const strataUrl = await s.ensureStrataUrl({ waitMs: 500, path: "/data" });
+          const mcBrain = await mc.ensureMissionControlUrl({ waitMs: 500, route: "/brain#flame" });
+          const mcDreams = await mc.ensureMissionControlUrl({ waitMs: 500, route: "dreams" });
+          const nxUrl = await nx.ensureNexusUrl({ waitMs: 500, tab: "graph" });
+          const probes = [
+            await a.probeHealth(500),
+            await s.probeHealth(500),
+            await mc.probeHealth(500),
+            await nx.probeHealth(500),
+          ];
+          console.log(JSON.stringify({ oneUrl, strataUrl, mcBrain, mcDreams, nxUrl, probes }));
+        })().catch((e) => { console.error(e); process.exit(1); });
+      `;
+      const mockOut = await new Promise((resolve, reject) => {
+        execFile(
+          process.execPath,
+          ["-e", mockCheckScript],
+          {
+            env: {
+              PATH: "",
+              AITHERONE_PORT: mockPort,
+              AWNIX_STRATA_PORT: mockPort,
+              AWNIX_MC_PORT: mockPort,
+              AITHER_NEXUS_PORT: mockPort,
+            },
+            encoding: "utf8",
+          },
+          (err, stdout, stderr) => {
+            if (err) {
+              reject(new Error(`mockCheckScript failed: ${err.message}\n${stderr || ""}`));
+              return;
+            }
+            resolve((stdout || "").trim());
+          },
+        );
+      });
+      const mockRes = JSON.parse(mockOut);
+      assert.strictEqual(mockRes.oneUrl, `http://127.0.0.1:${mockPort}/?tab=docs`);
+      assert.strictEqual(mockRes.strataUrl, `http://127.0.0.1:${mockPort}/?path=%2Fdata`);
+      assert.strictEqual(mockRes.mcBrain, `http://127.0.0.1:${mockPort}/brain#flame`);
+      assert.strictEqual(mockRes.mcDreams, `http://127.0.0.1:${mockPort}/dreams`);
+      assert.strictEqual(mockRes.nxUrl, `http://127.0.0.1:${mockPort}/nexus?tab=graph`);
+      assert.deepStrictEqual(mockRes.probes, [true, true, true, true]);
+      ok("offline mock-port probeHealth & URL route normalization across all 4 launchers");
+    } finally {
+      await new Promise((resolve) => mockSrv.close(resolve));
+    }
+
+    console.log(`\nALL ${passed} OFFLINE TESTS PASSED`);
+    return;
+  }
 
   // 5. Live smoke checks: ensureAitherOneUrl() and ensureStrataUrl()
   const liveOneUrl = await aitherone.ensureAitherOneUrl({ waitMs: 5000 });

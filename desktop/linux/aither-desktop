@@ -27,7 +27,9 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import re
@@ -40,6 +42,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -164,6 +167,31 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "theme": {"preset": "aitherium-obsidian", **PRESETS["aitherium-obsidian"]},
 }
+
+
+_DESKTOP_CFG_LOCKS_GUARD = threading.Lock()
+_DESKTOP_CFG_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+@contextlib.contextmanager
+def _desktop_cfg_lock(cfg_path: Optional[Path] = None):
+    """Serialize desktop.json read-modify-write across threads (RLock) and processes (fcntl.flock)."""
+    p = (cfg_path or DESKTOP_CFG).resolve()
+    key = str(p)
+    with _DESKTOP_CFG_LOCKS_GUARD:
+        tlock = _DESKTOP_CFG_THREAD_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _DESKTOP_CFG_THREAD_LOCKS[key] = tlock
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    with tlock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -361,35 +389,316 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
 """
 
 
-def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Resolve optional tenant brand metadata from desktop.json + ~/.aither/desk-tenant.json."""
+DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
+    "schema_version": 1,
+    "id": "aitherium",
+    "name": "Aitherium",
+    "brand": "Aitherium",
+    "brand_subtitle": "AitherOS",
+    "slug": "aitherium",
+    "tenant_id": "tnt_aitherium",
+    "portal_url": "https://app.aitherium.com",
+    "api_base_url": "https://api.aitherium.com",
+    "oidc_issuer": "https://idp.aitherium.com",
+    "accent": "#00e5ff",
+    "theme": "aitherium-obsidian",
+    "tier": "prime",
+}
+
+
+def _slugify_ws(val: str) -> str:
+    s = re.sub(r"^tnt_", "", str(val or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "aitherium"
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_workspace_record(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
     h = home or HOME
-    c = cfg if isinstance(cfg, dict) else {}
-    brand = str(c.get("brand") or "").strip()
-    tenant = str(c.get("tenant") or "").strip()
-    portal_url = str(c.get("portal_url") or "").strip()
-    subtitle = str(c.get("brand_subtitle") or "").strip()
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+    d_cfg = cfg if isinstance(cfg, dict) else _read_json_dict(cfg_path or (h / ".config" / "awnix" / "desktop.json"))
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = _slugify_ws(tenant_id or name or brand or "aitherium")
+
+    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_platform = (
+        not is_garg
+        and slug in ("aitherium", "aither", "aitheros", "platform", "local")
+        and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
+        and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
+    )
+    if is_platform:
+        brand = "Aitherium"
+        name = "Aitherium"
+        slug = "aitherium"
+        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+    elif is_garg:
+        slug = "garg"
+        if not tenant_id:
+            tenant_id = "tnt_garg"
+        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            name = brand
+    else:
+        if not name:
+            name = brand or slug.replace("-", " ").title() or "Aitherium"
+        if not brand:
+            brand = name
+
+    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    accent_default = "#f4b740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
+    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
+    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
+
     accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+    if not accent:
+        accent = accent_default
+
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    if isinstance(raw_th, dict):
+        theme_name = str(raw_th.get("preset") or theme_default)
+    else:
+        theme_name = str(raw_th or theme_default)
+
+    rec: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": brand_subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    }
+    return rec
+
+
+def save_workspace_record(
+    target: Any,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Persist canonical ~/.aither/workspace.json and mirror active-workspace.json, desk-tenant.json & desktop.json.
+
+    Never writes layout_mode into workspace.json and never overwrites layout_mode or top_bar_mode in desktop.json.
+    """
+    h = home or HOME
+    cpath = cfg_path or (h / ".config" / "awnix" / "desktop.json")
+    tdict: Dict[str, Any] = dict(target) if isinstance(target, dict) else {"name": str(target or "Aitherium").strip()}
+    tdict.pop("layout_mode", None)
+    tdict.pop("top_bar_mode", None)
+
+    raw_name = str(tdict.get("name") or tdict.get("brand") or "").strip()
+    raw_slug = str(tdict.get("slug") or "").strip().lower()
+    raw_tid = str(tdict.get("tenant_id") or "").strip()
+    slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
+    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
+    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+
+    def _valid_hex(val: Any, fallback: str) -> str:
+        s = str(val or "").strip()
+        return s.lower() if HEX_RE.match(s) else fallback.lower()
+
+    if is_platform:
+        slug = "aitherium"
+        name = "Aitherium"
+        brand = "Aitherium"
+        tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
+        subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "prime")
+    elif is_garg:
+        slug = "garg"
+        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
+        brand = str(tdict.get("brand") or name or "GargBot")
+        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        tenant_id = raw_tid or "tnt_garg"
+        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
+        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#f4b740")
+        theme_name = str(tdict.get("theme") or "gargbot")
+        tier = str(tdict.get("tier") or "tenant")
+    else:
+        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or name)
+        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "workspace")
+
+    oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ws_record: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": str(tdict.get("id") or slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": tier,
+        "updated_at": now_iso,
+    }
+    _atomic_write(h / ".aither" / "workspace.json", json.dumps(ws_record, indent=2) + "\n")
+
+    active_record = {
+        "id": ws_record["id"],
+        "name": ws_record["name"],
+        "slug": ws_record["slug"],
+        "tenant_id": ws_record["tenant_id"],
+        "portal_url": ws_record["portal_url"],
+        "api_base_url": ws_record["api_base_url"],
+        "oidc_issuer": ws_record["oidc_issuer"],
+        "updatedAt": now_iso,
+    }
+    _atomic_write(h / ".aither" / "active-workspace.json", json.dumps(active_record, indent=2) + "\n")
 
     dt_path = h / ".aither" / "desk-tenant.json"
-    if dt_path.is_file():
+    if is_platform:
         try:
-            dt = json.loads(dt_path.read_text(encoding="utf-8"))
-            if isinstance(dt, dict):
-                if not brand and dt.get("name"):
-                    brand = str(dt["name"]).strip()
-                if not tenant and dt.get("tenant_id"):
-                    tenant = str(dt["tenant_id"]).strip()
-                if not portal_url and dt.get("host"):
-                    portal_url = f"https://{str(dt['host']).strip()}"
-                if isinstance(dt.get("accent"), str) and HEX_RE.match(dt["accent"].strip()):
-                    accent = dt["accent"].strip().lower()
-        except Exception:
+            if dt_path.exists():
+                dt_path.unlink()
+        except OSError:
             pass
+    else:
+        host = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+        dt_obj = {
+            "host": host,
+            "name": brand,
+            "accent": accent,
+            "tenant_id": tenant_id,
+            "oidc_issuer": oidc_issuer,
+        }
+        _atomic_write(dt_path, json.dumps(dt_obj, indent=2) + "\n")
 
-    slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    # Sync brand/accent/theme into desktop.json WITHOUT overwriting layout_mode or top_bar_mode
+    with _desktop_cfg_lock(cpath):
+        existing_raw = _read_json_dict(cpath)
+        if is_platform:
+            existing_raw["brand"] = "Aitherium"
+            existing_raw["brand_subtitle"] = "AitherOS"
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        else:
+            existing_raw["brand"] = brand
+            existing_raw["brand_subtitle"] = subtitle
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        existing_raw["accent"] = accent
+        if isinstance(existing_raw.get("theme"), dict):
+            preset_vals = copy.deepcopy(PRESETS.get(theme_name, PRESETS["aitherium-obsidian"]))
+            existing_raw["theme"] = {"preset": theme_name, **preset_vals, "accent": accent}
+        else:
+            existing_raw["theme"] = theme_name
+        _atomic_write(cpath, json.dumps(existing_raw, indent=2) + "\n")
+    return ws_record
+
+
+def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve optional tenant brand metadata from workspace.json > active-workspace.json > desk-tenant.json > desktop.json."""
+    h = home or HOME
+    c = cfg if isinstance(cfg, dict) else {}
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _first(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), c.get("brand"))
+    tenant = _first(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), c.get("tenant"))
+    portal_url = _first(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, c.get("portal_url"))
+    api_base_url = _first(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), c.get("api_base_url"))
+    oidc_issuer = _first(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), c.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    subtitle = _first(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), c.get("brand_subtitle"))
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), c.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+
+    slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     if not slug and brand:
         slug = re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not brand and (slug == "garg" or "garg" in tenant.lower()):
+        brand = "GargBot"
+        if not tenant:
+            tenant = "tnt_garg"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
 
     if is_branded and slug == "garg":
@@ -397,8 +706,15 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
             subtitle = "Garg Consulting"
         if not portal_url:
             portal_url = "https://garg.aitherium.com"
+        if not api_base_url:
+            api_base_url = "https://garg-api.aitherium.com"
         if not accent:
             accent = "#f4b740"
+    elif not is_branded:
+        if not portal_url:
+            portal_url = DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+        if not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
 
     wp_path: Optional[Path] = None
     logo_path: Optional[Path] = None
@@ -427,6 +743,8 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         "slug": slug,
         "subtitle": subtitle,
         "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
         "accent": accent,
         "wallpaper_path": str(wp_path) if wp_path else "",
         "logo_path": str(logo_path) if logo_path else "",
@@ -1639,7 +1957,6 @@ def apply_layout_command(
     live: bool = True,
 ) -> Dict[str, Any]:
     """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
-    cfg = load_config(cfg_path)
     norm = target_layout.strip().lower()
     if norm in ("zen", "minimal"):
         target = "zen" if norm == "zen" else "minimal"
@@ -1648,21 +1965,23 @@ def apply_layout_command(
         target = "command" if norm == "command" else "desktop"
         zen = False
 
-    cfg["layout_mode"] = target
-    if zen:
-        cfg["modules"]["left_rail"] = False
-        cfg["modules"]["right_rail"] = False
-        cfg["modules"]["mmo_hotbar"] = False
-        cfg["modules"]["bottom_dock"] = False
-        cfg["modules"]["canvas"] = False
-    else:
-        cfg["modules"]["left_rail"] = True
-        cfg["modules"]["right_rail"] = False
-        cfg["modules"]["mmo_hotbar"] = True
-        cfg["modules"]["bottom_dock"] = True
-        cfg["modules"]["canvas"] = True
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["layout_mode"] = target
+        if zen:
+            cfg["modules"]["left_rail"] = False
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = False
+            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["canvas"] = False
+        else:
+            cfg["modules"]["left_rail"] = True
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = True
+            cfg["modules"]["bottom_dock"] = True
+            cfg["modules"]["canvas"] = True
 
-    save_config(cfg, cfg_path)
+        save_config(cfg, cfg_path)
     top_bar_mode = get_top_bar_mode(cfg)
     sync_waybar_config(top_bar_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg))
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
@@ -1844,6 +2163,8 @@ def main(argv: List[str]) -> int:
     p_di.add_argument("module")
     p_us = sub.add_parser("unified-shell")
     p_us.add_argument("action", choices=["on", "off", "status"])
+    p_ws = sub.add_parser("set-workspace")
+    p_ws.add_argument("target")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -1936,6 +2257,18 @@ def main(argv: List[str]) -> int:
         out = set_unified_shell_mode(args.action == "on", live=True)
         _api("POST", "/reload", {})
         print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "set-workspace":
+        ws_rec = save_workspace_record(args.target)
+        cfg = load_config()
+        binfo = resolve_brand_info(cfg)
+        apply_theme(resolve_theme_dict(cfg), sync_live_file=True, brand_info=binfo)
+        if binfo.get("is_branded"):
+            apply_customer_tenant_hygiene(binfo)
+        apply_topbar_mode(cfg, reload_services=True)
+        _api("POST", "/reload", {})
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(json.dumps({"ok": True, "workspace": ws_rec}, indent=2))
         return 0
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"

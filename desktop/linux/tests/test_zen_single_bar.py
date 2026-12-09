@@ -133,6 +133,13 @@ def test_waybar_configs_parity_and_click_handlers():
         assert "awnix-theme-studio" in cfg["custom/theme"]["on-click"]
         assert "awnix-theme next" in cfg["custom/theme"]["on-click-right"]
         assert "('minimal','zen')" in cfg["custom/layout"]["exec"]
+        assert "aither-desktop toggle-layout" in cfg["custom/layout"]["on-click"]
+        assert "awnix-shell-mode workspace-pill" in cfg["custom/workspace"]["exec"]
+        assert "awnix-shell-mode workspace-menu" in cfg["custom/workspace"]["on-click"]
+        assert "awnix-control-center" in cfg["custom/workspace"]["on-click-right"]
+
+    assert "\uf30a" not in WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8")
+    assert "◈" in uni["custom/menu"]["format"]
 
     css_uni = WAYBAR_UNIFIED_CSS.read_text(encoding="utf-8")
     assert "#F472B6" in css_uni

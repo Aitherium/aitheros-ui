@@ -26,20 +26,24 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -53,6 +57,7 @@ RIGHT_PID_FILE = RT_DIR / "awnix-shell-right.pid"
 RIGHT_HANDLE_PID_FILE = RT_DIR / "awnix-shell-right-handle.pid"
 DOCK_PID_FILE = RT_DIR / "awnix-shell-dock.pid"
 USER_HUB_PID_FILE = RT_DIR / "awnix-shell-user-hub.pid"
+WORKSPACE_MENU_PID_FILE = RT_DIR / "awnix-shell-workspace-menu.pid"
 PULLDOWN_PID_FILE = RT_DIR / "awnix-shell-pulldown.pid"
 PULLDOWN_KIND_FILE = RT_DIR / "awnix-shell-pulldown.kind"
 CAFFEINE_PID_FILE = RT_DIR / "awnix-caffeine.pid"
@@ -244,21 +249,12 @@ def save_left_rail_prefs(
 ) -> Path:
     """Persist left_rail_pinned, left_rail_mode ('push'|'overlay'), left_rail_width to desktop.json."""
     p = path or DESKTOP_JSON
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {}
-    if p.is_file():
-        try:
-            loaded = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-    data["left_rail_pinned"] = bool(pinned)
-    data["left_rail_mode"] = "overlay" if mode == "overlay" else "push"
-    data["left_rail_width"] = max(180, min(360, int(width)))
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    with _desktop_cfg_lock(p):
+        data = _read_json_dict(p)
+        data["left_rail_pinned"] = bool(pinned)
+        data["left_rail_mode"] = "overlay" if mode == "overlay" else "push"
+        data["left_rail_width"] = max(180, min(360, int(width)))
+        _atomic_write_text(p, json.dumps(data, indent=2) + "\n")
     return p
 
 
@@ -397,46 +393,527 @@ def _ensure_icons() -> None:
         pass
 
 
-def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Read optional tenant branding from desktop.json + ~/.aither/desk-tenant.json."""
-    h = home or Path.home()
-    p = cfg_path or (h / ".config/awnix/desktop.json")
-    brand = ""
-    tenant = ""
-    subtitle = ""
-    portal_url = ""
-    accent = ""
-    accent_alt = ""
-    logo_override = ""
-    if p.is_file():
+DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
+    "schema_version": 1,
+    "id": "aitherium",
+    "name": "Aitherium",
+    "brand": "Aitherium",
+    "brand_subtitle": "AitherOS",
+    "slug": "aitherium",
+    "tenant_id": "tnt_aitherium",
+    "portal_url": "https://app.aitherium.com",
+    "api_base_url": "https://api.aitherium.com",
+    "oidc_issuer": "https://idp.aitherium.com",
+    "accent": "#00E5FF",
+    "theme": "aitherium-obsidian",
+    "tier": "prime",
+}
+
+
+_DESKTOP_CFG_LOCKS_GUARD = threading.Lock()
+_DESKTOP_CFG_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+@contextlib.contextmanager
+def _desktop_cfg_lock(cfg_path: Optional[Path] = None):
+    """Serialize desktop.json read-modify-write across threads (RLock) and processes (fcntl.flock)."""
+    p = (cfg_path or DESKTOP_JSON).resolve()
+    key = str(p)
+    with _DESKTOP_CFG_LOCKS_GUARD:
+        tlock = _DESKTOP_CFG_THREAD_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _DESKTOP_CFG_THREAD_LOCKS[key] = tlock
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    with tlock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _valid_hex_color(val: Any, fallback: str, *, upper: bool = True) -> str:
+    s = str(val or "").strip()
+    if _HEX_COLOR_RE.match(s):
+        return s.upper() if upper else s.lower()
+    return fallback.upper() if upper else fallback.lower()
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                brand = str(raw.get("brand") or "").strip()
-                tenant = str(raw.get("tenant") or "").strip()
-                subtitle = str(raw.get("brand_subtitle") or "").strip()
-                portal_url = str(raw.get("portal_url") or "").strip()
-                logo_override = str(raw.get("brand_logo") or "").strip()
-        except Exception:
+            os.unlink(tmp_name)
+        except OSError:
             pass
-    dt_p = h / ".aither/desk-tenant.json"
-    if dt_p.is_file():
+        raise
+
+
+def _slugify_ws(val: str) -> str:
+    s = re.sub(r"^tnt_", "", str(val or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "aitherium"
+
+
+def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Load canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
+    h = home or Path.home()
+    ws_doc = _read_json_dict(h / ".aither/workspace.json")
+    aw_doc = _read_json_dict(h / ".aither/active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither/desk-tenant.json")
+    d_cfg = _read_json_dict(cfg_path or (h / ".config/awnix/desktop.json"))
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = _slugify_ws(tenant_id or name or brand or "aitherium")
+
+    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_platform = (
+        not is_garg
+        and slug in ("aitherium", "aither", "aitheros", "platform", "local")
+        and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
+        and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
+    )
+    if is_platform:
+        brand = "Aitherium"
+        name = "Aitherium"
+        slug = "aitherium"
+        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+    elif is_garg:
+        slug = "garg"
+        if not tenant_id:
+            tenant_id = "tnt_garg"
+        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            name = brand
+    else:
+        if not name:
+            name = brand or slug.replace("-", " ").title() or "Aitherium"
+        if not brand:
+            brand = name
+
+    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    accent_default = "#F4B740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
+    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
+    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
+
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and re.match(r"^#[0-9a-fA-F]{6}$", cand_acc.strip()):
+            accent = cand_acc.strip().upper()
+            break
+    if not accent:
+        accent = accent_default
+
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    theme_name = str(raw_th.get("preset") or theme_default) if isinstance(raw_th, dict) else str(raw_th or theme_default)
+
+    return {
+        "schema_version": 1,
+        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": brand_subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    }
+
+
+def save_workspace_record(
+    target: Any,
+    cfg_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Write canonical ~/.aither/workspace.json and mirror active-workspace.json, desk-tenant.json & desktop.json.
+
+    Never writes layout_mode into workspace.json and never overwrites layout_mode or top_bar_mode in desktop.json.
+    """
+    h = home or Path.home()
+    cpath = cfg_path or (h / ".config/awnix/desktop.json")
+    tdict: Dict[str, Any] = dict(target) if isinstance(target, dict) else {"name": str(target or "Aitherium").strip()}
+    tdict.pop("layout_mode", None)
+    tdict.pop("top_bar_mode", None)
+
+    raw_name = str(tdict.get("name") or tdict.get("brand") or "").strip()
+    raw_slug = str(tdict.get("slug") or "").strip().lower()
+    raw_tid = str(tdict.get("tenant_id") or "").strip()
+    slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
+    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
+    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+
+    if is_platform:
+        slug = "aitherium"
+        name = "Aitherium"
+        brand = "Aitherium"
+        tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
+        subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "prime")
+    elif is_garg:
+        slug = "garg"
+        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
+        brand = str(tdict.get("brand") or name or "GargBot")
+        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        tenant_id = raw_tid or "tnt_garg"
+        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
+        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#F4B740", upper=True)
+        theme_name = str(tdict.get("theme") or "gargbot")
+        tier = str(tdict.get("tier") or "tenant")
+    else:
+        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or name)
+        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#00E5FF", upper=True)
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "workspace")
+
+    oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ws_record: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": str(tdict.get("id") or slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": tier,
+        "updated_at": now_iso,
+    }
+    _atomic_write_text(h / ".aither/workspace.json", json.dumps(ws_record, indent=2) + "\n")
+
+    active_record = {
+        "id": ws_record["id"],
+        "name": ws_record["name"],
+        "slug": ws_record["slug"],
+        "tenant_id": ws_record["tenant_id"],
+        "portal_url": ws_record["portal_url"],
+        "api_base_url": ws_record["api_base_url"],
+        "oidc_issuer": ws_record["oidc_issuer"],
+        "updatedAt": now_iso,
+    }
+    _atomic_write_text(h / ".aither/active-workspace.json", json.dumps(active_record, indent=2) + "\n")
+
+    dt_path = h / ".aither/desk-tenant.json"
+    if is_platform:
         try:
-            dt = json.loads(dt_p.read_text(encoding="utf-8"))
-            if isinstance(dt, dict):
-                if not brand and dt.get("name"):
-                    brand = str(dt["name"]).strip()
-                if not tenant and dt.get("tenant_id"):
-                    tenant = str(dt["tenant_id"]).strip()
-                if not portal_url and dt.get("host"):
-                    portal_url = f"https://{str(dt['host']).strip()}"
-                if isinstance(dt.get("accent"), str) and re.match(r"^#[0-9a-fA-F]{6}$", dt["accent"].strip()):
-                    accent = dt["accent"].strip()
+            if dt_path.exists():
+                dt_path.unlink()
+        except OSError:
+            pass
+    else:
+        host = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+        dt_obj = {
+            "host": host,
+            "name": brand,
+            "accent": accent,
+            "tenant_id": tenant_id,
+            "oidc_issuer": oidc_issuer,
+        }
+        _atomic_write_text(dt_path, json.dumps(dt_obj, indent=2) + "\n")
+
+    with _desktop_cfg_lock(cpath):
+        existing_raw = _read_json_dict(cpath)
+        existing_raw["brand"] = brand
+        existing_raw["brand_subtitle"] = subtitle
+        existing_raw["tenant"] = tenant_id
+        existing_raw["portal_url"] = portal_url
+        existing_raw["oidc_issuer"] = oidc_issuer
+        existing_raw["accent"] = accent
+        if isinstance(existing_raw.get("theme"), dict):
+            # Reset theme dict to {preset, accent} without spreading stale hex keys from previous theme
+            existing_raw["theme"] = {"preset": theme_name, "accent": accent}
+        else:
+            existing_raw["theme"] = theme_name
+        _atomic_write_text(cpath, json.dumps(existing_raw, indent=2) + "\n")
+    return ws_record
+
+
+def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Collect active workspace + ~/.aither/workspaces.json + ~/.aither/auth.json profiles/workspaces + Aitherium default."""
+    h = home or Path.home()
+    by_slug: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+
+    def _add(item: Dict[str, Any]) -> None:
+        if not isinstance(item, dict):
+            return
+        nm = str(item.get("name") or item.get("brand") or item.get("slug") or "").strip()
+        tid = str(item.get("tenant_id") or "").strip()
+        sl = _slugify_ws(str(item.get("slug") or tid or nm))
+        if not sl:
+            return
+        if sl not in by_slug:
+            rec = dict(item)
+            rec.setdefault("slug", sl)
+            rec.setdefault("name", nm or sl.title())
+            rec.setdefault("brand", rec["name"])
+            rec.setdefault("tenant_id", tid or f"tnt_{sl.replace('-', '_')}")
+            rec.setdefault("oidc_issuer", DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+            by_slug[sl] = rec
+            order.append(sl)
+        else:
+            for k, v in item.items():
+                if v and not by_slug[sl].get(k):
+                    by_slug[sl][k] = v
+
+    active = load_workspace_record(cfg_path=cfg_path, home=h)
+    _add(active)
+
+    ws_list_p = h / ".aither/workspaces.json"
+    if ws_list_p.is_file():
+        try:
+            raw_ws = json.loads(ws_list_p.read_text(encoding="utf-8", errors="replace"))
+            items = raw_ws if isinstance(raw_ws, list) else (raw_ws.get("workspaces") if isinstance(raw_ws, dict) else [])
+            if isinstance(items, list):
+                for w in items:
+                    if isinstance(w, dict):
+                        _add(w)
         except Exception:
             pass
 
+    auth_doc = _read_json_dict(h / ".aither/auth.json")
+    for w in (auth_doc.get("workspaces") or []):
+        if isinstance(w, dict):
+            _add(w)
+    profs = auth_doc.get("profiles") if isinstance(auth_doc.get("profiles"), dict) else {}
+    for pname, pval in profs.items():
+        if not isinstance(pval, dict) or pname == "local":
+            continue
+        user = pval.get("user") if isinstance(pval.get("user"), dict) else {}
+        tid = str(pval.get("tenant_id") or user.get("tenant_id") or "").strip()
+        tslug = str(pval.get("tenant_slug") or user.get("tenant_slug") or "").strip()
+        if not tid and not tslug and "::" in pname:
+            tslug = pname.split("::", 1)[1].strip()
+        ep = str(pval.get("endpoint") or "").strip()
+        issuer = str(pval.get("oidc_issuer") or (ep if "idp." in ep else DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])).strip()
+        if tslug or (tid and tid != "tnt_aitherium"):
+            sl = _slugify_ws(tslug or tid)
+            disp = "GargBot" if sl == "garg" else sl.replace("-", " ").title()
+            _add({
+                "id": sl,
+                "name": disp,
+                "brand": disp,
+                "slug": sl,
+                "tenant_id": tid or f"tnt_{sl.replace('-', '_')}",
+                "portal_url": f"https://{sl}.aitherium.com",
+                "oidc_issuer": issuer,
+                "accent": "#F4B740" if sl == "garg" else "#00E5FF",
+                "profile": pname,
+            })
+
+    _add(dict(DEFAULT_PLATFORM_WORKSPACE))
+    return [by_slug[s] for s in order]
+
+
+def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return Waybar JSON payload for custom/workspace ('◫ Aitherium ▾' default, '◫ GargBot ▾' for tnt_garg)."""
+    ws = load_workspace_record(cfg_path=cfg_path, home=home)
+    brand = str(ws.get("brand") or ws.get("name") or "Aitherium").strip()
+    slug = str(ws.get("slug") or "aitherium").strip().lower()
+    tid = str(ws.get("tenant_id") or "tnt_aitherium").strip()
+    portal = str(ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
+    oidc_issuer = str(ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
+    is_platform = slug in ("aitherium", "aither", "aitheros", "platform", "local") and brand.lower() in ("aitherium", "aither", "aitheros", "")
+    display = "Aitherium" if is_platform else brand
+    is_garg = slug == "garg" or "garg" in tid.lower() or display.lower() == "gargbot"
+    cls = "garg" if is_garg else ("branded" if not is_platform else "ws")
+    return {
+        "text": f"◫ {display} ▾",
+        "class": cls,
+        "tooltip": f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\nLeft-click: Switch Workspace & Layout · Right-click: Control Center",
+        "workspace": display,
+        "slug": slug,
+        "tenant_id": tid,
+        "portal_url": portal,
+        "oidc_issuer": oidc_issuer,
+    }
+
+
+def compute_popup_bounds(
+    desired_w: int,
+    desired_h: int,
+    *,
+    mon_w: int = 1920,
+    mon_h: int = 1200,
+    top_reserved: int = 32,
+    bottom_reserved: int = 0,
+    margin: int = 24,
+) -> Tuple[int, int]:
+    """Clamp GTK4 popup/dropdown dimensions cleanly inside the active monitor work area."""
+    usable_w = max(240, int(mon_w) - int(margin))
+    usable_h = max(200, int(mon_h) - max(0, int(top_reserved)) - max(0, int(bottom_reserved)) - int(margin))
+    return min(int(desired_w), usable_w), min(int(desired_h), usable_h)
+
+
+def compute_popup_start_margin(
+    cursor_x: Optional[int],
+    mon_x: int,
+    mon_w: int,
+    pop_w: int,
+    default: int = 260,
+) -> int:
+    """Compute monitor-local LayerShell left margin from global cursor_x (handles negative monitor offsets)."""
+    if int(mon_w) <= int(pop_w) + 24:
+        return max(0, (int(mon_w) - int(pop_w)) // 2)
+    if cursor_x is None:
+        return max(12, min(int(mon_w) - int(pop_w) - 12, int(default)))
+    local_cx = int(cursor_x) - int(mon_x)
+    return max(12, min(int(mon_w) - int(pop_w) - 12, local_cx - int(pop_w) // 2))
+
+
+def compute_popup_right_margin(
+    cursor_x: Optional[int],
+    mon_x: int,
+    mon_w: int,
+    pop_w: int,
+    default: int = 180,
+) -> int:
+    """Compute monitor-local LayerShell right margin from global cursor_x (handles negative monitor offsets)."""
+    if int(mon_w) <= int(pop_w) + 40:
+        return 12
+    if cursor_x is None:
+        return max(12, min(int(mon_w) - int(pop_w) - 20, int(default)))
+    local_cx = int(cursor_x) - int(mon_x)
+    return max(12, min(int(mon_w) - int(pop_w) - 20, int(mon_w) - local_cx - int(pop_w) // 2))
+
+
+def compute_bottom_dock_rect(
+    mon_x: int,
+    mon_y: int,
+    mon_w: int,
+    mon_h: int,
+    *,
+    is_open: bool,
+    left_r: int = 0,
+    top_h: int = 0,
+    cursor_x: Optional[int] = None,
+) -> Tuple[int, int, int, int]:
+    """Compute (x, y, w, h) for the bottom dock bar or open popover relative to monitor (mon_x, mon_y)."""
+    mx, my, mw, mh = int(mon_x), int(mon_y), int(mon_w), int(mon_h)
+    if not is_open:
+        return (mx, my + mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
+    usable_h = max(320, mh - max(0, int(top_h)) - BOTTOM_DOCK_H - 18)
+    min_local_x = max(0, int(left_r)) + 8 if int(left_r) > 0 else 8
+    local_cx = (int(cursor_x) - mx) if cursor_x is not None else (mw - 80)
+    if local_cx >= int(mw * 0.62):
+        pw = min(380, max(280, mw - min_local_x - 16))
+        ph = min(520, usable_h)
+        local_px = max(min_local_x, mw - pw - 8)
+    elif local_cx <= int(mw * 0.42):
+        pw = min(560, max(360, mw - min_local_x - 24))
+        ph = min(680, usable_h)
+        local_px = min_local_x
+    else:
+        pw = min(560, max(360, mw - min_local_x - 24))
+        ph = min(560, usable_h)
+        local_px = max(min_local_x, min(mw - pw - 8, local_cx - pw // 2))
+    py = my + max(int(top_h) + 8, mh - BOTTOM_DOCK_H - ph - 8)
+    return (mx + local_px, py, pw, ph)
+
+
+def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read optional tenant branding from workspace.json > active-workspace.json > desk-tenant.json > desktop.json."""
+    h = home or Path.home()
+    p = cfg_path or (h / ".config/awnix/desktop.json")
+    ws_doc = _read_json_dict(h / ".aither/workspace.json")
+    aw_doc = _read_json_dict(h / ".aither/active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither/desk-tenant.json")
+    d_cfg = _read_json_dict(p)
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _first(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant = _first(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    subtitle = _first(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"))
+    portal_url = _first(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"))
+    api_base_url = _first(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), DEFAULT_PLATFORM_WORKSPACE["api_base_url"])
+    oidc_issuer = _first(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    logo_override = str(d_cfg.get("brand_logo") or "").strip()
+    accent = ""
+    accent_alt = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and re.match(r"^#[0-9a-fA-F]{6}$", cand_acc.strip()):
+            accent = cand_acc.strip().upper()
+            break
+
+    slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not brand and (slug == "garg" or "garg" in tenant.lower()):
+        brand = "GargBot"
+        if not tenant:
+            tenant = "tnt_garg"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
-    slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     if not is_branded:
         return {
             "is_branded": False,
@@ -447,7 +924,9 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
             "bg_deep": "#07080B",
             "bg_surface": "#0C0E13",
             "border": "#1E2433",
-            "portal_url": "https://aitherium.com/?app=rolodex",
+            "portal_url": portal_url or "https://aitherium.com/?app=rolodex",
+            "api_base_url": api_base_url,
+            "oidc_issuer": oidc_issuer,
             "avatar_path": str(AVATAR_PNG) if AVATAR_PNG.is_file() else "",
             "slug": "",
         }
@@ -484,6 +963,8 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
         "bg_surface": "#161B22",
         "border": "#262D3D",
         "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
         "avatar_path": str(av) if av else (str(AVATAR_PNG) if AVATAR_PNG.is_file() else ""),
         "slug": slug,
     }
@@ -1939,6 +2420,11 @@ def _run_left_rail() -> int:
         av_card.add_css_class("avatar-card")
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        brand_btn = Gtk.Button()
+        brand_btn.add_css_class("nav-btn")
+        brand_btn.set_hexpand(True)
+        brand_btn.set_tooltip_text("Open Aither Mission Control (:9446) · Right-click: Radial Constellation")
+        brand_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         dot = Gtk.Label(label="●")
         dot.add_css_class("cyan")
         title = Gtk.Label()
@@ -1948,6 +2434,14 @@ def _run_left_rail() -> int:
             f"<b>{GLib.markup_escape_text(brand['name'])}</b> "
             f"<span foreground='#7D8A9D' size='small'>{GLib.markup_escape_text(brand['subtitle'])}</span>"
         )
+        brand_inner.append(dot)
+        brand_inner.append(title)
+        brand_btn.set_child(brand_inner)
+        brand_btn.connect("clicked", lambda *_: _launch(_lbin("awnix-mission-control")))
+        brand_rc = Gtk.GestureClick.new()
+        brand_rc.set_button(3)
+        brand_rc.connect("pressed", lambda *_a: _launch(_lbin("awnix-radial")))
+        brand_btn.add_controller(brand_rc)
 
         pin_btn = Gtk.Button(label="📌")
         pin_btn.add_css_class("mini-btn")
@@ -1981,8 +2475,7 @@ def _run_left_rail() -> int:
 
         min_btn.connect("clicked", _minimize)
 
-        hdr.append(dot)
-        hdr.append(title)
+        hdr.append(brand_btn)
         hdr.append(mode_btn)
         hdr.append(pin_btn)
         hdr.append(min_btn)
@@ -3309,7 +3802,7 @@ def _run_bottom_dock() -> int:
         last_nudge_snap = 0.0
         open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
 
-        def _snap_nudge_to_fairy(mw: int, mh: int, left_r: int, top_h: int) -> None:
+        def _snap_nudge_to_fairy(mx: int, my: int, mw: int, mh: int, left_r: int, top_h: int) -> None:
             """Keep Desk's 'Aither nudge' decision card docked directly beneath the fairy / speech bubble."""
             try:
                 clients = json.loads(_hyprctl("clients", "-j") or "[]")
@@ -3354,13 +3847,13 @@ def _run_bottom_dock() -> int:
                     want_y = by + bh + 8
                 elif fairy_rect:
                     fx, fy, fw, fh = fairy_rect
-                    want_x = fx - nw - 12 if fx > mw // 2 else fx + fw + 12
+                    want_x = fx - nw - 12 if (fx - mx) > mw // 2 else fx + fw + 12
                     want_y = fy + 24
                 else:
-                    want_x = mw - nw - 24
-                    want_y = top_h + 16
-                want_x = max(left_r + 12, min(mw - nw - 12, want_x))
-                want_y = max(top_h + 12, min(mh - BOTTOM_DOCK_H - nh - 12, want_y))
+                    want_x = mx + mw - nw - 24
+                    want_y = my + top_h + 16
+                want_x = max(mx + left_r + 12, min(mx + mw - nw - 12, want_x))
+                want_y = max(my + top_h + 12, min(my + mh - BOTTOM_DOCK_H - nh - 12, want_y))
                 if abs(int(nat[0]) - want_x) > 12 or abs(int(nat[1]) - want_y) > 12:
                     _hyprctl(
                         "--batch",
@@ -3375,9 +3868,9 @@ def _run_bottom_dock() -> int:
                 _toggle_plain_bottom_waybar(False)
             if (now_mono - last_nudge_snap) >= 0.45:
                 last_nudge_snap = now_mono
-                _, _mw, _mh = _get_monitor_logical()
-                _lr, _th, _, _ = _get_monitor_reserved()
-                _snap_nudge_to_fairy(_mw, _mh, _lr, _th)
+                _mon_n, _mx, _my, _mw, _mh = _get_monitor_rect()
+                _lr, _th, _, _ = _get_monitor_reserved(_mon_n)
+                _snap_nudge_to_fairy(_mx, _my, _mw, _mh, _lr, _th)
             info = _taskbar_client_info()
             if not info:
                 subprocess.Popen(
@@ -3392,43 +3885,24 @@ def _run_bottom_dock() -> int:
 
             addr = str(info.get("address") or "")
             title = str(info.get("title") or "").strip()
-            _, mw, mh = _get_monitor_logical()
+            mon_name, mx, my, mw, mh = _get_monitor_rect()
 
             is_open = (title == "Aither taskbar · open")
-            left_r, top_h, _right_r, _bot_r = _get_monitor_reserved()
-            # Keep popovers cleanly ABOVE the bottom dock/MMO hotbar and RIGHT of the left rail
-            # so neither Layer.TOP bar clips the Ai Apps sheet or pushes it off the bottom edge!
-            usable_h = max(320, mh - top_h - BOTTOM_DOCK_H - 18)
-            min_x = left_r + 8 if left_r > 0 else 8
+            left_r, top_h, _right_r, _bot_r = _get_monitor_reserved(mon_name)
             if is_open:
                 if not last_open or open_box[2] == 0:
-                    cx = mw - 80
+                    cx: Optional[int] = None
                     try:
                         pos = _hyprctl("cursorpos").strip()
                         if "," in pos:
                             cx = int(pos.split(",")[0].strip())
                     except Exception:
                         pass
-                    if cx >= int(mw * 0.62):
-                        # Bottom-right: Calendar / Tray / Notifications / User menu
-                        pw = min(380, max(280, mw - min_x - 16))
-                        ph = min(520, usable_h)
-                        px = max(min_x, mw - pw - 8)
-                    elif cx <= int(mw * 0.42):
-                        # Bottom-left: Ai Start / App Launcher opens UPWARD above the dock & clear of left rail
-                        pw = min(560, max(360, mw - min_x - 24))
-                        ph = min(680, usable_h)
-                        px = min_x
-                    else:
-                        pw = min(560, max(360, mw - min_x - 24))
-                        ph = min(560, usable_h)
-                        px = max(min_x, min(mw - pw - 8, cx - pw // 2))
-                    py = max(top_h + 8, mh - BOTTOM_DOCK_H - ph - 8)
-                    open_box = (px, py, pw, ph)
+                    open_box = compute_bottom_dock_rect(mx, my, mw, mh, is_open=True, left_r=left_r, top_h=top_h, cursor_x=cx)
                 wx, wy, ww, wh = open_box
             else:
                 open_box = (0, 0, 0, 0)
-                wx, wy, ww, wh = (0, mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
+                wx, wy, ww, wh = compute_bottom_dock_rect(mx, my, mw, mh, is_open=False, left_r=left_r, top_h=top_h)
             want_geom = (wx, wy, ww, wh)
 
             at = info.get("at") or [0, 0]
@@ -3456,9 +3930,10 @@ def _run_bottom_dock() -> int:
                     cmds.append(f"dispatch alterzorder top,address:{addr}")
                 _hyprctl("--batch", ";".join(cmds))
                 mons = json.loads(_hyprctl("monitors", "-j") or "[]")
-                cur_res = (mons[0].get("reserved") if mons else None) or [0, 0, 0, 0]
+                cur_mon = _select_monitor(mons, mon_name) if isinstance(mons, list) else None
+                cur_res = (cur_mon.get("reserved") if cur_mon else None) or [0, 0, 0, 0]
                 if int(cur_res[3]) != BOTTOM_DOCK_H:
-                    _set_edges_reserve(int(cur_res[2]), BOTTOM_DOCK_H)
+                    _set_edges_reserve(int(cur_res[2]), BOTTOM_DOCK_H, monitor_name=mon_name)
                 last_open = is_open
                 last_geom = want_geom
 
@@ -3482,31 +3957,33 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
     )
 
     def _on_activate(a):
+        mon_name, mx, _my, mw, mh = _get_monitor_rect()
+        top_r = max(30, _get_top_reserved(mon_name))
+        pop_w, pop_h = compute_popup_bounds(380, 500, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
+
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aither Health Popout")
         win.set_decorated(False)
-        win.set_default_size(380, 500)
+        win.set_default_size(pop_w, pop_h)
 
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-shell-hud")
             ls.set_layer(win, ls.Layer.OVERLAY)
-            # True top-bar dropdown: ignore exclusive zones (-1) and sit FLUSH at y=30px
-            # directly beneath the clicked top-bar telemetry pill (zero floating gap!).
+            # True top-bar dropdown: ignore exclusive zones (-1) and sit FLUSH beneath the top bar
             ls.set_exclusive_zone(win, -1)
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, 30)
-            # Center dropdown directly beneath the clicked top-bar pill (fallback right=180)
-            drop_right = 180
+            ls.set_margin(win, ls.Edge.TOP, top_r)
+            # Center dropdown directly beneath the clicked top-bar pill (monitor-local, handles negative offsets)
+            cx_opt: Optional[int] = None
             try:
-                _, mw, _ = _get_monitor_logical()
                 pos = _hyprctl("cursorpos").strip()
-                if "," in pos and mw > 420:
-                    cx = int(pos.split(",")[0].strip())
-                    drop_right = max(12, min(mw - 400, mw - cx - 190))
+                if "," in pos:
+                    cx_opt = int(pos.split(",")[0].strip())
             except Exception:
                 pass
+            drop_right = compute_popup_right_margin(cx_opt, mx, mw, pop_w, default=180)
             ls.set_margin(win, ls.Edge.RIGHT, drop_right)
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
@@ -3522,7 +3999,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         root.add_css_class("rail-right")
-        root.set_size_request(380, 480)
+        root.set_size_request(pop_w, min(480, pop_h))
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_lbl = Gtk.Label()
@@ -3699,7 +4176,13 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         root.append(stack)
         _select_tab("notes" if initial_tab == "notes" else "system")
-        win.set_child(root)
+        hud_scroll = Gtk.ScrolledWindow()
+        hud_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        hud_scroll.set_propagate_natural_height(True)
+        hud_scroll.set_max_content_height(pop_h)
+        hud_scroll.set_size_request(pop_w, pop_h)
+        hud_scroll.set_child(root)
+        win.set_child(hud_scroll)
         win.present()
 
     app.connect("activate", _on_activate)
@@ -3870,65 +4353,22 @@ def _run_user_hub_popup() -> int:
             user_name = gecos or unix_user
             user_sub = f"@{unix_user} · not signed in"
 
-        # Load active workspace & available workspaces
-        ws_path = Path.home() / ".aither/workspace.json"
-        dt_path = Path.home() / ".aither/desk-tenant.json"
-        ws_list_path = Path.home() / ".aither/workspaces.json"
-        active_ws: dict = {}
-        try:
-            if ws_path.is_file():
-                active_ws = json.loads(ws_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            active_ws = {}
-        if not active_ws and dt_path.is_file():
-            try:
-                dt = json.loads(dt_path.read_text(encoding="utf-8", errors="replace"))
-                active_ws = {
-                    "name": dt.get("name") or "Workspace",
-                    "tenant_id": dt.get("tenant_id") or "",
-                    "slug": (dt.get("host") or "").split(".")[0] or "workspace",
-                    "portal_url": f"https://{dt['host']}" if dt.get("host") else "https://aitherium.com",
-                    "accent": dt.get("accent") or "#00E5FF",
-                    "brand": dt.get("name") or "",
-                }
-            except Exception:
-                active_ws = {}
-
-        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Personal Workspace")
-        ws_tenant = str(active_ws.get("tenant_id") or active_ws.get("slug") or "local")
+        # Load active workspace & available workspaces via canonical ~/.aither/workspace.json
+        active_ws = load_workspace_record()
+        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Aitherium")
+        ws_tenant = str(active_ws.get("tenant_id") or active_ws.get("slug") or "tnt_aitherium")
         ws_tier = str(active_ws.get("tier") or "").strip()
-        ws_url = str(active_ws.get("portal_url") or "https://aitherium.com").strip()
+        ws_url = str(active_ws.get("portal_url") or "https://app.aitherium.com").strip()
         ws_accent = str(active_ws.get("accent") or ("#F4B740" if "garg" in ws_tenant.lower() or "garg" in ws_name.lower() else "#00E5FF"))
-
-        workspaces: list = []
-        try:
-            if ws_list_path.is_file():
-                raw_ws = json.loads(ws_list_path.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(raw_ws, list):
-                    workspaces = [w for w in raw_ws if isinstance(w, dict)]
-                elif isinstance(raw_ws, dict) and isinstance(raw_ws.get("workspaces"), list):
-                    workspaces = [w for w in raw_ws["workspaces"] if isinstance(w, dict)]
-        except Exception:
-            workspaces = []
-        if active_ws and not any((w.get("tenant_id") or w.get("slug")) == (active_ws.get("tenant_id") or active_ws.get("slug")) for w in workspaces):
-            workspaces.insert(0, active_ws)
+        workspaces = list_available_workspaces()
 
         def _switch_workspace(target: dict):
             try:
-                ws_path.parent.mkdir(parents=True, exist_ok=True)
-                ws_path.write_text(json.dumps(target, indent=2) + "\n", encoding="utf-8")
-                host = str(target.get("portal_url") or "").replace("https://", "").replace("http://", "").split("/")[0]
-                if host:
-                    dt_obj = {
-                        "host": host,
-                        "name": target.get("brand") or target.get("name") or host,
-                        "accent": target.get("accent") or "#00E5FF",
-                        "tenant_id": target.get("tenant_id") or "",
-                    }
-                    dt_path.write_text(json.dumps(dt_obj, indent=2) + "\n", encoding="utf-8")
+                saved = save_workspace_record(target)
                 _launch(f"{_lbin('aither-desktop')} apply-brand")
-                if target.get("portal_url"):
-                    _launch(f"{_lbin('awnix-open-app')} {target['portal_url']}")
+                subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if saved.get("portal_url"):
+                    _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
             except Exception:
                 pass
             a.quit()
@@ -4067,17 +4507,28 @@ def _run_user_hub_popup() -> int:
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
-        # Auto-dismiss ONLY when clicking outside the User Hub card (never intercept button clicks inside card!)
+        # Auto-dismiss ONLY when clicking outside the User Hub card (clamped to work area!)
+        mon_name, _mx, _my, mw, mh = _get_monitor_rect()
+        top_r = max(32, _get_top_reserved(mon_name))
+        pop_w, max_h = compute_popup_bounds(310, mh, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
+
+        card_scroll = Gtk.ScrolledWindow()
+        card_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        card_scroll.set_propagate_natural_height(True)
+        card_scroll.set_max_content_height(max_h)
+        card_scroll.set_size_request(pop_w, -1)
+        card_scroll.set_halign(Gtk.Align.END)
+        card_scroll.set_valign(Gtk.Align.START)
+        card_scroll.set_margin_top(top_r + 2)
+        card_scroll.set_margin_end(min(48, max(8, mw - pop_w - 8)))
+        card_scroll.set_child(card)
+
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         backdrop.set_hexpand(True)
         backdrop.set_vexpand(True)
-        card.set_halign(Gtk.Align.END)
-        card.set_valign(Gtk.Align.START)
-        card.set_margin_top(34)
-        card.set_margin_end(48)
 
         def _on_bg_press(_g, _n, x, y):
-            ok, rect = card.compute_bounds(backdrop)
+            ok, rect = card_scroll.compute_bounds(backdrop)
             if ok:
                 bx, by = rect.origin.x, rect.origin.y
                 bw, bh = rect.size.width, rect.size.height
@@ -4088,7 +4539,7 @@ def _run_user_hub_popup() -> int:
         bg_click = Gtk.GestureClick.new()
         bg_click.connect("pressed", _on_bg_press)
         backdrop.add_controller(bg_click)
-        backdrop.append(card)
+        backdrop.append(card_scroll)
         win.set_child(backdrop)
         win.present()
 
@@ -4618,21 +5069,38 @@ def _run_topbar_pulldown(kind: str) -> int:
         win.add_controller(key_ctrl)
 
         # Transparent full-screen backdrop catches any click outside the pull-down card to close immediately
+        mon_name, _mx, _my, mw, mh = _get_monitor_rect()
+        top_r = max(32, _get_top_reserved(mon_name))
+        pop_w, max_h = compute_popup_bounds(width_map.get(kind, 310), mh, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
+
+        card_scroll = Gtk.ScrolledWindow()
+        card_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        card_scroll.set_propagate_natural_height(True)
+        card_scroll.set_max_content_height(max_h)
+        card_scroll.set_size_request(pop_w, -1)
+        card_scroll.set_halign(Gtk.Align.END)
+        card_scroll.set_valign(Gtk.Align.START)
+        card_scroll.set_margin_top(top_r + 2)
+        card_scroll.set_margin_end(min(margin_right_map.get(kind, 20), max(8, mw - pop_w - 8)))
+        card_scroll.set_child(card)
+
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         backdrop.set_hexpand(True)
         backdrop.set_vexpand(True)
-        card.set_halign(Gtk.Align.END)
-        card.set_valign(Gtk.Align.START)
-        card.set_margin_top(34)
-        card.set_margin_end(margin_right_map.get(kind, 20))
-        card_click = Gtk.GestureClick.new()
-        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
-        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
-        card.add_controller(card_click)
+
+        def _on_pd_bg_press(_g, _n, x, y):
+            ok, rect = card_scroll.compute_bounds(backdrop)
+            if ok:
+                bx, by = rect.origin.x, rect.origin.y
+                bw, bh = rect.size.width, rect.size.height
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return
+            a.quit()
+
         bg_click = Gtk.GestureClick.new()
-        bg_click.connect("pressed", lambda *_: a.quit())
+        bg_click.connect("pressed", _on_pd_bg_press)
         backdrop.add_controller(bg_click)
-        backdrop.append(card)
+        backdrop.append(card_scroll)
         win.set_child(backdrop)
         win.present()
 
@@ -4643,6 +5111,193 @@ def _run_topbar_pulldown(kind: str) -> int:
         if PULLDOWN_PID_FILE.is_file() and PULLDOWN_PID_FILE.read_text().strip() == str(os.getpid()):
             PULLDOWN_PID_FILE.unlink(missing_ok=True)
             PULLDOWN_KIND_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def _run_workspace_menu_popup() -> int:
+    """Anchored top-bar Workspace Switcher Dropdown matching Windows encasing-shell workspace-menu parity."""
+    Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    WORKSPACE_MENU_PID_FILE.write_text(str(os.getpid()))
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.wsmenu.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aitherium Workspace Switcher")
+        win.set_decorated(False)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-workspace-menu")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+
+        active_ws = load_workspace_record()
+        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Aitherium")
+        ws_tenant = str(active_ws.get("tenant_id") or "tnt_aitherium")
+        ws_url = str(active_ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
+        ws_issuer = str(active_ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
+        ws_accent = str(active_ws.get("accent") or "#00E5FF")
+        workspaces = list_available_workspaces()
+
+        d_cfg = _read_json_dict(DESKTOP_JSON)
+        lm_raw = str(d_cfg.get("layout_mode") or "").strip().lower()
+        mods = d_cfg.get("modules") if isinstance(d_cfg.get("modules"), dict) else {}
+        is_zen = (lm_raw in ("zen", "minimal")) or (d_cfg.get("layout_mode") is None and not mods.get("left_rail", True) and not mods.get("mmo_hotbar", True))
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("user-card")
+
+        # 1. Active workspace + Portal action
+        hdr = Gtk.Label()
+        hdr.set_xalign(0.0)
+        hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>ACTIVE WORKSPACE</span>")
+        card.append(hdr)
+
+        ws_info = Gtk.Label()
+        ws_info.set_xalign(0.0)
+        ws_info.set_ellipsize(Pango.EllipsizeMode.END)
+        ws_info.set_markup(
+            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◫</span> "
+            f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>\n"
+            f"<span foreground='#64748B' size='x-small'>OIDC: {GLib.markup_escape_text(ws_issuer.replace('https://', ''))}</span>"
+        )
+        card.append(ws_info)
+
+        open_btn = Gtk.Button(label="Open Workspace Portal ↗")
+        open_btn.add_css_class("primary-pill")
+        open_btn.set_tooltip_text(f"Open {ws_url} (Right-click: AitherDesktop)")
+        open_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} {shlex.quote(ws_url)}"), a.quit()))
+        open_rc = Gtk.GestureClick.new()
+        open_rc.set_button(3)
+        open_rc.connect("pressed", lambda *_a: (_launch("/usr/bin/awdesk"), a.quit()))
+        open_btn.add_controller(open_rc)
+        card.append(open_btn)
+
+        # 2. Available workspaces / ~/.aither/auth.json profiles
+        sw_hdr = Gtk.Label()
+        sw_hdr.set_xalign(0.0)
+        sw_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>WORKSPACES &amp; PROFILES</span>")
+        card.append(sw_hdr)
+
+        def _do_switch(tgt: Dict[str, Any]):
+            try:
+                save_workspace_record(tgt)
+                _launch(f"{_lbin('aither-desktop')} apply-brand")
+                subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            a.quit()
+
+        for w in workspaces[:8]:
+            w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
+            w_slug = str(w.get("slug") or "").lower()
+            is_cur = (w_slug and w_slug == str(active_ws.get("slug") or "").lower()) or (w.get("tenant_id") == ws_tenant)
+            wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
+            wb.set_hexpand(True)
+            wb.add_css_class("primary-pill" if is_cur else "user-action-btn")
+            wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
+            card.append(wb)
+
+        # 3. Layout Mode toggle (Zen Mode vs Command Cockpit)
+        lm_hdr = Gtk.Label()
+        lm_hdr.set_xalign(0.0)
+        lm_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>LAYOUT MODE · Super+Shift+A</span>")
+        card.append(lm_hdr)
+
+        lm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lm_row.set_homogeneous(True)
+        btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
+        btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
+        btn_zen.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout zen"), a.quit()))
+        btn_cmd = Gtk.Button(label=("✓ " if not is_zen else "") + "◫ Command Cockpit")
+        btn_cmd.add_css_class("primary-pill" if not is_zen else "user-action-btn")
+        btn_cmd.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout command"), a.quit()))
+        lm_row.append(btn_zen)
+        lm_row.append(btn_cmd)
+        card.append(lm_row)
+
+        # 4. Quick actions
+        act_hdr = Gtk.Label()
+        act_hdr.set_xalign(0.0)
+        act_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>QUICK ACTIONS</span>")
+        card.append(act_hdr)
+
+        for lbl, cmd in (
+            ("Sign In / Switch Account", "foot --app-id=awnix-login --title='Aither Sign In' -e bash -lc 'adk login && adk mesh join; read -n 1 -s -r -p \"Press any key to close...\"'"),
+            ("Workspace Settings", f"{_lbin('awnix-open-app')} {shlex.quote(ws_url.rstrip('/') + '/workspace/settings')}"),
+            ("Device Control Center", _lbin("awnix-control-center")),
+        ):
+            ab = Gtk.Button(label=lbl)
+            ab.add_css_class("user-action-btn")
+            ab.connect("clicked", lambda *_, c=cmd: (_launch(c), a.quit()))
+            card.append(ab)
+
+        key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        mon_name, mx, _my, mw, mh = _get_monitor_rect()
+        top_r = max(32, _get_top_reserved(mon_name))
+        pop_w, max_h = compute_popup_bounds(330, mh, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
+
+        cx_opt: Optional[int] = None
+        try:
+            pos = _hyprctl("cursorpos").strip()
+            if "," in pos:
+                cx_opt = int(pos.split(",")[0].strip())
+        except Exception:
+            pass
+        drop_start = compute_popup_start_margin(cx_opt, mx, mw, pop_w, default=260)
+
+        card_scroll = Gtk.ScrolledWindow()
+        card_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        card_scroll.set_propagate_natural_height(True)
+        card_scroll.set_max_content_height(max_h)
+        card_scroll.set_size_request(pop_w, -1)
+        card_scroll.set_halign(Gtk.Align.START)
+        card_scroll.set_valign(Gtk.Align.START)
+        card_scroll.set_margin_top(top_r + 2)
+        card_scroll.set_margin_start(drop_start)
+        card_scroll.set_child(card)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+
+        def _on_ws_bg_press(_g, _n, x, y):
+            ok, rect = card_scroll.compute_bounds(backdrop)
+            if ok:
+                bx, by = rect.origin.x, rect.origin.y
+                bw, bh = rect.size.width, rect.size.height
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return
+            a.quit()
+
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", _on_ws_bg_press)
+        backdrop.add_controller(bg_click)
+        backdrop.append(card_scroll)
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if WORKSPACE_MENU_PID_FILE.is_file() and WORKSPACE_MENU_PID_FILE.read_text().strip() == str(os.getpid()):
+            WORKSPACE_MENU_PID_FILE.unlink(missing_ok=True)
     return 0
 
 
@@ -4675,6 +5330,17 @@ def main(argv: List[str]) -> int:
             if prev_kind == kind:
                 return 0
         _spawn_self(f"--pulldown={kind}")
+        return 0
+    if cmd == "workspace-pill":
+        print(json.dumps(workspace_pill_payload()))
+        return 0
+    if cmd == "--workspace-menu":
+        return _run_workspace_menu_popup()
+    if cmd in ("workspace-menu", "workspace"):
+        if _pid_alive(WORKSPACE_MENU_PID_FILE):
+            _kill_pidfile(WORKSPACE_MENU_PID_FILE)
+            return 0
+        _spawn_self("--workspace-menu")
         return 0
     if cmd in ("user-hub", "profile", "account"):
         if _pid_alive(USER_HUB_PID_FILE):

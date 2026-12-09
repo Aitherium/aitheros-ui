@@ -331,6 +331,16 @@ def test_hypr_wave12_dropin_and_awnix_user_conf_contracts():
     ]
     assert not active_addreserved, f"Found unexpected active static addreserved in awnix-user.conf: {active_addreserved}"
 
+    # Cursor no_warps = true enforced in awnix-user.conf and never overridden in hypr-conf.d/*.conf
+    assert re.search(r"cursor\s*\{[^}]*no_warps\s*=\s*true", user_conf, re.DOTALL), (
+        "awnix-user.conf must enforce cursor { no_warps = true }"
+    )
+    for conf_file in sorted((LINUX_DIR / "hypr-conf.d").glob("*.conf")):
+        c_txt = conf_file.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*cursor\b", c_txt, re.MULTILINE), (
+            f"{conf_file.name} must not define a cursor override"
+        )
+
 
 def test_theme_studio_to_aither_desktop_and_desk_encasing_shell_schema_compatibility():
     """awnix-theme-studio -> aither-desktop -> D:\\desk encasing-shell.cjs theme schema compatibility."""

@@ -15,6 +15,7 @@
         "clock"
     ],
     "modules-right": [
+        "custom/layout",
         "custom/recording",
         "custom/vision",
         "custom/voice",
@@ -33,7 +34,7 @@
         "tray"
     ],
     "custom/menu": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Launcher\"}'",
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
         "return-type": "json",
         "interval": 60,
         "on-click": "$HOME/.local/bin/awnix-palette",
@@ -62,17 +63,24 @@
         "on-click": "hyprctl dispatch workspace empty"
     },
     "custom/workspace": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; ws=str(d.get('brand_subtitle') or d.get('brand') or 'Aitherium').strip(); print(json.dumps({'text':f'◫ {ws} ▾','class':'ws','tooltip':f'Active Workspace: {ws} — Click to toggle Zen/Command · Right-click: Settings'}))\" 2>/dev/null || echo '{\"text\":\"◫ Aitherium ▾\",\"class\":\"ws\"}'",
+        "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
-        "interval": 15,
+        "interval": 5,
         "signal": 11,
-        "on-click": "$HOME/.local/bin/aither-desktop toggle-layout",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",
         "on-click-right": "$HOME/.local/bin/awnix-control-center"
     },
     "clock": {
         "format": "{:%a %d %b  %H:%M}",
         "tooltip": false,
         "on-click": "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/calendar --window-size=340,390"
+    },
+    "custom/layout": {
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); lm=str(d.get('layout_mode') or '').lower(); is_zen=(lm in ('minimal','zen')) or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Zen','class':'zen','tooltip':'Zen Mode active — Click to return to Command Cockpit (Super+Shift+A)'} if is_zen else {'text':'◫','class':'command','tooltip':'Command Cockpit — Click to enter Zen Mode (Super+Shift+A)'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"command\",\"tooltip\":\"Toggle Zen / Command\"}'",
+        "return-type": "json",
+        "interval": 3,
+        "signal": 11,
+        "on-click": "$HOME/.local/bin/aither-desktop toggle-layout"
     },
     "custom/recording": {
         "exec": "pgrep -x wf-recorder >/dev/null && echo '{\"text\":\"● REC\",\"class\":\"rec\",\"tooltip\":\"Recording active — click to stop\"}' || echo '{\"text\":\"\",\"class\":\"idle\"}'",

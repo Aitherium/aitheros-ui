@@ -43,44 +43,193 @@ import urllib.request
 DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
 DEFAULT_BRANCH = "main"
 EXIT_OFFLINE = 2
+RING_DEFAULT_BRANCHES: Dict[str, str] = {
+    "anchor": "main",
+    "dev": "develop",
+    "staging": "main",
+    "prod": "release",
+}
 
 # Managed artifact groups under desktop/linux/ in Aitherium/aitheros-ui
 BIN_FILES: Tuple[str, ...] = (
     "aither-desktop",
-    "awnix-desktop-canvas",
-    "awnix-fairy-voice",
-    "awnix-aitherone-server",
+    "awnix-agent-do",
     "awnix-aitherone",
-    "awnix-nexus-server",
-    "awnix-nexus",
-    "awnix-mission-control-server",
-    "awnix-mission-control",
-    "awnix-strata-server",
-    "awnix-strata-files",
-    "awnix-palette",
-    "awnix-control-center",
+    "awnix-aitherone-server",
+    "awnix-appify",
+    "awnix-bars-sync",
+    "awnix-browser-menu",
+    "awnix-capture",
+    "awnix-clipboard",
+    "awnix-console-app",
     "awnix-console-ui",
+    "awnix-contextd",
+    "awnix-control-center",
+    "awnix-desktop-canvas",
+    "awnix-desktop-scrubber",
+    "awnix-dictate",
+    "awnix-doctor",
+    "awnix-execd",
+    "awnix-fairy-voice",
+    "awnix-fleet-checkin",
+    "awnix-gestures",
+    "awnix-gobbonet",
+    "awnix-install",
+    "awnix-keyhud",
+    "awnix-kids-draw",
+    "awnix-layout-mode",
+    "awnix-magnify",
+    "awnix-manual",
+    "awnix-mission-control",
+    "awnix-mission-control-server",
+    "awnix-mmo-hotbar",
+    "awnix-nexus",
+    "awnix-nexus-server",
     "awnix-open-app",
-    "awnix_sso.py",
+    "awnix-open-browser",
+    "awnix-palette",
     "awnix-power",
     "awnix-radial",
-    "awnix-mmo-hotbar",
+    "awnix-read-aloud",
+    "awnix-record",
+    "awnix-screenshot",
     "awnix-shell-mode",
-    "awnix-fleet-checkin",
+    "awnix-snapshot",
+    "awnix-strata-files",
+    "awnix-strata-server",
+    "awnix-stratagem",
+    "awnix-theme",
+    "awnix-theme-studio",
+    "awnix-touch-keys",
+    "awnix-voice",
+    "awnix-window-fx",
+    "awnix-window-strip",
+    "awnix_habit_graph.py",
+    "awnix_sso.py",
+    "awzeal-model-posture",
+    "awzeal_local_lane.py",
+    "dreams_sense_viewer.py",
+    "media-hub-gpu-lease",
+    "voice_room/a2a_mesh.py",
+    "voice_room/cognitive_console.py",
 )
 SYSTEMD_USER_FILES: Tuple[str, ...] = (
-    "aither-one.service",
+    "aither-execd.service",
     "aither-nexus.service",
+    "aither-one.service",
+    "awnix-clipboard-images.service",
+    "awnix-contextd.service",
+    "awnix-control-center.service",
+    "awnix-fleet-checkin-wake.service",
     "awnix-fleet-checkin.service",
     "awnix-fleet-checkin.timer",
-    "awnix-fleet-checkin-wake.service",
+    "awnix-gestures.service",
+    "awnix-idle.service",
+    "awnix-palette.service",
+    "awnix-power-guard.service",
+    "awnix-radial.service",
+    "awnix-right-handle.service",
+    "awnix-snapshot.service",
+    "awnix-taskbar-top.service",
+    "awnix-waybar-top.service",
+    "awnix-window-fx.service",
 )
-DESKTOP_GLOB = "aitherone*.desktop"
+WAYBAR_FILES: Tuple[str, ...] = (
+    "waybar.jsonc",
+    "waybar.css",
+    "waybar-unified.jsonc",
+    "waybar-unified.css",
+    "waybar-taskbar.jsonc",
+    "waybar-taskbar.css",
+)
+HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
+HYPR_CONF_D_SUBDIR = "hypr-conf.d"
+ENV_D_SUBDIR = "environment.d"
+TOKENS_SUBDIR = "tokens"
+DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
 
 AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
+ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
+    (
+        "awnix-mission-control.service",
+        frozenset(
+            {
+                "awnix-mission-control-server",
+                "awnix_sso.py",
+                "dreams_sense_viewer.py",
+                "a2a_mesh.py",
+                "cognitive_console.py",
+            }
+        ),
+    ),
+    ("awnix-strata-files.service", frozenset({"awnix-strata-server"})),
+    ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
+    ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice"})),
+    (
+        "aither-desktop.service",
+        frozenset(
+            {
+                "aither-desktop",
+                "awnix-bars-sync",
+                "awnix-layout-mode",
+                "awnix_sso.py",
+                "themes_12.json",
+            }
+        ),
+    ),
+    ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
+    ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
+    ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
+    ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service"})),
+    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service"})),
+    ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service"})),
+    ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
+    ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
+    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service"})),
+    ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
+    ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
+    ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
+    ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
+    (
+        "awnix-waybar-top.service",
+        frozenset(
+            {
+                "waybar.jsonc",
+                "waybar.css",
+                "waybar-unified.jsonc",
+                "waybar-unified.css",
+                "awnix-waybar-top.service",
+                "themes_12.json",
+            }
+        ),
+    ),
+)
+TASKBAR_RESTART_TRIGGERS = frozenset({"waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service"})
 TEXT_SUFFIXES = frozenset(
-    {"", ".py", ".sh", ".service", ".timer", ".desktop", ".html", ".css", ".js", ".svg", ".json", ".yaml", ".yml", ".md", ".txt", ".conf"}
+    {
+        "",
+        ".py",
+        ".sh",
+        ".service",
+        ".timer",
+        ".desktop",
+        ".html",
+        ".css",
+        ".js",
+        ".svg",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".md",
+        ".txt",
+        ".conf",
+        ".rules",
+        ".link",
+        ".toml",
+        ".ini",
+    }
 )
 
 
@@ -108,6 +257,150 @@ def config_path(home: Optional[Path] = None) -> Path:
 
 def awsettings_path(home: Optional[Path] = None) -> Path:
     return _home(home) / ".aither" / "settings.json"
+
+
+def desktop_config_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".config" / "awnix" / "desktop.json"
+
+
+def ring_state_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".local" / "state" / "aitheros" / "ring-converge-state.json"
+
+
+def _read_desktop_modes(home: Optional[Path] = None) -> Tuple[str, str]:
+    """Read (top_bar_mode, layout_mode) from ~/.config/awnix/desktop.json without mutating it."""
+    data = _read_json_dict(desktop_config_path(home))
+    raw_tbm = str(data.get("top_bar_mode") or "").strip().lower()
+    top_bar_mode = raw_tbm if raw_tbm in ("single", "dual") else "dual"
+    raw_lm = str(data.get("layout_mode") or "").strip().lower()
+    if raw_lm == "minimal":
+        layout_mode = "zen"
+    elif raw_lm == "desktop":
+        layout_mode = "command"
+    else:
+        layout_mode = raw_lm
+    return top_bar_mode, layout_mode
+
+
+def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
+    """Zero-dependency stdlib parser for ``device_rings.{lanes,devices}`` in rings.yaml.
+
+    Returns ``(lane_branches, device_map)`` where ``device_map[name_lower] = (ring, ui_branch)``.
+    """
+    lane_branches: Dict[str, str] = {}
+    device_map: Dict[str, Tuple[str, str]] = {}
+    if not path.is_file():
+        return lane_branches, device_map
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return lane_branches, device_map
+
+    in_device_rings = False
+    section = ""  # "lanes" | "devices" | ""
+    cur_key = ""
+    cur_fields: Dict[str, str] = {}
+
+    def _flush() -> None:
+        nonlocal cur_key, cur_fields
+        if not cur_key:
+            return
+        if section == "lanes":
+            br = cur_fields.get("ui_branch", "")
+            if br:
+                lane_branches[cur_key.lower()] = br
+        elif section == "devices":
+            ring_val = cur_fields.get("ring", "").lower()
+            br = cur_fields.get("ui_branch", "")
+            if ring_val:
+                for alias in (cur_key, cur_fields.get("hostname", "")):
+                    a = alias.strip().lower()
+                    if a:
+                        device_map[a] = (ring_val, br)
+                        device_map[a.split(".")[0]] = (ring_val, br)
+        cur_key = ""
+        cur_fields = {}
+
+    for raw_line in lines:
+        stripped = raw_line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        text = stripped.strip()
+
+        if indent == 0:
+            _flush()
+            in_device_rings = text == "device_rings:"
+            section = ""
+            continue
+        if not in_device_rings:
+            continue
+        if indent == 2:
+            _flush()
+            if text == "lanes:":
+                section = "lanes"
+            elif text == "devices:":
+                section = "devices"
+            else:
+                section = ""
+            continue
+        if section not in ("lanes", "devices"):
+            continue
+        if indent == 4 and text.endswith(":"):
+            _flush()
+            cur_key = text[:-1].strip().strip("\"'")
+            cur_fields = {}
+            continue
+        if indent == 6 and ":" in text and cur_key:
+            k, v = text.split(":", 1)
+            cur_fields[k.strip()] = v.strip().strip("\"'")
+
+    _flush()
+    return lane_branches, device_map
+
+
+def resolve_ring_branch(
+    *,
+    ring: Optional[str] = None,
+    hostname: Optional[str] = None,
+    rings_config: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Tuple[str, str]:
+    """Resolve ``(ring, branch)`` from explicit ring, host metadata, or rings.yaml."""
+    host = (hostname or socket.gethostname()).strip().lower()
+    short_host = host.split(".")[0]
+    norm_ring = (ring or "").strip().lower()
+
+    candidates: List[Path] = []
+    if rings_config is not None:
+        candidates.append(Path(rings_config).expanduser())
+    env_rc = (os.environ.get("AITHER_RINGS_CONFIG") or "").strip()
+    if env_rc:
+        candidates.append(Path(env_rc).expanduser())
+    candidates.append(_home(home) / ".config" / "awnix" / "rings.yaml")
+    candidates.append(Path("/etc/aitheros/rings.yaml"))
+
+    lane_branches = dict(RING_DEFAULT_BRANCHES)
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        parsed_lanes, device_map = _parse_rings_yaml_device_rings(cand)
+        lane_branches.update(parsed_lanes)
+        if not norm_ring:
+            hit = device_map.get(host) or device_map.get(short_host)
+            if hit:
+                norm_ring = hit[0]
+                if hit[1]:
+                    return norm_ring, hit[1]
+        elif (host in device_map or short_host in device_map):
+            hit = device_map.get(host) or device_map.get(short_host)
+            if hit and hit[0] == norm_ring and hit[1]:
+                return norm_ring, hit[1]
+        break
+
+    if norm_ring:
+        return norm_ring, lane_branches.get(norm_ring, DEFAULT_BRANCH)
+    return "", DEFAULT_BRANCH
 
 
 def default_repo_cache_dir(home: Optional[Path] = None) -> Path:
@@ -161,12 +454,19 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def load_config(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Load merged checkin configuration from defaults, ~/.aither/settings.json, ~/.config/awnix/fleet-checkin.json, and env."""
+def load_config(
+    home: Optional[Path] = None,
+    *,
+    hostname: Optional[str] = None,
+    rings_config: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load merged checkin configuration from defaults, ring metadata, settings, local config, and env."""
     cfg: Dict[str, Any] = {
         "enabled": True,
         "repo_url": DEFAULT_REPO_URL,
         "branch": DEFAULT_BRANCH,
+        "ring": "",
+        "rings_config": "",
         "repo_cache_dir": str(default_repo_cache_dir(home)),
         "heartbeat_url": "",
         "git_timeout_s": 45,
@@ -174,19 +474,28 @@ def load_config(home: Optional[Path] = None) -> Dict[str, Any]:
         "openaw_pack_dir": str(_home(home) / ".aither" / "packs" / "openaw"),
     }
 
+    explicit_branch = False
+    ring_state = _read_json_dict(ring_state_path(home))
+    if isinstance(ring_state.get("ring"), str) and ring_state["ring"].strip():
+        cfg["ring"] = ring_state["ring"].strip().lower()
+
     # 1. awsettings / ~/.aither/settings.json (`fleet_checkin` section)
     aw_raw = _read_json_dict(awsettings_path(home))
     fc_sec = aw_raw.get("fleet_checkin")
     if isinstance(fc_sec, dict):
-        for k in ("enabled", "repo_url", "branch", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+        for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
+                if k == "branch" and str(fc_sec[k]).strip():
+                    explicit_branch = True
 
     # 2. Local config override (~/.config/awnix/fleet-checkin.json)
     local_raw = _read_json_dict(config_path(home))
-    for k in ("enabled", "repo_url", "branch", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+    for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
+            if k == "branch" and str(local_raw[k]).strip():
+                explicit_branch = True
 
     # 3. Environment overrides
     env_en = (os.environ.get("AITHER_FLEET_CHECKIN_ENABLED") or "").strip().lower()
@@ -197,12 +506,35 @@ def load_config(home: Optional[Path] = None) -> Dict[str, Any]:
 
     if os.environ.get("AITHER_UI_REPO"):
         cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
+    if os.environ.get("AITHER_FLEET_RING"):
+        cfg["ring"] = os.environ["AITHER_FLEET_RING"].strip().lower()
+    if os.environ.get("AITHER_RINGS_CONFIG"):
+        cfg["rings_config"] = os.environ["AITHER_RINGS_CONFIG"].strip()
     if os.environ.get("AITHER_UI_BRANCH"):
         cfg["branch"] = os.environ["AITHER_UI_BRANCH"].strip()
+        explicit_branch = True
     if os.environ.get("AITHER_UI_CACHE_DIR") and home is None:
         cfg["repo_cache_dir"] = str(Path(os.environ["AITHER_UI_CACHE_DIR"]).expanduser())
     if os.environ.get("AITHER_FLEET_HEARTBEAT_URL"):
         cfg["heartbeat_url"] = os.environ["AITHER_FLEET_HEARTBEAT_URL"].strip()
+
+    rc_arg = rings_config or (Path(cfg["rings_config"]).expanduser() if str(cfg.get("rings_config") or "").strip() else None)
+    resolved_ring, ring_branch = resolve_ring_branch(
+        ring=str(cfg.get("ring") or ""),
+        hostname=hostname,
+        rings_config=rc_arg,
+        home=home,
+    )
+    if resolved_ring:
+        cfg["ring"] = resolved_ring
+    else:
+        cfg["ring"] = str(cfg.get("ring") or "").strip().lower()
+
+    if not explicit_branch:
+        if resolved_ring:
+            cfg["branch"] = ring_branch
+        elif isinstance(ring_state.get("ui_branch"), str) and ring_state["ui_branch"].strip():
+            cfg["branch"] = ring_state["ui_branch"].strip()
 
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["manage_services"] = bool(cfg["manage_services"])
@@ -309,38 +641,69 @@ def sync_git_checkout(
     return True, prev_rev, out_h.strip(), "ok"
 
 
-def _collect_artifact_plan(source_linux_dir: Path, home: Path) -> List[Tuple[Path, Path, int, str]]:
-    """Return list of ``(src_path, dst_path, mode, group)`` for managed AitherOne & checkin files."""
-    plan: List[Tuple[Path, Path, int, str]] = []
+def _collect_artifact_plan(
+    source_linux_dir: Path,
+    home: Path,
+    *,
+    top_bar_mode: Optional[str] = None,
+) -> List[Tuple[Path, Path, int, str, str]]:
+    """Return list of ``(src_path, dst_path, mode, group, rel_label)`` for managed files."""
+    if top_bar_mode is None:
+        top_bar_mode, _ = _read_desktop_modes(home)
+
+    plan: List[Tuple[Path, Path, int, str, str]] = []
     bin_dir = home / ".local" / "bin"
     unit_dir = home / ".config" / "systemd" / "user"
     app_dir = home / ".local" / "share" / "applications"
     ui_dst_dir = home / ".local" / "share" / "aitherone" / "ui"
+    waybar_dir = home / ".config" / "waybar"
+    hypr_dir = home / ".config" / "hypr"
+    hypr_conf_d_dir = hypr_dir / "conf.d"
+    env_d_dir = home / ".config" / "environment.d"
+    tokens_dir = home / ".config" / "awnix" / "tokens"
 
     for name in BIN_FILES:
         src = source_linux_dir / name
         if src.is_file():
-            plan.append((src, bin_dir / name, 0o755, "bin"))
+            plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
 
     for name in SYSTEMD_USER_FILES:
         src = source_linux_dir / name
         if src.is_file():
-            plan.append((src, unit_dir / name, 0o644, "systemd"))
+            plan.append((src, unit_dir / name, 0o644, "systemd", f"systemd/{name}"))
 
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
         if src.is_file():
-            plan.append((src, app_dir / src.name, 0o644, "desktop"))
+            plan.append((src, app_dir / src.name, 0o644, "desktop", f"desktop/{src.name}"))
 
     ui_src_dir = source_linux_dir / UI_SUBDIR
     if ui_src_dir.is_dir():
         for src in sorted(ui_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith("."):
-                plan.append((src, ui_dst_dir / src.name, 0o644, "ui"))
+                plan.append((src, ui_dst_dir / src.name, 0o644, "ui", f"ui/{src.name}"))
 
-    hypr_dir = home / ".config" / "hypr"
-    hypr_src = source_linux_dir / "awnix-user.conf"
-    if hypr_dir.is_dir() and hypr_src.is_file():
-        plan.append((hypr_src, hypr_dir / "awnix-user.conf", 0o644, "hypr"))
+    for name in WAYBAR_FILES:
+        if name == "config.jsonc" and top_bar_mode == "single":
+            continue
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, waybar_dir / name, 0o644, "waybar", f"waybar/{name}"))
+
+    for name in HYPR_USER_FILES:
+        src = source_linux_dir / name
+        if src.is_file():
+            plan.append((src, hypr_dir / name, 0o644, "hypr", f"hypr/{name}"))
+
+    for subdir, dst_root, grp in (
+        (HYPR_CONF_D_SUBDIR, hypr_conf_d_dir, "hypr-conf.d"),
+        (ENV_D_SUBDIR, env_d_dir, "environment.d"),
+        (TOKENS_SUBDIR, tokens_dir, "tokens"),
+    ):
+        src_sub = source_linux_dir / subdir
+        if src_sub.is_dir():
+            for src in sorted(src_sub.iterdir()):
+                if src.is_file() and not src.name.startswith("."):
+                    plan.append((src, dst_root / src.name, 0o644, grp, f"{grp}/{src.name}"))
 
     return plan
 
@@ -397,6 +760,7 @@ def run_checkin(
             "timestamp": ts,
             "repo_url": cfg["repo_url"],
             "branch": cfg["branch"],
+            "ring": cfg.get("ring", ""),
             "changed_files": [],
             "unchanged_count": 0,
             "reloaded_units": [],
@@ -435,6 +799,7 @@ def run_checkin(
                 "timestamp": ts,
                 "repo_url": cfg["repo_url"],
                 "branch": cfg["branch"],
+                "ring": cfg.get("ring", ""),
                 "prev_git_rev": prev_rev,
                 "git_rev": git_rev,
                 "error": git_detail,
@@ -463,21 +828,19 @@ def run_checkin(
             _atomic_write_json(rc_path, receipt)
         return 1, receipt
 
-    plan = _collect_artifact_plan(source_linux, h)
+    top_bar_mode, layout_mode = _read_desktop_modes(h)
+    plan = _collect_artifact_plan(source_linux, h, top_bar_mode=top_bar_mode)
     changed_files: List[str] = []
+    changed_names: set[str] = set()
     unchanged_count = 0
     systemd_changed = False
     aither_one_changed = False
     wake_changed = False
-    mc_changed = False
-    strata_changed = False
-    nexus_changed = False
-    fairy_changed = False
-    desktop_changed = False
-    canvas_changed = False
     hypr_changed = False
 
-    for src, dst, mode, group in plan:
+    for src, dst, mode, group, rel_label in plan:
+        if dst.name == "config.jsonc" and top_bar_mode == "single":
+            continue
         src_bytes = _normalize_bytes(src.read_bytes(), src)
         src_sha = _sha256(src_bytes)
         dst_matches = False
@@ -493,27 +856,15 @@ def run_checkin(
             unchanged_count += 1
             continue
 
-        rel_label = f"{group}/{dst.name}"
         changed_files.append(rel_label)
+        changed_names.add(dst.name)
         if group == "systemd":
             systemd_changed = True
         if dst.name in AITHER_ONE_RELOAD_TRIGGERS or group == "ui":
             aither_one_changed = True
         if dst.name in ("awnix-fleet-checkin", "awnix-fleet-checkin-wake.service"):
             wake_changed = True
-        if dst.name == "awnix-mission-control-server":
-            mc_changed = True
-        if dst.name == "awnix-strata-server":
-            strata_changed = True
-        if dst.name in ("awnix-nexus-server", "aither-nexus.service"):
-            nexus_changed = True
-        if dst.name == "awnix-fairy-voice":
-            fairy_changed = True
-        if dst.name == "aither-desktop":
-            desktop_changed = True
-        if dst.name == "awnix-desktop-canvas":
-            canvas_changed = True
-        if group == "hypr":
+        if group in ("hypr", "hypr-conf.d"):
             hypr_changed = True
 
         if not dry_run:
@@ -557,41 +908,23 @@ def run_checkin(
                 run_cmd(["systemctl", "--user", "restart", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
                 reloaded_units.append("awnix-fleet-checkin-wake.service")
 
-        if mc_changed:
-            rc_mc, out_mc, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-mission-control.service"], timeout=10, env=s_env)
-            if rc_mc == 0 and out_mc.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "awnix-mission-control.service"], timeout=15, env=s_env)
-                reloaded_units.append("awnix-mission-control.service")
+        for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
+            if not (changed_names & triggers):
+                continue
+            rc_u, out_u, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=s_env)
+            if rc_u == 0 and out_u.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", unit_name], timeout=15, env=s_env)
+                reloaded_units.append(unit_name)
 
-        if strata_changed:
-            rc_st, out_st, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-strata-files.service"], timeout=10, env=s_env)
-            if rc_st == 0 and out_st.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "awnix-strata-files.service"], timeout=15, env=s_env)
-                reloaded_units.append("awnix-strata-files.service")
-
-        if nexus_changed:
-            rc_nx, out_nx, _ = run_cmd(["systemctl", "--user", "is-active", "aither-nexus.service"], timeout=10, env=s_env)
-            if rc_nx == 0 and out_nx.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "aither-nexus.service"], timeout=15, env=s_env)
-                reloaded_units.append("aither-nexus.service")
-
-        if fairy_changed:
-            rc_fv, out_fv, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fairy-voice.service"], timeout=10, env=s_env)
-            if rc_fv == 0 and out_fv.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "awnix-fairy-voice.service"], timeout=15, env=s_env)
-                reloaded_units.append("awnix-fairy-voice.service")
-
-        if desktop_changed:
-            rc_ad, out_ad, _ = run_cmd(["systemctl", "--user", "is-active", "aither-desktop.service"], timeout=10, env=s_env)
-            if rc_ad == 0 and out_ad.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
-                reloaded_units.append("aither-desktop.service")
-
-        if canvas_changed:
-            rc_cv, out_cv, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-desktop-canvas.service"], timeout=10, env=s_env)
-            if rc_cv == 0 and out_cv.strip() == "active":
-                run_cmd(["systemctl", "--user", "restart", "awnix-desktop-canvas.service"], timeout=15, env=s_env)
-                reloaded_units.append("awnix-desktop-canvas.service")
+        if (
+            (changed_names & TASKBAR_RESTART_TRIGGERS)
+            and top_bar_mode != "single"
+            and layout_mode not in ("zen", "minimal")
+        ):
+            rc_tb, out_tb, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-taskbar-top.service"], timeout=10, env=s_env)
+            if rc_tb == 0 and out_tb.strip() == "active":
+                run_cmd(["systemctl", "--user", "restart", "awnix-taskbar-top.service"], timeout=15, env=s_env)
+                reloaded_units.append("awnix-taskbar-top.service")
 
         if hypr_changed and shutil.which("hyprctl"):
             h_env = dict(s_env)
@@ -622,6 +955,9 @@ def run_checkin(
         "timestamp": ts,
         "repo_url": cfg["repo_url"],
         "branch": cfg["branch"],
+        "ring": cfg.get("ring", ""),
+        "preserve_top_bar_single": top_bar_mode == "single",
+        "layout_mode": layout_mode,
         "prev_git_rev": prev_rev,
         "git_rev": git_rev,
         "git_detail": git_detail,

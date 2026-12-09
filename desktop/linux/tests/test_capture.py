@@ -144,15 +144,29 @@ def test_sample_rgba_hex_no_per_frame_png_decode_and_idle_add_returns_false():
     # Clamped out-of-bounds coordinates
     assert cap.sample_rgba_hex(buf, 2, 1, 99, 99) == "#AABBCC"
 
+    # Verify C-speed Cairo surface sampler (_sample_surface_hex) in BGRA and RGBA modes
+    bgra_buf = bytes([0x30, 0x20, 0x10, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF])
+    assert cap._sample_surface_hex(bgra_buf, 8, 2, 1, 0, 0, is_bgra=True) == "#102030"
+    assert cap._sample_surface_hex(bgra_buf, 8, 2, 1, 1, 0, is_bgra=True) == "#AABBCC"
+    assert cap._sample_surface_hex(bgra_buf, 8, 2, 1, 99, 99, is_bgra=True) == "#AABBCC"
+    assert cap._sample_surface_hex(buf, 8, 2, 1, 0, 0, is_bgra=False) == "#102030"
+
     src_txt = CAPTURE_BIN.read_text(encoding="utf-8")
-    # Ensure on_draw and on_drag_begin never call sample_png_pixel_hex on disk PNG
+    # Ensure on_draw and on_drag_begin never call sample_png_pixel_hex/decode_png_rgba on disk PNG
     draw_section = src_txt.split("def on_draw(", 1)[1].split("def on_drag_update(", 1)[0]
     assert "sample_png_pixel_hex" not in draw_section
-    assert "sample_rgba_hex(img_rgba" in draw_section
-    # Ensure zero truthy tuple lambdas inside GLib.idle_add
-    for line in src_txt.splitlines():
-        if "GLib.idle_add" in line:
-            assert "lambda:" not in line
+    assert "decode_png_rgba" not in draw_section
+    assert "_sample_surface_hex(surf_data," in draw_section
+    # Ensure both on_draw and on_drag_begin use _sample_surface_hex
+    drag_begin_section = src_txt.split("def on_drag_begin(", 1)[1].split("def on_drag_update(", 1)[0]
+    assert "_sample_surface_hex(surf_data," in drag_begin_section
+    # Ensure zero truthy tuple lambdas inside GLib.idle_add and idle callback returns False
+    idle_lines = [line for line in src_txt.splitlines() if "GLib.idle_add" in line]
+    assert idle_lines, "Expected GLib.idle_add usage in awnix-capture"
+    for line in idle_lines:
+        assert "lambda:" not in line
+    finish_section = src_txt.split("def _finish_vision_ui(", 1)[1].split("def _worker(", 1)[0]
+    assert "return False" in finish_section
 
 
 def test_awnix_record_help_and_unknown_flags():

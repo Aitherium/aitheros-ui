@@ -133,7 +133,9 @@
   .tile:hover { border-color: #00E5FF; }
   .tile .t { font-size: 11px; font-weight: 700; color: #F1F5F9; }
   .tile .s { font-size: 9.5px; color: #64748B; font-family: var(--font-mono, "JetBrains Mono", monospace); }
-  .tile.minimal { border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.08); }
+  .tile.active,
+  .tile.minimal { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.14); }
+  .tile.active .t,
   .tile.minimal .t { color: #4ADE80; }
   body.minimized .rail { display: none; }
   body.minimized #miniHandle { display: flex; }
@@ -151,7 +153,7 @@
   <div class="card-box">
     <div class="av-hdr">
       <span class="dot">●</span>
-      <div class="av-title">Aither <span>Prime</span></div>
+      <div class="av-title" id="aitherTitleBtn" data-cmd="app.cmdctr" style="cursor:pointer;" title="Open Aither Mission Control (Right-click: Radial)">Aither <span>Prime</span></div>
       <button class="icon-btn active" id="modeBtn" title="Push mode: reserves screen space so apps never get covered (click to float over apps)">◧</button>
       <button class="icon-btn" id="pinBtn" title="Toggle Auto-Hide (hover left edge to slide out)" data-cmd="shell.autohide-left">📌</button>
       <button class="icon-btn" id="settingsBtn" title="Settings (Click: Workspace Settings · Right-click: awsettings)" data-cmd="settings.open">⚙</button>
@@ -195,9 +197,9 @@
       <div class="t">● awsh</div>
       <div class="s" id="tAwsh">Ready</div>
     </button>
-    <button class="tile minimal" data-cmd="shell.autohide-left" title="Toggle Auto-Hide Minimal Rail">
-      <div class="t"># Minimal</div>
-      <div class="s">Auto-Hide</div>
+    <button class="tile" id="zenTileBtn" data-cmd="shell.layout-toggle" title="Toggle Zen Mode (full-bleed apps, keeps top bar — Super+Shift+A)">
+      <div class="t">✦ Zen Mode</div>
+      <div class="s" id="tZenSub">Minimal · Zen</div>
     </button>
   </div>
 </div>
@@ -206,6 +208,10 @@
   const api = window.aitherShell || {};
   document.querySelectorAll("[data-cmd]").forEach((el) => {
     el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+  document.getElementById("aitherTitleBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("radial.open");
   });
   document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -395,6 +401,14 @@
         ? "Auto-Hide ON (hover left edge to slide out — click to pin)"
         : "Pinned ON (click to auto-hide on edge hover)";
     }
+    const zenBtn = document.getElementById("zenTileBtn");
+    const zenSub = document.getElementById("tZenSub");
+    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
+    if (zenBtn) {
+      zenBtn.classList.toggle("active", isZen);
+      zenBtn.classList.toggle("minimal", isZen);
+    }
+    if (zenSub) zenSub.textContent = isZen ? "Active · Exit" : "Minimal · Zen";
   }
   modeBtn?.addEventListener("click", async () => {
     try {

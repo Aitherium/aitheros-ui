@@ -121,7 +121,7 @@ def _monitor_logical_width(mon: Optional[Dict[str, Any]], default: int = 1920) -
     raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
     w = float(raw_w or default)
     sc = _snap_scale(float(mon.get("scale") or 1.0))
-    return max(1280, min(5120, int(round(w / sc))))
+    return max(320, min(5120, int(round(w / sc))))
 
 
 def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) -> Any:
@@ -151,13 +151,22 @@ def _select_gdk_monitor(gdk_monitors: Any, target_name: Optional[str] = None) ->
 
 
 def _compute_bar_layout(bar_w: int) -> Dict[str, int]:
-    bw = max(1280, min(5120, int(bar_w)))
-    left_wing_x, left_wing_w = 8, 286
-    right_wing_w = 424
-    right_wing_x = max(left_wing_x + left_wing_w + 860, bw - right_wing_w - 8)
-    middle_x = left_wing_x + left_wing_w + 8
-    middle_w = max(844, right_wing_x - middle_x - 8)
-    pod_w = 114
+    bw = max(320, min(5120, int(bar_w)))
+    left_wing_x = 8
+    if bw >= 1600:
+        left_wing_w = 286
+        right_wing_w = 424
+        right_wing_x = bw - right_wing_w - 8
+        middle_x = left_wing_x + left_wing_w + 8
+        middle_w = max(844, right_wing_x - middle_x - 8)
+        pod_w = 114
+    else:
+        left_wing_w = min(286, max(112, int(bw * 0.18)))
+        right_wing_w = min(424, max(152, int(bw * 0.26)))
+        right_wing_x = max(left_wing_x + left_wing_w + 16, bw - right_wing_w - 8)
+        middle_x = left_wing_x + left_wing_w + 8
+        middle_w = max(120, right_wing_x - middle_x - 8)
+        pod_w = min(114, max(64, int(middle_w * 0.14)))
     slots_x0 = middle_x + pod_w + 10
     return {
         "BAR_W": bw,
@@ -419,7 +428,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F10", "icon": "\uf0ae", "color": "#4ADE80", "label": "Tasks",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks", "match": ""},
     ],
     "spirits": [
-        {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
+        {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
         {"key": "F2",  "icon": "\uf57d", "color": "#38BDF8", "label": "Atlas",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'", "match": ""},
         {"key": "F3",  "icon": "\uf121", "color": "#F59E0B", "label": "Demiurge",  "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf02d", "color": "#A78BFA", "label": "Lyra",      "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
@@ -444,24 +453,86 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
 }
 
-# Real AitherVeil taskbar action bridges (live pixel-measured on eDP-1 2560x1600@1.33 -> 1920x56).
-# Left clusters:  Ai=18..32 | Chat=72..86 | Heart=111..125 | Layers=150..164 | Rocket=190..204
-# Right clusters: node=1498..1587 | Mic=1614..1621 | Audio=1645..1655 | Bell=1677..1686 | DAVID=1711..1755 | Chat=1780..1822 | Clock=1846..1900 (pass-through!)
-TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = [
-    # Left icons
+# Real AitherVeil taskbar action bridges calibrated for both 32px unified bar and 56px/58px dual bar.
+# Unified 32px single bar: Ai=8..40 | Chat=46..76 | Heart=82..112 | Layers=118..148 | Rocket=154..184
+# Dual 56px/58px bar:      Ai=10..46 | Chat=64..96 | Heart=103..135 | Layers=142..174 | Rocket=182..214
+_TASKBAR_BRIDGES_LEFT_UNIFIED: List[Tuple[int, int, str, str, str]] = [
+    (8, 32, "Aither Command Center · Right-click: Radial Constellation", "~/.local/bin/awnix-mission-control", "~/.local/bin/awnix-radial"),
+    (46, 30, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
+    (82, 30, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"),
+    (118, 30, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "~/.local/bin/awnix-strata-files", "~/.local/bin/awnix-mission-control"),
+    (154, 30, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "~/.local/bin/awnix-media-director", "~/.local/bin/awnix-open-app http://127.0.0.1:8765/eusyra-studio"),
+]
+
+_TASKBAR_BRIDGES_LEFT_DUAL: List[Tuple[int, int, str, str, str]] = [
     (10, 36, "Aither Command Center · Right-click: Radial Constellation", "~/.local/bin/awnix-mission-control", "~/.local/bin/awnix-radial"),
     (64, 32, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
     (103, 32, "AitherOS Control Center (:9444) · Right-click: Fleet Pulse", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"),
     (142, 32, "AitherStrata Mesh Files (:9445) · Right-click: Command Center", "~/.local/bin/awnix-strata-files", "~/.local/bin/awnix-mission-control"),
     (182, 32, "Iris Media Director · Right-click: Eusyra Studio (:8765)", "~/.local/bin/awnix-media-director", "~/.local/bin/awnix-open-app http://127.0.0.1:8765/eusyra-studio"),
-    # Right tray (Clock 1840..1920 intentionally left outside input region so native AitherVeil Calendar opens!)
-    (1488, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
-    (1602, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
-    (1635, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (1667, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
-    (1703, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
-    (1772, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
 ]
+
+_TASKBAR_BRIDGES_RIGHT_OFFSETS: List[Tuple[int, int, str, str, str]] = [
+    (432, 108, "Local Node (awnix0) — Control Center · Right-click: awcopilot", "~/.local/bin/awnix-console-app", "~/.local/bin/awnix-shell-mode copilot"),
+    (318, 30, "Toggle Mic Mute · Right-click: Voice Dictate into Active Cursor", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+9 waybar", "~/.local/bin/awnix-dictate toggle"),
+    (285, 30, "Audio Mixer (pavucontrol) · Right-click: Mute Speakers", "pavucontrol", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+    (253, 30, "Obsidian Decision Center · Right-click: Command Center", "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "~/.local/bin/awnix-mission-control"),
+    (217, 62, "David User Hub (Profile · Settings · Telemetry · Command) · Right-click: Toggle Left Rail", "~/.local/bin/awnix-shell-mode user-hub", "~/.local/bin/awnix-mmo-hotbar --toggle-left"),
+    (148, 58, "awcopilot · Right-click: Workspace Chats", "~/.local/bin/awnix-shell-mode copilot", "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats?embed=1 aitherchat"),
+]
+
+
+def _detect_top_bar_height(
+    home: Optional[Path] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """Return active top-bar height (32 for unified single bar, 56/58 for dual bar)."""
+    if mons is None:
+        try:
+            mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+        except Exception:
+            mons = []
+    mon = _select_hypr_monitor(mons or [], None)
+    if mon:
+        res = mon.get("reserved") or [0, 0, 0, 0]
+        top_r = int(res[1]) if len(res) > 1 else 0
+        if top_r > 0:
+            return top_r
+    h = home or Path.home()
+    dp = h / ".config/awnix/desktop.json"
+    if dp.is_file():
+        try:
+            d = json.loads(dp.read_text(encoding="utf-8"))
+            tbm = str(d.get("top_bar_mode") or "single").strip().lower()
+            lm = str(d.get("layout_mode") or "command").strip().lower()
+            if tbm == "single" or lm in ("zen", "minimal"):
+                return 32
+            return 58
+        except Exception:
+            pass
+    return 32
+
+
+def calibrate_taskbar_bridges(
+    top_bar_h: Optional[int] = None,
+    bar_w: int = 1920,
+    *,
+    home: Optional[Path] = None,
+    mons: Optional[List[Dict[str, Any]]] = None,
+) -> List[Tuple[int, int, str, str, str]]:
+    """Calibrate taskbar action bridges for 32px unified bar vs 56px/58px dual bar and bar width."""
+    tb_h = _detect_top_bar_height(home=home, mons=mons) if top_bar_h is None else int(top_bar_h)
+    bw = max(320, min(5120, int(bar_w or 1920)))
+    left_src = _TASKBAR_BRIDGES_LEFT_UNIFIED if tb_h <= 32 else _TASKBAR_BRIDGES_LEFT_DUAL
+    bridges: List[Tuple[int, int, str, str, str]] = list(left_src)
+    max_left_end = max((x + w for x, w, *_ in bridges), default=220)
+    for r_off, rw, tip, lcmd, rcmd in _TASKBAR_BRIDGES_RIGHT_OFFSETS:
+        rx = max(max_left_end + 8, min(bw - rw - 4, bw - r_off))
+        bridges.append((rx, rw, tip, lcmd, rcmd))
+    return bridges
+
+
+TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = calibrate_taskbar_bridges(top_bar_h=None, bar_w=BAR_W)
 
 CSS = b"""
 window, .background {
@@ -808,24 +879,32 @@ def _is_tile_layout_mode() -> bool:
     return True
 
 
+def _matches_window_needle(c: Dict[str, Any], needle: str) -> bool:
+    cls = str(c.get("class") or "").strip().lower()
+    title = str(c.get("title") or "").strip().lower()
+    hay = f"{cls} {title}"
+    if needle in ("chromium-browser", "chromium", "google-chrome"):
+        return cls in ("chromium-browser", "chromium", "google-chrome")
+    if needle == "command center":
+        if cls in ("chrome-127.0.0.1__-default", "awnix-app-127-0-0-1-9446"):
+            return True
+        if any(sub in cls for sub in ("__chat", "__copilot", "__decisions", "__brain", "__calendar", "__tasks")):
+            return False
+        if "aitherchat" in title:
+            return False
+        return ("command center" in title or "mission control" in title) and ("127.0.0.1" in cls or "awnix-app" in cls or not cls.startswith("chrome-"))
+    return needle in hay
+
+
 def _focus_existing_window(match_needle: str) -> bool:
     needle = (match_needle or "").strip().lower()
     if not needle:
         return False
     is_normal_browser = needle in ("chromium-browser", "chromium", "google-chrome")
     clients = _list_hypr_clients()
-    matches: List[Dict[str, Any]] = []
-    for c in clients:
-        cls = str(c.get("class") or "").strip().lower()
-        hay = (cls + " " + str(c.get("title") or "")).lower()
-        addr = str(c.get("address") or "")
-        if not addr:
-            continue
-        if is_normal_browser:
-            if cls in ("chromium-browser", "chromium", "google-chrome"):
-                matches.append(c)
-        elif needle in hay:
-            matches.append(c)
+    matches: List[Dict[str, Any]] = [
+        c for c in clients if str(c.get("address") or "") and _matches_window_needle(c, needle)
+    ]
     if not matches:
         return False
     matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
@@ -843,12 +922,48 @@ def _focus_existing_window(match_needle: str) -> bool:
         if _is_tile_layout_mode() and c.get("floating"):
             cmds.append(f"dispatch settiled address:{addr}")
     else:
-        if ws_id != active_ws:
+        if ws_id != active_ws or ws_name.startswith("special:"):
             cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
         sz = c.get("size") or [999, 999]
+        at = c.get("at") or [0, 0]
         if _is_tile_layout_mode() and c.get("floating") and (int(sz[0]) < 680 or int(sz[1]) < 460):
             cmds.append(f"dispatch settiled address:{addr}")
+        else:
+            try:
+                mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+            except Exception:
+                mons = []
+            mon = _select_hypr_monitor(mons if isinstance(mons, list) else [], None)
+            if mon and isinstance(sz, list) and len(sz) >= 2 and isinstance(at, list) and len(at) >= 2:
+                sc = _snap_scale(float(mon.get("scale") or 1.0))
+                tr = int(mon.get("transform") or 0)
+                rw = mon.get("height") if (tr % 2 == 1) else mon.get("width")
+                rh = mon.get("width") if (tr % 2 == 1) else mon.get("height")
+                mw = max(320, int(round(float(rw or 1920) / sc)))
+                mh = max(240, int(round(float(rh or 1080) / sc)))
+                mx, my = int(mon.get("x") or 0), int(mon.get("y") or 0)
+                res = mon.get("reserved") or [0, 32, 0, 0]
+                left_r = max(0, int(res[0]) if len(res) > 0 else 0)
+                top_h = max(32, int(res[1]) if len(res) > 1 else 32)
+                right_r = max(0, int(res[2]) if len(res) > 2 else 0)
+                bot_r = max(0, int(res[3]) if len(res) > 3 else 0)
+                cw, ch = int(sz[0]), int(sz[1])
+                cx, cy = int(at[0]), int(at[1])
+                if cw > 0 and ch > 0:
+                    wx = mx + left_r
+                    wy = my + top_h
+                    ww = max(1, mw - left_r - right_r)
+                    wh = max(1, mh - top_h - bot_r)
+                    nw = min(cw, ww)
+                    nh = min(ch, wh)
+                    nx = max(wx, min(cx, wx + ww - nw))
+                    ny = max(wy, min(cy, wy + wh - nh))
+                    if nw != cw or nh != ch:
+                        cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+                    if nx != cx or ny != cy or nw != cw or nh != ch:
+                        cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
     cmds.append(f"dispatch focuswindow address:{addr}")
+    cmds.append(f"dispatch alterzorder top,address:{addr}")
     _hyprctl("--batch", ";".join(cmds))
     return True
 
@@ -2405,8 +2520,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     (RIGHT_WING_X, 0, RIGHT_WING_W, BAR_H),
                 ])
             else:
-                rail_h = max(620, min(mh - 96, 760))
-                rail_y = max(48, (mh - rail_h) // 2)
+                top_h = _detect_top_bar_height()
+                rail_h = min(max(360, mh - top_h - 16), max(420, min(mh - top_h - 40, 760)))
+                rail_y = max(top_h + 4, (mh - rail_h) // 2)
                 mmo_frame.set_orientation(Gtk.Orientation.VERTICAL)
                 slots_box.set_orientation(Gtk.Orientation.VERTICAL)
                 left_wing.set_visible(False)

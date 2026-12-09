@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
 <title>AitherOS awcopilot</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -35,7 +36,23 @@
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 7px;
     padding: 5px 4px; color: #8A94B0; font-weight: 600; font-size: 11px;
   }
-  .tab.active { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.60); color: #00E5FF; }
+  .tab.active { background: color-mix(in srgb, var(--accent-primary, #00E5FF) 14%, transparent); border-color: var(--accent-primary, #00E5FF); color: var(--accent-primary, #00E5FF); }
+  .pill-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+  .mdm-pill {
+    background: #0C0E13; border: 1px solid #1E2433; border-radius: 6px;
+    padding: 4px 7px; color: #94A3B8; font: 600 10.5px/1.1 "JetBrains Mono", monospace;
+  }
+  .mdm-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; }
+  .mdm-pill.active { background: rgba(0,229,255,0.14); border-color: var(--accent-primary, #00E5FF); color: var(--accent-primary, #00E5FF); }
+  .mdm-pill:disabled { opacity: 0.45; cursor: not-allowed; }
+  .urg-tag {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font: 700 9.5px/1.2 "JetBrains Mono", monospace;
+    background: rgba(251,113,133,0.16); border: 1px solid rgba(251,113,133,0.5); color: #FB7185; margin-right: 4px;
+  }
+  .quorum-tag {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font: 600 9.5px/1.2 "JetBrains Mono", monospace;
+    background: #141A29; border: 1px solid #25304A; color: #94A3B8;
+  }
   .pane { flex: 1; display: none; flex-direction: column; gap: 7px; min-height: 0; overflow-y: auto; }
   .pane.on { display: flex; }
   .pane::-webkit-scrollbar, .thread::-webkit-scrollbar { width: 5px; }
@@ -110,26 +127,46 @@
   <div class="pane on" id="pane-connect">
     <div class="row">
       <button class="action-btn" data-cmd="input.dictate">🎙 Dictate</button>
+      <button class="action-btn" data-cmd="input.dictate-loop">∞ Loop Talk</button>
       <button class="action-btn" data-cmd="app.expeditions">✦ Expeditions</button>
       <button class="action-btn" data-cmd="spirit.atlas">◈ Atlas PM</button>
     </div>
     <div class="thread" id="thread">
-      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or open Living OS.</div>
+      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
     </div>
-    <label class="chk"><input type="checkbox" id="speakChk" /> Speak replies (Chatterbox-Turbo)</label>
+    <div class="row" style="align-items:center;justify-content:space-between;">
+      <label class="chk"><input type="checkbox" id="speakChk" /> Speak replies</label>
+      <label class="chk"><input type="checkbox" id="autoRelistenChk" /> Auto-relisten</label>
+      <span class="muted" id="voiceStatusLbl">idle</span>
+    </div>
     <div class="composer">
       <input type="text" id="chatInput" placeholder="Ask Aither…" />
       <button class="primary" id="askBtn">Ask</button>
+    </div>
+    <div class="card">
+      <div class="sec" style="margin-top:0;">LINK DEVICE / PAIR CODE &amp; PC LINK</div>
+      <div class="row">
+        <input type="text" id="pairCodeInput" placeholder="ABCD-2345 or aither://link?code=..." />
+        <button class="primary" id="pairCodeBtn">Link</button>
+        <button class="action-btn" style="flex:0 0 auto;" id="pcLinkBtn" data-cmd="app.mesh">PC Link</button>
+      </div>
+      <div class="muted" id="pairStatus">Enter device code or scan QR on your phone.</div>
     </div>
   </div>
 
   <!-- TAB 2: SPIRITS -->
   <div class="pane" id="pane-spirits"></div>
 
-  <!-- TAB 3: REAL SYSTEM + FLEET PULSE -->
+  <!-- TAB 3: REAL SYSTEM + FLEET PULSE + ANDROID MDM PARITY -->
   <div class="pane" id="pane-system">
     <div class="card mono" id="hwCard">Reading GPU & host telemetry…</div>
     <div class="card mono" id="fleetCard">Querying pulse.aitherium.com…</div>
+    <div class="sec">FLEET · AITHERMESH TARGET</div>
+    <div class="card" id="meshTargetCard">Loading mesh target…</div>
+    <div class="sec">LOCAL AI · WORKER &amp; KVHOLDER LENDING</div>
+    <div class="card" id="workerCard">Loading lending policy…</div>
+    <div class="sec">SYSTEM · HEARTH CONSENT &amp; WEAR PALETTE</div>
+    <div class="card" id="hearthCard">Loading Hearth consent…</div>
     <div class="sec">TOP PROCESSES</div>
     <div class="card mono" id="procCard">Loading…</div>
   </div>
@@ -150,6 +187,32 @@
 <script>
 (() => {
   const api = window.aitherShell || {};
+  const WEAR_PALETTES = [
+    { id: "aither", name: "Aither", bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
+    { id: "hearth", name: "Hearth", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
+    { id: "violet", name: "Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
+    { id: "gargbot", name: "GargBot", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
+  ];
+  const MESH_TARGET_CHOICES = [
+    ["auto", "Auto"],
+    ["dgx-spark", "DGX Spark"],
+    ["pc", "PC 5090"],
+    ["awnix0", "awnix0"],
+    ["optiplex", "OptiPlex"],
+    ["phone", "This Device"],
+  ];
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v && k !== "name" && k !== "id" && k !== "preset") {
+        r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+      }
+    }
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+
   const SPIRITS = [
     ["Aither", "Prime Orchestrator", "#00E5FF", "app.cmdctr"],
     ["Atlas", "PM · Expeditions & Ops", "#F59E0B", "spirit.atlas"],
@@ -198,6 +261,8 @@
   const thread = document.getElementById("thread");
   const input = document.getElementById("chatInput");
   const speakChk = document.getElementById("speakChk");
+  const autoRelistenChk = document.getElementById("autoRelistenChk");
+  const voiceStatusLbl = document.getElementById("voiceStatusLbl");
   function appendMsg(cls, txt) {
     const d = document.createElement("div");
     d.className = `msg ${cls}`;
@@ -210,11 +275,49 @@
     if (!q) return;
     input.value = "";
     appendMsg("me", q);
+    if (voiceStatusLbl) voiceStatusLbl.textContent = speakChk.checked ? "speaking…" : "thinking…";
     const ans = await api.ask?.(q, speakChk.checked).catch((e) => `(error: ${e})`);
     appendMsg("ai", ans || "(no reply)");
+    if (autoRelistenChk?.checked && !autoRelistenChk.disabled) {
+      if (speakChk.checked) {
+        api.run?.("input.dictate-loop");
+        if (voiceStatusLbl) voiceStatusLbl.textContent = "listening…";
+      } else if (voiceStatusLbl) {
+        voiceStatusLbl.textContent = "auto-relisten";
+      }
+    } else if (voiceStatusLbl) {
+      voiceStatusLbl.textContent = "idle";
+    }
   }
   document.getElementById("askBtn").addEventListener("click", sendChat);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
+  autoRelistenChk?.addEventListener("change", async () => {
+    const res = await api.mcExec?.(`hearth.consent continuous_voice=${Boolean(autoRelistenChk.checked)}`);
+    if (res && !res.ok && autoRelistenChk) {
+      autoRelistenChk.checked = false;
+      if (voiceStatusLbl) voiceStatusLbl.textContent = res.output || "restricted";
+    } else if (voiceStatusLbl) {
+      voiceStatusLbl.textContent = autoRelistenChk.checked ? "auto-relisten" : "idle";
+    }
+  });
+
+  // Device Pair / Link
+  const pairCodeInput = document.getElementById("pairCodeInput");
+  const pairCodeBtn = document.getElementById("pairCodeBtn");
+  const pairStatus = document.getElementById("pairStatus");
+  async function submitPair() {
+    const raw = String(pairCodeInput?.value || "").trim();
+    if (!raw) {
+      if (pairStatus) pairStatus.textContent = "Enter an 8-character device code like ABCD-2345.";
+      return;
+    }
+    if (pairStatus) pairStatus.textContent = "Linking…";
+    const res = await api.mcExec?.(`pair.code ${raw}`).catch((e) => ({ ok: false, output: String(e) }));
+    if (pairStatus) pairStatus.textContent = res?.output || res?.error || "Done";
+    if (res?.ok && pairCodeInput) pairCodeInput.value = "";
+  }
+  pairCodeBtn?.addEventListener("click", () => void submitPair());
+  pairCodeInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") void submitPair(); });
 
   // Notes
   const notesBox = document.getElementById("notesBox");
@@ -259,8 +362,105 @@
       } else {
         for (const item of inb.slice(0, 10)) {
           const c = document.createElement("div"); c.className = "card";
-          c.innerHTML = `<div>${String(item.summary || item.id).replace(/</g, "&lt;")}</div><div class="muted">${item.id || ""} · ${item.status || "waiting"}</div>`;
+          const safeTitle = String(item.summary || item.title || item.id).replace(/</g, "&lt;");
+          const urg = item.urgent ? `<span class="urg-tag">URGENT</span>` : "";
+          const quorum = `<span class="quorum-tag">${Number(item.have ?? 0)} of ${Number(item.need ?? 1)}</span>`;
+          const opts = Array.isArray(item.options) && item.options.length ? item.options.slice(0, 2) : [
+            { key: "approve", label: "Approve", recommended: true },
+            { key: "deny", label: "Deny", recommended: false },
+          ];
+          c.innerHTML = `<div>${urg}${safeTitle}</div><div class="muted">${quorum} ${item.id || ""} · ${item.state || item.status || "waiting"}</div>`;
+          const row = document.createElement("div");
+          row.className = "row";
+          const errLbl = document.createElement("div");
+          errLbl.className = "muted";
+          for (const opt of opts) {
+            const btn = document.createElement("button");
+            btn.className = opt.recommended ? "primary" : "action-btn";
+            btn.textContent = String(opt.label || opt.key);
+            btn.addEventListener("click", async () => {
+              btn.disabled = true;
+              const r = await api.answerCard?.(item.id, opt.key).catch((e) => ({ ok: false, error: String(e) }));
+              if (r && r.ok) {
+                errLbl.textContent = "Sent.";
+                setTimeout(refresh, 350);
+              } else {
+                btn.disabled = false;
+                errLbl.textContent = (r && r.error) || "Not answered — open full inbox.";
+              }
+            });
+            row.appendChild(btn);
+          }
+          c.appendChild(row);
+          c.appendChild(errLbl);
           list.appendChild(c);
+        }
+      }
+
+      const snap = await api.mcSnapshot?.().catch(() => null);
+      if (snap) {
+        const restricted = Boolean(snap.childRestricted || snap.devicePolicy?.child_restricted);
+        const disAttr = restricted ? " disabled" : "";
+        const mt = snap.meshTarget || { target: "auto", posture: "fleet-multi" };
+        const wl = snap.workerLending || { worker_on: false, kv_lending: false, only_charging: true, only_wifi: true, parallel: 1 };
+        const hc = snap.hearthConsent || { calendar_read_only: false, mail_read_only: false, continuous_voice: false, wear_style: "aither" };
+
+        if (autoRelistenChk) {
+          autoRelistenChk.checked = Boolean(hc.continuous_voice);
+          autoRelistenChk.disabled = restricted;
+        }
+        if (pairCodeInput) pairCodeInput.disabled = restricted;
+        if (pairCodeBtn) pairCodeBtn.disabled = restricted;
+        if (restricted && pairStatus) pairStatus.textContent = "Device linking disabled on child/lite device.";
+
+        const mtCard = document.getElementById("meshTargetCard");
+        if (mtCard) {
+          mtCard.innerHTML = `<div class="pill-grid">${MESH_TARGET_CHOICES.map(([id, lbl]) =>
+            `<button type="button" class="mdm-pill${mt.target === id ? " active" : ""}" data-rmt="${id}"${disAttr}>${lbl}</button>`
+          ).join("")}</div><div class="muted">Posture: ${mt.posture}${restricted ? " · Child guard active" : ""}</div>`;
+          mtCard.querySelectorAll("[data-rmt]").forEach((b) => b.addEventListener("click", async () => {
+            await api.mcExec?.(`mesh.target ${b.dataset.rmt}`);
+            refresh();
+          }));
+        }
+
+        const wCard = document.getElementById("workerCard");
+        if (wCard) {
+          wCard.innerHTML = `<div class="pill-grid">
+            <button type="button" class="mdm-pill${wl.worker_on ? " active" : ""}" data-rwl="worker_on:${!wl.worker_on}"${disAttr}>Worker: ${wl.worker_on ? "ON" : "OFF"}</button>
+            <button type="button" class="mdm-pill${wl.kv_lending ? " active" : ""}" data-rwl="kv_lending:${!wl.kv_lending}"${disAttr}>KVHolder: ${wl.kv_lending ? "ON" : "OFF"}</button>
+            <button type="button" class="mdm-pill${wl.only_charging ? " active" : ""}" data-rwl="only_charging:${!wl.only_charging}"${disAttr}>Charging: ${wl.only_charging ? "ON" : "OFF"}</button>
+            <button type="button" class="mdm-pill${wl.only_wifi ? " active" : ""}" data-rwl="only_wifi:${!wl.only_wifi}"${disAttr}>Wi-Fi: ${wl.only_wifi ? "ON" : "OFF"}</button>
+            ${[1, 2, 3, 4].map((n) => `<button type="button" class="mdm-pill${Number(wl.parallel) === n ? " active" : ""}" data-rwl="parallel:${n}"${disAttr}>${n}x</button>`).join("")}
+          </div>`;
+          wCard.querySelectorAll("[data-rwl]").forEach((b) => b.addEventListener("click", async () => {
+            const [k, v] = b.dataset.rwl.split(":");
+            await api.mcExec?.(`worker.set ${k}=${v}`);
+            refresh();
+          }));
+        }
+
+        const hCard = document.getElementById("hearthCard");
+        if (hCard) {
+          hCard.innerHTML = `<div class="pill-grid">
+            <button type="button" class="mdm-pill${hc.calendar_read_only ? " active" : ""}" data-rhc="calendar_read_only:${!hc.calendar_read_only}"${disAttr}>Calendar RO: ${hc.calendar_read_only ? "ON" : "OFF"}</button>
+            <button type="button" class="mdm-pill${hc.mail_read_only ? " active" : ""}" data-rhc="mail_read_only:${!hc.mail_read_only}"${disAttr}>Mail RO: ${hc.mail_read_only ? "ON" : "OFF"}</button>
+            ${WEAR_PALETTES.map((wp) => `<button type="button" class="mdm-pill${hc.wear_style === wp.id ? " active" : ""}" data-rpal="${wp.id}">${wp.name}</button>`).join("")}
+          </div><div class="muted">Child/Lite Guard: ${restricted ? "ACTIVE" : "OFF"} · Profile: ${snap.devicePolicy?.profile_kind || "owner"}</div>`;
+          hCard.querySelectorAll("[data-rhc]").forEach((b) => b.addEventListener("click", async () => {
+            const [k, v] = b.dataset.rhc.split(":");
+            await api.mcExec?.(`hearth.consent ${k}=${v}`);
+            refresh();
+          }));
+          hCard.querySelectorAll("[data-rpal]").forEach((b) => b.addEventListener("click", async () => {
+            const wp = WEAR_PALETTES.find((x) => x.id === b.dataset.rpal);
+            await api.mcExec?.(`hearth.consent wear_style=${b.dataset.rpal}`);
+            if (wp) {
+              applyPalette(wp);
+              try { await api.setTheme?.(wp); } catch {}
+            }
+            refresh();
+          }));
         }
       }
     } catch {}
