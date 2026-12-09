@@ -1066,6 +1066,10 @@ window, .background {
     font-family: "Inter", "Symbols Nerd Font Mono", "Noto Sans", sans-serif;
     font-size: 12px;
 }
+window.popup-transparent, window.popup-transparent.background, window.popup-transparent > box {
+    background-color: transparent;
+    background: transparent;
+}
 .rail-left {
     background-color: #07080B;
     border-right: 1px solid #1E2433;
@@ -2047,7 +2051,7 @@ def _init_gtk():
     css = Gtk.CssProvider()
     css.load_from_data(SHELL_CSS + render_brand_css_override(load_brand_profile()))
     Gtk.StyleContext.add_provider_for_display(
-        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
     )
     return Gtk, Gdk, GdkPixbuf, Gio, GLib, ls
 
@@ -2614,14 +2618,22 @@ def _run_left_rail() -> int:
                 t_lbl.set_lines(2)
                 t_lbl.set_width_chars(1)
                 t_lbl.set_max_width_chars(22)
-                t_clean = truncate_word_boundary(str(item.get("title") or "Expedition"), 64)
+                t_raw = str(item.get("title") or item.get("id") or "Expedition")
+                t_norm = re.sub(r"\s+", " ", t_raw).strip()
+                t_norm = re.sub(r"^(?:atlas:)?task_[a-z0-9_-]+(?::run_[a-z0-9_-]+)?\s*[-:—|]*\s*", "", t_norm, flags=re.I)
+                t_norm = re.sub(r"^\[awrise:[^\]]+\]\s*", "", t_norm, flags=re.I)
+                t_norm = re.sub(r"^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*", "", t_norm, flags=re.I)
+                t_norm = re.sub(r"^\s*[-:—|]+\s*", "", t_norm).strip() or t_raw
+                t_clean = truncate_word_boundary(t_norm, 64)
+                eb.set_tooltip_text(f"{t_norm} ({item.get('id') or ''})" if item.get("id") else t_norm)
                 t_lbl.set_markup(f"<span foreground='#22C55E'>●</span> <b>{GLib.markup_escape_text(t_clean)}</b>")
                 s_lbl = Gtk.Label()
                 s_lbl.set_xalign(0.0)
                 s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
                 s_lbl.set_width_chars(1)
                 s_lbl.set_max_width_chars(24)
-                s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(str(item.get('id') or ''))}</span>")
+                short_id = str(item.get("id") or "")[:12]
+                s_lbl.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(str(item.get('status') or 'active'))} · {GLib.markup_escape_text(short_id)}</span>")
                 eb_box.append(t_lbl)
                 eb_box.append(s_lbl)
                 eb.set_child(eb_box)
@@ -4327,6 +4339,9 @@ def _run_user_hub_popup() -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aither User Hub")
         win.set_decorated(False)
+        win.add_css_class("popup-transparent")
+        mon_name_uh, _mx_uh, _my_uh, _mw_uh, _mh_uh = _get_monitor_rect()
+        top_r_uh = max(32, _get_top_reserved(mon_name_uh))
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-user-hub")
@@ -4335,8 +4350,9 @@ def _run_user_hub_popup() -> int:
             ls.set_anchor(win, ls.Edge.BOTTOM, True)
             ls.set_anchor(win, ls.Edge.LEFT, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, top_r_uh)
             ls.set_exclusive_zone(win, -1)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         import pwd
         user_email = _signed_in_email()
@@ -4646,6 +4662,9 @@ def _run_topbar_pulldown(kind: str) -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title(f"Aither {kind.capitalize()}")
         win.set_decorated(False)
+        win.add_css_class("popup-transparent")
+        mon_name_pd, _mx_pd, _my_pd, _mw_pd, _mh_pd = _get_monitor_rect()
+        top_r_pd = max(32, _get_top_reserved(mon_name_pd))
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, f"awnix-pd-{kind}")
@@ -4654,8 +4673,9 @@ def _run_topbar_pulldown(kind: str) -> int:
             ls.set_anchor(win, ls.Edge.BOTTOM, True)
             ls.set_anchor(win, ls.Edge.LEFT, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, top_r_pd)
             ls.set_exclusive_zone(win, -1)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("user-card")
@@ -5080,7 +5100,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         card_scroll.set_size_request(pop_w, -1)
         card_scroll.set_halign(Gtk.Align.END)
         card_scroll.set_valign(Gtk.Align.START)
-        card_scroll.set_margin_top(top_r + 2)
+        card_scroll.set_margin_top(4)
         card_scroll.set_margin_end(min(margin_right_map.get(kind, 20), max(8, mw - pop_w - 8)))
         card_scroll.set_child(card)
 
@@ -5131,6 +5151,9 @@ def _run_workspace_menu_popup() -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aitherium Workspace Switcher")
         win.set_decorated(False)
+        win.add_css_class("popup-transparent")
+        mon_name_ws, _mx_ws, _my_ws, _mw_ws, _mh_ws = _get_monitor_rect()
+        top_r_ws = max(32, _get_top_reserved(mon_name_ws))
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-workspace-menu")
@@ -5139,8 +5162,9 @@ def _run_workspace_menu_popup() -> int:
             ls.set_anchor(win, ls.Edge.BOTTOM, True)
             ls.set_anchor(win, ls.Edge.LEFT, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, top_r_ws)
             ls.set_exclusive_zone(win, -1)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         active_ws = load_workspace_record()
         ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Aitherium")
@@ -5268,7 +5292,7 @@ def _run_workspace_menu_popup() -> int:
         card_scroll.set_size_request(pop_w, -1)
         card_scroll.set_halign(Gtk.Align.START)
         card_scroll.set_valign(Gtk.Align.START)
-        card_scroll.set_margin_top(top_r + 2)
+        card_scroll.set_margin_top(4)
         card_scroll.set_margin_start(drop_start)
         card_scroll.set_child(card)
 

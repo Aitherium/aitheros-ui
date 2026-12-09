@@ -1664,6 +1664,11 @@ def _focused_gdk_monitor(display: Any) -> Any:
 
 def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     _ensure_wayland_hypr_env()
+    import ctypes
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -1719,12 +1724,14 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
             for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
                 LayerShell.set_anchor(win, edge, True)
+            LayerShell.set_margin(win, LayerShell.Edge.TOP, 32)
+            LayerShell.set_exclusive_zone(win, -1)
 
         _hx = brand_accent.lstrip("#")
         _br, _bg, _bb = (int(_hx[0:2], 16), int(_hx[2:4], 16), int(_hx[4:6], 16)) if len(_hx) == 6 else (0, 229, 255)
         css = Gtk.CssProvider()
         css.load_from_data(f"""
-        window {{ background: transparent; }}
+        window, window.background {{ background: transparent; background-color: transparent; }}
         .cc-card {{
             background: #0D1117;
             border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.22);
@@ -1779,7 +1786,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             padding: 4px 8px;
         }}
         """.encode("utf-8"))
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
 
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         backdrop.set_hexpand(True)
@@ -1789,7 +1796,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         card.add_css_class("cc-card")
         card.set_halign(Gtk.Align.END)
         card.set_valign(Gtk.Align.START)
-        card.set_margin_top(34)
+        card.set_margin_top(6)
         card.set_margin_end(14)
         card.set_size_request(420, -1)
 
