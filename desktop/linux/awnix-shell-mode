@@ -312,53 +312,57 @@ def active_spirits(brand: Optional[Dict[str, Any]] = None) -> List[Tuple[str, st
     return list(SPIRITS)
 
 
+def _agent_talk_cmd(slug: str) -> str:
+    return f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/solo?app=agents&tab=talk&agent={slug}&embed=1'"
+
+
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
         ("aeon", "Aeon", "Live Voice Room", "#22D3EE", _lbin("awnix-mission-control")),
-        ("athena", "Athena", "Security & Sentry", "#A78BFA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=athena&embed=1"),
-        ("prometheus", "Prometheus", "Infrastructure & Forge", "#FB923C", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=prometheus&embed=1"),
-        ("themis", "Themis", "Governance & Decisions", "#E2E8F0", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=themis&embed=1"),
-        ("plutus", "Plutus", "Finance & Sovereign Stats", "#34D399", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=plutus&embed=1"),
-        ("reasoner", "Reasoner", "Deep Multi-Step Research", "#60A5FA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=reasoner&embed=1"),
-        ("automation", "Automation", "Workflows & Wakes", "#FBBF24", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=automation&embed=1"),
-        ("mrrobot", "MrRobot", "Ops & Task Manager", "#94A3B8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=mrrobot&embed=1"),
+        ("athena", "Athena", "Security & Sentry", "#A78BFA", _agent_talk_cmd("athena")),
+        ("prometheus", "Prometheus", "Infrastructure & Forge", "#FB923C", _agent_talk_cmd("prometheus")),
+        ("themis", "Themis", "Governance & Decisions", "#E2E8F0", _agent_talk_cmd("themis")),
+        ("plutus", "Plutus", "Finance & Sovereign Stats", "#34D399", _agent_talk_cmd("plutus")),
+        ("reasoner", "Reasoner", "Deep Multi-Step Research", "#60A5FA", _agent_talk_cmd("reasoner")),
+        ("automation", "Automation", "Workflows & Wakes", "#FBBF24", _agent_talk_cmd("automation")),
+        ("mrrobot", "MrRobot", "Ops & Task Manager", "#94A3B8", _agent_talk_cmd("mrrobot")),
     ]),
     ("ELEMENTALS", False, [
-        ("ignis", "Ignis", "Fire · Security Audit", "#F97316", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=ignis&embed=1"),
-        ("aeros", "Aeros", "Air · Network & Latency", "#38BDF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=aeros&embed=1"),
-        ("terra", "Terra", "Earth · Fleet & Infra", "#10B981", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=terra&embed=1"),
-        ("hydra", "Hydra", "Water · Code Flow & IDE", "#3B82F6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=hydra&embed=1"),
+        ("ignis", "Ignis", "Fire · Security Audit", "#F97316", _agent_talk_cmd("ignis")),
+        ("aeros", "Aeros", "Air · Network & Latency", "#38BDF8", _agent_talk_cmd("aeros")),
+        ("terra", "Terra", "Earth · Fleet & Infra", "#10B981", _agent_talk_cmd("terra")),
+        ("hydra", "Hydra", "Water · Code Flow & IDE", "#3B82F6", _agent_talk_cmd("hydra")),
     ]),
     ("ROUND TABLE KNIGHTS", False, [
-        ("guinevere", "Guinevere", "Council Coordinator", "#C084FC", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=guinevere&embed=1"),
-        ("morgana", "Morgana", "Secrets & Lockbox", "#8B5CF6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=morgana&embed=1"),
-        ("galatea", "Galatea", "Primary Shield", "#F59E0B", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=galatea&embed=1"),
-        ("isolde", "Isolde", "Dependency Guardian", "#FB7185", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=isolde&embed=1"),
-        ("viviane", "Viviane", "Memory & Archives", "#06B6D4", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=viviane&embed=1"),
-        ("nimue", "Nimue", "Chaos Tester", "#E879F9", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=nimue&embed=1"),
-        ("britomart", "Britomart", "Safety Guardian", "#34D399", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=britomart&embed=1"),
-        ("ragnelle", "Ragnelle", "Failure Analyst", "#FBBF24", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=ragnelle&embed=1"),
-        ("lunette", "Lunette", "Perf Strategist", "#818CF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=lunette&embed=1"),
-        ("igraine", "Igraine", "Evolution Tracker", "#F472B6", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=igraine&embed=1"),
-        ("elaine", "Elaine", "Primary Healer", "#F9A8D4", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=elaine&embed=1"),
-        ("enid", "Enid", "Uptime Sentinel", "#2DD4BF", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=enid&embed=1"),
+        ("guinevere", "Guinevere", "Council Coordinator", "#C084FC", _agent_talk_cmd("guinevere")),
+        ("morgana", "Morgana", "Secrets & Lockbox", "#8B5CF6", _agent_talk_cmd("morgana")),
+        ("galatea", "Galatea", "Primary Shield", "#F59E0B", _agent_talk_cmd("galatea")),
+        ("isolde", "Isolde", "Dependency Guardian", "#FB7185", _agent_talk_cmd("isolde")),
+        ("viviane", "Viviane", "Memory & Archives", "#06B6D4", _agent_talk_cmd("viviane")),
+        ("nimue", "Nimue", "Chaos Tester", "#E879F9", _agent_talk_cmd("nimue")),
+        ("britomart", "Britomart", "Safety Guardian", "#34D399", _agent_talk_cmd("britomart")),
+        ("ragnelle", "Ragnelle", "Failure Analyst", "#FBBF24", _agent_talk_cmd("ragnelle")),
+        ("lunette", "Lunette", "Perf Strategist", "#818CF8", _agent_talk_cmd("lunette")),
+        ("igraine", "Igraine", "Evolution Tracker", "#F472B6", _agent_talk_cmd("igraine")),
+        ("elaine", "Elaine", "Primary Healer", "#F9A8D4", _agent_talk_cmd("elaine")),
+        ("enid", "Enid", "Uptime Sentinel", "#2DD4BF", _agent_talk_cmd("enid")),
     ]),
     ("CHAOS & 7 SINS", False, [
-        ("chaos", "Chaos", "Warden of the Seven", "#A855F7", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=chaos&embed=1"),
-        ("wrath", "Wrath", "Righteous Defender", "#EF4444", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=wrath&embed=1"),
-        ("love", "Love", "Warmth & Community", "#EC4899", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=love&embed=1"),
-        ("pride", "Pride", "Quality Perfectionist", "#9333EA", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=pride&embed=1"),
-        ("greed", "Greed", "Storage & Resources", "#D97706", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=greed&embed=1"),
-        ("envy", "Envy", "Benchmarks & ARC", "#F43F5E", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=envy&embed=1"),
-        ("gluttony", "Gluttony", "Corpus & BeadSpace", "#EA580C", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=gluttony&embed=1"),
-        ("sloth", "Sloth", "Efficiency Auditor", "#64748B", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=sloth&embed=1"),
+        ("chaos", "Chaos", "Warden of the Seven", "#A855F7", _agent_talk_cmd("chaos")),
+        ("wrath", "Wrath", "Righteous Defender", "#EF4444", _agent_talk_cmd("wrath")),
+        ("love", "Love", "Warmth & Community", "#EC4899", _agent_talk_cmd("love")),
+        ("pride", "Pride", "Quality Perfectionist", "#9333EA", _agent_talk_cmd("pride")),
+        ("greed", "Greed", "Storage & Resources", "#D97706", _agent_talk_cmd("greed")),
+        ("envy", "Envy", "Benchmarks & ARC", "#F43F5E", _agent_talk_cmd("envy")),
+        ("gluttony", "Gluttony", "Corpus & BeadSpace", "#EA580C", _agent_talk_cmd("gluttony")),
+        ("sloth", "Sloth", "Efficiency Auditor", "#64748B", _agent_talk_cmd("sloth")),
     ]),
     ("CIVIC COUNCIL", False, [
-        ("civic_clerk", "Civic Clerk", "Records & Filings", "#94A3B8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_clerk&embed=1"),
-        ("civic_herald", "Civic Herald", "Public Notices", "#38BDF8", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_herald&embed=1"),
-        ("civic_registrar", "Civic Registrar", "Identity & Registry", "#4ADE80", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_registrar&embed=1"),
-        ("civic_scout", "Civic Scout", "Recon & Discovery", "#FACC15", "chromium-browser --app=https://app.aitherium.com/solo?app=agents&tab=talk&agent=civic_scout&embed=1"),
+        ("civic_clerk", "Civic Clerk", "Records & Filings", "#94A3B8", _agent_talk_cmd("civic_clerk")),
+        ("civic_herald", "Civic Herald", "Public Notices", "#38BDF8", _agent_talk_cmd("civic_herald")),
+        ("civic_registrar", "Civic Registrar", "Identity & Registry", "#4ADE80", _agent_talk_cmd("civic_registrar")),
+        ("civic_scout", "Civic Scout", "Recon & Discovery", "#FACC15", _agent_talk_cmd("civic_scout")),
     ]),
 ]
 
@@ -540,10 +544,20 @@ def _signed_in_email() -> str:
         p = Path.home() / ".aither/auth.json"
         if p.is_file():
             d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            prof = (d.get("profiles") or {}).get(d.get("active_profile") or "", {})
-            em = prof.get("email") or (prof.get("user") or {}).get("email") or ""
-            if em:
-                return str(em)
+            profs = d.get("profiles") or {}
+            if isinstance(profs, dict):
+                order = [d.get("active_profile"), "api.aitherium.com", "idp.aitherium.com", "portal", "cloud", *profs.keys()]
+                seen = set()
+                for pname in order:
+                    if not isinstance(pname, str) or not pname or pname == "local" or pname in seen:
+                        continue
+                    seen.add(pname)
+                    prof = profs.get(pname) or {}
+                    if not isinstance(prof, dict):
+                        continue
+                    em = prof.get("email") or (prof.get("user") or {}).get("email") or ""
+                    if em:
+                        return str(em)
     except Exception:
         pass
     return os.environ.get("USER") or "user"
@@ -2140,13 +2154,13 @@ def _run_left_rail() -> int:
         btn_decide.set_size_request(0, -1)
         btn_decide.add_css_class("user-action-btn")
         btn_decide.set_tooltip_text("Open Obsidian Decision Center")
-        btn_decide.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9446/decisions"))
+        btn_decide.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"))
         btn_mail = Gtk.Button(label="✉ Mail")
         btn_mail.set_hexpand(True)
         btn_mail.set_size_request(0, -1)
         btn_mail.add_css_class("user-action-btn")
         btn_mail.set_tooltip_text("Open AitherMail")
-        btn_mail.connect("clicked", lambda *_: _launch("chromium-browser --app=https://app.aitherium.com/mail?embed=1"))
+        btn_mail.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/mail?embed=1'"))
         today_actions.append(btn_fairy_read)
         today_actions.append(btn_decide)
         today_actions.append(btn_mail)
@@ -2226,10 +2240,26 @@ def _run_left_rail() -> int:
                 if ap.is_file():
                     ad = json.loads(ap.read_text(encoding="utf-8", errors="replace"))
                     profs = ad.get("profiles") or {}
-                    for pname in ("api.aitherium.com", str(ad.get("active_profile") or ""), "local"):
-                        pv = profs.get(pname) or {}
-                        if isinstance(pv, dict) and pv.get("access_token"):
-                            return str(pv["access_token"]).strip()
+                    if isinstance(profs, dict):
+                        order = [
+                            str(ad.get("active_profile") or ""),
+                            "api.aitherium.com",
+                            "idp.aitherium.com",
+                            "portal",
+                            "cloud",
+                            *profs.keys(),
+                        ]
+                        seen = set()
+                        for pname in order:
+                            if not pname or pname == "local" or pname in seen:
+                                continue
+                            seen.add(pname)
+                            pv = profs.get(pname) or {}
+                            if isinstance(pv, dict) and pv.get("access_token"):
+                                ep = str(pv.get("endpoint") or "").lower()
+                                if ep and "aitherium.com" not in ep:
+                                    continue
+                                return str(pv["access_token"]).strip()
                     if ad.get("access_token"):
                         return str(ad["access_token"]).strip()
             except Exception:

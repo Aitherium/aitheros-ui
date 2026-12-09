@@ -85,13 +85,35 @@ PY
     fi
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SSO_HELPER=""
+if [ -f "${SCRIPT_DIR}/awnix_sso.py" ]; then
+    SSO_HELPER="${SCRIPT_DIR}/awnix_sso.py"
+elif [ -f "${HOME}/.local/bin/awnix_sso.py" ]; then
+    SSO_HELPER="${HOME}/.local/bin/awnix_sso.py"
+fi
+
 case "$URL" in
     https://aitherium.com|https://aitherium.com/*|https://*.aitherium.com|https://*.aitherium.com/*)
-        if command -v adk >/dev/null 2>&1; then
-            REWRITTEN=$(adk awconnect handoff-url --url "$URL" --timeout 1.5 2>/dev/null || true)
-            if [ -n "$REWRITTEN" ]; then
-                URL="$REWRITTEN"
-            fi
+        REWRITTEN=""
+        # Prefer direct multi-profile + fail-closed tenant-safe auth.json handoff mint
+        # (parity with D:\desk\electron\desk-session.cjs & encasing-shell.cjs).
+        if [ -n "$SSO_HELPER" ] && command -v python3 >/dev/null 2>&1; then
+            REWRITTEN=$(python3 "$SSO_HELPER" handoff-url "$URL" --timeout 1.5 2>/dev/null || true)
+        fi
+        # Fall back to adk awconnect handoff-url ONLY for platform hosts (never cross-tenant)
+        if { [ -z "$REWRITTEN" ] || [ "$REWRITTEN" = "$URL" ]; } && command -v adk >/dev/null 2>&1; then
+            case "$URL" in
+                https://aitherium.com|https://aitherium.com/*|https://app.aitherium.com/*|https://www.aitherium.com/*|https://pulse.aitherium.com/*|https://saga.aitherium.com/*|https://one.aitherium.com/*|https://lyra.aitherium.com/*)
+                    ADK_URL=$(adk awconnect handoff-url --url "$URL" --timeout 1.5 2>/dev/null || true)
+                    if [ -n "$ADK_URL" ]; then
+                        REWRITTEN="$ADK_URL"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -n "$REWRITTEN" ]; then
+            URL="$REWRITTEN"
         fi
         ;;
 esac

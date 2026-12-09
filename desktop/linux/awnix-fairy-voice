@@ -977,12 +977,28 @@ def _read_cloud_tokens() -> List[str]:
                 if v and v not in tokens:
                     tokens.append(v)
             profs = d.get("profiles") or {}
-            for pname in ("api.aitherium.com", str(d.get("active_profile") or ""), "local"):
-                pv = profs.get(pname) or {}
-                if isinstance(pv, dict):
-                    v = str(pv.get("access_token") or "").strip()
-                    if v and v not in tokens:
-                        tokens.append(v)
+            if isinstance(profs, dict):
+                ordered = [
+                    str(d.get("active_profile") or ""),
+                    "api.aitherium.com",
+                    "idp.aitherium.com",
+                    "portal",
+                    "cloud",
+                    *profs.keys(),
+                ]
+                seen_p = set()
+                for pname in ordered:
+                    if not pname or pname == "local" or pname in seen_p:
+                        continue
+                    seen_p.add(pname)
+                    pv = profs.get(pname) or {}
+                    if isinstance(pv, dict):
+                        ep = str(pv.get("endpoint") or "").lower()
+                        if ep and "aitherium.com" not in ep:
+                            continue
+                        v = str(pv.get("access_token") or "").strip()
+                        if v and v not in tokens:
+                            tokens.append(v)
     except Exception:
         pass
     return tokens
@@ -3740,8 +3756,14 @@ def _open_chat_handoff(card: Dict[str, Any], history: List[Dict[str, str]], tran
     except Exception:
         pass
     try:
+        open_app = Path.home() / ".local/bin/awnix-open-app"
+        cmd = (
+            f"{open_app} https://app.aitherium.com/workspace/chats"
+            if open_app.is_file()
+            else "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/chats"
+        )
         subprocess.Popen(
-            ["hyprctl", "dispatch", "exec", "chromium-browser --app=https://app.aitherium.com/workspace/chats"],
+            ["hyprctl", "dispatch", "exec", cmd],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except Exception:
