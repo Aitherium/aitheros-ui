@@ -186,7 +186,24 @@ def sana_generate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             eng = AwzealSanaEngine(st["plan_path"], on_demand=True, release_after_generate=True)
             try:
                 rgb, meta = eng.generate_rgb(prompt, steps=steps, seed=seed, cfg=cfg)
-                png = eng.encode_png(rgb, meta["width"], meta["height"])
+                w, h = int(meta["width"]), int(meta["height"])
+                try:
+                    import struct, zlib
+                    # Pure-stdlib compressed PNG (Sub filter + deflate level 6 -> ~1.5 MB vs 3.1 MB uncompressed)
+                    stride = w * 3
+                    raw = bytes(rgb)
+                    rows = bytearray()
+                    for y in range(h):
+                        row = raw[y * stride : (y + 1) * stride]
+                        rows.append(1)  # PNG Sub filter
+                        rows.extend(row[:3])
+                        rows.extend(((row[i] - row[i - 3]) & 0xFF) for i in range(3, stride))
+                    def _chunk(tag: bytes, payload: bytes) -> bytes:
+                        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+                    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+                    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + _chunk(b"IEND", b"")
+                except Exception:
+                    png = eng.encode_png(rgb, w, h)
             finally:
                 eng.close()
             b64 = base64.b64encode(png).decode("ascii")
