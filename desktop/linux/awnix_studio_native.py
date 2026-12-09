@@ -469,13 +469,13 @@ def studio_darkmatter_say(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         payload={"handle": agent_id if has_twin else "aither", "prompt": f"{agent_id} performs {move}: {text[:120]}"},
         timeout=8.0,
     )
-    # 2. Dispatch narrative acting line to live DarkMatter Engine (:8799/api/act)
+    # 2. Dispatch non-blocking gesture cue to live DarkMatter Engine (:8799/api/gesture)
     dm_act = _local_json_any_scheme(
         "127.0.0.1:8799",
-        "/api/act",
+        "/api/gesture",
         method="POST",
-        payload={"text": f"[{agent_id.upper()} · {move}] {text}"},
-        timeout=12.0,
+        payload={"agent": agent_id if has_twin else "aither", "gesture": move, "text": text[:240]},
+        timeout=4.0,
     )
     # 3. Synthesize Chatterbox voice audio so the client plays it immediately
     _, audio_data = studio_voice({"text": text, "voice": voice})
