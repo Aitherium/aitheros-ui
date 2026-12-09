@@ -332,7 +332,7 @@ function classifyVisionFailure(message, ctx = {}) {
       code: "tls-mismatch",
       title: "Vision is dialled over plain http",
       text: `The MCP gateway${gateway} reached PerceptionMedia over http:// and the service answered TLS — the socket closed before a response.`,
-      remedy: "Set AITHER_PERCEPTIONMEDIA_URL=https://aitheros-perception-media:8084 (and AITHER_VOICE_URL likewise) in the gateway's environment, then restart aitheros-mcpgateway. The orb tried the local service directly; this card means both paths failed.",
+      remedy: "Set AITHER_PERCEPTIONMEDIA_URL=https://<perception-host>:8084 (and AITHER_VOICE_URL likewise) in the gateway's environment, then restart the MCP gateway. The orb tried the local service directly; this card means both paths failed.",
     };
   }
   if (/no session bearer|HTTP 401|HTTP 403|unauthor/i.test(raw)) {
@@ -348,7 +348,7 @@ function classifyVisionFailure(message, ctx = {}) {
       code: "unreachable",
       title: "The gateway is not answering",
       text,
-      remedy: "Check curl http://127.0.0.1:8182/health — if it refuses, start aitheros-mcpgateway (127.0.0.1, never localhost). The orb retries on the next question.",
+      remedy: "Check curl http://127.0.0.1:8182/health — if it refuses, start the MCP gateway (127.0.0.1, never localhost). The orb retries on the next question.",
     };
   }
   if (/vision lane unavailable|no provider|model returned no analysis|no vision provider/i.test(raw)) {

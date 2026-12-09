@@ -814,7 +814,7 @@ function cardLinks(card) {
     while ((m = CARD_URL_RE.exec(text)) !== null) {
       const url = m[0].replace(/[.,;:!?]+$/, "");
       if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-      // Skip single-label internal container hostnames (e.g. aitheros-claudesubagentrunner:8365)
+      // Skip single-label internal container hostnames (e.g. internal-runner:8365)
       // and loopback/mDNS hosts that open NXDOMAIN tabs in external browsers.
       try {
         const host = new URL(url).hostname.toLowerCase();

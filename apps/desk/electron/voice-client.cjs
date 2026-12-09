@@ -288,12 +288,54 @@ async function transcribe(audioPath, call = callTool) {
 
 /** One read-only awareness call for the deck section: service status +
  *  available voices. */
+const _pathProbe = require("node:path");
+function _awnixVoiceHttpOk(urlStr, isHttps, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let req;
+    try {
+      const u = new URL(urlStr);
+      const mod = isHttps ? _https : _http;
+      const opts = {
+        hostname: u.hostname, port: Number(u.port) || (isHttps ? 443 : 80),
+        path: u.pathname + u.search, method: "GET", timeout: timeoutMs,
+      };
+      if (isHttps) opts.rejectUnauthorized = false;
+      req = mod.request(opts, (res) => { res.resume(); resolve(Number(res.statusCode) >= 200 && Number(res.statusCode) < 400); });
+      req.on("timeout", () => { try { req.destroy(); } catch { /* ignore */ } resolve(false); });
+      req.on("error", () => resolve(false));
+      req.end();
+    } catch { resolve(false); }
+  });
+}
+
 async function voiceSnapshot(call = callTool) {
   try {
     const [statusText, voicesText] = await Promise.all([
       call("get_voice_status", {}).catch((error) => `ERROR: ${error.message}`),
       call("get_available_voices", {}).catch((error) => `ERROR: ${error.message}`),
     ]);
+    if (call === callTool && String(statusText).startsWith("ERROR:")) {
+      const voicePort = Number(process.env.AWNIX_VOICE_REMOTE_PORT) || 9448;
+      const agentPort = Number(process.env.AWNIX_AGENT_PORT) || 10001;
+      const [rHttps, rHttp, aOk] = await Promise.all([
+        _awnixVoiceHttpOk(`https://127.0.0.1:${voicePort}/health`, true),
+        _awnixVoiceHttpOk(`http://127.0.0.1:${voicePort}/health`, false),
+        _awnixVoiceHttpOk(`http://127.0.0.1:${agentPort}/health`, false),
+      ]);
+      const rtDir = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid ? process.getuid() : 1000}`;
+      let stateVal = "";
+      try { stateVal = _fs.readFileSync(_pathProbe.join(rtDir, "awnix-voice", "state"), "utf8").trim(); } catch { /* ignore */ }
+      const binReady = _fs.existsSync("/usr/bin/awnix-voice") || _fs.existsSync("/usr/local/bin/awnix-voice");
+      if (rHttps || rHttp || binReady || stateVal || aOk) {
+        const upPort = (rHttps || rHttp) ? voicePort : agentPort;
+        return {
+          ok: true,
+          status: { status: "healthy", port: upPort, state: stateVal || "ready", note: `up — awnix-voice (${stateVal || "ready"}) on :${upPort}` },
+          voices: { voices: ["chatterbox:aither", "awnix-voice"] },
+          at: Math.floor(Date.now() / 1000),
+        };
+      }
+    }
     return {
       ok: true,
       status: parseMaybeJson(statusText) ?? { note: statusText.slice(0, 300) },

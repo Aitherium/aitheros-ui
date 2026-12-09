@@ -66,3 +66,44 @@ test("a throwing link check is a row, never a crash", async () => {
   const rows = await connections({ fetchJson: fetchFrom(healthy), linkStatus: async () => { throw new Error("adk missing"); } });
   assert.match(rows[0].detail, /could not check \(adk missing\)/);
 });
+
+test("honors AWNIX_AGENT_PORT / AWNIX_HARNESS_PORT env overrides for per-user :10001/:10002 stack", async () => {
+  const prevAgent = process.env.AWNIX_AGENT_PORT;
+  const prevHarness = process.env.AWNIX_HARNESS_PORT;
+  process.env.AWNIX_AGENT_PORT = "10001";
+  process.env.AWNIX_HARNESS_PORT = "10002";
+  try {
+    const table = {
+      [LOCAL.gateway]: { status: "healthy" },
+      "http://127.0.0.1:10001/health": { status: "healthy", version: "3.9.0", tools: { mode: "platform", registered: 18, catalogue: 1656 } },
+      "http://127.0.0.1:10002/health": { ok: true, sessions: 1, harnesses_installed: ["claude"] },
+    };
+    const rows = await connections({ fetchJson: fetchFrom(table), linkStatus: linked, awconnect: { state: "installed" } });
+    const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+    assert.equal(by.adk.ok, true, by.adk.detail);
+    assert.equal(by.awsh.ok, true, by.awsh.detail);
+  } finally {
+    if (prevAgent === undefined) delete process.env.AWNIX_AGENT_PORT;
+    else process.env.AWNIX_AGENT_PORT = prevAgent;
+    if (prevHarness === undefined) delete process.env.AWNIX_HARNESS_PORT;
+    else process.env.AWNIX_HARNESS_PORT = prevHarness;
+  }
+});
+
+test("F51 falls back cleanly to awnix-hub :10003 and :10001/:10002 when legacy ports refuse", async () => {
+  const table = {
+    "http://127.0.0.1:10003/health": { status: "healthy" },
+    "http://127.0.0.1:10001/health": { status: "ok", agent: "aither" },
+    "http://127.0.0.1:10002/health": { ok: true, sessions: 1, harnesses_installed: ["claude"] },
+  };
+  const rows = await connections({
+    fetchJson: fetchFrom(table),
+    linkStatus: linked,
+    awconnect: { state: "installed" },
+    env: { AWNIX_HUB_PORT: "10003", AWNIX_AGENT_PORT: "10001", AWNIX_HARNESS_PORT: "10002" },
+  });
+  const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+  assert.equal(by.gateway.ok, true, by.gateway.detail);
+  assert.equal(by.adk.ok, true, by.adk.detail);
+  assert.equal(by.awsh.ok, true, by.awsh.detail);
+});

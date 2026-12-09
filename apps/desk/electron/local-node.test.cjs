@@ -542,3 +542,41 @@ test("autoBootHarness: bails out cleanly without spawning if stopOwned() fires m
   assert.deepEqual(res, { started: false, skipped: true, reason: "stopped" });
   assert.equal(w.spawned.length, 0, "must never spawn an orphan after quit");
 });
+
+test("start uses AWNIX_AGENT_PORT and AWNIX_HARNESS_PORT when set in env", async () => {
+  const spawned = [];
+  const up = new Set();
+  const node = createLocalNode({
+    env: {
+      PATH: "x",
+      AWNIX_AGENT_PORT: "10001",
+      AWNIX_HARNESS_PORT: "10002",
+    },
+    platform: "linux",
+    run: async (_cmd, args) => {
+      const code = args.join(" ");
+      if (code.includes("sys.version_info")) return { code: 0, stdout: "True\n" };
+      if (code.endsWith("-c import adk.local_model_server")) return { code: 0, stdout: "" };
+      if (code.includes("-m adk.local_model_server")) return { code: 0, stdout: JSON.stringify({ found: false }) };
+      return { code: 0, stdout: "" };
+    },
+    spawn: (cmd, args, opts) => {
+      const child = new EventEmitter();
+      child.pid = 2000 + spawned.length;
+      child.kill = () => child.emit("exit", null);
+      spawned.push({ cmd, args, opts });
+      const port = args.includes("harness") ? 10002 : 10001;
+      up.add(`http://127.0.0.1:${port}/health`);
+      return child;
+    },
+    probe: async (url) => up.has(url),
+    healthWaitMs: 10,
+    pollMs: 1,
+    restartDelayMs: 5,
+  });
+  await node.start();
+  await settle();
+  assert.ok(spawned[0].args.includes("10001"), `expected 10001 in ${spawned[0].args.join(" ")}`);
+  assert.ok(spawned[1].args.includes("10002"), `expected 10002 in ${spawned[1].args.join(" ")}`);
+  assert.equal(node.status().state, "running");
+});

@@ -38,11 +38,16 @@ const ROSTER = path.join(os.tmpdir(), `desk-roster-${process.pid}`);
 const AUDIT = path.join(os.tmpdir(), `desk-adult-audit-${process.pid}.log`);
 process.env.DESK_ADULT_CONTENT_LOG = AUDIT;
 process.env.DESK_ROSTER_DIR = ROSTER;
+// Isolate cast.json from live host %APPDATA%\Desk\cast.json so host audience
+// settings never bleed into rating/unjudged unit tests.
+const CAST = path.join(os.tmpdir(), `desk-cast-${process.pid}.json`);
+process.env.DESK_CAST_FILE = CAST;
 fs.mkdirSync(ROSTER, { recursive: true });
 after(() => {
   fs.rmSync(AUDIT, { force: true });
   fs.rmSync(`${AUDIT}.state`, { force: true });
   fs.rmSync(MIRROR, { force: true });
+  fs.rmSync(CAST, { force: true });
   fs.rmSync(ROSTER, { recursive: true, force: true });
 });
 

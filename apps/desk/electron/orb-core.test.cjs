@@ -226,8 +226,8 @@ test("a gateway Error is a failure, never an answer", () => {
 test("the measured TLS mismatch gets its exact remedy", () => {
   const f = core.classifyVisionFailure("Error: Vision upload-analyze: Server disconnected without sending a response.");
   assert.equal(f.code, "tls-mismatch");
-  assert.match(f.remedy, /AITHER_PERCEPTIONMEDIA_URL=https:\/\/aitheros-perception-media:8084/);
-  assert.match(f.remedy, /restart aitheros-mcpgateway/);
+  assert.match(f.remedy, /AITHER_PERCEPTIONMEDIA_URL=https:\/\/<perception-host>:8084/);
+  assert.match(f.remedy, /restart the MCP gateway/);
 });
 
 test("a refused socket says the gateway is not answering, with the health command", () => {

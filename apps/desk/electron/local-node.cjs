@@ -152,6 +152,39 @@ function defaultRun(spawn, timers = {}) {
   });
 }
 
+function resolvePortFromUrl(raw) {
+  try {
+    const p = Number(new URL(String(raw || "").trim()).port);
+    return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDaemonPort(env) {
+  const fromAgentPort = Number(String(env.AWNIX_AGENT_PORT || "").trim());
+  if (Number.isInteger(fromAgentPort) && fromAgentPort >= 1 && fromAgentPort <= 65535) return fromAgentPort;
+  const fromUrl = resolvePortFromUrl(env.ADK_DAEMON_URL || env.AITHER_ADK_URL);
+  if (fromUrl) return fromUrl;
+  const home = env.HOME || env.USERPROFILE;
+  if (home) {
+    try {
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const data = JSON.parse(fs.readFileSync(path.join(home, ".aither", "daemon.json"), "utf8"));
+      const p = Number(data?.port) || resolvePortFromUrl(data?.url);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    } catch { /* absent */ }
+  }
+  return DAEMON_PORT;
+}
+
+function resolveHarnessPort(env) {
+  const fromPort = Number(String(env.AWNIX_HARNESS_PORT || "").trim());
+  if (Number.isInteger(fromPort) && fromPort >= 1 && fromPort <= 65535) return fromPort;
+  return resolvePortFromUrl(env.AITHER_HARNESS_URL) || HARNESS_PORT;
+}
+
 function createLocalNode(deps = {}) {
   const spawn = deps.spawn || require("node:child_process").spawn;
   const run = deps.run || defaultRun(spawn, { setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout });
@@ -159,6 +192,8 @@ function createLocalNode(deps = {}) {
   const platform = deps.platform || process.platform;
   const rawEnv = deps.env || process.env;
   const env = childEnv(rawEnv);
+  const daemonPort = resolveDaemonPort(rawEnv);
+  const harnessPort = resolveHarnessPort(rawEnv);
   const adkBin = deps.adkBin || rawEnv.AWDESK_ADK_BIN || "adk";
   const log = deps.log || (() => {});
   const setT = deps.setTimeout || setTimeout;
@@ -187,8 +222,8 @@ function createLocalNode(deps = {}) {
 
   // Known before the first click, so a page can tell from GET /status that THIS Desk
   // starts awsh (the Shell window offers "Start on this PC" only then).
-  service("daemon", "awdk daemon", DAEMON_PORT);
-  service("awsh", "awsh", HARNESS_PORT);
+  service("daemon", "awdk daemon", daemonPort);
+  service("awsh", "awsh", harnessPort);
 
   function snapshot() {
     return {
@@ -328,7 +363,7 @@ function createLocalNode(deps = {}) {
   async function doStart() {
     state = "checking";
     message = "Looking at this computer…";
-    const daemon = service("daemon", "awdk daemon", DAEMON_PORT);
+    const daemon = service("daemon", "awdk daemon", daemonPort);
     python = await findPython();
     if (!python) {
       state = "no-python";
@@ -363,9 +398,9 @@ function createLocalNode(deps = {}) {
     }
     state = "starting";
     message = "Starting…";
-    await ensure(daemon, [py, ...pre, "-m", "adk.server", "--host", "127.0.0.1", "--port", String(DAEMON_PORT)]);
-    await ensure(service("awsh", "awsh", HARNESS_PORT),
-      [py, ...pre, "-m", "adk", "harness", "serve", "--host", "127.0.0.1", "--port", String(HARNESS_PORT)]);
+    await ensure(daemon, [py, ...pre, "-m", "adk.server", "--host", "127.0.0.1", "--port", String(daemonPort)]);
+    await ensure(service("awsh", "awsh", harnessPort),
+      [py, ...pre, "-m", "adk", "harness", "serve", "--host", "127.0.0.1", "--port", String(harnessPort)]);
     let spec = null;
     let why = "";
     if (adkCurrent) {
@@ -440,14 +475,14 @@ function createLocalNode(deps = {}) {
     const optAllowed = opts.allowed !== undefined ? opts.allowed : deps.allowed;
     const optOut = isAutoStartDisabled(optEnv, optAllowed);
     if (optOut.disabled) {
-      log(`local-node: :${HARNESS_PORT} auto-boot skipped (opted out: ${optOut.reason})`);
+      log(`local-node: :${harnessPort} auto-boot skipped (opted out: ${optOut.reason})`);
       return { started: false, skipped: true, reason: "opted-out" };
     }
     if (starting) {
-      log(`local-node: :${HARNESS_PORT} auto-boot skipped (local node start already in progress)`);
+      log(`local-node: :${harnessPort} auto-boot skipped (local node start already in progress)`);
       return { started: false, skipped: true, reason: "start-in-progress" };
     }
-    const awsh = service("awsh", "awsh", HARNESS_PORT);
+    const awsh = service("awsh", "awsh", harnessPort);
     if (awsh.child && awsh.state !== "error") {
       return { started: false, skipped: true, reason: "already-managed" };
     }
@@ -459,7 +494,7 @@ function createLocalNode(deps = {}) {
         awsh.note = "already running";
       }
       recompute();
-      log(`local-node: :${HARNESS_PORT} already healthy; auto-boot skipped`);
+      log(`local-node: :${harnessPort} already healthy; auto-boot skipped`);
       return { started: false, skipped: true, reason: "already-running" };
     }
     if (stopGen !== gen) return { started: false, skipped: true, reason: "stopped" };
@@ -473,18 +508,18 @@ function createLocalNode(deps = {}) {
       const hasAdk = await run(py, [...pre, "-c", "import adk"], { env, timeoutMs: PROBE_TIMEOUT_MS });
       if (stopGen !== gen) return { started: false, skipped: true, reason: "stopped" };
       if (hasAdk.code === 0) {
-        argv = [py, ...pre, "-m", "adk", "harness", "serve", "--host", "127.0.0.1", "--port", String(HARNESS_PORT)];
+        argv = [py, ...pre, "-m", "adk", "harness", "serve", "--host", "127.0.0.1", "--port", String(harnessPort)];
       }
     }
     if (!argv) {
       const cli = await run(adkBin, ["--version"], { env, timeoutMs: PROBE_TIMEOUT_MS });
       if (stopGen !== gen) return { started: false, skipped: true, reason: "stopped" };
       if (cli.code === 0) {
-        argv = [adkBin, "harness", "serve", "--host", "127.0.0.1", "--port", String(HARNESS_PORT)];
+        argv = [adkBin, "harness", "serve", "--host", "127.0.0.1", "--port", String(harnessPort)];
       }
     }
     if (!argv) {
-      log(`local-node: :${HARNESS_PORT} auto-boot skipped (adk not installed)`);
+      log(`local-node: :${harnessPort} auto-boot skipped (adk not installed)`);
       return { started: false, skipped: true, reason: "no-adk" };
     }
 
@@ -494,14 +529,14 @@ function createLocalNode(deps = {}) {
       return { started: false, skipped: true, reason: "stopped" };
     }
     if (awsh.owned && awsh.child) {
-      log(`local-node: auto-booted :${HARNESS_PORT} harness daemon (pid ${awsh.child.pid})`);
+      log(`local-node: auto-booted :${harnessPort} harness daemon (pid ${awsh.child.pid})`);
       return { started: true, skipped: false, reason: "started", pid: awsh.child.pid };
     }
     if (!awsh.owned && awsh.state === "running") {
-      log(`local-node: :${HARNESS_PORT} already healthy; auto-boot skipped`);
+      log(`local-node: :${harnessPort} already healthy; auto-boot skipped`);
       return { started: false, skipped: true, reason: "already-running" };
     }
-    log(`local-node: :${HARNESS_PORT} auto-boot failed soft (${awsh.note || "spawn error"})`);
+    log(`local-node: :${harnessPort} auto-boot failed soft (${awsh.note || "spawn error"})`);
     return { started: false, skipped: false, reason: "spawn-failed", error: awsh.note || "spawn error" };
   }
 
@@ -511,7 +546,7 @@ function createLocalNode(deps = {}) {
       autoBooting = doAutoBootHarness(opts)
         .catch((error) => {
           const msg = String((error && error.message) || error);
-          log(`local-node: :${HARNESS_PORT} auto-boot failed soft (${msg})`);
+          log(`local-node: :${harnessPort} auto-boot failed soft (${msg})`);
           return { started: false, skipped: false, reason: "error", error: msg };
         })
         .finally(() => { autoBooting = null; });
