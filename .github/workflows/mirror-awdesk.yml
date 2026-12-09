@@ -1,0 +1,268 @@
+# Manual-only mirror / archive-notice workflow for the legacy Aitherium/awdesk repository.
+#
+# Never push-triggered: Aitherium/aitheros-ui (apps/desk/) is the canonical source of truth.
+# Dispatch manually only after owner B2 confirmation.
+name: Mirror or Archive awdesk
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "mirror = sync apps/desk -> Aitherium/awdesk after leak scrub; archive-notice = post consolidation notice in Aitherium/awdesk README"
+        type: choice
+        options:
+          - mirror
+          - archive-notice
+        default: mirror
+        required: true
+      allow_deletions:
+        description: "In mirror mode, allow deleting Aitherium/awdesk files absent from apps/desk (refuses >2% or >=10 files without this)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-awdesk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Probe Aitherium/awdesk target
+    runs-on: ubuntu-latest
+    outputs:
+      exists: ${{ steps.probe.outputs.exists }}
+    steps:
+      - name: Verify target repository and credential
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN || secrets.ALPHA_REPO_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::No publish credential set (AWDESK_RELEASE_TOKEN / GH_ORG_ADMIN_TOKEN / ALPHA_REPO_PAT)."
+            exit 1
+          fi
+          anon=$(curl -s -o /dev/null -w "%{http_code}" https://api.github.com/repos/Aitherium/awdesk)
+          auth=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/Aitherium/awdesk)
+          echo "probe: anonymous=$anon credentialed=$auth"
+          if [ "$auth" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$anon" = "404" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Aitherium/awdesk does not exist; skipping."
+          else
+            echo "::error::Cannot access Aitherium/awdesk (anon=$anon auth=$auth)."
+            exit 1
+          fi
+
+  mirror:
+    name: Mirror apps/desk to Aitherium/awdesk
+    needs: preflight
+    if: needs.preflight.outputs.exists == 'true' && inputs.mode == 'mirror'
+    runs-on: ubuntu-latest
+    environment: awdesk-publish
+    steps:
+      - name: Checkout Aitherium/aitheros-ui
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify source tree and workflow hygiene (W001/W002)
+        run: |
+          set -e
+          if [ ! -d "apps/desk" ] || [ -z "$(ls -A apps/desk)" ]; then
+            echo "::error::apps/desk is missing or empty; refusing to mirror."
+            exit 1
+          fi
+          node apps/desk/scripts/check-workflows.cjs
+          echo "source tree: $(find apps/desk -type f | wc -l) files"
+
+      - name: Verify publish credential
+        env:
+          PUBLISH_TOKEN: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN || secrets.ALPHA_REPO_PAT }}
+        run: |
+          if [ -z "$PUBLISH_TOKEN" ]; then
+            echo "::error::No publish credential available."
+            exit 1
+          fi
+
+      - name: Scrub internal IDs, hosts, secrets, and operator paths before checkout
+        working-directory: apps/desk
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {"node_modules", "dist", "release", ".git", "characters", "__pycache__", ".vite", "coverage"}
+          skip_exts = {".png", ".jpg", ".jpeg", ".ico", ".svg", ".exe", ".dll", ".pdb", ".vrm", ".vrma", ".woff", ".woff2", ".ttf", ".bin"}
+          rx_debt = re.compile(r"(?:^|[^A-Za-z0-9-])D-[0-9]{3,4}(?:[^0-9]|$)")
+          rx_svc = re.compile(r"aitheros-[a-z-]+:[0-9]{4}")
+          rx_host = re.compile(r"[a-z0-9][a-z0-9-]*\.aitherium\.com", re.I)
+          allow_hosts = {"www", "desktop", "weights", "api", "idp", "portal", "kv", "app", "blog", "mcp", "gateway"}
+          rx_op = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+(?!Public\b|Default\b)[A-Za-z0-9_.-]+[\\/]+|/home/(?!runner\b|ubuntu\b|user\b)[A-Za-z0-9_.-]+[\\/]+)", re.I)
+          rx_sec = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|or-)[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|whsec_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{20,}|rk_live_[A-Za-z0-9]{20,})")
+
+          errors = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+              rel_dir = pathlib.Path(dirpath).relative_to(root)
+              if rel_dir.parts[:2] == ("public", "assets"):
+                  continue
+              for fn in filenames:
+                  p = pathlib.Path(dirpath) / fn
+                  if p.suffix.lower() in skip_exts:
+                      continue
+                  is_test = bool(re.search(r"\.test\.(?:cjs|js|ts|tsx|mjs)$", fn))
+                  rel = p.relative_to(root).as_posix()
+                  try:
+                      text = p.read_text(encoding="utf-8", errors="strict")
+                  except Exception:
+                      continue
+                  for i, line in enumerate(text.splitlines(), 1):
+                      if rx_debt.search(line):
+                          errors.append(f"debt-id: {rel}:{i}")
+                      if rx_svc.search(line):
+                          errors.append(f"internal-svc: {rel}:{i}")
+                      if not is_test:
+                          for m in rx_host.finditer(line):
+                              if m.group(0).split(".")[0].lower() not in allow_hosts:
+                                  errors.append(f"internal-host: {rel}:{i}: {m.group(0)}")
+                          if rx_op.search(line):
+                              errors.append(f"operator-path: {rel}:{i}")
+                          if rx_sec.search(line):
+                              errors.append(f"secret-pattern: {rel}:{i}")
+
+          if errors:
+              for e in errors[:50]:
+                  print(f"::error::{e}")
+              print(f"Scrub failed with {len(errors)} finding(s).")
+              sys.exit(1)
+          print("Pre-mirror scrub clean: 0 leaks detected.")
+          PY
+
+      - name: Checkout Aitherium/awdesk
+        uses: actions/checkout@v4
+        with:
+          repository: Aitherium/awdesk
+          token: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN || secrets.ALPHA_REPO_PAT }}
+          path: _fork
+          fetch-depth: 0
+
+      - name: Guard against unexpected file deletions
+        env:
+          ALLOW_DELETIONS: ${{ inputs.allow_deletions }}
+        run: |
+          set -e
+          cd _fork
+          total=0
+          gone=0
+          : > ../_gone.txt
+          while IFS= read -r f; do
+            total=$((total + 1))
+            case "$f" in .github/*|.gitignore|LICENSE) continue ;; esac
+            if [ ! -e "../apps/desk/$f" ]; then
+              gone=$((gone + 1))
+              echo "$f" >> ../_gone.txt
+            fi
+          done < <(git ls-files)
+          limit=$((total / 50))
+          [ "$limit" -lt 10 ] && limit=10
+          echo "fork files: $total; absent from apps/desk: $gone; limit without allow_deletions: $limit"
+          if [ "$gone" -gt "$limit" ]; then
+            head -20 ../_gone.txt | sed 's/^/  would delete: /'
+            if [ "$ALLOW_DELETIONS" != "true" ]; then
+              echo "::error::Refusing to delete $gone of $total files (limit $limit). Re-run with allow_deletions=true if intended."
+              exit 1
+            fi
+            echo "::warning::allow_deletions=true: deleting $gone files absent from apps/desk."
+          fi
+          rm -f ../_gone.txt
+
+      - name: Sync apps/desk into Aitherium/awdesk
+        run: |
+          set -e
+          cd _fork
+          find . -mindepth 1 -maxdepth 1 -not -name .git -not -name .github -not -name .gitignore -not -name LICENSE -exec rm -rf {} +
+          test -d .git || { echo "::error::.git missing; refusing to continue"; exit 1; }
+          cd ..
+          tar -C apps/desk \
+            --exclude=node_modules \
+            --exclude=dist \
+            --exclude=release \
+            --exclude=characters \
+            --exclude=native/bin \
+            --exclude=build/DeskMouseHook.exe \
+            --exclude='*.vrm' \
+            --exclude='*.vrma' \
+            --exclude=.git \
+            -cf - . | tar -C _fork -xf -
+
+      - name: Commit and push mirror
+        working-directory: _fork
+        run: |
+          set -e
+          git add -A
+          git --no-pager diff --cached --stat | tail -20
+          git config user.name "aitherium-sync"
+          git config user.email "sync@aitherium.com"
+          if git diff --cached --quiet; then
+            echo "Aitherium/awdesk already matches apps/desk"
+          else
+            git commit -m "sync: mirror apps/desk from Aitherium/aitheros-ui (${GITHUB_SHA::12})"
+            git push
+          fi
+
+  archive-notice:
+    name: Update Aitherium/awdesk archive notice
+    needs: preflight
+    if: needs.preflight.outputs.exists == 'true' && inputs.mode == 'archive-notice'
+    runs-on: ubuntu-latest
+    environment: awdesk-publish
+    steps:
+      - name: Checkout Aitherium/awdesk
+        uses: actions/checkout@v4
+        with:
+          repository: Aitherium/awdesk
+          token: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN || secrets.ALPHA_REPO_PAT }}
+          path: _fork
+
+      - name: Prepend consolidation & archival notice to README.md
+        working-directory: _fork
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          readme = pathlib.Path("README.md")
+          banner = (
+              "> **Consolidated into [`Aitherium/aitheros-ui`](https://github.com/Aitherium/aitheros-ui):** "
+              "Desktop development, CI, and releases (`desk-v*.*.*`) now live under "
+              "[`apps/desk/`](https://github.com/Aitherium/aitheros-ui/tree/main/apps/desk). "
+              "Please open issues, PRs, and download releases from "
+              "[`Aitherium/aitheros-ui/releases`](https://github.com/Aitherium/aitheros-ui/releases).\n\n"
+          )
+          marker = "Consolidated into [`Aitherium/aitheros-ui`]"
+          existing = readme.read_text(encoding="utf-8") if readme.exists() else "# AitherOS Desk\n"
+          if marker not in existing:
+              readme.write_text(banner + existing, encoding="utf-8")
+              print("Prepended consolidation notice to _fork/README.md")
+          else:
+              print("Consolidation notice already present in _fork/README.md")
+          PY
+
+      - name: Commit and push archive notice
+        working-directory: _fork
+        run: |
+          set -e
+          git add README.md
+          git config user.name "aitherium-sync"
+          git config user.email "sync@aitherium.com"
+          if git diff --cached --quiet; then
+            echo "Archive notice already up to date"
+          else
+            git commit -m "docs: point to consolidated Aitherium/aitheros-ui (apps/desk)"
+            git push
+          fi

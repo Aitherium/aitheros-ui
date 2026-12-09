@@ -494,6 +494,14 @@ def test_submit_answer_detailed_surfaces_exact_http_error_and_bubble_autodismiss
             self.end_headers()
             self.wfile.write(b'{"detail":"no such wake: aither-core-swarm-neurons"}')
 
+    real_urlopen = mod.urllib.request.urlopen
+
+    def _isolated_urlopen(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "127.0.0.1:9446" in url or "localhost:9446" in url:
+            raise mod.urllib.error.URLError("isolated :9446 in unit test")
+        return real_urlopen(req, *args, **kwargs)
+
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Err404Handler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -502,6 +510,7 @@ def test_submit_answer_detailed_surfaces_exact_http_error_and_bubble_autodismiss
         with mock.patch.object(mod, "HARNESS_PORTS", ()), \
              mock.patch.object(mod, "CLOUD_DECISIONS_URL", f"http://127.0.0.1:{port}/api/decisions"), \
              mock.patch.object(mod, "_read_cloud_tokens", return_value=["tok-1"]), \
+             mock.patch.object(mod.urllib.request, "urlopen", side_effect=_isolated_urlopen), \
              mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="no such card")):
             ok, detail = mod._submit_answer_detailed("d-e39f", "fix", "clicked")
         assert ok is False

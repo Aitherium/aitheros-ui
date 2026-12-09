@@ -1,0 +1,248 @@
+name: Release Desk
+
+on:
+  push:
+    tags:
+      - "desk-v*.*.*"
+  # Every `uses:` in this workflow stays within `actions/*` (no third-party
+  # release action). Tag pushes publish to Aitherium/aitheros-ui via GITHUB_TOKEN.
+  # workflow_dispatch runs the full build + install-smoke matrix without
+  # publishing unless mirror_to_awdesk + mirror_release_tag are explicitly supplied.
+  workflow_dispatch:
+    inputs:
+      mirror_to_awdesk:
+        description: "B2-gated: mirror an existing Aitherium/aitheros-ui desk-v* release to Aitherium/awdesk"
+        type: boolean
+        default: false
+      mirror_release_tag:
+        description: "Tag on Aitherium/aitheros-ui to mirror (e.g. desk-v0.1.50)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desk-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: apps/desk
+
+jobs:
+  release-gate:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: apps/desk/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate workflow files (W001/W002)
+        run: node scripts/check-workflows.cjs
+
+      - name: Check awkit-shell surface & manifest parity
+        run: npm run awkit:check
+
+      - name: Require distributable, licensed assets
+        run: npm run assets:release
+
+      - name: Require tag to match package version
+        if: github.ref_type == 'tag'
+        run: node scripts/check-release-tag.cjs "${GITHUB_REF_NAME}"
+
+  package:
+    name: Package ${{ matrix.name }}
+    needs: release-gate
+    if: github.event_name != 'workflow_dispatch' || !inputs.mirror_to_awdesk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            platform: linux
+            runner: ubuntu-latest
+            artifact: desk-linux-x64
+            command: npm run dist:linux
+          - name: Windows x64
+            platform: windows
+            runner: windows-latest
+            artifact: desk-windows-x64
+            command: npm run dist:windows
+          - name: macOS arm64
+            platform: macos
+            runner: macos-15
+            artifact: desk-macos-arm64
+            command: npm run dist:mac -- --arm64
+          - name: macOS x64
+            platform: macos
+            runner: macos-15-intel
+            artifact: desk-macos-x64
+            command: npm run dist:mac -- --x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: apps/desk/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint and test
+        run: npm run lint && npm test
+
+      - name: Build native installer
+        run: ${{ matrix.command }}
+
+      - name: Smoke test the installed app (Linux)
+        if: matrix.platform == 'linux'
+        timeout-minutes: 10
+        run: |
+          set -e
+          sudo dpkg -i release/*.deb || sudo apt-get -y -f install
+          test -x /opt/AitherOS/aitheros
+          command -v xvfb-run >/dev/null 2>&1 || sudo apt-get install -y xvfb
+          xvfb-run -a /opt/AitherOS/aitheros --no-sandbox --disable-gpu --smoke
+
+      - name: Smoke test the installed app (Windows)
+        if: matrix.platform == 'windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem release/AitherOS-*-setup.exe | Select-Object -First 1).FullName
+          if (-not $setup) { throw "no installer found in release/" }
+          $fs = [IO.File]::OpenRead($setup)
+          $head = [byte[]]::new(4MB)
+          [void]$fs.Read($head, 0, $head.Length)
+          $fs.Dispose()
+          $level = [regex]::Match([Text.Encoding]::ASCII.GetString($head), 'requestedExecutionLevel\s+level="([A-Za-z]+)"').Groups[1].Value
+          if ($level -ne 'asInvoker') { throw "installer manifest asks for '$level'; must be asInvoker" }
+          Start-Process -FilePath $setup -ArgumentList '/S' -Wait
+          $candidates = @(
+            (Join-Path $env:ProgramFiles 'AitherOS\AitherOS.exe'),
+            (Join-Path $env:ProgramFiles 'Desk\Desk.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\AitherOS\AitherOS.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Desk\Desk.exe')
+          )
+          $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) { throw "installed exe not found in: $($candidates -join ', ')" }
+          $proc = Start-Process -FilePath $exe -ArgumentList '--disable-gpu','--smoke' -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "smoke failed with exit code $($proc.ExitCode)" }
+
+      - name: Smoke test the installed app (macOS)
+        if: matrix.platform == 'macos'
+        timeout-minutes: 10
+        run: |
+          set -e
+          mkdir -p /tmp/desk-smoke
+          dmg=$(ls release/*.dmg | head -1)
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint /tmp/desk-smoke
+          trap 'hdiutil detach /tmp/desk-smoke || true' EXIT
+          /tmp/desk-smoke/AitherOS.app/Contents/MacOS/AitherOS --disable-gpu --smoke
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            apps/desk/release/*.AppImage
+            apps/desk/release/*.deb
+            apps/desk/release/*.dmg
+            apps/desk/release/*.exe
+            apps/desk/release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub release (Aitherium/aitheros-ui)
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download native installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desk-*
+          path: apps/desk/release-artifacts
+          merge-multiple: true
+
+      - name: Write SHA-256 checksums
+        run: |
+          node scripts/write-checksums.cjs release-artifacts
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          test -n "$(ls -A release-artifacts)" || { echo "no artifacts to release"; exit 1; }
+          extra=""
+          case "${GITHUB_REF_NAME#desk-}" in *-*) extra="--prerelease" ;; esac
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-artifacts/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-artifacts/* --repo "${GITHUB_REPOSITORY}" --title "AitherOS ${GITHUB_REF_NAME}" --generate-notes ${extra}
+          fi
+
+  mirror-release-awdesk:
+    name: Mirror release to Aitherium/awdesk (B2-gated)
+    if: github.event_name == 'workflow_dispatch' && inputs.mirror_to_awdesk == true
+    needs: release-gate
+    runs-on: ubuntu-latest
+    environment: awdesk-release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Mirror release assets to Aitherium/awdesk
+        env:
+          SOURCE_TAG: ${{ inputs.mirror_release_tag }}
+          SOURCE_TOKEN: ${{ github.token }}
+          MIRROR_TOKEN: ${{ secrets.AWDESK_RELEASE_TOKEN || secrets.GH_ORG_ADMIN_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$SOURCE_TAG" ]; then
+            echo "::error::mirror_release_tag is required when mirror_to_awdesk is true."
+            exit 1
+          fi
+          if [ -z "$MIRROR_TOKEN" ]; then
+            echo "::error::Neither AWDESK_RELEASE_TOKEN nor GH_ORG_ADMIN_TOKEN is configured for environment awdesk-release."
+            exit 1
+          fi
+          mkdir -p release-mirror
+          GH_TOKEN="$SOURCE_TOKEN" gh release download "$SOURCE_TAG" --repo "${GITHUB_REPOSITORY}" --dir release-mirror
+          target_tag="${SOURCE_TAG#desk-}"
+          extra=""
+          case "$target_tag" in *-*) extra="--prerelease" ;; esac
+          if GH_TOKEN="$MIRROR_TOKEN" gh release view "$target_tag" --repo Aitherium/awdesk >/dev/null 2>&1; then
+            GH_TOKEN="$MIRROR_TOKEN" gh release upload "$target_tag" release-mirror/* --repo Aitherium/awdesk --clobber
+          else
+            GH_TOKEN="$MIRROR_TOKEN" gh release create "$target_tag" release-mirror/* --repo Aitherium/awdesk \
+              --title "AitherOS $target_tag" ${extra} \
+              --notes "Mirrored from ${GITHUB_REPOSITORY} release ${SOURCE_TAG}. Verify downloads against SHA256SUMS.txt."
+          fi

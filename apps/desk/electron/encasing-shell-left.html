@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; frame-src file: 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Shell Rail</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #07080B; color: #E2E8F0; user-select: none;
+    font: 12px/1.35 var(--font-sans, "Inter", "Segoe UI", system-ui, sans-serif);
+  }
+  .rail {
+    height: 100vh; width: 100%; display: flex; flex-direction: column;
+    padding: 8px 8px 8px; gap: 7px;
+    background: linear-gradient(180deg, #090C12 0%, #06070A 100%);
+    border-right: 1px solid #1C2333;
+  }
+  .card-box {
+    background: #0C0F17; border: 1px solid #1B2435; border-radius: 10px;
+    padding: 8px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .av-hdr { display: flex; align-items: center; gap: 6px; }
+  .dot { color: #00E5FF; font-size: 9px; }
+  .av-title { font-weight: 700; font-size: 12px; color: #F8FAFC; flex: 1; }
+  .av-title span { color: #64748B; font-weight: 500; font-size: 10.5px; margin-left: 3px; }
+  .icon-btn {
+    all: unset; cursor: pointer; padding: 3px 6px; border-radius: 6px;
+    font-size: 11px; color: #94A3B8; background: #101521; border: 1px solid #1E2738;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .icon-btn:hover { color: #F8FAFC; border-color: #00E5FF; }
+  .icon-btn.active { color: #00E5FF; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.12); }
+  .av-img-wrap {
+    position: relative; width: 100%; height: 156px; border-radius: 8px; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, rgba(0,229,255,0.16), #07090F 72%);
+    border: 1px solid #1A2233; display: flex; align-items: center; justify-content: center;
+  }
+  .av-img-wrap img.av-portrait {
+    position: absolute; inset: 0; z-index: 1;
+    width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block;
+  }
+  .av-stage {
+    position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; border: 0; display: block;
+    background: transparent; opacity: 0; pointer-events: none; transition: opacity 240ms ease;
+  }
+  .av-stage.ready { opacity: 1; pointer-events: auto; }
+  .av-fallback { position: relative; z-index: 0; font-size: 34px; color: #00E5FF; }
+  .btn-row { display: flex; gap: 6px; }
+  .pill-cyan {
+    all: unset; box-sizing: border-box; cursor: pointer; flex: 1;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 6px 8px; border-radius: 7px; font-weight: 700; font-size: 11px;
+    color: #00E5FF; background: rgba(0,229,255,0.11); border: 1px solid rgba(0,229,255,0.45);
+  }
+  .pill-cyan:hover { background: rgba(0,229,255,0.2); }
+  .pill-dim {
+    all: unset; box-sizing: border-box; cursor: pointer; flex: 1;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 6px 8px; border-radius: 7px; font-weight: 600; font-size: 11px;
+    color: #CBD5E1; background: #101521; border: 1px solid #222C40;
+  }
+  .pill-dim:hover { color: #FFF; border-color: #38BDF8; }
+  .prof-hdr { display: flex; align-items: center; gap: 5px; }
+  .prof-name { font-weight: 700; font-size: 11.5px; color: #F1F5F9; }
+  .prof-mail { font-size: 9.5px; color: #64748B; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .prof-badge {
+    font-size: 9.5px; font-weight: 700; color: #C084FC; padding: 2px 6px; border-radius: 6px;
+    background: rgba(168,85,247,0.12); border: 1px solid rgba(168,85,247,0.38); white-space: nowrap;
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .mini-btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    padding: 5px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 600;
+    color: #CBD5E1; background: #101521; border: 1px solid #1E2738;
+  }
+  .mini-btn:hover { color: #FFF; border-color: #00E5FF; }
+  .mid-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 7px;
+    padding-right: 2px;
+  }
+  .mid-scroll::-webkit-scrollbar { width: 4px; height: 0; }
+  .mid-scroll::-webkit-scrollbar-thumb { background: #1E2738; border-radius: 4px; }
+  .todo-in {
+    width: 100%; padding: 6px 8px; border-radius: 7px; margin-top: 4px;
+    background: #080B12; border: 1px solid #1C2538; color: #E2E8F0;
+    font: 500 11px var(--font-sans, system-ui); outline: none;
+  }
+  .todo-in:focus { border-color: #38BDF8; }
+  .todo-in::placeholder { color: #64748B; }
+  .sec-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.7px; color: #94A3B8;
+  }
+  .sec-hdr .ok { color: #4ADE80; font-weight: 700; letter-spacing: 0; }
+  .sec-hdr .warn { color: #F59E0B; font-weight: 700; letter-spacing: 0; }
+  .d-card {
+    background: #0A0D14; border: 1px solid #1A2233; border-radius: 8px;
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow: hidden;
+  }
+  .d-card:hover { border-color: #2A3854; }
+  .d-title {
+    font-size: 11px; font-weight: 700; color: #F1F5F9; line-height: 1.3;
+    display: flex; align-items: flex-start; gap: 5px; min-width: 0;
+  }
+  .d-title > span:last-child {
+    min-width: 0; flex: 1; overflow: hidden; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  }
+  .d-dot { color: #F59E0B; font-size: 9px; margin-top: 2px; flex: none; }
+  .d-dot.exp { color: #22C55E; }
+  .d-sum {
+    font-size: 10px; color: #8B98B0; line-height: 1.32;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .d-acts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .d-opt {
+    all: unset; box-sizing: border-box; cursor: pointer; flex: 1 1 auto; min-width: 0;
+    text-align: center; padding: 4px 6px; border-radius: 6px;
+    font-size: 10px; font-weight: 600; color: #E2E8F0;
+    background: #141B29; border: 1px solid #26324A;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .d-opt:hover { border-color: #00E5FF; color: #FFF; background: #192438; }
+  .d-opt.pri { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: #E0F9FF; }
+  .d-opt:disabled { opacity: 0.5; cursor: default; }
+  .empty-sub { font-size: 10.5px; color: #64748B; padding: 2px 0; }
+  .tiles-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex: none; }
+  .tile {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    background: #0C0F17; border: 1px solid #1C2436; border-radius: 9px;
+    padding: 7px 9px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .tile:hover { border-color: #00E5FF; }
+  .tile .t { font-size: 11px; font-weight: 700; color: #F1F5F9; }
+  .tile .s { font-size: 9.5px; color: #64748B; font-family: var(--font-mono, "JetBrains Mono", monospace); }
+  .tile.active,
+  .tile.minimal { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.14); }
+  .tile.active .t,
+  .tile.minimal .t { color: #4ADE80; }
+  body.minimized .rail { display: none; }
+  body.minimized #miniHandle { display: flex; }
+  #miniHandle {
+    display: none; width: 100%; height: 100vh; cursor: pointer;
+    background: linear-gradient(180deg, #0E1420, #090C12);
+    border-right: 2px solid #00E5FF; align-items: center; justify-content: center;
+    color: #00E5FF; font-size: 10px; writing-mode: vertical-rl; font-weight: 700;
+  }
+</style>
+</head>
+<body>
+<div id="miniHandle" title="Expand AitherOS Rail">✦ AITHER</div>
+<div class="rail">
+  <div class="card-box">
+    <div class="av-hdr">
+      <span class="dot">●</span>
+      <div class="av-title" id="aitherTitleBtn" data-cmd="app.cmdctr" style="cursor:pointer;" title="Open Aither Mission Control (Right-click: Radial)">Aither <span>Prime</span></div>
+      <button class="icon-btn active" id="modeBtn" title="Push mode: reserves screen space so apps never get covered (click to float over apps)">◧</button>
+      <button class="icon-btn" id="pinBtn" title="Toggle Auto-Hide (hover left edge to slide out)" data-cmd="shell.autohide-left">📌</button>
+      <button class="icon-btn" id="settingsBtn" title="Settings (Click: Workspace Settings · Right-click: awsettings)" data-cmd="settings.open">⚙</button>
+      <button class="icon-btn" title="Minimize Rail to edge handle" data-cmd="shell.minimize-left">—</button>
+    </div>
+    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
+    <div class="btn-row">
+      <button class="pill-dim" data-cmd="shell.sidecar" title="Toggle awcopilot sidecar">✦ awcopilot</button>
+      <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Singular Fairy · Right-click: cycle 3D / Fairy / Both">✦ 3D+Fairy</button>
+      <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
+    </div>
+  </div>
+
+  <div class="card-box mid-scroll">
+    <div class="sec-hdr">
+      <span>● TODAY · NEEDS YOU</span>
+      <span class="ok" id="todayState">● all clear</span>
+    </div>
+    <div id="todayList" style="display:flex;flex-direction:column;gap:6px;">
+      <div class="empty-sub">No pending decisions. Fleet nominal.</div>
+    </div>
+
+    <div class="sec-hdr" style="margin-top:4px;padding-top:6px;border-top:1px solid #182032;cursor:pointer;" data-cmd="app.expeditions" title="Open all Expeditions in Atlas PM">
+      <span>✦ EXPEDITIONS · RUNS ↗</span>
+      <span class="ok" id="expCount">idle</span>
+    </div>
+    <div id="expList" style="display:flex;flex-direction:column;gap:5px;">
+      <div class="empty-sub">Approved runs &amp; sessions track here.</div>
+    </div>
+
+    <div class="btn-row" style="margin-top:auto;padding-top:4px;">
+      <button class="mini-btn" style="flex:1" data-cmd="read.aloud" title="Read top card or highlighted text aloud">Read</button>
+      <button class="mini-btn" style="flex:1" data-cmd="inbox.open">✓ Cards</button>
+      <button class="mini-btn" style="flex:1" data-cmd="app.mail">Mail</button>
+    </div>
+    <input class="todo-in" id="quickTodo" placeholder="+ Quick to-do… (Enter)" />
+  </div>
+
+  <div class="tiles-2">
+    <button class="tile" data-cmd="terminal.open">
+      <div class="t">● awsh</div>
+      <div class="s" id="tAwsh">Ready</div>
+    </button>
+    <button class="tile" id="zenTileBtn" data-cmd="shell.layout-toggle" title="Toggle Zen Mode (full-bleed apps, keeps top bar — Super+Shift+A)">
+      <div class="t">✦ Zen Mode</div>
+      <div class="s" id="tZenSub">Minimal · Zen</div>
+    </button>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  document.querySelectorAll("[data-cmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+  document.getElementById("aitherTitleBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("radial.open");
+  });
+  document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("app.awsettings");
+  });
+  document.getElementById("quickTodo")?.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    const inp = e.currentTarget;
+    const val = String(inp.value || "").trim();
+    if (!val) return;
+    inp.value = "";
+    try {
+      const prev = String((await api.loadNotes?.()) || "");
+      await api.saveNotes?.((prev ? prev.trimEnd() + "\n" : "") + "- [ ] " + val);
+      inp.placeholder = "✓ Added to notes";
+      setTimeout(() => { inp.placeholder = "+ Quick to-do… (Enter)"; }, 1800);
+    } catch {}
+  });
+  document.getElementById("miniHandle")?.addEventListener("click", () => api.run?.("shell.minimize-left"));
+  api.onTab?.((tab) => {
+    if (tab === "__left_min") document.body.classList.add("minimized");
+    else if (tab === "__left_max") document.body.classList.remove("minimized");
+  });
+  function mountPortraitBase(wrap) {
+    if (!wrap || wrap.querySelector("img.av-portrait")) return;
+    const attach = (url, allowFallback = true) => {
+      if (!url || !wrap || wrap.querySelector("img.av-portrait")) return;
+      const img = document.createElement("img");
+      img.className = "av-portrait";
+      img.src = url;
+      img.alt = "Aither";
+      img.onload = () => {
+        wrap.querySelector(".av-fallback")?.remove();
+        if (!img.parentNode) wrap.prepend(img);
+      };
+      img.onerror = () => {
+        img.remove();
+        if (allowFallback) attach("../characters/aither-v2/preview.png", false);
+      };
+    };
+    Promise.resolve(api.getAvatarUrl?.())
+      .then((url) => attach(url || "../characters/aither-v2/preview.png", Boolean(url)))
+      .catch(() => attach("../characters/aither-v2/preview.png", false));
+  }
+
+  function hasWebGL() {
+    try {
+      const c = document.createElement("canvas");
+      return Boolean(c.getContext("webgl2") || c.getContext("webgl"));
+    } catch {
+      return false;
+    }
+  }
+
+  function frameHasLiveCanvas(frame) {
+    try {
+      const doc = frame.contentDocument;
+      if (!doc) return false;
+      const cvs = doc.querySelector("canvas");
+      return Boolean(cvs && cvs.width >= 16 && cvs.height >= 16);
+    } catch {
+      return false;
+    }
+  }
+
+  (async () => {
+    const wrap = document.getElementById("avWrap");
+    if (!wrap) return;
+    // Always mount the crisp Aither V2 portrait directly — do NOT mount a file:// iframe
+    // (Chromium blocks file:// VRM fetches via CORS and paints a solid black canvas over the portrait).
+    mountPortraitBase(wrap);
+  })();
+
+  async function refresh() {
+    try {
+      const t = await api.getTelemetry?.();
+      if (t) {
+        document.getElementById("tAwsh").textContent = t.awshOk ? "Ready" : "Standby";
+      }
+      const inb = await api.getInbox?.();
+      const stEl = document.getElementById("todayState");
+      const list = document.getElementById("todayList");
+      if (Array.isArray(inb) && inb.length > 0) {
+        stEl.className = "warn";
+        stEl.textContent = `● ${inb.length} waiting`;
+        list.innerHTML = "";
+        for (const item of inb.slice(0, 5)) {
+          const card = document.createElement("div");
+          card.className = "d-card";
+          const title = document.createElement("div");
+          title.className = "d-title";
+          const dot = document.createElement("span");
+          dot.className = "d-dot";
+          dot.textContent = "●";
+          const tt = document.createElement("span");
+          tt.textContent = String(item.title || item.summary || item.id || "Decision");
+          title.append(dot, tt);
+          card.appendChild(title);
+          if (item.summary && item.summary !== item.title) {
+            const sum = document.createElement("div");
+            sum.className = "d-sum";
+            sum.textContent = String(item.summary);
+            card.appendChild(sum);
+          }
+          const opts = Array.isArray(item.options) ? item.options.slice(0, 2) : [];
+          if (opts.length) {
+            const row = document.createElement("div");
+            row.className = "d-acts";
+            for (const o of opts) {
+              const b = document.createElement("button");
+              b.className = "d-opt" + (o.recommended ? " pri" : "");
+              b.textContent = String(o.label || o.key);
+              b.title = String(o.consequence || o.label || o.key);
+              b.addEventListener("click", async () => {
+                b.disabled = true;
+                b.textContent = "Sending…";
+                try {
+                  await api.answerCard?.(item.id, o.key);
+                  setTimeout(refresh, 400);
+                } catch {
+                  b.disabled = false;
+                }
+              });
+              row.appendChild(b);
+            }
+            card.appendChild(row);
+          }
+          list.appendChild(card);
+        }
+      } else {
+        stEl.className = "ok";
+        stEl.textContent = "● all clear";
+        list.innerHTML = `<div class="empty-sub">No pending decisions. Fleet nominal.</div>`;
+      }
+
+      function formatExpeditionTitle(raw, fallbackId) {
+        let s = String(raw || fallbackId || "Run").replace(/\s+/g, " ").trim();
+        s = s.replace(/^(?:atlas:)?task_[a-z0-9_-]+(?::run_[a-z0-9_-]+)?\s*[-:—|]*\s*/i, "");
+        s = s.replace(/^\[awrise:[^\]]+\]\s*/i, "");
+        s = s.replace(/^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*/i, "");
+        s = s.replace(/^\s*[-:—|]+\s*/, "").trim();
+        return s || String(fallbackId || raw || "Run").trim();
+      }
+
+      const exps = await api.getExpeditions?.();
+      const expEl = document.getElementById("expList");
+      const expCt = document.getElementById("expCount");
+      if (expEl && Array.isArray(exps) && exps.length > 0) {
+        if (expCt) { expCt.className = "ok"; expCt.textContent = `${exps.length} tracked`; }
+        expEl.innerHTML = "";
+        for (const item of exps.slice(0, 6)) {
+          const card = document.createElement("div");
+          card.className = "d-card";
+          card.style.cursor = "pointer";
+          const rawTitle = String(item.title || item.id || "Run");
+          const cleanTitle = formatExpeditionTitle(rawTitle, item.id);
+          card.title = `${cleanTitle}${item.id ? ` (${item.id})` : ""}`;
+          const title = document.createElement("div");
+          title.className = "d-title";
+          const dot = document.createElement("span");
+          dot.className = "d-dot" + (item.pending_gates > 0 ? "" : " exp");
+          dot.textContent = "●";
+          const tt = document.createElement("span");
+          tt.textContent = cleanTitle;
+          title.append(dot, tt);
+          const sub = document.createElement("div");
+          sub.className = "d-sum";
+          sub.textContent = `${item.status || "active"}${item.id ? " · " + String(item.id).slice(0, 12) : ""}`;
+          card.append(title, sub);
+          card.addEventListener("click", () => {
+            if (item.fullId || item.kind === "expedition") api.run?.("expedition.open", item.fullId || item.id || "");
+            else if (item.kind === "run") api.run?.("terminal.open");
+            else api.run?.("inbox.open");
+          });
+          expEl.appendChild(card);
+        }
+      } else if (expEl) {
+        if (expCt) { expCt.className = "ok"; expCt.textContent = "idle"; }
+        expEl.innerHTML = `<div class="empty-sub">Approved runs &amp; sessions track here.</div>`;
+      }
+    } catch {}
+  }
+  const modeBtn = document.getElementById("modeBtn");
+  const pinBtn = document.getElementById("pinBtn");
+  function syncLeftModeUi(st) {
+    if (!st || typeof st !== "object") return;
+    const isOverlay = Boolean(st.leftOverlay);
+    if (modeBtn) {
+      modeBtn.textContent = isOverlay ? "❐" : "◧";
+      modeBtn.classList.toggle("active", !isOverlay);
+      modeBtn.title = isOverlay
+        ? "Float/Overlay mode: draws over apps without reflowing (click to push apps aside)"
+        : "Push mode: reserves screen space so apps never get covered (click to float over apps)";
+    }
+    if (pinBtn) {
+      pinBtn.classList.toggle("active", !st.autoHideLeft);
+      pinBtn.title = st.autoHideLeft
+        ? "Auto-Hide ON (hover left edge to slide out — click to pin)"
+        : "Pinned ON (click to auto-hide on edge hover)";
+    }
+    const zenBtn = document.getElementById("zenTileBtn");
+    const zenSub = document.getElementById("tZenSub");
+    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
+    if (zenBtn) {
+      zenBtn.classList.toggle("active", isZen);
+      zenBtn.classList.toggle("minimal", isZen);
+    }
+    if (zenSub) zenSub.textContent = isZen ? "Active · Exit" : "Minimal · Zen";
+  }
+  modeBtn?.addEventListener("click", async () => {
+    try {
+      const next = await api.toggleLeftOverlay?.();
+      if (next) syncLeftModeUi(next);
+      else api.run?.("shell.left-overlay");
+    } catch {
+      api.run?.("shell.left-overlay");
+    }
+  });
+  api.onShellState?.((st) => syncLeftModeUi(st));
+  api.getShellState?.().then((st) => syncLeftModeUi(st)).catch(() => {});
+
+  const modeCycle = ["both", "avatar", "fairy"];
+  const modeLabels = { both: "✦ 3D+Fairy", avatar: "✦ 3D Only", fairy: "✦ Fairy" };
+  let modeIdx = 0;
+  const avBtn = document.getElementById("avatarModeBtn");
+  avBtn?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    modeIdx = (modeIdx + 1) % modeCycle.length;
+    const m = modeCycle[modeIdx];
+    avBtn.textContent = modeLabels[m];
+    api.run?.(`display.mode.${m}`);
+  });
+
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>

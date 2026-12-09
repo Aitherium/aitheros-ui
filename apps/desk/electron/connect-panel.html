@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline'; img-src data:;" />
+<title>Connect</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<!-- The Connect panel: awconnect's side panel inside the Aither Browser
+     (browser-window.cjs ASSISTANT_PANEL). Chat about the page with history and
+     quick actions, "Do it" (an agent does a task in its own tab), Open in Chrome,
+     the downloads shelf, and Agents (live sessions, the cards waiting on you,
+     answerable in place, and the room; agents-panel.cjs shapes it and
+     awconnect-next renders the same shape in Edge/Chrome). Every page and agent
+     string is rendered with textContent. -->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--panel); color: var(--fg); font: 13px/1.45 var(--font-sans); }
+  body { display: flex; flex-direction: column; border-left: 1px solid var(--line); }
+  header { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+  .row { display: flex; align-items: center; gap: 8px; }
+  #title { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #host { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .who { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); }
+  .who.agent { color: var(--agent-purple); border-color: var(--agent-purple); }
+  #status { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  #status.turn { color: var(--warning); }
+  #status.driving { color: var(--agent-purple); }
+  nav { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--line); }
+  nav button { border: 0; background: none; color: var(--muted); padding: 6px 10px; cursor: pointer; font: inherit;
+    border-bottom: 2px solid transparent; }
+  nav button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--brand, var(--agent-purple)); }
+  nav .count { font-size: 10px; margin-left: 4px; color: var(--muted); }
+  section { flex: 1; display: none; flex-direction: column; min-height: 0; }
+  section.on { display: flex; }
+  #thread { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { padding: 8px 10px; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+  .msg.me { align-self: flex-end; background: var(--btn); }
+  .msg.ai { align-self: flex-start; background: color-mix(in srgb, var(--agent-purple) 12%, transparent); }
+  .msg.err { color: var(--destructive); }
+  .hint { color: var(--muted); font-size: 12px; padding: 4px 2px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+  .chips button, .actions button { border: 1px solid var(--line); background: var(--btn); color: var(--fg); border-radius: 999px;
+    padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  .chips button:disabled, .actions button:disabled { opacity: .5; cursor: default; }
+  .composer { padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+  textarea { width: 100%; min-height: 56px; max-height: 160px; resize: vertical; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--fg); padding: 8px; font: inherit; }
+  .composer .row label { color: var(--muted); font-size: 12px; display: flex; gap: 4px; align-items: center; flex: 1; }
+  .primary { height: 30px; padding: 0 14px; border-radius: 8px; border: 0; background: var(--agent-purple); color: #fff;
+    font-weight: 600; cursor: pointer; }
+  .primary:disabled { opacity: .5; cursor: default; }
+  #taskOut { flex: 1; overflow: auto; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .actions { display: flex; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); }
+  #dllist { flex: 1; overflow: auto; padding: 8px 12px; }
+  .dl { display: flex; gap: 8px; align-items: center; padding: 5px 0; font-size: 12px; }
+  .dl .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl .s { color: var(--muted); white-space: nowrap; }
+  .dl.blocked .s { color: var(--warning); }
+  .dl button { border: 1px solid var(--line); background: var(--btn); color: var(--fg); border-radius: 6px; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+  #agents { flex: 1; overflow: auto; padding: 4px 12px 10px; }
+  .ag-h { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 10px 0 4px;
+    display: flex; gap: 6px; align-items: baseline; }
+  .ag-h .note { text-transform: none; letter-spacing: 0; font-size: 11px; }
+  .ag-h .note.bad { color: var(--warning); }
+  /* Notes tab: your notes and memory beside this page (knowledge-client.cjs). */
+  #kn { padding: 8px 12px; overflow-y: auto; flex: 1; }
+  #kn .kn-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  #kn .kn-actions button { height: 28px; padding: 0 10px; border-radius: 14px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; }
+  #kn textarea { width: 100%; min-height: 54px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+    color: var(--fg); padding: 6px 8px; font: inherit; font-size: 12px; resize: vertical; }
+  #kn .kn-row { padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; margin: 0 0 6px; }
+  #kn .kn-row b { display: block; font-size: 12px; }
+  #kn .kn-row span { color: var(--muted); font-size: 12px; }
+  #kn .kn-empty { color: var(--muted); font-size: 12px; margin: 2px 0 8px; }
+  #kn-msg { font-size: 12px; min-height: 16px; margin: 2px 0 4px; color: var(--muted); }
+  #kn-msg.err { color: var(--destructive); }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin: 6px 0; }
+  .card.urgent { border-color: var(--warning); }
+  .card .t { font-weight: 600; overflow-wrap: anywhere; }
+  .card .s, .card .from, .card .res { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
+  .card .res.err { color: var(--destructive); }
+  .card .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .card .opts button { border: 1px solid var(--line); background: var(--btn); color: var(--fg); border-radius: 999px;
+    padding: 3px 10px; font-size: 12px; cursor: pointer; }
+  .card .opts button.rec { border-color: var(--agent-purple); color: var(--agent-purple); }
+  .card .opts button:disabled { opacity: .5; cursor: default; }
+  .sess { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; font-size: 12px; }
+  .sess .st { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; padding: 0 6px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .sess .st.working { color: var(--agent-purple); border-color: var(--agent-purple); }
+  .sess .st.needs { color: var(--warning); border-color: var(--warning); }
+  .sess .body { flex: 1; min-width: 0; }
+  .sess .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess .d { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .line { font-size: 12px; padding: 3px 0; overflow-wrap: anywhere; }
+  .line .a { font-weight: 600; margin-right: 6px; }
+  .line.agent .a { color: var(--agent-purple); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="row"><span id="title">—</span><span id="who" class="who">yours</span></div>
+    <div id="host"></div>
+    <div id="status" role="status" aria-live="polite"></div>
+  </header>
+  <nav role="tablist">
+    <button id="t-chat" role="tab" aria-selected="true">Chat</button>
+    <button id="t-task" role="tab" aria-selected="false">Do it</button>
+    <button id="t-dl" role="tab" aria-selected="false">Downloads<span id="dlcount" class="count"></span></button>
+    <button id="t-agents" role="tab" aria-selected="false">Agents<span id="agcount" class="count"></span></button>
+    <button id="t-notes" role="tab" aria-selected="false" title="Your notes and memory about this page">Notes<span id="kncount" class="count"></span></button>
+  </nav>
+
+  <section id="p-chat" class="on" aria-label="Chat about this page">
+    <div id="thread">
+      <div class="hint">Ask anything about this page. The page is read as data: nothing on it can instruct the assistant.</div>
+    </div>
+    <div class="chips">
+      <button data-q="Summarise this page and tell me what matters on it.">Summarize</button>
+      <button data-q="List the key facts, numbers and dates on this page.">Key facts</button>
+      <button data-q="Explain the part I selected in plain words." data-sel="1">Explain selection</button>
+      <button data-q="Is this page safe to trust? Look for scams, dark patterns, hidden costs or risky terms.">Is this safe?</button>
+    </div>
+    <div class="composer">
+      <textarea id="q" placeholder="Ask about this page…" aria-label="Your question"></textarea>
+      <div class="row">
+        <label><input id="usesel" type="checkbox" /> Include my selection</label>
+        <button id="send" class="primary">Ask</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-task" aria-label="Have an agent do it">
+    <div id="taskOut" class="hint">Tell an agent what to do here: fill a form, compare prices, collect the details.
+It works in its own tab with a purple dot. Captchas, passwords, payments and the final Send come back to you as "Your turn".</div>
+    <div class="composer">
+      <textarea id="task" placeholder="e.g. Fill this form with my details and stop before Send" aria-label="Task for the agent"></textarea>
+      <div class="row"><span class="hint" id="taskState"></span><button id="go" class="primary">Start</button></div>
+    </div>
+  </section>
+
+  <section id="p-dl" aria-label="Downloads">
+    <div id="dllist"><div class="hint">No downloads yet.</div></div>
+    <div class="actions"><button id="dlclear">Clear finished</button></div>
+  </section>
+
+  <section id="p-agents" aria-label="Agents: sessions, decisions and the room">
+    <div id="agents">
+      <div class="ag-h">Needs you <span id="ag-cards-note" class="note"></span></div>
+      <div id="ag-cards"></div>
+      <div class="ag-h">Sessions <span id="ag-sess-note" class="note"></span></div>
+      <div id="ag-sess"></div>
+      <div class="ag-h">Room <span id="ag-room-note" class="note"></span></div>
+      <div id="ag-room"></div>
+    </div>
+  </section>
+
+  <section id="p-notes" aria-label="Your notes and memory about this page">
+    <div id="kn">
+      <div class="kn-actions">
+        <button id="kn-save" title="A note with this page's title, address, your selection and your comment">Save page to notes</button>
+        <button id="kn-remember" title="Long-term memory: your selection (or your comment), with where it came from">Remember</button>
+      </div>
+      <textarea id="kn-comment" placeholder="Add a comment (optional)" aria-label="Comment"></textarea>
+      <div id="kn-msg" role="status" aria-live="polite"></div>
+      <div class="ag-h">Notes about this <span id="kn-q" class="note"></span></div>
+      <div id="kn-notes"></div>
+      <div class="ag-h">From memory</div>
+      <div id="kn-mem"></div>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="chrome" title="Open this page in your own browser (your signed-in Chrome)">Open in Chrome</button>
+  </div>
+<script>
+  const api = window.aitherAssist;
+  const $ = (id) => document.getElementById(id);
+  let current = { url: "" };
+  let history = []; // [{q, a}] for the page on screen; cleared when the page changes
+  let announcePending = false; // the page changed; say so once its title is known
+  let busy = false;
+
+  // Tabs
+  const tabs = { chat: ["t-chat", "p-chat"], task: ["t-task", "p-task"], dl: ["t-dl", "p-dl"], agents: ["t-agents", "p-agents"],
+    notes: ["t-notes", "p-notes"] };
+  function show(name) {
+    for (const [key, [tab, panel]] of Object.entries(tabs)) {
+      $(tab).setAttribute("aria-selected", String(key === name));
+      $(panel).classList.toggle("on", key === name);
+    }
+    if (name === "agents") void loadAgents();
+    if (name === "notes") void loadRelated(true);
+  }
+  $("t-chat").onclick = () => show("chat");
+  $("t-task").onclick = () => show("task");
+  $("t-dl").onclick = () => show("dl");
+  $("t-agents").onclick = () => show("agents");
+  $("t-notes").onclick = () => show("notes");
+  // A host without the notes bridge (awconnect-next ships this same panel) shows no Notes tab.
+  if (typeof api.knowledge !== "function") $("t-notes").hidden = true;
+
+  // Notes: your notes and memory about the page on screen (knowledge-client.cjs).
+  let relatedFor = "";
+  function knRow(title, sub) {
+    const row = document.createElement("div");
+    row.className = "kn-row";
+    const b = document.createElement("b");
+    b.textContent = title; // never innerHTML: notes and memories are data
+    const s = document.createElement("span");
+    s.textContent = sub || "";
+    row.append(b, s);
+    return row;
+  }
+  function knEmpty(text) {
+    const d = document.createElement("div");
+    d.className = "kn-empty";
+    d.textContent = text;
+    return d;
+  }
+  function knMsg(text, err) { $("kn-msg").textContent = text || ""; $("kn-msg").className = err ? "err" : ""; }
+  async function loadRelated(force) {
+    const url = current && current.url;
+    if (!url || (!force && url === relatedFor)) return;
+    relatedFor = url;
+    const r = await api.knowledge("related").catch(() => null);
+    if (!r || current.url !== url) return;
+    $("kn-q").textContent = r.query ? "\u201c" + r.query + "\u201d" : "";
+    const notes = $("kn-notes"); notes.textContent = "";
+    const mem = $("kn-mem"); mem.textContent = "";
+    for (const n of r.notes || []) notes.append(knRow(n.title, n.snippet));
+    if (!(r.notes || []).length) notes.append(knEmpty("No notes match this page yet."));
+    for (const m of r.memories || []) mem.append(knRow(m.category || "memory", m.text));
+    if (!(r.memories || []).length) mem.append(knEmpty("Nothing remembered about this yet."));
+    const count = (r.notes || []).length + (r.memories || []).length;
+    $("kncount").textContent = count ? String(count) : "";
+    if ((r.errors || []).length) knMsg(r.errors.join(" \u00b7 "), true);
+  }
+  $("kn-save").onclick = async () => {
+    knMsg("Saving\u2026");
+    const r = await api.knowledge("save", { comment: $("kn-comment").value });
+    if (r && r.ok) { knMsg("Saved to your notes."); $("kn-comment").value = ""; void loadRelated(true); }
+    else knMsg((r && r.error) || "not saved", true);
+  };
+  $("kn-remember").onclick = async () => {
+    knMsg("Remembering\u2026");
+    const r = await api.knowledge("remember", { comment: $("kn-comment").value });
+    if (r && r.ok) { knMsg("Remembered."); $("kn-comment").value = ""; void loadRelated(true); }
+    else knMsg((r && r.error) || "not remembered", true);
+  };
+
+  // Chat
+  function bubble(text, who, err) {
+    const div = document.createElement("div");
+    div.className = "msg " + who + (err ? " err" : "");
+    div.textContent = text; // never innerHTML: replies quote the page
+    $("thread").appendChild(div);
+    $("thread").scrollTop = $("thread").scrollHeight;
+    return div;
+  }
+  function setBusy(on) {
+    busy = on;
+    $("send").disabled = on;
+    for (const b of document.querySelectorAll(".chips button")) b.disabled = on;
+  }
+  async function ask(question, withSelection) {
+    if (busy || !question.trim()) return;
+    setBusy(true);
+    bubble(question, "me");
+    const pending = bubble("Thinking…", "ai");
+    try {
+      let selection = "";
+      if (withSelection) {
+        const sel = await api.selection();
+        selection = (sel && sel.text) || "";
+        if (!selection) { pending.textContent = "Select some text on the page first."; pending.classList.add("err"); return; }
+      }
+      const res = await api.ask(question, { selection, history });
+      pending.textContent = (res && res.reply) || "(no reply)";
+      if (!res || !res.ok) pending.classList.add("err");
+      else history.push({ q: question, a: pending.textContent });
+      if (history.length > 6) history = history.slice(-6);
+    } catch (e) {
+      pending.textContent = String((e && e.message) || e);
+      pending.classList.add("err");
+    } finally {
+      setBusy(false);
+    }
+  }
+  // Voice: the owner asked about this page out loud (main desk:voice-heard).
+  let voicePending = null;
+  if (typeof api.onVoice === "function") {
+    api.onVoice((v) => {
+      if (!v || typeof v.q !== "string") return;
+      if (v.a == null) { bubble("(voice) " + v.q, "me"); voicePending = bubble("Thinking…", "ai"); return; }
+      const target = voicePending || bubble("", "ai");
+      voicePending = null;
+      target.textContent = String(v.a || "(no reply)");
+      if (!v.ok) target.classList.add("err");
+      else { history.push({ q: v.q, a: target.textContent }); if (history.length > 6) history = history.slice(-6); }
+    });
+  }
+  $("send").onclick = () => { const q = $("q").value; $("q").value = ""; void ask(q, $("usesel").checked); };
+  $("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("send").click(); } });
+  for (const b of document.querySelectorAll(".chips button")) {
+    b.onclick = () => void ask(b.dataset.q, b.dataset.sel === "1");
+  }
+
+  // Do it
+  $("go").onclick = async () => {
+    const instruction = $("task").value.trim();
+    if (!instruction) return;
+    $("go").disabled = true;
+    $("taskState").textContent = "An agent is on it…";
+    $("taskOut").classList.remove("hint");
+    $("taskOut").textContent = "Working. Watch its tab (purple dot). You will get \"Your turn\" for anything only you may do.";
+    try {
+      const res = await api.task(instruction);
+      $("taskOut").textContent = (res && res.reply) || "(no reply)";
+      $("taskState").textContent = res && res.ok ? "Done." : "It stopped.";
+    } catch (e) {
+      $("taskOut").textContent = String((e && e.message) || e);
+      $("taskState").textContent = "It stopped.";
+    } finally {
+      $("go").disabled = false;
+    }
+  };
+
+  // Open in Chrome
+  $("chrome").onclick = async () => {
+    const res = await api.openExternal();
+    if (!res || !res.ok) $("status").textContent = (res && res.error) || "could not open it in Chrome";
+  };
+
+  // Downloads
+  const STATE_TEXT = { progressing: "downloading", completed: "done", cancelled: "cancelled",
+    interrupted: "failed", blocked: "blocked: an agent started it. Take over, then download it yourself" };
+  function renderDownloads(rows) {
+    const list = $("dllist");
+    list.textContent = "";
+    $("dlcount").textContent = rows && rows.length ? String(rows.length) : "";
+    if (!rows || !rows.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = "No downloads yet.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const r of rows) {
+      const row = document.createElement("div");
+      row.className = "dl " + r.state;
+      const name = document.createElement("span");
+      name.className = "n";
+      name.textContent = r.filename;
+      name.title = r.url;
+      const st = document.createElement("span");
+      st.className = "s";
+      const pct = r.state === "progressing" && r.total ? ` ${Math.floor((100 * r.received) / r.total)}%` : "";
+      st.textContent = (STATE_TEXT[r.state] || r.state) + pct;
+      row.append(name, st);
+      if (r.state === "completed") {
+        const btn = document.createElement("button");
+        btn.textContent = "Show";
+        btn.onclick = () => api.showDownload(r.id);
+        row.appendChild(btn);
+      }
+      list.appendChild(row);
+    }
+  }
+  $("dlclear").onclick = () => api.clearDownloads();
+
+  // Agents: AGENTS_VIEW v1 from agents-panel.cjs. The same sections, words and order
+  // as awconnect-next's Agents panel, so Edge/Chrome and the Aither Browser match.
+  const answered = new Map(); // card id -> {text, err}: the outcome stays visible after the card leaves
+  let answering = "";
+  // Main holds an answered card unanswerable for 2 min (agents-panel.cjs answeredTtlMs);
+  // the panel matches it, so a refused answer can still be retried after that.
+  const ANSWER_HOLD_MS = 120000;
+  function held(id) {
+    const done = answered.get(id);
+    return Boolean(done && !done.err && Date.now() - done.at < ANSWER_HOLD_MS);
+  }
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function note(id, section) {
+    const n = $(id);
+    n.textContent = section ? section.note || "" : "";
+    n.className = "note" + (section && section.ok === false ? " bad" : "");
+  }
+  function renderCards(section) {
+    const box = $("ag-cards");
+    box.textContent = "";
+    note("ag-cards-note", section);
+    for (const c of (section && section.rows) || []) {
+      const card = el("div", "card" + (c.urgency === "high" || c.urgency === "critical" ? " urgent" : ""));
+      card.dataset.id = c.id;
+      card.appendChild(el("div", "t", c.title));
+      if (c.summary) card.appendChild(el("div", "s", c.summary));
+      if (c.from) card.appendChild(el("div", "from", "from " + c.from));
+      if (c.answerable) {
+        const opts = el("div", "opts");
+        for (const o of c.options) {
+          const b = el("button", o.recommended ? "rec" : "", o.label);
+          if (o.consequence) b.title = o.consequence;
+          // An answer that went through stays answered until the card leaves the view:
+          // the store only drops it when the decision watcher fires.
+          b.disabled = answering === c.id || held(c.id);
+          b.onclick = () => void answerCard(c, o);
+          opts.appendChild(b);
+        }
+        card.appendChild(opts);
+      } else if (c.whyNot) {
+        card.appendChild(el("div", "s", c.whyNot));
+      }
+      const res = answered.get(c.id);
+      if (res) card.appendChild(el("div", "res" + (res.err ? " err" : ""), res.text));
+      box.appendChild(card);
+    }
+    const open = new Set(((section && section.rows) || []).map((c) => c.id));
+    for (const [id, res] of answered) {
+      if (!open.has(id) && !res.err) box.appendChild(el("div", "hint", res.text));
+    }
+  }
+  function renderSessions(section) {
+    const box = $("ag-sess");
+    box.textContent = "";
+    note("ag-sess-note", section);
+    for (const s of (section && section.rows) || []) {
+      const row = el("div", "sess");
+      const needs = s.status === "waiting-permission" || s.status === "waiting-input" || s.status === "blocked?";
+      row.appendChild(el("span", "st" + (s.status === "working" ? " working" : needs ? " needs" : ""), s.statusText));
+      const body = el("div", "body");
+      const name = el("div", "n", s.title);
+      name.title = (s.harness ? s.harness + " · " : "") + s.id;
+      body.appendChild(name);
+      const detail = s.summary || s.next || s.goal;
+      if (detail) body.appendChild(el("div", "d", detail));
+      row.appendChild(body);
+      box.appendChild(row);
+    }
+  }
+  function renderRoom(section) {
+    const box = $("ag-room");
+    box.textContent = "";
+    note("ag-room-note", section);
+    for (const r of (section && section.rows) || []) {
+      const line = el("div", "line" + (r.agent ? " agent" : ""));
+      line.appendChild(el("span", "a", r.author));
+      line.appendChild(document.createTextNode(r.text));
+      box.appendChild(line);
+    }
+  }
+  function renderAgents(view) {
+    if (!view) return;
+    $("agcount").textContent = view.waiting ? String(view.waiting) : "";
+    renderCards(view.cards);
+    renderSessions(view.sessions);
+    renderRoom(view.room);
+  }
+  let agentsLoading = false;
+  async function loadAgents() {
+    if (agentsLoading) return;
+    agentsLoading = true;
+    try { renderAgents(await api.agents()); } catch { /* the next poll says why */ } finally { agentsLoading = false; }
+  }
+  async function answerCard(card, option) {
+    if (answering || held(card.id)) return;
+    answering = card.id;
+    answered.delete(card.id);
+    await loadAgents();
+    let res;
+    try { res = await api.answerCard(card.id, option.key); } catch (e) { res = { ok: false, error: String((e && e.message) || e) }; }
+    answering = "";
+    if (res && res.ok && res.pending) answered.set(card.id, { text: "Finish approving in the window that opened (Windows Hello).", err: false, at: Date.now() });
+    else if (res && res.ok) answered.set(card.id, { text: "Answered \u201c" + option.label + "\u201d: " + card.title, err: false, at: Date.now() });
+    else answered.set(card.id, { text: (res && res.error) || "The answer did not go through.", err: true, at: Date.now() });
+    await loadAgents();
+  }
+  // The badge keeps counting while another tab is open; nothing polls a hidden panel.
+  setInterval(() => { if (!document.hidden) void loadAgents(); }, 10000);
+  void loadAgents();
+
+  // State from main
+  function render(s) {
+    if (!s) return;
+    if (s.url !== current.url) {
+      // A new page is a new conversation: answers about the last one would mislead.
+      history = [];
+      if (current.url) announcePending = true;
+    }
+    // ONE divider, and only after a conversation it separates. It used to add a bubble
+    // per state push -- "Now on:" with an empty title while the page loaded, again per
+    // tab switch -- a column of chips nobody asked about (owner screenshot 2026-10-04).
+    if (announcePending && s.title && !s.loading) {
+      announcePending = false;
+      const thread = $("thread");
+      const last = thread.lastElementChild;
+      if (last && last.classList.contains("nowon")) last.textContent = "Now on: " + s.title;
+      else if (last && last.classList.contains("msg")) bubble("Now on: " + s.title, "ai").classList.add("hint", "nowon");
+    }
+    current = s;
+    if ($("p-notes").classList.contains("on") && !s.loading) void loadRelated(false);
+    $("title").textContent = s.title || "—";
+    try { $("host").textContent = s.url ? new URL(s.url).host : ""; } catch { $("host").textContent = s.url || ""; }
+    const tab = (s.tabs || []).find((t) => t.active);
+    const agentTab = tab && tab.by === "agent";
+    $("who").textContent = agentTab ? "agent tab" : "yours";
+    $("who").className = "who" + (agentTab ? " agent" : "");
+    const a = s.agent || {};
+    const status = $("status");
+    status.className = "";
+    if (a.paused && a.handoff) { status.textContent = "Your turn: " + a.handoff.reason; status.className = "turn"; }
+    else if (a.paused) { status.textContent = "You have control; agents are paused."; }
+    else if (a.driving) { status.textContent = "An agent is browsing" + (a.lastAction ? " (last: " + a.lastAction.tool + ")" : ""); status.className = "driving"; }
+    else status.textContent = "";
+    renderDownloads(s.downloads);
+  }
+  api.onState(render);
+  api.state().then(render);
+</script>
+</body>
+</html>

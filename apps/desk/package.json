@@ -1,0 +1,253 @@
+{
+  "name": "aitheros",
+  "version": "0.1.50",
+  "description": "AitherOS: your Aitherium agent, browser and workspace on the desktop.",
+  "author": {
+    "name": "Aitherium",
+    "email": "hello@aitherium.com",
+    "url": "https://aitherium.com"
+  },
+  "desktopName": "aitheros.desktop",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://github.com/Aitherium/aitheros-ui#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aitherium/aitheros-ui.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Aitherium/aitheros-ui/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "allowScripts": {
+    "@swc/core@1.15.46": true,
+    "github:castlabs/electron-releases#62e98b31d8bbfbc70bdc971c6e24b0339e6826d3": true,
+    "electron-winstaller@5.4.0": true,
+    "esbuild@0.28.1": true,
+    "fsevents@2.3.3": true
+  },
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
+    "dev:unified": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron electron/unified/unified-main.cjs\"",
+    "start:unified": "electron electron/unified/unified-main.cjs",
+    "start:legacy": "electron electron/main.cjs",
+    "test:unified": "node --test electron/unified/*.test.cjs && vitest run src/unified",
+    "build": "tsc -b && vite build",
+    "build:pg-only": "node scripts/filter-pg.mjs && npm run build && node scripts/filter-pg.mjs --dist",
+    "test": "npm run test:node && npm run test:renderer",
+    "test:node": "node --test electron/*.test.cjs electron/unified/*.test.cjs scripts/*.test.cjs",
+    "test:renderer": "vitest run",
+    "lint": "eslint .",
+    "start": "electron .",
+    "demo": "npm run build && electron .",
+    "assets:check": "node scripts/check-assets.cjs",
+    "assets:release": "node scripts/check-assets.cjs --release",
+    "native:build": "node scripts/build-native.cjs",
+    "native:test": "node scripts/test-native.cjs",
+    "audit:production": "npm audit --omit=dev --audit-level=high",
+    "check": "npm run lint && npm test && npm run assets:check && npm run audit:production && npm run build",
+    "soak:memory": "node scripts/mem-soak.cjs",
+    "dist:linux": "npm run build && node scripts/build-linux.cjs",
+    "dist:appimage": "npm run build && electron-builder --linux AppImage --publish never",
+    "dist:windows": "npm run native:build && npm run native:test && npm run build && electron-builder --win nsis --publish never",
+    "dist:mac": "npm run native:build && npm run native:test && npm run build && electron-builder --mac dmg zip --publish never",
+    "dist:pg-windows": "npm run build:pg-only && electron-builder --win nsis --publish never",
+    "dist:pg-linux": "npm run build:pg-only && electron-builder --linux AppImage --publish never",
+    "dist:pg-mac": "npm run build:pg-only && electron-builder --mac dmg zip --publish never",
+    "test:avatar-rightclick": "electron electron/avatar-rightclick-smoke.cjs",
+    "test:body-fit": "electron electron/body-fit-smoke.cjs",
+    "test:console": "electron electron/console-smoke.cjs",
+    "test:intent-bar": "electron electron/intent-bar-smoke.cjs",
+    "desk-tools": "node scripts/desk-tools.cjs",
+    "voices:sync": "node electron/sync-agent-voices.cjs",
+    "voices:check": "node electron/sync-agent-voices.cjs --check",
+    "awkit:sync": "node ../../packages/awkit-shell/sync-awkit-shell.cjs",
+    "awkit:check": "node ../../packages/awkit-shell/sync-awkit-shell.cjs --check",
+    "test:browser": "electron electron/browser-smoke.cjs",
+    "test:browser-parity": "electron electron/browser-parity-smoke.cjs",
+    "test:browser-widevine": "electron electron/browser-widevine-smoke.cjs",
+    "test:browser-internal": "electron electron/browser-internal-smoke.cjs",
+    "test:explore": "electron electron/explore-smoke.cjs",
+    "test:connect-panel": "electron electron/connect-panel-smoke.cjs",
+    "test:overlay-host": "electron electron/overlay-host-smoke.cjs",
+    "test:fairy-dock": "electron electron/fairy-dock-smoke.cjs",
+    "test:fairy-cluster": "electron electron/fairy-cluster-proof.cjs",
+    "test:needs-you": "electron electron/needs-you-smoke.cjs",
+    "test:space": "electron electron/space-smoke.cjs",
+    "test:fleet": "electron electron/fleet-smoke.cjs",
+    "test:launcher": "electron electron/launcher-render-smoke.cjs",
+    "test:command-center": "electron electron/command-center-smoke.cjs",
+    "test:launcher-search": "electron electron/launcher-search-smoke.cjs",
+    "test:browser-tabs": "electron electron/browser-tabs-smoke.cjs",
+    "test:layout-canvas": "electron electron/layout-canvas-smoke.cjs",
+    "test:terminal": "electron electron/terminal-smoke.cjs",
+    "test:search": "electron electron/search-smoke.cjs",
+    "test:taskbar": "electron electron/taskbar-smoke.cjs",
+    "test:overlay": "electron electron/overlay-smoke.cjs",
+    "test:awconnect-builtin": "electron electron/awconnect-builtin-smoke.cjs",
+    "test:awconnect-webauth": "electron electron/awconnect-webauth-smoke.cjs",
+    "test:smoke:browser": "npm run test:browser && npm run test:browser-internal && npm run test:browser-tabs && npm run test:connect-panel",
+    "native:fetch": "node scripts/fetch-native-helper.cjs",
+    "game-stage": "node electron/game-stage-runner.cjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@pixiv/three-vrm": "^3.4.4",
+    "@pixiv/three-vrm-animation": "^3.4.4",
+    "@pmndrs/assets": "^1.7.0",
+    "@react-three/drei": "^10.7.7",
+    "@react-three/fiber": "^9.4.2",
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.5",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.182.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "@vitejs/plugin-react-swc": "^4.2.2",
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0",
+    "electron": "git+https://github.com/castlabs/electron-releases.git#v39.8.10+wvcus",
+    "electron-builder": "^26.15.7",
+    "eslint": "^10.8.0",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-refresh": "^0.5.3",
+    "globals": "^17.8.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "three": "^0.182.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.46.4",
+    "vite": "^7.2.5",
+    "vitest": "^4.0.14",
+    "wait-on": "^9.0.3"
+  },
+  "build": {
+    "appId": "com.xikhar.awdesk",
+    "productName": "AitherOS",
+    "copyright": "Copyright © Aitherium",
+    "asar": true,
+    "electronDownload": {
+      "mirror": "https://github.com/castlabs/electron-releases/releases/download/"
+    },
+    "afterPack": "scripts/vmp-sign.cjs",
+    "afterSign": "scripts/vmp-sign.cjs",
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "enableCookieEncryption": true
+    },
+    "directories": {
+      "output": "release"
+    },
+    "protocols": [
+      {
+        "name": "AitherOS",
+        "schemes": [
+          "aitheros",
+          "desk"
+        ]
+      }
+    ],
+    "files": [
+      "dist/**/*",
+      "electron/**/*.cjs",
+      "electron/**/*.{html,css,json,js,svg,png}",
+      "!electron/**/*.test.cjs",
+      "vendor/hotbar-manifest.json",
+      "vendor/stratagems.json",
+      "vendor/awkit-shell/**/*",
+      "!vendor/awkit-shell/tests/**",
+      "build/icon.png",
+      "LICENSE",
+      "package.json"
+    ],
+    "linux": {
+      "category": "Utility",
+      "executableName": "aitheros",
+      "icon": "build/icon.png",
+      "syncDesktopName": true,
+      "artifactName": "AitherOS-${version}-linux-${arch}.${ext}",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    },
+    "win": {
+      "executableName": "AitherOS",
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "AitherOS-${version}-windows-${arch}-setup.${ext}",
+      "icon": "build/icon.png",
+      "requestedExecutionLevel": "asInvoker",
+      "signExts": [
+        "desk-audio-listener.exe"
+      ],
+      "extraResources": [
+        {
+          "from": "native/bin/win32/desk-audio-listener.exe",
+          "to": "native/win32/desk-audio-listener.exe"
+        },
+        {
+          "from": "native/windows/DeskMouseHook.cs",
+          "to": "native/windows/DeskMouseHook.cs"
+        },
+        {
+          "from": "vendor/aither-setup/aither-setup.py",
+          "to": "aither-setup/aither-setup.py"
+        },
+        {
+          "from": "vendor/aither-setup/aither-setup.json",
+          "to": "aither-setup/aither-setup.json"
+        }
+      ]
+    },
+    "nsis": {
+      "include": "build/installer.nsh",
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AitherOS",
+      "uninstallDisplayName": "AitherOS"
+    },
+    "mac": {
+      "executableName": "AitherOS",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "artifactName": "AitherOS-${version}-macos-${arch}.${ext}",
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.png",
+      "minimumSystemVersion": "14.2.0",
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "binaries": [
+        "Contents/Resources/native/darwin/desk-audio-listener"
+      ],
+      "extendInfo": {
+        "NSAudioCaptureUsageDescription": "Aither listens to supported voice-app output levels to animate your character. Audio is processed in memory and is never stored."
+      },
+      "extraResources": [
+        {
+          "from": "native/bin/darwin/desk-audio-listener",
+          "to": "native/darwin/desk-audio-listener"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "multicast-dns": "7.2.5",
+    "zod": "^4.4.3"
+  }
+}

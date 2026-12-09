@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline' file:;" />
+<title>Ink</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<!--
+  ink.html -- the screen-ink overlay, one per display, owned by ink-window.cjs.
+
+  Two canvases: #ink holds committed marks (redrawn when main pushes state), #fx
+  holds the things that move every frame -- laser trail, cursor ring, click
+  ripples. Spotlight is a CSS radial gradient over both (cheap at 4K). The
+  toolbar floats on the display the hotkey was pressed on; other displays draw.
+
+  It is deliberately NOT content-protected: a recorder or screenshot must see the
+  ink, which is the whole point (owner: "record presentations on the fly").
+
+  The mark model and its geometry come from ink-core.cjs, loaded here as a plain
+  script so the overlay draws with the SAME arrow head and fade rules the main
+  process enforces.
+-->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent;
+    font: 13px/1.4 var(--font-sans, system-ui); color: var(--fg, #e8e8ef);
+    user-select: none; -webkit-user-select: none; touch-action: none; }
+  body { cursor: default; }
+  body.active { cursor: crosshair; }
+  body.grab { cursor: grab; }
+  body.grabbing { cursor: grabbing; }
+  /* Draw mode is visible WITHOUT a floating bar (owner rule): a thin edge glow. It is
+     its OWN composited layer, painted once; a switch only flips its opacity, so the
+     compositor shows it without re-rastering a full-screen blur (measured 2026-11-07:
+     a toggled 4K inset box-shadow cost a raster on every switch). */
+  #glow { position: fixed; inset: 0; pointer-events: none; z-index: 4; opacity: 0; will-change: opacity;
+    box-shadow: inset 0 0 0 2px var(--primary, #7aa2ff), inset 0 0 22px rgba(122, 162, 255, 0.35); }
+  body.drawing #glow { opacity: 1; }
+  body.drawing.nochrome #glow { opacity: 0; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  #ink { z-index: 1; }
+  #fx { z-index: 2; pointer-events: none; }
+  #spot { position: fixed; inset: 0; z-index: 3; pointer-events: none; display: none;
+    background: rgba(0, 0, 0, 0.62); }
+  #spot.on { display: block; }
+
+  /* ── the floating toolbar ───────────────────────────────────────────────── */
+  /* The palette is DOCKED to the bottom edge and exists only in a drawing mode. */
+  #toolbar { position: fixed; z-index: 20; left: 50%; bottom: 0; transform: translateX(-50%);
+    border-bottom-left-radius: 0 !important; border-bottom-right-radius: 0 !important;
+    display: grid; gap: 6px; padding: 8px 10px 6px; border-radius: 12px;
+    border: 1px solid var(--line, #34343f); background: rgba(20, 20, 26, 0.93);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px);
+    font-size: 12px; }
+  #toolbar[hidden] { display: none !important; }
+  .row { display: flex; align-items: center; gap: 4px; }
+  .grip { cursor: grab; padding: 0 4px; color: var(--muted, #9a9aa8); letter-spacing: 1px; }
+  .grip:active { cursor: grabbing; }
+  button { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer;
+    white-space: nowrap; }
+  button:hover { background: var(--btn-hi, #2a2a35); }
+  button.on { background: var(--primary, #7aa2ff); border-color: transparent;
+    color: var(--primary-fg, #0b0b10); }
+  .sep { width: 1px; height: 20px; background: var(--line, #34343f); margin: 0 3px; }
+  .swatch { width: 18px; height: 18px; border-radius: 50%; padding: 0; flex: none;
+    border: 2px solid transparent; }
+  .swatch.on { border-color: #fff; box-shadow: 0 0 0 1px #000; }
+  .width { min-width: 30px; display: inline-flex; align-items: center; justify-content: center; }
+  .width i { display: block; border-radius: 50%; background: currentColor; }
+  #status { color: var(--muted, #9a9aa8); font-size: 11px; padding: 0 2px;
+    display: flex; justify-content: space-between; gap: 12px; }
+  #status b { color: inherit; font-weight: 500; }
+
+  /* ── the text box ───────────────────────────────────────────────────────── */
+  #textwrap { position: fixed; z-index: 21; display: none; }
+  #textwrap.on { display: block; }
+  #textinput { font: 20px/1.3 var(--font-sans, system-ui); padding: 4px 8px; min-width: 220px;
+    border-radius: 6px; border: 1px solid var(--primary, #7aa2ff);
+    background: rgba(15, 15, 20, 0.94); color: inherit; outline: none; }
+  #hint { position: fixed; z-index: 19; left: 50%; top: 18px; transform: translateX(-50%);
+    padding: 6px 14px; border-radius: 8px; background: rgba(15, 15, 20, 0.85);
+    border: 1px solid var(--line, #34343f); font-size: 12px; color: var(--muted, #c8c8d4);
+    pointer-events: none; display: none; }
+  #hint.on { display: block; }
+  #selpill {
+    position: fixed; z-index: 22; display: none; align-items: center; gap: 4px;
+    padding: 4px 6px; border-radius: 999px;
+    background: rgba(7, 8, 11, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+    pointer-events: auto;
+  }
+  #selpill.on { display: inline-flex; }
+  #selpill button {
+    border: 1px solid rgba(148, 163, 184, 0.25); background: rgba(255, 255, 255, 0.05);
+    color: #e8f0f8; font: 600 11px/1 var(--font-sans, system-ui);
+    padding: 4px 8px; border-radius: 999px; cursor: pointer;
+  }
+  #selpill button:hover { border-color: #00e5ff; color: #ffffff; background: rgba(0, 229, 255, 0.16); }
+  #selpill button.danger:hover { border-color: #fb7185; color: #fda4af; background: rgba(251, 113, 133, 0.18); }
+</style>
+</head>
+<body>
+<canvas id="ink"></canvas>
+<canvas id="fx"></canvas>
+<div id="spot"></div>
+<div id="glow"></div>
+<div id="hint"></div>
+<div id="selpill" role="toolbar" aria-label="Selected drawing actions">
+  <button type="button" class="danger" data-sel="delete" title="Delete selected drawing (Del / Right-Click)">✕ Delete</button>
+  <button type="button" class="danger" data-sel="clear" title="Clear all drawings">🗑 Clear All</button>
+  <button type="button" data-sel="done" title="Done / restore mouse click-through (Esc)">✓ Done</button>
+</div>
+
+<div id="toolbar" hidden>
+  <div class="row">
+    <span class="grip" id="grip" title="Drag the toolbar">⠿</span>
+    <button data-tool="pen" title="Pen (pressure-aware)">Pen</button>
+    <button data-tool="highlighter" title="Highlighter">Highlight</button>
+    <button data-tool="arrow" title="Arrow">Arrow</button>
+    <button data-tool="rect" title="Rectangle">Rect</button>
+    <button data-tool="ellipse" title="Ellipse">Ellipse</button>
+    <button data-tool="line" title="Straight line">Line</button>
+    <button data-tool="text" title="Text box">Text</button>
+    <button data-tool="eraser" title="Eraser">Eraser</button>
+    <button data-tool="laser" title="Laser pointer (fading trail)">Laser</button>
+    <button data-tool="spotlight" title="Spotlight the cursor">Spot</button>
+    <span class="sep"></span>
+    <button data-action="undo" title="Undo (Ctrl+Z)">Undo</button>
+    <button data-action="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+    <button data-action="clear" title="Clear every mark on every display">Clear</button>
+  </div>
+  <div class="row">
+    <span class="sep"></span>
+    <button class="swatch" data-color="#ff4d4d" style="background:#ff4d4d" title="Red"></button>
+    <button class="swatch" data-color="#ffd166" style="background:#ffd166" title="Amber"></button>
+    <button class="swatch" data-color="#4ade80" style="background:#4ade80" title="Green"></button>
+    <button class="swatch" data-color="#7aa2ff" style="background:#7aa2ff" title="Blue"></button>
+    <button class="swatch" data-color="#c084fc" style="background:#c084fc" title="Violet"></button>
+    <button class="swatch" data-color="#ffffff" style="background:#ffffff" title="White"></button>
+    <span class="sep"></span>
+    <button class="width" data-width="2" title="Thin"><i style="width:4px;height:4px"></i></button>
+    <button class="width" data-width="5" title="Medium"><i style="width:8px;height:8px"></i></button>
+    <button class="width" data-width="10" title="Thick"><i style="width:13px;height:13px"></i></button>
+    <span class="sep"></span>
+    <button data-action="fade" id="fadeBtn" title="Marks fade out after a while">Fade: off</button>
+    <button data-action="pass" id="passBtn" title="Back to your desktop; the ink stays (Esc, right-click, Ctrl+Alt+K)">Interact</button>
+    <button data-action="board" title="Turn these marks into an editable whiteboard">To board</button>
+    <button data-action="snip" title="Snip a region of the screen, ink included">Snip</button>
+    <button data-action="save" class="on" title="Save the display with the drawings (syncs to Strata)">Save shot</button>
+    <button data-action="exit" title="Leave drawing mode (Esc) — drawings stay">Exit</button>
+  </div>
+  <div id="status"><b id="count">0 marks</b><span id="keyline">Esc, right-click: back to the desktop · ink stays</span></div>
+</div>
+
+<div id="textwrap"><input id="textinput" type="text" maxlength="200" placeholder="Type, then Enter" /></div>
+
+<script src="ink-core.cjs"></script>
+<script src="middle-drag.js"></script>
+<script>
+  const core = window.AitherInkCore;
+  const api = window.aitherInk;
+  const inkCanvas = document.getElementById("ink");
+  const fxCanvas = document.getElementById("fx");
+  const spot = document.getElementById("spot");
+  const toolbar = document.getElementById("toolbar");
+  const status = document.getElementById("count");
+  const fadeBtn = document.getElementById("fadeBtn");
+  const passBtn = document.getElementById("passBtn");
+  const keyline = document.getElementById("keyline");
+  const gesture = window.AitherMiddleDrag;
+  // A middle-drag in progress: {id, gesture, start:{x,y}, now:{x,y}}. Main owns the
+  // grab (it recorded the item on middle-down); this is only the live preview.
+  let drag = null;
+  const hint = document.getElementById("hint");
+  const textwrap = document.getElementById("textwrap");
+  const textinput = document.getElementById("textinput");
+
+  const FADE_STEPS = [0, 5000, 15000];
+  const SPOT_RADIUS = 170;
+  const ERASER_RADIUS = 14;
+  const LASER_TTL = 900;
+
+  let doc = { items: [], undo: [], redo: [] };
+  let st = { active: false, tool: "pen", color: "#7aa2ff", width: 5, fadeMs: 0, toolbar: false };
+  let current = null;          // the stroke / shape being dragged
+  let erasing = false;
+  let lastErase = 0;
+  let laser = [];              // {x,y,t}
+  let ripples = [];            // {x,y,t0}
+  let cursor = { x: 0, y: 0, on: false };
+  let chromeVisible = true;
+  let fadeTimer = null;
+  let raf = 0;
+
+  // ── canvases ───────────────────────────────────────────────────────────────
+  function fitCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(window.innerWidth * dpr));
+    canvas.height = Math.max(1, Math.round(window.innerHeight * dpr));
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+  let inkCtx = fitCanvas(inkCanvas);
+  let fxCtx = fitCanvas(fxCanvas);
+  window.addEventListener("resize", () => {
+    inkCtx = fitCanvas(inkCanvas);
+    fxCtx = fitCanvas(fxCanvas);
+    drawMarks();
+  });
+
+  // ── mark drawing (shared by committed + live) ──────────────────────────────
+  function drawOne(ctx, item, alpha = 1) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = item.color;
+    ctx.fillStyle = item.color;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    if (item.type === "stroke") {
+      const highlighter = item.tool === "highlighter";
+      if (highlighter) ctx.globalAlpha = alpha * 0.32;
+      const pts = item.points;
+      // Smooth ink (ink-core strokeOutline): ONE filled outline per stroke, traced
+      // with quadratics -- no per-segment seams. A highlighter is a flat-width
+      // outline; a pen tapers with pressure (or speed, for a mouse).
+      const path = core.outlinePath(core.strokeOutline(pts, highlighter
+        ? { size: item.width * 3, thinning: 0, smoothing: 0.55 }
+        : { size: item.width * 1.4, thinning: 0.6, smoothing: 0.5 }));
+      if (path.length) {
+        ctx.beginPath();
+        for (const c of path) {
+          if (c.op === "M") ctx.moveTo(c.x, c.y);
+          else if (c.op === "Q") ctx.quadraticCurveTo(c.cx, c.cy, c.x, c.y);
+          else ctx.closePath();
+        }
+        ctx.fill();
+      } else if (pts.length === 1) {
+        const r = highlighter ? item.width * 1.5 : Math.max(1, item.width * 0.5);
+        ctx.beginPath();
+        ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        for (let i = 1; i < pts.length; i += 1) {
+          const a = pts[i - 1];
+          const b = pts[i];
+          ctx.lineWidth = highlighter
+            ? item.width * 3
+            : Math.max(0.6, item.width * (0.45 + 0.9 * ((a.p + b.p) / 2 || 0.5)));
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    } else if (item.type === "shape") {
+      ctx.lineWidth = item.width;
+      if (item.tool === "line" || item.tool === "arrow") {
+        ctx.beginPath();
+        ctx.moveTo(item.a.x, item.a.y);
+        ctx.lineTo(item.b.x, item.b.y);
+        ctx.stroke();
+        if (item.tool === "arrow") {
+          const [l, r] = core.arrowHead(item.a, item.b, 12 + item.width * 1.6);
+          ctx.beginPath();
+          ctx.moveTo(item.b.x, item.b.y);
+          ctx.lineTo(l.x, l.y);
+          ctx.moveTo(item.b.x, item.b.y);
+          ctx.lineTo(r.x, r.y);
+          ctx.stroke();
+        }
+      } else if (item.tool === "rect") {
+        const r = core.rectFrom(item.a, item.b);
+        ctx.strokeRect(r.x, r.y, r.width, r.height);
+      } else if (item.tool === "ellipse") {
+        const r = core.rectFrom(item.a, item.b);
+        ctx.beginPath();
+        ctx.ellipse(r.x + r.width / 2, r.y + r.height / 2,
+          Math.max(0.5, r.width / 2), Math.max(0.5, r.height / 2), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    } else if (item.type === "text") {
+      ctx.font = `600 ${item.size}px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.textBaseline = "alphabetic";
+      ctx.shadowColor = "rgba(0,0,0,0.75)";
+      ctx.shadowBlur = 4;
+      ctx.fillText(item.text, item.at.x, item.at.y);
+    }
+    ctx.restore();
+  }
+
+  const ROTATE_HANDLE_OFFSET = 26;
+  const ROTATE_HANDLE_HIT = 14;
+
+  function rotateHandlePos(item) {
+    const b = core.itemBounds(item);
+    if (!b) return null;
+    return { x: b.x + b.width / 2, y: b.y - ROTATE_HANDLE_OFFSET };
+  }
+
+  // Fade ages are measured against item.createdAt (Date.now()), so marks are
+  // faded on the epoch clock -- never performance.now() (which starts at ~0).
+  function dragged(item) {
+    if (!drag || item.id !== drag.id) return item;
+    if (drag.gesture === "rotate") {
+      return core.rotateItem(item, drag.angle || 0, drag.origin);
+    }
+    const dx = drag.now.x - drag.start.x;
+    const dy = drag.now.y - drag.start.y;
+    if (drag.gesture === "resize") {
+      const from = core.itemBounds(item);
+      return core.resizeItem(item, from, gesture.dragBounds("resize", from, dx, dy));
+    }
+    return core.translateItem(item, dx, dy);
+  }
+
+  function drawMarks(now = core.now()) {
+    inkCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    for (const item of doc.items) {
+      const alpha = core.fadeAlpha(item, now, st.fadeMs);
+      // Duplicate: the original stays, the copy follows the cursor.
+      if (drag && drag.gesture === "duplicate" && item.id === drag.id) drawOne(inkCtx, item, alpha);
+      drawOne(inkCtx, dragged(item), alpha);
+    }
+    if (current) drawOne(inkCtx, current, 1);
+  }
+
+  const selpill = document.getElementById("selpill");
+  let selectedId = null;
+
+  function activeStrokeId() {
+    const id = (drag && drag.id) || selectedId || (st.view && st.view.hoverId) || null;
+    if (!id) return null;
+    return doc.items.some((i) => i.id === id) ? id : null;
+  }
+
+  function syncSelectionPill(bounds) {
+    if (!selpill) return;
+    if (!chromeVisible || !bounds || drag) {
+      selpill.classList.remove("on");
+      return;
+    }
+    selpill.classList.add("on");
+    const pw = selpill.offsetWidth || 220;
+    const ph = selpill.offsetHeight || 30;
+    const left = clamp(Math.round(bounds.x + bounds.width / 2 - pw / 2), 6, Math.max(6, window.innerWidth - pw - 6));
+    const preferredTop = Math.round(bounds.y - ROTATE_HANDLE_OFFSET - ph - 12);
+    const top = preferredTop >= 6 ? preferredTop : clamp(Math.round(bounds.y + bounds.height + 10), 6, Math.max(6, window.innerHeight - ph - 6));
+    selpill.style.left = `${left}px`;
+    selpill.style.top = `${top}px`;
+  }
+
+  async function deleteStrokeById(id) {
+    const targetId = id || activeStrokeId();
+    drag = null;
+    selectedId = null;
+    if (selpill) selpill.classList.remove("on");
+    if (!targetId) return;
+    const state = await api.deleteSelected?.(targetId);
+    if (state) applyState(state);
+  }
+
+  selpill?.addEventListener("pointerdown", (e) => { e.stopPropagation(); });
+  selpill?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const act = btn.dataset.sel;
+    if (act === "delete") {
+      void deleteStrokeById(activeStrokeId());
+    } else if (act === "clear") {
+      drag = null;
+      selectedId = null;
+      selpill.classList.remove("on");
+      void api.clear();
+    } else if (act === "done") {
+      drag = null;
+      selectedId = null;
+      selpill.classList.remove("on");
+      void api.mode({ type: "escape" });
+      void api.passThrough(true);
+    }
+  });
+
+  /** The hover outline main asks for while interacting (something to grab / rotate). */
+  function drawHover() {
+    const id = activeStrokeId();
+    if (!id) { syncSelectionPill(null); return; }
+    const item = doc.items.find((i) => i.id === id);
+    if (!item) { syncSelectionPill(null); return; }
+    const shown = dragged(item);
+    const b = core.itemBounds(shown);
+    if (!b) { syncSelectionPill(null); return; }
+    syncSelectionPill(b);
+    fxCtx.save();
+    fxCtx.setLineDash([5, 4]);
+    fxCtx.lineWidth = 1.5;
+    fxCtx.strokeStyle = "rgba(122,162,255,0.95)";
+    fxCtx.strokeRect(b.x - 4, b.y - 4, b.width + 8, b.height + 8);
+    // Rotation stem & handle above top-centre
+    const cx = b.x + b.width / 2;
+    const topY = b.y - 4;
+    const handleY = b.y - ROTATE_HANDLE_OFFSET;
+    fxCtx.setLineDash([]);
+    fxCtx.beginPath();
+    fxCtx.moveTo(cx, topY);
+    fxCtx.lineTo(cx, handleY + 7);
+    fxCtx.stroke();
+    fxCtx.fillStyle = "#0c0e13";
+    fxCtx.beginPath();
+    fxCtx.arc(cx, handleY, 7, 0, Math.PI * 2);
+    fxCtx.fill();
+    fxCtx.strokeStyle = "#7aa2ff";
+    fxCtx.lineWidth = 2;
+    fxCtx.stroke();
+    fxCtx.restore();
+  }
+
+  // ── effects: laser, cursor, ripples, spotlight ─────────────────────────────
+  function frame() {
+    const now = performance.now();
+    fxCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    if (st.active) {
+      // laser trail: brightness by age
+      laser = core.laserTrail(laser, now, LASER_TTL, 160);
+      if (laser.length > 1) {
+        for (let i = 1; i < laser.length; i += 1) {
+          const a = laser[i - 1];
+          const b = laser[i];
+          const age = now - b.t;
+          const alpha = Math.max(0, 1 - age / LASER_TTL);
+          fxCtx.strokeStyle = `rgba(255,77,77,${(alpha * 0.9).toFixed(3)})`;
+          fxCtx.lineWidth = 2 + 4 * alpha;
+          fxCtx.lineCap = "round";
+          fxCtx.beginPath();
+          fxCtx.moveTo(a.x, a.y);
+          fxCtx.lineTo(b.x, b.y);
+          fxCtx.stroke();
+        }
+      }
+      // click ripples
+      ripples = ripples.filter((r) => now - r.t0 < 480);
+      for (const r of ripples) {
+        const k = (now - r.t0) / 480;
+        fxCtx.strokeStyle = `rgba(255,255,255,${(0.65 * (1 - k)).toFixed(3)})`;
+        fxCtx.lineWidth = 2;
+        fxCtx.beginPath();
+        fxCtx.arc(r.x, r.y, 6 + 26 * k, 0, Math.PI * 2);
+        fxCtx.stroke();
+      }
+      // cursor ring (a pen needs to see its tip on a 4K desktop)
+      if (cursor.on && st.tool !== "spotlight") {
+        const radius = st.tool === "eraser" ? ERASER_RADIUS : 5;
+        fxCtx.lineWidth = 1.5;
+        fxCtx.strokeStyle = "rgba(0,0,0,0.7)";
+        fxCtx.beginPath(); fxCtx.arc(cursor.x, cursor.y, radius + 1.5, 0, Math.PI * 2); fxCtx.stroke();
+        fxCtx.strokeStyle = "rgba(255,255,255,0.9)";
+        fxCtx.beginPath(); fxCtx.arc(cursor.x, cursor.y, radius, 0, Math.PI * 2); fxCtx.stroke();
+      }
+      // spotlight: dim everything but a circle at the cursor (hidden while the
+      // chrome is hidden for a save, so the dim is never baked into the PNG)
+      if (chromeVisible && st.tool === "spotlight" && cursor.on) {
+        spot.classList.add("on");
+        spot.style.background = `radial-gradient(circle ${SPOT_RADIUS}px at ${cursor.x}px ${cursor.y}px,`
+          + " rgba(0,0,0,0) 0px, rgba(0,0,0,0) " + (SPOT_RADIUS - 18) + "px,"
+          + " rgba(0,0,0,0.62) " + SPOT_RADIUS + "px)";
+      } else {
+        spot.classList.remove("on");
+      }
+    } else {
+      spot.classList.remove("on");
+    }
+    drawHover();
+    const live = st.active || drag || (st.view && st.view.hoverId);
+    raf = live ? requestAnimationFrame(frame) : setTimeout(frame, 120);
+  }
+
+  // ── state from main ────────────────────────────────────────────────────────
+  let hintTimer = null;
+  function showHint(text, ms = 2600) {
+    hint.textContent = text;
+    hint.classList.add("on");
+    if (hintTimer) clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => hint.classList.remove("on"), ms);
+  }
+
+  function applyState(next) {
+    if (!next || typeof next !== "object") return;
+    const wasTool = st.tool;
+    const wasActive = st.active;
+    const t0 = performance.now();
+    st = { ...st, ...next };
+    // Marks are redrawn only when main sends a NEW revision (items present). A mode
+    // switch arrives without items: the canvases are left alone.
+    const marksChanged = Array.isArray(next.items);
+    if (marksChanged) doc = { items: next.items, undo: doc.undo, redo: doc.redo };
+    const view = st.view || {};
+    document.body.classList.toggle("active", Boolean(st.active));
+    document.body.classList.toggle("drawing", Boolean(view.glow));
+    document.body.classList.toggle("grab", view.cursor === "grab");
+    document.body.classList.toggle("grabbing", view.cursor === "grabbing" || Boolean(drag));
+    toolbar.hidden = !(st.active && st.toolbar && chromeVisible);
+    // A mode switch never drops ink: a stroke in flight when the hold chord is
+    // released (or Esc lands) is committed, not abandoned.
+    if (!st.active && current) { const done = current; current = null; void commitStroke(done); }
+    // Latency probe (pins-ink-smoke.cjs): main stamps sentAt; the next painted frame
+    // records how long the switch took to reach the screen.
+    if (next.sentAt) {
+      const sentAt = next.sentAt;
+      const ipc = Date.now() - sentAt;
+      document.body.dataset.switchRecvMs = String(ipc);
+      performance.mark("ink:switch-recv");
+      requestAnimationFrame(() => {
+        // rAF = the frame that will carry the switch; a task posted from it runs after
+        // that frame's commit, so recv -> paint is measured to a frame on its way out.
+        performance.mark("ink:switch-frame");
+        setTimeout(() => {
+          performance.mark("ink:switch-paint");
+          const toFrame = performance.measure("ink:recv->frame", "ink:switch-recv", "ink:switch-frame").duration;
+          const toPaint = performance.measure("ink:recv->paint", "ink:switch-recv", "ink:switch-paint").duration;
+          document.body.dataset.switchMs = String(Math.round(ipc + toFrame));
+          document.body.dataset.switchPaintMs = String(Math.round(ipc + toPaint));
+          const log = (window.__inkSwitches = window.__inkSwitches || []);
+          log.push({ mode: st.mode, ipc, toFrame: Math.round(toFrame), toPaint: Math.round(toPaint),
+            redraw: marksChanged, applyMs: Math.round(applyMs) });
+          if (log.length > 200) log.splice(0, log.length - 200);
+          performance.clearMarks();
+          performance.clearMeasures();
+        }, 0);
+      });
+    }
+    if (marksChanged) drawMarks();
+    const applyMs = performance.now() - t0;
+    renderToolbar();
+    if (st.tool !== wasTool && st.tool !== "laser") laser = [];
+    if (!st.active) { laser = []; ripples = []; hint.classList.remove("on"); }
+    else if (!wasActive && st.mode === "draw") {
+      showHint(`${st.tool === "laser" ? "Laser" : st.tool === "spotlight" ? "Spotlight" : "Drawing"} · `
+        + "Esc or right-click: back to the desktop, ink stays · hold Ctrl+Alt to draw briefly", 2200);
+    }
+  }
+
+  function renderToolbar() {
+    if (toolbar.hidden) return;
+    for (const b of toolbar.querySelectorAll("[data-tool]")) b.classList.toggle("on", b.dataset.tool === st.tool);
+    for (const b of toolbar.querySelectorAll("[data-color]")) b.classList.toggle("on", b.dataset.color === st.color);
+    for (const b of toolbar.querySelectorAll("[data-width]")) b.classList.toggle("on", Number(b.dataset.width) === Number(st.width));
+    fadeBtn.textContent = st.fadeMs ? `Fade: ${Math.round(st.fadeMs / 1000)}s` : "Fade: off";
+    keyline.textContent = st.mode === "draw-held"
+      ? "Release Ctrl+Alt to use your desktop · ink stays"
+      : "Esc, right-click: back to the desktop · ink stays · middle-drag moves a mark";
+    status.textContent = core.marksLine(doc.items.length, st.tool);
+    hint.textContent = `${st.tool === "laser" ? "Laser" : st.tool === "spotlight" ? "Spotlight" : "Drawing"} · Esc exits · drawings stay`;
+  }
+
+  function startFadeClock() {
+    if (fadeTimer) clearInterval(fadeTimer);
+    fadeTimer = setInterval(() => {
+      if (!st.fadeMs) return;
+      const now = core.now();
+      drawMarks(now);
+      const expired = doc.items.filter((item) => core.fadeAlpha(item, now, st.fadeMs) <= 0).map((item) => item.id);
+      if (expired.length) api.prune(expired);
+    }, 500);
+  }
+
+  // ── pointer ────────────────────────────────────────────────────────────────
+  function local(e) { return { x: e.clientX, y: e.clientY }; }
+  function pressureOf(e) {
+    const p = typeof e.pressure === "number" && e.pressure > 0 ? e.pressure : 0.5;
+    return Math.min(1, Math.max(0.08, p));
+  }
+  function baseItem(tool) {
+    return { tool, color: st.color, width: Number(st.width) || 5 };
+  }
+
+  // Pointer capture keeps a stroke (or an erase) with the window it started in,
+  // even when the cursor crosses onto another display, so pointerup always
+  // arrives and a phantom stroke/erasing state cannot be left behind.
+  function capturePointer(e) {
+    try {
+      if (e.target && typeof e.target.setPointerCapture === "function" && e.pointerId != null) {
+        e.target.setPointerCapture(e.pointerId);
+      }
+    } catch { /* the element went away */ }
+  }
+  function releasePointer(e) {
+    try {
+      if (e.target && typeof e.target.releasePointerCapture === "function" && e.pointerId != null
+        && e.target.hasPointerCapture && e.target.hasPointerCapture(e.pointerId)) {
+        e.target.releasePointerCapture(e.pointerId);
+      }
+    } catch { /* already released */ }
+  }
+
+  // ── grab / rotate: left-click while interacting OR middle-drag in ANY mode ──
+  function startRotate(e, item) {
+    const p = local(e);
+    const b = core.itemBounds(item);
+    if (!b) return false;
+    const origin = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    capturePointer(e);
+    drag = {
+      id: item.id,
+      gesture: "rotate",
+      start: p,
+      now: p,
+      origin,
+      startAngle: Math.atan2(p.y - origin.y, p.x - origin.x),
+      angle: 0,
+    };
+    e.preventDefault();
+    return true;
+  }
+  function middleDown(e, { allowLeft = false } = {}) {
+    const p = local(e);
+    const hit = core.topmostHit(doc.items, p, gesture.HIT_PX);
+    if (!hit) return false; // empty space: nothing (while interacting it never got here)
+    if (allowLeft && e.altKey) return startRotate(e, hit);
+    // The ONE rule (middle-drag.js): the page classifies, main re-decides with the
+    // same file (middle-drag-load.cjs) and the item it recorded.
+    const g = allowLeft
+      ? (e.ctrlKey || e.metaKey ? "duplicate" : e.shiftKey ? "resize" : "move")
+      : window.AitherMiddleDrag.classify(e, true);
+    if (!g || g === "pan") return false;
+    capturePointer(e);
+    selectedId = hit.id;
+    drag = { id: hit.id, gesture: g, start: p, now: p };
+    void api.mode({ type: "middle-down", id: hit.id, shift: e.shiftKey, ctrl: e.ctrlKey, meta: e.metaKey });
+    e.preventDefault();
+    return true;
+  }
+  async function middleUp(e) {
+    releasePointer(e);
+    const d = drag;
+    drag = null;
+    if (!d) return;
+    if (d.gesture === "rotate") {
+      if (d.angle && Math.abs(d.angle) > 0.002 && typeof api.rotate === "function") {
+        const state = await api.rotate(d.id, d.angle, d.origin);
+        if (state) applyState(state);
+      }
+      drawMarks();
+      return;
+    }
+    const state = await api.grabEnd({ dx: d.now.x - d.start.x, dy: d.now.y - d.start.y });
+    if (state) applyState(state);
+    drawMarks();
+  }
+
+  function onDown(e) {
+    if (e.target.closest && e.target.closest("#toolbar, #textwrap, #selpill")) return;
+    if (e.pointerType === "pen" && !st.active) { void api.mode({ type: "pen-enter" }); return; }
+    if (e.button === 1) { middleDown(e); return; }
+    if (e.button === 2) {
+      e.preventDefault();
+      const p = local(e);
+      const hit = core.topmostHit(doc.items, p, gesture.HIT_PX);
+      const targetId = (hit && hit.id) || activeStrokeId();
+      if (targetId && (!st.active || selectedId === targetId || (hit && hit.id === targetId))) {
+        void deleteStrokeById(targetId);
+        return;
+      }
+      void api.mode({ type: "right-click" });
+      return;
+    }
+    if (!st.active) {
+      if (e.button === 0) {
+        const p = local(e);
+        const hoveredId = activeStrokeId();
+        const hovered = hoveredId ? doc.items.find((i) => i.id === hoveredId) : null;
+        if (hovered) {
+          const handle = rotateHandlePos(hovered);
+          if (handle && Math.hypot(p.x - handle.x, p.y - handle.y) <= ROTATE_HANDLE_HIT) {
+            selectedId = hovered.id;
+            startRotate(e, hovered);
+            return;
+          }
+        }
+        if (!middleDown(e, { allowLeft: true })) {
+          selectedId = null;
+          if (selpill) selpill.classList.remove("on");
+          void api.mode({ type: "escape" });
+        }
+      }
+      return;
+    }
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.altKey) { if (middleDown(e, { allowLeft: true })) return; }
+    capturePointer(e);
+    const p = local(e);
+    ripples.push({ x: p.x, y: p.y, t0: performance.now() });
+    if (st.tool === "eraser") {
+      erasing = true;
+      lastErase = 0;
+      void api.erase(p, ERASER_RADIUS);
+      return;
+    }
+    if (st.tool === "laser") {
+      laser.push({ x: p.x, y: p.y, t: performance.now() });
+      return;
+    }
+    if (st.tool === "spotlight") return;
+    if (st.tool === "text") { openText(p); return; }
+    if (st.tool === "pen" || st.tool === "highlighter") {
+      current = { ...baseItem(st.tool), type: "stroke", points: [{ x: p.x, y: p.y, p: pressureOf(e) }] };
+    } else {
+      current = { ...baseItem(st.tool), type: "shape", a: { x: p.x, y: p.y }, b: { x: p.x, y: p.y } };
+    }
+    e.preventDefault();
+  }
+
+  function onMove(e) {
+    const p = local(e);
+    cursor = { x: p.x, y: p.y, on: Boolean(st.active) };
+    if (drag) {
+      drag.now = p;
+      if (drag.gesture === "rotate") {
+        let delta = Math.atan2(p.y - drag.origin.y, p.x - drag.origin.x) - drag.startAngle;
+        if (e.shiftKey) {
+          const step = Math.PI / 12;
+          delta = Math.round(delta / step) * step;
+        }
+        drag.angle = delta;
+      }
+      drawMarks();
+      return;
+    }
+    // Pen: a pen arriving while interacting draws; the mouse moving under pen mode
+    // hands the desktop back. (Click-through forwards MOUSE moves only -- Electron:
+    // "forwards mouse move messages to Chromium" -- so a pen is seen here only once
+    // the overlay already has the pointer, e.g. over an ink object.)
+    if (e.pointerType === "pen" && !st.active) { void api.mode({ type: "pen-enter" }); return; }
+    if (e.pointerType === "mouse" && st.mode === "pen" && !current) { void api.mode({ type: "mouse" }); return; }
+    if (!st.active) return;
+    if (erasing) {
+      const now = performance.now();
+      if (now - lastErase > 45) { lastErase = now; void api.erase(p, ERASER_RADIUS); }
+      return;
+    }
+    if (st.tool === "laser") {
+      laser.push({ x: p.x, y: p.y, t: performance.now() });
+      if (laser.length > 300) laser = laser.slice(-160);
+      return;
+    }
+    if (!current) return;
+    if (current.type === "stroke") {
+      // Coalesced events: a 1000 Hz pen or a 4K mouse delivers several samples per
+      // frame; pointermove alone sees one. Every sample feeds the stroke.
+      const samples = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+      const list = samples && samples.length ? samples : [e];
+      let grew = false;
+      for (const s of list) {
+        const q = local(s);
+        const last = current.points[current.points.length - 1];
+        if (Math.hypot(q.x - last.x, q.y - last.y) < 0.8) continue;
+        current.points.push({ x: q.x, y: q.y, p: pressureOf(s) });
+        grew = true;
+      }
+      if (current.points.length > core.MAX_POINTS) current.points.splice(0, current.points.length - core.MAX_POINTS);
+      if (!grew) return;
+    } else {
+      current.b = { x: p.x, y: p.y };
+    }
+    drawMarks();
+  }
+
+  async function commitStroke(done) {
+    if (done.type === "shape"
+      && Math.hypot(done.b.x - done.a.x, done.b.y - done.a.y) < 3
+      && done.tool !== "rect" && done.tool !== "ellipse") { drawMarks(); return; }
+    const state = await api.add(done);
+    if (state) applyState(state);
+  }
+
+  async function onUp(e) {
+    if (drag) { void middleUp(e); return; }
+    releasePointer(e);
+    if (erasing) { erasing = false; return; }
+    const done = current;
+    current = null;
+    if (!done) return;
+    if (done.type === "shape"
+      && Math.hypot(done.b.x - done.a.x, done.b.y - done.a.y) < 3
+      && done.tool !== "rect" && done.tool !== "ellipse") { drawMarks(); return; }
+    const state = await api.add(done);
+    if (state) applyState(state);
+  }
+
+  /** pointercancel (touch/pen lost, window moved): abandon the in-flight stroke. */
+  function onCancel(e) {
+    releasePointer(e);
+    erasing = false;
+    if (current) { current = null; drawMarks(); }
+  }
+
+  // ── text boxes ─────────────────────────────────────────────────────────────
+  let textAt = null;
+  function openText(p) {
+    textAt = p;
+    textwrap.classList.add("on");
+    textwrap.style.left = `${clamp(p.x, 4, window.innerWidth - 240)}px`;
+    textwrap.style.top = `${clamp(p.y - 14, 4, window.innerHeight - 40)}px`;
+    textinput.value = "";
+    textinput.focus();
+  }
+  function closeText() { textwrap.classList.remove("on"); textAt = null; }
+  async function commitText() {
+    const text = textinput.value.trim();
+    const at = textAt;
+    closeText();
+    if (!text || !at) return;
+    const state = await api.add({ type: "text", tool: "text", text, color: st.color, width: st.width, size: 20, at });
+    if (state) applyState(state);
+  }
+  textinput.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); void commitText(); }
+    if (e.key === "Escape") { e.preventDefault(); closeText(); }
+  });
+
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+  // ── toolbar ────────────────────────────────────────────────────────────────
+  toolbar.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.tool) { void api.setTool(b.dataset.tool); return; }
+    if (b.dataset.color) { void api.setColor(b.dataset.color); return; }
+    if (b.dataset.width) { void api.setWidth(Number(b.dataset.width)); return; }
+    const action = b.dataset.action;
+    if (action === "undo") void api.undo();
+    else if (action === "redo") void api.redo();
+    else if (action === "clear") void api.clear();
+    else if (action === "save") void saveNow();
+    else if (action === "pass") void api.passThrough(true);
+    else if (action === "board") void toBoardNow();
+    else if (action === "snip") void api.snip();
+    else if (action === "exit") void api.exit();
+    else if (action === "fade") {
+      const i = FADE_STEPS.indexOf(Number(st.fadeMs) || 0);
+      void api.setFade(FADE_STEPS[(i + 1) % FADE_STEPS.length]);
+    }
+  });
+
+  /**
+   * Save shot reports its own failures (a display that cannot be captured, a
+   * saver that refuses): the success path speaks through commit/onSaved, so a
+   * silent no-op was the one outcome the user could not distinguish from a bug.
+   */
+  async function saveNow() {
+    try {
+      const verdict = await api.save();
+      if (!verdict || !verdict.ok) {
+        showHint(`Save failed: ${(verdict && verdict.reason) || "unknown error"}`, 4200);
+      }
+    } catch (error) {
+      showHint(`Save failed: ${String((error && error.message) || error).slice(0, 120)}`, 4200);
+    }
+  }
+
+  async function toBoardNow() {
+    try {
+      const verdict = await api.toBoard();
+      if (verdict && verdict.ok) showHint(`${verdict.items} item${verdict.items === 1 ? "" : "s"} on a new board`, 2600);
+      else showHint(`To board failed: ${(verdict && verdict.reason) || "unknown error"}`, 4200);
+    } catch (error) {
+      showHint(`To board failed: ${String((error && error.message) || error).slice(0, 120)}`, 4200);
+    }
+  }
+
+  // Drag the toolbar by its grip (the window covers the display, so this is
+  // plain element movement, not a window drag).
+  let barDrag = null;
+  document.getElementById("grip").addEventListener("pointerdown", (e) => {
+    const rect = toolbar.getBoundingClientRect();
+    barDrag = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+    e.target.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!barDrag) return;
+    const rect = toolbar.getBoundingClientRect();
+    toolbar.style.transform = "none";
+    toolbar.style.left = `${clamp(e.clientX - barDrag.dx, 4, window.innerWidth - rect.width - 4)}px`;
+    toolbar.style.top = `${clamp(e.clientY - barDrag.dy, 4, window.innerHeight - rect.height - 4)}px`;
+    toolbar.style.bottom = "auto";
+  });
+  window.addEventListener("pointerup", () => { barDrag = null; });
+
+  // ── keyboard ───────────────────────────────────────────────────────────────
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      drag = null;
+      current = null;
+      selectedId = null;
+      if (selpill) selpill.classList.remove("on");
+      void api.mode({ type: "escape" });
+      void api.passThrough(true);
+      return;
+    }
+    if ((e.key === "Delete" || e.key === "Backspace") && !textwrap.classList.contains("on")) {
+      const targetId = activeStrokeId();
+      if (targetId) {
+        e.preventDefault();
+        void deleteStrokeById(targetId);
+        return;
+      }
+    }
+    if (!st.active) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (e.shiftKey) void api.redo(); else void api.undo();
+    }
+  });
+
+  // ── wiring ────────────────────────────────────────────────────────────────
+  window.addEventListener("pointerdown", onDown);
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onCancel);
+  window.addEventListener("pointerleave", (e) => {
+    cursor.on = false;
+    if (e.pointerType === "pen" && st.mode === "pen") void api.mode({ type: "pen-leave" });
+  });
+  // The wheel always passes: main lets the next ticks through to the app underneath.
+  window.addEventListener("wheel", () => { if (st.active) void api.mode({ type: "wheel" }); }, { passive: true });
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
+  // Middle-click autoscroll must never start on the overlay.
+  window.AitherMiddleDrag.suppressAutoscroll(document.body);
+
+  api.onState(applyState);
+  api.onChrome((visible) => {
+    chromeVisible = visible;
+    document.body.classList.toggle("nochrome", !visible);
+    toolbar.hidden = !(st.active && st.toolbar && visible);
+    if (!visible) {
+      // A save grab hides the WHOLE chrome layer: the hint banner and the
+      // spotlight dim would otherwise be baked into the PNG.
+      hint.classList.remove("on");
+      spot.classList.remove("on");
+    }
+    if (visible) renderToolbar();
+    // Confirm the repaint so a save grab never bakes the toolbar into the PNG.
+    if (typeof api.chromeDone === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        try { api.chromeDone(); } catch { /* main is gone */ }
+      }));
+    }
+  });
+
+  (async () => {
+    const next = await api.init();
+    applyState(next);
+    startFadeClock();
+    if (!raf) frame();
+  })().catch(() => { /* the overlay stays blank; main owns the failure */ });
+</script>
+</body>
+</html>

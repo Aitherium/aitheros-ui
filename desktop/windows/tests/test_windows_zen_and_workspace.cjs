@@ -8,9 +8,12 @@ const path = require("node:path");
 const test = require("node:test");
 
 const UI_ROOT = path.resolve(__dirname, "..", "..", "..");
-const DESK_ELECTRON_DIR = fs.existsSync("/var/mnt/d/desk/electron/encasing-shell.cjs")
-  ? "/var/mnt/d/desk/electron"
-  : path.resolve(UI_ROOT, "..", "desk", "electron");
+const IN_REPO_ELECTRON = path.join(UI_ROOT, "apps", "desk", "electron");
+const DESK_ELECTRON_DIR = fs.existsSync(path.join(IN_REPO_ELECTRON, "encasing-shell.cjs"))
+  ? IN_REPO_ELECTRON
+  : fs.existsSync("/var/mnt/d/desk/electron/encasing-shell.cjs")
+    ? "/var/mnt/d/desk/electron"
+    : path.resolve(UI_ROOT, "..", "desk", "electron");
 const HAS_DESK = fs.existsSync(path.join(DESK_ELECTRON_DIR, "encasing-shell.cjs"))
   && fs.existsSync(path.join(DESK_ELECTRON_DIR, "unified", "workbench-layout.cjs"));
 

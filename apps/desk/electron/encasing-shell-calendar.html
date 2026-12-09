@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Calendar</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: #E2E8F0; user-select: none;
+    font: 12px/1.3 var(--font-sans, "Inter", "Segoe UI Variable Text", system-ui, sans-serif);
+  }
+  .cal {
+    width: 100%; height: 100%; display: flex; flex-direction: column; gap: 10px;
+    padding: 13px 14px 12px; border-radius: 12px;
+    background: linear-gradient(180deg, #0B0E16 0%, #07090F 100%);
+    border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 34%, #1E273A);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  .hdr {
+    display: flex; align-items: baseline; justify-content: space-between;
+    padding-bottom: 9px; border-bottom: 1px solid #1A2233;
+  }
+  .time {
+    font: 700 22px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace);
+    color: #F8FAFC; letter-spacing: 0.4px;
+  }
+  .date {
+    font-size: 11px; color: #94A3B8; text-align: right;
+  }
+  .nav {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .month-lbl {
+    font-weight: 700; font-size: 13px; color: #F1F5F9; letter-spacing: 0.2px;
+  }
+  .nav-btns { display: flex; align-items: center; gap: 4px; }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 6px; transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+  }
+  .nav-btn {
+    width: 24px; height: 24px; font-size: 13px; font-weight: 700;
+    color: #CBD5E1; background: #101522; border: 1px solid #1F293D;
+  }
+  .nav-btn:hover { background: #172033; color: #FFF; border-color: var(--accent-primary, #00E5FF); }
+  .today-btn {
+    height: 24px; padding: 0 8px; font-size: 10.5px; font-weight: 700;
+    color: var(--accent-primary, #00E5FF);
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 42%, transparent);
+  }
+  .today-btn:hover {
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 22%, transparent);
+  }
+  .dow, .grid {
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center;
+  }
+  .dow span {
+    font: 700 10px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace);
+    color: #64748B; padding: 3px 0 4px; letter-spacing: 0.4px;
+  }
+  .grid { flex: 1; align-content: start; }
+  .day {
+    height: 30px; display: flex; align-items: center; justify-content: center;
+    border-radius: 7px; font-size: 11.5px; font-weight: 500;
+    color: #CBD5E1; border: 1px solid transparent;
+  }
+  .day.out { color: #3E4B63; }
+  .day.wknd:not(.out) { color: #94A3B8; }
+  .day:hover:not(.today) { background: #131A29; border-color: #24304A; color: #F8FAFC; }
+  .day.today {
+    background: rgba(0, 229, 255, 0.18);
+    border-color: #00E5FF;
+    color: #00E5FF;
+    font-weight: 800;
+    box-shadow: 0 0 10px rgba(0, 229, 255, 0.28);
+  }
+</style>
+</head>
+<body>
+<div class="cal">
+  <div class="hdr">
+    <div class="time" id="liveTime">--:--:--</div>
+    <div class="date" id="liveDate">--</div>
+  </div>
+  <div class="nav">
+    <div class="month-lbl" id="monthLbl">--</div>
+    <div class="nav-btns">
+      <button class="today-btn" id="todayBtn" title="Jump to Today">Today</button>
+      <button class="nav-btn" id="prevBtn" title="Previous Month">‹</button>
+      <button class="nav-btn" id="nextBtn" title="Next Month">›</button>
+    </div>
+  </div>
+  <div class="dow">
+    <span>SU</span><span>MO</span><span>TU</span><span>WE</span><span>TH</span><span>FR</span><span>SA</span>
+  </div>
+  <div class="grid" id="grid"></div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const nowInit = new Date();
+  let viewYear = nowInit.getFullYear();
+  let viewMonth = nowInit.getMonth();
+
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v && k !== "name") r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+    }
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+
+  function tick() {
+    const d = new Date();
+    document.getElementById("liveTime").textContent = d.toLocaleTimeString("en-US", {
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    document.getElementById("liveDate").textContent = d.toLocaleDateString("en-US", {
+      weekday: "short", month: "short", day: "numeric", year: "numeric",
+    });
+  }
+
+  function render() {
+    const today = new Date();
+    const ty = today.getFullYear(), tm = today.getMonth(), td = today.getDate();
+    const first = new Date(viewYear, viewMonth, 1);
+    document.getElementById("monthLbl").textContent = first.toLocaleDateString("en-US", {
+      month: "long", year: "numeric",
+    });
+    const startDow = first.getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const prevDays = new Date(viewYear, viewMonth, 0).getDate();
+    const grid = document.getElementById("grid");
+    grid.innerHTML = "";
+    for (let i = 0; i < 42; i++) {
+      const cell = document.createElement("div");
+      const dow = i % 7;
+      let dayNum = 0;
+      let cls = "day" + (dow === 0 || dow === 6 ? " wknd" : "");
+      if (i < startDow) {
+        dayNum = prevDays - startDow + 1 + i;
+        cls += " out";
+      } else if (i >= startDow + daysInMonth) {
+        dayNum = i - (startDow + daysInMonth) + 1;
+        cls += " out";
+      } else {
+        dayNum = i - startDow + 1;
+        if (viewYear === ty && viewMonth === tm && dayNum === td) cls += " today";
+      }
+      cell.className = cls;
+      cell.textContent = String(dayNum);
+      grid.appendChild(cell);
+    }
+  }
+
+  document.getElementById("prevBtn").addEventListener("click", () => {
+    viewMonth -= 1;
+    if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
+    render();
+  });
+  document.getElementById("nextBtn").addEventListener("click", () => {
+    viewMonth += 1;
+    if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
+    render();
+  });
+  document.getElementById("todayBtn").addEventListener("click", () => {
+    const d = new Date();
+    viewYear = d.getFullYear();
+    viewMonth = d.getMonth();
+    render();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      api.run?.("calendar.close");
+      try { window.close(); } catch {}
+    }
+  });
+
+  tick();
+  render();
+  setInterval(tick, 1000);
+})();
+</script>
+</body>
+</html>

@@ -17,9 +17,12 @@ const WIN_DIR = path.resolve(__dirname, "..");
 const UI_ROOT = path.resolve(WIN_DIR, "..", "..");
 const SURFACES_DIR = path.join(UI_ROOT, "packages", "awkit-shell", "surfaces");
 const SYNC_SCRIPT = path.join(UI_ROOT, "packages", "awkit-shell", "sync-awkit-shell.cjs");
-const DESK_ROOT = fs.existsSync("/var/mnt/d/desk/electron/encasing-shell.cjs")
-  ? "/var/mnt/d/desk"
-  : path.resolve(UI_ROOT, "..", "desk");
+const IN_REPO_DESK = path.join(UI_ROOT, "apps", "desk");
+const DESK_ROOT = fs.existsSync(path.join(IN_REPO_DESK, "electron", "encasing-shell.cjs"))
+  ? IN_REPO_DESK
+  : fs.existsSync("/var/mnt/d/desk/electron/encasing-shell.cjs")
+    ? "/var/mnt/d/desk"
+    : path.resolve(UI_ROOT, "..", "desk");
 const ELECTRON_DIR = path.join(DESK_ROOT, "electron");
 
 const FORBIDDEN_BRAND = "Ae" + "ther";

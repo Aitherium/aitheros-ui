@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src file:; img-src file: data:;" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Aither Fleet</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<link rel="stylesheet" href="vendor/bead-space/bead-space.css" />
+<style>
+  /* The fleet as ONE living network, drawn by the REAL bead-space engine
+     (vendor/bead-space, createBeadSpace -- the renderer the Space pane, Explore, Veil and
+     the ARC solver's mind universe share). Nodes are the services of galaxy:fleet and the
+     aw* bricks; edges are the universe's depends / traffic links; health is colour and
+     pulse. fleet-page.js draws; fleet-network.cjs (main) reads. Colours come from
+     aither-tokens.css; what stays here is what this pane MEANS by a colour. */
+  :root {
+    --up: var(--success);
+    --down: var(--destructive);
+    --quiet: var(--warning);
+    --mixed: var(--agent-purple);
+    --unknown: var(--surface-500);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.4 var(--font-sans); overflow: hidden; }
+  body { display: flex; flex-direction: column; height: 100vh; min-width: 0; }
+  [hidden] { display: none !important; }
+
+  /* ── header: title, HUD, the pill, ONE status line ─────────────────────── */
+  header { display: flex; align-items: center; gap: 6px 14px; padding: 12px 16px 6px; flex-wrap: wrap; min-width: 0; }
+  .embedded header h1 { display: none; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  .hud { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; min-width: 0; }
+  .hud .stat { display: inline-flex; gap: 5px; align-items: baseline; white-space: nowrap; }
+  .hud .k { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  .hud .v { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .hud .v small { color: var(--muted); font-weight: 400; }
+  .hud .v.probing { color: var(--muted); font-weight: 500; animation: pulse 1.2s ease-in-out infinite; }
+  #pill { margin-left: auto; padding: 5px 13px; border-radius: 999px; font-weight: 700;
+    font-size: 12px; letter-spacing: .06em; background: var(--unknown); color: var(--bg-sunk); white-space: nowrap; }
+  #pill[data-state="UP"] { background: var(--up); }
+  #pill[data-state="DOWN"] { background: var(--down); color: var(--foreground); }
+  #pill[data-state="GPU QUIET"] { background: var(--quiet); }
+  #pill[data-state="MIXED"] { background: var(--mixed); }
+  #pill[data-state="BUSY"] { background: var(--primary); color: var(--foreground); }
+  #pill[data-state="PROBING"] { background: var(--primary); color: var(--foreground); animation: pulse 1.2s ease-in-out infinite; }
+  #pill[data-state="CANNOT JUDGE"] { background: var(--down); color: var(--foreground); }
+  @keyframes pulse { 50% { opacity: .5; } }
+  /* The ONE status line: the same verdict the pill names, said once, in words. It never
+     repeats and never contradicts the pill. */
+  #statusline { flex: 1 0 100%; order: 9; font-size: 12px; color: var(--muted); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #statusline[data-tone="bad"] { color: var(--bad, var(--down)); }
+  #statusline[data-tone="warn"] { color: var(--warn, var(--quiet)); }
+
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 4px 16px 8px; }
+  .hero button { padding: 10px 14px; border-width: 2px; }
+  .hero button .t { display: block; font-size: 15px; }
+  .hero button .d { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
+  @media (max-width: 520px) { .hero { padding: 2px 12px 6px; } .hero button .d { display: none; }
+    .hero button.confirm .d { display: block; } }
+
+  /* ── the network ───────────────────────────────────────────────────────── */
+  #stage { position: relative; flex: 1 1 auto; min-height: 260px; margin: 0 16px; border: 1px solid var(--line);
+    border-radius: 14px; overflow: hidden; background: var(--bg-sunk); }
+  #net { position: absolute; inset: 0; }
+  #net .bead-space { position: absolute; inset: 0; }
+  .netnote { position: absolute; left: 12px; top: 10px; max-width: calc(100% - 24px); z-index: 4; pointer-events: none;
+    color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    background: color-mix(in oklch, var(--bg-sunk), transparent 30%); padding: 3px 8px; border-radius: 8px; }
+  /* ── the overview: what needs you, then one line per group ─────────────── */
+  /* Two panes that scroll on their own: "Needs you" can never be scrolled out of sight by
+     a long group list (live screenshot 2026-11-18). No scroll anchoring: a re-render of a
+     list above the anchor jumped the view to the bottom. */
+  #overview { position: absolute; inset: 0; padding: 12px 14px; display: grid; gap: 14px;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); overflow-anchor: none; }
+  #overview section { min-height: 0; overflow: auto; overflow-anchor: none; }
+  @media (max-width: 760px) { #overview { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    #attention { max-height: 48vh; } }
+  #overview h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    margin: 4px 0 6px; font-weight: 600; }
+  #overview .none { color: var(--muted); font-size: 12px; }
+  #overview .clear { color: var(--ok); font-size: 13px; }
+  .att { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 4px 10px; align-items: center;
+    padding: 7px 8px; border-radius: 10px; border: 1px solid var(--line); margin-bottom: 6px; background: var(--card); }
+  .att .dot, .grp .dot, .mem .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--unknown); }
+  .dot.s-down { background: var(--down); } .dot.s-degraded { background: var(--mixed); } .dot.s-parked { background: var(--quiet); }
+  .dot.s-ok { background: var(--up); } .dot.s-starting { background: var(--primary); }
+  .att .who { min-width: 0; }
+  .att .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att .why { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att .verbs { display: flex; gap: 6px; }
+  .att .verbs button { padding: 4px 10px; font-size: 12px; font-weight: 500; }
+  .grp { width: 100%; display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+    padding: 4px 8px; border-radius: 8px; font-weight: 500; font-size: 13px; margin-bottom: 3px; }
+  .grp .gname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grp .gcount { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .members { margin: 0 0 8px 26px; }
+  .mem { display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 8px; align-items: center; font-size: 12px; padding: 2px 0; }
+  .mem .mt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 520px) { .att { grid-template-columns: 10px minmax(0, 1fr); } .att .verbs { grid-column: 2; } }
+  /* in the toolbar, not over the map: an overlay legend sat on the bottom row of labels */
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-right: 10px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .legend .l-up { background: var(--up); } .legend .l-degraded { background: var(--mixed); } .legend .l-down { background: var(--down); }
+  .legend .l-parked { background: var(--quiet); } .legend .l-starting { background: var(--primary); } .legend .l-unknown { background: var(--unknown); }
+  .legend .l-brick { background: transparent; border: 1px solid var(--muted); }
+
+  /* ── the dock: one node's verbs ────────────────────────────────────────── */
+  #dock { position: absolute; left: 12px; right: 12px; bottom: 10px; max-height: 62%; overflow: auto;
+    background: color-mix(in oklch, var(--card), transparent 6%); border: 1px solid var(--line); border-radius: 14px;
+    padding: 10px 12px; box-shadow: 0 10px 30px color-mix(in oklch, var(--bg-sunk), transparent 20%);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); z-index: 50; }
+  #dock-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; min-width: 0; }
+  #dock-title { font-weight: 600; font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+  #dock-close { margin-left: auto; padding: 2px 9px; border-radius: 999px; font-weight: 500; flex: none; }
+  .detail { font-size: 12px; color: var(--surface-300); margin-bottom: 8px; overflow-wrap: anywhere; }
+  .detail .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 3px; }
+  .detail .h { display: flex; gap: 8px; align-items: baseline; font-variant-numeric: tabular-nums; min-width: 0; }
+  .detail .h .g { min-width: 62px; font-weight: 600; color: var(--fg); }
+  .detail .h .hint { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .detail .none { color: var(--muted); }
+  .detail .ok { color: var(--ok); }
+  #dock-verbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+  button { appearance: none; border: 1px solid var(--line); background: var(--btn); color: var(--fg);
+    border-radius: 10px; padding: 8px 10px; font: inherit; font-weight: 600; cursor: pointer;
+    text-align: left; transition: background .12s, border-color .12s; }
+  button:hover:not(:disabled) { background: var(--btn-hi); }
+  button:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #dock-verbs button .t { display: block; font-size: 13px; }
+  #dock-verbs button .d { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px; }
+  button.down { border-color: color-mix(in oklch, var(--bad), var(--background) 70%); } button.down:hover:not(:disabled) { background: color-mix(in oklch, var(--bad), var(--background) 78%); border-color: var(--down); }
+  button.up { border-color: color-mix(in oklch, var(--ok), var(--background) 72%); } button.up:hover:not(:disabled) { background: color-mix(in oklch, var(--ok), var(--background) 80%); border-color: var(--up); }
+  button.quiet { border-color: color-mix(in oklch, var(--warn), var(--background) 72%); } button.quiet:hover:not(:disabled) { background: color-mix(in oklch, var(--warn), var(--background) 80%); border-color: var(--quiet); }
+  button.confirm { background: var(--down) !important; border-color: var(--down) !important; color: var(--foreground); }
+  button.confirm .d { color: color-mix(in oklch, var(--bad), var(--foreground) 60%); }
+
+  /* ── bottom: toolbar, the action log ───────────────────────────────────── */
+  .row { display: flex; gap: 8px; padding: 6px 16px; align-items: center; flex-wrap: wrap; }
+  .row button { padding: 5px 11px; font-weight: 500; font-size: 12px; }
+  .row .spacer { flex: 1; }
+  .row .hint { color: var(--muted); font-size: 12px; }
+  #b-help { border-radius: 999px; width: 26px; padding: 4px 0; text-align: center; }
+  #b-space { color: var(--muted); font-size: 12px; text-decoration: none; }
+  #b-space:hover, #b-space:focus-visible { color: var(--brand); text-decoration: underline; }
+  /* Action output only (a verb's commands and verdict). The auto-refresh verdict lives in
+     the status line, so this box stays hidden until you run something. */
+  #log { margin: 0 16px 8px; background: var(--bg-sunk); border: 1px solid var(--line); border-radius: 10px;
+    padding: 6px 10px; overflow: auto; font: 12px/1.5 var(--font-mono); color: var(--surface-300);
+    white-space: pre-wrap; overflow-wrap: anywhere; max-height: 92px; flex: none; }
+  #log .err { color: var(--bad); } #log .warn { color: var(--warn); } #log .ok { color: var(--ok); } #log .cmd { color: var(--brand); }
+  footer { padding: 0 16px 10px; color: var(--muted); font-size: 11px; display: flex; gap: 12px; flex-wrap: wrap; }
+  footer code { color: var(--surface-300); }
+  @media (min-width: 760px) { #dock { left: auto; top: 10px; bottom: auto; width: 340px; max-height: calc(100% - 20px); }
+    #dock-verbs { grid-template-columns: 1fr; } }
+  @media (max-width: 520px) { header { padding: 10px 12px 4px; } #stage { margin: 0 12px; } #dock { left: 6px; right: 6px; } #dock-verbs { grid-template-columns: 1fr; } }
+  @media (prefers-reduced-motion: reduce) { #pill, .hud .v.probing { animation: none; } button { transition: none; } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Aither Fleet</h1>
+    <div class="hud" id="hud" aria-live="polite">
+      <span class="stat"><span class="k">running</span><span class="v" id="s-running">–</span></span>
+      <span class="stat"><span class="k">down</span><span class="v" id="s-down">–</span></span>
+      <span class="stat"><span class="k">parked</span><span class="v" id="s-parked">–</span></span>
+      <span class="stat"><span class="k">VRAM</span><span class="v" id="s-vram">–</span></span>
+    </div>
+    <div id="pill" data-state="UNKNOWN">…</div>
+    <div id="statusline" role="status"></div>
+  </header>
+
+  <!-- EASY buttons (owner, 2026-10-13): always visible, one tap + confirm. -->
+  <div class="hero" id="hero">
+    <button id="b-down" class="down" data-action="fleet-sleep" data-bead="hero">
+      <span class="t">Sleep everything (game)</span>
+      <span class="d">Fleet sleep: EVERYTHING stops, customer-facing sites included, recorded and held; then the awnix VM shuts off so the PC gets its RAM, CPU and GPU back.</span>
+    </button>
+    <button id="b-up" class="up" data-action="fleet-wake" data-bead="hero">
+      <span class="t">Wake fleet</span>
+      <span class="d">Fleet wake: restore exactly what was recorded, health-gated. GPU only if the GPU is awake.</span>
+    </button>
+  </div>
+
+  <!-- DEFAULT: the overview (what needs you, then every group as one line). The network
+       map is behind the "Show map" toggle. Select a node for its verbs; wheel to zoom. -->
+  <div id="stage" aria-label="Fleet">
+    <div id="overview" aria-label="Fleet overview">
+      <section id="attention" aria-labelledby="attention-h">
+        <h2 id="attention-h">Needs you</h2>
+        <div id="attention-list"><div class="none">reading the service map…</div></div>
+      </section>
+      <section id="groups" aria-labelledby="groups-h">
+        <h2 id="groups-h">By group</h2>
+        <div id="group-list"></div>
+      </section>
+    </div>
+    <div id="net" hidden></div>
+    <div class="netnote" id="netnote" hidden>loading the network…</div>
+
+    <div id="dock" role="dialog" aria-labelledby="dock-title" hidden>
+      <div id="dock-head">
+        <span id="dock-title">–</span>
+        <button id="dock-close" aria-label="Close the dock">Esc</button>
+      </div>
+      <div class="detail" id="fleet-detail" data-for="fleet"></div>
+      <div class="detail" id="holders" data-for="gpu">
+        <div class="k">Who holds the VRAM (Windows host, not the distro)</div>
+        <div class="none">not probed yet</div>
+      </div>
+      <div class="detail" id="arc-detail" data-for="arc"><span class="none">not asked yet -- ARC status reads it</span></div>
+      <div class="detail" id="host" data-for="host">
+        <div class="none" id="host-line">not probed yet -- Host status reads it</div>
+      </div>
+      <div class="detail" id="door-detail" data-for="door"></div>
+      <div class="detail" id="svc-detail" data-for="svc"></div>
+      <div class="detail" id="brick-detail" data-for="brick"></div>
+      <div id="dock-verbs">
+        <!-- The owner's verb set: fleet_verbs.py. Each action lives in exactly ONE node's dock. -->
+        <button id="b-critical" class="quiet" data-action="fleet-critical" data-bead="fleet">
+          <span class="t">Fleet critical</span>
+          <span class="d">Only the critical profile (login, MCP, relay, web, tenants) + GPU sleep.</span>
+        </button>
+        <button id="b-adopt" data-bead="fleet" title="The fleet was stopped by hand (masks exist but nothing is recorded): record the masked set so Fleet UP knows what to start">
+          <span class="t">Adopt hand-stopped state</span>
+          <span class="d">Record the masked set so Fleet wake knows what to start.</span>
+        </button>
+        <button id="b-gaming" class="quiet" data-action="gpu-sleep" data-bead="gpu">
+          <span class="t">GPU sleep (game on)</span>
+          <span class="d">Gaming lock, posture gaming (lanes to the Spark), park every 5090 GPU unit.</span>
+        </button>
+        <button id="b-resume" class="up" data-action="gpu-wake" data-bead="gpu">
+          <span class="t">GPU wake (game off)</span>
+          <span class="d">GPU units back one at a time, previous posture, lanes home, lock released.</span>
+        </button>
+        <button id="b-arc-now" class="up" data-action="arc-now" data-bead="arc">
+          <span class="t">ARC run now</span>
+          <span class="d">Solve + learn for 4 h, overriding quiet hours and any GPU hold. Attributed, self-expiring.</span>
+        </button>
+        <button id="b-arc-start" class="up" data-action="arc-start" data-bead="arc">
+          <span class="t">ARC start</span>
+          <span class="d">Unmask the solver and world model; quiet hours (23:00–07:00 PT) still apply.</span>
+        </button>
+        <button id="b-arc-status" class="quiet" data-action="arc-status" data-bead="arc">
+          <span class="t">ARC status</span>
+          <span class="d">Is it solving and is the world model learning (train_steps climbing)?</span>
+        </button>
+        <button id="b-arc-stop" class="down" data-action="arc-stop" data-bead="arc">
+          <span class="t">ARC stop</span>
+          <span class="d">Stop the solver. The world model stays up.</span>
+        </button>
+        <button id="b-host-status" class="quiet" data-action="host-status" data-bead="host">
+          <span class="t">Host status</span>
+          <span class="d">Distro, systemd, podman, data disk attached, tier targets, keeper tasks. Read-only.</span>
+        </button>
+        <button id="b-host-start" class="up" data-action="host-start" data-bead="host">
+          <span class="t">Host start</span>
+          <span class="d">Boot the distro and start the aither-tier targets. Refused while another distro runs.</span>
+        </button>
+        <button id="b-host-restart" class="down" data-action="host-restart" data-bead="host">
+          <span class="t">Host restart</span>
+          <span class="d">Stop the tier targets (autoheal first), then start them again.</span>
+        </button>
+        <button id="b-host-stop" class="down" data-action="host-stop" data-bead="host">
+          <span class="t">Host stop</span>
+          <span class="d">Stop autoheal and every tier target. The distro stays registered.</span>
+        </button>
+        <button id="b-host-reattach" class="quiet" data-action="host-reattach" data-bead="host">
+          <span class="t">Re-attach data</span>
+          <span class="d">Run the AitherOS-AttachFleetData task and restart aither-attach-fleet-data.</span>
+        </button>
+        <button id="b-host-migrate" class="quiet" data-action="host-migrate-dryrun" data-bead="host">
+          <span class="t">Migration preflight</span>
+          <span class="d">migrate-fleet-to-awnix in -DryRun: what a live migration would stop on.</span>
+        </button>
+        <button id="b-open-door" class="up" data-bead="door">
+          <span class="t">Open</span>
+          <span class="d">Open this door in the browser.</span>
+        </button>
+        <button id="b-node-space" data-bead="svc">
+          <span class="t">Open in Space</span>
+          <span class="d">This service in the Space pane: its moons, verbs and Explore.</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div class="row">
+    <button id="b-refresh">Refresh status</button>
+    <button id="b-view" aria-pressed="false" title="Switch between the overview and the full network map">Show map</button>
+    <span class="hint" id="hint">auto-refresh every 30 s</span>
+    <span class="spacer"></span>
+    <div class="legend" aria-hidden="true">
+      <span><i class="l-up"></i>up</span><span><i class="l-degraded"></i>degraded</span>
+      <span><i class="l-down"></i>down</span><span><i class="l-parked"></i>parked</span>
+      <span><i class="l-starting"></i>starting</span><span><i class="l-unknown"></i>unknown</span>
+      <span><i class="l-brick"></i>aw* brick</span>
+    </div>
+    <!-- Hidden until main says this desk build HAS a Space pane (window.fleet.spaceAvailable). -->
+    <a id="b-space" hidden href="aither://space/?at=galaxy:fleet" data-space="aither://space/?at=galaxy:fleet"
+       title="See the fleet in Space: every service, GPU and node as one map">Open in Space</a>
+    <button id="b-help" aria-expanded="false" aria-controls="cli-hints" title="The same verbs from a terminal">?</button>
+  </div>
+
+  <div id="log" role="log" aria-live="polite" hidden></div>
+
+  <footer id="cli-hints" hidden>
+    <span>CLI: <code>game down</code> · <code>game up</code> · <code>game on</code> · <code>game off</code> · <code>game status</code></span>
+    <span>MCP: <code>fleet_status</code> · <code>fleet_control</code></span>
+    <span>awsh: <code>/fleet</code> · adk: <code>adk desk fleet</code></span>
+  </footer>
+
+<script src="vendor/bead-space/bead-space.iife.js"></script>
+<script src="fleet-overview.js"></script>
+<script src="fleet-page.js"></script>
+</body>
+</html>
