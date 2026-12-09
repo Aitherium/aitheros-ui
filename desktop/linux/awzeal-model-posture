@@ -47,6 +47,7 @@ done
 map_awnix_posture() {
   case "$1" in
     media-orchestrator-4b) echo "creator" ;;
+    awzeal-35b-5070)       echo "local" ;;
     full-27b)              echo "dual-spirit" ;;
     unified-192g-app)      echo "fleet-multi" ;;
     mesh-only)             echo "quiet" ;;
@@ -225,6 +226,15 @@ case "$CMD" in
           echo "awzeal-model-posture: configured media-orchestrator-4b (masked & stopped 27B GPU model; stage Ternary-Bonsai-2-4B-PTQ1_0.gguf + awzeal-serve/llama-server to activate local 4B orchestrator)"
         fi
         ;;
+      awzeal-35b-5070)
+        write_posture "awzeal-35b-5070" "awzeal-qwen4-v2" "aitherzeal-35b-5070" \
+          "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf" 10600 "--ple-mode ssd-lru --ple-cache-mb 256"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-v2-5070.service"
+        apply_systemd restart "awzeal-v2-5070.service"
+        echo "awzeal-model-posture: switched to awzeal-35b-5070 (RTX 5070 local 256E + 1207 MTP + mmproj)"
+        ;;
       full-27b)
         write_posture "full-27b" "llama-server" "bonsai2-27b" \
           "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf" 7727 ""
@@ -248,7 +258,7 @@ case "$CMD" in
         echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
         ;;
       *)
-        echo "Unknown posture: '${POSTURE}'. Expected: media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        echo "Unknown posture: '${POSTURE}'. Expected: awzeal-35b-5070 | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
         exit 2
         ;;
     esac

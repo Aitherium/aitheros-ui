@@ -69,6 +69,18 @@ _FAST_SYSTEM_PROMPT = (
     "facts, and without internal reasoning tags."
 )
 
+# 100% STATIC compact system prompt for interactive voice turns: shrinks prompt from ~2,600
+# tokens (12s cold prefill on laptop GPU) down to ~450 tokens with near-100% Prefix-KV hits
+# while keeping full access to all 2,000+ tools via the 6-tool Progressive Discovery Spine!
+_VOICE_COMPACT_SYSTEM_PROMPT = (
+    "You are Aither (Prime Spirit of AitherOS), David's sharp, direct, local-first desktop AI companion on awnix. "
+    "Voice rules: reply in 1-3 crisp spoken sentences, zero markdown, zero filler, zero internal [INTENT]/[PLAN]/[CREATE] headers. "
+    "Sight rule: NEVER claim you see David, a gesture, or his screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present. "
+    "Tool rule: ONLY call tools when asked to check, inspect, run, search, or modify live system state; answer general, math, or conversational questions directly. "
+    "Order when tools ARE needed: (1) shell_exec / recall (for live camera or screen look, curl http://127.0.0.1:9447/vision/look; for apps, awnix-apps), (2) aither_find_tools + aither_call, (3) web_search / decide."
+)
+_VOICE_SPINE_TOOLS = ("shell_exec", "aither_find_tools", "aither_call", "web_search", "recall", "decide")
+
 _N_CTX_CACHE: dict = {"n_ctx": 32768, "ts": 0.0, "model": _REAL_MODEL_NAME}
 
 
@@ -190,16 +202,19 @@ def _filter_tools_for_budget(tools: list[dict] | None, messages: list, char_budg
 
     # 1. Fixed canonical prefix (never reordered -> preserves awzeal CoW prefix-KV cache!)
     ordered: list[dict] = []
-    for cname in _CORE_TOOL_PREFIX_ORDER:
-        if cname in by_name:
-            ordered.append(by_name[cname])
-    # 2. Tail extras only if non-voice or high query relevance
-    extras.sort(key=lambda x: (-x[0], x[1]))
-    max_total = 8 if is_voice else 10
-    for _, _, t in extras:
-        if len(ordered) >= max_total:
-            break
-        ordered.append(t)
+    if is_voice:
+        for cname in _VOICE_SPINE_TOOLS:
+            if cname in by_name:
+                ordered.append(by_name[cname])
+    else:
+        for cname in _CORE_TOOL_PREFIX_ORDER:
+            if cname in by_name:
+                ordered.append(by_name[cname])
+        extras.sort(key=lambda x: (-x[0], x[1]))
+        for _, _, t in extras:
+            if len(ordered) >= 10:
+                break
+            ordered.append(t)
 
     kept: list[dict] = []
     used = 2
@@ -254,23 +269,26 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
         content = getattr(m, "content", "") if not isinstance(m, dict) else m.get("content", "")
         text = content if isinstance(content, str) else ""
         if idx == 0 and role == "system" and isinstance(content, str):
-            sys_cap = min(6500, int(msg_budget * 0.55))
-            if len(text) > sys_cap:
-                head_n = int(sys_cap * 0.6)
-                tail_n = sys_cap - head_n - 96
-                text = (
-                    text[:head_n].rstrip()
-                    + f"\n\n[Context surgically trimmed for {n_ctx}-token local window.]\n\n"
-                    + text[-tail_n:].lstrip()
-                )
-            if "SOLVER DOCTRINE:" not in text:
-                text = text.rstrip() + (
-                    "\nSOLVER DOCTRINE: Local-first progressive discovery. NEVER claim no visibility, "
-                    "no access, or no memory without calling a tool first. Order: (1) shell_exec/read_file/recall "
-                    "(for desktop apps use `awnix-apps`; for live camera/screen look use `curl -s http://127.0.0.1:9447/vision/look -H 'Content-Type: application/json' -d '{\"source\":\"camera\",\"prompt\":\"...\"}'`), "
-                    "(2) aither_find_tools + aither_call across 2,000+ platform tools, (3) web_search/delegate. "
-                    "Verify live facts and answer concisely."
-                )
+            if voice_fast:
+                text = _VOICE_COMPACT_SYSTEM_PROMPT
+            else:
+                sys_cap = min(6500, int(msg_budget * 0.55))
+                if len(text) > sys_cap:
+                    head_n = int(sys_cap * 0.6)
+                    tail_n = sys_cap - head_n - 96
+                    text = (
+                        text[:head_n].rstrip()
+                        + f"\n\n[Context surgically trimmed for {n_ctx}-token local window.]\n\n"
+                        + text[-tail_n:].lstrip()
+                    )
+                if "SOLVER DOCTRINE:" not in text:
+                    text = text.rstrip() + (
+                        "\nSOLVER DOCTRINE: Local-first progressive discovery. NEVER claim no visibility, "
+                        "no access, or no memory without calling a tool first. Order: (1) shell_exec/read_file/recall "
+                        "(for desktop apps use `awnix-apps`; for live camera/screen look use `curl -s http://127.0.0.1:9447/vision/look -H 'Content-Type: application/json' -d '{\"source\":\"camera\",\"prompt\":\"...\"}'`), "
+                        "(2) aither_find_tools + aither_call across 2,000+ platform tools, (3) web_search/delegate. "
+                        "Verify live facts and answer concisely."
+                    )
             if isinstance(m, dict):
                 m = {**m, "content": text}
             else:
