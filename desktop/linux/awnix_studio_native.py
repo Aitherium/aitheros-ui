@@ -27,6 +27,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _SANA_LOCK = threading.Lock()
+_SANA_ENGINE: Any = None
+_SANA_ENGINE_PLAN = ""
+_SANA_LAST_USED = 0.0
+_SANA_IDLE_TTL_S = float(os.environ.get("AWNIX_SANA_IDLE_TTL_S", "120"))
+_SANA_REAPER_STARTED = False
+_SANA_REMOTE_CANDIDATES = tuple(
+    u.strip().rstrip("/")
+    for u in (
+        os.environ.get("AWNIX_REMOTE_SANA_URL", ""),
+        "http://100.64.0.2:9446",
+    )
+    if u and u.strip()
+)
 _SANA_PLAN_CANDIDATES = (
     "/opt/awzeal/out-bonsai/sana-sprint-1.6b-sm120.plan",
     "/opt/awzeal/out-bonsai/sana-sprint-0.6b-sm120.plan",
@@ -149,74 +162,199 @@ def _local_json_any_scheme(host_port: str, path: str, *, method: str = "GET", pa
     return {"ok": False, "error": last_err or f"unreachable {host_port}"}
 
 
+def _sana_idle_reaper() -> None:
+    global _SANA_ENGINE, _SANA_ENGINE_PLAN
+    while True:
+        time.sleep(15.0)
+        with _SANA_LOCK:
+            if _SANA_ENGINE is not None and _SANA_IDLE_TTL_S > 0:
+                if (time.monotonic() - _SANA_LAST_USED) >= _SANA_IDLE_TTL_S:
+                    try:
+                        _SANA_ENGINE.close()
+                    except Exception:
+                        pass
+                    _SANA_ENGINE = None
+                    _SANA_ENGINE_PLAN = ""
+
+
+def _ensure_sana_reaper() -> None:
+    global _SANA_REAPER_STARTED
+    if not _SANA_REAPER_STARTED:
+        _SANA_REAPER_STARTED = True
+        threading.Thread(target=_sana_idle_reaper, daemon=True, name="sana-idle-reaper").start()
+
+
+def _upload_png_to_iris(png: bytes, filename: str = "sana_16b.png") -> Dict[str, Any]:
+    """Register a Sana PNG in local Iris Gallery (:8786 /api/upload) so WAN 2.2 animate works 1-click."""
+    boundary = f"----AitherSana{int(time.time() * 1000)}"
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: image/png\r\n\r\n"
+    ).encode("utf-8") + png + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    hdrs: Dict[str, str] = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Accept": "application/json",
+    }
+    tok = _read_owner_bearer()
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    for scheme in ("https", "http"):
+        req = urllib.request.Request(f"{scheme}://127.0.0.1:8786/api/upload", data=body, headers=hdrs, method="POST")
+        try:
+            ctx = _tls_ctx() if scheme == "https" else None
+            with urllib.request.urlopen(req, context=ctx, timeout=15.0) as r:
+                parsed = json.loads(r.read().decode("utf-8", "replace"))
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            continue
+    return {}
+
+
+def _probe_remote_sana_status() -> Optional[Dict[str, Any]]:
+    my_ips = set()
+    try:
+        my_ips.add(socket.gethostbyname(socket.gethostname()))
+    except Exception:
+        pass
+    for base in _SANA_REMOTE_CANDIDATES:
+        if any(ip and ip in base for ip in my_ips):
+            continue
+        req = urllib.request.Request(f"{base}/api/studio/sana/status", headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+                if isinstance(d, dict) and d.get("ready"):
+                    return {**d, "via": f"aithermesh:{base}", "remote_base": base}
+        except Exception:
+            continue
+    return None
+
+
 def sana_status() -> Dict[str, Any]:
     plan = next((p for p in _SANA_PLAN_CANDIDATES if os.path.isfile(p)), "")
     lib_ok = os.path.isfile(_SANA_LIB_PATH)
     te_ok = os.path.isfile("/var/lib/awzeal/sana-text-enc/trt/text_enc.plan")
     ready = bool(plan and lib_ok)
+    if ready:
+        return {
+            "ok": True,
+            "ready": True,
+            "model": Path(plan).stem,
+            "plan_path": plan,
+            "has_live_text_enc": te_ok,
+            "warm": _SANA_ENGINE is not None,
+            "idle_ttl_s": int(_SANA_IDLE_TTL_S),
+            "resolution": "1024x1024",
+            "cost_usd": 0.0,
+            "via": "local-rtx-trt",
+        }
+    remote = _probe_remote_sana_status()
+    if remote:
+        return remote
     return {
         "ok": True,
-        "ready": ready,
-        "model": Path(plan).stem if plan else "sana-sprint-1.6b-sm120",
-        "plan_path": plan,
-        "has_live_text_enc": te_ok,
+        "ready": False,
+        "model": "sana-sprint-1.6b-sm120",
+        "plan_path": "",
+        "has_live_text_enc": False,
         "resolution": "1024x1024",
         "cost_usd": 0.0,
     }
 
 
 def sana_generate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    global _SANA_ENGINE, _SANA_ENGINE_PLAN, _SANA_LAST_USED
     prompt = str(data.get("prompt") or "").strip()
     if not prompt:
         return 400, {"ok": False, "error": "prompt is required"}
     st = sana_status()
     if not st["ready"]:
-        return 503, {"ok": False, "error": "Local Sana 1.6B TRT plan not present on this host."}
+        return 503, {"ok": False, "error": "Sana 1.6B TRT not present locally or over AitherMesh."}
+    # If this box has no local plan (e.g. Onyx Zero laptop), proxy cleanly over AitherMesh to 5090 host!
+    remote_base = str(st.get("remote_base") or "")
+    if remote_base:
+        body = json.dumps(data).encode("utf-8")
+        req = urllib.request.Request(
+            f"{remote_base}/api/studio/sana/generate",
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=180.0) as r:
+                return r.status, json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"Remote AitherMesh Sana failed: {exc}"}
+
     steps = max(1, min(8, int(data.get("steps") or 2)))
     cfg = max(1.0, min(6.0, float(data.get("cfg") or 4.5)))
     seed_val = data.get("seed")
     seed = int(seed_val) if seed_val not in (None, "") else None
     t0 = time.perf_counter()
+    _ensure_sana_reaper()
     with _SANA_LOCK:
         try:
             if "/opt/awzeal" not in sys.path:
                 sys.path.insert(0, "/opt/awzeal")
             from awzeal_sana_engine import AwzealSanaEngine  # type: ignore
 
-            eng = AwzealSanaEngine(st["plan_path"], on_demand=True, release_after_generate=True)
+            was_warm = _SANA_ENGINE is not None and _SANA_ENGINE_PLAN == st["plan_path"]
+            if not was_warm:
+                if _SANA_ENGINE is not None:
+                    try:
+                        _SANA_ENGINE.close()
+                    except Exception:
+                        pass
+                _SANA_ENGINE = AwzealSanaEngine(st["plan_path"], on_demand=True, release_after_generate=False)
+                _SANA_ENGINE_PLAN = st["plan_path"]
+
+            rgb, meta = _SANA_ENGINE.generate_rgb(prompt, steps=steps, seed=seed, cfg=cfg)
+            _SANA_LAST_USED = time.monotonic()
+            w, h = int(meta["width"]), int(meta["height"])
             try:
-                rgb, meta = eng.generate_rgb(prompt, steps=steps, seed=seed, cfg=cfg)
-                w, h = int(meta["width"]), int(meta["height"])
-                try:
-                    import struct, zlib
-                    # Pure-stdlib compressed PNG (Sub filter + deflate level 6 -> ~1.5 MB vs 3.1 MB uncompressed)
-                    stride = w * 3
-                    raw = bytes(rgb)
-                    rows = bytearray()
-                    for y in range(h):
-                        row = raw[y * stride : (y + 1) * stride]
-                        rows.append(1)  # PNG Sub filter
-                        rows.extend(row[:3])
-                        rows.extend(((row[i] - row[i - 3]) & 0xFF) for i in range(3, stride))
-                    def _chunk(tag: bytes, payload: bytes) -> bytes:
-                        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-                    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-                    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + _chunk(b"IEND", b"")
-                except Exception:
-                    png = eng.encode_png(rgb, w, h)
-            finally:
-                eng.close()
+                import struct, zlib
+                # Pure-stdlib compressed PNG (Sub filter + deflate level 6 -> ~1.5 MB vs 3.1 MB uncompressed)
+                stride = w * 3
+                raw = bytes(rgb)
+                rows = bytearray()
+                for y in range(h):
+                    row = raw[y * stride : (y + 1) * stride]
+                    rows.append(1)  # PNG Sub filter
+                    rows.extend(row[:3])
+                    rows.extend(((row[i] - row[i - 3]) & 0xFF) for i in range(3, stride))
+                def _chunk(tag: bytes, payload: bytes) -> bytes:
+                    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+                ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+                png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + _chunk(b"IEND", b"")
+            except Exception:
+                png = _SANA_ENGINE.encode_png(rgb, w, h)
             b64 = base64.b64encode(png).decode("ascii")
+            # Auto-register in local Iris Gallery so 1-click WAN 2.2 Animate works immediately
+            uploaded = _upload_png_to_iris(png, filename=f"sana16b_{int(time.time())}.png")
+            media_id = uploaded.get("id") or uploaded.get("media_id")
+            gallery_url = str(uploaded.get("url") or uploaded.get("media_url") or "")
             return 200, {
                 "ok": True,
                 "provider": "local-sana-trt",
                 "model": st["model"],
+                "id": media_id,
+                "media_id": media_id,
+                "gallery_url": gallery_url,
                 "b64_json": b64,
                 "data_url": f"data:image/png;base64,{b64}",
                 "url": f"data:image/png;base64,{b64}",
-                "awzeal": {**meta, "wall_s": round(time.perf_counter() - t0, 2)},
+                "awzeal": {**meta, "warm_hit": was_warm, "idle_ttl_s": int(_SANA_IDLE_TTL_S), "wall_s": round(time.perf_counter() - t0, 2)},
             }
         except Exception as exc:
+            try:
+                if _SANA_ENGINE is not None:
+                    _SANA_ENGINE.close()
+            except Exception:
+                pass
+            _SANA_ENGINE = None
+            _SANA_ENGINE_PLAN = ""
             return 502, {"ok": False, "error": f"Sana 1.6B TRT failed: {exc}"}
 
 
@@ -293,27 +431,63 @@ def studio_animate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
 
 
 def studio_voice(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    text = str(data.get("text") or "").strip()
+    text = str(data.get("text") or data.get("prompt") or "").strip()
     voice = str(data.get("voice") or "chatterbox:aither").strip()
     if not text:
         return 400, {"ok": False, "error": "text is required"}
-    res = _local_json_any_scheme("127.0.0.1:8786", "/api/audio/generate", method="POST", payload={"kind": "voice", "text": text, "voice": voice}, timeout=45.0, auth=True)
+    res = _local_json_any_scheme(
+        "127.0.0.1:8786",
+        "/api/audio/generate",
+        method="POST",
+        payload={"kind": "speech", "prompt": text, "voice": voice},
+        timeout=45.0,
+        auth=True,
+    )
     return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
 
 
 def studio_darkmatter_say(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     agent_id = str(data.get("agent_id") or "aither").strip().lower()
     text = str(data.get("text") or "").strip()
+    move = str(data.get("move") or "kimodo-greet").strip()
+    voice = str(data.get("voice") or f"chatterbox:{agent_id}").strip()
     if not text:
         return 400, {"ok": False, "error": "text is required"}
-    payload = {
-        "text": text,
-        "voice": str(data.get("voice") or f"chatterbox:{agent_id}"),
-        "animation": str(data.get("move") or "kimodo_pose_flow"),
-        "emotion": str(data.get("emotion") or "confident"),
+    # 1. Query DarkMatter Town (:8797) live twin roster & dispatch Kimodo motion cue if available
+    town_ctx = _local_json_any_scheme("127.0.0.1:8797", "/api/town-world/context", timeout=2.0)
+    town_data = town_ctx.get("data") if isinstance(town_ctx.get("data"), dict) else {}
+    roster_handles = [str(r.get("handle") or "") for r in (town_data.get("roster") or []) if isinstance(r, dict)]
+    has_twin = agent_id in roster_handles
+    kimodo_res = _local_json_any_scheme(
+        "127.0.0.1:8797",
+        "/api/town-world/kimodo",
+        method="POST",
+        payload={"handle": agent_id if has_twin else "aither", "prompt": f"{agent_id} performs {move}: {text[:120]}"},
+        timeout=8.0,
+    )
+    # 2. Dispatch narrative acting line to live DarkMatter Engine (:8799/api/act)
+    dm_act = _local_json_any_scheme(
+        "127.0.0.1:8799",
+        "/api/act",
+        method="POST",
+        payload={"text": f"[{agent_id.upper()} · {move}] {text}"},
+        timeout=12.0,
+    )
+    # 3. Synthesize Chatterbox voice audio so the client plays it immediately
+    _, audio_data = studio_voice({"text": text, "voice": voice})
+    ok = bool(town_ctx.get("ok") or dm_act.get("ok"))
+    return (200 if ok else 502), {
+        "ok": ok,
+        "agent_id": agent_id,
+        "has_3d_twin": has_twin,
+        "town_twins": roster_handles,
+        "move": move,
+        "town_world_url": f"http://127.0.0.1:8797/town-world/?h={urllib.parse.quote(agent_id if has_twin else 'aither')}",
+        "darkmatter_url": "https://app.aitherium.com/?app=darkmatters",
+        "kimodo": kimodo_res.get("data") if kimodo_res.get("ok") else None,
+        "engine_reply": dm_act.get("data") if dm_act.get("ok") else None,
+        "audio": audio_data.get("audio") or audio_data.get("media_url") if isinstance(audio_data, dict) else None,
     }
-    res = _local_json_any_scheme("127.0.0.1:8786", f"/api/cards/{urllib.parse.quote(agent_id)}/game_say", method="POST", payload=payload, timeout=15.0, auth=True)
-    return (200 if res.get("ok") else int(res.get("status") or 502)), (res.get("data") or {"ok": False, "error": res.get("error")})
 
 
 def render_native_studio_html(nav_html: str) -> str:

@@ -7732,45 +7732,54 @@ class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
 
 
-def _detect_sana_bridge_ip() -> str:
+def _detect_sana_bridge_ips() -> List[str]:
     explicit = os.environ.get("AWNIX_SANA_BRIDGE_HOST", "").strip()
     if explicit:
-        return explicit
+        return [h.strip() for h in explicit.split(",") if h.strip()]
     try:
         import awnix_studio_native as _sn
-        if not _sn.sana_status().get("ready"):
-            return ""
+        st = _sn.sana_status()
+        if not st.get("ready") or st.get("remote_base"):
+            return []
     except Exception:
-        return ""
+        return []
+    ips: List[str] = []
     ip_bin = "/usr/sbin/ip" if os.path.isfile("/usr/sbin/ip") else "ip"
     try:
         out = subprocess.check_output([ip_bin, "-4", "-o", "addr", "show"], text=True, timeout=1.5)
+        podman_ip = ""
+        mesh_ip = ""
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 4 and parts[1].startswith("podman"):
-                ip = parts[3].split("/")[0]
+            if len(parts) < 4:
+                continue
+            iface = parts[1]
+            ip = parts[3].split("/")[0]
+            if iface.startswith("podman"):
                 if ip == "10.89.2.1":
-                    return ip
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[1].startswith("podman"):
-                ip = parts[3].split("/")[0]
-                if ip.startswith("10.89."):
-                    return ip
+                    podman_ip = ip
+                elif not podman_ip and ip.startswith("10.89."):
+                    podman_ip = ip
+            elif iface.startswith("tailscale") and ip.startswith("100.64."):
+                mesh_ip = ip
+        if podman_ip:
+            ips.append(podman_ip)
+        if mesh_ip and mesh_ip not in ips:
+            ips.append(mesh_ip)
     except Exception:
         pass
-    return ""
+    return ips
 
 
 def main() -> None:
-    bridge_ip = _detect_sana_bridge_ip()
-    if bridge_ip and bridge_ip != HOST:
-        try:
-            bsrv = ThreadingHTTPServer((bridge_ip, PORT), _SanaBridgeHandler)
-            threading.Thread(target=bsrv.serve_forever, daemon=True, name="sana-bridge").start()
-            print(f"[awnix-mission-control] Scoped Sana TRT container bridge on http://{bridge_ip}:{PORT}/api/studio/sana/*", flush=True)
-        except Exception as exc:
-            print(f"[awnix-mission-control] Sana bridge bind skipped on {bridge_ip}:{PORT}: {exc}", flush=True)
+    for bridge_ip in _detect_sana_bridge_ips():
+        if bridge_ip and bridge_ip != HOST:
+            try:
+                bsrv = ThreadingHTTPServer((bridge_ip, PORT), _SanaBridgeHandler)
+                threading.Thread(target=bsrv.serve_forever, daemon=True, name=f"sana-bridge-{bridge_ip}").start()
+                print(f"[awnix-mission-control] Scoped Sana TRT bridge on http://{bridge_ip}:{PORT}/api/studio/sana/*", flush=True)
+            except Exception as exc:
+                print(f"[awnix-mission-control] Sana bridge bind skipped on {bridge_ip}:{PORT}: {exc}", flush=True)
     srv = ThreadingHTTPServer((HOST, PORT), MCHandler)
     print(f"[awnix-mission-control] Live Multi-Agent Voice Room listening on http://{HOST}:{PORT}", flush=True)
     srv.serve_forever()

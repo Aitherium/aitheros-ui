@@ -14,6 +14,7 @@ const MC_PORT = Number(process.env.AWNIX_MC_PORT || 9446);
 const MC_LOCAL_BASE = `http://127.0.0.1:${MC_PORT}`;
 const MC_HEALTH_URL = `${MC_LOCAL_BASE}/brain`;
 const MC_REMOTE_FALLBACK = "https://app.aitherium.com/workspace/brain";
+const MC_STUDIO_FALLBACK = "https://app.aitherium.com/studio?mode=media";
 
 function resolveServerScript() {
   const candidates = [
@@ -85,9 +86,17 @@ async function ensureMissionControlUrl({ waitMs = 3500, route = "/brain", fallba
   return remoteFallback;
 }
 
+function ensureStudioUrl({ waitMs = 3500, tab = "" } = {}) {
+  const qs = tab ? `?tab=${encodeURIComponent(tab)}` : "";
+  const fb = tab ? `${MC_STUDIO_FALLBACK}&tab=${encodeURIComponent(tab)}` : MC_STUDIO_FALLBACK;
+  return ensureMissionControlUrl({ waitMs, route: `/studio${qs}`, fallbackUrl: fb });
+}
+
 module.exports = {
   MC_PORT,
   MC_LOCAL_BASE,
+  MC_STUDIO_FALLBACK,
+  ensureStudioUrl,
   MC_HEALTH_URL,
   MC_REMOTE_FALLBACK,
   resolveServerScript,
