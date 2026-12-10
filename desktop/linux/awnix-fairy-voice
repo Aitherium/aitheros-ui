@@ -958,6 +958,23 @@ def _ask_aither_agent(
     ]
     if extra_context:
         parts.append(extra_context[:900])
+    if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):
+        try:
+            _vreq = urllib.request.Request("http://127.0.0.1:9447/vision/config", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(_vreq, timeout=0.4) as _vr:
+                _vj = json.loads(_vr.read().decode("utf-8", errors="replace"))
+            _vis = (_vj or {}).get("vision") or {}
+            _cam = _vis.get("camera") or {}
+            _scr = _vis.get("screen") or {}
+            _vlines = []
+            if _vis.get("camera_stream_active") and _cam.get("summary"):
+                _vlines.append(f"Camera ({_cam.get('age_s', '?')}s ago, model={_cam.get('model', 'local')}): {_cam['summary']}")
+            if _vis.get("screen_watch_enabled") and _scr.get("summary"):
+                _vlines.append(f"Screen ({_scr.get('age_s', '?')}s ago): {_scr['summary']}")
+            if _vlines:
+                parts.append("[VISUAL & SCREEN CONTEXT]\n" + "\n".join(_vlines))
+        except Exception:
+            pass
     if card_ctx:
         parts.append(f"Active card [{card_ctx.get('id', '')}]: {card_ctx.get('title', '')}")
         if card_ctx.get("summary"):
