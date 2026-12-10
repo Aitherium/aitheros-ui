@@ -150,6 +150,14 @@
       <div class="ct">◎ Nexus Memory &amp; Brain</div>
       <div class="cd">L1–L4 memory, semantic search &amp; Company Brain</div>
     </button>
+    <button class="card" data-cmd="app.certtracker" data-url="http://127.0.0.1:8792/">
+      <div class="ct">✓ CertTracker &amp; Resume Forge</div>
+      <div class="cd">Employee certs, TC, 3-source rebuild &amp; SF330 resumes</div>
+    </button>
+    <button class="card" data-cmd="app.obsidian" data-url="obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault">
+      <div class="ct">❖ Obsidian Knowledge Graph</div>
+      <div class="cd">Live visual Company Brain (People · Certs · Projects)</div>
+    </button>
     <button class="card" data-cmd="app.mediaforge">
       <div class="ct">◈ Media Forge</div>
       <div class="cd">Images, characters &amp; video</div>
@@ -194,7 +202,16 @@
 (() => {
   const api = window.aitherShell || {};
   document.querySelectorAll("[data-cmd]").forEach((el) => {
-    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+    el.addEventListener("click", () => {
+      const cmd = el.getAttribute("data-cmd");
+      const url = el.getAttribute("data-url");
+      if (api.run) {
+        const r = api.run(cmd);
+        if (url && r && typeof r.catch === "function") r.catch(() => api.openUrl ? api.openUrl(url) : window.open(url, "_blank"));
+      } else if (url) {
+        window.open(url, "_blank");
+      }
+    });
   });
   document.getElementById("minBtn").addEventListener("click", () => api.run?.("gargbot.hide"));
 
