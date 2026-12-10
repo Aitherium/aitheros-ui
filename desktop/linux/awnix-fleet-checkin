@@ -53,6 +53,7 @@ RING_DEFAULT_BRANCHES: Dict[str, str] = {
 # Managed artifact groups under desktop/linux/ in Aitherium/aitheros-ui
 BIN_FILES: Tuple[str, ...] = (
     "aither-desktop",
+    "aither-tui",
     "awnix-agent-do",
     "awnix-aitherone",
     "awnix-aitherone-server",
@@ -152,6 +153,7 @@ HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
 HYPR_CONF_D_SUBDIR = "hypr-conf.d"
 ENV_D_SUBDIR = "environment.d"
 TOKENS_SUBDIR = "tokens"
+PACKS_SUBDIR = "packs"
 DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
 
@@ -779,6 +781,16 @@ def _collect_artifact_plan(
             for src in sorted(src_sub.iterdir()):
                 if src.is_file() and not src.name.startswith("."):
                     plan.append((src, dst_root / src.name, 0o644, grp, f"{grp}/{src.name}"))
+
+    packs_src = source_linux_dir / PACKS_SUBDIR
+    if packs_src.is_dir():
+        packs_dst = home / ".aither" / "packs"
+        for pack_dir in sorted(packs_src.iterdir()):
+            if not pack_dir.is_dir() or pack_dir.name.startswith("."):
+                continue
+            for src in sorted(pack_dir.iterdir()):
+                if src.is_file() and src.name != ".DS_Store":
+                    plan.append((src, packs_dst / pack_dir.name / src.name, 0o644, "packs", f"packs/{pack_dir.name}/{src.name}"))
 
     return plan
 
