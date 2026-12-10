@@ -1,0 +1,337 @@
+name: Publish awpack UI Bundle
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "desktop/linux/**"
+      - ".github/workflows/publish-awpack.yml"
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional CalVer override (default: YYYY.MM.DD.<run_number>)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-awpack-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-sign-publish:
+    name: Build, Sign & Publish kind:ui awpack Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout aitheros-ui
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test & signing dependencies
+        run: python -m pip install --upgrade pip pytest cryptography pyyaml
+
+      - name: Gate — Linux desktop pytest suite
+        run: pytest -q desktop/linux/tests
+
+      - name: Gate — Verify LF line endings on desktop/linux deliverables
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          exts = {'', '.py', '.sh', '.conf', '.jsonc', '.css', '.service', '.timer', '.desktop', '.json', '.yaml', '.yml', '.js', '.html'}
+          for p in Path('desktop/linux').rglob('*'):
+              if p.is_file() and p.suffix in exts and '__pycache__' not in p.parts:
+                  assert b'\r\n' not in p.read_bytes(), f'CRLF in {p}'
+          print('LF check passed')
+          PY
+
+      - name: Build & Ed25519-sign reproducible kind:ui tarball
+        id: build
+        env:
+          AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import gzip, hashlib, io, json, os, tarfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          seed_hex = os.environ.get("AITHER_PACK_SIGNING_KEY", "").strip()
+          if not seed_hex:
+              raise SystemExit("FATAL: AITHER_PACK_SIGNING_KEY repo secret is not configured (fail-closed)")
+
+          ver = os.environ.get("VERSION_OVERRIDE", "").strip()
+          if not ver:
+              ver = f"{datetime.now(timezone.utc).strftime('%Y.%m.%d')}.{os.environ.get('RUN_NUMBER', '1')}"
+          git_sha = os.environ.get("GIT_SHA", "").strip()
+
+          root = Path("desktop/linux")
+          out_dir = Path("dist-awpack")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          SYSTEM_ONLY = {
+              "50-awnix-wol.link", "60-awnix-power.conf", "60-awnix-sleep.conf",
+              "99-awnix-gestures-input.rules", "awzeal-v2-5070.service",
+          }
+          TEXT_EXTS = {
+              "", ".py", ".sh", ".service", ".timer", ".desktop", ".html", ".css",
+              ".js", ".svg", ".json", ".jsonc", ".yaml", ".yml", ".md", ".txt",
+              ".conf", ".rules", ".link", ".toml", ".ini",
+          }
+          RESTART_TRIGGERS = {
+              "aither-one.service": ["awnix-aitherone-server", "aither-one.service"],
+              "awnix-mission-control.service": [
+                  "awnix-mission-control-server", "awnix-mission-control.service",
+                  "awnix_studio_native.py", "awnix_sso.py", "dreams_sense_viewer.py",
+                  "a2a_mesh.py", "cognitive_console.py",
+              ],
+              "awnix-strata-files.service": ["awnix-strata-server"],
+              "aither-nexus.service": ["awnix-nexus-server", "aither-nexus.service"],
+              "awnix-fairy-voice.service": ["awnix-fairy-voice", "awnix_vision_predict.py"],
+              "aither-desktop.service": [
+                  "aither-desktop", "aither-desktop.service", "awnix-bars-sync",
+                  "awnix-layout-mode", "awnix-shell-mode", "awnix-window-strip",
+                  "awnix_sso.py", "themes_12.json",
+              ],
+              "awnix-desktop-canvas.service": ["awnix-desktop-canvas"],
+              "aither-execd.service": ["awnix-execd", "aither-execd.service"],
+              "awnix-clipboard-images.service": ["awnix-clipboard", "awnix-clipboard-images.service"],
+              "awnix-contextd.service": ["awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"],
+              "awnix-control-center.service": ["awnix-control-center", "awnix-control-center.service"],
+              "awnix-gestures.service": ["awnix-gestures", "awnix-gestures.service"],
+              "awnix-idle.service": ["awnix-power", "awnix-idle.service"],
+              "awnix-power-guard.service": ["awnix-power", "awnix-power-guard.service"],
+              "awnix-palette.service": ["awnix-palette", "awnix-palette.service"],
+              "awnix-radial.service": ["awnix-radial", "awnix-radial.service"],
+              "awnix-right-handle.service": ["awnix-shell-mode", "awnix-right-handle.service"],
+              "awnix-snapshot.service": ["awnix-snapshot", "awnix-snapshot.service"],
+              "awnix-window-fx.service": ["awnix-window-fx", "awnix-window-fx.service"],
+              "awnix-waybar-top.service": [
+                  "waybar.jsonc", "waybar.css", "waybar-unified.jsonc", "waybar-unified.css",
+                  "awnix-waybar-top.service", "awnix-bars-sync", "awnix-shell-mode", "themes_12.json",
+              ],
+              "awnix-taskbar-top.service": [
+                  "waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service",
+              ],
+          }
+
+          entries = []
+          for p in sorted(root.iterdir(), key=lambda x: x.name):
+              n = p.name
+              if n.startswith(".") or n in ("tests", "__pycache__"):
+                  continue
+              if p.is_file():
+                  if n in SYSTEM_ONLY or n.endswith((".pyc", ".pyo", ".md")):
+                      continue
+                  if n.endswith((".service", ".timer")):
+                      entries.append(("systemd-user", n, p, 0o644))
+                  elif n.endswith(".desktop"):
+                      entries.append(("applications", n, p, 0o644))
+                  elif n.startswith("waybar") and n.endswith((".jsonc", ".css")):
+                      entries.append(("waybar", n, p, 0o644))
+                  elif n == "awnix-user.conf":
+                      entries.append(("hypr", n, p, 0o644))
+                  elif n == "chromium-flags.conf":
+                      entries.append(("config", n, p, 0o644))
+                  elif p.suffix in ("", ".py", ".sh"):
+                      entries.append(("bin", n, p, 0o755))
+              elif p.is_dir():
+                  if n == "voice_room":
+                      for sub in sorted(p.iterdir(), key=lambda x: x.name):
+                          if sub.is_file() and not sub.name.startswith(".") and sub.suffix == ".py":
+                              entries.append(("bin", f"voice_room/{sub.name}", sub, 0o755))
+                  elif n in ("hypr-conf.d", "environment.d", "tokens", "aitherone-ui"):
+                      for sub in sorted(p.rglob("*"), key=lambda x: x.as_posix()):
+                          if sub.is_file() and not sub.name.startswith(".") and "__pycache__" not in sub.parts:
+                              entries.append((n, sub.relative_to(p).as_posix(), sub, 0o644))
+
+          top = f"aitheros-ui-{ver}"
+          manifest_files = []
+          blobs = []
+          for grp, rel, src, mode in entries:
+              raw = src.read_bytes()
+              if b"\x00" not in raw and src.suffix.lower() in TEXT_EXTS:
+                  raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              blobs.append((f"{top}/{grp}/{rel}", raw, mode))
+              manifest_files.append({
+                  "arc": f"{grp}/{rel}",
+                  "group": grp,
+                  "rel": rel,
+                  "mode": f"{mode:04o}",
+                  "sha256": hashlib.sha256(raw).hexdigest(),
+                  "size_bytes": len(raw),
+              })
+
+          manifest = {
+              "schema_version": 1,
+              "name": "aitheros-ui",
+              "kind": "ui",
+              "version": ver,
+              "git_rev": git_sha,
+              "files": manifest_files,
+              "restart_triggers": RESTART_TRIGGERS,
+          }
+          blobs.insert(0, (f"{top}/bundle-manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), 0o644))
+          blobs.sort(key=lambda r: r[0])
+
+          buf = io.BytesIO()
+          with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+              with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                  for arc, blob, mode in blobs:
+                      ti = tarfile.TarInfo(name=arc)
+                      ti.size = len(blob)
+                      ti.mode = mode
+                      ti.mtime = 0
+                      ti.uid = 0
+                      ti.gid = 0
+                      ti.uname = "root"
+                      ti.gname = "root"
+                      tf.addfile(ti, io.BytesIO(blob))
+
+          tar_bytes = buf.getvalue()
+          tar_name = f"aitheros-ui-{ver}.tar.gz"
+          tar_path = out_dir / tar_name
+          tar_path.write_bytes(tar_bytes)
+          tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+          (out_dir / f"{tar_name}.sha256").write_text(f"{tar_sha}  {tar_name}\n", encoding="utf-8", newline="\n")
+
+          priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+          pub_hex = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+          sig_hex = priv.sign(tar_bytes).hex()
+          (out_dir / f"{tar_name}.sig").write_text(sig_hex + "\n", encoding="utf-8", newline="\n")
+          (out_dir / f"{tar_name}.pub").write_text(pub_hex + "\n", encoding="utf-8", newline="\n")
+
+          meta_out = {
+              "version": ver,
+              "tag": f"ui-v{ver}",
+              "tar_name": tar_name,
+              "sha256": tar_sha,
+              "size_bytes": len(tar_bytes),
+              "files_count": len(manifest_files),
+              "public_key": pub_hex,
+              "git_rev": git_sha,
+              "restart_units": sorted(RESTART_TRIGGERS.keys()),
+          }
+          (out_dir / "build-meta.json").write_text(json.dumps(meta_out, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              for k in ("version", "tag", "tar_name", "sha256", "size_bytes", "public_key"):
+                  gh_out.write(f"{k}={meta_out[k]}\n")
+          print(f"Built {tar_name}: {len(manifest_files)} files, {len(tar_bytes)} bytes, sha256={tar_sha[:16]}..., pub={pub_hex[:16]}...")
+          PY
+
+      - name: Publish versioned UI bundle release on Aitherium/aitheros-ui
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+          VER: ${{ steps.build.outputs.version }}
+          TAR_NAME: ${{ steps.build.outputs.tar_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist-awpack/$TAR_NAME" \
+              "dist-awpack/$TAR_NAME.sha256" \
+              "dist-awpack/$TAR_NAME.sig" \
+              "dist-awpack/$TAR_NAME.pub" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist-awpack/$TAR_NAME" \
+              "dist-awpack/$TAR_NAME.sha256" \
+              "dist-awpack/$TAR_NAME.sig" \
+              "dist-awpack/$TAR_NAME.pub" \
+              --title "aitheros-ui $VER (awpack kind:ui)" \
+              --notes "Automated Ed25519-signed awpack kind:ui desktop bundle for commit ${{ github.sha }}."
+          fi
+
+      - name: Update & re-sign awpack-v1 repo-index.json in Aitherium/aitherkvcache
+        env:
+          GH_TOKEN: ${{ secrets.AWPACK_INDEX_PUBLISH_TOKEN }}
+          AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
+          TAG: ${{ steps.build.outputs.tag }}
+          TAR_NAME: ${{ steps.build.outputs.tar_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "FATAL: AWPACK_INDEX_PUBLISH_TOKEN secret is not set; cannot update awpack-v1 repo-index.json" >&2
+            exit 1
+          fi
+          gh release download awpack-v1 -R Aitherium/aitherkvcache -p repo-index.json -O dist-awpack/repo-index.json --clobber
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+          meta = json.loads(Path("dist-awpack/build-meta.json").read_text(encoding="utf-8"))
+          idx_path = Path("dist-awpack/repo-index.json")
+          idx = json.loads(idx_path.read_text(encoding="utf-8"))
+
+          ver = meta["version"]
+          tag = meta["tag"]
+          tar_name = meta["tar_name"]
+          url = f"https://github.com/Aitherium/aitheros-ui/releases/download/{tag}/{tar_name}"
+          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          entry = {
+              "name": "aitheros-ui",
+              "kind": "ui",
+              "version": ver,
+              "channel": "stable",
+              "artifact": url,
+              "mirrors": [],
+              "sha256": meta["sha256"],
+              "size_bytes": int(meta["size_bytes"]),
+              "released_at": now_utc,
+              "summary": "awnix Linux desktop bundle (taskbar, waybar, hyprland, voice, mission control)",
+              "constraints": {"os_family": "linux"},
+              "requires": [],
+              "metadata": {
+                  "unit": "aither-desktop.service",
+                  "restart_units": meta["restart_units"],
+                  "target_path": "~/.local/bin",
+                  "dev_override_marker": ".dev-override",
+                  "git_rev": meta["git_rev"],
+              },
+          }
+
+          pkgs = [
+              p for p in (idx.get("packages") or [])
+              if not (p.get("name") == "aitheros-ui" and p.get("kind") == "ui" and p.get("channel") == "stable")
+          ]
+          pkgs.append(entry)
+          pkgs.sort(key=lambda p: (str(p.get("kind", "")), str(p.get("name", "")), str(p.get("version", ""))))
+
+          unsigned = {
+              "schema_version": 1,
+              "repo_id": str(idx.get("repo_id") or "aitherium-official"),
+              "generated_at": now_utc,
+              "channels": list(idx.get("channels") or ["stable", "beta", "canary", "pinned"]),
+              "packages": pkgs,
+          }
+          canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+          seed_hex = os.environ["AITHER_PACK_SIGNING_KEY"].strip()
+          priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+          pub_hex = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+          sig_hex = priv.sign(canonical).hex()
+
+          # Fail-closed self-verify before upload
+          Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(bytes.fromhex(sig_hex), canonical)
+
+          signed = dict(unsigned)
+          signed["public_key"] = pub_hex
+          signed["signature"] = sig_hex
+          idx_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+          print(f"Re-signed repo-index.json: packages={len(pkgs)} aitheros-ui={ver} pub={pub_hex[:16]}...")
+          PY
+          gh release upload awpack-v1 dist-awpack/repo-index.json -R Aitherium/aitherkvcache --clobber
