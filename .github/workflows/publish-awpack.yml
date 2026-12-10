@@ -3,14 +3,30 @@ name: Publish awpack UI Bundle
 on:
   push:
     branches:
+      - develop
       - main
-    paths:
-      - "desktop/linux/**"
-      - ".github/workflows/publish-awpack.yml"
+    tags:
+      - "ui-v*"
   workflow_dispatch:
     inputs:
+      channel:
+        description: "Target awpack ring channel (canary | beta | stable)"
+        type: choice
+        options:
+          - canary
+          - beta
+          - stable
+        default: beta
+      promote_from:
+        description: "Optional 1-click ring promotion (skip rebuild; verify & promote existing artifact from canary or beta -> channel)"
+        type: choice
+        options:
+          - none
+          - canary
+          - beta
+        default: none
       version_override:
-        description: "Optional CalVer override (default: YYYY.MM.DD.<run_number>)"
+        description: "Optional CalVer override when building (default: YYYY.MM.DD.<run_number>)"
         type: string
         default: ""
 
@@ -18,7 +34,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: publish-awpack-${{ github.ref }}
+  group: publish-awpack
   cancel-in-progress: false
 
 jobs:
@@ -28,16 +44,113 @@ jobs:
     steps:
       - name: Checkout aitheros-ui
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve ring channel & change filter
+        id: ring
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_PROMOTE_FROM: ${{ inputs.promote_from }}
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          set -euo pipefail
+          mode="build"
+          channel=""
+          promote_from=""
+          version_override="${INPUT_VERSION_OVERRIDE}"
+          should_run="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            channel="${INPUT_CHANNEL:-beta}"
+            promote_from="${INPUT_PROMOTE_FROM:-none}"
+            if [ "$promote_from" = "none" ]; then
+              promote_from=""
+            fi
+            case "$channel" in
+              canary|beta|stable) ;;
+              *)
+                echo "FATAL: unsupported target channel '$channel' (expected canary|beta|stable)" >&2
+                exit 1
+                ;;
+            esac
+            if [ -n "$promote_from" ]; then
+              case "$promote_from" in
+                canary|beta) ;;
+                *)
+                  echo "FATAL: unsupported promote_from '$promote_from' (expected canary|beta)" >&2
+                  exit 1
+                  ;;
+              esac
+              if [ "$promote_from" = "$channel" ]; then
+                echo "FATAL: promote_from ($promote_from) must differ from target channel ($channel)" >&2
+                exit 1
+              fi
+              mode="promote"
+            fi
+            should_run="true"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            channel="stable"
+            mode="build"
+            if [ -z "$version_override" ]; then
+              version_override="${REF_NAME#ui-v}"
+            fi
+            should_run="true"
+          elif [ "$REF" = "refs/heads/develop" ] || [ "$REF" = "refs/heads/main" ]; then
+            if [ "$REF" = "refs/heads/develop" ]; then
+              channel="canary"
+            else
+              channel="beta"
+            fi
+            mode="build"
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              should_run="true"
+            else
+              changed=$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" -- desktop/linux .github/workflows/publish-awpack.yml || true)
+              if [ -n "$changed" ]; then
+                should_run="true"
+              else
+                echo "No changes under desktop/linux/ or publish-awpack.yml in ${BEFORE_SHA:0:7}..${HEAD_SHA:0:7}; skipping $channel build."
+              fi
+            fi
+          else
+            echo "Skipping unsupported ref: $REF"
+            should_run="false"
+          fi
+
+          prerelease="true"
+          if [ "$channel" = "stable" ]; then
+            prerelease="false"
+          fi
+
+          {
+            echo "mode=$mode"
+            echo "channel=$channel"
+            echo "promote_from=$promote_from"
+            echo "version_override=$version_override"
+            echo "should_run=$should_run"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved awpack UI ring: should_run=$should_run mode=$mode channel=$channel promote_from=${promote_from:-none} prerelease=$prerelease"
 
       - name: Set up Python 3.11
+        if: steps.ring.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install test & signing dependencies
+        if: steps.ring.outputs.should_run == 'true'
         run: python -m pip install --upgrade pip pytest cryptography pyyaml
 
-      - name: Gate — Syntax check & portable Linux desktop pytest suite
+      - name: Gate — Syntax check & full Linux desktop pytest suite
+        if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
         run: |
           python3 - <<'PY'
           import py_compile
@@ -53,13 +166,10 @@ jobs:
               checked += 1
           print(f"py_compile passed on {checked} Python desktop deliverables")
           PY
-          pytest -q desktop/linux/tests \
-            --ignore=desktop/linux/tests/test_window_clamping.py \
-            --ignore=desktop/linux/tests/test_fairy_autofix.py \
-            --ignore=desktop/linux/tests/test_manual_and_doctor.py \
-            --ignore=desktop/linux/tests/test_nexus_desktop.py
+          pytest -q desktop/linux/tests
 
       - name: Gate — Verify LF line endings on desktop/linux deliverables
+        if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -72,11 +182,14 @@ jobs:
 
       - name: Build & Ed25519-sign reproducible kind:ui tarball
         id: build
+        if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
         env:
           AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
-          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          TARGET_CHANNEL: ${{ steps.ring.outputs.channel }}
+          VERSION_OVERRIDE: ${{ steps.ring.outputs.version_override }}
           RUN_NUMBER: ${{ github.run_number }}
           GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
         run: |
           python3 - <<'PY'
           import gzip, hashlib, io, json, os, tarfile
@@ -89,10 +202,15 @@ jobs:
           if not seed_hex:
               raise SystemExit("FATAL: AITHER_PACK_SIGNING_KEY repo secret is not configured (fail-closed)")
 
+          channel = os.environ.get("TARGET_CHANNEL", "beta").strip()
+          if channel not in ("canary", "beta", "stable"):
+              raise SystemExit(f"FATAL: invalid TARGET_CHANNEL={channel!r}")
+
           ver = os.environ.get("VERSION_OVERRIDE", "").strip()
           if not ver:
               ver = f"{datetime.now(timezone.utc).strftime('%Y.%m.%d')}.{os.environ.get('RUN_NUMBER', '1')}"
           git_sha = os.environ.get("GIT_SHA", "").strip()
+          git_ref = os.environ.get("GIT_REF", "").strip()
 
           root = Path("desktop/linux")
           out_dir = Path("dist-awpack")
@@ -196,6 +314,7 @@ jobs:
               "name": "aitheros-ui",
               "kind": "ui",
               "version": ver,
+              "channel": channel,
               "git_rev": git_sha,
               "files": manifest_files,
               "restart_triggers": RESTART_TRIGGERS,
@@ -232,6 +351,7 @@ jobs:
 
           meta_out = {
               "version": ver,
+              "channel": channel,
               "tag": f"ui-v{ver}",
               "tar_name": tar_name,
               "sha256": tar_sha,
@@ -239,22 +359,30 @@ jobs:
               "files_count": len(manifest_files),
               "public_key": pub_hex,
               "git_rev": git_sha,
+              "git_ref": git_ref,
               "restart_units": sorted(RESTART_TRIGGERS.keys()),
           }
           (out_dir / "build-meta.json").write_text(json.dumps(meta_out, indent=2) + "\n", encoding="utf-8")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
-              for k in ("version", "tag", "tar_name", "sha256", "size_bytes", "public_key"):
+              for k in ("version", "channel", "tag", "tar_name", "sha256", "size_bytes", "public_key"):
                   gh_out.write(f"{k}={meta_out[k]}\n")
-          print(f"Built {tar_name}: {len(manifest_files)} files, {len(tar_bytes)} bytes, sha256={tar_sha[:16]}..., pub={pub_hex[:16]}...")
+          print(f"Built {tar_name} [{channel}]: {len(manifest_files)} files, {len(tar_bytes)} bytes, sha256={tar_sha[:16]}..., pub={pub_hex[:16]}...")
           PY
 
       - name: Publish versioned UI bundle release on Aitherium/aitheros-ui
+        if: steps.ring.outputs.should_run == 'true' && steps.ring.outputs.mode == 'build'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.build.outputs.tag }}
           VER: ${{ steps.build.outputs.version }}
+          CHANNEL: ${{ steps.ring.outputs.channel }}
+          PRERELEASE: ${{ steps.ring.outputs.prerelease }}
           TAR_NAME: ${{ steps.build.outputs.tar_name }}
         run: |
+          extra_flags=""
+          if [ "$PRERELEASE" = "true" ]; then
+            extra_flags="--prerelease"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               "dist-awpack/$TAR_NAME" \
@@ -262,73 +390,142 @@ jobs:
               "dist-awpack/$TAR_NAME.sig" \
               "dist-awpack/$TAR_NAME.pub" \
               --clobber
+            if [ "$PRERELEASE" = "false" ]; then
+              gh release edit "$TAG" --prerelease=false
+            fi
           else
             gh release create "$TAG" \
               "dist-awpack/$TAR_NAME" \
               "dist-awpack/$TAR_NAME.sha256" \
               "dist-awpack/$TAR_NAME.sig" \
               "dist-awpack/$TAR_NAME.pub" \
-              --title "aitheros-ui $VER (awpack kind:ui)" \
-              --notes "Automated Ed25519-signed awpack kind:ui desktop bundle for commit ${{ github.sha }}."
+              --title "aitheros-ui $VER (awpack kind:ui · $CHANNEL)" \
+              --notes "Automated Ed25519-signed awpack kind:ui desktop bundle ($CHANNEL ring) for commit ${{ github.sha }}." \
+              $extra_flags
           fi
 
       - name: Update & re-sign awpack-v1 repo-index.json in Aitherium/aitherkvcache
+        if: steps.ring.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ secrets.AWPACK_INDEX_PUBLISH_TOKEN }}
+          SOURCE_GH_TOKEN: ${{ github.token }}
           AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
-          TAG: ${{ steps.build.outputs.tag }}
-          TAR_NAME: ${{ steps.build.outputs.tar_name }}
+          MODE: ${{ steps.ring.outputs.mode }}
+          TARGET_CHANNEL: ${{ steps.ring.outputs.channel }}
+          PROMOTE_FROM: ${{ steps.ring.outputs.promote_from }}
         run: |
+          set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
             echo "FATAL: AWPACK_INDEX_PUBLISH_TOKEN secret is not set; cannot update awpack-v1 repo-index.json" >&2
             exit 1
           fi
+          if [ -z "$AITHER_PACK_SIGNING_KEY" ]; then
+            echo "FATAL: AITHER_PACK_SIGNING_KEY secret is not set; cannot re-sign repo-index.json" >&2
+            exit 1
+          fi
+          mkdir -p dist-awpack
           gh release download awpack-v1 -R Aitherium/aitherkvcache -p repo-index.json -O dist-awpack/repo-index.json --clobber
           python3 - <<'PY'
-          import json, os
+          import copy, hashlib, json, os, re, urllib.request
           from datetime import datetime, timezone
           from pathlib import Path
           from cryptography.hazmat.primitives import serialization
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-          meta = json.loads(Path("dist-awpack/build-meta.json").read_text(encoding="utf-8"))
+          def _version_key(version: str):
+              tokens = re.split(r"([0-9]+)", str(version or "").strip())
+              return tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in tokens if t)
+
+          mode = os.environ.get("MODE", "build").strip()
+          channel = os.environ.get("TARGET_CHANNEL", "beta").strip()
+          promote_from = os.environ.get("PROMOTE_FROM", "").strip()
+          if channel not in ("canary", "beta", "stable"):
+              raise SystemExit(f"FATAL: invalid TARGET_CHANNEL={channel!r}")
+
+          seed_hex = os.environ["AITHER_PACK_SIGNING_KEY"].strip()
+          priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+          pub_key = priv.public_key()
+          pub_hex = pub_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
           idx_path = Path("dist-awpack/repo-index.json")
           idx = json.loads(idx_path.read_text(encoding="utf-8"))
-
-          ver = meta["version"]
-          tag = meta["tag"]
-          tar_name = meta["tar_name"]
-          url = f"https://github.com/Aitherium/aitheros-ui/releases/download/{tag}/{tar_name}"
           now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          promoted_tag = ""
 
-          entry = {
-              "name": "aitheros-ui",
-              "kind": "ui",
-              "version": ver,
-              "channel": "stable",
-              "artifact": url,
-              "mirrors": [],
-              "sha256": meta["sha256"],
-              "size_bytes": int(meta["size_bytes"]),
-              "released_at": now_utc,
-              "summary": "awnix Linux desktop bundle (taskbar, waybar, hyprland, voice, mission control)",
-              "constraints": {"os_family": "linux"},
-              "requires": [],
-              "metadata": {
-                  "unit": "aither-desktop.service",
-                  "restart_units": meta["restart_units"],
-                  "target_path": "~/.local/bin",
-                  "dev_override_marker": ".dev-override",
-                  "git_rev": meta["git_rev"],
-              },
-          }
+          if mode == "promote":
+              if promote_from not in ("canary", "beta"):
+                  raise SystemExit(f"FATAL: invalid PROMOTE_FROM={promote_from!r}")
+              candidates = [
+                  p for p in (idx.get("packages") or [])
+                  if p.get("name") == "aitheros-ui" and p.get("kind") == "ui" and p.get("channel") == promote_from
+              ]
+              if not candidates:
+                  raise SystemExit(f"FATAL: no ui:aitheros-ui entry found in channel={promote_from!r} to promote")
+              src_entry = max(candidates, key=lambda p: _version_key(p.get("version", "")))
+              art_url = str(src_entry.get("artifact") or "").strip()
+              exp_sha = str(src_entry.get("sha256") or "").strip().lower()
+              if not art_url or not exp_sha:
+                  raise SystemExit(f"FATAL: incomplete source entry in channel={promote_from!r}")
+
+              # Fail-closed integrity & Ed25519 verification of the promoted tarball
+              tar_bytes = urllib.request.urlopen(
+                  urllib.request.Request(art_url, headers={"User-Agent": "awpack-promote/1"}), timeout=60
+              ).read()
+              actual_sha = hashlib.sha256(tar_bytes).hexdigest()
+              if actual_sha != exp_sha:
+                  raise SystemExit(f"FATAL: sha256 mismatch on promoted artifact {art_url}: expected {exp_sha}, got {actual_sha}")
+              sig_hex_art = urllib.request.urlopen(
+                  urllib.request.Request(art_url + ".sig", headers={"User-Agent": "awpack-promote/1"}), timeout=30
+              ).read().decode("utf-8").strip()
+              pub_key.verify(bytes.fromhex(sig_hex_art), tar_bytes)
+
+              entry = copy.deepcopy(src_entry)
+              entry["channel"] = channel
+              entry["released_at"] = now_utc
+              meta = dict(entry.get("metadata") or {})
+              meta["channel"] = channel
+              meta["promoted_from"] = promote_from
+              meta["promoted_at"] = now_utc
+              entry["metadata"] = meta
+              ver = str(entry["version"])
+              promoted_tag = f"ui-v{ver}"
+              print(f"Verified & promoted ui:aitheros-ui {ver} ({promote_from} -> {channel}), sha256={actual_sha[:16]}...")
+          else:
+              meta = json.loads(Path("dist-awpack/build-meta.json").read_text(encoding="utf-8"))
+              ver = meta["version"]
+              tag = meta["tag"]
+              tar_name = meta["tar_name"]
+              url = f"https://github.com/Aitherium/aitheros-ui/releases/download/{tag}/{tar_name}"
+              entry = {
+                  "name": "aitheros-ui",
+                  "kind": "ui",
+                  "version": ver,
+                  "channel": channel,
+                  "artifact": url,
+                  "mirrors": [],
+                  "sha256": meta["sha256"],
+                  "size_bytes": int(meta["size_bytes"]),
+                  "released_at": now_utc,
+                  "summary": "awnix Linux desktop bundle (taskbar, waybar, hyprland, voice, mission control)",
+                  "constraints": {"os_family": "linux"},
+                  "requires": [],
+                  "metadata": {
+                      "unit": "aither-desktop.service",
+                      "restart_units": meta["restart_units"],
+                      "target_path": "~/.local/bin",
+                      "dev_override_marker": ".dev-override",
+                      "git_rev": meta["git_rev"],
+                      "git_ref": meta.get("git_ref", ""),
+                      "channel": channel,
+                  },
+              }
 
           pkgs = [
               p for p in (idx.get("packages") or [])
-              if not (p.get("name") == "aitheros-ui" and p.get("kind") == "ui" and p.get("channel") == "stable")
+              if not (p.get("name") == "aitheros-ui" and p.get("kind") == "ui" and p.get("channel") == channel)
           ]
           pkgs.append(entry)
-          pkgs.sort(key=lambda p: (str(p.get("kind", "")), str(p.get("name", "")), str(p.get("version", ""))))
+          pkgs.sort(key=lambda p: (str(p.get("kind", "")), str(p.get("name", "")), str(p.get("version", "")), str(p.get("channel", ""))))
 
           unsigned = {
               "schema_version": 1,
@@ -338,10 +535,6 @@ jobs:
               "packages": pkgs,
           }
           canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-          seed_hex = os.environ["AITHER_PACK_SIGNING_KEY"].strip()
-          priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
-          pub_hex = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
           sig_hex = priv.sign(canonical).hex()
 
           # Fail-closed self-verify before upload
@@ -351,6 +544,14 @@ jobs:
           signed["public_key"] = pub_hex
           signed["signature"] = sig_hex
           idx_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
-          print(f"Re-signed repo-index.json: packages={len(pkgs)} aitheros-ui={ver} pub={pub_hex[:16]}...")
+          if promoted_tag:
+              Path("dist-awpack/promoted-tag.txt").write_text(promoted_tag + "\n", encoding="utf-8")
+          print(f"Re-signed repo-index.json: packages={len(pkgs)} aitheros-ui={ver} channel={channel} pub={pub_hex[:16]}...")
           PY
           gh release upload awpack-v1 dist-awpack/repo-index.json -R Aitherium/aitherkvcache --clobber
+          if [ "$MODE" = "promote" ] && [ "$TARGET_CHANNEL" = "stable" ] && [ -f dist-awpack/promoted-tag.txt ]; then
+            PROMOTED_TAG=$(tr -d '\r\n' < dist-awpack/promoted-tag.txt)
+            if [ -n "$PROMOTED_TAG" ]; then
+              GH_TOKEN="$SOURCE_GH_TOKEN" gh release edit "$PROMOTED_TAG" --prerelease=false || true
+            fi
+          fi

@@ -221,6 +221,170 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" release-artifacts/* --repo "${GITHUB_REPOSITORY}" --title "AitherOS ${GITHUB_REF_NAME}" --generate-notes ${extra}
           fi
 
+      - name: Set up Python 3.11 for awpack index signing
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Register awdesk Linux/Windows artifacts in awpack-v1 repo-index.json
+        env:
+          GH_TOKEN: ${{ secrets.AWPACK_INDEX_PUBLISH_TOKEN }}
+          AITHER_PACK_SIGNING_KEY: ${{ secrets.AITHER_PACK_SIGNING_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "${AITHER_PACK_SIGNING_KEY:-}" ]; then
+            echo "Skipping awpack-v1 repo-index registration (AWPACK_INDEX_PUBLISH_TOKEN or AITHER_PACK_SIGNING_KEY not configured)."
+            exit 0
+          fi
+          python3 -m pip install --quiet cryptography
+          mkdir -p dist-awpack
+          gh release download awpack-v1 -R Aitherium/aitherkvcache -p repo-index.json -O dist-awpack/repo-index.json --clobber
+          python3 - <<'PY'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          repo = os.environ["RELEASE_REPO"].strip()
+          git_sha = os.environ.get("GIT_SHA", "").strip()
+          ver = tag[len("desk-v"):] if tag.startswith("desk-v") else tag.lstrip("v")
+
+          channel = "stable"
+          if "-" in ver:
+              suffix = ver.split("-", 1)[1].lower()
+              channel = "canary" if ("canary" in suffix or "alpha" in suffix) else "beta"
+
+          art_dir = Path("release-artifacts")
+          sums_file = art_dir / "SHA256SUMS.txt"
+          checksums = {}
+          if sums_file.is_file():
+              for line in sums_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      checksums[parts[1]] = parts[0].lower()
+
+          def _sha_and_size(path: Path):
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              if path.name in checksums and checksums[path.name] != digest:
+                  raise SystemExit(f"FATAL: SHA256SUMS mismatch for {path.name}: {checksums[path.name]} != {digest}")
+              return digest, path.stat().st_size
+
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          appimages = sorted(art_dir.glob("*.AppImage"))
+          debs = sorted(art_dir.glob("*.deb"))
+          win_exes = sorted(art_dir.glob("*-setup.exe")) or sorted(art_dir.glob("*.exe"))
+
+          new_entries = []
+          linux_primary = appimages[0] if appimages else (debs[0] if debs else None)
+          if linux_primary is not None:
+              sha, size = _sha_and_size(linux_primary)
+              meta = {
+                  "unit": "",
+                  "restart_units": [],
+                  "target_path": "/opt/awdesk",
+                  "dev_override_marker": ".dev-override",
+                  "release_tag": tag,
+                  "git_rev": git_sha,
+                  "checksums_url": f"{base_url}/SHA256SUMS.txt",
+              }
+              if debs and debs[0] != linux_primary:
+                  deb_sha, _ = _sha_and_size(debs[0])
+                  meta["deb_artifact"] = f"{base_url}/{debs[0].name}"
+                  meta["deb_sha256"] = deb_sha
+              new_entries.append({
+                  "name": "awdesk",
+                  "kind": "ui",
+                  "version": ver,
+                  "channel": channel,
+                  "artifact": f"{base_url}/{linux_primary.name}",
+                  "mirrors": [],
+                  "sha256": sha,
+                  "size_bytes": int(size),
+                  "released_at": now_utc,
+                  "summary": "Aitherium Desktop Hub Electron bridge (:47931) — Linux x86_64 AppImage",
+                  "constraints": {"arch": "x86_64", "os_family": "linux"},
+                  "requires": [],
+                  "metadata": meta,
+              })
+
+          if win_exes:
+              win_exe = win_exes[0]
+              sha, size = _sha_and_size(win_exe)
+              new_entries.append({
+                  "name": "awdesk-windows",
+                  "kind": "ui",
+                  "version": ver,
+                  "channel": channel,
+                  "artifact": f"{base_url}/{win_exe.name}",
+                  "mirrors": [],
+                  "sha256": sha,
+                  "size_bytes": int(size),
+                  "released_at": now_utc,
+                  "summary": "Aitherium Desktop Hub Electron bridge (:47931) — Windows x64 NSIS installer",
+                  "constraints": {"arch": "x86_64", "os_family": "windows"},
+                  "requires": [],
+                  "metadata": {
+                      "unit": "",
+                      "restart_units": [],
+                      "target_path": "",
+                      "dev_override_marker": ".dev-override",
+                      "installer_type": "nsis",
+                      "release_tag": tag,
+                      "git_rev": git_sha,
+                      "checksums_url": f"{base_url}/SHA256SUMS.txt",
+                  },
+              })
+
+          if not new_entries:
+              raise SystemExit("FATAL: no Linux or Windows awdesk installer found in release-artifacts/")
+
+          idx_path = Path("dist-awpack/repo-index.json")
+          idx = json.loads(idx_path.read_text(encoding="utf-8"))
+          replace_keys = {(e["name"], e["kind"], e["channel"]) for e in new_entries}
+          pkgs = [
+              p for p in (idx.get("packages") or [])
+              if (p.get("name"), p.get("kind"), p.get("channel")) not in replace_keys
+          ]
+          pkgs.extend(new_entries)
+          pkgs.sort(key=lambda p: (str(p.get("kind", "")), str(p.get("name", "")), str(p.get("version", "")), str(p.get("channel", ""))))
+
+          unsigned = {
+              "schema_version": 1,
+              "repo_id": str(idx.get("repo_id") or "aitherium-official"),
+              "generated_at": now_utc,
+              "channels": list(idx.get("channels") or ["stable", "beta", "canary", "pinned"]),
+              "packages": pkgs,
+          }
+          canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+          seed_hex = os.environ["AITHER_PACK_SIGNING_KEY"].strip()
+          priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+          pub_hex = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+          sig_hex = priv.sign(canonical).hex()
+
+          # Fail-closed self-verify before upload
+          Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex)).verify(bytes.fromhex(sig_hex), canonical)
+
+          signed = dict(unsigned)
+          signed["public_key"] = pub_hex
+          signed["signature"] = sig_hex
+          idx_path.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+          names = ", ".join(f"{e['name']}={e['version']}({e['channel']})" for e in new_entries)
+          print(f"Re-signed repo-index.json: packages={len(pkgs)} registered=[{names}] pub={pub_hex[:16]}...")
+          PY
+          gh release upload awpack-v1 dist-awpack/repo-index.json -R Aitherium/aitherkvcache --clobber
+
   mirror-release-awdesk:
     name: Mirror release to Aitherium/awdesk (B2-gated)
     if: github.event_name == 'workflow_dispatch' && inputs.mirror_to_awdesk == true

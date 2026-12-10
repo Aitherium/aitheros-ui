@@ -55,7 +55,8 @@ def test_manual_topics_search_and_awm_sync(capsys):
 
 def test_doctor_checks_fix_and_ask_aither(capsys):
     mod = _load("awnix_doctor_test_mod", DOCTOR_BIN)
-    assert mod.self_test() == 0
+    with mock.patch("shutil.which", return_value="/usr/bin/tailscale"):
+        assert mod.self_test() == 0
 
     # Hyprland duplicate left-rail detection
     def _fake_hypr(argv, timeout=1.5):

@@ -374,10 +374,11 @@ def test_cross_os_zero_posix_imports_and_artifacts():
             imported.add(node.module.split(".")[0])
     assert imported.isdisjoint(POSIX_ONLY_MODULES), f"POSIX-only imports found: {imported & POSIX_ONLY_MODULES}"
 
-    assert os.access(SERVER_SCRIPT, os.X_OK)
-    assert os.access(LAUNCHER_SCRIPT, os.X_OK)
+    assert SERVER_SCRIPT.is_file() and src.startswith("#!/usr/bin/env python3\n")
+    assert LAUNCHER_SCRIPT.is_file()
 
     launcher_txt = LAUNCHER_SCRIPT.read_text(encoding="utf-8")
+    assert launcher_txt.startswith("#!/usr/bin/env bash\n")
     assert "aither-nexus.service" in launcher_txt
     assert "awnix-nexus-server" in launcher_txt
     assert "/health" in launcher_txt

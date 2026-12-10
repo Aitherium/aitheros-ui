@@ -282,7 +282,7 @@ def test_synthesize_chatterbox_tries_mesh_before_10004():
         wav = mod._synthesize_chatterbox("Hello David", agent="aither")
 
     assert wav is not None and wav.startswith(b"RIFF")
-    assert tried == [mod.CLONER_URL, "http://100.64.0.2:8768"]
+    assert tried == [mod.CLONER_URL, "https://100.64.0.2:8768", "http://100.64.0.2:8768"]
 
 
 def test_start_of_utterance_wake_and_anti_eavesdrop_gates():

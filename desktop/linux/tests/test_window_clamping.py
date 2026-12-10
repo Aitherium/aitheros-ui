@@ -252,7 +252,14 @@ def test_layout_mode_zen_applies_synchronous_work_area_and_never_clips_bottom(tm
     def fake_batch(cmds):
         events.append(("batch", list(cmds)))
 
+    def fake_popen(cmd, **_kw):
+        events.append(("popen", list(cmd)))
+        class _P:
+            pid = 99999
+        return _P()
+
     monkeypatch.setattr(lm.subprocess, "run", fake_run)
+    monkeypatch.setattr(lm.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(lm, "hypr_json", fake_hypr_json)
     monkeypatch.setattr(lm, "hypr_batch", fake_batch)
 
@@ -281,9 +288,13 @@ def test_layout_mode_zen_applies_synchronous_work_area_and_never_clips_bottom(tm
         assert x + w <= 1536
         assert y + h <= 864
 
-    # Cycle out of zen must not raise ValueError
+    # Cycle out of zen must not raise ValueError and restores shell frame via awnix-shell-mode on
     nxt = lm.cycle_mode()
     assert nxt["mode"] == "tile"
+    assert any(
+        ev[0] == "popen" and "awnix-shell-mode" in ev[1][0] and ev[1][1] == "on"
+        for ev in events
+    )
 
 
 def test_layout_mode_clamp_stacked_positions_resizes_and_clamps_bottom(monkeypatch) -> None:
@@ -371,12 +382,18 @@ def test_mmo_hotbar_bridge_calibration_and_aither_click(tmp_path: Path, monkeypa
     assert "movecursor" not in batch
 
 
-def test_gargbot_shell_compact_height_scroll_and_aitherveil_edge_clamping() -> None:
+def test_gargbot_shell_compact_height_scroll() -> None:
     garg_src = (UI_ROOT / "packages/awkit-shell/surfaces/gargbot-shell.html").read_text(encoding="utf-8")
     assert "@media (max-height: 600px)" in garg_src
     assert "max-height: 100vh" in garg_src
     assert "overflow-y: auto" in garg_src
 
+
+@pytest.mark.skipif(
+    not AITHERVEIL_OS_DIR.is_dir(),
+    reason="sibling AitherVeil monorepo checkout not present on standalone CI runner",
+)
+def test_aitherveil_edge_clamping() -> None:
     popup_src = (AITHERVEIL_OS_DIR / "workspace-apps-popup.tsx").read_text(encoding="utf-8")
     assert "workspaceAppsPopupLayout" in popup_src
     assert "data-dock-edge" in popup_src
