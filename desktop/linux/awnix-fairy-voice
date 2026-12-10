@@ -4751,7 +4751,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
             print(f"[awnix-fairy-voice] acoustic pass (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
             _tx = _transcribe_pcm(speech_frames)
             if _tx:
-                print(f"[awnix-fairy-voice] heard: {_tx[:80]!r} (wake={_starts_with_wake_word(_tx)})", flush=True)
+                print(f"[awnix-fairy-voice] heard: {_tx[:80]!r} (wake={bool(_WAKE_START_RE.match(_tx.strip()))})", flush=True)
             return _tx
         return None
     finally:
