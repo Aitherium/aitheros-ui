@@ -214,6 +214,72 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ),
 )
 TASKBAR_RESTART_TRIGGERS = frozenset({"waybar-taskbar.jsonc", "waybar-taskbar.css", "awnix-taskbar-top.service"})
+AWZEAL_SPECIALIST_LORAS: Tuple[Dict[str, Any], ...] = (
+    {
+        "name": "aitherzeal-voice-agent-v3-lora.gguf",
+        "sha256": "3cc2095603d79d92ef69d7bdc8e5bd85516fb2970e4c8aba90d6a8b95056a346",
+        "bytes": 36404608,
+        "url": "https://github.com/Aitherium/aitherkvcache/releases/download/aitherzeal-35b-voice-agent-v3-lora/aitherzeal-voice-agent-v3-lora.gguf",
+    },
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sync_awzeal_loras(home: Path, *, dry_run: bool = False, timeout_s: int = 45) -> Dict[str, Any]:
+    """Idempotently sync SHA-256 verified AitherZeal per-slot LoRAs when AitherZeal-35B v2 is present."""
+    models_dir = home / ".local" / "share" / "awnix" / "models"
+    if not (models_dir / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf").is_file():
+        return {"status": "skipped_no_base_model", "synced": [], "present": []}
+    loras_dir = home / ".local" / "share" / "awnix" / "loras"
+    synced: List[str] = []
+    present: List[str] = []
+    errors: List[str] = []
+    for spec in AWZEAL_SPECIALIST_LORAS:
+        dst = loras_dir / str(spec["name"])
+        want_sha = str(spec["sha256"]).lower()
+        want_bytes = int(spec["bytes"])
+        try:
+            if dst.is_file() and dst.stat().st_size == want_bytes and _sha256_file(dst) == want_sha:
+                present.append(dst.name)
+                continue
+        except OSError:
+            pass
+        if dry_run:
+            synced.append(f"{dst.name}(would-download)")
+            continue
+        try:
+            loras_dir.mkdir(parents=True, exist_ok=True)
+            tmp = loras_dir / f".{dst.name}.tmp.{os.getpid()}"
+            req = urllib.request.Request(str(spec["url"]), headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            h = hashlib.sha256()
+            nbytes = 0
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp.open("wb") as out:
+                while True:
+                    buf = resp.read(256 * 1024)
+                    if not buf:
+                        break
+                    out.write(buf)
+                    h.update(buf)
+                    nbytes += len(buf)
+            got_sha = h.hexdigest()
+            if nbytes != want_bytes or got_sha != want_sha:
+                tmp.unlink(missing_ok=True)
+                errors.append(f"{dst.name}: verify_failed bytes={nbytes} sha={got_sha[:12]}")
+                continue
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+            synced.append(dst.name)
+            present.append(dst.name)
+        except Exception as exc:
+            errors.append(f"{dst.name}: {type(exc).__name__}")
+    return {"status": "synced" if synced else ("error" if errors else "up_to_date"), "synced": synced, "present": present, "errors": errors}
 TEXT_SUFFIXES = frozenset(
     {
         "",
@@ -976,6 +1042,10 @@ def run_checkin(
                 if rc_hy == 0:
                     reloaded_units.append("hyprctl-reload")
 
+    lora_sync = sync_awzeal_loras(h, dry_run=dry_run)
+    for lname in lora_sync.get("synced") or []:
+        changed_files.append(f"loras/{lname}")
+
     status = "converged" if changed_files else "up_to_date"
     receipt = {
         "ok": True,
@@ -998,6 +1068,7 @@ def run_checkin(
         "reloaded_units": reloaded_units,
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
+        "awzeal_loras": lora_sync,
     }
 
     hb_url = str(cfg.get("heartbeat_url") or "").strip()
