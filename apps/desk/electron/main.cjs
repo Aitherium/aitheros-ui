@@ -752,6 +752,50 @@ let sessionEnding = false;
 app.on("browser-window-created", (_event, win) => {
   win.on("query-session-end", () => { sessionEnding = true; });
   win.on("session-end", () => { sessionEnding = true; });
+  // Global zero-white-box shield: no frameless/transparent overlay window may ever sit on
+  // screen as an opaque white Chromium "Aw, Snap!" brick after a renderer crash.
+  win.webContents.on("render-process-gone", (_e, details) => {
+    if (isQuitting || !details || details.reason === "clean-exit") return;
+    if (win === avatarWindow) return; // avatarWindow runs its own destroy+recreate recovery
+    if (win.isDestroyed()) return;
+    let url = "";
+    try { url = win.webContents.getURL() || ""; } catch { /* ignore */ }
+    const isOverlaySurface = win.isAlwaysOnTop() || url.startsWith("file:");
+    if (!isOverlaySurface) return;
+    const wasVisible = win.isVisible();
+    console.warn(`[desk] overlay render-process-gone (${details.reason}) — hiding to prevent white brick: ${url}`);
+    try { win.hide(); } catch { /* ignore */ }
+    if (url && (url.startsWith("file:") || url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"))) {
+      setTimeout(() => {
+        if (win.isDestroyed() || isQuitting) return;
+        win.webContents.once("did-finish-load", () => {
+          if (!win.isDestroyed() && wasVisible && !isQuitting) {
+            setTimeout(() => {
+              if (!win.isDestroyed() && !isQuitting) try { win.showInactive(); } catch { /* ignore */ }
+            }, 120);
+          }
+        });
+        win.loadURL(url).catch(() => {});
+      }, 1200);
+    }
+  });
+});
+
+app.on("child-process-gone", (_event, details) => {
+  if (isQuitting || !details) return;
+  console.warn(`[desk] child-process-gone: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
+  if (details.type !== "GPU") return;
+  const crashAt = Date.now();
+  // Give WebGL 2.5s to auto-restore via webglcontextrestored; if frames stop arriving on a
+  // visible avatar window, cleanly destroy & recreate it so no dead/white canvas lingers.
+  const t = setTimeout(() => {
+    if (isQuitting || !avatarWindow || avatarWindow.isDestroyed()) return;
+    const stalled = !renderStats.at || renderStats.at < crashAt;
+    if (stalled && (avatarWindow.isVisible() || avatarPendingShow)) {
+      recoverAvatarWindow(`gpu-process-gone:${details.reason || "crashed"}`, { showWhenReady: true });
+    }
+  }, 2500);
+  if (typeof t.unref === "function") t.unref();
 });
 
 /** One update notice. Windows and Mac: a click is "Restart to update". Mac builds are not
@@ -1108,6 +1152,17 @@ const protocolScheme = "desk";
 const debugEnabled = process.env.DESK_DEBUG === "1";
 
 let avatarWindow = null;
+/** True only after avatarWindow's current renderer has finished loading cleanly (blocks showing an unpainted/crashed white HWND). */
+let avatarRendererReady = false;
+/** True when a caller asked to show avatarWindow while its renderer was loading or recovering. */
+let avatarPendingShow = false;
+let avatarPendingFocus = false;
+/** True while recoverAvatarWindow is tearing down a crashed BrowserWindow (so hide doesn't collapse displayMode). */
+let avatarRecovering = false;
+/** Module-level crash history so destroy+recreate recovery still rate-limits crash loops cleanly. */
+let avatarCrashTimes = [];
+let avatarRecoverTimer = null;
+let avatarLastBounds = null;
 /** avatar-dock.cjs: the avatar docked in the browser rail (created once main is wired). */
 let avatarDock = null;
 let deckWindow = null;
@@ -1313,6 +1368,11 @@ function showOverlay({ focus = false } = {}) {
   // action (focus:true) shows it again, and that clears the saved hide.
   if (!focus && avatarHiddenByOwner()) return;
   if (focus) setAvatarHiddenByOwner(false);
+  if (!avatarRendererReady) {
+    avatarPendingShow = true;
+    if (focus) avatarPendingFocus = true;
+    return;
+  }
   if (window.isMinimized()) window.restore();
   ensureAvatarOnScreen(window);
   if (focus) {
@@ -1347,10 +1407,51 @@ function showOverlay({ focus = false } = {}) {
 function showBodyDirect() {
   if (deskPostureState.customer || process.argv.includes("--gargbot")) return;
   const win = createWindow();
+  if (!avatarRendererReady) {
+    avatarPendingShow = true;
+    return;
+  }
   if (win.isMinimized()) win.restore();
   ensureAvatarOnScreen(win);
   if (!win.isVisible()) win.showInactive();
   scheduleHyprlandWindowConfiguration();
+}
+
+/** Destroy a crashed/wedged transparent avatarWindow immediately (obliterating any opaque white
+ *  Chromium "Aw, Snap!" HWND so no showOverlay/showBodyDirect caller can ever re-show it),
+ *  then recreate a fresh BrowserWindow after bounded backoff and show only once loaded. */
+function recoverAvatarWindow(reason, { showWhenReady } = {}) {
+  const existing = avatarWindow;
+  const wasVisible = showWhenReady !== undefined
+    ? Boolean(showWhenReady)
+    : Boolean(existing && !existing.isDestroyed() && existing.isVisible());
+  if (existing && !existing.isDestroyed()) {
+    try { avatarLastBounds = existing.getBounds(); } catch { /* ignore */ }
+  }
+  avatarRendererReady = false;
+  if (wasVisible) avatarPendingShow = true;
+  if (existing && !existing.isDestroyed()) {
+    avatarRecovering = true;
+    try { existing.hide(); } catch { /* ignore */ }
+    try { existing.destroy(); } catch { /* ignore */ }
+    avatarRecovering = false;
+  }
+  avatarWindow = null;
+  if (isQuitting) return;
+  const now = Date.now();
+  avatarCrashTimes = avatarCrashTimes.filter((t) => now - t < 120_000);
+  avatarCrashTimes.push(now);
+  const count = avatarCrashTimes.length;
+  const delayMs = count <= 4 ? 1200 * count : 20_000;
+  console.warn(`[desk] avatar recovery scheduled (${reason}, attempt ${count} in 120s, delay ${delayMs}ms, wasVisible=${wasVisible})`);
+  if (avatarRecoverTimer) clearTimeout(avatarRecoverTimer);
+  avatarRecoverTimer = setTimeout(() => {
+    avatarRecoverTimer = null;
+    if (isQuitting) return;
+    debugLog("AVATAR RECREATE AFTER CRASH", reason, count);
+    createWindow();
+  }, delayMs);
+  if (typeof avatarRecoverTimer.unref === "function") avatarRecoverTimer.unref();
 }
 
 async function hideOverlay({ byOwner = true } = {}) {
@@ -1514,7 +1615,7 @@ function createWindow() {
   // Grown from the fairy and then hidden some other way (tray, close, hotkey): the
   // fairy comes back, so the desk is never left with neither.
   avatarWindow.on("hide", () => {
-    if (avatarGrowing) return;
+    if (avatarGrowing || avatarRecovering) return;
     try {
       if (orbWindow.expanded()) {
         void orbWindow.collapseToFairy({ fromAvatar: true });
@@ -1528,6 +1629,7 @@ function createWindow() {
     hyprlandConfigured = false;
     hyprlandConfiguring = false;
     rendererLoadHookAttached = false;
+    avatarRendererReady = false;
     avatarWindow = null;
   });
 
@@ -1542,31 +1644,56 @@ function createWindow() {
   // WINDOW, not the page inside it) and no signal anywhere that anything had gone wrong.
   // A JS exception in React reads identically from every existing check: healthy process,
   // healthy MCP server, "visible" window, nothing on screen.
-  // A reload drops inserted CSS: put the docked look back.
+  // A reload drops inserted CSS: put the docked look back, mark renderer ready, and
+  // flush any show that waited while a fresh/recovered window was loading.
+  avatarRendererReady = false;
   avatarWindow.webContents.on("did-finish-load", () => {
+    const win = avatarWindow;
+    if (!win || win.isDestroyed()) return;
+    avatarRendererReady = true;
     dockedCssKey = null;
     if (avatarDock) void applyDockedCss();
+    if (avatarLastBounds) {
+      try { win.setBounds(avatarLastBounds, false); } catch { /* ignore */ }
+    }
+    if (avatarPendingShow && !isQuitting && !avatarHiddenByOwner()) {
+      const wantFocus = avatarPendingFocus;
+      avatarPendingShow = false;
+      avatarPendingFocus = false;
+      setTimeout(() => {
+        if (!avatarWindow || avatarWindow !== win || win.isDestroyed() || !avatarRendererReady || isQuitting) return;
+        const dmode = displaySettingsNow().mode;
+        if (!wantFocus && dmode === "fairy") return;
+        if (win.isMinimized()) win.restore();
+        ensureAvatarOnScreen(win);
+        if (wantFocus) {
+          if (!win.isVisible()) win.show();
+          win.focus();
+        } else if (!win.isVisible()) {
+          win.showInactive();
+        }
+        scheduleHyprlandWindowConfiguration();
+      }, 140);
+    }
   });
-  let rendererCrashTimes = [];
+  avatarWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription) => {
+    debugLog("AVATAR DID-FAIL-LOAD", errorCode, errorDescription);
+    avatarRendererReady = false;
+    if (avatarWindow && !avatarWindow.isDestroyed() && avatarWindow.isVisible()) {
+      try { avatarWindow.hide(); } catch { /* ignore */ }
+    }
+  });
   avatarWindow.webContents.on("render-process-gone", (_event, details) => {
     debugLog("RENDERER PROCESS GONE", details.reason, details.exitCode);
     if (!avatarWindow || avatarWindow.isDestroyed()) return;
-    // Never leave an opaque white Chromium "Aw, Snap!" brick over the desktop.
-    try { avatarWindow.hide(); } catch { /* ignore */ }
-    if (details.reason === "clean-exit" || app.isQuitting) return;
-    const now = Date.now();
-    rendererCrashTimes = rendererCrashTimes.filter((t) => now - t < 120_000);
-    rendererCrashTimes.push(now);
-    if (rendererCrashTimes.length <= 3) {
-      setTimeout(() => {
-        if (avatarWindow && !avatarWindow.isDestroyed()) {
-          debugLog("RENDERER AUTO-RELOAD", rendererCrashTimes.length);
-          avatarWindow.loadURL(rendererUrl()).catch(() => {});
-        }
-      }, 1200 * rendererCrashTimes.length);
-    } else {
-      debugLog("RENDERER CRASH LOOP — keeping avatar window hidden");
+    if (details.reason === "clean-exit" || isQuitting) {
+      avatarRendererReady = false;
+      try { avatarWindow.hide(); } catch { /* ignore */ }
+      return;
     }
+    // Destroy the dead HWND immediately (never leave an opaque white Chromium "Aw, Snap!"
+    // brick on screen or allow showOverlay/showBodyDirect to re-show it) and recreate cleanly.
+    recoverAvatarWindow(`render-process-gone:${details.reason || "crashed"}:${details.exitCode ?? ""}`);
   });
   // Electron 39's console-message event passes ONE object, not five positional args —
   // the five-arg form still fires (nothing breaks) but logs a deprecation warning on
@@ -1672,6 +1799,11 @@ function createWindow() {
     const fps = Math.max(0, Number(stats && stats.fps) || 0);
     const p95GapMs = Math.max(0, Number(stats && stats.p95GapMs) || 0);
     renderStats = { fps, p95GapMs, at: Date.now() };
+  });
+  ipcMain.removeAllListeners("desk:webgl-context-lost");
+  ipcMain.on("desk:webgl-context-lost", (event) => {
+    if (!avatarWindow || avatarWindow.isDestroyed() || event.sender !== avatarWindow.webContents) return;
+    recoverAvatarWindow("webgl-context-lost", { showWhenReady: avatarWindow.isVisible() || avatarPendingShow });
   });
 
   // Sender-scoped window controls: any window (deck, chat) can minimize or
@@ -6188,7 +6320,11 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
         const dmode = displaySettingsNow().mode;
         if (avatarWindow && !avatarWindow.isDestroyed()) {
           ensureAvatarOnScreen(avatarWindow);
-          if (!avatarWindow.isVisible()) avatarWindow.showInactive();
+          if (!avatarRendererReady) {
+            avatarPendingShow = true;
+          } else if (!avatarWindow.isVisible()) {
+            avatarWindow.showInactive();
+          }
         }
         if (dmode === "both" || dmode === "swarm") {
           if (tray) refreshTrayMenu();

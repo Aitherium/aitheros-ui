@@ -324,6 +324,42 @@ function FrameGovernor() {
  */
 const RENDER_STATS_EVERY_MS = 1000;
 
+function WebGLContextGuard() {
+  const gl = useThree((state) => state.gl);
+  const invalidate = useThree((state) => state.invalidate);
+  useEffect(() => {
+    const canvas = gl?.domElement;
+    if (!canvas) return;
+    let recoverTimer: ReturnType<typeof setTimeout> | null = null;
+    const onLost = (event: Event) => {
+      event.preventDefault();
+      if (recoverTimer) clearTimeout(recoverTimer);
+      recoverTimer = setTimeout(() => {
+        recoverTimer = null;
+        try {
+          (window as unknown as { deskBridge?: { reportWebglLost?: () => void } }).deskBridge
+            ?.reportWebglLost?.();
+        } catch { /* bridge optional */ }
+      }, 3500);
+    };
+    const onRestored = () => {
+      if (recoverTimer) {
+        clearTimeout(recoverTimer);
+        recoverTimer = null;
+      }
+      invalidate();
+    };
+    canvas.addEventListener('webglcontextlost', onLost, false);
+    canvas.addEventListener('webglcontextrestored', onRestored, false);
+    return () => {
+      if (recoverTimer) clearTimeout(recoverTimer);
+      canvas.removeEventListener('webglcontextlost', onLost, false);
+      canvas.removeEventListener('webglcontextrestored', onRestored, false);
+    };
+  }, [gl, invalidate]);
+  return null;
+}
+
 function RenderStatsReporter() {
   const sampler = useRef(createFrameGap(2000));
   const sentAt = useRef(0);
@@ -1005,7 +1041,10 @@ export function Scene(props: SceneProps) {
         // rendering, for a probe that can never run here. A window with no picker still needs
         // it; that is a different Canvas, not this one.
         preserveDrawingBuffer: false,
-        powerPreference: 'high-performance',
+        // Use default adapter preference rather than forcing high-performance dGPU: on the
+        // fleet host the RTX 5090 runs saturated CUDA workloads (28-32 GB VRAM / >90% util),
+        // which triggered DXGI device resets and renderer crashes on the transparent overlay.
+        powerPreference: 'default',
         toneMapping: THREE.NoToneMapping,
         outputColorSpace: THREE.SRGBColorSpace,
       }}
@@ -1026,6 +1065,7 @@ export function Scene(props: SceneProps) {
       />
       <Environment files={dawnEnvironment} resolution={64} frames={1} />
       <FrameGovernor />
+      <WebGLContextGuard />
       <RenderStatsReporter />
       <AvatarPicker />
       <FullBodyCamera objects={allObjects} focusUuid={focusUuid} />

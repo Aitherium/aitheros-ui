@@ -61,10 +61,10 @@ test("synthesizeVoice posts chatterbox:aither + return_base64 to :8084 primary a
   assert.equal(res.ok, true);
   assert.equal(res.backend, "aithervoice");
   assert.equal(res.voice, "chatterbox:aither");
-  assert.equal(res.timeoutMs, 35_000);
+  assert.equal(res.timeoutMs, voiceSynth.MIN_PRIMARY_TIMEOUT_MS);
   assert.equal(res.dataUrl.startsWith("data:audio/wav;base64,"), true);
   assert.equal(httpsMod.requests.length, 1);
-  assert.equal(httpsMod.requests[0].opts.timeout, 35_000);
+  assert.equal(httpsMod.requests[0].opts.timeout, voiceSynth.MIN_PRIMARY_TIMEOUT_MS);
   assert.deepEqual(httpsMod.requests[0].body, {
     text: "Build passed.",
     voice: "chatterbox:aither",

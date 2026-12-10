@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld("deskBridge", {
     fps: Math.max(0, Number(stats && stats.fps) || 0),
     p95GapMs: Math.max(0, Number(stats && stats.p95GapMs) || 0),
   }),
+  reportWebglLost: () => ipcRenderer.send("desk:webgl-context-lost"),
   subscribe: (listener) => {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on("desk:event", handler);

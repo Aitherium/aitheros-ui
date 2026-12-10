@@ -74,6 +74,12 @@ function openDetachedAvatar(slotId, modelUrl, title, { onMergeBack } = {}) {
   win.webContents.on("will-navigate", (event, targetUrl) => {
     if (!isAllowedRendererNavigation(targetUrl, rendererUrl)) event.preventDefault();
   });
+  win.webContents.on("render-process-gone", () => {
+    // Never leave an opaque white Chromium "Aw, Snap!" brick for a crashed detached avatar.
+    try { if (!win.isDestroyed()) win.hide(); } catch { /* ignore */ }
+    try { if (!win.isDestroyed()) win.destroy(); } catch { /* ignore */ }
+    detachedWindows.delete(slotId);
+  });
   void win.loadURL(rendererUrl);
 
   // Frameless + transparent means no native close button, same as the main avatar

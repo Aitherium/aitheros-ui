@@ -20,8 +20,8 @@ const { internalCaOptions } = require("./internal-ca.cjs");
 const DEFAULT_VOICE = String(process.env.AITHER_VOICE || "chatterbox:aither").trim() || "chatterbox:aither";
 const DEFAULT_PRIMARY_TTS_URL = String(process.env.AWDESK_TTS_PRIMARY_URL || "https://127.0.0.1:8084/voice/synthesize").trim();
 const DEFAULT_SECONDARY_TTS_URL = String(process.env.AWDESK_TTS_SECONDARY_URL || "http://127.0.0.1:8768/v1/speech/synthesize").trim();
-const MIN_PRIMARY_TIMEOUT_MS = 35_000;
-const SECONDARY_TIMEOUT_MS = 25_000;
+const MIN_PRIMARY_TIMEOUT_MS = 65_000;
+const SECONDARY_TIMEOUT_MS = 45_000;
 
 function readSecretsEnvKey(secretsPath = null) {
   const target = secretsPath || path.join(os.homedir(), ".aither", "media-hub-secrets.env");

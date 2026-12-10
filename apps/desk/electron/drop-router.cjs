@@ -869,7 +869,7 @@ function attemptSynthesis(attempt, endpoint, body) {
     let responded = false;
     const firstByte = setTimeout(() => {
       if (!responded) req.destroy(new Error("first-byte timeout"));
-    }, 40000);
+    }, 65000);
     req.on("response", () => { responded = true; clearTimeout(firstByte); });
     req.on("close", () => clearTimeout(firstByte));
     req.on("timeout", () => { req.destroy(new Error("synthesis timeout")); });
