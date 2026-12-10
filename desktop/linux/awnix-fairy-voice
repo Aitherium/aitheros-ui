@@ -168,10 +168,12 @@ DAEMON_TOKEN_FILE = Path.home() / ".aither/daemon-token"
 ROOM_EAR_PORT = int(os.environ.get("AWNIX_ROOM_EAR_PORT", "47942"))
 ROOM_NODE_NAME = os.environ.get("AWNIX_NODE_NAME", "").strip() or socket.gethostname()
 
-_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|hey\s+fairy)\b", re.IGNORECASE)
+_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b", re.IGNORECASE)
 _WAKE_START_RE = re.compile(
     r"^\s*(?:(?:uh+|um+|oh+|so+|well+|please+)[\s,]+)*"
-    r"(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|hey\s+fairy)\b[\s,:\-?!]*",
+    r"(?:(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b|"
+    r"(?:hey|hi|ok|okay|yo)[\s,]+either\b|"
+    r"either\s*[.?!]*$)[\s,:\-?!]*",
     re.IGNORECASE,
 )
 _NO_CONTEXT_REPLY_RE = re.compile(
@@ -4747,7 +4749,10 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
                 print(f"[awnix-fairy-voice] ignored far-field ambient (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
                 return None
             print(f"[awnix-fairy-voice] acoustic pass (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
-            return _transcribe_pcm(speech_frames)
+            _tx = _transcribe_pcm(speech_frames)
+            if _tx:
+                print(f"[awnix-fairy-voice] heard: {_tx[:80]!r} (wake={_starts_with_wake_word(_tx)})", flush=True)
+            return _tx
         return None
     finally:
         proc.terminate()
