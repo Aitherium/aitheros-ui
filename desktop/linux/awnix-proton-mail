@@ -1,0 +1,32 @@
+#!/bin/sh
+# awnix-proton-mail — Launch official native Proton Mail desktop app,
+# auto-installing the SHA-512-verified Proton RPM in user-space on first run.
+set -u
+
+LOCAL_BIN="${HOME}/.local/bin"
+NATIVE_BIN="${LOCAL_BIN}/proton-mail"
+
+if [ -x "$NATIVE_BIN" ]; then
+    exec "$NATIVE_BIN" "$@"
+fi
+if command -v proton-mail >/dev/null 2>&1; then
+    exec proton-mail "$@"
+fi
+
+INSTALLER="${LOCAL_BIN}/awnix-install"
+[ -x "$INSTALLER" ] || INSTALLER="$(command -v awnix-install 2>/dev/null || true)"
+
+if [ -n "$INSTALLER" ]; then
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "awnix" "Installing Proton Mail" "Fetching official SHA-512-verified Proton Mail desktop package..." 2>/dev/null || true
+    fi
+    if "$INSTALLER" proton-mail >/dev/null 2>&1 && [ -x "$NATIVE_BIN" ]; then
+        exec "$NATIVE_BIN" "$@"
+    fi
+fi
+
+OPEN_APP="${LOCAL_BIN}/awnix-open-app"
+if [ -x "$OPEN_APP" ]; then
+    exec "$OPEN_APP" "https://mail.proton.me/"
+fi
+exec chromium-browser --ozone-platform=wayland --app="https://mail.proton.me/"
