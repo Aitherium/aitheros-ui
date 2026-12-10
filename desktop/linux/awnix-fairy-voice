@@ -1866,7 +1866,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
         "language": "en",
     }).encode("utf-8")
     try:
-        wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=14.0)
+        wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=24.0)
         if wav:
             if _CLONER_HEALTH_STATE.get("ok") is False:
                 _report_cloner_health(force=True, reason="recovered")
@@ -6103,6 +6103,21 @@ def main(argv: List[str]) -> int:
             norm_v = _normalize_aither_brand(txt)
             print(f"[awnix-fairy-voice] live vision look ({vis_src}): {norm_v!r}", flush=True)
             _fairy_hud("acting", f"✦ Aither looking ({vis_src})…", f"You said: {norm_v}")
+            try:
+                _surface_visual_fairy_bubble(
+                    f"Looking ({vis_src})…",
+                    agent="aither",
+                    duration_s=25.0,
+                    meta={
+                        "kind": "voice_thinking",
+                        "source": f"awvision:{vis_src}",
+                        "host": ROOM_NODE_NAME,
+                        "title": f'Heard: "{norm_v[:140]}"',
+                        "heard": norm_v,
+                    },
+                )
+            except Exception:
+                pass
             vres = _call_contextd_vision_look(vis_src, norm_v, voice_mode=True)
             v_meta = {
                 "kind": "voice_reply",
