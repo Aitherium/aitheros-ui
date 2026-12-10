@@ -172,7 +172,7 @@ _WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|ayther|eather|aithor
 _WAKE_START_RE = re.compile(
     r"^\s*(?:(?:uh+|um+|oh+|so+|well+|please+)[\s,]+)*"
     r"(?:(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b|"
-    r"(?:hey|hi|ok|okay|yo)[\s,]+either\b|"
+    r"(?:hey|hi|ok|okay|yo)[\s,]+(?:(?:hey|hi)[\s,]+)?(?:either|third)\b|"
     r"either\s*[.?!]*$)[\s,:\-?!]*",
     re.IGNORECASE,
 )
@@ -4647,7 +4647,7 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(b"".join(pcm_frames))
         out = subprocess.check_output(
-            ["curl", "-sS", "-m", "15", "-X", "POST", STT_URL, "-F", f"file=@{tmp}", "-F", "model=whisper-1"],
+            ["curl", "-sS", "-m", "15", "-X", "POST", STT_URL, "-F", f"file=@{tmp}", "-F", "model=whisper-1", "-F", "prompt=Aither, Hey Aither, AitherOS, awnix, David"],
             text=True, stderr=subprocess.DEVNULL, timeout=16,
         )
         return str(json.loads(out or "{}").get("text") or "").strip()
@@ -5817,6 +5817,21 @@ def main(argv: List[str]) -> int:
         norm_txt = _normalize_aither_brand(txt)
         print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {norm_txt!r}", flush=True)
         _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"You said: “{norm_txt}”")
+        try:
+            _surface_visual_fairy_bubble(
+                f"Thinking…",
+                agent="aither",
+                duration_s=45.0,
+                meta={
+                    "kind": "voice_thinking",
+                    "source": "awnix-fairy-voice",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'Heard: "{norm_txt[:140]}"',
+                    "heard": norm_txt,
+                },
+            )
+        except Exception:
+            pass
         recalled = _awm_recall_snippet(norm_txt)
         _fairy_hud("acting", "⚡ Aither thinking…", f"You said: {norm_txt}")
         agent_res = _ask_aither_agent(
