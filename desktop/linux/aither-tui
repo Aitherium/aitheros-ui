@@ -331,15 +331,12 @@ def ensure_awsh_tui_install(home: Path, *, force_update: bool = False) -> Tuple[
     if need_install:
         uv = shutil.which("uv")
         if uv:
-            if not venv_py.is_file():
-                print(f"[aither-tui] Creating venv with uv at {venv_dir}", flush=True)
-                rc = _run([uv, "venv", str(venv_dir)], timeout=60)
-                if rc != 0:
-                    raise RuntimeError(f"uv venv failed (rc={rc})")
-            print("[aither-tui] Installing awsh-tui + plugins...", flush=True)
-            rc = _run([uv, "pip", "install", "--python", str(venv_py), "-e", str(repo_dir)], timeout=300)
+            print("[aither-tui] Syncing awsh-tui + plugins via uv sync...", flush=True)
+            rc = _run([uv, "sync", "--frozen", "--no-dev"], cwd=repo_dir, timeout=300)
             if rc != 0:
-                raise RuntimeError(f"uv pip install failed (rc={rc})")
+                rc = _run([uv, "sync", "--no-dev"], cwd=repo_dir, timeout=300)
+            if rc != 0:
+                raise RuntimeError(f"uv sync failed (rc={rc})")
         else:
             if not venv_py.is_file():
                 print(f"[aither-tui] Creating venv at {venv_dir}", flush=True)
