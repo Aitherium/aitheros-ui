@@ -17,14 +17,12 @@
     "modules-right": [
         "custom/layout",
         "custom/recording",
-        "custom/vision",
-        "custom/voice",
+        "custom/trio",
         "custom/posture",
         "custom/agent",
         "custom/theme",
         "custom/hw",
         "custom/pulse",
-        "pulseaudio",
         "bluetooth",
         "network",
         "battery",
@@ -88,22 +86,16 @@
         "interval": 2,
         "on-click": "pkill -INT wf-recorder || true"
     },
-    "custom/vision": {
-        "exec": "$HOME/.local/bin/awnix-shell-mode vision-pill",
+    "custom/trio": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
         "return-type": "json",
-        "interval": 3,
-        "signal": 13,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode vision",
-        "on-click-right": "$HOME/.local/bin/awnix-shell-mode vision-toggle-off",
-        "on-click-middle": "$HOME/.local/bin/awnix-screenshot region"
-    },
-    "custom/voice": {
-        "exec": "$HOME/.local/bin/awnix-shell-mode mic-pill",
-        "return-type": "json",
-        "interval": 3,
+        "interval": 2,
         "signal": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode mic",
-        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode trio",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
+        "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -RTMIN+10 waybar",
+        "on-scroll-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -RTMIN+10 waybar",
+        "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -RTMIN+10 waybar"
     },
     "custom/posture": {
         "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
