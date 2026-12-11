@@ -1309,11 +1309,31 @@ def _run_idle_daemon() -> int:
         except Exception:
             pass
 
+    def _apply_power_profile(on_ac_now: bool, cfg_now: Dict[str, Any]) -> None:
+        """Auto-switch system power profile via powerprofilesctl on AC/battery transitions."""
+        pp = shutil.which("powerprofilesctl")
+        if not pp:
+            return
+        want = str(cfg_now.get("ac_profile", "balanced") if on_ac_now else cfg_now.get("battery_profile", "power-saver")).strip()
+        if want not in ("power-saver", "balanced", "performance"):
+            return
+        try:
+            cur = subprocess.run([pp, "get"], capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+            if cur != want:
+                subprocess.run([pp, "set", want], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                print(f"[awnix-idle] switched power profile {cur!r} -> {want!r} (on_ac={on_ac_now})", flush=True)
+        except Exception:
+            pass
+
     last_sig: Optional[Tuple[bool, float, str]] = None
+    last_ac: Optional[bool] = None
     while not stop_flag[0]:
         on_ac = is_on_ac_power()
         mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.is_file() else 0.0
         cfg = load_config()
+        if on_ac != last_ac:
+            _apply_power_profile(on_ac, cfg)
+            last_ac = on_ac
         argv = build_swayidle_argv(cfg, on_ac)
         sig = (on_ac, mtime, json.dumps(argv))
         child_dead = proc_ref[0] is None or proc_ref[0].poll() is not None
