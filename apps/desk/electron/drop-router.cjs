@@ -729,7 +729,7 @@ function attemptsFor(endpoint) {
   return out;
 }
 
-async function synthesizeVerdict(text, voice = "nova", opts = {}) {
+async function synthesizeVerdict(text, voice = "chatterbox:aither", opts = {}) {
   const { speed, endpoint: explicitEndpoint } = opts;
   const voiceConfig = loadVoiceConfig();
   const maxChars = Number.isFinite(Number(opts.maxChars)) && Number(opts.maxChars) > 0
