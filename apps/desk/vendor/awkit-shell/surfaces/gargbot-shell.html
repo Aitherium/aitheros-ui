@@ -6,6 +6,15 @@
 <title>GargBot — Simple Desktop</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
+  :root {
+    --bg-deep: #0B0F17;
+    --bg-base: #0D1117;
+    --bg-surface: #111827;
+    --accent-primary: #E8B84B;
+    --accent-secondary: #3B82F6;
+    --garg-slate: #0D1117;
+    --garg-gold: #E8B84B;
+  }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; width: 100%; height: 100%; max-height: 100vh; overflow: hidden;
@@ -66,7 +75,7 @@
     width: 28px; height: 28px; border-radius: 7px;
     border: 1px solid #1E2433; background: #0C0E13; color: #8A94B0; font-size: 13px;
   }
-  .icon-btn:hover { color: #FFF; border-color: rgba(0,229,255,0.45); }
+  .icon-btn:hover { color: #FFF; border-color: color-mix(in srgb, var(--accent-primary, #E8B84B) 48%, transparent); }
   .grid {
     display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
   }
@@ -74,11 +83,11 @@
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 10px;
     padding: 12px; flex-direction: column; align-items: flex-start; gap: 4px;
   }
-  .card:hover { background: #141A28; border-color: rgba(0, 229, 255, 0.48); }
+  .card:hover { background: #141A28; border-color: color-mix(in srgb, var(--accent-primary, #E8B84B) 52%, transparent); }
   .card.primary {
     grid-column: span 2;
-    background: linear-gradient(135deg, rgba(0,229,255,0.14) 0%, rgba(12,14,19,0.95) 65%);
-    border-color: rgba(0, 229, 255, 0.45);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent-primary, #E8B84B) 16%, transparent) 0%, rgba(13,17,23,0.96) 65%);
+    border-color: color-mix(in srgb, var(--accent-primary, #E8B84B) 50%, transparent);
   }
   .card .ct { font-weight: 700; font-size: 13.5px; color: #F0F5FC; }
   .card .cd { font-size: 11.5px; color: #8A94B0; }
@@ -101,20 +110,20 @@
     padding: 8px 10px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap;
     border: 1px solid #1C2333; background: #0E121B; color: #DCE6F2;
   }
-  .msg.me { align-self: flex-end; background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.35); color: #FFF; }
+  .msg.me { align-self: flex-end; background: color-mix(in srgb, var(--accent-primary, #E8B84B) 14%, transparent); border-color: color-mix(in srgb, var(--accent-primary, #E8B84B) 40%, transparent); color: #FFF; }
   .composer { display: flex; gap: 6px; }
   input {
     flex: 1; min-width: 0; height: 34px; padding: 0 10px;
     border-radius: 8px; border: 1px solid #242D40;
     background: #07080B; color: #F0F5FC; font: inherit; outline: none;
   }
-  input:focus { border-color: rgba(0, 229, 255, 0.55); }
+  input:focus { border-color: color-mix(in srgb, var(--accent-primary, #E8B84B) 60%, transparent); }
   .send {
     height: 34px; padding: 0 14px; border-radius: 8px;
-    background: rgba(0, 229, 255, 0.18); border: 1px solid rgba(0, 229, 255, 0.5);
-    color: #00E5FF; font-weight: 700; font-size: 12px;
+    background: color-mix(in srgb, var(--accent-primary, #E8B84B) 20%, transparent); border: 1px solid color-mix(in srgb, var(--accent-primary, #E8B84B) 55%, transparent);
+    color: var(--accent-primary, #E8B84B); font-weight: 700; font-size: 12px;
   }
-  .send:hover { background: rgba(0, 229, 255, 0.28); }
+  .send:hover { background: color-mix(in srgb, var(--accent-primary, #E8B84B) 30%, transparent); }
   .foot {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     font-size: 11px; color: var(--text-muted);
@@ -150,6 +159,14 @@
       <div class="ct">◎ Nexus Memory &amp; Brain</div>
       <div class="cd">L1–L4 memory, semantic search &amp; Company Brain</div>
     </button>
+    <button class="card" data-cmd="app.certtracker" data-url="http://127.0.0.1:8792/">
+      <div class="ct">✓ CertTracker &amp; Resume Forge</div>
+      <div class="cd">Employee certs, TC, 3-source rebuild &amp; SF330 resumes</div>
+    </button>
+    <button class="card" data-cmd="app.obsidian" data-url="obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault">
+      <div class="ct">❖ Obsidian Knowledge Graph</div>
+      <div class="cd">Live visual Company Brain (People · Certs · Projects)</div>
+    </button>
     <button class="card" data-cmd="app.mediaforge">
       <div class="ct">◈ Media Forge</div>
       <div class="cd">Images, characters &amp; video</div>
@@ -182,10 +199,10 @@
   <div class="foot">
     <span>Press Copilot key or Alt+Space</span>
     <div class="dg-swatches">
+      <button class="dg-swatch" style="background:#E8B84B" data-accent="#E8B84B" title="GargBot Gold"></button>
       <button class="dg-swatch" style="background:#00E5FF" data-accent="#00E5FF" title="Cyan"></button>
-      <button class="dg-swatch" style="background:#FACC15" data-accent="#FACC15" title="GargBot Gold"></button>
       <button class="dg-swatch" style="background:#22C55E" data-accent="#22C55E" title="Emerald"></button>
-      <input class="dg-color-pick" type="color" id="gbColorPick" value="#00E5FF" title="Custom Accent" />
+      <input class="dg-color-pick" type="color" id="gbColorPick" value="#E8B84B" title="Custom Accent" />
     </div>
     <span id="hostHint">Connected</span>
   </div>
@@ -194,7 +211,16 @@
 (() => {
   const api = window.aitherShell || {};
   document.querySelectorAll("[data-cmd]").forEach((el) => {
-    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+    el.addEventListener("click", () => {
+      const cmd = el.getAttribute("data-cmd");
+      const url = el.getAttribute("data-url");
+      if (api.run) {
+        const r = api.run(cmd);
+        if (url && r && typeof r.catch === "function") r.catch(() => api.openUrl ? api.openUrl(url) : window.open(url, "_blank"));
+      } else if (url) {
+        window.open(url, "_blank");
+      }
+    });
   });
   document.getElementById("minBtn").addEventListener("click", () => api.run?.("gargbot.hide"));
 

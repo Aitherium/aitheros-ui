@@ -358,3 +358,42 @@ def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_of
     assert dock_open[0] + dock_open[2] <= 0
     assert dock_open[2] >= 640, f"open dock width {dock_open[2]} must stay >= 640px (Tailwind sm:) to avoid mobile layout"
     assert dock_open[1] >= 32 and dock_open[1] + dock_open[3] == 1080
+
+
+def test_rolodex_registers_obsidian_company_brain_and_certtracker():
+    """Obsidian Company Brain and CertTracker & Resume Forge are registered in DEFAULT_AWNIX_ROLODEX (v15+)."""
+    palette_mod = _load("awnix_palette_garg_apps", ROOT / "awnix-palette")
+    assert palette_mod.ROLODEX_SCHEMA_VERSION >= 15
+
+    by_id = {it["id"]: it for it in palette_mod.DEFAULT_AWNIX_ROLODEX}
+    assert "obsidian-company-brain" in by_id
+    assert by_id["obsidian-company-brain"]["title"] == "Obsidian Company Brain"
+    assert by_id["obsidian-company-brain"]["target"] == "obsidian"
+
+    assert "certtracker" in by_id
+    assert by_id["certtracker"]["title"] == "CertTracker & Resume Forge"
+    assert by_id["certtracker"]["target"] == "http://127.0.0.1:8792/"
+
+    # Both must remain visible on customer tenants (e.g. GargBot) and migrate from v14
+    migrated = palette_mod.migrate_rolodex_list([], version=14, customer_tenant=True)
+    mig_ids = {it["id"] for it in migrated}
+    assert {"obsidian-company-brain", "certtracker"} <= mig_ids
+
+    obs_cmd = palette_mod.rolodex_cmd_for_item(by_id["obsidian-company-brain"])
+    cert_cmd = palette_mod.rolodex_cmd_for_item(by_id["certtracker"])
+    assert "obsidian" in obs_cmd
+    assert "http://127.0.0.1:8792/" in cert_cmd
+
+
+def test_gargbot_topbar_mode_switch_and_slate_gold_tokens():
+    """Selecting GargBot in top-bar switcher triggers gargbot.show and applies Garg Slate+Gold (#E8B84B)."""
+    win_dir = ROOT.parent / "windows"
+    topbar = (win_dir / "encasing-shell-topbar.html").read_text(encoding="utf-8")
+    garg_shell = (win_dir / "gargbot-shell.html").read_text(encoding="utf-8")
+
+    assert "#E8B84B" in topbar
+    assert "garg-mode" in topbar
+    assert 'api.run?.("gargbot.show")' in topbar
+    assert "#E8B84B" in garg_shell
+    assert "http://127.0.0.1:8792/" in garg_shell
+    assert "app.obsidian" in garg_shell

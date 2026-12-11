@@ -796,7 +796,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 3;
+  const ROLODEX_SCHEMA_VERSION = 4;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -816,6 +816,8 @@ function createEncasingShell({
     { id: "brain", title: "Brain & Models", subtitle: "Local inference ladder, VRAM fit & model planner", kind: "app", target: "brain", deck: "Ops", favorite: false, openMode: "window", order: 15 },
     { id: "openaw", title: "openAW.org", subtitle: "Open agentic collaboration & public/private projects", kind: "url", target: "https://www.openaw.org/", deck: "Ops", favorite: false, openMode: "tab", order: 16 },
     { id: "demos-hall", title: "Demos Hall", subtitle: "Living OS public demos & local AI", kind: "url", target: "https://demo.aitherium.com/", deck: "Play", favorite: false, openMode: "tab", order: 17 },
+    { id: "obsidian-company-brain", title: "Obsidian Company Brain", subtitle: "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", kind: "app", target: "obsidian", deck: "Ops", favorite: true, openMode: "window", order: 18 },
+    { id: "certtracker", title: "CertTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -2130,7 +2132,7 @@ function createEncasingShell({
     if (cmd === "shell.autohide-right") { void toggleAutoHideRight(); return; }
     if (cmd === "shell.mouse-cycle") { try { cycleMouseMode(); } catch { /* ignore */ } return; }
     if (cmd === "shell.hotbar") { void toggleHotbar(); return; }
-    if (cmd === "gargbot.open") { openGargbot(); return; }
+    if (cmd === "gargbot.open" || cmd === "gargbot.show") { openGargbot(); return; }
     if (cmd === "gargbot.hide") { hideGargbot(); return; }
     if (cmd === "shell.sidecar") { void toggleRight("connect"); return; }
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
@@ -2517,10 +2519,14 @@ function createEncasingShell({
       if (t === "terminal") { dispatchAction("terminal.open"); return; }
       if (t === "strata") { dispatchAction("files.open"); return; }
       if (t === "swarm") { openStandaloneApp("https://app.aitherium.com/swarm", /swarm/i, { width: 1340, height: 860 }); return; }
+      if (t === "certtracker") { dispatchAction("app.certtracker"); return; }
+      if (t === "obsidian") { dispatchAction("app.obsidian"); return; }
       openStandaloneApp(`https://aitherium.com/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860 });
       return;
     }
     if (cmd === "app.gargbot") { openGargbot(); return; }
+    if (cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /certtracker|resume forge/i, { width: 1320, height: 860, title: "CertTracker & Resume Forge" }); return; }
+    if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }
     if (cmd === "app.music") { openStandaloneApp("https://music.youtube.com/", /youtube music/i, { width: 1180, height: 800 }); return; }
     if (cmd === "app.bluetooth" && process.platform === "win32") { openExternalUrl("ms-settings:bluetooth"); return; }
     if (cmd === "app.mesh" || cmd === "app.network") { toggleMeshWindow(); return; }
@@ -2891,6 +2897,9 @@ function createEncasingShell({
             click: () => {
               const updated = saveActiveWorkspace(item.name, { detectedHint: hint });
               broadcastWorkspace(updated);
+              if (/garg/i.test(String(item.slug || item.name || item.brand || ""))) {
+                openGargbot();
+              }
             },
           })),
           { type: "separator" },

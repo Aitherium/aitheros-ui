@@ -4579,7 +4579,15 @@ def _run_user_hub_popup() -> int:
                 saved = save_workspace_record(target)
                 _launch(f"{_lbin('aither-desktop')} apply-brand")
                 subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if saved.get("portal_url"):
+                slug_l = str(saved.get("slug") or "").strip().lower()
+                brand_l = str(saved.get("brand") or saved.get("name") or "").strip().lower()
+                if slug_l == "garg" or "garg" in brand_l:
+                    garg_html = Path(__file__).resolve().parent.parent / "windows" / "gargbot-shell.html"
+                    if garg_html.is_file():
+                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(garg_html.as_uri())}")
+                    elif saved.get("portal_url"):
+                        _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
+                elif saved.get("portal_url"):
                     _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
             except Exception:
                 pass

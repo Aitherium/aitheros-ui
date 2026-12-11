@@ -57,6 +57,23 @@
   }
   .ws-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; }
   .ws-pill .ws-ic { color: var(--accent-primary, #00E5FF); }
+  body.garg-mode {
+    --bg-base: #0D1117;
+    --bg-surface: #111827;
+    --accent-primary: #E8B84B;
+    --accent-secondary: #3B82F6;
+    --garg-slate: #0D1117;
+    --garg-gold: #E8B84B;
+  }
+  body.garg-mode .bar {
+    background: linear-gradient(180deg, #111827 0%, #0D1117 100%);
+    border-bottom-color: rgba(232, 184, 75, 0.35);
+  }
+  body.garg-mode .ws-pill {
+    border-color: rgba(232, 184, 75, 0.55);
+    color: #F8FAFC;
+    background: rgba(232, 184, 75, 0.10);
+  }
   .rec-pill {
     display: none; align-items: center; gap: 4px;
     padding: 3px 7px; border-radius: 5px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px;
@@ -191,7 +208,7 @@
     { id: "aither", preset: "aither", name: "Aither Cyan", bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
     { id: "hearth", preset: "hearth", name: "Hearth Ember", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
     { id: "violet", preset: "violet", name: "Obsidian Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
-    { id: "gargbot", preset: "gargbot", name: "GargBot Gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
+    { id: "gargbot", preset: "gargbot", name: "GargBot Gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#E8B84B", accent_secondary: "#3B82F6" },
     { id: "emerald", preset: "emerald-matrix", name: "Emerald Matrix", bg_base: "#070c0a", bg_surface: "#0d1612", accent_primary: "#22C55E", accent_secondary: "#00E5FF" },
     { id: "sakura", preset: "sakura-neon", name: "Sakura Neon", bg_base: "#0c0810", bg_surface: "#140e1a", accent_primary: "#F472B6", accent_secondary: "#C084FC" },
   ];
@@ -410,7 +427,26 @@
     grp.appendChild(addBtn);
   }
 
-  function renderWorkspace(ws) {
+  let lastWorkspaceSlug = "";
+  const GARGBOT_SLATE_GOLD = {
+    id: "gargbot",
+    preset: "gargbot",
+    name: "GargBot Slate + Gold",
+    bg_base: "#0D1117",
+    bg_surface: "#111827",
+    accent_primary: "#E8B84B",
+    accent_secondary: "#3B82F6",
+  };
+
+  function isGargBotWorkspace(ws) {
+    if (!ws || typeof ws !== "object") return false;
+    const slug = String(ws.activeSlug || ws.slug || "").toLowerCase();
+    const name = String(ws.activeBrand || ws.active || ws.brand || ws.name || "").toLowerCase();
+    const tid = String(ws.tenant_id || ws.activeRecord?.tenant_id || "").toLowerCase();
+    return slug === "garg" || slug === "gargbot" || name.includes("garg") || tid.includes("garg");
+  }
+
+  function renderWorkspace(ws, opts = {}) {
     if (!ws || !ws.active) return;
     const lbl = document.getElementById("workspaceName");
     const pill = document.getElementById("workspacePill");
@@ -422,6 +458,19 @@
     }
     const hubLbl = document.getElementById("userHubLabel");
     if (hubLbl && ws.userLabel) hubLbl.textContent = String(ws.userLabel).slice(0, 12);
+
+    const slug = String(ws.activeSlug || ws.slug || displayName || "").toLowerCase();
+    const isGarg = isGargBotWorkspace(ws);
+    document.body.classList.toggle("garg-mode", isGarg);
+    const switchedToGarg = isGarg && (Boolean(opts.userSwitched) || (lastWorkspaceSlug && lastWorkspaceSlug !== slug));
+    if (isGarg) {
+      applyPalette(GARGBOT_SLATE_GOLD);
+      if (switchedToGarg) {
+        try { void api.setTheme?.(GARGBOT_SLATE_GOLD); } catch {}
+        api.run?.("gargbot.show");
+      }
+    }
+    lastWorkspaceSlug = slug;
   }
 
   function syncShellState(st) {
@@ -452,13 +501,13 @@
 
   document.getElementById("workspacePill")?.addEventListener("click", async () => {
     const ws = await api.openWorkspaceMenu?.();
-    if (ws) renderWorkspace(ws);
+    if (ws) renderWorkspace(ws, { userSwitched: true });
   });
   document.getElementById("workspacePill")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("settings.open");
   });
-  api.onWorkspaceChanged?.(renderWorkspace);
+  api.onWorkspaceChanged?.((ws) => renderWorkspace(ws, { userSwitched: true }));
   api.onVirtualDesktopsChanged?.(renderVirtualDesktops);
 
   function renderTelemetry(t) {
