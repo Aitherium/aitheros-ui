@@ -249,3 +249,76 @@ def test_checkin_converges_fairy_voice_and_hypr_rules(tmp_path: Path, monkeypatc
     assert b"\r" not in (fake_home / ".local" / "bin" / "awnix-fairy-voice").read_bytes()
     assert b"\r" not in (fake_home / ".config" / "hypr" / "awnix-user.conf").read_bytes()
 
+
+def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("awnix_fleet_checkin_aither_tui")
+    fake_home = tmp_path / "home"
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=fake_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", ""),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    aither_bin = fake_home / ".local" / "bin" / "aither"
+    tui_bin = fake_home / ".local" / "bin" / "aither-tui"
+    tui_desktop = fake_home / ".local" / "share" / "applications" / "aither-tui.desktop"
+    wesyn_tools = fake_home / ".aither" / "packs" / "wesyn" / "tools.py"
+    wesyn_manifest = fake_home / ".aither" / "packs" / "wesyn" / ".toolpack.yaml"
+    assert aither_bin.is_file()
+    assert (aither_bin.stat().st_mode & 0o111) != 0
+    assert b"\r" not in aither_bin.read_bytes()
+    assert tui_bin.is_file()
+    assert (tui_bin.stat().st_mode & 0o111) != 0
+    assert b"\r" not in tui_bin.read_bytes()
+    assert "/home/wzns/" not in tui_bin.read_text(encoding="utf-8")
+    assert tui_desktop.is_file()
+    assert b"\r" not in tui_desktop.read_bytes()
+    assert not (fake_home / ".local" / "share" / "applications" / "dark-matters.desktop").exists()
+    assert wesyn_tools.is_file()
+    assert wesyn_manifest.is_file()
+    assert "bin/aither" in rec["changed_files"]
+    assert "bin/aither-tui" in rec["changed_files"]
+    assert "packs/wesyn/tools.py" in rec["changed_files"]
+
+    # Verify GargBot (tnt_garg / garg-jason) tenant auto-detection & zero Dark Matters / zero leaked creds
+    loader = importlib.machinery.SourceFileLoader("aither_tui_mod", str(tui_bin))
+    spec = importlib.util.spec_from_loader("aither_tui_mod", loader)
+    assert spec is not None
+    tui_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(tui_mod)
+
+    garg_home = tmp_path / "garg_home"
+    (garg_home / ".aither").mkdir(parents=True)
+    (garg_home / ".aither" / "workspace.json").write_text(
+        json.dumps({"tenant_id": "tnt_garg", "slug": "garg", "brand": "GargBot"}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WESYN_TENANT", raising=False)
+    tinfo = tui_mod.detect_tenant(garg_home)
+    assert tinfo["tenant_id"] == "tnt_garg"
+    assert tinfo["skin"] == "garg"
+    assert tinfo["is_garg"] is True
+    assert "wesyn" in tinfo["plugins"] and "aitheros" in tinfo["plugins"]
+
+    cfg_path = tui_mod.ensure_config(
+        home=garg_home,
+        tenant=tinfo,
+        endpoint={
+            "label": "Local AitherZeal (Laptop)",
+            "base_url": "http://127.0.0.1:10000/v1",
+            "root_url": "http://127.0.0.1:10000",
+            "model": "aitherzeal-35b-5070",
+            "ssl_verify": True,
+            "live": True,
+        },
+        reset=True,
+    )
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    assert 'skin: "garg"' in cfg_text
+    assert "- wesyn" in cfg_text
+    assert "- aitheros" in cfg_text
+    assert "dark matter" not in cfg_text.lower()
+    assert "/home/wzns/" not in cfg_text
+

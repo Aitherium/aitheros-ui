@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""aither-tui — Portable launcher & bootstrapper for Aitherium/awsh-tui (awsh v2).
+
+Features:
+- 100% portable `~` paths (zero hardcoded usernames or personal credentials).
+- Auto-detects workspace tenant (`tnt_garg` -> GargBot Slate+Gold `garg` skin +
+  `WESYN_TENANT=tnt_garg`; platform -> Aitherium Obsidian `aither` skin).
+- Local-first LLM auto-probe (`:10000` awnix laptop RTX 5070 -> `:8150` Aither Router ->
+  `:8126` desktop awzeal-d -> `:10004` UID 1001 laptop -> AitherMesh fallback).
+- Enables both `aitheros` (5 thin orchestrator tools) and `wesyn` (16 Wesyn Security,
+  Company Brain & AitherZeal LoRA tools) plugins with eager tool dispatch.
+- Offline-safe: launches existing local install immediately when git/PyPI is unreachable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_URL = os.environ.get("AITHER_TUI_REPO", "https://github.com/Aitherium/awsh-tui.git")
+REPO_BRANCH = os.environ.get("AITHER_TUI_BRANCH", "main")
+UPDATE_TTL_SECONDS = 86400  # auto-pull at most once per 24h unless --update is passed
+
+
+def _home(override: Optional[Path] = None) -> Path:
+    return (override or Path.home()).expanduser().resolve()
+
+
+def _install_dir(home: Path) -> Path:
+    env_dir = os.environ.get("AITHER_TUI_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return home / ".local" / "share" / "awsh-tui"
+
+
+def _hermes_home(home: Path) -> Path:
+    env_h = os.environ.get("HERMES_HOME", "").strip()
+    if env_h:
+        return Path(env_h).expanduser().resolve()
+    return home / ".hermes"
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def detect_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve active tenant using canonical awnix precedence without hardcoding users."""
+    h = _home(home)
+    env_tenant = (os.environ.get("WESYN_TENANT") or "").strip().lower()
+
+    ws_doc = _read_json(h / ".aither" / "workspace.json")
+    aw_doc = _read_json(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json(h / ".aither" / "desk-tenant.json")
+    desk_doc = _read_json(h / ".config" / "awnix" / "desktop.json")
+
+    tenant_id = env_tenant
+    slug = ""
+    brand = ""
+    for doc in (ws_doc, aw_doc, dt_doc, desk_doc):
+        if not tenant_id:
+            tenant_id = str(doc.get("tenant_id") or doc.get("tenant") or "").strip().lower()
+        if not slug:
+            slug = str(doc.get("slug") or "").strip().lower()
+        if not brand:
+            brand = str(doc.get("brand") or doc.get("name") or "").strip().lower()
+
+    host = socket.gethostname().lower()
+    is_garg = (
+        slug == "garg"
+        or "garg" in tenant_id
+        or brand in ("garg", "gargbot")
+        or host.startswith("garg")
+        or "-garg" in host
+    )
+    if is_garg:
+        return {
+            "tenant_id": tenant_id or "tnt_garg",
+            "slug": "garg",
+            "brand": "GargBot",
+            "skin": "garg",
+            "is_garg": True,
+            "plugins": ["aitheros", "wesyn"],
+        }
+    return {
+        "tenant_id": tenant_id or "tnt_aitherium",
+        "slug": slug or "aitherium",
+        "brand": "AitherOS",
+        "skin": "aither",
+        "is_garg": False,
+        "plugins": ["aitheros", "wesyn"],
+    }
+
+
+def _ssl_ctx(url: str) -> Optional[ssl.SSLContext]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        return None
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context()
+
+
+def _probe_endpoint(base: str, timeout: float = 0.8) -> Optional[Tuple[str, str, bool]]:
+    """Return (v1_base_url, canonical_model_id, is_https_self_signed) if reachable."""
+    base_clean = base.rstrip("/")
+    v1_url = base_clean if base_clean.endswith("/v1") else f"{base_clean}/v1"
+    is_local_https = v1_url.startswith("https://127.0.0.1") or v1_url.startswith("https://localhost")
+    try:
+        req = urllib.request.Request(f"{v1_url}/models", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx(v1_url)) as resp:
+            if resp.status != 200:
+                return None
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = doc.get("data") if isinstance(doc, dict) else None
+        chosen = ""
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                mid = str(entry.get("id") or "").strip()
+                if not mid or mid.startswith("or-") or "embed" in mid.lower():
+                    continue
+                am = entry.get("aither")
+                if isinstance(am, dict):
+                    if am.get("available") is False or am.get("parked") or am.get("alias_of"):
+                        continue
+                chosen = mid
+                break
+            if not chosen and items and isinstance(items[0], dict):
+                chosen = str(items[0].get("id") or "").strip()
+        return (v1_url, chosen or "aitherzeal-35b", is_local_https)
+    except Exception:
+        return None
+
+
+def resolve_llm_endpoint() -> Dict[str, Any]:
+    """Probe local-first LLM backends (awnix laptop :10000 -> Router :8150 -> awzeal-d :8126)."""
+    candidates: List[Tuple[str, str]] = []
+    env_url = (os.environ.get("AITHER_TUI_LLM_URL") or "").strip()
+    if env_url:
+        candidates.append(("Configured Local LLM", env_url))
+    candidates.extend([
+        ("Local AitherZeal (Laptop)", "http://127.0.0.1:10000"),
+        ("Aither Router (Live Fleet)", "https://127.0.0.1:8150"),
+        ("Local AitherZeal (Desktop)", "http://127.0.0.1:8126"),
+        ("Local AitherZeal (UID 1001)", "http://127.0.0.1:10004"),
+        ("AitherMesh Fleet (5090)", "http://100.64.0.2:8126"),
+        ("AitherMesh Fleet (DGX Spark)", "http://100.64.0.1:8124"),
+    ])
+    for label, raw_url in candidates:
+        hit = _probe_endpoint(raw_url)
+        if hit is not None:
+            v1_url, model_id, ssl_no_verify = hit
+            return {
+                "label": label,
+                "base_url": v1_url,
+                "root_url": v1_url[:-3] if v1_url.endswith("/v1") else v1_url,
+                "model": model_id,
+                "ssl_verify": not ssl_no_verify,
+                "live": True,
+            }
+    return {
+        "label": "Local AitherZeal (Laptop)",
+        "base_url": "http://127.0.0.1:10000/v1",
+        "root_url": "http://127.0.0.1:10000",
+        "model": "aitherzeal-35b",
+        "ssl_verify": True,
+        "live": False,
+    }
+
+
+def _yaml_quote(val: str) -> str:
+    return json.dumps(val)
+
+
+def ensure_config(
+    *,
+    home: Path,
+    tenant: Dict[str, Any],
+    endpoint: Dict[str, Any],
+    skin_override: str = "",
+    reset: bool = False,
+) -> Path:
+    """Create or safely reconcile ~/.hermes/config.yaml with zero personal credentials."""
+    hdir = _hermes_home(home)
+    hdir.mkdir(parents=True, exist_ok=True)
+    cfg_path = hdir / "config.yaml"
+    skin = (skin_override or tenant["skin"]).strip()
+
+    skill_dirs: List[str] = []
+    for cand in (home / ".aither" / "skills", home / ".claude" / "skills"):
+        if cand.is_dir():
+            skill_dirs.append(str(cand))
+
+    if not cfg_path.is_file() or reset:
+        lines = [
+            "# Generated by aither-tui (portable, tenant-scoped, zero personal credentials)",
+            "model:",
+            "  provider: custom",
+            f"  default: {_yaml_quote(endpoint['model'])}",
+            f"  base_url: {_yaml_quote(endpoint['base_url'])}",
+            '  api_key: "local-sovereign"',
+            "  extra_body:",
+            "    temperature: 0.2",
+            "    presence_penalty: 1.0",
+            "custom_providers:",
+            f"  - name: {_yaml_quote(endpoint['label'])}",
+            f"    base_url: {_yaml_quote(endpoint['base_url'])}",
+            '    api_key: "local-sovereign"',
+            f"    ssl_verify: {'true' if endpoint['ssl_verify'] else 'false'}",
+            "    extra_body:",
+            "      temperature: 0.2",
+            "      presence_penalty: 1.0",
+            "display:",
+            f"  skin: {_yaml_quote(skin)}",
+            "plugins:",
+            "  enabled:",
+        ]
+        for p in tenant["plugins"]:
+            lines.append(f"    - {p}")
+        lines.extend([
+            "tools:",
+            "  tool_search:",
+            '    enabled: "off"',
+        ])
+        if skill_dirs:
+            lines.extend(["skills:", "  external_dirs:"])
+            for sd in skill_dirs:
+                lines.append(f"    - {_yaml_quote(sd)}")
+        cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return cfg_path
+
+    # Existing config: ensure `wesyn` and `aitheros` are enabled if plugins section exists,
+    # and apply explicit --skin override without clobbering user's chosen model/provider.
+    try:
+        import yaml  # type: ignore
+
+        doc = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if isinstance(doc, dict):
+            changed = False
+            plugins_sec = doc.setdefault("plugins", {})
+            if isinstance(plugins_sec, dict):
+                enabled = plugins_sec.get("enabled")
+                if not isinstance(enabled, list):
+                    enabled = []
+                    plugins_sec["enabled"] = enabled
+                    changed = True
+                for req_p in tenant["plugins"]:
+                    if req_p not in enabled:
+                        enabled.append(req_p)
+                        changed = True
+            disp = doc.setdefault("display", {})
+            if isinstance(disp, dict):
+                if skin_override:
+                    if disp.get("skin") != skin_override:
+                        disp["skin"] = skin_override
+                        changed = True
+                elif not disp.get("skin") or disp.get("skin") == "default":
+                    disp["skin"] = skin
+                    changed = True
+            if changed:
+                cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    except Exception:
+        # PyYAML not yet in system python; leave existing user config untouched.
+        pass
+    return cfg_path
+
+
+def _run(argv: List[str], *, cwd: Optional[Path] = None, timeout: int = 300) -> int:
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GCM_INTERACTIVE", "never")
+    proc = subprocess.run(argv, cwd=str(cwd) if cwd else None, env=env, timeout=timeout)
+    return proc.returncode
+
+
+def ensure_awsh_tui_install(home: Path, *, force_update: bool = False) -> Tuple[Path, Path]:
+    """Clone/update Aitherium/awsh-tui and ensure its isolated venv is ready."""
+    repo_dir = _install_dir(home)
+    stamp_file = repo_dir / ".last-sync"
+    need_sync = force_update or not (repo_dir / ".git").exists()
+    if not need_sync and stamp_file.is_file():
+        try:
+            if (time.time() - stamp_file.stat().st_mtime) > UPDATE_TTL_SECONDS:
+                need_sync = True
+        except OSError:
+            pass
+
+    if not (repo_dir / ".git").exists():
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[aither-tui] Installing Aitherium/awsh-tui -> {repo_dir}", flush=True)
+        rc = _run(["git", "clone", "--depth", "1", "--branch", REPO_BRANCH, REPO_URL, str(repo_dir)], timeout=120)
+        if rc != 0:
+            raise RuntimeError(f"git clone {REPO_URL} failed (rc={rc})")
+        stamp_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    elif need_sync:
+        rc = _run(["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", REPO_BRANCH], timeout=45)
+        if rc == 0:
+            stamp_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        elif force_update:
+            print("[aither-tui] Warning: git pull failed (offline?); launching existing install.", file=sys.stderr)
+
+    venv_dir = repo_dir / ".venv"
+    venv_py = venv_dir / "bin" / "python"
+    venv_awsh = venv_dir / "bin" / "awsh"
+    deps_marker = venv_dir / ".awsh-tui-installed"
+
+    need_install = force_update or not venv_py.is_file() or not deps_marker.is_file()
+    if need_install:
+        uv = shutil.which("uv")
+        if uv:
+            print("[aither-tui] Syncing awsh-tui + plugins via uv sync...", flush=True)
+            rc = _run([uv, "sync", "--frozen", "--no-dev"], cwd=repo_dir, timeout=300)
+            if rc != 0:
+                rc = _run([uv, "sync", "--no-dev"], cwd=repo_dir, timeout=300)
+            if rc != 0:
+                raise RuntimeError(f"uv sync failed (rc={rc})")
+        else:
+            if not venv_py.is_file():
+                print(f"[aither-tui] Creating venv at {venv_dir}", flush=True)
+                rc = _run([sys.executable, "-m", "venv", str(venv_dir)], timeout=90)
+                if rc != 0:
+                    raise RuntimeError(f"python -m venv failed (rc={rc})")
+            print("[aither-tui] Installing awsh-tui + plugins...", flush=True)
+            rc = _run([str(venv_py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"], timeout=180)
+            rc = _run([str(venv_py), "-m", "pip", "install", "-e", str(repo_dir)], timeout=300)
+            if rc != 0:
+                raise RuntimeError(f"pip install failed (rc={rc})")
+        deps_marker.write_text(f"{int(time.time())}\n", encoding="utf-8")
+
+    return repo_dir, (venv_awsh if venv_awsh.is_file() else venv_py)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="aither-tui",
+        description="Launch the portable AitherOS / Wesyn TUI (Aitherium/awsh-tui).",
+    )
+    parser.add_argument("--update", action="store_true", help="Pull latest Aitherium/awsh-tui and refresh venv.")
+    parser.add_argument("--setup-only", action="store_true", help="Bootstrap install + config without launching TUI.")
+    parser.add_argument("--reset-config", action="store_true", help="Regenerate ~/.hermes/config.yaml cleanly.")
+    parser.add_argument("--skin", default="", help="Override TUI skin (e.g. garg, aither).")
+    parser.add_argument("--print-config", action="store_true", help="Print resolved tenant/endpoint JSON and exit.")
+    known, passthrough = parser.parse_known_args(argv)
+
+    home = _home()
+    tenant = detect_tenant(home)
+    endpoint = resolve_llm_endpoint()
+
+    if known.print_config:
+        print(json.dumps({"tenant": tenant, "endpoint": endpoint, "install_dir": str(_install_dir(home))}, indent=2))
+        return 0
+
+    cfg_path = ensure_config(
+        home=home,
+        tenant=tenant,
+        endpoint=endpoint,
+        skin_override=known.skin,
+        reset=known.reset_config,
+    )
+
+    try:
+        repo_dir, launcher = ensure_awsh_tui_install(home, force_update=known.update)
+    except Exception as exc:
+        print(f"[aither-tui] Bootstrap error: {exc}", file=sys.stderr)
+        return 1
+
+    if known.setup_only:
+        print(json.dumps({
+            "ok": True,
+            "tenant": tenant["tenant_id"],
+            "skin": known.skin or tenant["skin"],
+            "endpoint": endpoint["base_url"],
+            "model": endpoint["model"],
+            "config": str(cfg_path),
+            "repo_dir": str(repo_dir),
+            "launcher": str(launcher),
+        }))
+        return 0
+
+    env = dict(os.environ)
+    env.setdefault("WESYN_TENANT", tenant["tenant_id"])
+    env.setdefault("WESYN_ZEAL_URL", endpoint["root_url"])
+    env.setdefault("AITHER_AWZEAL_URL", endpoint["root_url"])
+    env.setdefault("HERMES_BUNDLED_PLUGINS", str(repo_dir / "plugins"))
+    if endpoint["root_url"].endswith(":8150"):
+        env.setdefault("AITHER_ROUTER_URL", endpoint["root_url"])
+
+    if launcher.name == "awsh":
+        cmd = [str(launcher), *passthrough]
+    else:
+        cmd = [str(launcher), "-m", "hermes_cli.main", *passthrough]
+
+    os.execvpe(cmd[0], cmd, env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
