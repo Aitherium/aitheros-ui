@@ -68,6 +68,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "camera_watch_enabled": True,
     "camera_on_demand_enabled": True,
     "screen_watch_enabled": True,
+    "screen_on_demand_enabled": True,
     "camera_device": "/dev/video0",
     "camera_fps": 1.5,
     "screen_poll_s": 3.0,
@@ -1191,14 +1192,41 @@ class VisionPredictCoordinator:
         """On-demand instant grounded look at live camera and/or screen (zero disk writes)."""
         cfg = self.config()
         if not cfg.get("enabled", True):
-            return {"ok": False, "error": "vision_disabled_by_config_or_kill_switch"}
+            return {
+                "ok": False,
+                "error": "vision_disabled_by_config_or_kill_switch",
+                "answer": "Vision is currently turned off. Open the Eye menu in the top bar to enable Screen or Camera vision.",
+            }
 
         src = str(source or "camera").strip().lower()
         if src not in ("camera", "screen", "both"):
             src = "camera"
 
         if src == "camera" and not cfg.get("camera_on_demand_enabled", True):
-            return {"ok": False, "error": "camera_on_demand_disabled"}
+            return {
+                "ok": False,
+                "error": "camera_on_demand_disabled",
+                "answer": "Webcam vision is currently turned off. Open the Eye menu in the top bar to enable Camera vision.",
+            }
+        if src == "screen" and not cfg.get("screen_on_demand_enabled", True) and not cfg.get("screen_watch_enabled", True):
+            return {
+                "ok": False,
+                "error": "screen_vision_disabled",
+                "answer": "Screen vision is currently turned off. Open the Eye menu in the top bar to enable Screen vision.",
+            }
+        if src == "both":
+            allow_cam = bool(cfg.get("camera_on_demand_enabled", True))
+            allow_scr = bool(cfg.get("screen_on_demand_enabled", True) or cfg.get("screen_watch_enabled", True))
+            if not allow_cam and not allow_scr:
+                return {
+                    "ok": False,
+                    "error": "vision_sensors_disabled",
+                    "answer": "Both webcam and screen vision are turned off. Open the Eye menu in the top bar to enable them.",
+                }
+            if allow_scr and not allow_cam:
+                src = "screen"
+            elif allow_cam and not allow_scr:
+                src = "camera"
 
         if src == "screen" and is_sensitive_window(active_app, active_title):
             return {

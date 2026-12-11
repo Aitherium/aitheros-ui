@@ -4700,6 +4700,253 @@ def _wpctl_vol(target: str) -> Tuple[int, bool]:
         return 50, False
 
 
+VISION_CONFIG_PATH = Path.home() / ".config/awnix/vision-sense.json"
+VOICE_SENSE_CONFIG_PATH = Path.home() / ".config/awnix/voice-sense.json"
+VOICE_PROFILE_PATH = Path.home() / ".config/awnix/voice-profile.json"
+FAIRY_VOICE_CONFIG_PATH = Path.home() / ".config/awnix/fairy-alerts.json"
+CONTEXTD_VISION_URL = "http://127.0.0.1:9447/vision/config"
+
+
+def _read_vision_config() -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "enabled": True,
+        "camera_watch_enabled": True,
+        "camera_on_demand_enabled": True,
+        "screen_watch_enabled": True,
+        "screen_on_demand_enabled": True,
+    }
+    try:
+        req = urllib.request.Request(CONTEXTD_VISION_URL, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=0.45) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(d, dict) and isinstance(d.get("config"), dict):
+                cfg.update(d["config"])
+                return cfg
+    except Exception:
+        pass
+    try:
+        if VISION_CONFIG_PATH.is_file():
+            raw = json.loads(VISION_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+    except Exception:
+        pass
+    return cfg
+
+
+def _write_vision_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = _read_vision_config()
+    cfg.update(updates or {})
+    posted = False
+    try:
+        body = json.dumps(updates or {}).encode("utf-8")
+        req = urllib.request.Request(
+            CONTEXTD_VISION_URL,
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(d, dict) and isinstance(d.get("config"), dict):
+                cfg.update(d["config"])
+                posted = True
+    except Exception:
+        pass
+    if not posted:
+        try:
+            VISION_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = VISION_CONFIG_PATH.parent / f".{VISION_CONFIG_PATH.name}.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, VISION_CONFIG_PATH)
+        except Exception:
+            pass
+    subprocess.Popen(["pkill", "-RTMIN+13", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return cfg
+
+
+def _vision_level_of(cfg: Dict[str, Any]) -> str:
+    if not cfg.get("enabled", True):
+        return "off"
+    cam_w = bool(cfg.get("camera_watch_enabled", False))
+    scr_w = bool(cfg.get("screen_watch_enabled", False))
+    cam_od = bool(cfg.get("camera_on_demand_enabled", False))
+    scr_od = bool(cfg.get("screen_on_demand_enabled", True))
+    if cam_w and scr_w:
+        return "full"
+    if cam_w and not scr_w:
+        return "camera"
+    if scr_w and not cam_w:
+        return "screen"
+    if cam_od or scr_od:
+        return "ondemand"
+    return "off"
+
+
+def vision_pill_payload() -> Dict[str, str]:
+    cfg = _read_vision_config()
+    lvl = _vision_level_of(cfg)
+    if lvl == "off":
+        return {
+            "text": "󰈉",
+            "class": "off",
+            "tooltip": "Vision: OFF (Webcam & Screen disabled) — Left: Vision Levels | Right: Turn On-Demand | Middle: Region Snip",
+        }
+    if lvl == "ondemand":
+        return {
+            "text": "󰈈",
+            "class": "ondemand",
+            "tooltip": "Vision: On-Demand Only (Webcam LED OFF · Screen watch OFF) — Left: Vision Levels | Right: Turn OFF",
+        }
+    if lvl == "screen":
+        return {
+            "text": "󰈈",
+            "class": "screen",
+            "tooltip": "Vision: Screen Only (Webcam OFF) — Left: Vision Levels | Right: Turn OFF | Middle: Region Snip",
+        }
+    if lvl == "camera":
+        return {
+            "text": "󰈈",
+            "class": "camera",
+            "tooltip": "Vision: Camera Only (Webcam ON · Screen OFF) — Left: Vision Levels | Right: Turn OFF",
+        }
+    return {
+        "text": "󰈈",
+        "class": "full",
+        "tooltip": "Vision: Full Awareness (Webcam ON + Screen ON) — Left: Vision Levels | Right: Turn OFF | Middle: Region Snip",
+    }
+
+
+def _vision_toggle_off() -> int:
+    cfg = _read_vision_config()
+    lvl = _vision_level_of(cfg)
+    if lvl != "off":
+        _write_vision_config({
+            "enabled": False,
+            "camera_watch_enabled": False,
+            "camera_on_demand_enabled": False,
+            "screen_watch_enabled": False,
+            "screen_on_demand_enabled": False,
+        })
+    else:
+        _write_vision_config({
+            "enabled": True,
+            "camera_watch_enabled": False,
+            "camera_on_demand_enabled": True,
+            "screen_watch_enabled": False,
+            "screen_on_demand_enabled": True,
+        })
+    return 0
+
+
+def _read_voice_sense_config() -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "ambient_snr_db": 6.0,
+        "max_distance_m": 2.2,
+        "smart_gate_enabled": True,
+        "voice_profile_enforce": True,
+        "voice_profile_threshold": 0.78,
+    }
+    try:
+        if VOICE_SENSE_CONFIG_PATH.is_file():
+            raw = json.loads(VOICE_SENSE_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+    except Exception:
+        pass
+    return cfg
+
+
+def _write_voice_sense_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = _read_voice_sense_config()
+    cfg.update(updates or {})
+    try:
+        VOICE_SENSE_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VOICE_SENSE_CONFIG_PATH.parent / f".{VOICE_SENSE_CONFIG_PATH.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, VOICE_SENSE_CONFIG_PATH)
+    except Exception:
+        pass
+    return cfg
+
+
+def _read_voice_profile_info() -> Dict[str, Any]:
+    try:
+        if VOICE_PROFILE_PATH.is_file():
+            d = json.loads(VOICE_PROFILE_PATH.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict) and d.get("centroid"):
+                return {
+                    "enrolled": True,
+                    "samples": int(d.get("samples_count") or 1),
+                    "updated_at": str(d.get("updated_at") or ""),
+                }
+    except Exception:
+        pass
+    return {"enrolled": False, "samples": 0, "updated_at": ""}
+
+
+def _read_fairy_alerts_enabled() -> bool:
+    try:
+        if FAIRY_VOICE_CONFIG_PATH.is_file():
+            d = json.loads(FAIRY_VOICE_CONFIG_PATH.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                enabled = bool(d.get("enabled", True))
+                until = d.get("until")
+                if not enabled and until is not None:
+                    try:
+                        if time.time() >= float(until):
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+                return enabled
+    except Exception:
+        pass
+    return True
+
+
+def _is_dictate_running() -> bool:
+    try:
+        dp = RT_DIR / "awnix-dictate.state.json"
+        if dp.is_file() and (time.time() - dp.stat().st_mtime) < 4.5:
+            ds = json.loads(dp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(ds, dict) and (ds.get("active") or ds.get("recording") or ds.get("listening")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def mic_pill_payload() -> Dict[str, str]:
+    _, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+    fairy_on = _read_fairy_alerts_enabled()
+    dictating = _is_dictate_running()
+    if mic_muted:
+        return {
+            "text": "",
+            "class": "muted",
+            "tooltip": "Microphone MUTED (Hardware Mic OFF) — Left: Mic & Voice Menu | Right: Unmute Mic",
+        }
+    if dictating:
+        return {
+            "text": "󰍬",
+            "class": "dictating",
+            "tooltip": "Voice Dictation ACTIVE — Left: Mic & Voice Menu | Right: Mute Mic",
+        }
+    if not fairy_on:
+        return {
+            "text": "󰔋",
+            "class": "dnd",
+            "tooltip": "Mic LIVE · Aither Fairy Voice MUTED (DND) — Left: Mic & Voice Menu | Right: Mute Mic",
+        }
+    return {
+        "text": "",
+        "class": "ready",
+        "tooltip": "Mic & Aither Voice LIVE — Left: Mic & Voice Menu | Right: Mute Mic",
+    }
+
+
 def _run_topbar_pulldown(kind: str) -> int:
     """Unified AitherOS Obsidian DarkGlass pull-down menu anchored under top-right Waybar icons."""
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
@@ -4718,6 +4965,8 @@ def _run_topbar_pulldown(kind: str) -> int:
         "agent": 165,
         "posture": 200,
         "audio": 240,
+        "mic": 280,
+        "vision": 315,
     }
     width_map = {
         "power": 300,
@@ -4727,6 +4976,8 @@ def _run_topbar_pulldown(kind: str) -> int:
         "theme": 260,
         "agent": 340,
         "posture": 340,
+        "mic": 350,
+        "vision": 350,
     }
 
     app = Gtk.Application(
@@ -4953,6 +5204,331 @@ def _run_topbar_pulldown(kind: str) -> int:
             adv.add_css_class("user-action-btn")
             adv.connect("clicked", lambda *_: (_launch("pavucontrol"), a.quit()))
             card.append(adv)
+
+        elif kind == "mic":
+            mic_vol, mic_muted = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+            fairy_on = _read_fairy_alerts_enabled()
+            vs_cfg = _read_voice_sense_config()
+            vp_info = _read_voice_profile_info()
+
+            badge_lbl = Gtk.Label()
+            def _update_mic_badge(m_muted: bool, f_on: bool):
+                if m_muted:
+                    badge_lbl.set_markup("<span foreground='#FB7185' size='small'><b>MIC MUTED</b></span>")
+                elif not f_on:
+                    badge_lbl.set_markup("<span foreground='#FBBF24' size='small'><b>AITHER DND</b></span>")
+                else:
+                    badge_lbl.set_markup("<span foreground='#00E5FF' size='small'><b>LIVE</b></span>")
+            _update_mic_badge(mic_muted, fairy_on)
+
+            hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hdr_title = Gtk.Label()
+            hdr_title.set_xalign(0.0)
+            hdr_title.set_hexpand(True)
+            hdr_title.set_markup("<b>Mic &amp; Voice</b>")
+            hdr_row.append(hdr_title)
+            hdr_row.append(badge_lbl)
+            card.append(hdr_row)
+
+            # 1. Prominent Hardware Mic Mute Button
+            mute_btn = Gtk.Button(
+                label="🔇 Microphone MUTED — Click to Unmute" if mic_muted else "🎙 Microphone LIVE — Click to Mute"
+            )
+            mute_btn.add_css_class("primary-pill" if mic_muted else "user-action-btn")
+            def _on_toggle_hw_mic(_b):
+                subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _, m_now = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+                mute_btn.set_label("🔇 Microphone MUTED — Click to Unmute" if m_now else "🎙 Microphone LIVE — Click to Mute")
+                if m_now:
+                    mute_btn.add_css_class("primary-pill")
+                    mute_btn.remove_css_class("user-action-btn")
+                else:
+                    mute_btn.remove_css_class("primary-pill")
+                    mute_btn.add_css_class("user-action-btn")
+                _update_mic_badge(m_now, _read_fairy_alerts_enabled())
+            mute_btn.connect("clicked", _on_toggle_hw_mic)
+            card.append(mute_btn)
+
+            # 2. Mic Gain Slider
+            mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            mtag = Gtk.Label(label="GAIN")
+            mtag.set_width_chars(5)
+            mtag.set_xalign(0.0)
+            mlbl = Gtk.Label(label=f"{mic_vol}%")
+            mlbl.set_width_chars(4)
+            mscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+            mscale.set_value(min(100, mic_vol))
+            mscale.set_draw_value(False)
+            mscale.set_hexpand(True)
+            def _on_mvol_pd(sc):
+                v = int(sc.get_value())
+                mlbl.set_text(f"{v}%")
+                subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            mscale.connect("value-changed", _on_mvol_pd)
+            mrow.append(mtag)
+            mrow.append(mscale)
+            mrow.append(mlbl)
+            card.append(mrow)
+
+            # 3. Aither Fairy Voice & Dictation Controls
+            _sub("AITHER VOICE & DICTATION")
+            frow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            fairy_btn = Gtk.Button(label="Aither Voice: ON" if fairy_on else "Aither Voice: MUTED")
+            fairy_btn.set_hexpand(True)
+            fairy_btn.add_css_class("primary-pill" if fairy_on else "user-action-btn")
+            def _on_toggle_fairy(_b):
+                subprocess.run([_lbin("awnix-fairy-voice"), "--toggle-mute"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                f_now = _read_fairy_alerts_enabled()
+                fairy_btn.set_label("Aither Voice: ON" if f_now else "Aither Voice: MUTED")
+                if f_now:
+                    fairy_btn.add_css_class("primary-pill")
+                    fairy_btn.remove_css_class("user-action-btn")
+                else:
+                    fairy_btn.remove_css_class("primary-pill")
+                    fairy_btn.add_css_class("user-action-btn")
+                _, m_now = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+                _update_mic_badge(m_now, f_now)
+            fairy_btn.connect("clicked", _on_toggle_fairy)
+            pause_btn = Gtk.Button(label="Pause 15m")
+            pause_btn.add_css_class("user-action-btn")
+            pause_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-fairy-voice')} --mute-minutes 15"), a.quit()))
+            frow.append(fairy_btn)
+            frow.append(pause_btn)
+            card.append(frow)
+
+            dict_btn = Gtk.Button(label="Stop Voice Dictation" if _is_dictate_running() else "Start Voice Dictation")
+            dict_btn.add_css_class("user-action-btn")
+            dict_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-dictate')} toggle"), a.quit()))
+            card.append(dict_btn)
+
+            # 4. Ambient Noise Threshold & Smart Judgment Gate
+            _sub("AMBIENT THRESHOLD & SMART GATE")
+            cur_snr = float(vs_cfg.get("ambient_snr_db", 6.0))
+            srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            stag = Gtk.Label(label="SNR")
+            stag.set_width_chars(4)
+            stag.set_xalign(0.0)
+            slbl = Gtk.Label(label=f"{cur_snr:.0f} dB")
+            slbl.set_width_chars(5)
+            sscale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 20, 1)
+            sscale.set_value(max(0.0, min(20.0, cur_snr)))
+            sscale.set_draw_value(False)
+            sscale.set_hexpand(True)
+            def _on_snr(sc):
+                v = float(int(sc.get_value()))
+                slbl.set_text(f"{v:.0f} dB")
+                _write_voice_sense_config({"ambient_snr_db": v})
+            sscale.connect("value-changed", _on_snr)
+            srow.append(stag)
+            srow.append(sscale)
+            srow.append(slbl)
+            card.append(srow)
+
+            sg_on = bool(vs_cfg.get("smart_gate_enabled", True))
+            sg_btn = Gtk.Button(label="Smart Context Filter: ON (ignores side-talk)" if sg_on else "Smart Context Filter: OFF")
+            sg_btn.add_css_class("primary-pill" if sg_on else "user-action-btn")
+            def _on_toggle_sg(_b):
+                now_on = not bool(_read_voice_sense_config().get("smart_gate_enabled", True))
+                _write_voice_sense_config({"smart_gate_enabled": now_on})
+                sg_btn.set_label("Smart Context Filter: ON (ignores side-talk)" if now_on else "Smart Context Filter: OFF")
+                if now_on:
+                    sg_btn.add_css_class("primary-pill")
+                    sg_btn.remove_css_class("user-action-btn")
+                else:
+                    sg_btn.remove_css_class("primary-pill")
+                    sg_btn.add_css_class("user-action-btn")
+            sg_btn.connect("clicked", _on_toggle_sg)
+            card.append(sg_btn)
+
+            # 5. Voice Profile Enrollment / Learning
+            _sub("VOICE PROFILE (SPEAKER LEARNING)")
+            vp_status_txt = f"Enrolled ({vp_info['samples']} sample{'s' if vp_info['samples'] != 1 else ''}) · Active" if vp_info["enrolled"] else "Not enrolled — open mic mode"
+            vp_lbl = Gtk.Label()
+            vp_lbl.set_xalign(0.0)
+            vp_lbl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(vp_status_txt)}</span>")
+            card.append(vp_lbl)
+
+            vprow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            rec_btn = Gtk.Button(label="Record Voice Sample (6s)" if not vp_info["enrolled"] else "Add Training Sample (6s)")
+            rec_btn.set_hexpand(True)
+            rec_btn.add_css_class("user-action-btn")
+            rec_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-fairy-voice')} --enroll-voice 6"), a.quit()))
+            vprow.append(rec_btn)
+            if vp_info["enrolled"]:
+                rst_btn = Gtk.Button(label="Reset")
+                rst_btn.add_css_class("user-action-btn")
+                def _on_reset_vp(_b):
+                    subprocess.run([_lbin("awnix-fairy-voice"), "--reset-voice-profile"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    vp_lbl.set_markup("<span foreground='#94A3B8' size='x-small'>Not enrolled — open mic mode</span>")
+                    rec_btn.set_label("Record Voice Sample (6s)")
+                    rst_btn.set_visible(False)
+                rst_btn.connect("clicked", _on_reset_vp)
+                vprow.append(rst_btn)
+            card.append(vprow)
+
+            # 6. Input Devices
+            _, sources = _wpctl_list_devices()
+            if sources:
+                _sub("INPUT MICROPHONE")
+                for sid, sname, sdef in sources[:4]:
+                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:38])
+                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+                    card.append(sb)
+
+            adv_m = Gtk.Button(label="Audio Settings…")
+            adv_m.add_css_class("user-action-btn")
+            adv_m.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab audio"), a.quit()))
+            card.append(adv_m)
+
+        elif kind == "vision":
+            vcfg = _read_vision_config()
+            cur_lvl = _vision_level_of(vcfg)
+            lvl_labels = {
+                "off": ("OFF (PRIVACY)", "#FB7185"),
+                "ondemand": ("ON-DEMAND", "#94A3B8"),
+                "screen": ("SCREEN ONLY", "#38BDF8"),
+                "camera": ("CAMERA ONLY", "#FBBF24"),
+                "full": ("CAM + SCREEN", "#00E5FF"),
+            }
+            blbl, bcol = lvl_labels.get(cur_lvl, ("ACTIVE", "#00E5FF"))
+            vbadge = Gtk.Label()
+            vbadge.set_markup(f"<span foreground='{bcol}' size='small'><b>{blbl}</b></span>")
+
+            vhdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            vtitle = Gtk.Label()
+            vtitle.set_xalign(0.0)
+            vtitle.set_hexpand(True)
+            vtitle.set_markup("<b>Vision &amp; Camera</b>")
+            vhdr.append(vtitle)
+            vhdr.append(vbadge)
+            card.append(vhdr)
+
+            _sub("VISION LEVEL")
+            presets = [
+                (
+                    "off",
+                    "Off (Privacy)",
+                    "Webcam & screen vision completely OFF · Camera LED off",
+                    {"enabled": False, "camera_watch_enabled": False, "camera_on_demand_enabled": False, "screen_watch_enabled": False, "screen_on_demand_enabled": False},
+                ),
+                (
+                    "ondemand",
+                    "On-Demand Only",
+                    "Sensors OFF until you ask Aither to look · Camera LED off",
+                    {"enabled": True, "camera_watch_enabled": False, "camera_on_demand_enabled": True, "screen_watch_enabled": False, "screen_on_demand_enabled": True},
+                ),
+                (
+                    "screen",
+                    "Screen Only",
+                    "Watches active screen context · Webcam strictly OFF",
+                    {"enabled": True, "camera_watch_enabled": False, "camera_on_demand_enabled": False, "screen_watch_enabled": True, "screen_on_demand_enabled": True},
+                ),
+                (
+                    "full",
+                    "Full Awareness (Cam + Screen)",
+                    "Ambient webcam + screen context awareness",
+                    {"enabled": True, "camera_watch_enabled": True, "camera_on_demand_enabled": True, "screen_watch_enabled": True, "screen_on_demand_enabled": True},
+                ),
+            ]
+            preset_btns: Dict[str, Any] = {}
+            cam_btn_ref: List[Any] = []
+            scr_btn_ref: List[Any] = []
+
+            def _refresh_vision_ui(new_cfg: Dict[str, Any]):
+                nl = _vision_level_of(new_cfg)
+                lbl_s, col_s = lvl_labels.get(nl, ("ACTIVE", "#00E5FF"))
+                vbadge.set_markup(f"<span foreground='{col_s}' size='small'><b>{lbl_s}</b></span>")
+                for pk, pb in preset_btns.items():
+                    if pk == nl:
+                        pb.add_css_class("primary-pill")
+                        pb.remove_css_class("user-action-btn")
+                    else:
+                        pb.remove_css_class("primary-pill")
+                        pb.add_css_class("user-action-btn")
+                cam_on = bool(new_cfg.get("enabled", True)) and bool(new_cfg.get("camera_watch_enabled", False))
+                scr_on = bool(new_cfg.get("enabled", True)) and bool(new_cfg.get("screen_watch_enabled", False))
+                if cam_btn_ref:
+                    cb = cam_btn_ref[0]
+                    cb.set_label("Webcam: ON" if cam_on else "Webcam: OFF")
+                    cb.add_css_class("primary-pill" if cam_on else "user-action-btn")
+                    cb.remove_css_class("user-action-btn" if cam_on else "primary-pill")
+                if scr_btn_ref:
+                    sb = scr_btn_ref[0]
+                    sb.set_label("Screen: ON" if scr_on else "Screen: OFF")
+                    sb.add_css_class("primary-pill" if scr_on else "user-action-btn")
+                    sb.remove_css_class("user-action-btn" if scr_on else "primary-pill")
+
+            for pk, plbl, pdesc, pupd in presets:
+                pb = Gtk.Button()
+                pb.add_css_class("primary-pill" if pk == cur_lvl else "user-action-btn")
+                pcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                pt = Gtk.Label()
+                pt.set_xalign(0.0)
+                pt.set_markup(f"<b>{'● ' if pk == cur_lvl else ''}{GLib.markup_escape_text(plbl)}</b>")
+                ps = Gtk.Label()
+                ps.set_xalign(0.0)
+                ps.set_wrap(True)
+                ps.set_max_width_chars(38)
+                ps.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(pdesc)}</span>")
+                pcol.append(pt)
+                pcol.append(ps)
+                pb.set_child(pcol)
+                pb.connect("clicked", lambda *_, _u=pupd: _refresh_vision_ui(_write_vision_config(_u)))
+                preset_btns[pk] = pb
+                card.append(pb)
+
+            # Individual Sensor Toggles
+            _sub("INDIVIDUAL SENSORS")
+            trow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            trow.set_homogeneous(True)
+            cam_on_init = bool(vcfg.get("enabled", True)) and bool(vcfg.get("camera_watch_enabled", False))
+            scr_on_init = bool(vcfg.get("enabled", True)) and bool(vcfg.get("screen_watch_enabled", False))
+
+            cam_btn = Gtk.Button(label="Webcam: ON" if cam_on_init else "Webcam: OFF")
+            cam_btn.add_css_class("primary-pill" if cam_on_init else "user-action-btn")
+            def _on_toggle_cam(_b):
+                c = _read_vision_config()
+                want = not (bool(c.get("enabled", True)) and bool(c.get("camera_watch_enabled", False)))
+                upd = {"camera_watch_enabled": want, "camera_on_demand_enabled": want}
+                if want:
+                    upd["enabled"] = True
+                _refresh_vision_ui(_write_vision_config(upd))
+            cam_btn.connect("clicked", _on_toggle_cam)
+            cam_btn_ref.append(cam_btn)
+
+            scr_btn = Gtk.Button(label="Screen: ON" if scr_on_init else "Screen: OFF")
+            scr_btn.add_css_class("primary-pill" if scr_on_init else "user-action-btn")
+            def _on_toggle_scr(_b):
+                c = _read_vision_config()
+                want = not (bool(c.get("enabled", True)) and bool(c.get("screen_watch_enabled", False)))
+                upd = {"screen_watch_enabled": want, "screen_on_demand_enabled": want}
+                if want:
+                    upd["enabled"] = True
+                _refresh_vision_ui(_write_vision_config(upd))
+            scr_btn.connect("clicked", _on_toggle_scr)
+            scr_btn_ref.append(scr_btn)
+
+            trow.append(cam_btn)
+            trow.append(scr_btn)
+            card.append(trow)
+
+            # Capture & Snip Actions
+            _sub("CAPTURE & SNIP")
+            crow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            crow.set_homogeneous(True)
+            for clbl, ccmd in (
+                ("Region Snip", f"{_lbin('awnix-screenshot')} region"),
+                ("Full Screen", f"{_lbin('awnix-screenshot')} full"),
+                ("Look Now", "awnix-vision full"),
+            ):
+                cb = Gtk.Button(label=clbl)
+                cb.add_css_class("user-action-btn")
+                cb.connect("clicked", lambda *_, _c=ccmd: (_launch(_c), a.quit()))
+                crow.append(cb)
+            card.append(crow)
 
         elif kind == "agent":
             _hdr("Local Agent Stack", "<span foreground='#34D399' size='small'>● loopback</span>")
@@ -5421,7 +5997,15 @@ def main(argv: List[str]) -> int:
                 start_new_session=True,
             )
             return 0
-    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme"):
+    if cmd == "mic-pill":
+        print(json.dumps(mic_pill_payload()))
+        return 0
+    if cmd == "vision-pill":
+        print(json.dumps(vision_pill_payload()))
+        return 0
+    if cmd == "vision-toggle-off":
+        return _vision_toggle_off()
+    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
         if _pid_alive(PULLDOWN_PID_FILE):
