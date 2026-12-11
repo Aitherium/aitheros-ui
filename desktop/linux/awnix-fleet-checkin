@@ -1310,6 +1310,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         force=bool(getattr(args, "force", False)),
     )
+    if (
+        code == 0
+        and not getattr(args, "dry_run", False)
+        and os.environ.get("AWNIX_CHECKIN_REEXEC") != "1"
+        and "bin/awnix-fleet-checkin" in (receipt.get("changed_files") or [])
+    ):
+        updated_bin = Path.home() / ".local" / "bin" / "awnix-fleet-checkin"
+        if updated_bin.is_file():
+            env = dict(os.environ)
+            env["AWNIX_CHECKIN_REEXEC"] = "1"
+            re_argv = [sys.executable, str(updated_bin)] + (list(argv) if argv is not None else sys.argv[1:])
+            os.execve(sys.executable, re_argv, env)
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return code
 

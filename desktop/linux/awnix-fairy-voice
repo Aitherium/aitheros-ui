@@ -1248,6 +1248,23 @@ def _awm_crystallize_async(summary: str, tags: str = "fairy,voice,investigation"
     threading.Thread(target=_run, daemon=True).start()
 
 
+def _user_profile_context_line() -> str:
+    """Read OOBE ~/.config/awnix/user-profile.json so Aither/GargBot adapts to the active user."""
+    try:
+        p = Path.home() / ".config/awnix/user-profile.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                name = str(d.get("display_name") or "").strip()
+                role = str(d.get("role") or "").strip()
+                mode = str(d.get("agent_mode") or "").strip()
+                if name or role:
+                    return f"[USER PROFILE: name={name or 'Owner'}, focus={role or 'general'}, style={mode or 'proactive'} — tailor tone, examples, and proactive help to this user.]"
+    except Exception:
+        pass
+    return ""
+
+
 def _ask_aither_agent(
     user_text: str,
     *,
@@ -1263,8 +1280,11 @@ def _ask_aither_agent(
         return None
     parts = [
         f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown. "
-        "Sight rule: NEVER claim you see David, a gesture, or his screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
+        "Sight rule: NEVER claim you see the user, a gesture, or their screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
     ]
+    prof_line = _user_profile_context_line()
+    if prof_line:
+        parts.append(prof_line)
     if extra_context:
         parts.append(extra_context[:900])
     if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):

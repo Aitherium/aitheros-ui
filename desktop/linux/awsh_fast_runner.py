@@ -269,8 +269,23 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
         content = getattr(m, "content", "") if not isinstance(m, dict) else m.get("content", "")
         text = content if isinstance(content, str) else ""
         if idx == 0 and role == "system" and isinstance(content, str):
+            _prof_addon = ""
+            try:
+                _up_path = os.path.expanduser("~/.config/awnix/user-profile.json")
+                if os.path.isfile(_up_path):
+                    with open(_up_path, "r", encoding="utf-8", errors="replace") as _uf:
+                        _ud = json.load(_uf)
+                    if isinstance(_ud, dict) and (_ud.get("display_name") or _ud.get("role")):
+                        _prof_addon = (
+                            f"\nUSER PROFILE: name={_ud.get('display_name') or 'Owner'}, "
+                            f"focus={_ud.get('role') or 'general'}, "
+                            f"style={_ud.get('agent_mode') or 'proactive'}. "
+                            "Adapt explanations, shortcuts, and proactive guidance to this user."
+                        )
+            except Exception:
+                _prof_addon = ""
             if voice_fast:
-                text = _VOICE_COMPACT_SYSTEM_PROMPT
+                text = _VOICE_COMPACT_SYSTEM_PROMPT + _prof_addon
             else:
                 sys_cap = min(6500, int(msg_budget * 0.55))
                 if len(text) > sys_cap:
@@ -281,6 +296,8 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
                         + f"\n\n[Context surgically trimmed for {n_ctx}-token local window.]\n\n"
                         + text[-tail_n:].lstrip()
                     )
+                if _prof_addon and "USER PROFILE:" not in text:
+                    text = text.rstrip() + _prof_addon
                 if "SOLVER DOCTRINE:" not in text:
                     text = text.rstrip() + (
                         "\nSOLVER DOCTRINE: Local-first progressive discovery. NEVER claim no visibility, "
