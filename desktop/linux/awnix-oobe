@@ -289,6 +289,57 @@ def _change_linux_password(current_pw: str, new_pw: str) -> Tuple[bool, str]:
         return (False, f"Could not run passwd: {exc}")
 
 
+def ask_local_aitherzeal_live(prompt: str, display_name: str = "", role: str = "") -> Tuple[bool, str]:
+    """Send a live greeting/test prompt to local awsh-agent (:10001) or AitherZeal (:10000)."""
+    user_p = prompt.strip() or "Introduce yourself in 2 concise sentences and tell me 2 things you can help me with."
+    ctx_prefix = f"[First-run OOBE greeting for {display_name or 'the user'} (focus: {role or 'general'}). Reply in 2 crisp, friendly sentences.]\n"
+    # 1. Try persistent awsh-agent (:10001/chat)
+    try:
+        tok_p = Path.home() / ".aither" / "daemon-token"
+        tok = tok_p.read_text(encoding="utf-8").strip() if tok_p.is_file() else ""
+        if tok:
+            body = json.dumps({"message": ctx_prefix + user_p, "session_id": "awnix-oobe-welcome"}).encode("utf-8")
+            req = urllib.request.Request(
+                "http://127.0.0.1:10001/chat",
+                data=body,
+                headers={"Content-Type": "application/json", "X-Aither-Local-Token": tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+            rep = str(d.get("reply") or d.get("response") or d.get("text") or "").strip()
+            if rep:
+                return (True, rep[:420])
+    except Exception:
+        pass
+    # 2. Fallback to local AitherZeal OpenAI endpoint (:10000)
+    try:
+        body = json.dumps({
+            "model": "aitherzeal-35b-5070",
+            "messages": [
+                {"role": "system", "content": "You are a concise, sharp local desktop AI assistant. Reply in 2 crisp sentences."},
+                {"role": "user", "content": ctx_prefix + user_p},
+            ],
+            "max_tokens": 140,
+            "temperature": 0.4,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:10000/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=18.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        rep = str(((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        if rep:
+            return (True, rep[:420])
+    except Exception:
+        pass
+    return (False, "Local AitherZeal is warming up — start it anytime from Fleet & System → Start Model.")
+
+
 def _launch(cmd: str) -> None:
     subprocess.Popen(["sh", "-c", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -490,8 +541,13 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         pw_cfm.add_css_class("oobe-entry")
         pw_status = Gtk.Label()
         pw_status.set_xalign(0.0)
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pw_row.set_homogeneous(True)
         pw_btn = Gtk.Button(label="Update Login Password")
         pw_btn.add_css_class("oobe-btn")
+        pw_term = Gtk.Button(label="Change in Terminal…")
+        pw_term.add_css_class("oobe-btn")
+        pw_term.connect("clicked", lambda *_: _launch("foot --title='Change Login Password' -e sh -c 'passwd; echo; read -p \"Press Enter to close...\" _'"))
         def _on_pw(_b):
             if pw_new.get_text() != pw_cfm.get_text():
                 pw_status.set_markup("<span foreground='#FB7185' size='small'>New passwords do not match.</span>")
@@ -504,7 +560,9 @@ def _run_oobe_gui(start_step: int = 0) -> int:
                 pw_new.set_text("")
                 pw_cfm.set_text("")
         pw_btn.connect("clicked", _on_pw)
-        for w in (pw_cur, pw_new, pw_cfm, pw_btn, pw_status):
+        pw_row.append(pw_btn)
+        pw_row.append(pw_term)
+        for w in (pw_cur, pw_new, pw_cfm, pw_row, pw_status):
             pw_card.append(w)
         p0.append(pw_card)
         stack.add_named(p0, "s0")
@@ -556,6 +614,35 @@ def _run_oobe_gui(start_step: int = 0) -> int:
             f"Agent (:10001): <span foreground='{'#34D399' if stack_info['agent_up'] else '#FB7185'}'><b>{'UP' if stack_info['agent_up'] else 'DOWN'}</b></span>"
         )
         ai_card.append(ai_lbl)
+        ai_qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ai_entry = Gtk.Entry()
+        ai_entry.set_hexpand(True)
+        ai_entry.set_text("Introduce yourself and tell me 2 ways you can help me.")
+        ai_entry.add_css_class("oobe-entry")
+        ai_ask_btn = Gtk.Button(label="Ask Live")
+        ai_ask_btn.add_css_class("oobe-primary")
+        ai_reply_lbl = Gtk.Label()
+        ai_reply_lbl.set_xalign(0.0)
+        ai_reply_lbl.set_wrap(True)
+        ai_reply_lbl.set_markup("<span foreground='#64748B' size='x-small'>Click 'Ask Live' to verify your local AitherZeal AI responds on-device.</span>")
+        def _on_ask_live(_b):
+            q = ai_entry.get_text()
+            ai_ask_btn.set_sensitive(False)
+            ai_reply_lbl.set_markup("<span foreground='#94A3B8' size='small'>Thinking locally on AitherZeal…</span>")
+            def _worker():
+                ok_a, rep_a = ask_local_aitherzeal_live(q, display_name=state["display_name"], role=state["role"])
+                col_a = "#E2E8F0" if ok_a else "#FBBF24"
+                def _apply():
+                    ai_reply_lbl.set_markup(f"<span foreground='{col_a}' size='small'>{GLib.markup_escape_text(rep_a)}</span>")
+                    ai_ask_btn.set_sensitive(True)
+                    return False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_worker, daemon=True).start()
+        ai_ask_btn.connect("clicked", _on_ask_live)
+        ai_qrow.append(ai_entry)
+        ai_qrow.append(ai_ask_btn)
+        ai_card.append(ai_qrow)
+        ai_card.append(ai_reply_lbl)
         p2.append(ai_card)
 
         vp_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -773,6 +860,29 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         foot.append(back_btn)
         foot.append(next_btn)
         root.append(foot)
+
+        def _refresh_live_badges():
+            if state["step"] not in (1, 2):
+                return True
+            def _bg():
+                st = probe_local_stack()
+                def _ui():
+                    nc = "#34D399" if st["net_connected"] else "#FBBF24"
+                    net_lbl.set_markup(f"<span foreground='{nc}'><b>{'● Connected' if st['net_connected'] else '○ Offline'}</b></span> · {GLib.markup_escape_text(st['net_name'])}")
+                    if st["signed_in"]:
+                        sso_lbl.set_markup(f"<span foreground='#34D399'><b>● Signed in</b></span> · {GLib.markup_escape_text(st['email'] or 'Active session')}")
+                    ai_lbl.set_markup(
+                        f"Model (:10000): <span foreground='{'#34D399' if st['model_up'] else '#FBBF24'}'><b>{'UP' if st['model_up'] else 'STANDBY'}</b></span> ({GLib.markup_escape_text(st['model_name'])})   ·   "
+                        f"Agent (:10001): <span foreground='{'#34D399' if st['agent_up'] else '#FB7185'}'><b>{'UP' if st['agent_up'] else 'DOWN'}</b></span>"
+                    )
+                    if st["voice_enrolled"]:
+                        vp_lbl.set_markup(f"<span foreground='#34D399'><b>● Enrolled</b> ({st['voice_samples']} sample(s))</span>")
+                    return False
+                GLib.idle_add(_ui)
+            threading.Thread(target=_bg, daemon=True).start()
+            return True
+
+        GLib.timeout_add(3000, _refresh_live_badges)
 
         _sync_step()
         win.set_child(root)
