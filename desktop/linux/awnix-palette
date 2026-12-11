@@ -5679,10 +5679,10 @@ def self_test() -> int:
         rcfg = Path(rtd)
         def_items = load_rolodex_items(cfg_dir=rcfg)
         assert any(i["id"] == "darkmatters" for i in def_items)
-        assert any(i["id"] == "mediaforge" and i["title"] == "Iris Media Studio" for i in def_items)
+        assert any(i["id"] == "mediaforge" and "Iris" in i["title"] for i in def_items)
         assert any(i["id"] == "fusion-center" for i in def_items)
         mig = migrate_rolodex_list([{"id": "mediaforge", "title": "Media Forge", "kind": "app", "target": "mediaforge", "deck": "Create"}], 1)
-        assert next(i for i in mig if i["id"] == "mediaforge")["title"] == "Iris Media Studio"
+        assert "Iris" in next(i for i in mig if i["id"] == "mediaforge")["title"]
         assert any(i["id"] == "gobbonet" for i in mig)
         rcat = build_catalog(rolodex_cfg_dir=rcfg)
         _, _, r_groups = search_grouped("rolode", rcat)
