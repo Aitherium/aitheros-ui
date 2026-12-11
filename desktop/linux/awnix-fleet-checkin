@@ -208,6 +208,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         frozenset(
             {
                 "waybar.jsonc",
+                "config.jsonc",
                 "waybar.css",
                 "waybar-unified.jsonc",
                 "waybar-unified.css",
@@ -766,6 +767,8 @@ def _collect_artifact_plan(
         src = source_linux_dir / name
         if src.is_file():
             plan.append((src, waybar_dir / name, 0o644, "waybar", f"waybar/{name}"))
+            if name == "waybar.jsonc" and top_bar_mode != "single":
+                plan.append((src, waybar_dir / "config.jsonc", 0o644, "waybar", "waybar/config.jsonc"))
 
     for name in HYPR_USER_FILES:
         src = source_linux_dir / name

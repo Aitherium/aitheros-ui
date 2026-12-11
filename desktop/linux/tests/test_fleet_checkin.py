@@ -620,5 +620,97 @@ def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: 
     assert "/home/wzns/" not in cfg_text
 
 
+def test_waybar_jsonc_syncs_config_jsonc_in_dual_mode_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_waybar_config_sync")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    waybar_payload = b'{\r\n  "height": 30,\r\n  "modules-right": ["custom/vision", "custom/voice"]\r\n}\r\n'
+    (ld / "waybar.jsonc").write_bytes(waybar_payload)
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add unified mic and vision waybar.jsonc")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "waybar").mkdir(parents=True)
+    desktop_cfg = fake_home / ".config" / "awnix" / "desktop.json"
+    desktop_cfg.write_text(json.dumps({"top_bar_mode": "dual", "layout_mode": "command"}), encoding="utf-8")
+    live_cfg = fake_home / ".config" / "waybar" / "config.jsonc"
+    live_cfg.write_text('{"height": 30, "modules-right": ["custom/legacy"]}\n', encoding="utf-8")
+
+    restarted: List[str] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                return (0, "active", "")
+            if "restart" in argv:
+                restarted.append(argv[-1])
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "systemctl" else None)
+
+    # 1. Dual-bar mode: syncs BOTH waybar.jsonc and config.jsonc (pure LF) and restarts awnix-waybar-top.service
+    rc1, rec1 = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc1 == 0
+    assert "waybar/waybar.jsonc" in rec1["changed_files"]
+    assert "waybar/config.jsonc" in rec1["changed_files"]
+    assert "awnix-waybar-top.service" in restarted
+    expected_lf = waybar_payload.replace(b"\r\n", b"\n")
+    assert (fake_home / ".config" / "waybar" / "waybar.jsonc").read_bytes() == expected_lf
+    assert live_cfg.read_bytes() == expected_lf
+
+    # 2. Idempotent when already converged
+    restarted.clear()
+    rc2, rec2 = mod.run_checkin(
+        trigger="timer",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc2 == 0
+    assert rec2["status"] == "up_to_date"
+    assert restarted == []
+
+    # 3. Stale config.jsonc alone still converges and restarts awnix-waybar-top.service
+    live_cfg.write_text('{"height": 30, "modules-right": ["stale"]}\n', encoding="utf-8")
+    restarted.clear()
+    rc3, rec3 = mod.run_checkin(
+        trigger="wake",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc3 == 0
+    assert rec3["changed_files"] == ["waybar/config.jsonc"]
+    assert "awnix-waybar-top.service" in restarted
+    assert live_cfg.read_bytes() == expected_lf
+
+    # 4. Single-bar mode must NOT overwrite config.jsonc
+    desktop_cfg.write_text(json.dumps({"top_bar_mode": "single", "layout_mode": "zen"}), encoding="utf-8")
+    single_cfg = '{"height": 32, "unified": true}\n'
+    live_cfg.write_text(single_cfg, encoding="utf-8")
+    restarted.clear()
+    rc4, rec4 = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc4 == 0
+    assert "waybar/config.jsonc" not in rec4["changed_files"]
+    assert live_cfg.read_text(encoding="utf-8") == single_cfg
+
+
+
 
 

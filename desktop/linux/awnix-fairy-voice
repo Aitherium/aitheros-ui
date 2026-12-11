@@ -18,6 +18,8 @@ CLI:
   awnix-fairy-voice --read-now         # have the fairy read the top open decision card aloud
   awnix-fairy-voice --read-card <id>   # have the fairy read a specific decision card aloud
   awnix-fairy-voice --say "text"       # speak a line through the fairy in Chatterbox-Turbo
+  awnix-fairy-voice --enroll-voice [s] # record & enroll local + cloud voiceprint profile
+  awnix-fairy-voice --test-voice [s]   # test live voice against enrolled voiceprint profile
   awnix-fairy-voice --self-test        # verify card matching, speech hygiene & spirit routing
 """
 from __future__ import annotations
@@ -235,11 +237,137 @@ def _enroll_voice_profile(duration_s: float = 6.0) -> Dict[str, Any]:
     tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, VOICE_PROFILE_FILE)
+
+    cloud_synced = False
+    try:
+        tok = _read_cloud_token()
+        if tok:
+            import io
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(raw)
+            body = json.dumps({
+                "audio_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                "sample_rate": SAMPLE_RATE,
+                "device_label": NODE_ID,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{HOME_SENTINEL_BASE}/me/biometrics/enroll",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": CLOUD_UA,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.5) as r:
+                if 200 <= getattr(r, "status", 200) < 300:
+                    cloud_synced = True
+    except Exception:
+        cloud_synced = False
+
+    sync_note = " (synced to cloud)" if cloud_synced else ""
     _osd(
         "✓ Voice Profile Saved",
-        f"Learned sample #{len(samples)} — Aither will now match your voice and reject room chatter.",
+        f"Learned sample #{len(samples)}{sync_note} — Aither will now match your voice and reject room chatter.",
     )
-    return {"ok": True, "samples_count": len(samples), "path": str(VOICE_PROFILE_FILE)}
+    return {
+        "ok": True,
+        "samples_count": len(samples),
+        "path": str(VOICE_PROFILE_FILE),
+        "cloud_synced": cloud_synced,
+    }
+
+
+def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
+    """Record a short voice sample via pw-record and score cosine similarity against ~/.config/awnix/voice-profile.json."""
+    vs_cfg = load_voice_sense_config()
+    threshold = float(vs_cfg.get("voice_profile_threshold", 0.78))
+    centroid: Optional[List[float]] = None
+    try:
+        if VOICE_PROFILE_FILE.is_file():
+            doc = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+            c = doc.get("centroid") if isinstance(doc, dict) else None
+            if isinstance(c, list) and len(c) >= 12:
+                centroid = [float(x) for x in c]
+    except Exception:
+        centroid = None
+
+    if centroid is None:
+        _osd("⚠ Voice Test — Not Enrolled", "No voice profile found. Run --enroll-voice first.")
+        return {
+            "ok": False,
+            "enrolled": False,
+            "similarity": 0.0,
+            "threshold": round(threshold, 4),
+            "passed": False,
+            "error": "not_enrolled",
+        }
+
+    dur = max(1.5, min(15.0, float(duration_s)))
+    _osd(
+        f"🎙 Testing Voice Match ({int(round(dur))}s)",
+        "Speak naturally now to verify your voice profile...",
+    )
+    proc = subprocess.Popen(
+        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    chunks: List[bytes] = []
+    target_bytes = int(SAMPLE_RATE * 2 * dur)
+    got = 0
+    try:
+        assert proc.stdout is not None
+        while got < target_bytes:
+            buf = proc.stdout.read(min(4096, target_bytes - got))
+            if not buf:
+                break
+            chunks.append(buf)
+            got += len(buf)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            proc.kill()
+
+    raw = b"".join(chunks)
+    vec = _extract_local_voiceprint(raw)
+    if vec is None or len(vec) != len(centroid):
+        _osd("⚠ Voice Test: FAIL", "Too quiet or mic muted — unmute mic and speak clearly.")
+        return {
+            "ok": False,
+            "enrolled": True,
+            "similarity": 0.0,
+            "threshold": round(threshold, 4),
+            "passed": False,
+            "error": "too_quiet_or_empty",
+        }
+
+    dot = sum(float(a) * float(b) for a, b in zip(vec, centroid))
+    n_vec = math.sqrt(sum(float(a) * float(a) for a in vec)) or 1.0
+    n_cen = math.sqrt(sum(float(b) * float(b) for b in centroid)) or 1.0
+    sim = dot / (n_vec * n_cen)
+    passed = sim >= threshold
+    verdict = "PASS" if passed else "FAIL"
+    icon = "✓" if passed else "✕"
+    _osd(
+        f"{icon} Voice Test: {verdict} ({sim:.2f} / {threshold:.2f})",
+        f"Cosine similarity {sim:.3f} vs threshold {threshold:.2f} — "
+        f"{'Voice matched!' if passed else 'Voice did not match profile.'}",
+    )
+    return {
+        "ok": True,
+        "enrolled": True,
+        "similarity": round(sim, 4),
+        "threshold": round(threshold, 4),
+        "passed": bool(passed),
+    }
 FAIRY_PLAY_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-fairy-play.pid"
 _EXT_CALL_CACHE: Dict[str, Any] = {"ts": 0.0, "busy": False, "app": ""}
 VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
@@ -4879,6 +5007,14 @@ def _is_whisper_prompt_hallucination(txt: str, *, snr_db: float = 20.0) -> bool:
     return False
 
 
+_REAL_WAKE_SINGLE_WORDS = frozenset({
+    "hello", "hi", "hey", "yo", "morning", "evening", "afternoon",
+    "help", "status", "stop", "pause", "listen", "thanks", "thank",
+    "repeat", "read", "skip", "yes", "no", "wait", "cancel",
+})
+_REAL_WAKE_NAME_RE = re.compile(r"\b(?:aither|aether|ether|ayther|eather|aithor|aithur|fairy)\b", re.I)
+
+
 def _judge_addressed_to_aither(
     txt: str,
     *,
@@ -4909,8 +5045,25 @@ def _judge_addressed_to_aither(
         if not bool(vs_cfg.get("smart_gate_enabled", True)):
             return ("respond", "smart_gate_disabled")
     else:
-        # Even with wake word, skip LLM gate unless it's pure nonsense
-        return ("respond", "explicit_wake")
+        # Never blindly skip sanity checks on is_wake=True:
+        # low clarity (snr_db < 5.0) or <2 non-wake words that look like garbled noise
+        # (not a real greeting like "Hey Aither") must pass through the fast LLM gate.
+        remainder = _WAKE_START_RE.sub("", s, count=1).strip()
+        rem_toks = re.findall(r"[a-z0-9']+", remainder.lower())
+        has_real_name = bool(_REAL_WAKE_NAME_RE.search(s))
+        is_real_greeting = (
+            has_real_name
+            and (
+                len(rem_toks) == 0
+                or (len(rem_toks) == 1 and rem_toks[0] in _REAL_WAKE_SINGLE_WORDS)
+            )
+        )
+        needs_llm_gate = (snr_db < 5.0) or (len(rem_toks) < 2 and not is_real_greeting)
+        if not needs_llm_gate:
+            return ("respond", "explicit_wake")
+        vs_cfg = load_voice_sense_config()
+        if not bool(vs_cfg.get("smart_gate_enabled", True)):
+            return ("respond", "smart_gate_disabled")
 
     # Fast sub-second local LLM judgment call weighing context, clarity/SNR, distance, and content
     hist_lines = []
@@ -4921,19 +5074,32 @@ def _judge_addressed_to_aither(
             hist_lines.append(f"Aither: {str(turn['assistant'])[:140]}")
     hist_block = "\n".join(hist_lines) if hist_lines else "(no recent conversation)"
     card_hint = f"Active card: {str(active_card.get('title') or '')[:90]}" if isinstance(active_card, dict) else "No active card."
-    sys_msg = (
-        "You are a fast voice-turn gate for Aither (a desktop AI assistant). "
-        "Decide if the newly heard utterance (with NO wake word) is genuinely directed at Aither as a continuation of the conversation, "
-        "OR if it is side-talk, talking to someone else, rapping/singing/ad-libs, TV/room chatter, or garbled nonsense out of nowhere.\n"
-        "Respond ONLY with JSON: {\"action\":\"respond\"|\"ignore\"|\"end_convo\",\"reason\":\"short 3-5 word reason\"}\n"
-        "Rules:\n"
-        "- Choose 'ignore' for nonsense/garbled ASR, ad-libs ('aha, Yes Son'), lyrics/rapping, talking to another person, clipped fragments ('and the barge in'), or low-clarity background speech unrelated to the previous turn.\n"
-        "- Choose 'end_convo' if the user says to ignore them, pause, stop listening, or that they weren't talking to Aither.\n"
-        "- Choose 'respond' ONLY if it is a clear, coherent question, instruction, or direct follow-up to Aither."
-    )
+    if is_wake:
+        sys_msg = (
+            "You are a fast voice-turn gate for Aither (a desktop AI assistant). "
+            "A wake-word-like prefix was heard, possibly with low clarity/SNR or garbled ASR tokens. "
+            "Decide if the utterance is genuinely directed at Aither (a real greeting, question, or command), "
+            "OR if it is garbled ASR noise, a false phonetic wake, TV/room chatter, or nonsense.\n"
+            "Respond ONLY with JSON: {\"action\":\"respond\"|\"ignore\"|\"end_convo\",\"reason\":\"short 3-5 word reason\"}\n"
+            "Rules:\n"
+            "- Choose 'ignore' for garbled ASR fragments, phonetic false wakes ('either', random syllables), or low-clarity background noise.\n"
+            "- Choose 'end_convo' if the user says to ignore them, pause, or stop listening.\n"
+            "- Choose 'respond' ONLY if it is a genuine greeting, question, or instruction directed at Aither."
+        )
+    else:
+        sys_msg = (
+            "You are a fast voice-turn gate for Aither (a desktop AI assistant). "
+            "Decide if the newly heard utterance (with NO wake word) is genuinely directed at Aither as a continuation of the conversation, "
+            "OR if it is side-talk, talking to someone else, rapping/singing/ad-libs, TV/room chatter, or garbled nonsense out of nowhere.\n"
+            "Respond ONLY with JSON: {\"action\":\"respond\"|\"ignore\"|\"end_convo\",\"reason\":\"short 3-5 word reason\"}\n"
+            "Rules:\n"
+            "- Choose 'ignore' for nonsense/garbled ASR, ad-libs ('aha, Yes Son'), lyrics/rapping, talking to another person, clipped fragments ('and the barge in'), or low-clarity background speech unrelated to the previous turn.\n"
+            "- Choose 'end_convo' if the user says to ignore them, pause, stop listening, or that they weren't talking to Aither.\n"
+            "- Choose 'respond' ONLY if it is a clear, coherent question, instruction, or direct follow-up to Aither."
+        )
     user_msg = (
         f"Recent context:\n{hist_block}\n{card_hint}\n"
-        f"Acoustic telemetry: snr={snr_db:.1f}dB, rms={rms_db:.1f}dBFS, est_distance={est_d:.2f}m, wake_word=False\n"
+        f"Acoustic telemetry: snr={snr_db:.1f}dB, rms={rms_db:.1f}dBFS, est_distance={est_d:.2f}m, wake_word={is_wake}\n"
         f"Heard utterance: {s!r}"
     )
     payload = json.dumps({
@@ -4980,12 +5146,50 @@ def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(b"".join(pcm_frames))
-        cmd = ["curl", "-sS", "-m", "15", "-X", "POST", STT_URL, "-F", f"file=@{tmp}", "-F", "model=whisper-1"]
+        cmd = [
+            "curl", "-sS", "-m", "15", "-X", "POST", STT_URL,
+            "-F", f"file=@{tmp}",
+            "-F", "model=whisper-1",
+            "-F", "response_format=verbose_json",
+        ]
         # Only pass a minimal spelling hint on clear speech so Whisper never hallucinates its own prompt on quiet noise
         if snr_db >= 6.0:
             cmd.extend(["-F", "prompt=AitherOS"])
         out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=16)
-        txt = str(json.loads(out or "{}").get("text") or "").strip()
+        data = json.loads(out or "{}")
+        if not isinstance(data, dict):
+            return ""
+        txt = str(data.get("text") or "").strip()
+        segments = data.get("segments")
+        if isinstance(segments, list):
+            seg_dicts = [seg for seg in segments if isinstance(seg, dict)]
+            if seg_dicts:
+                no_speech_probs = [
+                    float(seg["no_speech_prob"])
+                    for seg in seg_dicts
+                    if seg.get("no_speech_prob") is not None
+                ]
+                logprobs = [
+                    float(seg["avg_logprob"])
+                    for seg in seg_dicts
+                    if seg.get("avg_logprob") is not None
+                ]
+                all_no_speech = (
+                    bool(no_speech_probs)
+                    and len(no_speech_probs) == len(seg_dicts)
+                    and all(p >= 0.78 for p in no_speech_probs)
+                )
+                mean_logprob = (sum(logprobs) / len(logprobs)) if logprobs else 0.0
+                low_logprob = bool(logprobs) and mean_logprob <= -1.35 and float(snr_db) < 12.0
+                if all_no_speech or low_logprob:
+                    reason = "no_speech_prob" if all_no_speech else "avg_logprob"
+                    max_nsp = max(no_speech_probs) if no_speech_probs else 0.0
+                    print(
+                        f"[awnix-fairy-voice] dropped low-confidence whisper transcript "
+                        f"({reason}, no_speech={max_nsp:.2f}, avg_logprob={mean_logprob:.2f}, snr={snr_db:.1f}dB): {txt!r}",
+                        flush=True,
+                    )
+                    return ""
         if _is_whisper_prompt_hallucination(txt, snr_db=snr_db):
             print(f"[awnix-fairy-voice] dropped whisper hallucination: {txt!r} (snr={snr_db}dB)", flush=True)
             return ""
@@ -6041,6 +6245,18 @@ def main(argv: List[str]) -> int:
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
 
+    if "--test-voice" in argv:
+        idx = argv.index("--test-voice")
+        dur = 3.0
+        if idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
+            try:
+                dur = float(argv[idx + 1])
+            except ValueError:
+                dur = 3.0
+        res = _test_voice_profile(duration_s=dur)
+        print(json.dumps(res))
+        return 0 if (res.get("ok") and res.get("passed")) else 1
+
     if "--reset-voice-profile" in argv:
         VOICE_PROFILE_FILE.unlink(missing_ok=True)
         _osd("Voice Profile Reset", "Cleared saved voice profile — open mic mode active.")
@@ -6435,8 +6651,6 @@ def main(argv: List[str]) -> int:
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
             print(f"[awnix-fairy-voice] ignored tiny garbled follow-up: {txt!r}", flush=True)
             continue
-        if is_wake or is_direct_cmd:
-            _play_wake_chime_and_hud()
         if (in_window or is_wake) and _CONVO_END_RE.search(txt):
             convo_until = 0.0
             consec_ignores = 0
@@ -6451,28 +6665,32 @@ def main(argv: List[str]) -> int:
                     pass
             continue
 
-        # Fast context + tone + clarity/volume judgment gate before waking full agent on un-waked follow-ups
-        if not is_wake and not is_direct_cmd:
+        # Fast context + tone + clarity/volume judgment gate before waking full agent
+        if not is_direct_cmd:
             _cur_card_gate = next((c for c in cards if str(c.get("id") or "") == active_card_id), None) or (cards[0] if cards else None)
             gate_act, gate_reason = _judge_addressed_to_aither(
                 txt,
-                is_wake=False,
+                is_wake=is_wake,
                 acoustic=_LAST_ACOUSTIC,
                 history=convo_history.get("_desktop", []),
                 active_card=_cur_card_gate,
             )
             if gate_act == "ignore":
-                consec_ignores += 1
-                print(f"[awnix-fairy-voice] smart-gate=ignore ({gate_reason}) for {txt!r}", flush=True)
-                if consec_ignores >= 2:
+                if not is_wake:
+                    consec_ignores += 1
+                print(f"[awnix-fairy-voice] smart-gate=ignore ({gate_reason}, wake={is_wake}) for {txt!r}", flush=True)
+                if not is_wake and consec_ignores >= 2:
                     convo_until = 0.0
                     consec_ignores = 0
                 continue
             if gate_act == "end_convo":
                 convo_until = 0.0
                 consec_ignores = 0
-                print(f"[awnix-fairy-voice] smart-gate=end_convo ({gate_reason}) for {txt!r}", flush=True)
+                print(f"[awnix-fairy-voice] smart-gate=end_convo ({gate_reason}, wake={is_wake}) for {txt!r}", flush=True)
                 continue
+
+        if is_wake or is_direct_cmd:
+            _play_wake_chime_and_hud()
 
         # Fast-path hands-free desktop voice action router (dictation, focus/nav, direct prompting)
         desktop_intent = parse_voice_desktop_intent(txt)

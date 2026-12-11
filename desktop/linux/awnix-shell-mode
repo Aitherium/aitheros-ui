@@ -41,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -4705,6 +4706,7 @@ VOICE_SENSE_CONFIG_PATH = Path.home() / ".config/awnix/voice-sense.json"
 VOICE_PROFILE_PATH = Path.home() / ".config/awnix/voice-profile.json"
 FAIRY_VOICE_CONFIG_PATH = Path.home() / ".config/awnix/fairy-alerts.json"
 CONTEXTD_VISION_URL = "http://127.0.0.1:9447/vision/config"
+CONTEXTD_VISION_LOOK_URL = "http://127.0.0.1:9447/vision/look"
 
 
 def _read_vision_config() -> Dict[str, Any]:
@@ -4816,6 +4818,96 @@ def vision_pill_payload() -> Dict[str, str]:
         "class": "full",
         "tooltip": "Vision: Full Awareness (Webcam ON + Screen ON) — Left: Vision Levels | Right: Turn OFF | Middle: Region Snip",
     }
+
+
+def _notify_osd(title: str, body: str, *, timeout_ms: int = 6000) -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "AitherOS", "-t", str(int(timeout_ms)), title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _vision_look(
+    prompt: str = "Briefly describe what you see right now.",
+    *,
+    source: str = "both",
+    cfg_path: Optional[Path] = None,
+    look_url: str = CONTEXTD_VISION_LOOK_URL,
+    notify: bool = True,
+) -> Dict[str, Any]:
+    if cfg_path is not None:
+        cfg: Dict[str, Any] = {
+            "enabled": True,
+            "camera_watch_enabled": True,
+            "camera_on_demand_enabled": True,
+            "screen_watch_enabled": True,
+            "screen_on_demand_enabled": True,
+        }
+        try:
+            if cfg_path.is_file():
+                raw = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    cfg.update(raw)
+        except Exception:
+            pass
+    else:
+        cfg = _read_vision_config()
+
+    kill_off = str(os.environ.get("AWVISION_SIGHT", "")).strip().lower() in ("0", "off", "false", "no")
+    allow_cam = bool(cfg.get("camera_on_demand_enabled", True))
+    allow_scr = bool(cfg.get("screen_on_demand_enabled", True) or cfg.get("screen_watch_enabled", True))
+    if kill_off or not cfg.get("enabled", True) or _vision_level_of(cfg) == "off" or (not allow_cam and not allow_scr):
+        res: Dict[str, Any] = {
+            "ok": False,
+            "error": "vision_disabled",
+            "answer": "Vision is currently turned off. Open the Eye menu in the top bar to enable Screen or Camera vision.",
+        }
+        if notify:
+            _notify_osd("Vision is Off", res["answer"], timeout_ms=5000)
+        return res
+
+    payload = json.dumps({"source": source, "prompt": prompt}).encode("utf-8")
+    req = urllib.request.Request(
+        look_url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(d, dict):
+            d = {"ok": False, "error": "invalid_response", "answer": "Vision service returned an invalid response."}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            parsed_err = json.loads(raw_err)
+            if isinstance(parsed_err, dict):
+                detail = str(parsed_err.get("answer") or parsed_err.get("error") or raw_err[:200])
+            else:
+                detail = raw_err[:200]
+        except Exception:
+            detail = str(exc)
+        d = {"ok": False, "error": f"http_{exc.code}", "answer": detail or f"Vision request failed (HTTP {exc.code})."}
+    except Exception as exc:
+        d = {"ok": False, "error": str(exc), "answer": "Aither vision daemon (127.0.0.1:9447) is not responding."}
+
+    ans = str(d.get("answer") or "").strip()
+    if d.get("ok") and ans:
+        src_lbl = str(d.get("source") or source).capitalize()
+        if notify:
+            _notify_osd(f"Aither Vision ({src_lbl})", ans[:400], timeout_ms=9000)
+    else:
+        msg = ans or str(d.get("error") or "Vision look failed.")
+        if notify:
+            _notify_osd("Aither Vision", msg[:400], timeout_ms=6000)
+    return d
 
 
 def _vision_toggle_off() -> int:
@@ -5356,6 +5448,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             rec_btn.add_css_class("user-action-btn")
             rec_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-fairy-voice')} --enroll-voice 6"), a.quit()))
             vprow.append(rec_btn)
+            test_btn = Gtk.Button(label="Test Voice (3s)")
+            test_btn.add_css_class("user-action-btn")
+            test_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-fairy-voice')} --test-voice 3"), a.quit()))
+            vprow.append(test_btn)
             if vp_info["enrolled"]:
                 rst_btn = Gtk.Button(label="Reset")
                 rst_btn.add_css_class("user-action-btn")
@@ -5522,7 +5618,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             for clbl, ccmd in (
                 ("Region Snip", f"{_lbin('awnix-screenshot')} region"),
                 ("Full Screen", f"{_lbin('awnix-screenshot')} full"),
-                ("Look Now", "awnix-vision full"),
+                ("Look Now", f"{_lbin('awnix-shell-mode')} vision-look"),
             ):
                 cb = Gtk.Button(label=clbl)
                 cb.add_css_class("user-action-btn")
@@ -6005,6 +6101,11 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd == "vision-toggle-off":
         return _vision_toggle_off()
+    if cmd == "vision-look":
+        prompt = " ".join(argv[2:]).strip() or "Briefly describe what you see right now."
+        res = _vision_look(prompt=prompt)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
