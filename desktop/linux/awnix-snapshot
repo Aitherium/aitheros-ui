@@ -432,16 +432,26 @@ def _prune_old_snapshots(
     )
     removed = 0
     kept_unpinned = 0
+    kept_nonempty = False
     for p in snaps:
         pinned = False
+        has_windows = False
         snap_id = p.stem
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             pinned = bool(data.get("pinned", False))
+            has_windows = len(data.get("windows") or []) > 0
             snap_id = str(data.get("id") or p.stem)
         except Exception:
             pass
         if pinned:
+            if has_windows:
+                kept_nonempty = True
+            continue
+        if has_windows and not kept_nonempty:
+            # Never prune the newest non-empty snapshot even if empty snapshots accumulated above it
+            kept_nonempty = True
+            kept_unpinned += 1
             continue
         kept_unpinned += 1
         if kept_unpinned > max_keep:
@@ -454,6 +464,20 @@ def _prune_old_snapshots(
     return removed
 
 
+def _read_existing_latest_nonempty(state_dir: Path) -> Optional[Dict[str, Any]]:
+    """Return existing latest.json dict only if it contains >= 1 captured user window."""
+    latest_path = state_dir / "latest.json"
+    if not latest_path.is_file():
+        return None
+    try:
+        prev = json.loads(latest_path.read_text(encoding="utf-8"))
+        if isinstance(prev, dict) and len(prev.get("windows") or []) > 0:
+            return prev
+    except Exception:
+        pass
+    return None
+
+
 def save_snapshot(
     reason: str = "manual",
     name: str = "",
@@ -461,6 +485,7 @@ def save_snapshot(
     state_dir: Optional[Path] = None,
     clients_override: Optional[List[Dict[str, Any]]] = None,
     active_ws_override: Optional[Dict[str, Any]] = None,
+    allow_empty_latest: bool = False,
 ) -> Dict[str, Any]:
     """Atomically capture full desktop topology, terminal CWDs, browser tabs, IDE workspaces & AitherOS context."""
     sdir = state_dir or STATE_DIR
@@ -571,6 +596,32 @@ def save_snapshot(
         ],
     }
 
+    prev_nonempty = _read_existing_latest_nonempty(sdir)
+    if len(windows) == 0 and not allow_empty_latest and prev_nonempty is not None:
+        # Guard against shutdown/boot race where Hyprland exits before SIGTERM hits awnix-snapshot
+        # (hyprctl returns []), which would otherwise clobber latest.json with windows=[].
+        if flush:
+            try:
+                os.sync()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "id": str(prev_nonempty.get("id") or snap_id),
+            "path": str(sdir / "latest.json"),
+            "reason": safe_reason,
+            "windows": 0,
+            "workspaces": 0,
+            "cdp_tabs": len(cdp_tabs),
+            "chromium_session_files": chromium_sess.get("copied", 0),
+            "tmux_sessions": len(tmux_sessions),
+            "flushed": flush,
+            "pruned": 0,
+            "preserved_previous_latest": True,
+            "skipped_empty": True,
+            "created_at": str(prev_nonempty.get("created_at") or snapshot["created_at"]),
+        }
+
     target = sdir / f"{snap_id}.json"
     tmp = sdir / f".{snap_id}.json.tmp"
     payload_str = json.dumps(snapshot, indent=2) + "\n"
@@ -602,6 +653,8 @@ def save_snapshot(
         "tmux_sessions": len(tmux_sessions),
         "flushed": flush,
         "pruned": pruned,
+        "preserved_previous_latest": False,
+        "skipped_empty": False,
         "created_at": snapshot["created_at"],
     }
 
@@ -639,12 +692,27 @@ def load_snapshot(snapshot_ref: str = "latest", state_dir: Optional[Path] = None
     sdir = state_dir or STATE_DIR
     ref = (snapshot_ref or "latest").strip()
     p = (sdir / "latest.json") if ref == "latest" else (sdir / f"{ref}.json")
-    if not p.is_file():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    loaded: Optional[Dict[str, Any]] = None
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            loaded = None
+    if ref == "latest":
+        if isinstance(loaded, dict) and len(loaded.get("windows") or []) > 0:
+            return loaded
+        # Fall back to the newest historical snapshot that actually captured user windows
+        for item in list_snapshots(state_dir=sdir):
+            if int(item.get("windows") or 0) > 0:
+                cand_path = Path(str(item.get("path") or ""))
+                if cand_path.is_file():
+                    try:
+                        cand = json.loads(cand_path.read_text(encoding="utf-8"))
+                        if isinstance(cand, dict) and len(cand.get("windows") or []) > 0:
+                            return cand
+                    except Exception:
+                        continue
+    return loaded
 
 
 def build_restore_plan(
@@ -886,7 +954,8 @@ def _run_daemon() -> int:
                 res = save_snapshot(reason=reason, flush=flush)
                 last_save_ts[0] = time.monotonic()
                 print(
-                    f"[awnix-snapshot] saved id={res['id']} windows={res['windows']} flush={flush}",
+                    f"[awnix-snapshot] saved id={res['id']} windows={res['windows']} flush={flush}"
+                    f" preserved_previous_latest={res.get('preserved_previous_latest', False)}",
                     flush=True,
                 )
             except Exception as exc:

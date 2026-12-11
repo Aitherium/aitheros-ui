@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' https: http: data: blob:;" />
+<title>AitherOS App</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #07080B; color: #E2E8F0;
+    font: 12px/1 "Inter", "Segoe UI Variable Text", system-ui, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  .bar {
+    height: 32px; flex: none; display: flex; align-items: center; gap: 6px;
+    padding: 0 8px 0 12px;
+    background: #080A10; border-bottom: 1px solid #182032;
+    -webkit-app-region: drag; user-select: none;
+  }
+  .brand-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex: none;
+    background: var(--accent-primary, #00E5FF);
+    box-shadow: 0 0 8px var(--accent-primary, #00E5FF);
+  }
+  .title {
+    flex: 1; min-width: 0; font-weight: 650; font-size: 12px; color: #E8F0F8;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .url-chip {
+    max-width: 240px; font: 10px/1 "JetBrains Mono", Consolas, monospace;
+    color: #64748B; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    padding: 3px 7px; border-radius: 5px; background: #0C101A; border: 1px solid #161F30;
+  }
+  .acts { display: flex; align-items: center; gap: 4px; -webkit-app-region: no-drag; flex: none; }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    height: 22px; min-width: 24px; padding: 0 6px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: #94A3B8; font-size: 11px; border: 1px solid transparent;
+    transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
+  }
+  button:hover { background: #141B2B; color: #F8FAFC; border-color: #243048; }
+  button.close:hover { background: rgba(239, 68, 68, 0.18); color: #FCA5A5; border-color: rgba(239, 68, 68, 0.35); }
+  .frame-slot { flex: 1; min-height: 0; position: relative; background: #07080B; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="brand-dot"></span>
+  <span class="title" id="appTitle">AitherOS</span>
+  <span class="url-chip" id="appHost"></span>
+  <div class="acts">
+    <button id="btnBack" title="Back">←</button>
+    <button id="btnReload" title="Reload">↻</button>
+    <button id="btnPopout" title="Open in External Browser">↗</button>
+    <button id="btnMin" title="Minimize">—</button>
+    <button id="btnMax" title="Maximize / Restore">□</button>
+    <button id="btnClose" class="close" title="Close">✕</button>
+  </div>
+</div>
+<div class="frame-slot"></div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const qs = new URLSearchParams(location.search);
+  const key = qs.get("key") || "";
+  const title = qs.get("title") || "AitherOS";
+  const url = qs.get("url") || "";
+  document.title = title;
+  document.getElementById("appTitle").textContent = title;
+  try {
+    const u = new URL(url);
+    document.getElementById("appHost").textContent = u.host + (u.pathname !== "/" ? u.pathname : "");
+  } catch {
+    document.getElementById("appHost").textContent = url;
+  }
+  const ctl = (action) => api.appWindowControl?.(key, action);
+  document.getElementById("btnBack").addEventListener("click", () => ctl("back"));
+  document.getElementById("btnReload").addEventListener("click", () => ctl("reload"));
+  document.getElementById("btnPopout").addEventListener("click", () => ctl("popout"));
+  document.getElementById("btnMin").addEventListener("click", () => ctl("minimize"));
+  document.getElementById("btnMax").addEventListener("click", () => ctl("maximize"));
+  document.getElementById("btnClose").addEventListener("click", () => ctl("close"));
+})();
+</script>
+</body>
+</html>

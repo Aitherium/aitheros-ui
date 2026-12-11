@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Touch Keyboard</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: #E8F0F8; user-select: none;
+    font: 13px/1.1 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .board {
+    width: 100%; height: 100%; padding: 8px 10px;
+    background: rgba(9, 11, 16, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.36);
+    border-radius: 14px;
+    display: flex; flex-direction: column; gap: 5px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  }
+  .row { display: flex; gap: 5px; flex: 1; }
+  button.k {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    flex: 1; display: inline-flex; align-items: center; justify-content: center;
+    background: #111521; border: 1px solid #1E2538; border-radius: 8px;
+    color: #E8F0F8; font-weight: 600; font-size: 13px;
+    transition: background 60ms ease, border-color 60ms ease;
+  }
+  button.k:hover { background: #1A2133; border-color: rgba(0, 229, 255, 0.55); color: #FFF; }
+  button.k:active { background: rgba(0, 229, 255, 0.24); }
+  button.k.wide { flex: 1.6; }
+  button.k.space { flex: 4.5; }
+  button.k.accent { background: rgba(0, 229, 255, 0.14); border-color: rgba(0, 229, 255, 0.48); color: #00E5FF; }
+  button.k.mic { background: rgba(251, 113, 133, 0.16); border-color: rgba(251, 113, 133, 0.55); color: #FDA4AF; }
+  button.k.on { background: rgba(0, 229, 255, 0.28); border-color: #00E5FF; color: #FFF; }
+  button.k.close { flex: 0.7; background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.45); color: #FCA5A5; }
+</style>
+</head>
+<body>
+<div class="board" id="board"></div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  let shifted = false;
+  let sym = false;
+
+  const ROWS_ALPHA = [
+    ["1","2","3","4","5","6","7","8","9","0","-","="],
+    ["q","w","e","r","t","y","u","i","o","p","[","]"],
+    ["a","s","d","f","g","h","j","k","l",";","'"],
+    ["SHIFT","z","x","c","v","b","n","m",",",".","/","BACK"],
+  ];
+  const ROWS_SYM = [
+    ["!","@","#","$","%","^","&","*","(",")","_","+"],
+    ["~","`","{","}","|","\\","<",">","?",":","\"","/"],
+    ["←","↑","↓","→","Home","End","PgUp","PgDn","Tab","Esc"],
+    ["ABC","^A","^C","^V","^Z","^X","BACK"],
+  ];
+
+  function render() {
+    const board = document.getElementById("board");
+    board.innerHTML = "";
+    const rows = sym ? ROWS_SYM : ROWS_ALPHA;
+    for (const r of rows) {
+      const div = document.createElement("div");
+      div.className = "row";
+      for (const key of r) {
+        const b = document.createElement("button");
+        b.className = "k";
+        if (key === "SHIFT") {
+          b.textContent = "⇧ Shift";
+          b.className += " wide" + (shifted ? " on" : "");
+          b.addEventListener("click", () => { shifted = !shifted; render(); });
+        } else if (key === "BACK") {
+          b.textContent = "⌫";
+          b.className += " wide";
+          b.addEventListener("click", () => api.run?.("input.key.backspace"));
+        } else if (key === "ABC") {
+          b.textContent = "ABC";
+          b.className += " wide accent";
+          b.addEventListener("click", () => { sym = false; render(); });
+        } else if (["←","↑","↓","→","Home","End","PgUp","PgDn","Tab","Esc","^A","^C","^V","^Z","^X"].includes(key)) {
+          b.textContent = key;
+          const map = {
+            "←": "left", "↑": "up", "↓": "down", "→": "right",
+            Home: "home", End: "end", PgUp: "pgup", PgDn: "pgdn",
+            Tab: "tab", Esc: "escape",
+            "^A": "select_all", "^C": "copy", "^V": "paste", "^Z": "undo", "^X": "cut",
+          };
+          b.addEventListener("click", () => api.run?.(`input.key.${map[key]}`));
+        } else {
+          const ch = shifted && !sym && /^[a-z]$/.test(key) ? key.toUpperCase() : key;
+          b.textContent = ch;
+          b.addEventListener("click", () => {
+            api.run?.("input.type", ch);
+            if (shifted) { shifted = false; render(); }
+          });
+        }
+        div.appendChild(b);
+      }
+      board.appendChild(div);
+    }
+
+    const bottom = document.createElement("div");
+    bottom.className = "row";
+    const extras = [
+      { lbl: sym ? "ABC" : "?123", cls: "wide", fn: () => { sym = !sym; render(); } },
+      { lbl: "🎙 Dictate", cls: "wide mic", fn: () => api.run?.("input.dictate") },
+      { lbl: "Space", cls: "space", fn: () => api.run?.("input.key.space") },
+      { lbl: "⏎ Enter", cls: "wide accent", fn: () => api.run?.("input.key.enter") },
+      { lbl: "×", cls: "close", fn: () => api.run?.("input.qwerty") },
+    ];
+    for (const ex of extras) {
+      const b = document.createElement("button");
+      b.className = `k ${ex.cls}`;
+      b.textContent = ex.lbl;
+      b.addEventListener("click", ex.fn);
+      bottom.appendChild(b);
+    }
+    board.appendChild(bottom);
+  }
+  render();
+})();
+</script>
+</body>
+</html>

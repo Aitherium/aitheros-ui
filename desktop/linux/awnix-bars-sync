@@ -81,11 +81,17 @@ def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
         return False, "dual"
 
 
+def effective_bar_mode(is_zen: bool, top_bar_mode: str) -> str:
+    """Zen Mode stops Row 2 taskbar, so always use unified single bar with inline window tabs in Zen."""
+    return "single" if (top_bar_mode == "single" or is_zen) else "dual"
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     if "--no-sleep" not in (argv or sys.argv[1:]):
         time.sleep(1.0)
     is_zen, top_bar_mode = read_desktop_modes()
-    sync_waybar_files(top_bar_mode)
+    eff_mode = effective_bar_mode(is_zen, top_bar_mode)
+    sync_waybar_files(eff_mode)
 
     if shutil.which("systemctl"):
         subprocess.run(

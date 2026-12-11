@@ -2,15 +2,16 @@
 """awnix-install — Zero-Friction Unified User-Space App, Runtime & Service Installer.
 
 Routes cleanly to non-root user-space lanes that survive `bootc` OS upgrades:
-  1. GUI Apps       -> flatpak install --user -y flathub <app_id>
-  2. Dev & CLIs     -> GitHub release binary -> ~/.local/bin/, mise, uv tool install, brew
-  3. AI Capabilities-> adk pack install <name>
-  4. Web Services   -> awnix-appify install <url>
-  5. Services       -> Podman Quadlets (~/.config/containers/systemd/<name>.container)
+  1. Official 3rd-Party -> SHA-512-verified upstream vendor RPM -> ~/.local/opt/ + ~/.local/bin/
+  2. GUI Apps       -> flatpak install --user -y flathub <app_id>
+  3. Dev & CLIs     -> GitHub release binary -> ~/.local/bin/, mise, uv tool install, brew
+  4. AI Capabilities-> adk pack install <name>
+  5. Web Services   -> awnix-appify install <url>
+  6. Services       -> Podman Quadlets (~/.config/containers/systemd/<name>.container)
 
 Usage:
   awnix-install [--gui]
-  awnix-install <name> [--lane auto|flatpak|mise|uv|brew|pack|webapp|quadlet] [--dry-run] [--json]
+  awnix-install <name> [--lane auto|official|flatpak|mise|uv|brew|pack|webapp|quadlet] [--dry-run] [--json]
   awnix-install search <query> [--json]
   awnix-install list [--json]
   awnix-install remove <name> [--lane ...] [--dry-run] [--json]
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -39,7 +41,37 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
 
-VALID_LANES = ("auto", "flatpak", "mise", "uv", "brew", "pack", "webapp", "quadlet", "ghbin")
+VALID_LANES = ("auto", "official", "flatpak", "mise", "uv", "brew", "pack", "webapp", "quadlet", "ghbin")
+
+OFFICIAL_APP_ALIASES: Dict[str, str] = {
+    "protonmail": "proton-mail",
+    "proton": "proton-mail",
+}
+
+OFFICIAL_APP_SPECS: Dict[str, Dict[str, Any]] = {
+    "proton-mail": {
+        "title": "Proton Mail",
+        "subtitle": "Official encrypted Mail & Calendar desktop app (SHA-512 verified RPM)",
+        "manifest_url": "https://proton.me/download/mail/linux/version.json",
+        "category": "Stable",
+        "identifier_match": ".rpm",
+        "arches": ("x86_64",),
+        "app_dir": "proton-mail",
+        "bin": "proton-mail",
+        "rpm_subdir": "usr/lib/proton-mail",
+        "rpm_exec_rel": "Proton Mail Beta",
+        "rpm_icon_rel": "usr/share/pixmaps/proton-mail.png",
+        "desktop_id": "proton-mail",
+        "categories": "Network;Email;",
+        "mime_types": "x-scheme-handler/mailto;",
+        "keywords": "proton;mail;email;calendar;encrypted;sovereign;official;",
+        "wayland_flags": (
+            "--ozone-platform-hint=auto",
+            "--enable-features=UseOzonePlatform",
+            "--disable-features=WaylandLinuxDrmSyncobj",
+        ),
+    },
+}
 
 GITHUB_RELEASE_SPECS: Dict[str, Dict[str, Any]] = {
     "btop": {
@@ -192,6 +224,8 @@ WantedBy=default.target
 }
 
 CATALOG: List[Dict[str, str]] = [
+    # Official Verified 3rd-Party Apps (SHA-512 verified vendor packages -> ~/.local/opt/)
+    {"id": "proton-mail", "title": "Proton Mail", "subtitle": "Official encrypted Mail & Calendar desktop app (1st official 3rd-party app)", "lane": "official", "target": "proton-mail", "category": "Official 3rd-Party", "keywords": "proton mail email calendar encrypted sovereign official 3rd party"},
     # Dev Runtimes & CLIs
     {"id": "btop", "title": "btop++", "subtitle": "Interactive GPU/CPU/RAM resource monitor", "lane": "ghbin", "target": "btop", "category": "Dev & CLI", "keywords": "monitor cpu ram top htop"},
     {"id": "lazygit", "title": "lazygit", "subtitle": "Fast terminal UI for git commits, branches & diffs", "lane": "ghbin", "target": "lazygit", "category": "Dev & CLI", "keywords": "git tui diff"},
@@ -267,7 +301,7 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
     if req_lane not in VALID_LANES:
         raise ValueError(f"Unsupported lane: {lane}")
 
-    key = raw.lower()
+    key = OFFICIAL_APP_ALIASES.get(raw.lower(), raw.lower())
     entry = CATALOG_BY_ID.get(key)
 
     if req_lane == "auto":
@@ -280,6 +314,8 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
                 "target": entry["target"],
                 "title": entry["title"],
             }
+        if key in OFFICIAL_APP_SPECS:
+            return {"name": key, "lane": "official", "target": key, "title": str(OFFICIAL_APP_SPECS[key]["title"])}
         if key in GITHUB_RELEASE_SPECS:
             return {"name": key, "lane": "ghbin", "target": key, "title": key}
         if key in QUADLET_TEMPLATES:
@@ -292,7 +328,9 @@ def resolve_install_plan(name: str, lane: str = "auto") -> Dict[str, Any]:
             return {"name": key, "lane": "mise", "target": "ripgrep" if key == "rg" else key, "title": raw}
         return {"name": raw, "lane": "uv", "target": raw, "title": raw}
 
-    target = entry["target"] if entry is not None and entry["lane"] == req_lane else raw
+    target = entry["target"] if entry is not None and entry["lane"] == req_lane else (key if req_lane == "official" else raw)
+    if req_lane == "official" and key not in OFFICIAL_APP_SPECS:
+        raise ValueError(f"No official verified 3rd-party app spec for {raw!r}")
     if req_lane == "ghbin" and key not in GITHUB_RELEASE_SPECS:
         raise ValueError(f"No deterministic GitHub binary spec for {raw!r}")
     if req_lane == "quadlet" and key not in QUADLET_TEMPLATES:
@@ -459,6 +497,232 @@ def _run_cmd(argv: Sequence[str], *, dry_run: bool = False, env: Optional[Dict[s
     return proc.returncode, out.strip()
 
 
+def _resolve_official_manifest(manifest: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, str]:
+    wanted_cat = str(spec.get("category") or "Stable").lower()
+    wanted_id = str(spec.get("identifier_match") or ".rpm").lower()
+    releases = manifest.get("Releases") or []
+    for rel in releases:
+        if str(rel.get("CategoryName") or "").lower() != wanted_cat:
+            continue
+        for fentry in rel.get("File") or []:
+            ident = str(fentry.get("Identifier") or "").lower()
+            url = str(fentry.get("Url") or "").strip()
+            sha512 = str(fentry.get("Sha512CheckSum") or "").strip().lower()
+            if (wanted_id in ident or url.lower().endswith(wanted_id)) and url:
+                return {
+                    "version": str(rel.get("Version") or "latest"),
+                    "release_date": str(rel.get("ReleaseDate") or ""),
+                    "url": url,
+                    "sha512": sha512,
+                }
+    raise RuntimeError(f"No matching {wanted_cat} {wanted_id} release in official manifest")
+
+
+def _extract_rpm_to_dir(rpm_path: Path, extract_root: Path) -> None:
+    if not shutil.which("rpm2cpio") or not shutil.which("cpio"):
+        raise RuntimeError("rpm2cpio and cpio are required to unpack official RPM in user-space")
+    extract_root.mkdir(parents=True, exist_ok=True)
+    p1 = subprocess.Popen(["rpm2cpio", str(rpm_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p2 = subprocess.Popen(
+        ["cpio", "-idmu", "--quiet"],
+        cwd=str(extract_root),
+        stdin=p1.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert p1.stdout is not None
+    p1.stdout.close()
+    _out2, err2 = p2.communicate()
+    _out1, err1 = p1.communicate()
+    if p1.returncode != 0 or p2.returncode != 0:
+        raise RuntimeError(
+            f"RPM unpack failed (rpm2cpio={p1.returncode}, cpio={p2.returncode}): "
+            f"{(err1 or b'').decode('utf-8', 'replace')} {(err2 or b'').decode('utf-8', 'replace')}".strip()
+        )
+
+
+def install_official_app(
+    app_id: str,
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    fetch_json: Optional[Callable[[str], Dict[str, Any]]] = None,
+    fetch_bytes: Optional[Callable[[str], bytes]] = None,
+    extract_fn: Optional[Callable[[Path, Path], None]] = None,
+) -> Dict[str, Any]:
+    """Install a SHA-512-verified official 3rd-party app into ~/.local/opt/ (survives bootc upgrades)."""
+    key = OFFICIAL_APP_ALIASES.get(app_id.lower(), app_id.lower())
+    spec = OFFICIAL_APP_SPECS.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown official 3rd-party app: {app_id}")
+    arch = _norm_arch()
+    allowed_arches = tuple(spec.get("arches") or ("x86_64",))
+    if arch not in allowed_arches:
+        raise RuntimeError(f"{spec['title']} official RPM supports {', '.join(allowed_arches)} (host is {arch})")
+
+    h = home or Path.home()
+    opt_dir = h / ".local" / "opt" / str(spec["app_dir"])
+    bin_path = local_bin_dir(h) / str(spec["bin"])
+    desktop_path = h / ".local" / "share" / "applications" / f"{spec['desktop_id']}.desktop"
+    icon_dir = h / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    icon_path = icon_dir / f"{spec['desktop_id']}.png"
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "lane": "official",
+            "tool": key,
+            "manifest_url": spec["manifest_url"],
+            "dest": str(opt_dir),
+            "bin": str(bin_path),
+            "desktop": str(desktop_path),
+            "message": f"[dry-run] Would fetch SHA-512-verified {spec['title']} RPM from {spec['manifest_url']} -> {opt_dir}",
+        }
+
+    def _default_json(u: str) -> Dict[str, Any]:
+        req = urllib.request.Request(u, headers={"Accept": "application/json", "User-Agent": "awnix-install/1.0"})
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _default_bytes(u: str) -> bytes:
+        req = urllib.request.Request(u, headers={"User-Agent": "awnix-install/1.0"})
+        with urllib.request.urlopen(req, timeout=180.0) as resp:
+            return resp.read()
+
+    manifest = (fetch_json or _default_json)(str(spec["manifest_url"]))
+    rel = _resolve_official_manifest(manifest, spec)
+    raw = (fetch_bytes or _default_bytes)(rel["url"])
+    actual_sha512 = hashlib.sha512(raw).hexdigest().lower()
+    expected_sha512 = rel.get("sha512", "").lower()
+    if not expected_sha512 or actual_sha512 != expected_sha512:
+        raise RuntimeError(
+            f"SHA-512 verification failed for {spec['title']} {rel['version']} "
+            f"(expected {expected_sha512[:16]}..., got {actual_sha512[:16]}...)"
+        )
+
+    with tempfile.TemporaryDirectory(prefix=f"awnix-official-{key}-") as td:
+        td_p = Path(td)
+        rpm_file = td_p / f"{key}.rpm"
+        rpm_file.write_bytes(raw)
+        extract_root = td_p / "extract"
+        (extract_fn or _extract_rpm_to_dir)(rpm_file, extract_root)
+
+        src_app = extract_root / str(spec["rpm_subdir"])
+        if not src_app.is_dir():
+            raise RuntimeError(f"Expected payload directory {spec['rpm_subdir']!r} missing in unpacked RPM")
+        exec_bin = src_app / str(spec["rpm_exec_rel"])
+        if not exec_bin.is_file():
+            raise RuntimeError(f"Expected binary {spec['rpm_exec_rel']!r} missing in unpacked RPM")
+
+        opt_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = opt_dir.parent / f".{opt_dir.name}.staging"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        shutil.copytree(src_app, stage_dir, symlinks=True)
+        # Drop any setuid bits from bundled chrome-sandbox in user-space installs
+        sandbox = stage_dir / "chrome-sandbox"
+        if sandbox.is_file():
+            os.chmod(sandbox, 0o755)
+        os.chmod(stage_dir / str(spec["rpm_exec_rel"]), 0o755)
+
+        if opt_dir.exists():
+            shutil.rmtree(opt_dir)
+        os.replace(stage_dir, opt_dir)
+
+        src_icon = extract_root / str(spec["rpm_icon_rel"])
+        if src_icon.is_file():
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_icon, icon_path)
+
+    flags = " ".join(shlex.quote(f) for f in (spec.get("wayland_flags") or ()))
+    exec_rel = str(spec["rpm_exec_rel"])
+    wrapper = (
+        "#!/bin/sh\n"
+        f"# Official 3rd-party launcher managed by awnix-install ({key})\n"
+        f'APP_DIR="${{HOME}}/.local/opt/{spec["app_dir"]}"\n'
+        f'APP_BIN="${{APP_DIR}}/{exec_rel}"\n'
+        'if [ -n "${WAYLAND_DISPLAY:-}" ]; then\n'
+        f'  exec "$APP_BIN" {flags} "$@"\n'
+        "fi\n"
+        'exec "$APP_BIN" "$@"\n'
+    )
+    bin_path.write_text(wrapper, encoding="utf-8")
+    os.chmod(bin_path, 0o755)
+
+    desktop_path.parent.mkdir(parents=True, exist_ok=True)
+    desktop_body = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={spec['title']}\n"
+        f"GenericName={spec['title']}\n"
+        f"Comment={spec['subtitle']}\n"
+        f"Exec={spec['bin']} %U\n"
+        f"Icon={spec['desktop_id']}\n"
+        "Terminal=false\n"
+        "StartupNotify=true\n"
+        f"Categories={spec['categories']}\n"
+        f"MimeType={spec['mime_types']}\n"
+        f"Keywords={spec['keywords']}\n"
+    )
+    desktop_path.write_text(desktop_body, encoding="utf-8")
+
+    receipt = {
+        "id": key,
+        "title": spec["title"],
+        "version": rel["version"],
+        "release_date": rel.get("release_date", ""),
+        "url": rel["url"],
+        "sha512": actual_sha512,
+        "lane": "official",
+        "bin": str(bin_path),
+        "desktop": str(desktop_path),
+    }
+    (opt_dir / ".awnix-official.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "lane": "official",
+        "tool": key,
+        "version": rel["version"],
+        "sha512": actual_sha512,
+        "dest": str(opt_dir),
+        "bin": str(bin_path),
+        "desktop": str(desktop_path),
+        "message": f"Installed official {spec['title']} {rel['version']} (SHA-512 verified) -> {opt_dir}",
+    }
+
+
+def remove_official_app(app_id: str, *, home: Optional[Path] = None, dry_run: bool = False) -> Dict[str, Any]:
+    key = OFFICIAL_APP_ALIASES.get(app_id.lower(), app_id.lower())
+    spec = OFFICIAL_APP_SPECS.get(key)
+    if spec is None:
+        return {"ok": False, "lane": "official", "target": app_id, "output": f"Unknown official app: {app_id}"}
+    h = home or Path.home()
+    opt_dir = h / ".local" / "opt" / str(spec["app_dir"])
+    bin_path = local_bin_dir(h) / str(spec["bin"])
+    desktop_path = h / ".local" / "share" / "applications" / f"{spec['desktop_id']}.desktop"
+    icon_path = h / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / f"{spec['desktop_id']}.png"
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "lane": "official",
+            "target": key,
+            "output": f"[dry-run] remove {opt_dir}, {bin_path}, {desktop_path}",
+        }
+    removed = False
+    if opt_dir.exists():
+        shutil.rmtree(opt_dir)
+        removed = True
+    for p in (bin_path, desktop_path, icon_path):
+        if p.exists():
+            p.unlink()
+            removed = True
+    if removed:
+        return {"ok": True, "lane": "official", "target": key, "output": f"Removed official {spec['title']}"}
+    return {"ok": False, "lane": "official", "target": key, "output": f"{spec['title']} is not installed"}
+
+
 def install_item(
     name: str,
     *,
@@ -470,6 +734,9 @@ def install_item(
     resolved_lane = plan["lane"]
     target = plan["target"]
     cmds: List[List[str]] = []
+
+    if resolved_lane == "official":
+        return install_official_app(target, home=home, dry_run=dry_run)
 
     if resolved_lane == "ghbin":
         return install_github_release_binary(target, home=home, dry_run=dry_run)
@@ -561,6 +828,14 @@ def _is_item_present(
         slug = _webapp_slug(item["target"]).lower()
         if slug in installed_ids:
             return True
+    if item["lane"] == "official":
+        spec = OFFICIAL_APP_SPECS.get(tgt) or OFFICIAL_APP_SPECS.get(iid)
+        if spec:
+            h = home or Path.home()
+            if (h / ".local" / "opt" / str(spec["app_dir"]) / ".awnix-official.json").is_file():
+                return True
+            if (local_bin_dir(h) / str(spec["bin"])).is_file() or shutil.which(str(spec["bin"])):
+                return True
     if item["lane"] in ("ghbin", "mise", "uv") and (
         shutil.which(iid) or (local_bin_dir(home) / iid).is_file()
     ):
@@ -579,6 +854,9 @@ def remove_item(
     resolved_lane = plan["lane"]
     target = plan["target"]
     cmds: List[List[str]] = []
+
+    if resolved_lane == "official":
+        return remove_official_app(target, home=home, dry_run=dry_run)
 
     if resolved_lane == "ghbin":
         spec = GITHUB_RELEASE_SPECS[target.lower()]
@@ -628,6 +906,18 @@ def list_installed(home: Optional[Path] = None) -> List[Dict[str, str]]:
     h = home or Path.home()
     found: List[Dict[str, str]] = []
     lb = h / ".local" / "bin"
+    for app_id, spec in OFFICIAL_APP_SPECS.items():
+        opt_meta = h / ".local" / "opt" / str(spec["app_dir"]) / ".awnix-official.json"
+        bpath = lb / str(spec["bin"])
+        if opt_meta.is_file():
+            ver = ""
+            try:
+                ver = str(json.loads(opt_meta.read_text(encoding="utf-8")).get("version") or "")
+            except Exception:
+                pass
+            found.append({"id": app_id, "lane": "official", "target": f"{opt_meta.parent} ({ver})" if ver else str(opt_meta.parent)})
+        elif bpath.is_file() or shutil.which(str(spec["bin"])):
+            found.append({"id": app_id, "lane": "official", "target": str(bpath if bpath.is_file() else shutil.which(str(spec["bin"])))})
     for tool_id, spec in GITHUB_RELEASE_SPECS.items():
         p = lb / spec["bin"]
         if p.is_file() or shutil.which(spec["bin"]):
@@ -748,7 +1038,7 @@ def _run_gui() -> int:
         lanes_row.set_margin_bottom(8)
         active_lane = ["all"]
         lane_btns: Dict[str, Gtk.Button] = {}
-        for lid, lbl_t in (("all", "All"), ("ghbin", "Fast Bin"), ("mise", "mise"), ("uv", "uv"), ("flatpak", "Flatpak"), ("pack", "AI Packs"), ("webapp", "Web Apps"), ("quadlet", "Quadlets")):
+        for lid, lbl_t in (("all", "All"), ("official", "Official"), ("ghbin", "Fast Bin"), ("mise", "mise"), ("uv", "uv"), ("flatpak", "Flatpak"), ("pack", "AI Packs"), ("webapp", "Web Apps"), ("quadlet", "Quadlets")):
             b = Gtk.Button(label=lbl_t)
             b.add_css_class("obs-pill-active" if lid == "all" else "obs-pill")
             lane_btns[lid] = b
@@ -839,6 +1129,8 @@ def _run_gui() -> int:
 
 
 def self_test() -> int:
+    assert resolve_install_plan("proton-mail") == {"name": "proton-mail", "lane": "official", "target": "proton-mail", "title": "Proton Mail"}
+    assert resolve_install_plan("protonmail") == {"name": "proton-mail", "lane": "official", "target": "proton-mail", "title": "Proton Mail"}
     assert resolve_install_plan("btop") == {"name": "btop", "lane": "ghbin", "target": "btop", "title": "btop++"}
     assert resolve_install_plan("node") == {"name": "node", "lane": "mise", "target": "node", "title": "Node.js"}
     assert resolve_install_plan("obsidian") == {"name": "obsidian", "lane": "flatpak", "target": "md.obsidian.Obsidian", "title": "Obsidian"}

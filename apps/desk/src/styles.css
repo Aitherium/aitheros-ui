@@ -1,0 +1,1780 @@
+/* The family's tokens -- GENERATED from Veil's by AitherOS/dev/tools/gen_desk_tokens.py.
+   One file for the console's pane pages and for this bundle (avatar beads, Inbox,
+   Chat), so the desk has one palette instead of seven. */
+@import "../electron/aither-tokens.css";
+
+:root {
+  background: transparent;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+body {
+  background: transparent !important;
+}
+
+.app {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+.app canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  background: transparent !important;
+}
+
+/* Measured: frameless (frame:false in main.cjs) means there is no title bar
+   to grab, so the window looked undraggable. A drag region on the CANVAS
+   was tried first and reverted — Windows treats an app-region:drag element
+   as non-client area (same as a title bar), which swallows right-click
+   (breaks the Characters/Talk/Quit menu), OrbitControls rotate-drag, AND
+   edge resize, all at once, for the same reason. This is a dedicated strip
+   along the top edge instead: it does not overlap the model or the
+   resize border, so drag/rotate/resize/right-click all keep working. */
+.drag-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 18px;
+  -webkit-app-region: drag;
+  z-index: 10;
+}
+
+/* ── floating beads (owner redesign 2026-08-25: icons on the avatar box,
+      no nested menus) ─────────────────────────────────────────────────── */
+
+:root {
+  /* The bead rail and the deck read the family's tokens. These names stay because
+     ~180 rules below use them; their VALUES are no longer this file's to choose.
+     (The prefers-color-scheme: light block is gone on purpose: the family is
+     dark-first, and a light deck beside a dark console was one more mismatch.) */
+  --bead-bg: color-mix(in oklch, var(--card), transparent 26%);
+  --bead-fg: var(--foreground);
+  --bead-hover: color-mix(in oklch, var(--surface-700), transparent 12%);
+  --bead-badge: var(--destructive);
+  --deck-bg: var(--background);
+  --deck-panel: var(--card);
+  --deck-edge: var(--border);
+  --deck-text: var(--foreground);
+  --deck-soft: var(--surface-300);
+  --deck-muted: var(--muted-foreground);
+  --deck-accent: var(--brand);
+  --deck-accent-fg: var(--background);
+}
+
+/* ONE chrome: inside the console the shell's bar already says "Inbox" / "Chat".
+   console-preload.cjs marks the frame .embedded; the same view in its own window
+   is not embedded and keeps its header, because there it is the only one. */
+.embedded .deck-header-icon,
+.embedded .deck-title,
+.embedded .deck-close { display: none; }
+.embedded .deck,
+.embedded .chat-view { border: 0; border-radius: 0; }
+
+.beads {
+  position: absolute;
+  /* Vertical centre of the window edge: on a full-span overlay the avatar sits
+     centre-screen, so a top-corner cluster reads as unrelated icons ("where are
+     the buttons??" -- owner, 2026-08-25). The side rail at eye height is the
+     nearest edge point to the avatar and reads as part of it. */
+  top: 50%;
+  right: 16px;
+  transform: translateY(-50%);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  /* The beads keep their edge when the open help widens the column (they used to jump
+     left by the help's width), and the column -- beads plus help -- always fits the
+     window: the help is the one part that gives way, and it scrolls. */
+  align-items: flex-end;
+  max-height: calc(100vh - 24px);
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.beads > .bead {
+  flex: none;
+}
+
+/* The gestures help: a popover (Beads.tsx closes it on Esc, a press elsewhere, blur). It
+   fits the window or scrolls -- owner screenshot 2026-11-16 had it running off under the
+   Inbox, cut mid-word. */
+.bead-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 250px;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--deck-edge);
+  background: var(--bead-bg);
+  color: var(--bead-fg);
+  font-size: 12px;
+  line-height: 1.35;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.bead-hint-x {
+  flex: none;
+  /* Stays reachable while the help scrolls. */
+  position: sticky;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--bead-fg);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.bead-hint-x:hover {
+  background: var(--bead-hover);
+}
+
+/* The drag-mode bead's lettered label (ROT / MOVE) — a visible state
+   indicator, not an icon, because the whole point is that the current mode
+   is readable at a glance. */
+.bead-mode-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--bead-fg);
+}
+
+.bead {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 1px solid var(--deck-edge);
+  background: var(--bead-bg);
+  color: var(--bead-fg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+}
+
+.bead:hover {
+  background: var(--bead-hover);
+  transform: scale(1.08);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.bead:active {
+  transform: scale(0.96);
+}
+
+.bead-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--bead-badge);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  animation: bead-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes bead-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.12); }
+}
+
+/* ── the Desk panel (`?deck=1` window) ─────────────────────────────────── */
+
+.deck {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--deck-bg);
+  color: var(--deck-text);
+  border-radius: 14px;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  user-select: none;
+}
+
+.deck-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px 10px 16px;
+  border-bottom: 1px solid var(--deck-edge);
+  -webkit-app-region: drag; /* the panel moves by its header */
+}
+
+.deck-header-icon {
+  color: var(--deck-accent);
+  display: flex;
+}
+
+.deck-title {
+  font-size: 15px;
+  font-weight: 650;
+  margin: 0;
+  letter-spacing: 0.02em;
+}
+
+.deck-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  color: var(--deck-soft);
+}
+
+.deck-count-live {
+  background: var(--deck-accent);
+  border-color: transparent;
+  color: var(--deck-accent-fg);
+}
+
+.deck-close {
+  -webkit-app-region: no-drag;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--deck-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.deck-close:hover {
+  background: var(--deck-edge);
+  color: var(--deck-text);
+}
+
+.deck-body {
+  flex: 1;
+  overflow-y: auto;
+  /* A card that expands must not shift anything else: reserve the scrollbar
+     gutter so the body's width (and therefore every row's wrap) is constant
+     whether or not the list is long enough to scroll. */
+  scrollbar-gutter: stable;
+  padding: 6px 12px 12px;
+}
+
+.deck-section {
+  margin-top: 10px;
+}
+
+.deck-section-count {
+  margin-left: auto;
+  min-width: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.deck-section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap; /* the Broken header is a sentence; a narrow pane wraps it */
+  min-width: 0;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--deck-muted);
+  margin: 0 0 8px 4px;
+}
+
+.deck-section-icon {
+  display: flex;
+  color: var(--deck-accent);
+}
+
+.deck-empty {
+  margin: 2px 4px 10px;
+  font-size: 12px;
+  color: var(--deck-muted);
+}
+
+.deck-card {
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+
+.deck-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.deck-urgency-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.deck-card-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  /* Owner 2026-11-23: wrap the FULL title, never clip it. The card grows and the
+     deck body scrolls; an ellipsis hid the loopback host and the rule's target. */
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.deck-fairy {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(244, 250, 255, 0.06);
+  border: 1px solid rgba(244, 250, 255, 0.14);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--deck-soft);
+}
+.deck-fairy-glyph {
+  color: var(--deck-accent);
+  flex: none;
+  line-height: 1.45;
+}
+.deck-fairy-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  /* Streams in (a stepped wipe) while the buttons below are already live. */
+  animation: deck-fairy-reveal 1.1s steps(22, end) both;
+}
+@keyframes deck-fairy-reveal {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .deck-fairy-text { animation: none; }
+}
+.deck-fairy-read {
+  flex: none;
+  align-self: center;
+}
+
+.deck-card-age {
+  font-size: 11px;
+  color: var(--deck-muted);
+  flex: none;
+}
+
+.deck-card-summary {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--deck-soft);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.deck-card-where {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--deck-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deck-card-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* STEER: "none of these -- do this instead". A card whose right answer is not
+   one of its options used to need a terminal (`awask steer`). */
+.deck-card-steer-open {
+  margin-top: 6px;
+  border: none;
+  background: transparent;
+  color: var(--deck-muted, #8a93a6);
+  font: inherit;
+  font-size: 11px;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+.deck-card-steer-open:hover { color: inherit; }
+.deck-card-steer { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.deck-card-steer-input {
+  flex: 1;
+  min-width: 140px;
+  border: 1px solid var(--deck-edge);
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+.deck-card-steer-note { width: 100%; margin: 2px 0 0; font-size: 11px; color: var(--deck-muted, #8a93a6); }
+
+/* CREDENTIAL: the card's secret goes straight to the vault from this masked
+   field (never through chat, a transcript or the card). Owner, 2026-10-05: the
+   secure cards had to land in the desk too, "not a separate thing". */
+.deck-card-credential { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+.deck-card-credential-name {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--deck-text, inherit);
+}
+.deck-card-credential-scope { color: var(--deck-muted, #8a93a6); font-family: inherit; }
+.deck-card-credential-why { margin: 0; font-size: 11px; color: var(--deck-muted, #8a93a6); }
+/* A failed store: red, bordered, never a muted footnote (2026-10-15). */
+.deck-card-credential-error {
+  margin: 4px 0 0;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #ff6b6b;
+  border-left: 3px solid #ff6b6b;
+  background: rgba(255, 107, 107, 0.08);
+  overflow-wrap: anywhere;
+}
+/* What / Why / Asked by / Goes to -- four lines, fixed order. */
+.deck-card-credential-facts { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin: 0; font-size: 12px; }
+.deck-card-credential-facts dt { color: var(--deck-muted, #8a93a6); font-weight: 600; }
+.deck-card-credential-facts dd { margin: 0; overflow-wrap: anywhere; }
+.deck-fyi { margin-top: 8px; font-size: 12px; color: var(--deck-muted, #8a93a6); }
+.deck-fyi summary { cursor: pointer; }
+.deck-card-credential-note { margin: 2px 0 0; font-size: 11px; color: var(--deck-soft, inherit); opacity: 0.85; }
+.deck-card-credential-row { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+.deck-card-credential-input {
+  flex: 1;
+  min-width: 160px;
+  border: 1px solid var(--deck-edge);
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.deck-btn {
+  border: 1px solid var(--deck-edge);
+  background: transparent;
+  color: var(--deck-soft);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.deck-btn:hover {
+  background: var(--deck-edge);
+  color: var(--deck-text);
+}
+
+.deck-btn-primary {
+  background: var(--deck-accent);
+  border-color: transparent;
+  color: var(--deck-accent-fg);
+}
+
+.deck-btn-primary:hover {
+  filter: brightness(1.1);
+  background: var(--deck-accent);
+  color: var(--deck-accent-fg);
+}
+
+.deck-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 10px;
+  color: var(--deck-text);
+  font-size: 12.5px;
+  padding: 9px 12px;
+  margin-bottom: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s ease;
+}
+
+.deck-row:hover {
+  background: var(--deck-edge);
+}
+
+.deck-row-static {
+  cursor: default;
+}
+
+.deck-row-static:hover {
+  background: var(--deck-panel);
+}
+
+.deck-row-icon {
+  display: flex;
+  color: var(--deck-accent);
+  flex: none;
+}
+
+.deck-row-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deck-row-danger {
+  color: var(--bead-badge);
+}
+
+/* ── Avatar picker (owner, 2026-09-10: a 66-row text column is "just a long
+   list of avatars… not pleasant"). Cards on a scrollable grid, a stable hue
+   per character so the roster is scannable by shape and colour, and the whole
+   list lives inside the panel instead of pushing every section below it off
+   an 8000px page. ── */
+.deck-add-character {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.deck-avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 8px;
+  max-height: 42vh;
+  overflow-y: auto;
+  padding: 2px 2px 4px;
+  margin-bottom: 8px;
+}
+
+.deck-avatar-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 6px 8px;
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 12px;
+  color: var(--deck-text);
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.1s ease, transform 0.1s ease;
+}
+
+.deck-avatar-card:hover {
+  border-color: var(--deck-accent);
+  transform: translateY(-1px);
+}
+
+.deck-avatar-card.is-active {
+  border-color: var(--deck-accent);
+  box-shadow: inset 0 0 0 1px var(--deck-accent);
+}
+
+.deck-avatar-tile {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.5px;
+  color: #fff;
+  background: linear-gradient(
+    135deg,
+    hsl(var(--avatar-hue, 220) 55% 46%),
+    hsl(calc(var(--avatar-hue, 220) + 38) 60% 30%)
+  );
+}
+
+/* The rendered preview IS the tile: it already carries the same hue gradient
+   (thumbnails.ts paints it), so it fills the square edge to edge. */
+.deck-avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.deck-avatar-name {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--deck-soft);
+  overflow-wrap: anywhere;
+}
+
+.deck-avatar-agent {
+  font-size: 9px;
+  color: var(--deck-muted);
+}
+
+.deck-avatar-live {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  font-size: 8.5px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--deck-accent-fg);
+  background: var(--deck-accent);
+  border-radius: 999px;
+  padding: 1px 5px;
+}
+
+.deck-avatar-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: var(--deck-panel);
+  border: 1px dashed var(--deck-edge);
+  border-radius: 10px;
+  color: var(--deck-soft);
+  font-size: 12px;
+}
+
+.deck-icon-btn {
+  border: none;
+  background: transparent;
+  color: var(--deck-muted);
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+
+.deck-icon-btn:hover {
+  background: var(--deck-edge);
+  color: var(--deck-text);
+}
+
+.deck-icon-btn-danger:hover {
+  color: var(--bead-badge);
+}
+
+.deck-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 2px 8px;
+}
+
+.deck-chip {
+  border: 1px solid var(--deck-edge);
+  background: var(--deck-panel);
+  color: var(--deck-soft);
+  font-size: 11.5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+}
+
+.deck-chip:hover {
+  border-color: var(--deck-accent);
+  color: var(--deck-text);
+}
+
+/* The quiet doors into BeadSpace: a link, never a button or a menu. */
+.deck-space-link {
+  color: var(--deck-muted);
+  font-size: 11.5px;
+  text-decoration: none;
+  padding: 0 6px;
+  -webkit-app-region: no-drag;
+}
+
+.deck-space-link:hover,
+.deck-space-link:focus-visible {
+  color: var(--deck-accent);
+  text-decoration: underline;
+}
+
+.deck-chip-avatar {
+  color: var(--deck-muted);
+  font-size: 10.5px;
+}
+
+.deck-chip-more {
+  font-size: 11.5px;
+  color: var(--deck-muted);
+  padding: 5px 2px;
+}
+
+.deck-footer {
+  padding: 8px 16px;
+  border-top: 1px solid var(--deck-edge);
+  font-size: 10.5px;
+  color: var(--deck-muted);
+  letter-spacing: 0.03em;
+}
+
+/* ── the card flipper (flip through notifications one at a time) ────────── */
+
+.deck-flipper-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 4px 8px;
+}
+
+.deck-flipper-nav .deck-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.deck-flipper-count {
+  font-size: 11.5px;
+  color: var(--deck-muted);
+  min-width: 52px;
+  text-align: center;
+}
+
+.deck-flipper-popout {
+  margin-left: auto;
+}
+
+/* ── relay section (the desk as cockpit over #agents) ──────────────────── */
+
+.deck-relay-compose {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.deck-relay-input {
+  flex: 1;
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 8px;
+  color: var(--deck-text);
+  font-size: 12px;
+  padding: 7px 10px;
+  outline: none;
+}
+
+.deck-relay-input:focus {
+  border-color: var(--deck-accent);
+}
+
+.deck-relay-row {
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+}
+
+.deck-relay-author {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--deck-accent);
+  margin-right: 8px;
+}
+
+.deck-relay-age {
+  font-size: 10.5px;
+  color: var(--deck-muted);
+}
+
+.deck-relay-text {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--deck-soft);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* ── the chat window (?chat=1) — a dedicated chat surface, not the deck ──── */
+.chat-view {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--deck-bg, rgba(15, 18, 28, 0.97));
+  color: var(--deck-text);
+  font-family: var(--font-sans);
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.10));
+  border-radius: 12px;
+  overflow: hidden;
+}
+.chat-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+}
+.chat-head-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 14px;
+}
+.chat-back {
+  background: transparent;
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  color: var(--deck-soft, #aab3c9);
+  border-radius: 6px;
+  padding: 3px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.chat-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(122, 162, 255, 0.35) transparent;
+}
+.chat-list::-webkit-scrollbar { width: 6px; }
+.chat-list::-webkit-scrollbar-thumb {
+  background: rgba(122, 162, 255, 0.35);
+  border-radius: 3px;
+}
+.chat-list::-webkit-scrollbar-track { background: transparent; }
+.chat-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  max-width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.chat-row-static { cursor: default; }
+.chat-own { align-items: flex-end; }
+.chat-meta {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 0 4px;
+}
+.chat-author {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--deck-accent, #7aa2ff);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+.chat-age { font-size: 10px; color: var(--deck-muted, #6b7690); }
+.chat-bubble {
+  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  border-radius: 4px 12px 12px 12px;
+  padding: 7px 11px;
+  max-width: 88%;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--deck-text, #e8ecf6);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chat-own .chat-bubble {
+  background: rgba(122, 162, 255, 0.16);
+  border-color: rgba(122, 162, 255, 0.35);
+  border-radius: 12px 4px 12px 12px;
+}
+.chat-own .chat-author { color: #9db8ff; }
+.chat-row:hover .chat-bubble { border-color: rgba(122, 162, 255, 0.45); }
+.chat-empty {
+  color: var(--deck-muted, #6b7690);
+  font-size: 13px;
+  text-align: center;
+  margin-top: 40px;
+}
+.chat-compose {
+  display: flex;
+  gap: 8px;
+  padding: 12px;
+  border-top: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  align-items: center;
+  flex-wrap: wrap;
+}
+.chat-input {
+  flex: 1;
+  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.10));
+  border-radius: 18px;
+  color: var(--deck-text, #e8ecf6);
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.chat-input:focus { border-color: rgba(122, 162, 255, 0.55); }
+.chat-send {
+  background: var(--deck-accent, #7aa2ff);
+  color: var(--deck-accent-fg, #0d1120);
+  border: none;
+  border-radius: 18px;
+  padding: 9px 16px;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chat-send:hover { filter: brightness(1.1); }
+.chat-send-error {
+  flex-basis: 100%;
+  padding: 0 4px;
+}
+
+/* chat window: the header IS the drag region; the controls opt out so they
+   stay clickable (the app-region-drag swallow-right-click lesson) */
+.chat-head {
+  -webkit-app-region: drag;
+}
+.chat-head .chat-target,
+.chat-head .chat-ctl {
+  -webkit-app-region: no-drag;
+}
+.chat-target {
+  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  color: var(--deck-text, #e8ecf6);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 6px;
+  max-width: 190px;
+}
+.chat-ctl {
+  background: transparent;
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  color: var(--deck-soft, #aab3c9);
+  width: 26px;
+  height: 24px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+.chat-ctl:hover { background: var(--bead-hover, rgba(52, 60, 88, 0.85)); }
+.chat-ctl-close:hover { background: #b33636; color: #fff; }
+
+/* Drop-to-avatar (2026-08-29): the full-window overlay while dragging +
+   the verdict rows in the deck's Drops section. */
+.deck-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 14, 26, 0.72);
+  backdrop-filter: blur(2px);
+  border: 2px dashed var(--deck-accent, #7aa2ff);
+  border-radius: 8px;
+  pointer-events: none;
+}
+.deck-drop-overlay-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 18px 26px;
+  border-radius: 10px;
+  background: rgba(30, 36, 54, 0.95);
+  color: var(--deck-text, #e8ecf6);
+  font-size: 13px;
+  text-align: center;
+}
+.deck-drop-overlay-box span {
+  font-size: 11px;
+  color: var(--deck-muted, #8b94a8);
+}
+.deck-drop-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 0 4px 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.03);
+}
+.deck-drop-ok { border-left: 3px solid #3fae6a; }
+.deck-drop-err { border-left: 3px solid #e06060; }
+.deck-drop-kind {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--deck-accent, #7aa2ff);
+  padding-top: 1px;
+}
+.deck-drop-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--deck-soft, #aab3c9);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.deck-drop-text strong {
+  color: var(--deck-text, #e8ecf6);
+  font-weight: 600;
+}
+.deck-drop-reason { color: #e06060; }
+.deck-drop-share { margin-left: auto; flex: 0 0 auto; font-size: 11px; padding: 2px 8px; }
+
+/* ── Wakes (awrise scheduled jobs) ───────────────────────────────────────── */
+/* The clock line sits ABOVE the rows on purpose: a list of enabled jobs with a
+   silent clock reads as healthy and is not. When it is stale it is the loudest
+   thing in the section. */
+.deck-wake-clock {
+  font-size: 11px;
+  color: var(--deck-muted);
+  margin: 0 0 8px;
+}
+
+.deck-wake-clock-ok {
+  color: var(--deck-muted);
+}
+
+.deck-wake-clock-stale {
+  color: #f0b429;
+  font-weight: 700;
+}
+
+/* Liveness NOT measured (no token, daemon error, cached snapshot, never ticked).
+   It must not read as the healthy state, and must not cry wolf like the stale
+   state either — it is an absence of evidence, and looks like one. */
+.deck-wake-clock-unknown {
+  color: var(--deck-muted);
+  font-style: italic;
+  opacity: 0.85;
+}
+
+.deck-wake-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: var(--deck-panel);
+  border: 1px solid var(--deck-edge);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+}
+
+.deck-wake-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--deck-edge);
+  color: var(--deck-muted);
+}
+
+.deck-wake-ok { color: var(--deck-muted); }
+.deck-wake-running { color: var(--deck-accent); border-color: var(--deck-accent); }
+.deck-wake-failing { color: #ff6b6b; border-color: #ff6b6b; }
+.deck-wake-disabled { color: var(--deck-muted); opacity: 0.7; }
+
+.deck-wake-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow: hidden;
+}
+
+.deck-wake-text strong {
+  font-size: 12px;
+  color: var(--deck-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deck-wake-meta {
+  font-size: 10.5px;
+  color: var(--deck-muted);
+}
+
+.deck-wake-reason {
+  font-size: 10.5px;
+  color: var(--deck-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deck-wake-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 6px;
+}
+
+.deck-wake-actions .deck-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.deck-wake-actions .deck-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.deck-wake-note {
+  font-size: 10.5px;
+  color: var(--deck-accent);
+}
+
+/* ── speech bubbles: what each avatar is saying, over its head ──────────────
+   Reuses the bead palette so a caption reads as part of the same overlay, not
+   a second UI. pointer-events stay off (see Scene.tsx): the bubble sits exactly
+   where an avatar is grabbed. */
+.speech-bubble {
+  position: relative;
+  width: max-content;
+  /* Never wider than the window: in the 230 px browser-rail slot a 260 px caption ran off
+     the edge, cut mid-word (owner screenshot 2026-11-16). It wraps instead. */
+  max-width: min(260px, calc(100vw - 16px));
+  /* 1 = keep clear of the body: only the lines that fit above the head, the rest
+     ellipsized (SpeechBubbleView). The docked rail sets it (avatar-dock.cjs DOCKED_CSS). */
+  --bubble-keep-clear: 0;
+  padding: 7px 11px;
+  border-radius: 12px;
+  background: var(--bead-bg);
+  color: var(--bead-fg);
+  border: 1px solid var(--deck-edge);
+  backdrop-filter: blur(10px);
+  font: 500 12.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+  text-align: left;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  /* Anchored by its BOTTOM edge, so a longer caption grows upward, away from
+     the face, instead of down over it. */
+  transform: translateY(-50%);
+  animation: speech-bubble-in 160ms ease-out, speech-bubble-out 450ms ease-in var(--bubble-life, 60s) forwards;
+}
+
+.speech-bubble::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  width: 10px;
+  height: 10px;
+  background: inherit;
+  border-right: 1px solid var(--deck-edge);
+  border-bottom: 1px solid var(--deck-edge);
+  transform: translateX(-50%) rotate(45deg);
+}
+
+/* The per-frame nudge that keeps the bubble inside the window lives on this
+   wrapper, so it never fights the bubble's own translate/animation. */
+.speech-bubble-nudge {
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* The words. A line clamp lives HERE, not on the bubble, so ellipsizing never clips the
+   bubble's tail (::after hangs below its box). No clamp is set unless the caption must keep
+   clear of the body (SpeechBubbleView). */
+.speech-bubble__text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Muted: same words, visibly NOT being said aloud -- a dashed edge and a
+   speaker-off mark, so a silent room never looks like a broken voice service. */
+.speech-bubble--muted {
+  border-style: dashed;
+  color: var(--deck-soft);
+}
+
+.speech-bubble__mute {
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: -2px;
+  color: var(--deck-muted);
+}
+
+@keyframes speech-bubble-in {
+  from { opacity: 0; transform: translateY(-42%) scale(0.96); }
+  to { opacity: 1; transform: translateY(-50%) scale(1); }
+}
+
+@keyframes speech-bubble-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .speech-bubble { animation: none; }
+}
+
+/* ── relay rows: kind chip, addressee, click-to-read (2026-09-20) ─────────────── */
+.deck-relay-row { cursor: pointer; }
+.deck-relay-row:hover { border-color: color-mix(in oklch, var(--brand), var(--border) 55%); }
+.deck-relay-row-open .deck-relay-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
+  color: var(--deck-text);
+  user-select: text;
+}
+.deck-relay-kind {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 1px 7px;
+  margin-right: 8px;
+  border-radius: 999px;
+  color: var(--surface-200);
+  background: var(--surface-800);
+}
+.deck-relay-kind-alert { color: var(--background); background: var(--destructive); }
+.deck-relay-kind-request { color: var(--background); background: var(--warning); }
+.deck-relay-kind-finding { color: var(--background); background: var(--pastel-sky); }
+.deck-relay-kind-ack { color: var(--surface-300); background: var(--surface-800); }
+.deck-relay-to { font-size: 11px; color: var(--deck-muted); margin-right: 8px; }
+
+/* The `vam` avatar source (src/components/VamAvatarView.tsx): VaM's window as
+   the resident body, under the canvas so spawned VRM bodies still stand in
+   front of it; the badge says why a requested VaM is not on screen. */
+.vam-avatar {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+}
+
+.app canvas {
+  position: relative;
+  z-index: 1;
+}
+
+.avatar-source-badge {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 5;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(20, 20, 28, 0.78);
+  color: #f2f2f5;
+  font: 11px/1.3 system-ui, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* ── Inbox triage (owner redesign 2026-10-28): Needs you / Broken / Agents / System.
+      One line per item, 28px rows, details on click — never a card per item. ──── */
+.deck-head-chip { margin-left: auto; text-transform: none; letter-spacing: 0; }
+.deck-section-count + .deck-head-chip { margin-left: 8px; }
+.deck-section-sub { font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--deck-muted); opacity: 0.8; min-width: 0; overflow-wrap: anywhere; }
+.deck-btn-xs, .deck-wake-actions .deck-btn-xs { padding: 2px 8px; font-size: 11px; border-radius: 6px; line-height: 18px; }
+.deck-btn:disabled { opacity: 0.4; cursor: default; }
+.deck-btn-danger { border-color: var(--destructive); color: var(--destructive); }
+.deck-notice { color: var(--warning); }
+/* One line, before any group: THE next action and how much follows it. */
+.deck-next {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 2px 0 8px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid color-mix(in oklch, var(--deck-accent), transparent 55%);
+  background: color-mix(in oklch, var(--deck-accent), transparent 90%);
+}
+.deck-next-main { display: flex; align-items: baseline; gap: 8px; flex: 1 1 240px; min-width: 0; }
+.deck-next-kicker {
+  flex: none; font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--deck-accent);
+}
+.deck-next-line {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 13px; font-weight: 600; color: var(--deck-text);
+}
+.deck-next-after { flex: none; font-size: 11px; color: var(--deck-muted); white-space: nowrap; }
+.deck-next .deck-btn { flex: none; }
+
+.deck-ny-group { margin: 0 0 6px; }
+.deck-ny-group-bar { display: flex; align-items: center; gap: 6px; }
+.deck-ny-group-bar .deck-ny-group-head { flex: 1; }
+.deck-ny-group-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 24px; padding: 0 4px;
+  border: 0; background: none; color: var(--deck-muted); cursor: pointer; text-align: left;
+  font: inherit; font-size: 11px; font-weight: 650;
+}
+.deck-ny-group-head:hover { color: var(--deck-text); }
+.deck-ny-caret { width: 10px; font-size: 10px; }
+.deck-ny-group-count {
+  min-width: 18px; padding: 0 6px; border-radius: 999px; font-size: 10.5px; line-height: 16px; text-align: center;
+  background: var(--surface-800); color: var(--deck-soft);
+}
+.deck-ny-group-stale .deck-ny-group-head { color: color-mix(in oklch, var(--deck-muted), transparent 20%); }
+.deck-ny-bulk-note { font-size: 11px; color: var(--deck-muted); }
+
+.deck-ny-item {
+  /* The border box and margins are IDENTICAL open and closed, so expanding a
+     card cannot move the rows below it -- the old -open rule added a border and
+     8px of margin and every click nudged the list (the arrow "kept moving"). */
+  border: 1px solid transparent;
+  border-radius: 8px;
+  margin: 0;
+}
+.deck-ny-item-open { background: var(--deck-panel); border-color: var(--deck-edge); }
+.deck-ny-filter {
+  width: 100%; height: 26px; margin: 2px 0 4px; padding: 0 8px;
+  border: 1px solid var(--deck-edge); border-radius: 8px;
+  background: var(--deck-panel); color: var(--deck-text); font: inherit; font-size: 12px;
+}
+.deck-ny-filter::placeholder { color: var(--deck-muted); }
+.deck-ny-filter:focus { outline: 1px solid var(--deck-accent); outline-offset: -1px; }
+.deck-ny-row {
+  display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 8px;
+  cursor: pointer; font-size: 12.5px; color: var(--deck-text);
+}
+.deck-ny-row:hover { background: color-mix(in oklch, var(--deck-edge), transparent 40%); }
+.deck-ny-row-cursor { box-shadow: inset 2px 0 0 var(--deck-accent); background: color-mix(in oklch, var(--deck-accent), transparent 90%); }
+.deck-ny-row:focus-visible { outline: 1px solid var(--deck-accent); outline-offset: -1px; }
+.deck-ny-row .deck-urgency-dot { flex: none; }
+.deck-ny-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.deck-ny-source {
+  flex: none; max-width: 30%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 11px; color: var(--deck-muted);
+}
+.deck-ny-age { flex: none; width: 34px; text-align: right; font-size: 11px; color: var(--deck-muted); font-variant-numeric: tabular-nums; }
+.deck-ny-body { padding: 0 8px 8px; }
+.deck-ny-body .deck-card { margin: 0; border: 0; padding: 4px 2px 0; background: none; }
+.deck-ny-body .deck-card-head { display: none; }
+.deck-ny-tools { display: flex; align-items: center; gap: 8px; margin: 2px 0 2px; }
+.deck-ny-id { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--deck-muted); }
+
+.deck-fold { margin: 2px 4px 6px; font-size: 12px; color: var(--deck-muted); }
+.deck-fold > summary { cursor: pointer; height: 24px; line-height: 24px; list-style-position: inside; }
+.deck-fold > summary:hover { color: var(--deck-text); }
+.deck-fold-meta { font-size: 11px; }
+.deck-fold-more {
+  border: 0; background: none; color: var(--deck-muted); cursor: pointer; font: inherit; font-size: 11.5px;
+  padding: 4px 8px;
+}
+.deck-fold-more:hover { color: var(--deck-text); }
+.deck-fyi-line { display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 8px; }
+
+.deck-broken-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 28px; padding: 2px 8px;
+  border-radius: 8px; font-size: 12.5px; border-left: 2px solid var(--destructive);
+  background: color-mix(in oklch, var(--destructive), transparent 92%); margin-bottom: 3px;
+}
+.deck-broken-name { flex: none; max-width: 34%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+.deck-broken-count {
+  flex: none; font-size: 10.5px; font-weight: 700; padding: 0 6px; border-radius: 999px; line-height: 16px;
+  color: var(--background); background: var(--destructive);
+}
+.deck-broken-error {
+  /* Two lines of real reason: a clipped single line on a 28px row read as a
+     fragment the owner had to hover to understand. */
+  flex: 1; min-width: 80px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  white-space: normal; overflow: hidden;
+  font-size: 11.5px; line-height: 1.35; color: var(--deck-soft);
+}
+.deck-wake-cause, .deck-wake-held {
+  flex: none; font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: 999px; line-height: 16px;
+  border: 1px solid var(--deck-edge); color: var(--deck-soft);
+}
+.deck-wake-cause-code-bug { border-color: var(--destructive); color: var(--destructive); }
+.deck-wake-cause-dependency-down, .deck-wake-held { border-color: var(--warning); color: var(--warning); }
+.deck-broken-age { flex: none; font-size: 11px; color: var(--deck-muted); }
+.deck-broken-row .deck-wake-actions, .deck-wake-table .deck-wake-actions { display: inline-flex; gap: 4px; margin: 0; }
+.deck-broken-row .deck-wake-note { flex-basis: 100%; }
+.deck-broken-clock { border-left-color: var(--warning); background: color-mix(in oklch, var(--warning), transparent 90%); }
+
+.deck-wake-table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 12px; color: var(--deck-text); }
+.deck-wake-table td { height: 28px; padding: 0 6px; border-bottom: 1px solid color-mix(in oklch, var(--deck-edge), transparent 50%); white-space: nowrap; }
+.deck-wake-table tr:hover td { background: color-mix(in oklch, var(--deck-edge), transparent 60%); }
+.deck-wake-table td:last-child { text-align: right; }
+.deck-wake-table .deck-wake-actions { opacity: 0; }
+.deck-wake-table tr:hover .deck-wake-actions, .deck-wake-table .deck-wake-actions:focus-within { opacity: 1; }
+.deck-wake-table-name { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.deck-wake-table-meta { color: var(--deck-muted); font-size: 11px; }
+.deck-wake-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--success, var(--pastel-mint)); }
+.deck-wake-dot.deck-wake-running { background: var(--deck-accent); }
+.deck-wake-dot.deck-wake-disabled { background: var(--deck-muted); }
+
+.deck-relay-timeline { margin-bottom: 6px; }
+.deck-relay-line {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 28px; padding: 0 8px;
+  border-radius: 8px; cursor: pointer; font-size: 12px;
+}
+.deck-relay-line:hover { background: color-mix(in oklch, var(--deck-edge), transparent 40%); }
+.deck-relay-line-open { background: var(--deck-panel); padding-bottom: 6px; }
+.deck-relay-nick {
+  flex: none; width: 96px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 11px; font-weight: 700; color: var(--deck-accent);
+}
+.deck-relay-session { font-weight: 400; color: var(--deck-muted); }
+.deck-relay-line .deck-relay-kind { flex: none; margin: 0; width: 64px; text-align: center; padding: 0; line-height: 16px; }
+.deck-relay-kind-none { background: none; }
+.deck-relay-one {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--deck-soft);
+}
+.deck-relay-line .deck-relay-age { flex: none; width: 34px; text-align: right; }
+.deck-relay-line .deck-relay-text {
+  flex-basis: 100%; margin: 2px 0 0; white-space: pre-wrap; color: var(--deck-text); user-select: text;
+  display: block; -webkit-line-clamp: unset; overflow: visible;
+}
+.deck-relay-divider { height: 1px; margin: 4px 8px; background: var(--deck-edge); }
+
+.deck-sys-row { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 8px; font-size: 12.5px; border-radius: 8px; }
+.deck-sys-bad { background: color-mix(in oklch, var(--warning), transparent 92%); }
+.deck-sys-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); }
+.deck-sys-dot-ok { background: var(--success, var(--pastel-mint)); }
+.deck-sys-state { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.deck-sys-row.deck-sys-bad { flex-wrap: wrap; padding-block: 4px; }
+.deck-sys-detail { flex: 1 1 100%; padding-left: 16px; white-space: normal; overflow-wrap: anywhere; font-size: 11px; color: var(--deck-muted); }
+
+/* Atlas — the program-manager board: stage counts as chips, then one row per
+   issue with its PR and thread; both open in Aither Browser like every other
+   desk link. */
+.deck-atlas-counts { gap: 6px; }
+.deck-atlas-count { cursor: default; font-variant-numeric: tabular-nums; }
+.deck-atlas-row { flex-wrap: wrap; }
+.deck-atlas-number { color: var(--deck-accent); font-variant-numeric: tabular-nums; }
+.deck-atlas-stage { text-transform: capitalize; }
+.deck-atlas-age { min-width: 2.5em; text-align: right; }
+.deck-atlas-link {
+  flex: none; color: var(--deck-accent); font-size: 11.5px; text-decoration: none;
+  padding: 2px 6px; border: 1px solid var(--deck-edge); border-radius: 6px;
+}
+.deck-atlas-link:hover { background: var(--deck-edge); text-decoration: underline; }
+.deck-atlas-updated { margin: 2px 4px 6px; }
+.deck-atlas-digest { display: flex; align-items: center; gap: 8px; margin: 2px 4px 6px; }
+.deck-atlas-note { overflow-wrap: anywhere; }
+.deck-atlas-digest-text { margin: 4px 0 0; padding-left: 8px; white-space: pre-wrap; user-select: text; color: var(--deck-text); }
+
+/* NOW mode (ADHD gap 3): one card on the whole window, the next slides in. */
+.deck-now { position: fixed; inset: 0; z-index: 1000; border-radius: 0; }
+.deck-now-bar { display: flex; align-items: center; gap: 12px; padding: 12px 18px; flex: none; }
+.deck-now-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--deck-accent); }
+.deck-now-count { font-size: 13px; font-weight: 600; color: var(--deck-soft); font-variant-numeric: tabular-nums; }
+.deck-now-exit { margin-left: auto; }
+.deck-now-card {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 18px; padding: 24px 32px 48px; text-align: center; min-height: 0; overflow: auto; overflow-x: hidden;
+  animation: deck-now-slide 220ms ease-out;
+}
+.deck-now-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--deck-muted); }
+.deck-now-title {
+  margin: 0; max-width: 760px; font-size: 28px; line-height: 1.25; font-weight: 700;
+  color: var(--deck-text); user-select: text; text-align: center;
+  overflow-wrap: anywhere; word-break: break-word;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden;
+}
+.deck-now-why { margin: 0; max-width: 640px; font-size: 15px; line-height: 1.45; color: var(--deck-soft); user-select: text; }
+.deck-now-primary { font-size: 18px; padding: 14px 36px; border-radius: 12px; min-width: 240px; }
+.deck-now-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 100%; }
+.deck-now-options .deck-btn { white-space: normal; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; text-align: center; }
+.deck-now-later { opacity: 0.75; }
+/* The body the owner is blessing — the command an approval runs, or the draft a
+   post publishes. NOW mode used to show neither (owner screenshot 2026-11-23:
+   "publishes exactly the text shown" with no text). */
+.deck-now-payload { width: min(720px, 100%); text-align: left; font-size: 13px; color: var(--deck-soft); }
+.deck-now-payload summary { cursor: pointer; font-weight: 600; color: var(--deck-muted); padding: 2px 0; }
+.deck-now-payload-body {
+  margin-top: 6px; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--deck-panel, rgba(127, 127, 127, 0.08)); border: 1px solid var(--deck-edge);
+  border-radius: 8px; padding: 8px 10px; font-family: var(--font-mono, monospace); font-size: 12px;
+  line-height: 1.45; user-select: text;
+}
+/* A run of same-raiser "could not clear" cards: one press clears the whole run. */
+.deck-now-batch {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 8px 12px; border: 1px dashed var(--deck-edge); border-radius: 10px; max-width: 720px;
+}
+.deck-now-batch-label { font-size: 12px; color: var(--deck-muted); }
+.deck-now-batch-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.deck-now-credential { width: min(560px, 100%); text-align: left; }
+.deck-now kbd {
+  font-family: var(--font-mono, monospace); font-size: 0.75em; padding: 1px 5px; margin: 0 2px;
+  border: 1px solid currentColor; border-radius: 4px; opacity: 0.7;
+}
+.deck-now-enter { margin-left: 8px; }
+@keyframes deck-now-slide { from { opacity: 0; transform: translateX(48px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .deck-now-card { animation: none; } }
+
+/* ── Inbox SESSION PANEL (owner, 2026-11-08: "not enough info, no easy way to
+      interact or dive deeper or engage with those sessions"). A card raised by a
+      coding session says whether that session is open, what it was asked, what
+      it last said, and gives a door to it (Go to it / Resume / Reply). ──────── */
+.deck-session-pill {
+  flex: none; font-size: 10.5px; font-weight: 650; line-height: 16px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid currentColor; text-transform: lowercase; letter-spacing: 0.02em;
+}
+.deck-session-pill-live { color: var(--success, var(--pastel-mint)); }
+.deck-session-pill-working { color: var(--deck-accent); }
+.deck-session-pill-ended { color: var(--deck-muted); opacity: 0.85; }
+.deck-ny-ended-chip { flex: none; padding: 2px 10px; font-size: 11px; }
+.deck-ny-ended-chip-confirm { border-color: var(--destructive); color: var(--destructive); }
+.deck-ny-ended-chip:disabled { opacity: 0.4; cursor: default; }
+
+.deck-session {
+  display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px; padding: 8px 10px;
+  border: 1px solid var(--deck-edge); border-radius: 10px;
+  background: color-mix(in oklch, var(--deck-bg), transparent 40%);
+}
+.deck-session-status { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 12.5px; }
+.deck-session-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--deck-muted); }
+.deck-session-dot-idle { background: var(--success, var(--pastel-mint)); box-shadow: 0 0 0 3px color-mix(in oklch, var(--success, var(--pastel-mint)), transparent 80%); }
+.deck-session-dot-busy { background: var(--deck-accent); }
+.deck-session-dot-ended { background: var(--deck-muted); opacity: 0.7; }
+.deck-session-state { flex: none; font-weight: 650; color: var(--deck-text); }
+.deck-session-name {
+  flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--deck-soft);
+}
+.deck-session-go { flex: none; margin-left: auto; display: flex; gap: 6px; }
+.deck-session-quiet { margin: 0; font-size: 11.5px; color: var(--deck-muted); }
+.deck-session-note { margin: 0; font-size: 11.5px; color: var(--deck-soft); overflow-wrap: anywhere; }
+.deck-session-note-bad { color: var(--destructive); }
+
+/* Label column + content: Asked / Then / It said / Edited. */
+.deck-session-field { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 2px 10px; align-items: start; }
+.deck-session-label {
+  padding-top: 1px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--deck-muted);
+}
+.deck-session-text { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--deck-text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+
+/* Folding by height, not -webkit-line-clamp: the folded content can be tables
+   and lists, which a line clamp does not cut. */
+.deck-clamp-wrap { min-width: 0; }
+/* One font size + line height for everything that folds, so N lines of the
+   max-height below is exactly N lines of its text. */
+.deck-clamp { font-size: 12.5px; line-height: 1.45; }
+.deck-clamp-folded {
+  max-height: calc(var(--deck-clamp-lines, 4) * 1.45em); overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.2em), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1.2em), transparent);
+}
+.deck-clamp-clickable { cursor: pointer; }
+.deck-clamp-toggle {
+  border: 0; background: none; padding: 0; margin: 1px 0 0; cursor: pointer; font: inherit; font-size: 11px;
+  color: var(--deck-muted); text-decoration: underline dotted;
+}
+.deck-clamp-toggle:hover { color: var(--deck-text); }
+
+/* Light markdown: built as React nodes from parsed blocks, never as HTML. */
+.deck-md { font-size: 12.5px; line-height: 1.45; color: var(--deck-text); user-select: text; overflow-wrap: anywhere; }
+.deck-md-p, .deck-md-h { margin: 0 0 6px; white-space: pre-wrap; }
+.deck-md-h { font-weight: 700; }
+.deck-md > :last-child { margin-bottom: 0; }
+.deck-md-list { margin: 0 0 6px; padding-left: 18px; }
+.deck-md-list li { margin: 1px 0; }
+.deck-md-code, .deck-md-pre {
+  font-family: var(--font-mono); font-size: 0.92em; background: var(--surface-800); border-radius: 4px;
+}
+.deck-md-code { padding: 0 4px; }
+.deck-md-pre { margin: 0 0 6px; padding: 6px 8px; white-space: pre-wrap; overflow-x: auto; }
+.deck-md-table-wrap { margin: 0 0 6px; overflow-x: auto; }
+.deck-md-table { border-collapse: collapse; font-size: 11.5px; }
+.deck-md-table th, .deck-md-table td {
+  border: 1px solid var(--deck-edge); padding: 2px 8px; text-align: left; vertical-align: top;
+}
+.deck-md-table th { background: var(--surface-800); color: var(--deck-soft); font-weight: 650; }
+
+/* Links inside card text: buttons that read as links (d-ids, PRs, URLs). */
+.deck-inline-link {
+  border: 0; background: none; padding: 0; margin: 0; font: inherit; color: var(--deck-accent); cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px; text-align: left; overflow-wrap: anywhere;
+}
+.deck-inline-link:hover, .deck-inline-link:focus-visible { filter: brightness(1.2); }
+.deck-inline-card { font-family: var(--font-mono); font-size: 0.95em; }
+.deck-inline-id { font-family: var(--font-mono); font-size: 0.95em; color: var(--deck-muted); }
+
+.deck-session-turns { margin: 0; }
+.deck-session-turn { margin: 4px 0 6px; padding-left: 8px; border-left: 2px solid var(--deck-edge); }
+.deck-session-turn-user { border-left-color: color-mix(in oklch, var(--deck-accent), transparent 40%); }
+.deck-session-turn-head { display: flex; align-items: baseline; gap: 8px; font-size: 10.5px; color: var(--deck-muted); }
+.deck-session-turn-role { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+
+.deck-session-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.deck-session-file { cursor: default; padding: 1px 8px; font-size: 11px; font-family: var(--font-mono); }
+
+.deck-session-reply { display: flex; gap: 6px; align-items: flex-end; margin-top: 2px; }
+.deck-session-reply-input {
+  flex: 1; min-width: 0; min-height: 44px; resize: vertical;
+  border: 1px solid var(--deck-edge); background: rgba(0, 0, 0, 0.25); color: inherit;
+  border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 12.5px; line-height: 1.4;
+}
+.deck-session-reply-input:focus { outline: 1px solid var(--deck-accent); outline-offset: -1px; }
+.deck-session-effect { margin: 0; font-size: 11px; color: var(--deck-muted); }
+.deck-session-meta {
+  margin: 0; font-size: 10.5px; color: var(--deck-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.deck-session-path { font-family: var(--font-mono); user-select: text; }
+
+/* The rest of an expanded card: raw text, facts, detail, what each answer does. */
+.deck-card-summary-open {
+  display: block; -webkit-line-clamp: unset; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+.deck-card-summary:not(.deck-card-summary-open) { cursor: pointer; }
+.deck-card-raw-text { margin: 2px 0 6px; font-size: 11.5px; color: var(--deck-soft); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.deck-card-detail { margin: 2px 0 6px; }
+.deck-card-facts { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--deck-soft); user-select: text; cursor: text; }
+.deck-card-facts li { margin: 1px 0; user-select: text; }
+.deck-card-consequences { list-style: none; margin: 6px 0 0; padding: 0; font-size: 11px; color: var(--deck-muted); user-select: text; cursor: text; }
+.deck-card-consequences li { display: flex; gap: 6px; margin: 1px 0; user-select: text; }
+.deck-card-consequence-key { flex: none; font-weight: 650; color: var(--deck-soft); }
+.deck-card-consequence-text { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.deck-ny-body, .deck-ny-title, .deck-card-summary, .deck-card-fairy, .deck-card-title { user-select: text; }
+
+/* ── the agent fairy mark (FairyMark.tsx; palette electron/agent-fairies.json) ──
+   The same fairy as the desk orb and the Discord avatars: a white-hot core in
+   the agent's bloom, two small wings in its colour. Swept = Hera's wings, ring =
+   a ring-shaped glow. */
+.fairy-mark {
+  position: relative; display: inline-block; flex: none; vertical-align: middle;
+  width: var(--fm-size, 14px); height: var(--fm-size, 14px); margin: 0 4px; border-radius: 50%;
+  background: radial-gradient(circle, #fff 0%, var(--fm-core, #fff) 26%, var(--fm-color) 58%, rgba(255, 255, 255, 0) 100%);
+  box-shadow: 0 0 6px 1px var(--fm-glow);
+}
+.fairy-mark::before,
+.fairy-mark::after {
+  content: ''; position: absolute; top: 12%; width: 55%; height: 38%; border-radius: 50%;
+  background: var(--fm-wing); border: 0.5px solid rgba(255, 255, 255, 0.45);
+}
+.fairy-mark::before { right: 72%; transform: rotate(18deg); }
+.fairy-mark::after { left: 72%; transform: rotate(-18deg); }
+.fairy-mark-swept::before,
+.fairy-mark-swept::after { height: 26%; border-radius: 0 80% 20% 80%; }
+.fairy-mark-ring { outline: 1px solid var(--fm-glow); outline-offset: 1px; }
+
+/* A stage's handle (src/stage/StageHandles.tsx): a small chip over a group of bodies; drag it to
+   move the whole stage. It is drawn DOM, so the window takes the pointer there. */
+.stage-handle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--deck-edge, rgba(214, 236, 255, 0.35));
+  background: var(--bead-bg, rgba(10, 14, 24, 0.9));
+  color: var(--bead-fg, #eef6ff);
+  font: 600 11px/1.2 system-ui, sans-serif;
+  white-space: nowrap;
+  cursor: grab;
+  user-select: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.stage-handle:active {
+  cursor: grabbing;
+}
+
+.stage-handle-grip {
+  font-size: 14px;
+  opacity: 0.75;
+}

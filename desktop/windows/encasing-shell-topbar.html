@@ -93,6 +93,16 @@
     background: #0D111A; border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 35%, transparent); color: var(--accent-primary, #00E5FF);
     padding: 3px 6px; border-radius: 5px; font-size: 9.5px; letter-spacing: 0.4px;
   }
+  .layout-btn {
+    padding: 3px 7px; border-radius: 5px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px;
+    color: #CBD5E1; background: #0E1320; border: 1px solid #1E293B;
+  }
+  .layout-btn:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; background: #141A28; }
+  .layout-btn.zen {
+    color: var(--accent-primary, #00E5FF);
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 14%, #090C12);
+    border-color: color-mix(in srgb, var(--accent-primary, #00E5FF) 55%, transparent);
+  }
   @media (max-width: 1520px) {
     .bar { padding: 0 5px; gap: 4px; }
     .grp { gap: 2px; }
@@ -126,6 +136,7 @@
   <button class="center" id="clock" data-cmd="app.calendar" title="Click: Calendar · Right-click: Mission Control Calendar (:9446/calendar)">--</button>
 
   <div class="grp grp-right">
+    <button class="layout-btn" id="layoutBtn" title="Command Cockpit — Click to enter Zen Mode (Ctrl+Shift+A)">◫</button>
     <button class="rec-pill" id="recBtn" title="Screen Recording Active — Click to Stop / Toggle">
       <span class="rec-dot"></span><span id="recLabel">REC</span>
     </button>
@@ -177,11 +188,12 @@
 (() => {
   const api = window.aitherShell || {};
   const DARKGLASS_PRESETS = [
-    { name: "Aither Cyan", bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
-    { name: "Sakura Neon", bg_base: "#0c0810", bg_surface: "#140e1a", accent_primary: "#F472B6", accent_secondary: "#C084FC" },
-    { name: "Emerald Matrix", bg_base: "#070c0a", bg_surface: "#0d1612", accent_primary: "#22C55E", accent_secondary: "#00E5FF" },
-    { name: "Solar Gold", bg_base: "#0c0a07", bg_surface: "#16120c", accent_primary: "#FACC15", accent_secondary: "#F59E0B" },
-    { name: "Obsidian Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#A78BFA", accent_secondary: "#38BDF8" },
+    { id: "aither", preset: "aither", name: "Aither Cyan", bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
+    { id: "hearth", preset: "hearth", name: "Hearth Ember", bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
+    { id: "violet", preset: "violet", name: "Obsidian Violet", bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
+    { id: "gargbot", preset: "gargbot", name: "GargBot Gold", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
+    { id: "emerald", preset: "emerald-matrix", name: "Emerald Matrix", bg_base: "#070c0a", bg_surface: "#0d1612", accent_primary: "#22C55E", accent_secondary: "#00E5FF" },
+    { id: "sakura", preset: "sakura-neon", name: "Sakura Neon", bg_base: "#0c0810", bg_surface: "#140e1a", accent_primary: "#F472B6", accent_secondary: "#C084FC" },
   ];
   let themeIdx = 0;
   let micMuted = false;
@@ -191,10 +203,13 @@
     if (!p || typeof p !== "object") return;
     const r = document.documentElement.style;
     for (const [k, v] of Object.entries(p)) {
-      if (v && k !== "name") r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+      if (v && k !== "name" && k !== "id" && k !== "preset") {
+        r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+      }
     }
+    const pid = String(p.id || p.preset || "").toLowerCase();
     const accent = String(p.accent_primary || "").toUpperCase();
-    const match = DARKGLASS_PRESETS.findIndex((x) => x.accent_primary.toUpperCase() === accent);
+    const match = DARKGLASS_PRESETS.findIndex((x) => (pid && (x.id === pid || x.preset === pid)) || x.accent_primary.toUpperCase() === accent);
     if (match >= 0) themeIdx = match;
     const tb = document.getElementById("themeBtn");
     if (tb) {
@@ -399,14 +414,41 @@
     if (!ws || !ws.active) return;
     const lbl = document.getElementById("workspaceName");
     const pill = document.getElementById("workspacePill");
-    if (lbl) lbl.textContent = ws.active;
+    const displayName = ws.activeBrand || ws.active;
+    if (lbl) lbl.textContent = displayName;
     if (pill) {
       const det = ws.detected && ws.detected !== ws.active ? ` · detected: ${ws.detected}` : "";
-      pill.title = `Workspace: ${ws.active}${det} (Click: switch · Right-click: Workspace Settings)`;
+      pill.title = `Workspace: ${displayName}${det} (Click: switch · Right-click: Workspace Settings)`;
     }
     const hubLbl = document.getElementById("userHubLabel");
     if (hubLbl && ws.userLabel) hubLbl.textContent = String(ws.userLabel).slice(0, 12);
   }
+
+  function syncShellState(st) {
+    const btn = document.getElementById("layoutBtn");
+    if (!btn || !st || typeof st !== "object") return;
+    const isZen = Boolean(st.zen || st.layoutMode === "zen" || st.layout_mode === "zen");
+    btn.classList.toggle("zen", isZen);
+    btn.textContent = isZen ? "✦ Zen" : "◫";
+    btn.title = isZen
+      ? "Zen Mode active — Click to return to Command Cockpit (Ctrl+Shift+A)"
+      : "Command Cockpit — Click to enter Zen Mode (Ctrl+Shift+A)";
+  }
+
+  document.getElementById("layoutBtn")?.addEventListener("click", async () => {
+    try {
+      if (typeof api.toggleZen === "function") {
+        const next = await api.toggleZen();
+        if (next) syncShellState(next);
+      } else {
+        api.run?.("shell.layout-toggle");
+      }
+    } catch {
+      api.run?.("shell.layout-toggle");
+    }
+  });
+  api.onShellState?.(syncShellState);
+  api.getShellState?.().then(syncShellState).catch(() => {});
 
   document.getElementById("workspacePill")?.addEventListener("click", async () => {
     const ws = await api.openWorkspaceMenu?.();

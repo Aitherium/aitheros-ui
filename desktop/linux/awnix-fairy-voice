@@ -18,6 +18,8 @@ CLI:
   awnix-fairy-voice --read-now         # have the fairy read the top open decision card aloud
   awnix-fairy-voice --read-card <id>   # have the fairy read a specific decision card aloud
   awnix-fairy-voice --say "text"       # speak a line through the fairy in Chatterbox-Turbo
+  awnix-fairy-voice --enroll-voice [s] # record & enroll local + cloud voiceprint profile
+  awnix-fairy-voice --test-voice [s]   # test live voice against enrolled voiceprint profile
   awnix-fairy-voice --self-test        # verify card matching, speech hygiene & spirit routing
 """
 from __future__ import annotations
@@ -49,6 +51,7 @@ DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
 MESH_CLONER_URLS: Tuple[str, ...] = (
+    "https://100.64.0.2:8768",
     "http://100.64.0.2:8768",
     "https://100.64.0.2:8084",
     "http://100.64.0.1:8768",
@@ -58,6 +61,315 @@ TOKEN_FILE = Path.home() / ".aither/harness_token"
 SESSION_BEARER_FILE = Path.home() / ".aither/session-bearer"
 VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
 FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
+VOICE_SENSE_CFG_FILE = Path.home() / ".config/awnix/voice-sense.json"
+VOICE_PROFILE_FILE = Path.home() / ".config/awnix/voice-profile.json"
+
+DEFAULT_VOICE_SENSE_CFG: Dict[str, Any] = {
+    "ambient_snr_db": 6.0,
+    "max_distance_m": 2.2,
+    "smart_gate_enabled": True,
+    "voice_profile_enforce": True,
+    "voice_profile_threshold": 0.78,
+}
+
+
+def load_voice_sense_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_VOICE_SENSE_CFG)
+    p = path or VOICE_SENSE_CFG_FILE
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+    except Exception:
+        pass
+    return cfg
+
+
+def save_voice_sense_config(updates: Dict[str, Any], path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or VOICE_SENSE_CFG_FILE
+    cfg = load_voice_sense_config(p)
+    for k, v in (updates or {}).items():
+        if k in DEFAULT_VOICE_SENSE_CFG:
+            cfg[k] = v
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return cfg
+
+
+def _extract_local_voiceprint(raw_pcm: bytes) -> Optional[List[float]]:
+    """Lightweight 24-dim L2-normalized log-spectral voiceprint (zero external ML deps, <5ms)."""
+    try:
+        import numpy as np
+        n_even = len(raw_pcm) - (len(raw_pcm) % 2)
+        if n_even < SAMPLE_RATE // 2:
+            return None
+        sig = np.frombuffer(raw_pcm[:n_even], dtype="<i2").astype(np.float64) / 32768.0
+        sig = sig - float(np.mean(sig))
+        # Trim silence frames
+        win = 512
+        hop = 256
+        frames = []
+        for i in range(0, max(0, sig.size - win), hop):
+            seg = sig[i:i + win]
+            if float(np.sqrt(np.mean(seg * seg))) >= 0.012:
+                frames.append(seg)
+        if len(frames) < 4:
+            return None
+        hann = np.hanning(win)
+        acc = np.zeros(win // 2 + 1, dtype=np.float64)
+        for seg in frames[:200]:
+            spec = np.abs(np.fft.rfft(seg * hann)) ** 2
+            acc += spec
+        acc /= max(1, len(frames[:200]))
+        freqs = np.fft.rfftfreq(win, d=1.0 / SAMPLE_RATE)
+        # 24 log-spaced bands from 80Hz to 6800Hz
+        edges = np.geomspace(80.0, 6800.0, 25)
+        vec = []
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            mask = (freqs >= lo) & (freqs < hi)
+            e = float(np.mean(acc[mask])) if np.any(mask) else 1e-12
+            vec.append(math.log10(max(e, 1e-12)))
+        arr = np.array(vec, dtype=np.float64)
+        arr = arr - float(np.mean(arr))
+        norm = float(np.linalg.norm(arr))
+        if norm < 1e-9:
+            return None
+        return [round(float(x / norm), 6) for x in arr]
+    except Exception:
+        return None
+
+
+def _verify_local_voiceprint(raw_pcm: bytes, threshold: float = 0.78) -> Optional[Tuple[bool, str]]:
+    """Verify against local enrolled voice profile (~/.config/awnix/voice-profile.json) if present."""
+    try:
+        if not VOICE_PROFILE_FILE.is_file():
+            return None
+        doc = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+        centroid = doc.get("centroid")
+        if not isinstance(centroid, list) or len(centroid) < 12:
+            return None
+        vec = _extract_local_voiceprint(raw_pcm)
+        if vec is None or len(vec) != len(centroid):
+            return None
+        sim = sum(float(a) * float(b) for a, b in zip(vec, centroid))
+        if sim < float(threshold):
+            return (False, f"local_voiceprint_mismatch(sim={sim:.2f}<{threshold:.2f})")
+        # Gentle online EMA adaptation on strong matches so the profile keeps learning
+        if sim >= 0.90:
+            alpha = 0.04
+            new_c = [float(c) * (1.0 - alpha) + float(v) * alpha for c, v in zip(centroid, vec)]
+            nrm = math.sqrt(sum(x * x for x in new_c)) or 1.0
+            doc["centroid"] = [round(x / nrm, 6) for x in new_c]
+            doc["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                tmp = VOICE_PROFILE_FILE.parent / f".{VOICE_PROFILE_FILE.name}.{os.getpid()}.tmp"
+                tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, VOICE_PROFILE_FILE)
+            except Exception:
+                pass
+        return (True, f"local_voiceprint_ok(sim={sim:.2f})")
+    except Exception:
+        return None
+
+
+def _enroll_voice_profile(duration_s: float = 6.0) -> Dict[str, Any]:
+    """Record a short voice sample via pw-record and update ~/.config/awnix/voice-profile.json."""
+    dur = max(3.0, min(15.0, float(duration_s)))
+    _osd(
+        f"🎙 Recording Voice Profile ({int(dur)}s)",
+        "Speak naturally now — e.g. 'Hey Aither, check my system status and tell me what's running.'",
+    )
+    proc = subprocess.Popen(
+        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    chunks: List[bytes] = []
+    target_bytes = int(SAMPLE_RATE * 2 * dur)
+    got = 0
+    try:
+        assert proc.stdout is not None
+        while got < target_bytes:
+            buf = proc.stdout.read(min(4096, target_bytes - got))
+            if not buf:
+                break
+            chunks.append(buf)
+            got += len(buf)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            proc.kill()
+    raw = b"".join(chunks)
+    vec = _extract_local_voiceprint(raw)
+    if vec is None:
+        _osd("⚠ Voice Profile Failed", "Too quiet or mic muted — unmute mic and speak clearly.")
+        return {"ok": False, "error": "too_quiet_or_empty"}
+
+    samples: List[List[float]] = []
+    try:
+        if VOICE_PROFILE_FILE.is_file():
+            prev = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(prev, dict) and isinstance(prev.get("samples"), list):
+                samples = [s for s in prev["samples"] if isinstance(s, list) and len(s) == len(vec)]
+    except Exception:
+        samples = []
+    samples.append(vec)
+    if len(samples) > 8:
+        samples = samples[-8:]
+    centroid = [sum(s[i] for s in samples) / len(samples) for i in range(len(vec))]
+    nrm = math.sqrt(sum(x * x for x in centroid)) or 1.0
+    centroid = [round(x / nrm, 6) for x in centroid]
+    doc = {
+        "version": 1,
+        "samples_count": len(samples),
+        "samples": samples,
+        "centroid": centroid,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    VOICE_PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = VOICE_PROFILE_FILE.parent / f".{VOICE_PROFILE_FILE.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, VOICE_PROFILE_FILE)
+
+    cloud_synced = False
+    try:
+        tok = _read_cloud_token()
+        if tok:
+            import io
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(raw)
+            body = json.dumps({
+                "audio_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                "sample_rate": SAMPLE_RATE,
+                "device_label": NODE_ID,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{HOME_SENTINEL_BASE}/me/biometrics/enroll",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": CLOUD_UA,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.5) as r:
+                if 200 <= getattr(r, "status", 200) < 300:
+                    cloud_synced = True
+    except Exception:
+        cloud_synced = False
+
+    sync_note = " (synced to cloud)" if cloud_synced else ""
+    _osd(
+        "✓ Voice Profile Saved",
+        f"Learned sample #{len(samples)}{sync_note} — Aither will now match your voice and reject room chatter.",
+    )
+    return {
+        "ok": True,
+        "samples_count": len(samples),
+        "path": str(VOICE_PROFILE_FILE),
+        "cloud_synced": cloud_synced,
+    }
+
+
+def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
+    """Record a short voice sample via pw-record and score cosine similarity against ~/.config/awnix/voice-profile.json."""
+    vs_cfg = load_voice_sense_config()
+    threshold = float(vs_cfg.get("voice_profile_threshold", 0.78))
+    centroid: Optional[List[float]] = None
+    try:
+        if VOICE_PROFILE_FILE.is_file():
+            doc = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+            c = doc.get("centroid") if isinstance(doc, dict) else None
+            if isinstance(c, list) and len(c) >= 12:
+                centroid = [float(x) for x in c]
+    except Exception:
+        centroid = None
+
+    if centroid is None:
+        _osd("⚠ Voice Test — Not Enrolled", "No voice profile found. Run --enroll-voice first.")
+        return {
+            "ok": False,
+            "enrolled": False,
+            "similarity": 0.0,
+            "threshold": round(threshold, 4),
+            "passed": False,
+            "error": "not_enrolled",
+        }
+
+    dur = max(1.5, min(15.0, float(duration_s)))
+    _osd(
+        f"🎙 Testing Voice Match ({int(round(dur))}s)",
+        "Speak naturally now to verify your voice profile...",
+    )
+    proc = subprocess.Popen(
+        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    chunks: List[bytes] = []
+    target_bytes = int(SAMPLE_RATE * 2 * dur)
+    got = 0
+    try:
+        assert proc.stdout is not None
+        while got < target_bytes:
+            buf = proc.stdout.read(min(4096, target_bytes - got))
+            if not buf:
+                break
+            chunks.append(buf)
+            got += len(buf)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            proc.kill()
+
+    raw = b"".join(chunks)
+    vec = _extract_local_voiceprint(raw)
+    if vec is None or len(vec) != len(centroid):
+        _osd("⚠ Voice Test: FAIL", "Too quiet or mic muted — unmute mic and speak clearly.")
+        return {
+            "ok": False,
+            "enrolled": True,
+            "similarity": 0.0,
+            "threshold": round(threshold, 4),
+            "passed": False,
+            "error": "too_quiet_or_empty",
+        }
+
+    dot = sum(float(a) * float(b) for a, b in zip(vec, centroid))
+    n_vec = math.sqrt(sum(float(a) * float(a) for a in vec)) or 1.0
+    n_cen = math.sqrt(sum(float(b) * float(b) for b in centroid)) or 1.0
+    sim = dot / (n_vec * n_cen)
+    passed = sim >= threshold
+    verdict = "PASS" if passed else "FAIL"
+    icon = "✓" if passed else "✕"
+    _osd(
+        f"{icon} Voice Test: {verdict} ({sim:.2f} / {threshold:.2f})",
+        f"Cosine similarity {sim:.3f} vs threshold {threshold:.2f} — "
+        f"{'Voice matched!' if passed else 'Voice did not match profile.'}",
+    )
+    return {
+        "ok": True,
+        "enrolled": True,
+        "similarity": round(sim, 4),
+        "threshold": round(threshold, 4),
+        "passed": bool(passed),
+    }
+FAIRY_PLAY_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-fairy-play.pid"
+_EXT_CALL_CACHE: Dict[str, Any] = {"ts": 0.0, "busy": False, "app": ""}
 VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
 CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://app.aitherium.com/api/decisions")
 HOME_SENTINEL_BASE = os.environ.get("AITHER_HOME_SENTINEL_URL", "https://app.aitherium.com/api/tutor").rstrip("/")
@@ -138,7 +450,26 @@ LOCAL_LLM_URL = os.environ.get(
     "AWNIX_LOCAL_LLM_URL",
     f"http://127.0.0.1:{os.environ.get('AWNIX_MODEL_PORT', '10000')}/v1/chat/completions",
 )
-LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "bonsai-selfhost")
+LOCAL_LLM_MODEL = os.environ.get("AWNIX_VOICE_MODEL", "default")
+_LOCAL_LLM_MODEL_CACHE: Dict[str, Any] = {"ts": 0.0, "model": LOCAL_LLM_MODEL}
+
+
+def _resolve_local_llm_model() -> str:
+    """Resolve live model id from local 127.0.0.1:10000/health so card-converse matches RTX 5070 awzeal."""
+    now = time.monotonic()
+    if (now - float(_LOCAL_LLM_MODEL_CACHE.get("ts") or 0.0)) < 30.0 and _LOCAL_LLM_MODEL_CACHE.get("model"):
+        return str(_LOCAL_LLM_MODEL_CACHE["model"])
+    m = LOCAL_LLM_MODEL
+    try:
+        base = LOCAL_LLM_URL.split("/v1/", 1)[0].rstrip("/")
+        with urllib.request.urlopen(f"{base}/health", timeout=0.6) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(d, dict) and d.get("model"):
+            m = str(d["model"]).strip()
+    except Exception:
+        pass
+    _LOCAL_LLM_MODEL_CACHE.update({"ts": now, "model": m})
+    return m
 _ENV_AGENT_CHAT_URL = os.environ.get("AWNIX_AGENT_CHAT_URL", "").strip()
 _ENV_AGENT_PORT = os.environ.get("AWNIX_AGENT_PORT", "").strip()
 AGENT_CHAT_URL = _ENV_AGENT_CHAT_URL or f"http://127.0.0.1:{_ENV_AGENT_PORT or '10001'}/chat"
@@ -146,10 +477,12 @@ DAEMON_TOKEN_FILE = Path.home() / ".aither/daemon-token"
 ROOM_EAR_PORT = int(os.environ.get("AWNIX_ROOM_EAR_PORT", "47942"))
 ROOM_NODE_NAME = os.environ.get("AWNIX_NODE_NAME", "").strip() or socket.gethostname()
 
-_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|hey\s+fairy)\b", re.IGNORECASE)
+_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b", re.IGNORECASE)
 _WAKE_START_RE = re.compile(
     r"^\s*(?:(?:uh+|um+|oh+|so+|well+|please+)[\s,]+)*"
-    r"(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|hey\s+fairy)\b[\s,:\-?!]*",
+    r"(?:(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b|"
+    r"(?:hey|hi|ok|okay|yo)[\s,]+(?:(?:hey|hi)[\s,]+)?(?:either|third)\b|"
+    r"either\s*[.?!]*$)[\s,:\-?!]*",
     re.IGNORECASE,
 )
 _NO_CONTEXT_REPLY_RE = re.compile(
@@ -159,15 +492,168 @@ _FOLLOWUP_KEEP_WORDS = {
     "stop", "pause", "repeat", "read", "skip", "why", "how", "details", "continue", "more", "what", "explain", "fix",
 }
 _EXTERNAL_MIC_APPS = (
-    "chromium", "chrome", "electron", "antigravity", "obs", "zoom", "discord", "firefox", "awnix-dictate", "brave", "edge",
+    "chromium", "chrome", "electron", "antigravity", "obs", "zoom", "discord", "firefox",
+    "awnix-dictate", "brave", "edge", "teams", "slack", "meet", "jitsi", "skype",
+    "webex", "telegram", "signal", "mumble", "vivaldi", "zen-browser", "librewolf", "webrtc",
 )
 _SELF_MIC_BINARIES = {"pw-record", "arecord", "awnix-fairy-voice", "pipewire", "wireplumber"}
+_INTERNAL_PW_NODE_PREFIXES = ("echo-cancel", "aither_echo_cancel", "pw-record", "arecord")
 _DICTATE_LAST_ACTIVE_MONO: float = 0.0
 _DICTATE_COOLDOWN_S: float = 4.0
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_API_URL", "https://app.aitherium.com/api/relay").rstrip("/")
 MIRROR_CONTEXT_URL = os.environ.get("AITHER_MIRROR_CONTEXT_URL", "http://100.64.0.2:8209/context")
 CONTEXTD_URL = os.environ.get("AWNIX_CONTEXTD_URL", "http://127.0.0.1:9447/context")
+CONTEXTD_BASE = CONTEXTD_URL.rsplit("/", 1)[0] if "/context" in CONTEXTD_URL else CONTEXTD_URL.rstrip("/")
+VISION_LOOK_URL = f"{CONTEXTD_BASE}/vision/look"
+CONTEXTD_EVENTS_URL = f"{CONTEXTD_BASE}/events"
+CONTEXTD_ATTENTION_URL = f"{CONTEXTD_BASE}/attention"
 ACTIVE_SESSION_CTX_FILE = Path.home() / ".aither/active-session-context.json"
+_LATEST_VISION_FLAG: Dict[str, Any] = {}
+_VISION_FLAG_LOCK = threading.Lock()
+
+_CAMERA_VISION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:can|could|do|did|are)\s+you\s+(?:actually\s+|really\s+)?see\s+(?:me|my\s+(?:face|hand|hands|fingers|desk|room|shirt|head)|who'?s\s+here)|"
+    r"you\s+(?:can|actually)\s+see\s+me|"
+    r"how\s+many\s+fingers(?:\s+am\s+i|\s+do\s+you|\s+are)?|"
+    r"what\s+(?:am\s+i|is\s+in\s+my)\s+(?:holding|wearing|doing|showing|pointing\s+at)|"
+    r"am\s+i\s+(?:nodding|waving|smiling|holding|looking)|"
+    r"(?:look|take\s+a\s+look)\s+(?:at\s+me|at\s+this\s+in\s+my\s+hand|through\s+the\s+camera|on\s+camera)|"
+    r"what\s+do\s+you\s+see(?:\s+right\s+now|\s+on\s+(?:the\s+)?camera)?|"
+    r"who(?:'s|\s+is)\s+(?:behind\s+me|in\s+(?:the\s+)?room|here\s+with\s+me)|"
+    r"what(?:'s|\s+is)\s+behind\s+me"
+    r")\b"
+)
+_SCREEN_VISION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:can|could|do)\s+you\s+(?:actually\s+)?see\s+(?:my|the)\s+screen|"
+    r"what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen|"
+    r"(?:look|peek|glance)\s+at\s+(?:my|the)\s+screen|"
+    r"(?:read|check|explain|fix|debug|describe|summarize)\s+.{0,40}\bon\s+(?:my|the)\s+screen|"
+    r"read\s+(?:my|the)\s+screen|"
+    r"what\s+am\s+i\s+looking\s+at(?:\s+on\s+(?:my|the)\s+screen)?|"
+    r"what(?:'s|\s+is)\s+this\s+(?:error|popup|dialog|warning)\s+on\s+(?:my|the)\s+screen"
+    r")\b"
+)
+_VISION_ACTION_RE = re.compile(
+    r"(?i)\b(?:fix|repair|debug|patch|refactor|deploy|run|execute|restart|install|commit|push|click|open|close|search\s+the\s+web|look\s+up)\b"
+)
+_DIRECT_AITHER_Q_RE = re.compile(
+    r"(?i)(?:\b(?:can\s+you|could\s+you|do\s+you|are\s+you|did\s+you|will\s+you|how\s+many|what\s+do\s+you|who\s+are\s+you)\b)"
+)
+
+
+def classify_visual_query(text: str) -> Optional[str]:
+    """Return 'camera', 'screen', 'both', or None when an utterance asks Aither to look live."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    has_cam = bool(_CAMERA_VISION_RE.search(s))
+    has_scr = bool(_SCREEN_VISION_RE.search(s))
+    if has_cam and has_scr:
+        return "both"
+    if has_scr:
+        return "screen"
+    if has_cam:
+        return "camera"
+    return None
+
+
+def is_pure_visual_query(text: str) -> bool:
+    """True when the user is asking what Aither sees without also requesting a tool/code action."""
+    return classify_visual_query(text) is not None and not bool(_VISION_ACTION_RE.search(text or ""))
+
+
+def _format_vision_context_lines(vis: Any) -> List[str]:
+    """Format fresh awpredict camera/screen observations from contextd /context into prompt lines."""
+    if not isinstance(vis, dict) or not vis.get("enabled", True):
+        return []
+    out: List[str] = []
+    cam = vis.get("camera") if isinstance(vis.get("camera"), dict) else {}
+    scr = vis.get("screen") if isinstance(vis.get("screen"), dict) else {}
+    if cam.get("summary") and cam.get("age_s") is not None and float(cam.get("age_s")) <= 90.0:
+        gest = str(cam.get("gesture_or_cue") or "none")
+        g_tag = f", cue={gest}" if gest and gest != "none" else ""
+        out.append(f"Camera ({cam['age_s']}s ago{g_tag}, surprise={cam.get('z_score', 0)}): {str(cam['summary'])[:180]}")
+    if scr.get("summary") and not scr.get("redacted") and scr.get("age_s") is not None and float(scr.get("age_s")) <= 90.0:
+        gest = str(scr.get("gesture_or_cue") or "none")
+        g_tag = f", cue={gest}" if gest and gest != "none" else ""
+        out.append(f"Screen ({scr['age_s']}s ago{g_tag}, surprise={scr.get('z_score', 0)}): {str(scr['summary'])[:180]}")
+    flags = vis.get("recent_flags") if isinstance(vis.get("recent_flags"), list) else []
+    if flags:
+        top_f = flags[-1]
+        if isinstance(top_f, dict) and (time.time() - float(top_f.get("ts") or 0.0)) <= 60.0:
+            reason = str(top_f.get("attention_reason") or top_f.get("summary") or "").strip()
+            if reason:
+                out.append(f"Visual attention flag ({top_f.get('source', 'vision')}): {reason[:160]}")
+    with _VISION_FLAG_LOCK:
+        lf = dict(_LATEST_VISION_FLAG)
+    if lf and (time.time() - float(lf.get("ts") or 0.0)) <= 60.0:
+        reason = str(lf.get("attention_reason") or lf.get("summary") or "").strip()
+        if reason and not any(reason[:40] in ln for ln in out):
+            out.append(f"Live attention cue ({lf.get('source', 'vision')}): {reason[:160]}")
+    return out
+
+
+def _fetch_vision_context_snippet(timeout: float = 0.5) -> str:
+    """Fetch only the compact awpredict visual/screen context lines from awnix-contextd."""
+    try:
+        with urllib.request.urlopen(CONTEXTD_URL, timeout=timeout) as r:
+            ctx = json.loads(r.read().decode("utf-8", errors="replace"))
+        if isinstance(ctx, dict):
+            lines = _format_vision_context_lines(ctx.get("vision"))
+            if lines:
+                return "[VISUAL & SCREEN CONTEXT (awpredict + awvision)]\n" + "\n".join(lines)
+    except Exception:
+        pass
+    return ""
+
+
+def _call_contextd_vision_look(
+    source: str,
+    prompt: str,
+    *,
+    voice_mode: bool = True,
+    timeout: float = 14.0,
+) -> Optional[Dict[str, Any]]:
+    """Request an immediate fresh live frame + VLM answer via awnix-contextd POST /vision/look."""
+    payload = json.dumps(
+        {
+            "source": source,
+            "prompt": prompt,
+            "voice_mode": voice_mode,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        VISION_LOOK_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            res = json.loads(r.read().decode("utf-8", errors="replace"))
+            if isinstance(res, dict):
+                return res
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8", errors="replace"))
+            if isinstance(body, dict):
+                return body
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] contextd /vision/look unavailable ({exc}); trying in-process fallback", flush=True)
+        try:
+            _here = str(Path(__file__).resolve().parent)
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            import awnix_vision_predict as _vp
+
+            return _vp.VisionPredictCoordinator().look_now(source=source, prompt=prompt, voice_mode=voice_mode)
+        except Exception as exc2:
+            print(f"[awnix-fairy-voice] in-process vision fallback error: {exc2}", flush=True)
+    return None
 
 
 def _is_cold_wake_utterance(txt: str) -> bool:
@@ -520,8 +1006,76 @@ def _is_dictate_active() -> bool:
     return False
 
 
-def _is_external_mic_busy(pactl_output: Optional[str] = None) -> Tuple[bool, str]:
-    """Return (True, app_name) when another app (Chromium/Antigravity/Electron/etc.) is capturing the mic."""
+def _parse_pw_dump_call_busy(objs: Any) -> Tuple[bool, str]:
+    """Inspect PipeWire pw-dump JSON objects for active external mic capture or active video-call camera."""
+    if not isinstance(objs, list):
+        return (False, "")
+    my_pid = str(os.getpid())
+    camera_match = ""
+    for obj in objs:
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = obj.get("info") or {}
+        if not isinstance(info, dict):
+            continue
+        state = str(info.get("state") or "").strip().lower()
+        if state != "running":
+            continue
+        props = info.get("props") or {}
+        if not isinstance(props, dict):
+            continue
+        mc = str(props.get("media.class") or "").strip()
+        role = str(props.get("media.role") or "").strip().lower()
+        node_name = str(props.get("node.name") or "").strip()
+        node_desc = str(props.get("node.description") or "").strip()
+        app_name = str(props.get("application.name") or "").strip()
+        app_bin = str(props.get("application.process.binary") or "").strip()
+        app_pid = str(props.get("application.process.id") or "").strip()
+
+        if mc == "Stream/Input/Audio":
+            if app_pid and app_pid == my_pid:
+                continue
+            bin_s = app_bin.lower()
+            name_s = app_name.lower()
+            node_s = node_name.lower()
+            if bin_s in _SELF_MIC_BINARIES or any(x in name_s for x in ("pw-record", "arecord", "awnix-fairy-voice")):
+                continue
+            if node_s.startswith(_INTERNAL_PW_NODE_PREFIXES):
+                continue
+            if not app_name and not app_bin and role != "communication":
+                continue
+            hay = f"{bin_s} {name_s} {node_s}"
+            if role == "communication" or any(ext in hay for ext in _EXTERNAL_MIC_APPS):
+                return (True, app_name or app_bin or node_desc or node_name or "Call")
+        elif mc in ("Video/Source", "Stream/Input/Video") or role == "camera":
+            lbl = app_name or app_bin or node_desc or node_name or "Camera"
+            camera_match = f"Camera ({lbl})" if lbl.lower() != "camera" else "Camera"
+
+    if camera_match:
+        return (True, camera_match)
+    return (False, "")
+
+
+def _is_external_mic_busy(
+    pactl_output: Optional[str] = None,
+    pw_dump_objects: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, str]:
+    """Return (True, app_name) when another app (Chromium/Zoom/Discord/Camera/etc.) is in a call or capturing mic."""
+    if pw_dump_objects is not None:
+        return _parse_pw_dump_call_busy(pw_dump_objects)
+
+    if pactl_output is None and shutil.which("pw-dump"):
+        try:
+            raw_pw = subprocess.check_output(
+                ["pw-dump"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            )
+            return _parse_pw_dump_call_busy(json.loads(raw_pw or "[]"))
+        except Exception:
+            pass
+
     raw = pactl_output
     if raw is None:
         if not shutil.which("pactl"):
@@ -559,11 +1113,23 @@ def _is_external_mic_busy(pactl_output: Optional[str] = None) -> Tuple[bool, str
     return (False, "")
 
 
+def _cached_external_call_busy(force: bool = False) -> Tuple[bool, str]:
+    """Cached wrapper over _is_external_mic_busy (2s TTL) to avoid spawning pw-dump excessively."""
+    now = time.monotonic()
+    if not force and (now - float(_EXT_CALL_CACHE.get("ts") or 0.0)) < 2.0:
+        return (bool(_EXT_CALL_CACHE.get("busy")), str(_EXT_CALL_CACHE.get("app") or ""))
+    busy, app = _is_external_mic_busy()
+    _EXT_CALL_CACHE["ts"] = now
+    _EXT_CALL_CACHE["busy"] = bool(busy)
+    _EXT_CALL_CACHE["app"] = str(app or "")
+    return (bool(busy), str(app or ""))
+
+
 def _fetch_active_session_context(timeout: float = 1.2) -> str:
     """Fetch compact live workspace (awnix-contextd) + mirrored Antigravity session context from Relay."""
     lines: List[str] = []
 
-    # 1. Local awnix-contextd (:9447/context) -> active app + window title
+    # 1. Local awnix-contextd (:9447/context) -> active app + window title + awpredict visual context
     try:
         with urllib.request.urlopen(CONTEXTD_URL, timeout=min(0.45, timeout)) as r:
             ctx = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -572,6 +1138,8 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
             title = str(ctx.get("active_title") or "").strip()
             if app or title:
                 lines.append(f"Active window: {app} — {title[:120]}")
+            vis_lines = _format_vision_context_lines(ctx.get("vision"))
+            lines.extend(vis_lines)
     except Exception:
         pass
 
@@ -654,7 +1222,7 @@ def _fetch_active_session_context(timeout: float = 1.2) -> str:
 
     if not lines:
         return ""
-    return "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]\n" + "\n".join(lines)[:760]
+    return "[ACTIVE WORKSPACE & ANTIGRAVITY SESSION CONTEXT]\n" + "\n".join(lines)[:1050]
 
 
 def _read_daemon_token() -> str:
@@ -686,13 +1254,36 @@ def _ask_aither_agent(
     session_id: str = "fairy-desktop",
     card_ctx: Optional[Dict[str, Any]] = None,
     recalled: str = "",
+    extra_context: str = "",
     timeout: float = 95.0,
 ) -> Optional[Dict[str, Any]]:
     """Call persistent awsh-agent (:10001/chat) with 2,060 MCP tools, shell_exec, and Anti-Lazy Stop-Gate."""
     tok = _read_daemon_token()
     if not tok:
         return None
-    parts = [f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown.]"]
+    parts = [
+        f"[Voice mode on {ROOM_NODE_NAME} — reply in 1-3 crisp spoken sentences, zero markdown. "
+        "Sight rule: NEVER claim you see David, a gesture, or his screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present below.]"
+    ]
+    if extra_context:
+        parts.append(extra_context[:900])
+    if "[VISUAL & SCREEN CONTEXT]" not in (extra_context or "") and "[LIVE CAMERA/SCREEN VIEW]" not in (extra_context or ""):
+        try:
+            _vreq = urllib.request.Request("http://127.0.0.1:9447/vision/config", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(_vreq, timeout=0.4) as _vr:
+                _vj = json.loads(_vr.read().decode("utf-8", errors="replace"))
+            _vis = (_vj or {}).get("vision") or {}
+            _cam = _vis.get("camera") or {}
+            _scr = _vis.get("screen") or {}
+            _vlines = []
+            if _vis.get("camera_stream_active") and _cam.get("summary"):
+                _vlines.append(f"Camera ({_cam.get('age_s', '?')}s ago, model={_cam.get('model', 'local')}): {_cam['summary']}")
+            if _vis.get("screen_watch_enabled") and _scr.get("summary"):
+                _vlines.append(f"Screen ({_scr.get('age_s', '?')}s ago): {_scr['summary']}")
+            if _vlines:
+                parts.append("[VISUAL & SCREEN CONTEXT]\n" + "\n".join(_vlines))
+        except Exception:
+            pass
     if card_ctx:
         parts.append(f"Active card [{card_ctx.get('id', '')}]: {card_ctx.get('title', '')}")
         if card_ctx.get("summary"):
@@ -829,8 +1420,11 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
 
 
 def _select_autonomous_harness(msg: str, installed: List[str]) -> str:
-    """Choose best available harness from health payload (prefer awdk unless claude requested)."""
+    """Choose best available harness from health payload (supports aither-tui, claude, awdk)."""
     norm = [str(h).strip().lower() for h in (installed or []) if str(h).strip()]
+    wants_tui = bool(re.search(r"(?i)\b(?:aither[- ]?tui|awsh[- ]?tui|use\s+tui|with\s+tui|open\s+tui)\b", msg or ""))
+    if wants_tui and "aither-tui" in norm:
+        return "aither-tui"
     wants_claude = bool(re.search(r"(?i)\b(?:use\s+claude|with\s+claude|@claude)\b", msg or ""))
     if wants_claude and "claude" in norm:
         return "claude"
@@ -838,6 +1432,8 @@ def _select_autonomous_harness(msg: str, installed: List[str]) -> str:
         return "awdk"
     if "awdk" in norm:
         return "awdk"
+    if "aither-tui" in norm:
+        return "aither-tui"
     if "aither" in norm:
         return "aither"
     return norm[0]
@@ -977,12 +1573,28 @@ def _read_cloud_tokens() -> List[str]:
                 if v and v not in tokens:
                     tokens.append(v)
             profs = d.get("profiles") or {}
-            for pname in ("api.aitherium.com", str(d.get("active_profile") or ""), "local"):
-                pv = profs.get(pname) or {}
-                if isinstance(pv, dict):
-                    v = str(pv.get("access_token") or "").strip()
-                    if v and v not in tokens:
-                        tokens.append(v)
+            if isinstance(profs, dict):
+                ordered = [
+                    str(d.get("active_profile") or ""),
+                    "api.aitherium.com",
+                    "idp.aitherium.com",
+                    "portal",
+                    "cloud",
+                    *profs.keys(),
+                ]
+                seen_p = set()
+                for pname in ordered:
+                    if not pname or pname == "local" or pname in seen_p:
+                        continue
+                    seen_p.add(pname)
+                    pv = profs.get(pname) or {}
+                    if isinstance(pv, dict):
+                        ep = str(pv.get("endpoint") or "").lower()
+                        if ep and "aitherium.com" not in ep:
+                            continue
+                        v = str(pv.get("access_token") or "").strip()
+                        if v and v not in tokens:
+                            tokens.append(v)
     except Exception:
         pass
     return tokens
@@ -993,14 +1605,186 @@ def _read_cloud_token() -> str:
     return toks[0] if toks else ""
 
 
-def _alerts_enabled() -> bool:
+def _read_fairy_alerts_cfg(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or FAIRY_CFG_FILE
     try:
-        if FAIRY_CFG_FILE.is_file():
-            d = json.loads(FAIRY_CFG_FILE.read_text(encoding="utf-8"))
-            return bool(d.get("enabled", True))
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                enabled = bool(d.get("enabled", True))
+                until = d.get("until")
+                if not enabled and until is not None:
+                    try:
+                        if time.time() >= float(until):
+                            return {"enabled": True, "until": None, "updated_at": float(d.get("updated_at") or 0.0)}
+                    except (TypeError, ValueError):
+                        pass
+                return {
+                    "enabled": enabled,
+                    "until": until if not enabled else None,
+                    "updated_at": float(d.get("updated_at") or 0.0),
+                }
     except Exception:
         pass
-    return True
+    return {"enabled": True, "until": None, "updated_at": 0.0}
+
+
+def _alerts_enabled() -> bool:
+    return bool(_read_fairy_alerts_cfg().get("enabled", True))
+
+
+def _signal_waybar_dnd() -> None:
+    if shutil.which("pkill"):
+        for sig in ("-RTMIN+12", "-RTMIN+10"):
+            try:
+                subprocess.run(
+                    ["pkill", sig, "waybar"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+
+def _stop_active_fairy_playback() -> None:
+    try:
+        if FAIRY_PLAY_PID_FILE.is_file():
+            pid = int(FAIRY_PLAY_PID_FILE.read_text(encoding="utf-8").strip())
+            if pid > 1:
+                os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    finally:
+        try:
+            FAIRY_PLAY_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _set_alerts_enabled(
+    enabled: bool,
+    *,
+    duration_min: Optional[float] = None,
+    notify_ui: bool = True,
+    show_osd: Optional[bool] = None,
+    path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    p = path or FAIRY_CFG_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    until = (now + float(duration_min) * 60.0) if (not enabled and duration_min and duration_min > 0) else None
+    doc: Dict[str, Any] = {"enabled": bool(enabled), "updated_at": round(now, 3)}
+    if until is not None:
+        doc["until"] = round(until, 3)
+    raw = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
+    tmp.write_bytes(raw)
+    os.replace(str(tmp), str(p))
+    if not enabled:
+        _stop_active_fairy_playback()
+    if notify_ui:
+        _sync_mako_fairy_mode(bool(enabled))
+        if enabled and shutil.which("systemctl"):
+            try:
+                env = _wayland_env()
+                r = subprocess.run(
+                    ["systemctl", "--user", "is-active", "--quiet", "awnix-fairy-voice.service"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if r.returncode != 0:
+                    subprocess.run(
+                        ["systemctl", "--user", "start", "awnix-fairy-voice.service"],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        check=False,
+                    )
+            except Exception:
+                pass
+        _signal_waybar_dnd()
+        want_osd = notify_ui if show_osd is None else bool(show_osd)
+        if want_osd:
+            if enabled:
+                _osd("🔊 Aither Fairy Alerts ON", "Decision cards & alerts will be read aloud (auto-muted on calls)")
+            else:
+                dur_s = f" for {int(duration_min)}m" if (duration_min and duration_min > 0) else ""
+                _osd("🔇 Aither Fairy Alerts Muted", f"Silent DND{dur_s} — cards still wait in your Inbox")
+    return doc
+
+
+def _waybar_inbox_payload(
+    *,
+    open_count: Optional[int] = None,
+    alerts_enabled: Optional[bool] = None,
+    call_busy: Optional[Tuple[bool, str]] = None,
+) -> Dict[str, str]:
+    n = open_count
+    if n is None:
+        n = 0
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:10001/decisions?status=open", timeout=1.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                items = d.get("decisions", d) if isinstance(d, dict) else d
+                if isinstance(items, list):
+                    n = len(items)
+        except Exception:
+            n = 0
+    enabled = _alerts_enabled() if alerts_enabled is None else bool(alerts_enabled)
+    in_call, call_app = _is_external_mic_busy() if call_busy is None else call_busy
+    cnt_txt = f" {n}" if n > 0 else ""
+    cards_desc = f"{n} pending decision card{'s' if n != 1 else ''}" if n > 0 else "No pending decision cards"
+    if not enabled:
+        return {
+            "text": f"\uf1f6{cnt_txt}",
+            "class": "dnd",
+            "tooltip": f"Aither Voice Alerts MUTED (DND) · {cards_desc} — Left: Inbox | Right: Unmute Aither (Super+Shift+D)",
+        }
+    if in_call:
+        app_lbl = call_app or "Call"
+        return {
+            "text": f"\uf1f6{cnt_txt}",
+            "class": "call-dnd",
+            "tooltip": f"Aither Auto-Muted (Call active: {app_lbl}) · {cards_desc} — Left: Inbox | Right: Manual DND (Super+Shift+D)",
+        }
+    return {
+        "text": f"\uf0a2{cnt_txt}",
+        "class": "waiting" if n > 0 else "clear",
+        "tooltip": f"{cards_desc} · Aither Voice ON — Left: Inbox | Right: Mute Aither Alerts (Super+Shift+D)",
+    }
+
+
+def _waybar_fairy_payload(
+    *,
+    alerts_enabled: Optional[bool] = None,
+    call_busy: Optional[Tuple[bool, str]] = None,
+) -> Dict[str, str]:
+    enabled = _alerts_enabled() if alerts_enabled is None else bool(alerts_enabled)
+    in_call, call_app = _is_external_mic_busy() if call_busy is None else call_busy
+    if not enabled:
+        return {
+            "text": "\U000f050b",
+            "class": "dnd",
+            "tooltip": "Aither Voice Alerts MUTED (DND) — Click: Unmute Aither (Super+Shift+D) | Right-click: Audio Controls",
+        }
+    if in_call:
+        app_lbl = call_app or "Call"
+        return {
+            "text": "\U000f050b",
+            "class": "call-dnd",
+            "tooltip": f"Aither Auto-Muted (Call active: {app_lbl}) — Click: Toggle Manual DND | Right-click: Audio Controls",
+        }
+    return {
+        "text": "\U000f050a",
+        "class": "on",
+        "tooltip": "Aither Voice Alerts ON — Click: Mute Aither (Super+Shift+D) | Right-click: Audio Controls",
+    }
 
 
 def _wayland_env() -> Dict[str, str]:
@@ -1055,6 +1839,12 @@ def _home_presence_state(force_refresh: bool = False) -> Dict[str, Any]:
     now = time.time()
     if not force_refresh and (now - float(_HOME_STATE_CACHE.get("ts") or 0.0)) < 20.0:
         return dict(_HOME_STATE_CACHE)
+    # Check local enrolled voice profile first (instant offline speaker verification)
+    vs_cfg = load_voice_sense_config()
+    if bool(vs_cfg.get("voice_profile_enforce", True)):
+        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
+        if local_res is not None:
+            return local_res
     tok = _read_cloud_token()
     if not tok:
         return dict(_HOME_STATE_CACHE)
@@ -1093,6 +1883,12 @@ def _post_ambient_telemetry(
     speech_detected: bool = False,
     duration_ms: int = 0,
 ) -> Optional[Dict[str, Any]]:
+    # Check local enrolled voice profile first (instant offline speaker verification)
+    vs_cfg = load_voice_sense_config()
+    if bool(vs_cfg.get("voice_profile_enforce", True)):
+        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
+        if local_res is not None:
+            return local_res
     tok = _read_cloud_token()
     if not tok:
         return None
@@ -1154,6 +1950,12 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
                 return False, "local_media_speaker_playback"
     except Exception:
         pass
+    # Check local enrolled voice profile first (instant offline speaker verification)
+    vs_cfg = load_voice_sense_config()
+    if bool(vs_cfg.get("voice_profile_enforce", True)):
+        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
+        if local_res is not None:
+            return local_res
     tok = _read_cloud_token()
     if not tok:
         return True, "no_cloud_token"
@@ -1237,6 +2039,17 @@ def _apply_tts_phonetics(text: str) -> str:
 def clean_for_speech(text: str, max_chars: int = 210) -> str:
     """Turn raw card/alert text into crisp, natural display + spoken English (clean brand names, zero phonetics)."""
     s = str(text or "")
+    s = re.sub(r"<think>.*?</think>", " ", s, flags=re.S)
+    # Strip Six Pillars internal scaffold lines ([INTENT], [PLAN+PREDICT], [ORCHESTRATE], [CREATE], etc.)
+    if re.search(r"(?m)^\s*\[(?:INTENT|CONTEXT|PLAN\+PREDICT|PLAN|ORCHESTRATE|CREATE|LEARN)\]", s):
+        kept_lines = [
+            ln for ln in s.splitlines()
+            if not re.match(r"^\s*\[(?:INTENT|CONTEXT|PLAN\+PREDICT|PLAN|ORCHESTRATE|CREATE|LEARN)\]", ln)
+            and not re.match(r"^\s*(?:The request asks|Call none:|PREDICT:|No tools are needed|Produce only)", ln)
+        ]
+        cleaned = "\n".join(kept_lines).strip()
+        if cleaned:
+            s = cleaned
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"(?:/[A-Za-z0-9._-]+){2,}", " ", s)
     s = re.sub(r"\b[0-9a-f]{8,}\b", " ", s, flags=re.I)
@@ -1351,7 +2164,11 @@ def _report_cloner_health(force: bool = False, reason: str = "") -> bool:
 
 def _try_cloner_url(base_url: str, payload: bytes, hdrs: Dict[str, str], timeout: float) -> Optional[bytes]:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/speech/synthesize", data=payload, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    ctx = None
+    if base_url.startswith("https://100.64.") or base_url.startswith("https://127.0.0.1"):
+        import ssl as _ssl
+        ctx = _ssl._create_unverified_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         ctype = (r.headers.get("Content-Type") or "").lower()
         raw = r.read()
     if "audio/" in ctype and raw[:4] == b"RIFF":
@@ -1381,7 +2198,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
         "language": "en",
     }).encode("utf-8")
     try:
-        wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=14.0)
+        wav = _try_cloner_url(CLONER_URL, payload, hdrs, timeout=24.0)
         if wav:
             if _CLONER_HEALTH_STATE.get("ok") is False:
                 _report_cloner_health(force=True, reason="recovered")
@@ -1439,15 +2256,30 @@ def _play_via_fairy_or_local(wav: bytes, agent: str = "aither") -> bool:
         except Exception as exc:
             print(f"[awnix-fairy-voice] fairy /swarm/speak fallback to pw-play: {exc}", flush=True)
     tmp = None
+    proc = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
             tmp = tf.name
             tf.write(wav)
-        res = subprocess.run(["pw-play", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-        return res.returncode == 0
+        proc = subprocess.Popen(["pw-play", tmp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            FAIRY_PLAY_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
+        rc = proc.wait(timeout=30)
+        return rc == 0
     except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         return False
     finally:
+        try:
+            FAIRY_PLAY_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
         if tmp:
             try:
                 os.unlink(tmp)
@@ -1809,10 +2641,99 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
 
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
+BUBBLE_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-state.json"
 BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
 BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 BUBBLE_ANNOUNCED_FILE = Path.home() / ".local/state/awnix/fairy-announced-cards.json"
 _ANNOUNCED_MAX_AGE_S = 30 * 86400.0
+_HOST_LOCAL_SOURCES = frozenset({"awconnect-pairing", "awcopilot-pairing"})
+
+
+def _norm_host_token(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if "." in s:
+        s = s.split(".", 1)[0]
+    return s
+
+
+def _is_foreign_host_local_card(card: Optional[Dict[str, Any]], local_host: str = "") -> bool:
+    """Return True when a strictly host-local pairing card belongs to a different machine."""
+    if not isinstance(card, dict):
+        return False
+    src_obj = card.get("source")
+    if isinstance(src_obj, dict):
+        src_name = str(src_obj.get("service") or src_obj.get("app") or src_obj.get("name") or "").strip().lower()
+        card_host = str(src_obj.get("host") or src_obj.get("node") or card.get("host") or "").strip()
+    else:
+        src_name = str(src_obj or "").strip().lower()
+        card_host = str(card.get("host") or "").strip()
+    title_l = str(card.get("title") or "").strip().lower()
+    is_local_pairing = (src_name in _HOST_LOCAL_SOURCES) or (title_l in ("allow awconnect?", "allow awcopilot?"))
+    if not is_local_pairing or not card_host:
+        return False
+    me = _norm_host_token(local_host or NODE_ID)
+    other = _norm_host_token(card_host)
+    if not me or not other or other in ("local", "localhost", "127.0.0.1"):
+        return False
+    return other != me
+
+
+def _reconcile_live_bubble(
+    raw_cards: List[Dict[str, Any]],
+    fetch_ok: bool,
+    miss_tracker: Dict[str, int],
+    *,
+    now: Optional[float] = None,
+    state_file: Path = BUBBLE_STATE_FILE,
+    kill_fn=os.kill,
+    required_misses: int = 2,
+    grace_s: float = 3.0,
+) -> Optional[str]:
+    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere."""
+    if not fetch_ok:
+        return None
+    if not state_file.is_file():
+        miss_tracker.clear()
+        return None
+    try:
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(st, dict):
+        return None
+    cid = str(st.get("card_id") or "").strip()
+    pid = int(st.get("pid") or 0)
+    shown_at = float(st.get("shown_at") or 0.0)
+    if not cid or pid <= 1:
+        return None
+    ts = time.time() if now is None else float(now)
+    if shown_at and (ts - shown_at) < grace_s:
+        return None
+    open_ids = {str(c.get("id") or "").strip() for c in (raw_cards or []) if isinstance(c, dict) and c.get("id")}
+    if cid in open_ids:
+        miss_tracker[cid] = 0
+        return None
+    misses = int(miss_tracker.get(cid, 0)) + 1
+    miss_tracker[cid] = misses
+    if misses < max(1, int(required_misses)):
+        return None
+    miss_tracker.pop(cid, None)
+    _mark_cards_announced([cid], now=ts)
+    sig = getattr(signal, "SIGUSR1", signal.SIGTERM)
+    try:
+        kill_fn(pid, sig)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            kill_fn(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        state_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return cid
 
 
 def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: str = "decision-card") -> Dict[str, Any]:
@@ -2120,6 +3041,17 @@ def _run_streaming_bubble(
         pass
     try:
         BUBBLE_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+    eff_state_cid = str((payload or {}).get("card_id") or card_id or "").strip()
+    try:
+        if eff_state_cid:
+            BUBBLE_STATE_FILE.write_text(
+                json.dumps({"pid": os.getpid(), "card_id": eff_state_cid, "shown_at": time.time()}),
+                encoding="utf-8",
+            )
+        else:
+            BUBBLE_STATE_FILE.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -3046,6 +3978,27 @@ def _run_streaming_bubble(
                 _schedule_close(linger_ms)
             return False
 
+        def _on_remote_resolved(*_):
+            if st["busy"]:
+                return GLib.SOURCE_CONTINUE
+            st["answered"] = True
+            st["engaged"] = False
+            st["pinned"] = False
+            pin_btn.set_label("Pin")
+            pin_btn.remove_css_class("pinned")
+            status_l.set_text("✓ Answered on another device · closing…")
+            _schedule_close(900, after_answer=True)
+            return GLib.SOURCE_REMOVE
+
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_remote_resolved)
+            except Exception:
+                try:
+                    signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(_on_remote_resolved))
+                except Exception:
+                    pass
+
         _tick()
         GLib.timeout_add(33, _anim_tick)
         GLib.timeout_add(step_ms, _tick)
@@ -3060,6 +4013,13 @@ def _run_streaming_bubble(
         try:
             if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
                 BUBBLE_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            if BUBBLE_STATE_FILE.is_file():
+                cur_st = json.loads(BUBBLE_STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(cur_st, dict) and int(cur_st.get("pid") or 0) == os.getpid():
+                    BUBBLE_STATE_FILE.unlink(missing_ok=True)
         except Exception:
             pass
     return 0
@@ -3138,8 +4098,17 @@ def speak_as_fairy(
     if not spoken_text:
         return False
     eff_card_id = str((meta or {}).get("card_id") or card_id or "").strip()
-    # Home-aware guard: never yap out loud to an empty house when away/sleep (unless forced via CLI --say/--read-now)
+    # Guard: never speak unprompted when manually muted (DND), on an active call/camera, or away/sleep
     if not force:
+        if not _alerts_enabled():
+            print(f"[awnix-fairy-voice] fairy alerts muted (DND) — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
+            _log_history(f"{log_kind}_dnd_muted", spoken_text, agent=agent, card_id=eff_card_id)
+            return False
+        ext_busy, ext_app = _cached_external_call_busy()
+        if ext_busy:
+            print(f"[awnix-fairy-voice] call/mic active ({ext_app}) — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
+            _log_history(f"{log_kind}_call_muted", spoken_text, agent=agent, card_id=eff_card_id)
+            return False
         hp = _home_presence_state()
         if hp.get("mute_home_speakers"):
             print(f"[awnix-fairy-voice] home state={hp.get('state')} — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
@@ -3740,8 +4709,14 @@ def _open_chat_handoff(card: Dict[str, Any], history: List[Dict[str, str]], tran
     except Exception:
         pass
     try:
+        open_app = Path.home() / ".local/bin/awnix-open-app"
+        cmd = (
+            f"{open_app} https://app.aitherium.com/workspace/chats"
+            if open_app.is_file()
+            else "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/chats"
+        )
         subprocess.Popen(
-            ["hyprctl", "dispatch", "exec", "chromium-browser --app=https://app.aitherium.com/workspace/chats"],
+            ["hyprctl", "dispatch", "exec", cmd],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except Exception:
@@ -3825,18 +4800,22 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     sys_prompt = (
         "You are Aither (Prime Spirit of AitherOS), David's direct, sharp desktop voice companion.\n"
         "Voice rules: NEVER use corporate filler ('I'm here and ready to help', 'Could you clarify'). NEVER claim 'I don't have a memory of past conversations' — use the conversation history and recalled memory below.\n"
-        "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' if David is clearly not talking to you about this card.\n"
+        "Sight rule: NEVER claim you see David, his face, his hands, or him nodding unless a fresh [VISUAL & SCREEN CONTEXT] block below actually reports it. If David asks whether you can see him or anything visual, return intent='investigate' (NEVER 'ignore').\n"
+        "The mic is open-mic and may overhear unrelated calls or dictation to another app — return intent='ignore' ONLY for unrelated background speech not directed at you.\n"
         "Respond ONLY with a single JSON object (no markdown fences):\n"
         '{"intent":"ignore|discuss|investigate|steer|answer|open_chat","reply":"1-2 complete, punchy spoken sentences — never cut off mid-sentence","choice_key":"optional option key when intent=answer","note":"optional steer instruction when intent=steer"}\n'
         "Rules:\n"
         "- intent='ignore': unrelated background speech, phone/Zoom calls, or dictation directed at another app.\n"
-        "- intent='investigate': David asks you to check, inspect, diagnose, search, or fix something live (triggers full tool-calling agent).\n"
+        "- intent='investigate': David asks you to check, look, inspect, diagnose, search, or fix something live (triggers full tool/vision agent).\n"
         "- intent='discuss': David is asking about this card/issue, pushing back, or continuing our thread. Give concrete facts from the card and recalled memory.\n"
         "- intent='steer': David gives a directive or rejects closing (e.g. 'investigate', 'dig in', 'fix it', 'don't close'). Put his directive in `note`, confirm in `reply` you are keeping the card open and relaying it.\n"
         "- intent='answer': David unambiguously picks one of the card's options. Set `choice_key` to the exact option `key`.\n"
         "- intent='open_chat': David asks to move to chat / type about this."
     )
     ctx_block = f"ACTIVE CARD:\n{json.dumps(card_ctx, ensure_ascii=False)}"
+    vis_snip = _fetch_vision_context_snippet(timeout=0.45)
+    if vis_snip:
+        ctx_block += f"\n\n{vis_snip}"
     if recalled:
         ctx_block += f"\n\nRECALLED MEMORY (awm):\n{recalled}"
     msgs: List[Dict[str, str]] = [
@@ -3851,7 +4830,7 @@ def _converse_with_card(transcript: str, card: Dict[str, Any], history: List[Dic
     msgs.append({"role": "user", "content": f"David just said aloud: {transcript}"})
 
     payload = json.dumps({
-        "model": LOCAL_LLM_MODEL,
+        "model": _resolve_local_llm_model(),
         "messages": msgs,
         "temperature": 0.2,
         "max_tokens": 520,
@@ -3989,7 +4968,175 @@ def _frame_rms(pcm: bytes) -> float:
     return math.sqrt(s / len(arr))
 
 
-def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
+_WHISPER_PROMPT_VOCAB = frozenset({"aither", "hey", "aitheros", "awnix", "david", "ok", "okay"})
+_WHISPER_SILENCE_HALLUCINATIONS = frozenset({
+    "thank you", "thank you.", "thanks", "thanks.", "thanks for watching", "thanks for watching.",
+    "thank you for watching", "thank you for watching.", "you", "you.", "bye", "bye.",
+    "mbc", "subtitles by", "amara.org", "silence", "music",
+})
+_STRAY_NON_ADDRESSED_RE = re.compile(
+    r"^(?:"
+    r"(?:aha|uh|um|hmm|huh|yo|bruh|bro|man|dude|woo|whoa|ha|haha|hehe|lol|oh|ooh|ayy|aye|yeah|yep|yes)\b[\s,!.?]*){1,3}"
+    r"(?:son|man|bro|bruh|dude|baby|girl|homie|dog|dawg)?[\s,!.?]*$",
+    re.I,
+)
+_CLIPPED_CONJUNCTION_RE = re.compile(r"^(?:and|but|or|so|because|then|that|which)\s+(?:the|a|an|it|they|he|she|we)\b", re.I)
+
+
+def _is_whisper_prompt_hallucination(txt: str, *, snr_db: float = 20.0) -> bool:
+    """Detect Whisper regurgitating its own prompt ('Aither, Aither, awnix, David') or silence hallucinations."""
+    s = (txt or "").strip()
+    if not s:
+        return True
+    low = s.lower().strip(" .,!?;:\"'")
+    if low in _WHISPER_SILENCE_HALLUCINATIONS and snr_db < 10.0:
+        return True
+    toks = re.findall(r"[a-z0-9']+", low)
+    if not toks:
+        return True
+    # Classic Whisper prompt-echo hallucination: >=2 tokens and EVERY token is from the prompt vocabulary
+    # (e.g. "Aither, Aither, awnix, Aither, awnix, David") or repeated "Aither" 2+ times with no real clause
+    prompt_hits = sum(1 for t in toks if t in _WHISPER_PROMPT_VOCAB)
+    if len(toks) >= 2 and prompt_hits == len(toks):
+        # Allow genuine "Hey Aither" alone only if not repeated nonsense
+        if toks in (["hey", "aither"], ["aither"], ["ok", "aither"], ["okay", "aither"]):
+            return False
+        return True
+    if len(toks) >= 3 and (prompt_hits / len(toks)) >= 0.65 and toks.count("aither") >= 2:
+        return True
+    return False
+
+
+_REAL_WAKE_SINGLE_WORDS = frozenset({
+    "hello", "hi", "hey", "yo", "morning", "evening", "afternoon",
+    "help", "status", "stop", "pause", "listen", "thanks", "thank",
+    "repeat", "read", "skip", "yes", "no", "wait", "cancel",
+})
+_REAL_WAKE_NAME_RE = re.compile(r"\b(?:aither|aether|ether|ayther|eather|aithor|aithur|fairy)\b", re.I)
+
+
+def _judge_addressed_to_aither(
+    txt: str,
+    *,
+    is_wake: bool,
+    acoustic: Dict[str, Any],
+    history: List[Dict[str, str]],
+    active_card: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """Quick context + tone + clarity/volume judgment call: ('respond'|'ignore'|'end_convo', reason)."""
+    s = (txt or "").strip()
+    if not s:
+        return ("ignore", "empty")
+    snr_db = float(acoustic.get("snr_db", 15.0))
+    rms_db = float(acoustic.get("rms_db", -30.0))
+    est_d = float(acoustic.get("est_distance_m", 1.0))
+
+    if _is_whisper_prompt_hallucination(s, snr_db=snr_db):
+        return ("ignore", "whisper_prompt_hallucination")
+
+    # Fast 0ms heuristic reject for un-waked stray exclamations / side-talk / clipped fragments
+    if not is_wake:
+        if _STRAY_NON_ADDRESSED_RE.match(s) and not active_card:
+            return ("ignore", "stray_exclamation_or_adlib")
+        toks = re.findall(r"[a-z0-9']+", s.lower())
+        if len(toks) <= 5 and _CLIPPED_CONJUNCTION_RE.match(s) and "?" not in s:
+            return ("ignore", "clipped_background_fragment")
+        vs_cfg = load_voice_sense_config()
+        if not bool(vs_cfg.get("smart_gate_enabled", True)):
+            return ("respond", "smart_gate_disabled")
+    else:
+        # Never blindly skip sanity checks on is_wake=True:
+        # low clarity (snr_db < 5.0) or <2 non-wake words that look like garbled noise
+        # (not a real greeting like "Hey Aither") must pass through the fast LLM gate.
+        remainder = _WAKE_START_RE.sub("", s, count=1).strip()
+        rem_toks = re.findall(r"[a-z0-9']+", remainder.lower())
+        has_real_name = bool(_REAL_WAKE_NAME_RE.search(s))
+        is_real_greeting = (
+            has_real_name
+            and (
+                len(rem_toks) == 0
+                or (len(rem_toks) == 1 and rem_toks[0] in _REAL_WAKE_SINGLE_WORDS)
+            )
+        )
+        needs_llm_gate = (snr_db < 5.0) or (len(rem_toks) < 2 and not is_real_greeting)
+        if not needs_llm_gate:
+            return ("respond", "explicit_wake")
+        vs_cfg = load_voice_sense_config()
+        if not bool(vs_cfg.get("smart_gate_enabled", True)):
+            return ("respond", "smart_gate_disabled")
+
+    # Fast sub-second local LLM judgment call weighing context, clarity/SNR, distance, and content
+    hist_lines = []
+    for turn in (history or [])[-3:]:
+        if turn.get("user"):
+            hist_lines.append(f"User: {str(turn['user'])[:120]}")
+        if turn.get("assistant"):
+            hist_lines.append(f"Aither: {str(turn['assistant'])[:140]}")
+    hist_block = "\n".join(hist_lines) if hist_lines else "(no recent conversation)"
+    card_hint = f"Active card: {str(active_card.get('title') or '')[:90]}" if isinstance(active_card, dict) else "No active card."
+    if is_wake:
+        sys_msg = (
+            "You are a fast voice-turn gate for Aither (a desktop AI assistant). "
+            "A wake-word-like prefix was heard, possibly with low clarity/SNR or garbled ASR tokens. "
+            "Decide if the utterance is genuinely directed at Aither (a real greeting, question, or command), "
+            "OR if it is garbled ASR noise, a false phonetic wake, TV/room chatter, or nonsense.\n"
+            "Respond ONLY with JSON: {\"action\":\"respond\"|\"ignore\"|\"end_convo\",\"reason\":\"short 3-5 word reason\"}\n"
+            "Rules:\n"
+            "- Choose 'ignore' for garbled ASR fragments, phonetic false wakes ('either', random syllables), or low-clarity background noise.\n"
+            "- Choose 'end_convo' if the user says to ignore them, pause, or stop listening.\n"
+            "- Choose 'respond' ONLY if it is a genuine greeting, question, or instruction directed at Aither."
+        )
+    else:
+        sys_msg = (
+            "You are a fast voice-turn gate for Aither (a desktop AI assistant). "
+            "Decide if the newly heard utterance (with NO wake word) is genuinely directed at Aither as a continuation of the conversation, "
+            "OR if it is side-talk, talking to someone else, rapping/singing/ad-libs, TV/room chatter, or garbled nonsense out of nowhere.\n"
+            "Respond ONLY with JSON: {\"action\":\"respond\"|\"ignore\"|\"end_convo\",\"reason\":\"short 3-5 word reason\"}\n"
+            "Rules:\n"
+            "- Choose 'ignore' for nonsense/garbled ASR, ad-libs ('aha, Yes Son'), lyrics/rapping, talking to another person, clipped fragments ('and the barge in'), or low-clarity background speech unrelated to the previous turn.\n"
+            "- Choose 'end_convo' if the user says to ignore them, pause, stop listening, or that they weren't talking to Aither.\n"
+            "- Choose 'respond' ONLY if it is a clear, coherent question, instruction, or direct follow-up to Aither."
+        )
+    user_msg = (
+        f"Recent context:\n{hist_block}\n{card_hint}\n"
+        f"Acoustic telemetry: snr={snr_db:.1f}dB, rms={rms_db:.1f}dBFS, est_distance={est_d:.2f}m, wake_word={is_wake}\n"
+        f"Heard utterance: {s!r}"
+    )
+    payload = json.dumps({
+        "model": _resolve_local_llm_model(),
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 48,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            LOCAL_LLM_URL,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as r:
+            res = json.loads(r.read().decode("utf-8", errors="replace"))
+        content = str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        m = re.search(r"\{.*\}", content, flags=re.S)
+        if m:
+            d = json.loads(m.group(0))
+            act = str(d.get("action") or "respond").strip().lower()
+            reason = str(d.get("reason") or "llm_gate")[:60]
+            if act in ("respond", "ignore", "end_convo"):
+                return (act, reason)
+    except Exception:
+        pass
+    return ("respond", "gate_fallback")
+
+
+def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -3999,11 +5146,54 @@ def _transcribe_pcm(pcm_frames: List[bytes]) -> str:
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(b"".join(pcm_frames))
-        out = subprocess.check_output(
-            ["curl", "-sS", "-m", "15", "-X", "POST", STT_URL, "-F", f"file=@{tmp}", "-F", "model=whisper-1"],
-            text=True, stderr=subprocess.DEVNULL, timeout=16,
-        )
-        return str(json.loads(out or "{}").get("text") or "").strip()
+        cmd = [
+            "curl", "-sS", "-m", "15", "-X", "POST", STT_URL,
+            "-F", f"file=@{tmp}",
+            "-F", "model=whisper-1",
+            "-F", "response_format=verbose_json",
+        ]
+        # Only pass a minimal spelling hint on clear speech so Whisper never hallucinates its own prompt on quiet noise
+        if snr_db >= 6.0:
+            cmd.extend(["-F", "prompt=AitherOS"])
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=16)
+        data = json.loads(out or "{}")
+        if not isinstance(data, dict):
+            return ""
+        txt = str(data.get("text") or "").strip()
+        segments = data.get("segments")
+        if isinstance(segments, list):
+            seg_dicts = [seg for seg in segments if isinstance(seg, dict)]
+            if seg_dicts:
+                no_speech_probs = [
+                    float(seg["no_speech_prob"])
+                    for seg in seg_dicts
+                    if seg.get("no_speech_prob") is not None
+                ]
+                logprobs = [
+                    float(seg["avg_logprob"])
+                    for seg in seg_dicts
+                    if seg.get("avg_logprob") is not None
+                ]
+                all_no_speech = (
+                    bool(no_speech_probs)
+                    and len(no_speech_probs) == len(seg_dicts)
+                    and all(p >= 0.78 for p in no_speech_probs)
+                )
+                mean_logprob = (sum(logprobs) / len(logprobs)) if logprobs else 0.0
+                low_logprob = bool(logprobs) and mean_logprob <= -1.35 and float(snr_db) < 12.0
+                if all_no_speech or low_logprob:
+                    reason = "no_speech_prob" if all_no_speech else "avg_logprob"
+                    max_nsp = max(no_speech_probs) if no_speech_probs else 0.0
+                    print(
+                        f"[awnix-fairy-voice] dropped low-confidence whisper transcript "
+                        f"({reason}, no_speech={max_nsp:.2f}, avg_logprob={mean_logprob:.2f}, snr={snr_db:.1f}dB): {txt!r}",
+                        flush=True,
+                    )
+                    return ""
+        if _is_whisper_prompt_hallucination(txt, snr_db=snr_db):
+            print(f"[awnix-fairy-voice] dropped whisper hallucination: {txt!r} (snr={snr_db}dB)", flush=True)
+            return ""
+        return txt
     except Exception:
         return ""
     finally:
@@ -4114,12 +5304,21 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
             if not ok_bio:
                 print(f"[awnix-fairy-voice] ignored utterance (biometric/anti-spoof={verdict}, snr={snr_db}dB, d={est_d}m)", flush=True)
                 return None
-            # Relax far-field ambient gate during active card / convo windows so direct verbal approvals ("Yeah.") pass
-            if active_convo and (snr_db < -2.0 or est_d > 3.5):
+            vs_cfg = load_voice_sense_config()
+            min_snr_cfg = float(vs_cfg.get("ambient_snr_db", 6.0))
+            max_dist_cfg = float(vs_cfg.get("max_distance_m", 2.2))
+            if not active_convo and snr_db < min_snr_cfg:
+                print(f"[awnix-fairy-voice] ignored below ambient threshold (snr={snr_db}dB<{min_snr_cfg}dB, d={est_d}m)", flush=True)
+                return None
+            # Slightly relaxed gate during active card / convo windows, but still block 0-2dB room noise
+            if active_convo and (snr_db < max(1.5, min_snr_cfg - 2.5) or est_d > max_dist_cfg + 1.0):
                 print(f"[awnix-fairy-voice] ignored far-field ambient (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
                 return None
             print(f"[awnix-fairy-voice] acoustic pass (snr={snr_db}dB, d={est_d}m, bio={verdict})", flush=True)
-            return _transcribe_pcm(speech_frames)
+            _tx = _transcribe_pcm(speech_frames, snr_db=snr_db)
+            if _tx:
+                print(f"[awnix-fairy-voice] heard: {_tx[:80]!r} (wake={bool(_WAKE_START_RE.match(_tx.strip()))})", flush=True)
+            return _tx
         return None
     finally:
         proc.terminate()
@@ -4135,7 +5334,8 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
     quiet_since = time.monotonic()
     last_post = 0.0
     while not stop["flag"]:
-        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+        ext_busy, _ = _cached_external_call_busy()
+        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy:
             time.sleep(2.0)
             continue
         proc = None
@@ -4149,7 +5349,8 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
             chunk_bytes = chunk_n * 2
             spike_ms = 0
             while not stop["flag"]:
-                if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+                ext_busy_in, _ = _cached_external_call_busy()
+                if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy_in:
                     break
                 buf = proc.stdout.read(chunk_bytes)
                 if not buf or len(buf) < chunk_bytes:
@@ -4233,7 +5434,7 @@ def _dbus_alert_watcher(speech_q: "queue.Queue[Tuple[str, str]]", stop: Dict[str
                             continue
                         if any(k in low_sum for k in ("aither voice", "mode:", "docked", "shelved", "brought up", "opened", "pinned", "⤢", "volume", "brightness")):
                             continue
-                        if not _alerts_enabled():
+                        if not _alerts_enabled() or _cached_external_call_busy()[0]:
                             continue
                         sig_key = f"{low_app}:{low_sum[:40]}"
                         now = time.monotonic()
@@ -4997,6 +6198,120 @@ def main(argv: List[str]) -> int:
                 text = " ".join(a for i, a in enumerate(argv[1:], 1) if i not in (idx, ai, ai + 1)).strip()
         return 0 if speak_as_fairy(text, agent=agent, force=True, meta={"kind": "cli_say", "source": "cli:awnix-fairy-voice", "host": NODE_ID}) else 1
 
+    if "--mute" in argv:
+        idx = argv.index("--mute")
+        dur: Optional[float] = None
+        if idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
+            try:
+                dur = float(argv[idx + 1])
+            except ValueError:
+                dur = None
+        doc = _set_alerts_enabled(False, duration_min=dur, notify_ui=True, show_osd=("--quiet" not in argv))
+        print(json.dumps({"ok": True, **doc}))
+        return 0
+
+    if "--unmute" in argv:
+        doc = _set_alerts_enabled(True, notify_ui=True, show_osd=("--quiet" not in argv))
+        print(json.dumps({"ok": True, **doc}))
+        return 0
+
+    if "--toggle-mute" in argv:
+        cur = _alerts_enabled()
+        doc = _set_alerts_enabled(not cur, notify_ui=True, show_osd=("--quiet" not in argv))
+        print(json.dumps({"ok": True, **doc}))
+        return 0
+
+    if "--mute-minutes" in argv:
+        idx = argv.index("--mute-minutes")
+        mins = 15
+        if idx + 1 < len(argv):
+            try:
+                mins = max(1, int(argv[idx + 1]))
+            except ValueError:
+                mins = 15
+        doc = _set_alerts_enabled(False, duration_min=mins, notify_ui=True, show_osd=("--quiet" not in argv))
+        print(json.dumps({"ok": True, **doc}))
+        return 0
+
+    if "--enroll-voice" in argv:
+        idx = argv.index("--enroll-voice")
+        dur = 6.0
+        if idx + 1 < len(argv):
+            try:
+                dur = float(argv[idx + 1])
+            except ValueError:
+                dur = 6.0
+        res = _enroll_voice_profile(duration_s=dur)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if "--test-voice" in argv:
+        idx = argv.index("--test-voice")
+        dur = 3.0
+        if idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
+            try:
+                dur = float(argv[idx + 1])
+            except ValueError:
+                dur = 3.0
+        res = _test_voice_profile(duration_s=dur)
+        print(json.dumps(res))
+        return 0 if (res.get("ok") and res.get("passed")) else 1
+
+    if "--reset-voice-profile" in argv:
+        VOICE_PROFILE_FILE.unlink(missing_ok=True)
+        _osd("Voice Profile Reset", "Cleared saved voice profile — open mic mode active.")
+        print(json.dumps({"ok": True, "reset": True}))
+        return 0
+
+    if "--voice-profile-status" in argv:
+        info: Dict[str, Any] = {"enrolled": False, "samples_count": 0, "config": load_voice_sense_config()}
+        try:
+            if VOICE_PROFILE_FILE.is_file():
+                d = json.loads(VOICE_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(d, dict) and d.get("centroid"):
+                    info["enrolled"] = True
+                    info["samples_count"] = int(d.get("samples_count") or 1)
+                    info["updated_at"] = d.get("updated_at")
+        except Exception:
+            pass
+        print(json.dumps(info))
+        return 0
+
+    if "--status" in argv:
+        cfg = _read_fairy_alerts_cfg()
+        in_call, call_app = _is_external_mic_busy()
+        svc_active = False
+        if shutil.which("systemctl"):
+            try:
+                svc_active = subprocess.run(
+                    ["systemctl", "--user", "is-active", "--quiet", "awnix-fairy-voice.service"],
+                    env=_wayland_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                ).returncode == 0
+            except Exception:
+                svc_active = False
+        print(json.dumps({
+            "enabled": bool(cfg.get("enabled", True)),
+            "muted": not bool(cfg.get("enabled", True)),
+            "until": cfg.get("until"),
+            "in_call": bool(in_call),
+            "call_app": call_app,
+            "effective_muted": (not bool(cfg.get("enabled", True))) or bool(in_call),
+            "service_active": svc_active,
+        }))
+        return 0
+
+    if "--waybar-inbox" in argv:
+        print(json.dumps(_waybar_inbox_payload()))
+        return 0
+
+    if "--waybar-fairy" in argv:
+        print(json.dumps(_waybar_fairy_payload()))
+        return 0
+
     if "--read-now" in argv:
         cards = _fetch_open_cards()
         if not cards:
@@ -5088,7 +6403,9 @@ def main(argv: List[str]) -> int:
     last_yielded_ext = [""]
     convo_history: Dict[str, List[Dict[str, str]]] = _load_convo_memory()
     _CONVO_END_RE = re.compile(
-        r"\b(never\s*mind|that'?s\s+all|we'?re\s+done|i'?m\s+done|stop\s+talking|bye\s+aither|go\s+to\s+sleep|end\s+conversation)\b",
+        r"\b(never\s*mind|that'?s\s+all|we'?re\s+done|i'?m\s+done|stop\s+talking|bye\s+aither|"
+        r"go\s+to\s+sleep|end\s+conversation|ignore\s+me|leave\s+me\s+alone|stop\s+listening|"
+        r"pause\s+listening|not\s+talking\s+to\s+you|wasn'?t\s+talking\s+to\s+you|be\s+quiet)\b",
         re.I,
     )
     _CARD_TOPIC_RE = re.compile(
@@ -5096,16 +6413,41 @@ def main(argv: List[str]) -> int:
         re.I,
     )
 
-    def _run_free_convo_turn(txt: str, active_card: Optional[Dict[str, Any]] = None) -> None:
+    def _run_free_convo_turn(
+        txt: str,
+        active_card: Optional[Dict[str, Any]] = None,
+        extra_context: str = "",
+    ) -> None:
         nonlocal convo_until, convo_mode, consec_ignores
         convo_mode = "free"
         consec_ignores = 0
         norm_txt = _normalize_aither_brand(txt)
         print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {norm_txt!r}", flush=True)
         _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"You said: “{norm_txt}”")
+        try:
+            _surface_visual_fairy_bubble(
+                f"Thinking…",
+                agent="aither",
+                duration_s=45.0,
+                meta={
+                    "kind": "voice_thinking",
+                    "source": "awnix-fairy-voice",
+                    "host": ROOM_NODE_NAME,
+                    "title": f'Heard: "{norm_txt[:140]}"',
+                    "heard": norm_txt,
+                },
+            )
+        except Exception:
+            pass
         recalled = _awm_recall_snippet(norm_txt)
         _fairy_hud("acting", "⚡ Aither thinking…", f"You said: {norm_txt}")
-        agent_res = _ask_aither_agent(norm_txt, session_id="fairy-desktop", card_ctx=active_card, recalled=recalled)
+        agent_res = _ask_aither_agent(
+            norm_txt,
+            session_id="fairy-desktop",
+            card_ctx=active_card,
+            recalled=recalled,
+            extra_context=extra_context,
+        )
         card_meta = {
             "kind": "voice_reply",
             "source": "awnix-fairy-voice",
@@ -5140,12 +6482,101 @@ def main(argv: List[str]) -> int:
             except queue.Full:
                 pass
 
+    bubble_miss_counts: Dict[str, int] = {}
+
+    def _bubble_reconcile_worker() -> None:
+        while not stop["flag"]:
+            time.sleep(4.0)
+            if not BUBBLE_STATE_FILE.is_file():
+                bubble_miss_counts.clear()
+                continue
+            try:
+                live_cards, ok = _fetch_open_cards_with_status()
+                dismissed = _reconcile_live_bubble(live_cards, ok, bubble_miss_counts)
+                if dismissed:
+                    print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed} (answered on another device)", flush=True)
+            except Exception:
+                pass
+
+    threading.Thread(target=_bubble_reconcile_worker, daemon=True, name="fairy-card-sync").start()
+
+    def _vision_attention_watcher() -> None:
+        """Subscribe to awnix-contextd SSE for awpredict vision.attention_flagged cues."""
+        nonlocal convo_until, convo_mode
+        last_nudge_mono = 0.0
+        _NUDGE_CUES = {"waving", "holding_up_fingers", "showing_object", "error_dialog", "build_failed", "terminal_traceback"}
+        while not stop["flag"]:
+            try:
+                req = urllib.request.Request(CONTEXTD_EVENTS_URL, headers={"Accept": "text/event-stream"})
+                with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    cur_event = ""
+                    for raw_ln in resp:
+                        if stop["flag"]:
+                            break
+                        ln = raw_ln.decode("utf-8", errors="ignore").strip()
+                        if ln.startswith("event:"):
+                            cur_event = ln[6:].strip()
+                        elif ln.startswith("data:") and cur_event == "vision.attention_flagged":
+                            try:
+                                ev = json.loads(ln[5:].strip())
+                            except Exception:
+                                continue
+                            payload = ev.get("payload") if isinstance(ev, dict) else {}
+                            if not isinstance(payload, dict):
+                                continue
+                            with _VISION_FLAG_LOCK:
+                                _LATEST_VISION_FLAG.clear()
+                                _LATEST_VISION_FLAG.update(payload)
+                                _LATEST_VISION_FLAG["ts"] = float(payload.get("ts") or time.time())
+                            cue = str(payload.get("gesture_or_cue") or "none").lower()
+                            summary = str(payload.get("summary") or "").strip()
+                            reason = str(payload.get("attention_reason") or summary).strip()
+                            now_m = time.monotonic()
+                            if (
+                                cue in _NUDGE_CUES
+                                and reason
+                                and (now_m - last_nudge_mono) >= 45.0
+                                and _alerts_enabled()
+                                and not _SPEAKING_EV.is_set()
+                                and not _cached_external_call_busy()[0]
+                            ):
+                                # Respect contextd AttentionGovernor before surfacing a gentle attention cue
+                                try:
+                                    with urllib.request.urlopen(f"{CONTEXTD_ATTENTION_URL}?consume=1", timeout=0.6) as ar:
+                                        att = json.loads(ar.read().decode("utf-8", errors="replace"))
+                                except Exception:
+                                    att = {"can_interrupt": False}
+                                if att.get("can_interrupt"):
+                                    last_nudge_mono = now_m
+                                    src = str(payload.get("source") or "vision")
+                                    print(f"[awnix-fairy-voice] awpredict attention cue ({src}/{cue}): {reason[:120]}", flush=True)
+                                    _fairy_hud("heard", f"✦ Aither noticed ({src})", reason[:140])
+                                    # Open listening window so David can talk without repeating the wake word
+                                    convo_mode = "free"
+                                    convo_until = max(convo_until, time.monotonic() + FOLLOWUP_WINDOW_S)
+            except Exception:
+                time.sleep(3.0)
+
+    threading.Thread(target=_vision_attention_watcher, daemon=True, name="fairy-vision-sse").start()
+
+    last_call_state: List[Optional[bool]] = [None]
+
     while not stop["flag"]:
         now = time.monotonic()
         cur_enabled = _alerts_enabled()
+        ext_busy, ext_app = _cached_external_call_busy()
         if cur_enabled != last_mako_state[0]:
-            _sync_mako_fairy_mode(cur_enabled)
+            _sync_mako_fairy_mode(cur_enabled and not ext_busy)
             last_mako_state[0] = cur_enabled
+            _signal_waybar_dnd()
+        if ext_busy != last_call_state[0]:
+            last_call_state[0] = ext_busy
+            _sync_mako_fairy_mode(cur_enabled and not ext_busy)
+            _signal_waybar_dnd()
+            if ext_busy:
+                print(f"[awnix-fairy-voice] active call/camera detected ({ext_app}) — auto-muting fairy speech & mic", flush=True)
+            else:
+                print("[awnix-fairy-voice] call/camera ended — fairy voice ready", flush=True)
         if now < paused_until:
             time.sleep(1.5)
             continue
@@ -5153,22 +6584,28 @@ def main(argv: List[str]) -> int:
         skipped_ids = {k: v for k, v in skipped_ids.items() if v > now}
         file_snoozed = _load_snoozed_cards()
         raw_cards, fetch_ok = _fetch_open_cards_with_status()
+        dismissed_cid = _reconcile_live_bubble(raw_cards, fetch_ok, bubble_miss_counts)
+        if dismissed_cid:
+            print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed_cid} (answered on another device)", flush=True)
         cards = [
             c for c in raw_cards
-            if str(c.get("id") or "") not in skipped_ids and str(c.get("id") or "") not in file_snoozed
+            if str(c.get("id") or "") not in skipped_ids
+            and str(c.get("id") or "") not in file_snoozed
+            and not _is_foreign_host_local_card(c, NODE_ID)
         ]
 
-        # Announce any brand-new Decision Card once via the fairy's Chatterbox-Turbo voice + full interactive card!
-        if _alerts_enabled():
-            to_announce, newly_seen, backlog_seeded = _select_new_cards_to_announce(
-                cards,
-                announced_ids,
-                daemon_started_at=daemon_started_at,
-                backlog_seeded=backlog_seeded,
-                fetch_ok=fetch_ok,
-            )
-            if newly_seen:
-                _mark_cards_announced(newly_seen)
+        # Track newly seen cards even while muted/in-call so ending a call never blurts a backlog storm;
+        # only announce aloud when both manual DND is off AND no external call/camera is active.
+        to_announce, newly_seen, backlog_seeded = _select_new_cards_to_announce(
+            cards,
+            announced_ids,
+            daemon_started_at=daemon_started_at,
+            backlog_seeded=backlog_seeded,
+            fetch_ok=fetch_ok,
+        )
+        if newly_seen:
+            _mark_cards_announced(newly_seen)
+        if cur_enabled and not ext_busy:
             for c in to_announce:
                 cid = str(c.get("id") or "")
                 active_card_id = cid
@@ -5184,11 +6621,13 @@ def main(argv: List[str]) -> int:
                     speech_q.put_nowait((ag, _format_card_announcement(c), _extract_card_provenance(c)))
                 except queue.Full:
                     pass
+        elif to_announce:
+            reason = f"call active: {ext_app}" if ext_busy else "manual DND"
+            print(f"[awnix-fairy-voice] silently queued {len(to_announce)} new card(s) to Inbox ({reason})", flush=True)
 
-        ext_busy, ext_app = _is_external_mic_busy()
-        if _is_mic_muted() or _is_dictate_active() or ext_busy:
+        if not cur_enabled or _is_mic_muted() or _is_dictate_active() or ext_busy:
             if ext_busy and last_yielded_ext[0] != ext_app:
-                print(f"[awnix-fairy-voice] yielded to external mic capture ({ext_app})", flush=True)
+                print(f"[awnix-fairy-voice] yielded to external mic/camera capture ({ext_app})", flush=True)
                 last_yielded_ext[0] = ext_app
             time.sleep(1.0)
             continue
@@ -5212,16 +6651,46 @@ def main(argv: List[str]) -> int:
         if in_window and not is_wake and not is_direct_cmd and _is_tiny_garbled_followup(txt, has_active_card=bool(cards)):
             print(f"[awnix-fairy-voice] ignored tiny garbled follow-up: {txt!r}", flush=True)
             continue
-        if is_wake or is_direct_cmd:
-            _play_wake_chime_and_hud()
-        if in_window and _CONVO_END_RE.search(txt):
+        if (in_window or is_wake) and _CONVO_END_RE.search(txt):
             convo_until = 0.0
             consec_ignores = 0
-            try:
-                speech_q.put_nowait(("aither", "Got it — talk soon."))
-            except queue.Full:
-                pass
+            if re.search(r"(?i)\b(ignore\s+me|pause\s+listening|stop\s+listening|leave\s+me\s+alone|be\s+quiet)\b", txt):
+                paused_until = time.monotonic() + 120.0
+                _osd("🔇 Aither Paused (2m)", "Ignoring ambient speech for 2 minutes")
+                print(f"[awnix-fairy-voice] paused 120s on user request: {txt!r}", flush=True)
+            else:
+                try:
+                    speech_q.put_nowait(("aither", "Got it — talk soon."))
+                except queue.Full:
+                    pass
             continue
+
+        # Fast context + tone + clarity/volume judgment gate before waking full agent
+        if not is_direct_cmd:
+            _cur_card_gate = next((c for c in cards if str(c.get("id") or "") == active_card_id), None) or (cards[0] if cards else None)
+            gate_act, gate_reason = _judge_addressed_to_aither(
+                txt,
+                is_wake=is_wake,
+                acoustic=_LAST_ACOUSTIC,
+                history=convo_history.get("_desktop", []),
+                active_card=_cur_card_gate,
+            )
+            if gate_act == "ignore":
+                if not is_wake:
+                    consec_ignores += 1
+                print(f"[awnix-fairy-voice] smart-gate=ignore ({gate_reason}, wake={is_wake}) for {txt!r}", flush=True)
+                if not is_wake and consec_ignores >= 2:
+                    convo_until = 0.0
+                    consec_ignores = 0
+                continue
+            if gate_act == "end_convo":
+                convo_until = 0.0
+                consec_ignores = 0
+                print(f"[awnix-fairy-voice] smart-gate=end_convo ({gate_reason}, wake={is_wake}) for {txt!r}", flush=True)
+                continue
+
+        if is_wake or is_direct_cmd:
+            _play_wake_chime_and_hud()
 
         # Fast-path hands-free desktop voice action router (dictation, focus/nav, direct prompting)
         desktop_intent = parse_voice_desktop_intent(txt)
@@ -5252,6 +6721,90 @@ def main(argv: List[str]) -> int:
                     speech_q.put_nowait(("aither", _normalize_aither_brand(spoken_act), act_meta))
                 except queue.Full:
                     pass
+            continue
+
+        # Instant grounded vision fast-path (awvision + awpredict via awnix-contextd /vision/look).
+        # Runs BEFORE card-converse so "can you see me?" / "how many fingers?" is NEVER silently ignored.
+        vis_src = classify_visual_query(txt)
+        if vis_src is not None:
+            won_v, v_winner = _ROOM_EAR.try_claim(
+                rms=float(_LAST_ACOUSTIC.get("rms_db", -30.0)),
+                noise_floor=float(_LAST_ACOUSTIC.get("noise_floor_db", -55.0)),
+                arrival_ts_ms=float(_LAST_ACOUSTIC.get("arrival_ts_ms", 0.0)),
+                bio_verified=bool(_LAST_ACOUSTIC.get("bio_verified", False)),
+                include_presence=True,
+            )
+            if not won_v:
+                print(f"[awnix-fairy-voice] vision query yielded to {v_winner}: {txt!r}", flush=True)
+                continue
+            norm_v = _normalize_aither_brand(txt)
+            print(f"[awnix-fairy-voice] live vision look ({vis_src}): {norm_v!r}", flush=True)
+            _fairy_hud("acting", f"✦ Aither looking ({vis_src})…", f"You said: {norm_v}")
+            try:
+                _surface_visual_fairy_bubble(
+                    f"Looking ({vis_src})…",
+                    agent="aither",
+                    duration_s=25.0,
+                    meta={
+                        "kind": "voice_thinking",
+                        "source": f"awvision:{vis_src}",
+                        "host": ROOM_NODE_NAME,
+                        "title": f'Heard: "{norm_v[:140]}"',
+                        "heard": norm_v,
+                    },
+                )
+            except Exception:
+                pass
+            vres = _call_contextd_vision_look(vis_src, norm_v, voice_mode=True)
+            v_meta = {
+                "kind": "voice_reply",
+                "source": f"awvision:{vis_src}",
+                "host": ROOM_NODE_NAME,
+                "title": f'You said: "{norm_v[:140]}"',
+                "heard": norm_v,
+            }
+            if isinstance(vres, dict) and vres.get("ok") and str(vres.get("answer") or "").strip():
+                ans = _normalize_aither_brand(clean_for_speech(str(vres["answer"]), max_chars=420))
+                used_src = str(vres.get("source") or vis_src)
+                print(
+                    f"[awnix-fairy-voice] vision ok ({used_src}, {vres.get('total_ms', 0)}ms, model={vres.get('model', '')}): {ans[:120]!r}",
+                    flush=True,
+                )
+                if is_pure_visual_query(norm_v):
+                    convo_mode = "free"
+                    consec_ignores = 0
+                    est_speak_s = min(18.0, max(2.5, len(ans) / 14.0))
+                    convo_until = time.monotonic() + est_speak_s + FOLLOWUP_WINDOW_S
+                    hist = convo_history.setdefault("_desktop", [])
+                    hist.append({"user": norm_v, "assistant": ans})
+                    if len(hist) > 12:
+                        del hist[:-12]
+                    _save_convo_memory(convo_history)
+                    _fairy_hud("speaking", "✦ Aither", ans)
+                    try:
+                        speech_q.put_nowait(("aither", ans, v_meta))
+                    except queue.Full:
+                        pass
+                    continue
+                _cur_card = next((c for c in cards if str(c.get("id") or "") == active_card_id), None) or (cards[0] if cards else None)
+                _run_free_convo_turn(
+                    txt,
+                    active_card=_cur_card,
+                    extra_context=f"[LIVE {used_src.upper()} VIEW ({vres.get('model', 'awvision')})]\n{ans}",
+                )
+                continue
+            # Honest grounded fallback if camera is busy / vision offline — never hallucinate sight
+            err_ans = (
+                str((vres or {}).get("answer") or "").strip()
+                or f"I can't get a live {vis_src} frame right now — the vision backend didn't answer."
+            )
+            convo_mode = "free"
+            convo_until = time.monotonic() + FOLLOWUP_WINDOW_S
+            _fairy_hud("speaking", "✦ Aither", err_ans)
+            try:
+                speech_q.put_nowait(("aither", err_ans, v_meta))
+            except queue.Full:
+                pass
             continue
 
         is_card_topic = bool(_CARD_TOPIC_RE.search(txt))
@@ -5343,6 +6896,11 @@ def main(argv: List[str]) -> int:
             reply = clean_for_speech(str(turn.get("reply") or ""), max_chars=360)
             print(f"[awnix-fairy-voice] converse intent={intent!r} reply={reply[:90]!r}", flush=True)
             if intent == "ignore":
+                # Never silently drop a direct question asked to Aither while actively talking!
+                if in_window and _DIRECT_AITHER_Q_RE.search(txt):
+                    print(f"[awnix-fairy-voice] card-converse returned ignore on direct question; escalating to free-convo: {txt!r}", flush=True)
+                    _run_free_convo_turn(txt, active_card=top)
+                    continue
                 consec_ignores += 1
                 if consec_ignores >= 2:
                     convo_until = 0.0

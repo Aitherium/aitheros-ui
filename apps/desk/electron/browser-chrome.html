@@ -1,0 +1,1658 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline' file:; img-src data:;" />
+<title>Aither Browser</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<style>
+  /* The whole window's own page. LEFT: the rail (browser-rail.cjs) -- the avatar's
+     slot, every Aither page, the layer strip. TOP RIGHT: the tab strip + toolbar,
+     CHROME_HEIGHT (78) in browser-window.cjs: 34 tabs + 44 toolbar, plus the bookmarks
+     bar's 30 (BOOKMARKS_BAR_HEIGHT) while it is shown: main sends the height. The agent state
+     is an indicator IN the toolbar (it was a 40px banner row, 2026-10-28). The page
+     views and the panel are laid over the rest. */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
+    font: 13px/1.4 var(--font-sans); }
+  :root { --rail-w: 248px; }
+  #top { position: fixed; top: 0; left: var(--rail-w); right: 0; height: var(--chrome-h, 78px); }
+  /* The bookmarks bar (Ctrl+Shift+B): one 30px row under the toolbar, off by default. */
+  #bmbar { height: 30px; display: flex; align-items: center; gap: 2px; padding: 0 8px; overflow: hidden;
+    border-top: 1px solid var(--line); }
+  #bmbar[hidden] { display: none; }
+  #bmbar button { height: 24px; max-width: 180px; padding: 0 8px; border: 0; border-radius: 6px; background: none;
+    color: var(--fg); font: inherit; font-size: 12px; cursor: pointer; flex: none; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  #bmbar button:hover { background: var(--btn); }
+  #bmbar button.folder { color: var(--muted); }
+  #bmbar .bmempty { color: var(--muted); font-size: 12px; }
+  #bmbar .bmgrow { flex: 1; }
+  #rail { position: fixed; top: 0; left: 0; bottom: 0; width: var(--rail-w); display: flex; flex-direction: column;
+    background: var(--bg-deep, var(--bg)); border-right: 1px solid var(--line); }
+  .brand { height: 44px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 8px; }
+  #aither { flex: 1; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-weight: 600; }
+  #aither .mark { width: 18px; height: 18px; border-radius: 50%; flex: none;
+    background: radial-gradient(circle at 35% 35%, var(--primary, #7cd), var(--agent-purple, #96f)); }
+  #aither .caret { margin-left: auto; color: var(--muted); font-weight: 400; }
+  #collapse { width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--line); background: none;
+    color: var(--muted); cursor: pointer; flex: none; }
+  #slot { flex: none; position: relative; margin: 0; border-radius: 12px;
+    background: radial-gradient(ellipse at 50% 70%, color-mix(in srgb, var(--agent-purple, #96f) 18%, transparent), transparent 70%); }
+  #slot[hidden] { display: none; }
+  #dockrow { flex: none; margin: 4px 8px 6px; }
+  #dockrow button { width: 100%; height: 30px; border-radius: 8px; border: 1px dashed var(--line); background: none;
+    color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; }
+  #dockrow button:hover { color: var(--fg); border-color: var(--fg); }
+  #nav { flex: 1; overflow-y: auto; padding: 4px 6px 8px; scrollbar-width: thin; }
+  .sec { margin: 10px 8px 4px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .row { width: 100%; display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 8px; border: 0;
+    border-radius: 7px; background: none; color: var(--fg); cursor: pointer; font: inherit; text-align: left; }
+  .row:hover { background: var(--surface-900, var(--panel)); }
+  .row.active { background: color-mix(in srgb, var(--primary, #7cd) 18%, transparent); }
+  .row .ic { width: 22px; height: 22px; border-radius: 6px; flex: none; display: grid; place-items: center; font-size: 11px;
+    font-weight: 700; background: var(--surface-800, var(--line)); color: var(--fg); }
+  .row .ic svg { width: 16px; height: 16px; display: block; }
+  .row.cmd .ic { background: none; border: 1px solid var(--line); }
+  /* The five law's affordances: "+N more" inside one section, and the ONE control that
+     reveals the destinations that are not primary. Both retain the rest; neither drops. */
+  .sec-more, .more-sections { color: var(--muted); font-size: 12px; height: 26px; }
+  .more-sections { margin-top: 4px; }
+  /* The chevron rides the icon column, so the collapsed rail (which hides .l) still
+     shows a reachable control instead of overflowing text in a 56px column. */
+  .sec-more .ic, .more-sections .ic { background: none; color: var(--muted); }
+  .sec-more:hover, .more-sections:hover, .sec-more:hover .ic, .more-sections:hover .ic { color: var(--fg); }
+  .row .l { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .row .n { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 16px;
+    text-align: center; background: var(--destructive); color: var(--fg); }
+  /* Where an Online app opens (launch-modes.cjs): tab / window / full desktop. Click cycles. */
+  .row .lm { flex: none; width: 20px; height: 18px; border-radius: 5px; font-size: 11px; line-height: 18px;
+    text-align: center; color: var(--muted); opacity: 0; border: 1px solid transparent; }
+  .row:hover .lm, .row .lm.set { opacity: 1; }
+  .row .lm:hover { border-color: var(--line); color: var(--fg); }
+  body.collapsed .row .lm { display: none; }
+  #layers { flex: none; height: 92px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 6px 8px 8px;
+    border-top: 1px solid var(--line); }
+  .layer { display: flex; flex-direction: column; justify-content: center; padding: 2px 8px; border-radius: 8px;
+    border: 1px solid var(--line); background: none; color: var(--muted); cursor: pointer; font: inherit; text-align: left; }
+  .layer b { color: var(--fg); font-size: 12px; font-weight: 600; }
+  .layer span { font-size: 10px; }
+  .layer.on { border-color: color-mix(in srgb, var(--primary, #7cd) 60%, var(--line)); }
+  .layer.here { cursor: default; }
+  .layerwrap { position: relative; display: grid; }
+  .detach { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; padding: 0; border-radius: 6px;
+    border: 1px solid var(--line); background: transparent; color: inherit; font-size: 11px; line-height: 1; cursor: pointer; }
+  .detach:hover { border-color: color-mix(in srgb, var(--primary, #7cd) 60%, var(--line)); }
+  body.collapsed .detach { display: none; }
+  body.collapsed #aither .t, body.collapsed #aither .caret, body.collapsed .sec,
+  body.collapsed .row .l, body.collapsed .row .n, body.collapsed #dockrow, body.collapsed .layer span { display: none; }
+  body.collapsed .brand { flex-direction: column; height: auto; padding: 6px 0; gap: 6px; }
+  body.collapsed #aither { flex: none; width: 36px; padding: 0; justify-content: center; }
+  body.collapsed .row { justify-content: center; padding: 0; }
+  body.collapsed #layers { grid-template-columns: 1fr; height: auto; }
+  body.collapsed .layer { align-items: center; padding: 4px 0; }
+  /* Drag handles live in the gutters the page views leave (browser-rail GUTTER). */
+  .grip { position: fixed; z-index: 5; cursor: col-resize; }
+  .grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; border-radius: 1px;
+    background: transparent; transition: background .12s; }
+  .grip:hover::after, body.dragging .grip.on::after { background: var(--primary, #7cd); }
+  .grip[hidden] { display: none; }
+  body.dragging, body.dragging * { cursor: col-resize !important; user-select: none; }
+  /* The terminal dock's top edge (browser-rail dock rect): a horizontal grip. */
+  .grip.row { cursor: row-resize; }
+  .grip.row::after { top: 2px; bottom: auto; left: 0; right: 0; width: auto; height: 2px; }
+  body.dragging.rows, body.dragging.rows * { cursor: row-resize !important; }
+  .sec { cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  .sec::before { content: "\25BE"; font-size: 9px; opacity: .6; }
+  .sec.folded::before { content: "\25B8"; }
+  #custom { width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--line); background: none;
+    color: var(--muted); cursor: pointer; flex: none; }
+  #customize { margin: 0 8px 6px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; font-size: 12px; }
+  #customize[hidden] { display: none; }
+  #customize label { display: flex; align-items: center; gap: 8px; height: 26px; cursor: pointer; }
+  #customize button { margin-top: 4px; height: 26px; width: 100%; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; }
+  #customize .note { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  body.collapsed #customize, body.collapsed #custom { display: none; }
+  #customize .crow { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+  #customize .crow > * { flex: 1; min-width: 0; margin-top: 0; }
+  #customize select, #customize input[type="text"] { height: 26px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--fg); font: inherit; font-size: 12px; padding: 0 6px; }
+  #customize .lbl { flex: none; color: var(--muted); font-size: 11px; }
+  #customize button.on { border-color: var(--primary, #7cd); color: var(--primary, #7cd); }
+  #customize [hidden] { display: none; }
+  /* ── the owner's arrangement (desk-layout.cjs) ───────────────────────────────────
+     Sides: the rail on the right edge; avatar slot / layer strip at the top or bottom
+     of the rail (CSS order, set from the layout state). */
+  body.rail-right #rail { left: auto; right: 0; border-right: 0; border-left: 1px solid var(--line); }
+  body.rail-right #top { left: 0; right: var(--rail-w); }
+  .brand { order: 0; } #customize, #agentlogin-panel, #railedit { order: 1; } #nav { order: 5; }
+  .row.pinned .l::after { content: " \2022"; color: var(--primary, #7cd); }
+  /* Edit-layout mode: rows, sections and tiles grow handles; drop targets light up. */
+  body.editing .row, body.editing .sec, body.editing .layer { cursor: grab; }
+  body.editing .row::before, body.editing .sec::after { content: "\2807"; color: var(--muted); font-size: 12px; flex: none; }
+  .drop-target { outline: 2px dashed var(--primary, #7cd); outline-offset: -2px; }
+  #railedit { margin: 0 8px 6px; padding: 6px; border: 1px dashed var(--primary, #7cd); border-radius: 10px; font-size: 11px;
+    display: grid; gap: 4px; }
+  #railedit[hidden] { display: none; }
+  #railedit .h { display: flex; align-items: center; gap: 6px; font-weight: 600; cursor: grab; }
+  #railedit .crow { display: flex; gap: 4px; align-items: center; }
+  #railedit .crow span { flex: none; width: 48px; color: var(--muted); }
+  #railedit button { flex: 1; height: 22px; border-radius: 6px; border: 1px solid var(--line); background: var(--btn);
+    color: var(--fg); cursor: pointer; font: inherit; font-size: 11px; }
+  #railedit button.on { border-color: var(--primary, #7cd); color: var(--primary, #7cd); }
+  body.collapsed #railedit { display: none; }
+  /* The schematic: while editing, the page views step aside and each pane is a box. */
+  #editor { position: fixed; inset: 0; z-index: 4; pointer-events: none; }
+  #editor[hidden] { display: none; }
+  #editor .box { position: fixed; pointer-events: auto; border: 1px dashed color-mix(in srgb, var(--primary, #7cd) 55%, var(--line));
+    border-radius: 10px; background: color-mix(in srgb, var(--primary, #7cd) 6%, var(--bg)); display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px; padding: 8px; overflow: hidden; }
+  /* A strip-sized pane (the closed dock, the taskbar) lays its handle and buttons in a row. */
+  #editor .box.short { flex-direction: row; padding: 2px 8px; gap: 6px; }
+  #editor .box.short .h { padding: 1px 8px; font-size: 12px; }
+  #editor .box.short button { height: 22px; }
+  #editor .box.page { background: color-mix(in srgb, var(--fg) 3%, var(--bg)); border-style: solid; border-color: var(--line); }
+  #editor .box .h { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; cursor: grab; user-select: none;
+    padding: 4px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--btn); }
+  #editor .box.page .h { cursor: default; }
+  #editor .box .acts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
+  #editor .box button, #editor .bar button { height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; }
+  #editor .box button:hover, #editor .bar button:hover { border-color: var(--primary, #7cd); }
+  #editor .box .sz { color: var(--muted); font-size: 11px; }
+  #editor .zone { position: fixed; pointer-events: auto; border-radius: 10px; display: none; place-items: center;
+    background: color-mix(in srgb, var(--primary, #7cd) 18%, transparent); border: 2px dashed var(--primary, #7cd);
+    color: var(--fg); font-weight: 600; font-size: 12px; }
+  #editor.dragging .zone.for { display: grid; }
+  #editor .zone.over { background: color-mix(in srgb, var(--primary, #7cd) 38%, transparent); }
+  #editor .bar { position: fixed; pointer-events: auto; display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    border-radius: 10px; border: 1px solid var(--primary, #7cd); background: var(--bg-deep, var(--bg)); font-size: 12px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, .4); }
+  #editor .bar .away { color: var(--muted); }
+  /* Split panes. The divider is drawn in the gap browser-window leaves between two
+     pane views, so this page (which sits under the views) keeps the mouse while it is
+     dragged; the drop zones take a tab dragged from the strip. */
+  #stage { position: fixed; inset: 0; z-index: 4; pointer-events: none; }
+  #stage[hidden] { display: none; }
+  #stage .pane-divider { position: fixed; pointer-events: auto; cursor: col-resize; touch-action: none;
+    background: color-mix(in srgb, var(--line) 75%, transparent); }
+  #stage .pane-divider:hover, #stage .pane-divider.on { background: var(--primary, #7cd); }
+  #stage .pane-drop { position: fixed; pointer-events: auto; display: none; place-items: center; border-radius: 10px;
+    border: 2px dashed var(--primary, #7cd); color: var(--fg); font-weight: 600; font-size: 13px;
+    background: color-mix(in srgb, var(--primary, #7cd) 20%, transparent); }
+  body.stagedrag #stage .pane-drop { display: grid; }
+  body.stagedrag .tab { opacity: .55; }
+  #stage .pane-drop.over { background: color-mix(in srgb, var(--primary, #7cd) 42%, transparent); }
+  .tab .panebadge { flex: none; font-size: 9px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+    border: 1px solid var(--line); color: var(--muted); }
+  .tab.active .panebadge { color: var(--primary, #7cd); border-color: currentColor; }
+  /* BROWSER-M3: "Let the agent use my sign-in". The switch is in the toolbar; the site
+     list (see and revoke) is a rail card, because the chrome page owns the rail's
+     height and the page views own everything below the toolbar. */
+  #agentlogin { font-size: 14px; }
+  #agentlogin.on { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 55%, var(--line)); }
+  #agentlogin:disabled { opacity: .35; }
+  #agentlogin-panel { margin: 0 8px 6px; padding: 8px; border: 1px solid var(--line); border-radius: 10px;
+    font-size: 12px; display: grid; gap: 6px; }
+  #agentlogin-panel[hidden] { display: none; }
+  #agentlogin-panel .al-host { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #agentlogin-panel button { height: 26px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; }
+  #agentlogin-panel button:disabled { opacity: .4; cursor: default; }
+  #agentlogin-panel .al-list { display: grid; gap: 3px; }
+  #agentlogin-panel .al-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  #agentlogin-panel .al-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #agentlogin-panel .al-row button { width: 22px; padding: 0; flex: none; }
+  #agentlogin-panel .note { color: var(--muted); font-size: 11px; }
+  body.collapsed #agentlogin-panel { display: none; }
+  /* Titles first (owner screenshots 2026-11-16: with 9+ tabs most showed only a dot, the
+     pop-out glyph and x). A tab never shrinks below a readable title; past that the strip
+     SCROLLS (the wheel scrolls it sideways, the active tab is kept in view, a faded edge
+     says more is there) and the all-tabs button lists every tab. + and the all-tabs
+     button sit OUTSIDE the scroller, so they never scroll away. */
+  #tabbar { position: relative; height: 34px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 8px 0; background: var(--bg-deep, var(--bg)); }
+  .tabs { flex: 0 1 auto; min-width: 0; height: 30px; display: flex; align-items: flex-end; gap: 2px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .tabs.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px); mask-image: linear-gradient(to right, transparent, #000 28px); }
+  .tabs.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 28px); mask-image: linear-gradient(to left, transparent, #000 28px); }
+  .tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
+  .tab { display: flex; align-items: center; gap: 6px; height: 30px; min-width: 112px; max-width: 220px; flex: 0 1 200px;
+    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; border: 1px solid transparent; border-bottom: 0;
+    background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; }
+  /* The extra controls (pop out, share) take a title's room only while the tab is hovered or
+     focused. A popped tab keeps its dock-back arrow and a shared tab its lit mark: those are state. */
+  .tab .x.pop, .tab .x.share:not(.on) { display: none; }
+  .tab:hover .x.pop, .tab:focus-within .x.pop, .tab.popped .x.pop,
+  .tab:hover .x.share, .tab:focus-within .x.share { display: block; }
+  .tab:hover { background: var(--surface-900, var(--panel)); color: var(--fg); }
+  .tab.active { background: var(--bg); border-color: var(--line); color: var(--fg); }
+  .tab .who { width: 7px; height: 7px; border-radius: 50%; flex: none; background: transparent; }
+  .tab.agent .who { background: var(--agent-purple); }
+  .tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
+  .tab .x { width: 18px; height: 18px; border-radius: 4px; border: 0; background: none; color: inherit; cursor: pointer;
+    line-height: 18px; padding: 0; flex: none; }
+  .tab .x:hover { background: var(--surface-800, var(--line)); }
+  .tab .x.share.on { color: var(--accent, #a78bfa); }
+  .tab .signin { width: 14px; font-size: 11px; color: var(--warning); flex: none; }
+  .tab.pinned { flex: 0 0 auto; min-width: 0; padding-right: 10px; }
+  .tab.aither .who { background: var(--primary, var(--fg)); opacity: .7; }
+  .tab .badge { min-width: 18px; height: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 16px;
+    text-align: center; background: var(--destructive); color: var(--fg); flex: none; }
+  #newtab, #tabsall { height: 26px; width: 28px; margin-bottom: 2px; border-radius: 6px; border: 0; background: none;
+    color: var(--muted); cursor: pointer; font-size: 16px; flex: none; }
+  #tabsall { font-size: 13px; }
+  #tabsall[hidden] { display: none; }
+  #newtab:hover, #tabsall:hover { color: var(--fg); background: var(--surface-900, var(--panel)); }
+  /* STAGES: the switcher, left of the tabs. The dot is the workspace binding: hollow =
+     your own session, lit = this stage's workspace, amber = bound to a workspace this
+     desk is not in (its tabs open in your own session; the tooltip says so). */
+  #stagebtn { display: flex; align-items: center; gap: 5px; height: 26px; max-width: 176px; margin-bottom: 2px;
+    padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--btn);
+    color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; flex: none; }
+  #stagebtn:hover { border-color: var(--primary, #7cd); }
+  #stagebtn .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--surface-500); flex: none; }
+  #stagebtn.bound .dot { background: var(--primary, #7cd); }
+  #stagebtn.away .dot { background: var(--warning); }
+  #stagebtn .caret { color: var(--muted); font-size: 10px; flex: none; }
+  #stagename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* The panel floats over the page area: main steps the page views aside while it is open
+     (they are native children drawn over this page, so a panel would be underneath them). */
+  #stagepanel { position: absolute; top: 34px; left: 0; z-index: 50; width: 312px; max-height: 72vh; overflow: auto;
+    padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-deep, var(--bg));
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .45); font-size: 12px; display: grid; gap: 6px; }
+  #stagepanel[hidden] { display: none; }
+  #stagepanel .srow { display: flex; align-items: center; gap: 4px; }
+  #stagepanel input { flex: 1; min-width: 0; height: 26px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--fg); padding: 0 8px; font: inherit; font-size: 12px; }
+  #stagepanel button { height: 26px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; flex: none; }
+  #stagepanel button:hover { border-color: var(--primary, #7cd); }
+  #stagepanel button:disabled { opacity: .4; cursor: default; }
+  #stagepanel .srow button.sw { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stagepanel .srow button.sw.on { border-color: var(--primary, #7cd); }
+  #stagepanel .srow .meta { color: var(--muted); font-size: 11px; flex: none; }
+  #stagepanel .note { color: var(--muted); font-size: 11px; line-height: 15px; }
+  .bar { height: 44px; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .bar button { height: 30px; min-width: 30px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--btn); color: var(--fg); cursor: pointer; }
+  .bar button:disabled { opacity: .4; cursor: default; }
+  #url { flex: 1; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+    color: var(--fg); padding: 0 10px; font: inherit; }
+  #star { font-size: 15px; }
+  #star.on { color: var(--warning); }
+  /* Edge parity: find bar, notice, key, zoom, ad counter, the more-menu, InPrivate tabs. */
+  #findbar { display: flex; align-items: center; gap: 4px; flex: none; }
+  #findbar[hidden], #notice[hidden], #zoombadge[hidden], #pwkey[hidden], #shield[hidden] { display: none; }
+  #find { width: 180px; height: 28px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; padding: 0 8px; font: inherit; font-size: 13px; }
+  #findcount { font-size: 12px; opacity: .75; min-width: 48px; text-align: center; }
+  #notice { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 46%; flex: 0 1 auto;
+    padding: 0 6px; height: 30px; border-radius: 8px; border: 1px solid var(--line); font-size: 12px; }
+  #notice .ntext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #notice button { height: 24px; padding: 0 10px; font-size: 12px; font-weight: 600; flex: none; }
+  #nactions { display: flex; gap: 6px; flex: none; }
+  /* A site asking for the camera is never cut short: the words wrap onto a second line. */
+  #notice.ask { max-width: 72%; }
+  #notice.ask .ntext { white-space: normal; text-overflow: clip; overflow-wrap: anywhere; line-height: 14px; max-height: 28px; }
+  #zoombadge { font-size: 12px; opacity: .8; cursor: pointer; flex: none; }
+  #shield { display: flex; align-items: center; gap: 3px; font-size: 12px; flex: none; padding: 0 7px; }
+  #shield svg { width: 15px; height: 15px; }
+  #shield.off { opacity: .45; }
+  .tab.private { font-style: italic; }
+  .tab.private .who::before { content: "InPrivate "; font-style: normal; font-size: 10px; font-weight: 700; opacity: .8; }
+  #err { color: var(--destructive); font-size: 12px; max-width: 30%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* The agent indicator: a dot when you are browsing (the sentence is its tooltip); a
+     labelled pill with Take over / hand back when an agent drives or waits on you. */
+  .banner { flex: none; display: flex; align-items: center; gap: 6px; max-width: 42%; height: 30px; padding: 0 8px;
+    border-radius: 8px; font-size: 12px; color: var(--muted); }
+  .banner.driving { background: color-mix(in srgb, var(--agent-purple) 22%, transparent); color: var(--fg); }
+  .banner.paused { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--fg); }
+  .banner .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--surface-500); }
+  .banner.driving .dot { background: var(--agent-purple); }
+  .banner.paused .dot { background: var(--warning); }
+  .banner .msg { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .banner.idle { cursor: pointer; }
+  .banner.idle:hover .dot { background: var(--fg); }
+  .banner.idle .msg { display: none; }
+  .bar .banner button { height: 24px; padding: 0 10px; border-radius: 7px; font-weight: 600; font-size: 12px; flex: none; }
+  .banner button[hidden] { display: none; }
+</style>
+</head>
+<body>
+  <nav id="rail" aria-label="Aither">
+    <div class="brand">
+      <button id="aither" title="The Aither menu: the same one as the tray and a body's right-click">
+        <span class="mark"></span><span class="t">Aither</span><span class="caret">&#9662;</span>
+      </button>
+      <button id="custom" title="Customize the layout" aria-label="Customize the layout" aria-expanded="false">&#9881;</button>
+      <button id="collapse" title="Collapse the rail" aria-label="Collapse the rail">&#171;</button>
+    </div>
+    <div id="customize" hidden>
+      <div class="crow"><span class="lbl">Layout</span><select id="opt-preset" aria-label="Layout preset"></select></div>
+      <div class="crow"><input type="text" id="opt-preset-name" maxlength="40" placeholder="Name this layout" aria-label="Layout name" />
+        <button id="opt-preset-save" title="Save the layout on screen under this name">Save as</button></div>
+      <div class="crow"><button id="opt-preset-rename" title="Rename the selected layout to the name above">Rename</button>
+        <button id="opt-preset-delete" title="Delete the selected layout">Delete</button></div>
+      <button id="opt-edit" aria-pressed="false" title="Show every pane as a box you can drag to another side, detach or hide (Esc to finish)">Edit layout</button>
+      <label><input type="checkbox" id="opt-panel" /> Assistant panel</label>
+      <label><input type="checkbox" id="opt-taskbar" /> AitherOS taskbar</label>
+      <label><input type="checkbox" id="opt-dock" /> Terminal dock (Ctrl+`)</label>
+      <label><input type="checkbox" id="opt-layers" /> Layer tiles</label>
+      <div class="crow"><button id="opt-export" title="Save this layout, your layouts and your canvas boards as a file">Export…</button>
+        <button id="opt-import" title="Load a layout file">Import…</button></div>
+      <button id="opt-restore" hidden>Restore removed rail rows</button>
+      <div class="note">Drag the edges of the rail, panel and dock to resize. Edit layout moves panes to another side or into their own window. Right-click a rail row or a tab to pin it to the rail or the canvas; Alt+arrows reorder the focused row, section or tile. Every action is also in the palette.</div>
+      <button id="opt-reset">Reset layout</button>
+    </div>
+    <div id="railedit" hidden aria-label="Rail layout">
+      <div class="h" id="railedit-handle" draggable="true" title="Drag to the other edge of the window">&#10247; Rail</div>
+      <div class="crow"><span>Edge</span><button id="re-left">Left</button><button id="re-right">Right</button></div>
+      <div class="crow"><span>Avatar</span><button id="re-av-top">Top</button><button id="re-av-bottom">Bottom</button></div>
+      <div class="crow"><span>Tiles</span><button id="re-ly-top">Top</button><button id="re-ly-bottom">Bottom</button><button id="re-ly-hide">Hide</button></div>
+    </div>
+    <div id="agentlogin-panel" hidden aria-label="Sites where the agent may use your sign-in">
+      <div class="al-host" id="agentlogin-host">No site on this page</div>
+      <button id="agentlogin-toggle">Let the agent use my sign-in here</button>
+      <div class="al-list" id="agentlogin-sites"></div>
+      <div class="note">Off by default. An allowed site lets the AGENT's tabs there ride your sign-in; your own tabs are never affected. Revoke one to send the agent's tabs back to their own session.</div>
+    </div>
+    <div id="slot" hidden aria-label="The avatar, docked"></div>
+    <div id="dockrow"><button id="dock" title="Put the avatar here; the browser forms around it">Dock the avatar here</button></div>
+    <div id="nav"></div>
+    <div id="layers" aria-label="Layers"></div>
+  </nav>
+  <div id="grip-rail" class="grip" title="Drag to resize the rail"></div>
+  <div id="grip-panel" class="grip" title="Drag to resize the panel"></div>
+  <div id="grip-dock" class="grip row" title="Drag to resize the terminal dock; double-click to open or close it"></div>
+  <div id="editor" hidden aria-label="Edit layout"></div>
+  <div id="stage" hidden aria-hidden="true"></div>
+  <div id="top">
+  <div id="tabbar">
+    <!-- STAGES (browser-stages.cjs): a named tab arrangement, bound to a workspace. Left
+         of the tabs on purpose -- it says which set of tabs the strip is showing. -->
+    <button id="stagebtn" title="Stages: your saved tab arrangements, one per workspace" aria-label="Stages" aria-haspopup="true" aria-expanded="false">
+      <span class="dot"></span><span id="stagename">Stage 1</span><span class="caret">&#9662;</span>
+    </button>
+    <div id="stagepanel" hidden role="dialog" aria-label="Stages">
+      <div id="stages-list"></div>
+      <div class="srow">
+        <input type="text" id="stage-name" maxlength="40" placeholder="Stage name" aria-label="Stage name" />
+        <button id="stage-new" title="Start a new, empty stage (the tabs on screen stay in this one)">New</button>
+        <button id="stage-rename" title="Rename the stage you are in to the name above">Rename</button>
+      </div>
+      <div class="srow">
+        <input type="text" id="stage-ws" maxlength="64" placeholder="Workspace (garg, aitherium)" aria-label="Workspace for this stage" />
+        <button id="stage-assign" title="Load this stage's tabs in that workspace's session">Assign</button>
+      </div>
+      <div class="srow">
+        <button id="stage-up" title="Move this stage earlier in the switcher" aria-label="Move stage earlier">&#8593;</button>
+        <button id="stage-down" title="Move this stage later in the switcher" aria-label="Move stage later">&#8595;</button>
+        <button id="stage-delete" title="Delete the stage you are in (its tabs close)">Delete stage</button>
+      </div>
+      <div class="note" id="stage-note"></div>
+    </div>
+    <div id="tabs" class="tabs" role="tablist" aria-label="Tabs"></div>
+    <button id="newtab" title="New tab" aria-label="New tab">+</button>
+    <button id="tabsall" hidden title="All tabs" aria-label="All tabs" aria-haspopup="menu">&#8964;</button>
+  </div>
+  <div class="bar">
+    <button id="back" title="Back" aria-label="Back">&#8592;</button>
+    <button id="forward" title="Forward" aria-label="Forward">&#8594;</button>
+    <button id="reload" title="Reload" aria-label="Reload">&#8635;</button>
+    <input id="url" list="sugg" spellcheck="false" autocomplete="off" aria-label="Address" placeholder="Type an address, or an Aither page (aither://settings)" />
+    <datalist id="sugg"></datalist>
+    <div id="findbar" hidden role="search" aria-label="Find on page">
+      <input id="find" type="search" spellcheck="false" autocomplete="off" aria-label="Find on page" placeholder="Find on page" />
+      <span id="findcount" aria-live="polite"></span>
+      <button id="findprev" title="Previous (Shift+Enter)" aria-label="Previous match">&#8593;</button>
+      <button id="findnext" title="Next (Enter)" aria-label="Next match">&#8595;</button>
+      <button id="findclose" title="Close (Esc)" aria-label="Close find">&#10005;</button>
+    </div>
+    <div id="notice" hidden role="status" aria-live="polite"><span class="ntext" id="ntext"></span><span id="nactions"></span></div>
+    <button id="star" title="Bookmark this page" aria-label="Bookmark this page" aria-pressed="false">&#9734;</button>
+    <button id="agentlogin" title="Let the agent use my sign-in on this site" aria-label="Let the agent use my sign-in on this site" aria-pressed="false" aria-expanded="false">&#9919;</button>
+    <button id="pwkey" hidden title="Fill a saved password on this site" aria-label="Fill a saved password">&#128273;</button>
+    <button id="paneltoggle" title="Show or hide the assistant panel" aria-label="Show or hide the assistant panel">&#9707;</button>
+    <span id="zoombadge" hidden title="Zoom. Click to reset to 100% (Ctrl+0)" role="button" tabindex="0"></span>
+    <button id="shield" hidden title="Ads and trackers blocked on this page" aria-label="Ad and tracker blocking" aria-haspopup="menu"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5 2v4c0 3.2-2.2 5.6-5 7-2.8-1.4-5-3.8-5-7v-4z"/></svg><span id="shieldn"></span></button>
+    <button id="more" title="Settings and more: InPrivate, zoom, print, translate, passwords, import from Edge, extensions, ad blocking, default browser" aria-label="Settings and more" aria-haspopup="menu">&#8943;</button>
+    <span id="err" role="status"></span>
+    <div id="banner" class="banner" role="status" aria-live="polite">
+      <span class="dot"></span>
+      <span id="msg" class="msg">You are browsing. An agent can drive this window through the desk's browser tools.</span>
+      <button id="takeover" hidden>Take over</button>
+      <button id="handback" hidden>Let the agent continue</button>
+    </div>
+  </div>
+  <div id="bmbar" hidden role="toolbar" aria-label="Bookmarks bar"></div>
+  </div>
+<script src="middle-drag.js"></script>
+<script>
+  const api = window.aitherBrowser;
+  const $ = (id) => document.getElementById(id);
+  // Mirrors launch-modes.cjs MODES / MODE_LABELS (this page has no require).
+  const LAUNCH = Object.freeze({
+    tab: { glyph: "▭", hint: "Opens in a tab", label: "in a tab", next: "window" },
+    window: { glyph: "⧉", hint: "Opens in its own window", label: "in its own window", next: "desktop" },
+    desktop: { glyph: "⌂", hint: "Opens on the full AitherOS desktop", label: "on the full AitherOS desktop", next: "tab" },
+  });
+  let editing = false;
+  $("url").addEventListener("focus", () => { editing = true; $("url").select(); });
+  $("url").addEventListener("blur", () => { editing = false; });
+  $("url").addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    const verdict = await api.navigate($("url").value);
+    $("err").textContent = verdict && verdict.ok ? "" : (verdict && verdict.reason) || "refused";
+    if (verdict && verdict.ok) $("url").blur();
+  });
+  $("back").onclick = () => api.back();
+  $("forward").onclick = () => api.forward();
+  $("reload").onclick = () => api.reload();
+  // "+" opens a small menu: a new tab, or a terminal brought INTO the container
+  // (dock-in slice 2: daemon sessions attach, Windows Terminal tabs resume here).
+  $("newtab").onclick = () => { if (typeof api.newTabMenu === "function") void api.newTabMenu(); else api.newTab(); };
+  // Drop a folder (or a file) on the tab strip: it opens in Files as a new tab.
+  const stripDrop = $("tabbar");
+  stripDrop.addEventListener("dragover", (e) => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  });
+  stripDrop.addEventListener("drop", (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+    e.preventDefault();
+    if (typeof api.dropFiles !== "function") return;
+    void Promise.resolve(api.dropFiles(e.dataTransfer.files)).then((r) => {
+      if (r && r.ok === false) $("err").textContent = r.error || "that drop could not open";
+      else $("err").textContent = "";
+    }).catch(() => { $("err").textContent = "that drop could not open"; });
+  });
+  $("star").onclick = () => api.toggleBookmark();
+
+  // ── stages (browser-stages.cjs): one named tab arrangement per workspace ────────────
+  // The button says which stage the strip is showing; the panel lists them, switches on
+  // click, and edits the stage you are in. A switch suspends the one you leave (its pages
+  // stay alive), so coming back is instant.
+  let stagesNow = { list: [], active: null, scope: null, warnings: [] };
+  let stageOpen = false;
+  const stageScopeText = (scope) => {
+    if (!scope || !scope.workspace) return "This stage uses your own browsing session.";
+    return scope.live ? `Workspace ${scope.workspace}: tabs you open here load in its own session.`
+      : (scope.reason || `Workspace ${scope.workspace}.`);
+  };
+  async function setStagePanel(open) {
+    stageOpen = Boolean(open);
+    $("stagepanel").hidden = !stageOpen;
+    $("stagebtn").setAttribute("aria-expanded", String(stageOpen));
+    // Main steps the page views aside so the panel is visible over the page area.
+    await api.stage("menu", stageOpen);
+    if (stageOpen) {
+      const activeRow = (stagesNow.list || []).find((s) => s.active);
+      $("stage-name").value = activeRow ? activeRow.name : "";
+      $("stage-ws").value = (stagesNow.scope && stagesNow.scope.workspace) || "";
+      renderStageList();
+    }
+  }
+  const closeStagePanel = () => { if (stageOpen) void setStagePanel(false); };
+  async function stageVerb(action, arg, done) {
+    const r = await api.stage(action, arg);
+    if (r && r.ok) { $("err").textContent = done || ""; return r; }
+    if (r) $("err").textContent = r.error || "refused";
+    return r;
+  }
+  $("stagebtn").onclick = (e) => { e.stopPropagation(); void setStagePanel(!stageOpen); };
+  $("stagepanel").onclick = (e) => e.stopPropagation();
+  document.addEventListener("click", closeStagePanel);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && stageOpen) { e.preventDefault(); closeStagePanel(); }
+  });
+  $("stage-new").onclick = async () => {
+    const name = $("stage-name").value.trim();
+    const ws = $("stage-ws").value.trim();
+    const r = await stageVerb("create", { name, workspace: ws }, name ? `New stage ${name}` : "New stage");
+    if (r && r.ok) { $("stage-name").value = ""; closeStagePanel(); }
+  };
+  $("stage-rename").onclick = async () => {
+    const name = $("stage-name").value.trim();
+    if (!name) { $("stage-name").focus(); return; }
+    const r = await stageVerb("rename", { id: stagesNow.active, name }, `Renamed to ${name}`);
+    if (r && r.ok) $("stage-name").value = "";
+  };
+  $("stage-assign").onclick = async () => {
+    const ws = $("stage-ws").value.trim();
+    const r = await stageVerb("assign", { id: stagesNow.active, workspace: ws }, ws ? `Stage bound to ${ws}` : "Stage unbound");
+    if (r && r.ok) renderStageList();
+  };
+  $("stage-up").onclick = () => stageVerb("move", { id: stagesNow.active, by: -1 }, "Stage moved");
+  $("stage-down").onclick = () => stageVerb("move", { id: stagesNow.active, by: 1 }, "Stage moved");
+  $("stage-delete").onclick = async () => {
+    const r = await stageVerb("delete", stagesNow.active, "Stage deleted");
+    if (r && r.ok) closeStagePanel();
+  };
+  $("stage-name").onkeydown = (e) => { if (e.key === "Enter") $("stage-new").click(); };
+  $("stage-ws").onkeydown = (e) => { if (e.key === "Enter") $("stage-assign").click(); };
+  /** The stage rows: click to switch, the active one lit, its workspace beside it. */
+  function renderStageList() {
+    const box = $("stages-list");
+    box.textContent = "";
+    const list = stagesNow.list || [];
+    for (const s of list) {
+      const row = document.createElement("div");
+      row.className = "srow";
+      const sw = document.createElement("button");
+      sw.className = "sw" + (s.active ? " on" : "");
+      sw.textContent = s.name; // never innerHTML
+      sw.title = s.workspace ? `${s.name} -- workspace ${s.workspace}, ${s.tabs} saved tab(s)` : `${s.name} -- ${s.tabs} saved tab(s)`;
+      sw.onclick = async () => {
+        if (s.active) { closeStagePanel(); return; }
+        const r = await stageVerb("switch", s.id, `Stage: ${s.name}`);
+        if (r && r.ok) closeStagePanel();
+      };
+      row.append(sw);
+      if (s.workspace) {
+        const meta = document.createElement("span");
+        meta.className = "meta";
+        meta.textContent = s.workspace;
+        row.append(meta);
+      }
+      box.append(row);
+    }
+    $("stage-delete").disabled = list.length <= 1;
+    $("stage-note").textContent = stageScopeText(stagesNow.scope)
+      + (stagesNow.warnings && stagesNow.warnings.length ? ` ${stagesNow.warnings[0]}` : "");
+  }
+  function renderStages(st) {
+    if (st) stagesNow = st;
+    const active = (stagesNow.list || []).find((s) => s.active);
+    $("stagename").textContent = active ? active.name : "Stage";
+    const scope = stagesNow.scope || {};
+    $("stagebtn").classList.toggle("bound", Boolean(scope.workspace && scope.matched));
+    $("stagebtn").classList.toggle("away", Boolean(scope.workspace && !scope.matched));
+    $("stagebtn").title = stageScopeText(scope) + " Click for every stage.";
+    if (stageOpen) renderStageList();
+  }
+  // Edge parity: the more-menu, the key, the zoom badge, find on page, notices.
+  $("more").onclick = () => api.menu();
+  $("pwkey").onclick = () => api.passwords();
+  $("shield").onclick = () => api.shield();
+  $("zoombadge").onclick = () => api.action("zoom-reset");
+  const openFind = (text, replace) => {
+    $("findbar").hidden = false;
+    if (text && (replace || !$("find").value)) $("find").value = text;
+    $("find").focus();
+    $("find").select();
+  };
+  const closeFind = () => { $("findbar").hidden = true; $("findcount").textContent = ""; api.findStop(); };
+  api.onFindOpen(openFind);
+  api.onFocusAddress(() => { $("url").focus(); $("url").select(); });
+  $("find").addEventListener("input", () => api.find($("find").value, true));
+  $("find").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); api.find($("find").value, !e.shiftKey); }
+    else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+  });
+  $("findnext").onclick = () => api.find($("find").value, true);
+  $("findprev").onclick = () => api.find($("find").value, false);
+  $("findclose").onclick = closeFind;
+  // The bookmarks bar: top-level bookmarks, then one menu per folder (drawn by main).
+  let bmKey = "";
+  function renderBookmarksBar(s) {
+    const model = s.bookmarksBar;
+    document.documentElement.style.setProperty("--chrome-h", `${Number(s.chromeHeight) || 78}px`);
+    const bar = $("bmbar");
+    bar.hidden = !model;
+    const key = JSON.stringify(model || null);
+    if (key === bmKey) return;
+    bmKey = key;
+    bar.textContent = "";
+    if (!model) return;
+    for (const item of model.items) {
+      const b = document.createElement("button");
+      b.className = "bm";
+      b.textContent = item.title || item.url; // never innerHTML
+      b.title = item.url;
+      b.onclick = () => api.openBookmark(item.url);
+      bar.append(b);
+    }
+    for (const folder of model.folders) {
+      const b = document.createElement("button");
+      b.className = "folder";
+      b.textContent = `${folder.name} ▾`;
+      b.title = `${folder.count} bookmark${folder.count === 1 ? "" : "s"}`;
+      b.setAttribute("aria-haspopup", "menu");
+      b.onclick = () => api.bookmarkFolder(folder.name);
+      bar.append(b);
+    }
+    if (!model.items.length && !model.folders.length) {
+      const hint = document.createElement("span");
+      hint.className = "bmempty";
+      hint.textContent = "Bookmarks you star (Ctrl+D) show here.";
+      bar.append(hint);
+    }
+    const grow = document.createElement("span");
+    grow.className = "bmgrow";
+    const all = document.createElement("button");
+    all.className = "folder";
+    all.textContent = "All bookmarks";
+    all.title = "Open the bookmarks page (Ctrl+Shift+O)";
+    all.onclick = () => api.action("bookmarks");
+    bar.append(grow, all);
+  }
+  function renderEveryday(s) {
+    const f = s.find;
+    $("findcount").textContent = !$("findbar").hidden && f && f.text ? (f.matches ? `${f.active}/${f.matches}` : "No results") : "";
+    const n = s.notice;
+    $("notice").hidden = !n;
+    if (n) {
+      $("ntext").textContent = n.text; // never innerHTML
+      $("notice").title = n.title || n.text;
+      $("notice").classList.toggle("ask", n.kind === "permission");
+      const box = $("nactions");
+      box.textContent = "";
+      for (const a of n.actions || []) {
+        const b = document.createElement("button");
+        b.textContent = a.label;
+        b.onclick = () => api.notice(a.id);
+        box.append(b);
+      }
+    }
+    $("pwkey").hidden = !(s.passwords > 0);
+    $("pwkey").title = s.passwords > 0 ? `Fill a saved password on this site (${s.passwords} saved)` : "";
+    $("zoombadge").hidden = !s.zoom || s.zoom === 100;
+    $("zoombadge").textContent = `${s.zoom}%`;
+    const ab = s.adblock;
+    // The shield stays on every web page: it is where blocking is paused when a site breaks.
+    const paused = Boolean(ab && (!ab.enabled || ab.siteOff));
+    $("shield").hidden = !(ab && ab.web);
+    $("shield").classList.toggle("off", paused);
+    $("shieldn").textContent = ab && !paused && ab.blocked > 0 ? String(ab.blocked) : "";
+    $("shield").title = !ab ? "" : !ab.enabled ? "Ad and tracker blocking is paused everywhere. Click to turn it back on."
+      : ab.siteOff ? "Ad and tracker blocking is paused on this site. Click to turn it back on."
+        : `${ab.blocked || 0} ad and tracker requests blocked on this page. Click to pause blocking.`;
+    $("url").placeholder = s.private ? "InPrivate: nothing you do in this tab is kept"
+      : "Type an address, or an Aither page (aither://settings)";
+  }
+
+  // BROWSER-M3 -- "Let the agent use my sign-in" for the site on screen. Off by
+  // default; the rail card lists every allowed site so the owner can revoke one.
+  let signIn = { host: "", allowed: false, sites: [] };
+  $("agentlogin").onclick = () => {
+    const panel = $("agentlogin-panel");
+    panel.hidden = !panel.hidden;
+    $("agentlogin").setAttribute("aria-expanded", String(!panel.hidden));
+    // The card lives in the rail, which is the chrome page's own pixels.
+    if (!panel.hidden && collapsed) api.rail("collapse", false);
+  };
+  $("agentlogin-toggle").onclick = async () => {
+    const r = await api.agentSignIn(signIn.host, !signIn.allowed);
+    if (r && !r.ok) $("err").textContent = r.error || "refused";
+  };
+  function renderSignIn(next) {
+    signIn = next || { host: "", allowed: false, sites: [] };
+    const b = $("agentlogin");
+    const host = signIn.host || "";
+    b.disabled = !host;
+    b.classList.toggle("on", Boolean(signIn.allowed));
+    b.setAttribute("aria-pressed", String(Boolean(signIn.allowed)));
+    b.title = !host ? "This page has no site to share"
+      : signIn.allowed ? `The agent may use your ${host} sign-in (click to see or revoke)`
+        : `Let the agent use my sign-in on ${host}`;
+    b.setAttribute("aria-label", b.title);
+    $("agentlogin-host").textContent = host || "No site on this page";
+    const toggle = $("agentlogin-toggle");
+    toggle.disabled = !host;
+    toggle.textContent = signIn.allowed ? "Stop the agent using my sign-in here" : "Let the agent use my sign-in here";
+    const list = $("agentlogin-sites");
+    list.textContent = "";
+    for (const site of signIn.sites || []) {
+      const row = document.createElement("div");
+      row.className = "al-row";
+      const name = document.createElement("span");
+      name.textContent = site; // never innerHTML
+      const off = document.createElement("button");
+      off.textContent = "×";
+      off.title = `Stop the agent using your ${site} sign-in`;
+      off.setAttribute("aria-label", off.title);
+      off.onclick = async () => {
+        const r = await api.agentSignIn(site, false);
+        if (r && !r.ok) $("err").textContent = r.error || "refused";
+      };
+      row.append(name, off);
+      list.append(row);
+    }
+    if (!(signIn.sites || []).length) {
+      const none = document.createElement("div");
+      none.className = "note";
+      none.textContent = "No site allowed: the agent browses in its own session.";
+      list.append(none);
+    }
+  }
+  // Suggestions: your bookmarks, then your history, then pages an agent visited.
+  let suggestSeq = 0;
+  $("url").addEventListener("input", async () => {
+    const mine = ++suggestSeq;
+    const rows = await api.suggest($("url").value);
+    if (mine !== suggestSeq) return;
+    const list = $("sugg");
+    list.textContent = "";
+    for (const r of rows || []) {
+      const option = document.createElement("option");
+      option.value = r.url;
+      option.label = (r.kind === "bookmark" ? "★ " : r.kind === "agent" ? "agent · " : "") + (r.title || r.url);
+      list.appendChild(option);
+    }
+  });
+  $("takeover").onclick = () => api.takeOver();
+  // Idle, the indicator dot IS the take-over control (the button shows while an agent drives).
+  $("banner").onclick = (e) => { if ($("banner").classList.contains("idle") && e.target.tagName !== "BUTTON") api.takeOver(); };
+
+  // The strip scrolls once its tabs reach their minimum width. Then: the wheel scrolls it
+  // sideways, a faded edge says more is there, the all-tabs button (a menu main draws)
+  // reaches any tab, and the active tab is kept in view when it CHANGES -- never on every
+  // state push, which would yank the strip back while the owner scrolls through it.
+  function stripOverflow() {
+    const strip = $("tabs");
+    const over = strip.scrollWidth > strip.clientWidth + 1;
+    $("tabsall").hidden = !over;
+    strip.classList.toggle("more-left", over && strip.scrollLeft > 1);
+    strip.classList.toggle("more-right", over && strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+  }
+  function keepInView(tab) {
+    const strip = $("tabs");
+    const r = tab.getBoundingClientRect();
+    const s = strip.getBoundingClientRect();
+    if (r.left < s.left) strip.scrollLeft -= s.left - r.left + 24;
+    else if (r.right > s.right) strip.scrollLeft += r.right - s.right + 24;
+  }
+  $("tabs").addEventListener("wheel", (e) => {
+    const strip = $("tabs");
+    if (strip.scrollWidth <= strip.clientWidth + 1) return;
+    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (!d) return;
+    e.preventDefault();
+    strip.scrollLeft += d;
+  }, { passive: false });
+  $("tabs").addEventListener("scroll", stripOverflow, { passive: true });
+  window.addEventListener("resize", stripOverflow);
+  $("tabsall").onclick = () => { if (typeof api.tabsMenu === "function") void api.tabsMenu(); };
+  let shownActive = null;
+
+  // The strip. A purple dot marks an agent's tab; the agent never drives yours.
+  function renderTabs(list) {
+    const strip = $("tabs");
+    // A tab being dragged to split the page stays in the strip: rebuilding it would
+    // remove the element under the drag and starve its dragend.
+    if (stagedId != null) return;
+    for (const node of Array.from(strip.querySelectorAll(".tab"))) node.remove();
+    for (const t of list || []) {
+      const tab = document.createElement("div");
+      tab.className = "tab" + (t.active ? " active" : "") + (t.by === "agent" ? " agent" : "")
+        + (t.pinned ? " pinned" : "") + (t.kind === "internal" || t.kind === "hosted" ? " aither" : "")
+        + (t.private ? " private" : "") + (t.popped ? " popped" : "");
+      tab.dataset.id = String(t.id);
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(Boolean(t.active)));
+      tab.title = (t.by === "agent" ? "Agent's tab: " : "") + (t.label || t.title || t.url || "New tab");
+      const who = document.createElement("span");
+      who.className = "who";
+      const label = document.createElement("span");
+      label.className = "t";
+      // A pinned tab keeps its NAME (Inbox, AitherOS Online, Workspace), whatever the page calls itself.
+      label.textContent = t.pinned && t.label ? t.label
+        : t.loading && !t.title ? "Loading…" : (t.title || t.url || "New tab"); // never innerHTML
+      tab.append(who, label);
+      // Which split pane this tab shows in (1, 2, 3): the strip says where it lives.
+      if (Number.isInteger(t.pane) && t.pane >= 0) {
+        const pane = document.createElement("span");
+        pane.className = "panebadge";
+        pane.textContent = String(t.pane + 1);
+        pane.title = `Pane ${t.pane + 1} of the split`;
+        pane.setAttribute("aria-label", pane.title);
+        tab.append(pane);
+      }
+      if (t.badge > 0) {
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = t.badge > 99 ? "99+" : String(t.badge);
+        badge.setAttribute("aria-label", `${t.badge} waiting`);
+        tab.append(badge);
+      }
+      // Pop out into its own window (put it on any monitor); a popped tab docks back.
+      // Shown on hover / focus only (CSS), so a narrow tab keeps its title.
+      const pop = document.createElement("button");
+      pop.className = "x pop";
+      pop.textContent = t.popped ? "\u21a9" : "\u29c9";
+      pop.title = t.popped ? "Dock back into the browser" : "Pop out into its own window";
+      pop.setAttribute("aria-label", pop.title);
+      pop.onclick = (e) => { e.stopPropagation(); void (t.popped ? api.dock(t.id) : api.popOut(t.id)); };
+      tab.append(pop);
+      // Share with agent: the owner's tabs are hidden from agents (id only) until shared.
+      if (t.by === "you" && t.kind === "web") {
+        const share = document.createElement("button");
+        share.className = "x share" + (t.shared ? " on" : "");
+        share.textContent = t.shared ? "◉" : "○";
+        share.title = t.shared ? "Shared with the agent (click to stop sharing)" : "Share with agent";
+        share.setAttribute("aria-label", share.title);
+        share.setAttribute("aria-pressed", String(Boolean(t.shared)));
+        share.onclick = (e) => { e.stopPropagation(); void api.shareTab(t.id, !t.shared); };
+        tab.append(share);
+      }
+      // BROWSER-M3: this AGENT tab is riding the owner's sign-in (its site is allowed).
+      if (t.agentSignIn) {
+        const key = document.createElement("span");
+        key.className = "signin";
+        key.textContent = "⚿";
+        key.title = "This agent tab uses your sign-in for this site";
+        key.setAttribute("aria-label", key.title);
+        tab.append(key);
+      }
+      if (t.popped) tab.style.opacity = "0.7";
+      // Pinned tabs are the console's front door: they do not close from the strip.
+      if (!t.pinned) {
+        const close = document.createElement("button");
+        close.className = "x";
+        close.textContent = "×";
+        close.setAttribute("aria-label", "Close tab");
+        close.onclick = (e) => { e.stopPropagation(); api.closeTab(t.id); };
+        tab.append(close);
+      }
+      tab.onclick = () => api.activateTab(t.id);
+      tab.onauxclick = (e) => { if (e.button === 1) api.closeTab(t.id); };
+      // Drag a tab onto the page area's left or right half to split it there.
+      tab.draggable = true;
+      tab.addEventListener("dragstart", (ev) => {
+        stagedId = t.id;
+        if (ev.dataTransfer) {
+          ev.dataTransfer.setData("text/plain", String(t.id));
+          ev.dataTransfer.effectAllowed = "move";
+        }
+        document.body.classList.add("stagedrag");
+        showZones();
+        // The page views step aside for the gesture so the drop lands on this page.
+        void api.split({ op: "drag", on: true });
+      });
+      tab.addEventListener("dragend", () => {
+        stagedId = null;
+        document.body.classList.remove("stagedrag");
+        for (const z of Array.from($("stage").querySelectorAll(".pane-drop"))) z.classList.remove("over");
+        if (!$("stage").querySelector(".pane-divider")) $("stage").hidden = true;
+        void api.split({ op: "drag", on: false });
+      });
+      // Right-click (or the context-menu key on a focused tab): Pin to canvas, pop out, close.
+      tab.tabIndex = 0;
+      tab.oncontextmenu = (e) => { e.preventDefault(); void api.tabMenu(t.id); };
+      tab.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); api.activateTab(t.id); } };
+      strip.append(tab);
+    }
+    const active = strip.querySelector(".tab.active");
+    const activeId = active ? active.dataset.id : null;
+    if (active && activeId !== shownActive) keepInView(active);
+    shownActive = activeId;
+    stripOverflow();
+  }
+  $("handback").onclick = () => api.handBack();
+
+  // The rail: every Aither page, the OS apps, the avatar slot and the layers.
+  $("aither").onclick = () => api.rail("menu");
+  $("dock").onclick = () => api.rail("command", "avatar.dock");
+  let collapsed = false;
+  $("collapse").onclick = () => api.rail("collapse", !collapsed);
+  // Real icons, not two-letter tiles: one static map of 16px inline SVGs, keyed by the
+  // PANES icon names. A row whose icon is not in the map falls back to its first letter.
+  // Only THIS constant is ever assigned to innerHTML -- a label never is.
+  const ico = (body) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const ICON_SVG = {
+    inbox: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 9.5h3.2l1 1.8h3.6l1-1.8H14"/>'),
+    chat: ico('<path d="M14 9.5a1.5 1.5 0 0 1-1.5 1.5H6l-3 2.5V4A1.5 1.5 0 0 1 4.5 2.5h8A1.5 1.5 0 0 1 14 4z"/>'),
+    activity: ico('<path d="M1.5 8.5h3l1.5-4 3 7 1.5-3h4"/>'),
+    agents: ico('<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2.2 1.8-3.5 4-3.5s4 1.3 4 3.5"/><path d="M10.5 4.2a2.2 2.2 0 0 1 0 4.2"/><path d="M12 9.8c1.4.4 2.3 1.5 2.3 3.2"/>'),
+    users: ico('<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2.2 1.8-3.5 4-3.5s4 1.3 4 3.5"/><path d="M10.5 4.2a2.2 2.2 0 0 1 0 4.2"/><path d="M12 9.8c1.4.4 2.3 1.5 2.3 3.2"/>'),
+    files: ico('<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.6h4.8A1.5 1.5 0 0 1 14 6.1V12a1.5 1.5 0 0 1-1.5 1.5H3.5A1.5 1.5 0 0 1 2 12z"/>'),
+    folder: ico('<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.6h4.8A1.5 1.5 0 0 1 14 6.1V12a1.5 1.5 0 0 1-1.5 1.5H3.5A1.5 1.5 0 0 1 2 12z"/>'),
+    archive: ico('<rect x="2" y="2.5" width="12" height="3.5" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6"/><path d="M6.5 9h3"/>'),
+    terminal: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M4.5 6l2 2-2 2"/><path d="M8.5 10h3"/>'),
+    browser: ico('<circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.8 1.8 2.6 3.8 2.6 6S9.8 12.2 8 14C6.2 12.2 5.4 10.2 5.4 8S6.2 3.8 8 2z"/>'),
+    globe: ico('<circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.8 1.8 2.6 3.8 2.6 6S9.8 12.2 8 14C6.2 12.2 5.4 10.2 5.4 8S6.2 3.8 8 2z"/>'),
+    settings: ico('<circle cx="8" cy="8" r="2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4"/>'),
+    shield: ico('<path d="M8 1.5l5 2v4c0 3.2-2.2 5.6-5 7-2.8-1.4-5-3.8-5-7v-4z"/>'),
+    chart: ico('<path d="M2 13.5h12"/><path d="M4 13V8M7 13V5M10 13V9.5M13 13V4"/>'),
+    mic: ico('<rect x="6" y="1.8" width="4" height="7" rx="2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0"/><path d="M8 12v2.2"/>'),
+    grid: ico('<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>'),
+    layers: ico('<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>'),
+    home: ico('<path d="M2.5 7.5L8 2.5l5.5 5"/><path d="M4 6.8V13a.8.8 0 0 0 .8.8h6.4A.8.8 0 0 0 12 13V6.8"/>'),
+    book: ico('<path d="M3 3.5A1.5 1.5 0 0 1 4.5 2H13v11H4.5A1.5 1.5 0 0 0 3 14.5z"/><path d="M3 12.5A1.5 1.5 0 0 1 4.5 11H13"/>'),
+    image: ico('<rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="5.5" cy="6.5" r="1.2"/><path d="M2.5 11.5l3.2-3 2.3 2 2-1.8 3.5 3"/>'),
+    bell: ico('<path d="M4 6.5a4 4 0 0 1 8 0c0 3 .8 4.5 1.5 5.2H2.5C3.2 11 4 9.5 4 6.5z"/><path d="M6.3 13a1.8 1.8 0 0 0 3.4 0"/>'),
+    key: ico('<circle cx="5" cy="8" r="2.6"/><path d="M7.6 8H14"/><path d="M11.5 8v2.2M13.2 8v1.6"/>'),
+    network: ico('<circle cx="8" cy="3" r="1.6"/><circle cx="3" cy="13" r="1.6"/><circle cx="13" cy="13" r="1.6"/><path d="M8 4.6V8M8 8L3.7 11.7M8 8l4.3 3.7"/>'),
+    search: ico('<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L14 14"/>'),
+    server: ico('<rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.7h.01M4.5 11.2h.01"/>'),
+    database: ico('<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4"/><path d="M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>'),
+    desktop: ico('<rect x="2" y="2.5" width="12" height="8.5" rx="1.2"/><path d="M6 13.5h4M8 11v2.5"/>'),
+    eye: ico('<path d="M1.5 8S3.8 3.8 8 3.8 14.5 8 14.5 8 12.2 12.2 8 12.2 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
+    wallet: ico('<rect x="2" y="4" width="12" height="9" rx="1.5"/><path d="M2 6.5h12"/><circle cx="11.5" cy="9.5" r="1"/>'),
+    zap: ico('<path d="M8.5 1.5L3 9h4l-.5 5.5L13 7H9z"/>'),
+  };
+  const rowIcon = (row) => ICON_SVG[String((row && row.icon) || "")] || null;
+  const initial = (label) => String(label || "?").replace(/^AitherOS\s+/, "").slice(0, 1).toUpperCase();
+  // The two cap affordances share a shape: a glyph in the icon column plus a label.
+  // The label lives in .l, so body.collapsed hides it and leaves the glyph reachable.
+  const CHEVRON_DOWN = ico('<path d="M3.5 6.2l4.5 4.3 4.5-4.3"/>');
+  const CHEVRON_UP = ico('<path d="M3.5 9.8l4.5-4.3 4.5 4.3"/>');
+  function moreRow(cls, svg, label, title, onclick) {
+    const b = document.createElement("button");
+    b.className = `row ${cls}`;
+    b.title = title;
+    b.setAttribute("aria-label", title);
+    const ic = document.createElement("span");
+    ic.className = "ic";
+    ic.innerHTML = svg; // the constant map only, never a label
+    const l = document.createElement("span");
+    l.className = "l";
+    l.textContent = label;
+    b.append(ic, l);
+    b.onclick = onclick;
+    return b;
+  }
+  let railKey = "";
+  let lastRail = null;
+  $("custom").onclick = () => {
+    const box = $("customize");
+    box.hidden = !box.hidden;
+    $("custom").setAttribute("aria-expanded", String(!box.hidden));
+  };
+  $("opt-panel").onchange = (e) => api.rail("panel", !e.target.checked);
+  $("opt-taskbar").onchange = (e) => api.rail("taskbar", e.target.checked);
+  $("opt-dock").onchange = (e) => api.rail("dock-on", e.target.checked);
+  $("opt-layers").onchange = (e) => api.rail("layers-visible", e.target.checked);
+  $("opt-reset").onclick = () => api.rail("reset-layout");
+
+  // ── the layout document (desk-layout.cjs): presets, edit mode, export / import ──
+  /** Say what a layout verb did (or why not) in the toolbar's status line. */
+  async function verb(action, arg, done) {
+    const r = await api.rail(action, arg);
+    if (r && r.ok) { $("err").textContent = done || ""; return r; }
+    if (r && !r.canceled) $("err").textContent = (r && r.error) || "refused";
+    return r;
+  }
+  const layoutNow = () => (lastRail && lastRail.layout) || {};
+  $("opt-preset").onchange = (e) => { if (e.target.value) void verb("preset", e.target.value, `Layout: ${e.target.value}`); };
+  $("opt-preset-save").onclick = async () => {
+    const name = $("opt-preset-name").value.trim();
+    if (!name) { $("opt-preset-name").focus(); return; }
+    const r = await verb("preset-save", name, `Saved layout ${name}`);
+    if (r && r.ok) $("opt-preset-name").value = "";
+  };
+  $("opt-preset-name").onkeydown = (e) => { if (e.key === "Enter") $("opt-preset-save").click(); };
+  $("opt-preset-rename").onclick = async () => {
+    const from = $("opt-preset").value;
+    const to = $("opt-preset-name").value.trim();
+    if (!to) { $("opt-preset-name").focus(); return; }
+    const r = await verb("preset-rename", JSON.stringify({ from, to }), `Renamed ${from} to ${to}`);
+    if (r && r.ok) $("opt-preset-name").value = "";
+  };
+  $("opt-preset-delete").onclick = () => verb("preset-delete", $("opt-preset").value, `Deleted layout ${$("opt-preset").value}`);
+  $("opt-edit").onclick = () => api.rail("edit-layout", !layoutNow().editing);
+  $("opt-export").onclick = () => verb("layout-export", "", "Layout exported");
+  $("opt-import").onclick = () => verb("layout-import", "", "Layout imported");
+  $("opt-restore").onclick = () => verb("rail-edit", JSON.stringify({ op: "restore" }), "Removed rows restored");
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && layoutNow().editing) { e.preventDefault(); api.rail("edit-layout", false); }
+  });
+
+  function renderCustomize(L) {
+    const sel = $("opt-preset");
+    const key = JSON.stringify([L.presets, L.activePreset]);
+    if (sel.dataset.key !== key) {
+      sel.dataset.key = key;
+      sel.textContent = "";
+      if (!L.activePreset) {
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = "Custom (unsaved)";
+        sel.append(o);
+      }
+      for (const p of L.presets || []) {
+        const o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = p.builtin ? `${p.name} (built in)` : p.name; // never innerHTML
+        sel.append(o);
+      }
+      sel.value = L.activePreset || "";
+    }
+    const builtin = (L.presets || []).some((p) => p.name === sel.value && p.builtin) || !sel.value;
+    $("opt-preset-rename").disabled = builtin;
+    $("opt-preset-delete").disabled = builtin;
+    $("opt-edit").classList.toggle("on", Boolean(L.editing));
+    $("opt-edit").setAttribute("aria-pressed", String(Boolean(L.editing)));
+    $("opt-edit").textContent = L.editing ? "Done editing (Esc)" : "Edit layout";
+    $("opt-layers").checked = L.layersVisible !== false;
+    $("opt-restore").hidden = !(L.hiddenRows > 0);
+    $("opt-restore").textContent = `Restore removed rail rows (${L.hiddenRows || 0})`;
+  }
+
+  // The rail's own edit strip (edit mode): its edge, and where the avatar and tiles sit.
+  const side = (pane, s) => verb("pane-side", `${pane}:${s}`);
+  $("re-left").onclick = () => side("rail", "left");
+  $("re-right").onclick = () => side("rail", "right");
+  $("re-av-top").onclick = () => side("avatar", "top");
+  $("re-av-bottom").onclick = () => side("avatar", "bottom");
+  $("re-ly-top").onclick = () => { if (layoutNow().layersVisible === false) api.rail("layers-visible", true); void side("layers", "top"); };
+  $("re-ly-bottom").onclick = () => { if (layoutNow().layersVisible === false) api.rail("layers-visible", true); void side("layers", "bottom"); };
+  $("re-ly-hide").onclick = () => api.rail("layers-visible", false);
+  $("railedit-handle").ondragstart = (e) => { e.dataTransfer.setData("text/x-aither-pane", "rail"); startPaneDrag("rail"); };
+  $("railedit-handle").ondragend = () => endPaneDrag();
+
+  function renderRailEdit(L) {
+    const box = $("railedit");
+    box.hidden = !L.editing;
+    if (!L.editing) return;
+    const s = L.sides || {};
+    const on = (id, v) => $(id).classList.toggle("on", Boolean(v));
+    on("re-left", s.rail === "left"); on("re-right", s.rail === "right");
+    on("re-av-top", s.avatar === "top"); on("re-av-bottom", s.avatar === "bottom");
+    on("re-ly-top", L.layersVisible !== false && s.layers === "top");
+    on("re-ly-bottom", L.layersVisible !== false && s.layers === "bottom");
+    on("re-ly-hide", L.layersVisible === false);
+  }
+
+  // ── edit-layout mode: every pane as a box; drag its handle to a lit edge ──────
+  let paneDrag = null;
+  function startPaneDrag(pane) {
+    paneDrag = pane;
+    const ed = $("editor");
+    ed.classList.add("dragging");
+    for (const z of ed.querySelectorAll(".zone")) z.classList.toggle("for", z.dataset.pane === pane);
+  }
+  function endPaneDrag() {
+    paneDrag = null;
+    $("editor").classList.remove("dragging");
+    for (const z of $("editor").querySelectorAll(".zone")) z.classList.remove("over", "for");
+  }
+  const place = (node, r) => Object.assign(node.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
+  function button(text, title, onclick) {
+    const b = document.createElement("button");
+    b.textContent = text;
+    b.title = title;
+    b.onclick = onclick;
+    return b;
+  }
+
+  /**
+   * The schematic, drawn from the rects main laid out (one geometry, never a copy).
+   * Every drag has buttons beside it: the same move, by keyboard.
+   */
+  function renderEditor(r) {
+    const L = r.layout || {};
+    const ed = $("editor");
+    ed.hidden = !L.editing;
+    document.body.classList.toggle("editing", Boolean(L.editing));
+    if (!L.editing || !r.rects) { ed.textContent = ""; return; }
+    const key = JSON.stringify([r.rects, L, r.panel && r.panel.collapsed, r.dock && r.dock.on, r.taskbar && r.taskbar.on]);
+    if (ed.dataset.key === key) return;
+    // Never rebuild under a pane drag in flight: the dragged box and its zones would be
+    // replaced and the drop lost (a focus change pushes state mid-gesture).
+    if (paneDrag) return;
+    ed.dataset.key = key;
+    ed.textContent = "";
+    const R = r.rects;
+    const labels = L.labels || {};
+    const sides = L.sides || {};
+    const detached = L.detached || {};
+    const g = r.gutter || 6;
+    const paneBox = (pane, rect, extra) => {
+      const box = document.createElement("div");
+      box.className = `box ${pane}${rect.height < 80 ? " short" : ""}`;
+      place(box, rect);
+      const h = document.createElement("div");
+      h.className = "h";
+      h.textContent = pane === "page" ? "Pages" : `⠇ ${labels[pane] || pane}`;
+      if (pane !== "page") {
+        h.draggable = true;
+        h.title = "Drag to a highlighted edge (or middle-drag anywhere on the box)";
+        h.ondragstart = (e) => { e.dataTransfer.setData("text/x-aither-pane", pane); startPaneDrag(pane); };
+        h.ondragend = () => endPaneDrag();
+        // The owner's middle-button rule (middle-drag.js): middle-drag the pane = move it.
+        // HTML drag-and-drop is left-button only, so this follows the pointer itself
+        // and drops on whichever lit zone is under it at release.
+        window.AitherMiddleDrag.suppressAutoscroll(box);
+        box.addEventListener("pointerdown", (e) => {
+          if (window.AitherMiddleDrag.classify(e, true) !== "move") return;
+          startPaneDrag(pane);
+          let over = null;
+          window.AitherMiddleDrag.track(e, box, {
+            onMove: () => {},
+            onEnd: () => {
+              const zone = over;
+              endPaneDrag();
+              if (zone) void side(pane, zone.dataset.side);
+            },
+          });
+          const watch = (ev) => {
+            // Geometry, not elementsFromPoint: a zone is drawn by its style rect, and a
+            // re-render mid-drag must not lose the drop.
+            const hit = [...$("editor").querySelectorAll(".zone")].find((n) => {
+              if (n.dataset.pane !== pane) return false;
+              const x = parseFloat(n.style.left); const y = parseFloat(n.style.top);
+              return ev.clientX >= x && ev.clientX <= x + parseFloat(n.style.width)
+                && ev.clientY >= y && ev.clientY <= y + parseFloat(n.style.height);
+            });
+            for (const z of $("editor").querySelectorAll(".zone.over")) if (z !== hit) z.classList.remove("over");
+            if (hit) hit.classList.add("over");
+            over = hit || null;
+          };
+          box.addEventListener("pointermove", watch);
+          box.addEventListener("pointerup", () => box.removeEventListener("pointermove", watch), { once: true });
+        });
+      }
+      box.append(h);
+      if (rect.width > 120 && rect.height > 60) {
+        const sz = document.createElement("div");
+        sz.className = "sz";
+        sz.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)}`;
+        box.append(sz);
+      }
+      const acts = document.createElement("div");
+      acts.className = "acts";
+      for (const b of extra || []) acts.append(b);
+      box.append(acts);
+      ed.append(box);
+    };
+    paneBox("page", R.page, []);
+    if (R.panel && R.panel.width > 0) {
+      const other = sides.panel === "left" ? "right" : "left";
+      paneBox("panel", R.panel, [
+        button(other === "left" ? "← Left of the page" : "Right of the page →", `Move the panel ${other}`, () => side("panel", other)),
+        button("Detach ⧉", "Pop the panel into its own window", () => verb("pane-detach", "panel")),
+        button("Hide", "Hide the panel (the toolbar's ◫ brings it back)", () => api.rail("panel", true)),
+      ]);
+    }
+    if (R.dock && R.dock.height > 0) {
+      const other = sides.dock === "top" ? "bottom" : "top";
+      paneBox("dock", R.dock, [
+        button(other === "top" ? "↑ Above the page" : "Below the page ↓", `Move the dock to the ${other}`, () => side("dock", other)),
+        button("Detach ⧉", "Pop the terminal dock into its own window", () => verb("pane-detach", "dock")),
+        button("Hide", "Turn the terminal dock off", () => api.rail("dock-on", false)),
+      ]);
+    }
+    if (R.taskbar && R.taskbar.height > 0) {
+      paneBox("taskbar", R.taskbar, [
+        button("Detach ⧉", "Pop the taskbar into its own window", () => verb("pane-detach", "taskbar")),
+        button("Hide", "Hide the AitherOS taskbar", () => api.rail("taskbar", false)),
+      ]);
+    }
+    // Drop zones: where each draggable pane may land (desk-layout SIDES).
+    const W = window.innerWidth;
+    const inner = { x: Math.min(R.page.x, R.panel.width ? R.panel.x : R.page.x), y: R.page.y,
+      right: Math.max(R.page.x + R.page.width, R.panel.width ? R.panel.x + R.panel.width : 0) };
+    const zone = (pane, s, rect, label) => {
+      const z = document.createElement("div");
+      z.className = "zone";
+      z.dataset.pane = pane;
+      z.dataset.side = s;
+      z.textContent = label;
+      place(z, rect);
+      z.ondragover = (e) => { if (paneDrag === pane) { e.preventDefault(); z.classList.add("over"); } };
+      z.ondragleave = () => z.classList.remove("over");
+      z.ondrop = (e) => { e.preventDefault(); endPaneDrag(); void side(pane, s); };
+      ed.append(z);
+    };
+    const bodyH = Math.max(80, R.page.height);
+    zone("panel", "left", { x: inner.x, y: R.page.y, width: 120, height: bodyH }, "Panel here");
+    zone("panel", "right", { x: inner.right - 120, y: R.page.y, width: 120, height: bodyH }, "Panel here");
+    const dockSpan = { x: R.dock.width ? R.dock.x : inner.x, width: R.dock.width || inner.right - inner.x };
+    zone("dock", "top", { x: dockSpan.x, y: 78, width: dockSpan.width, height: 72 }, "Dock above the pages");
+    zone("dock", "bottom", { x: dockSpan.x, y: (R.taskbar.y || window.innerHeight) - 72 - g, width: dockSpan.width, height: 72 }, "Dock below the pages");
+    zone("rail", "left", { x: 0, y: 0, width: 110, height: R.rail.height }, "Rail here");
+    zone("rail", "right", { x: W - 110, y: 0, width: 110, height: R.rail.height }, "Rail here");
+    // The bar: what this mode is, what is away (detached / hidden), and Done.
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const msg = document.createElement("span");
+    msg.textContent = "Editing layout: drag a pane's handle to a lit edge, or use its buttons.";
+    bar.append(msg);
+    for (const pane of L.detachable || []) {
+      if (detached[pane] === "detached") {
+        const away = document.createElement("span");
+        away.className = "away";
+        away.textContent = `${labels[pane]} is in its own window`;
+        bar.append(away, button("Reattach", `Bring ${labels[pane]} back`, () => verb("pane-attach", pane)));
+      }
+    }
+    if (r.panel && r.panel.collapsed && detached.panel !== "detached") bar.append(button("Show panel", "Show the assistant panel", () => api.rail("panel", false)));
+    if (r.dock && !r.dock.on) bar.append(button("Show dock", "Turn the terminal dock on", () => api.rail("dock-on", true)));
+    if (r.taskbar && !r.taskbar.on) bar.append(button("Show taskbar", "Show the AitherOS taskbar", () => api.rail("taskbar", true)));
+    bar.append(button("Done (Esc)", "Leave edit-layout mode", () => api.rail("edit-layout", false)));
+    Object.assign(bar.style, { left: `${R.page.x + 12}px`, top: `${R.page.y + 12}px`, maxWidth: `${Math.max(240, R.page.width - 24)}px` });
+    ed.append(bar);
+  }
+
+  // ── rail arrangement: drag rows/sections/tiles in edit mode; Alt+arrows always ──
+  let railDrag = null; // {type: "row"|"section"|"layer", key}
+  function dropTarget(node, accept, onDrop) {
+    node.addEventListener("dragover", (e) => { if (railDrag && accept(railDrag)) { e.preventDefault(); node.classList.add("drop-target"); } });
+    node.addEventListener("dragleave", () => node.classList.remove("drop-target"));
+    node.addEventListener("drop", (e) => { node.classList.remove("drop-target"); if (!railDrag || !accept(railDrag)) return; e.preventDefault(); const d = railDrag; railDrag = null; onDrop(d); });
+  }
+  function dragSource(node, data) {
+    node.draggable = Boolean(layoutNow().editing);
+    node.addEventListener("dragstart", (e) => { railDrag = data; e.dataTransfer.setData("text/plain", data.key); e.dataTransfer.effectAllowed = "move"; });
+    node.addEventListener("dragend", () => { railDrag = null; });
+  }
+  const rowKey = (row) => `${row.kind}:${row.id}`;
+  const railEdit = (op) => verb("rail-edit", JSON.stringify(op));
+  $("paneltoggle").onclick = () => api.rail("panel", !(lastRail && lastRail.panel && lastRail.panel.collapsed));
+
+  // Gutter drags. While one runs, main hides the page views so this page keeps the
+  // mouse the whole way (a view under the cursor would swallow mousemove/mouseup).
+  function startDrag(which, e) {
+    e.preventDefault();
+    const grip = $(which === "rail" ? "grip-rail" : which === "dock" ? "grip-dock" : "grip-panel");
+    grip.classList.add("on");
+    document.body.classList.add("dragging");
+    document.body.classList.toggle("rows", which === "dock");
+    void api.rail("drag", true);
+    let frame = 0;
+    let x = e.clientX;
+    let y = e.clientY;
+    // Sizes are measured from the pane's OWN edge, wherever the owner put it.
+    const R = (lastRail && lastRail.rects) || null;
+    const sides = (lastRail && lastRail.layout && lastRail.layout.sides) || {};
+    const send = () => {
+      frame = 0;
+      if (which === "rail") api.rail("rail-width", Math.round(sides.rail === "right" ? window.innerWidth - x : x));
+      else if (which === "dock") api.rail("dock-drag", Math.round(y));
+      else if (sides.panel === "left" && R) api.rail("panel-width", Math.round(x - R.panel.x));
+      else api.rail("panel-width", Math.round((R ? R.panel.x + R.panel.width : window.innerWidth) - x));
+    };
+    const move = (ev) => { x = ev.clientX; y = ev.clientY; if (!frame) frame = requestAnimationFrame(send); };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      if (frame) cancelAnimationFrame(frame);
+      send();
+      grip.classList.remove("on");
+      document.body.classList.remove("dragging");
+      void api.rail("drag", false);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  }
+  $("grip-rail").onmousedown = (e) => startDrag("rail", e);
+  $("grip-panel").onmousedown = (e) => startDrag("panel", e);
+  $("grip-dock").onmousedown = (e) => startDrag("dock", e);
+  $("grip-dock").ondblclick = () => api.rail("dock");
+
+  // ── Split panes: two or three pages side by side in one window ──────────────────
+  // main lays the pane views out (browser-window.cjs layout(), browser-panes.cjs's
+  // rects); this page draws the dividers in the gaps BETWEEN the views, so the mouse
+  // reaches this document while one is dragged, and takes a tab dragged onto the
+  // page area's left or right half as a split there. The geometry is main's: one
+  // layout, never a copy.
+  let splitDragging = false; // a divider is under the pointer: never rebuild it under itself
+  let splitKey = "";         // the last divider geometry drawn
+  let stagedId = null;       // the tab being dragged to an edge (its strip row stays)
+  let pageArea = null;       // the page area from the last state: the drop zones' bounds
+
+  function renderSplit(s) {
+    const host = $("stage");
+    const split = s && s.split;
+    const dividers = (split && split.dividers) || [];
+    host.hidden = !dividers.length && stagedId == null;
+    if (!dividers.length) {
+      if (stagedId == null && splitKey) { host.textContent = ""; splitKey = ""; }
+      return;
+    }
+    if (splitDragging || stagedId != null) return; // never pull the element in hand
+    const key = JSON.stringify(dividers);
+    if (key === splitKey) {
+      // Same geometry: a divider drag that ended where it began (main refused a
+      // sub-pixel move) can still have left the element under the pointer, so settle
+      // it back onto the gap the panes actually leave.
+      const live = Array.from(host.querySelectorAll(".pane-divider"));
+      dividers.forEach((d, i) => { if (live[i]) place(live[i], d); });
+      return;
+    }
+    splitKey = key;
+    for (const old of Array.from(host.querySelectorAll(".pane-divider"))) old.remove();
+    for (const d of dividers) {
+      const el = document.createElement("div");
+      el.className = "pane-divider";
+      place(el, d);
+      el.title = "Drag to resize the panes";
+      el.onmousedown = (e) => startSplitDrag(d.index, e);
+      host.append(el);
+    }
+  }
+
+  // A divider drag works exactly like a gutter drag: the page views step aside for
+  // the gesture so THIS page keeps every mousemove, and the pointer moves the
+  // divider element itself (main resizes the two panes beside it).
+  function startSplitDrag(index, e) {
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.classList.add("on");
+    splitDragging = true;
+    void api.split({ op: "drag", on: true });
+    const half = (Number(String(el.style.width).replace("px", "")) || 6) / 2;
+    let frame = 0;
+    let x = e.clientX;
+    const send = () => { frame = 0; void api.split({ op: "resize", index, x }); };
+    const move = (ev) => {
+      x = ev.clientX;
+      el.style.left = `${Math.round(x - half)}px`;
+      if (!frame) frame = requestAnimationFrame(send);
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      if (frame) cancelAnimationFrame(frame);
+      const done = api.split({ op: "resize", index, x });
+      splitDragging = false;
+      el.classList.remove("on");
+      void Promise.resolve(done).finally(() => api.split({ op: "drag", on: false }));
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  }
+
+  // A tab dragged below the strip: main hides the page views for the gesture, so the
+  // drop lands on THIS page. Two zones, the page area's left and right half.
+  function showZones() {
+    const host = $("stage");
+    host.hidden = false;
+    let zones = Array.from(host.querySelectorAll(".pane-drop"));
+    if (zones.length < 2) {
+      for (const old of zones) old.remove();
+      zones = ["left", "right"].map((side) => {
+        const z = document.createElement("div");
+        z.className = "pane-drop";
+        z.dataset.side = side;
+        z.textContent = side === "left" ? "Split left" : "Split right";
+        z.addEventListener("dragover", (ev) => {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+          z.classList.add("over");
+        });
+        z.addEventListener("dragleave", () => z.classList.remove("over"));
+        z.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          z.classList.remove("over");
+          const raw = Number((ev.dataTransfer && ev.dataTransfer.getData("text/plain")) || stagedId);
+          if (Number.isFinite(raw) && raw > 0) void api.split({ op: "drop", id: raw, side });
+        });
+        host.append(z);
+        return z;
+      });
+    }
+    const r = pageArea;
+    if (!r) return;
+    const midX = Math.round(r.x + r.width / 2);
+    for (const z of zones) {
+      const left = z.dataset.side === "left" ? r.x : midX;
+      const right = z.dataset.side === "left" ? midX : r.x + r.width;
+      Object.assign(z.style, { left: `${left}px`, top: `${r.y}px`, width: `${right - left}px`, height: `${r.height}px` });
+    }
+  }
+
+  function placeGrips(r) {
+    const g = r.gutter || 6;
+    const bottom = (r.taskbar && r.taskbar.height) || 0;
+    const R = r.rects || null;
+    const sides = (r.layout && r.layout.sides) || {};
+    const rg = $("grip-rail");
+    rg.hidden = Boolean(r.collapsed);
+    // The rail's grip is in the gutter on its INNER edge (right of a left rail, left of a right one).
+    const railGripX = sides.rail === "right" && R ? R.rail.x - g : r.width;
+    Object.assign(rg.style, { left: `${railGripX}px`, width: `${g}px`, top: "0px", bottom: `${bottom}px` });
+    const pg = $("grip-panel");
+    const p = r.panel;
+    pg.hidden = !p || p.collapsed || !p.width;
+    const d = r.dock && r.dock.rect && r.dock.rect.height ? r.dock.rect : null;
+    const dockTop = sides.dock === "top";
+    // The panel's grip spans the panel's height: between the chrome/dock and the dock/taskbar.
+    const pr = R && R.panel;
+    if (p && p.width) {
+      const gx = sides.panel === "left" && pr ? pr.x + pr.width : p.x - g;
+      Object.assign(pg.style, { left: `${gx}px`, width: `${g}px`, top: `${pr ? pr.y : p.y || 0}px`,
+        bottom: "auto", height: `${pr ? pr.height : window.innerHeight - (p.y || 0) - bottom}px` });
+    }
+    const dg = $("grip-dock");
+    dg.hidden = !d;
+    // A bottom dock's grip is its top edge; a top dock's grip is its bottom edge.
+    if (d) Object.assign(dg.style, { left: `${d.x}px`, width: `${d.width}px`, top: `${dockTop ? d.y + d.height : d.y - g}px`, height: `${g}px` });
+    $("opt-dock").checked = Boolean(r.dock && r.dock.on);
+    $("opt-panel").checked = !(p && p.collapsed);
+    $("opt-taskbar").checked = Boolean(r.taskbar && r.taskbar.on);
+    $("opt-taskbar").parentElement.title = r.taskbar && r.taskbar.status === "unavailable"
+      ? "AitherOS Online did not serve its taskbar yet" : "";
+    $("paneltoggle").classList.toggle("on", !(p && p.collapsed));
+  }
+
+  function renderRail(r, tabsNow) {
+    if (!r) return;
+    lastRail = r;
+    placeGrips(r);
+    const L = r.layout || {};
+    const sides = L.sides || {};
+    renderCustomize(L);
+    renderRailEdit(L);
+    renderEditor(r);
+    // The rail ends above the taskbar.
+    $("rail").style.bottom = `${(r.taskbar && r.taskbar.height) || 0}px`;
+    collapsed = Boolean(r.collapsed);
+    document.body.classList.toggle("collapsed", collapsed);
+    document.body.classList.toggle("rail-right", sides.rail === "right");
+    document.documentElement.style.setProperty("--rail-w", `${r.width}px`);
+    // Collapse points toward the rail's own edge.
+    const toward = sides.rail === "right";
+    $("collapse").innerHTML = collapsed !== toward ? "&#187;" : "&#171;";
+    $("collapse").title = collapsed ? "Expand the rail" : "Collapse the rail";
+    $("slot").hidden = !r.slot;
+    if (r.slot) $("slot").style.height = `${r.slot.height}px`;
+    $("dock").textContent = r.docked ? "Float the avatar on the desktop" : "Dock the avatar here";
+    // The avatar slot and the layer strip sit at the top or bottom of the rail; when they
+    // share a side, the lower `order` is nearer the edge (desk-layout / browser-rail avatarSlot).
+    const blocks = [{ ids: ["slot", "dockrow"], side: sides.avatar || "top", order: (L.avatarOrder ?? 0) },
+      { ids: ["layers"], side: sides.layers || "bottom", order: (L.layersOrder ?? 1) }];
+    for (const b of blocks) {
+      const outer = b.order === Math.min(...blocks.filter((x) => x.side === b.side).map((x) => x.order));
+      const css = b.side === "top" ? (outer ? 2 : 3) : (outer ? 8 : 7);
+      for (const id of b.ids) $(id).style.order = String(css);
+    }
+    $("layers").hidden = L.layersVisible === false;
+    $("layers").style.display = L.layersVisible === false ? "none" : "";
+    const inbox = (tabsNow || []).find((t) => t.badge > 0);
+    const key = JSON.stringify([r.sections, r.layers, inbox && inbox.badge, r.collapsedSections,
+      r.expandedSections, r.allSections, Boolean(L.editing)]);
+    if (key === railKey) return; // a state push per page load; rebuild only on change
+    railKey = key;
+    const nav = $("nav");
+    nav.textContent = "";
+    // Seven primary destinations by default; the rest wait behind ONE "More destinations".
+    const all = Boolean(r.allSections);
+    const shown = all ? r.sections || [] : (r.sections || []).filter((sec) => sec.primary);
+    for (const sec of shown) {
+      const folded = (r.collapsedSections || []).includes(sec.name);
+      const head = document.createElement("div");
+      head.className = "sec" + (folded ? " folded" : "");
+      head.textContent = sec.name;
+      head.title = folded ? `Show ${sec.name}` : `Fold ${sec.name}`;
+      head.tabIndex = 0;
+      head.setAttribute("role", "button");
+      head.onclick = () => api.rail("section", sec.name);
+      // Alt+Up/Down moves the section; Enter folds it (the keyboard twin of the drag).
+      head.onkeydown = (e) => {
+        if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+          e.preventDefault();
+          if (sec.name !== "Pinned") void railEdit({ op: "nudge-section", name: sec.name, by: e.key === "ArrowUp" ? -1 : 1 });
+        } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); api.rail("section", sec.name); }
+      };
+      if (sec.name !== "Pinned") dragSource(head, { type: "section", key: sec.name });
+      // Drop a section on a section: it takes that place. Drop a row on a heading: it moves there, first.
+      dropTarget(head, (d) => d.type === "row" || (d.type === "section" && d.key !== sec.name), (d) => {
+        if (d.type === "section") {
+          const names = (r.sections || []).map((s) => s.name).filter((n) => n !== "Pinned" && n !== d.key);
+          void railEdit({ op: "move-section", name: d.key, index: Math.max(0, names.indexOf(sec.name)) });
+        } else void railEdit({ op: "move-row", key: d.key, section: sec.name, index: 0 });
+      });
+      nav.append(head);
+      for (const [rowIndex, row] of (folded ? [] : sec.rows || []).entries()) {
+        const b = document.createElement("button");
+        b.className = "row" + (row.active ? " active" : "") + (row.kind === "command" ? " cmd" : "")
+          + (row.pinned && sec.name !== "Pinned" ? " pinned" : "");
+        b.title = row.hint ? `${row.label}: ${row.hint}` : row.label;
+        // Right-click (or the context-menu key): pin / remove / move, Pin to canvas.
+        const key = rowKey(row);
+        b.oncontextmenu = (e) => { e.preventDefault(); void api.rail("row-menu", key); };
+        b.onkeydown = (e) => {
+          if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+            e.preventDefault();
+            void railEdit({ op: "nudge-row", key, by: e.key === "ArrowUp" ? -1 : 1 });
+          }
+        };
+        dragSource(b, { type: "row", key });
+        dropTarget(b, (d) => d.type === "row" && d.key !== key,
+          (d) => railEdit({ op: "move-row", key: d.key, section: sec.name, index: rowIndex }));
+        const ic = document.createElement("span");
+        ic.className = "ic";
+        const svg = rowIcon(row);
+        if (svg) ic.innerHTML = svg; // the constant map only, never a label
+        else ic.textContent = initial(row.label);
+        const l = document.createElement("span");
+        l.className = "l";
+        l.textContent = row.label; // never innerHTML
+        b.append(ic, l);
+        if (row.id === "cards" && inbox) {
+          const n = document.createElement("span");
+          n.className = "n";
+          n.textContent = inbox.badge > 99 ? "99+" : String(inbox.badge);
+          b.append(n);
+        }
+        if (row.kind === "online" && LAUNCH[row.launch]) {
+          // The launch-mode chip: tab -> window -> desktop, saved per app.
+          const lm = document.createElement("span");
+          const mode = LAUNCH[row.launch];
+          lm.className = "lm" + (row.launch !== "tab" ? " set" : "");
+          lm.textContent = mode.glyph;
+          lm.title = `${mode.hint}. Click to open it ${LAUNCH[mode.next].label} instead.`;
+          lm.setAttribute("role", "button");
+          lm.setAttribute("aria-label", `${row.label}: ${mode.hint.toLowerCase()}; change`);
+          lm.onclick = (e) => { e.stopPropagation(); api.rail("launch-mode", `${row.id}:${mode.next}`); };
+          b.append(lm);
+        }
+        if (row.locked) b.style.opacity = "0.55";
+        b.onclick = () => api.rail(row.kind === "page" ? "page" : row.kind === "browser" ? "browser"
+          : row.kind === "online" ? "online" : row.kind === "workspace" ? "workspace" : row.kind === "local" ? "local" : "command", row.id);
+        nav.append(b);
+      }
+      // "+N more": cap presentation, keep the data. Clicking unfolds this one section;
+      // "Show fewer" folds it back, so a section is never stuck at full length.
+      const expanded = (r.expandedSections || []).includes(sec.name);
+      if (!folded && sec.hidden > 0) {
+        nav.append(moreRow("sec-more", CHEVRON_DOWN, `+${sec.hidden} more`,
+          `Show all ${sec.total} in ${sec.name}`, () => api.rail("section-all", sec.name)));
+      } else if (!folded && expanded) {
+        const page = Number(r.sectionPage) > 0 ? Number(r.sectionPage) : 5;
+        nav.append(moreRow("sec-more", CHEVRON_UP, "Show fewer",
+          `Show only ${Math.min(sec.total, page)} in ${sec.name}`, () => api.rail("section-all", sec.name)));
+      }
+    }
+    // The ONE control that reveals the destinations that are not primary -- and the way
+    // back, so opening it is never a one-way door to the old wall.
+    const rest = (r.sections || []).filter((sec) => !sec.primary).length;
+    if (all || rest > 0) {
+      nav.append(moreRow("more-sections", all ? CHEVRON_UP : CHEVRON_DOWN,
+        all ? "Fewer destinations" : `More destinations (${rest})`,
+        all ? "Show only the main destinations" : "Show every destination",
+        () => api.rail("sections-all", !all)));
+    }
+    const layers = $("layers");
+    layers.textContent = "";
+    for (const [layerIndex, layer] of (r.layers || []).entries()) {
+      const b = document.createElement("button");
+      b.className = "layer" + (layer.on ? " on" : "") + (layer.key === "browser" ? " here" : "");
+      b.title = `${layer.hint} (Alt+Left/Right moves this tile)`;
+      // Reorder the tiles: drag in edit mode, Alt+Left/Right always.
+      b.onkeydown = (e) => {
+        if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+          e.preventDefault();
+          void verb("layer-move", JSON.stringify({ key: layer.key, by: e.key === "ArrowLeft" ? -1 : 1 }));
+        }
+      };
+      dragSource(b, { type: "layer", key: layer.key });
+      dropTarget(b, (d) => d.type === "layer" && d.key !== layer.key,
+        (d) => verb("layer-move", JSON.stringify({ key: d.key, index: layerIndex })));
+      const name = document.createElement("b");
+      name.textContent = layer.label;
+      const st = document.createElement("span");
+      st.textContent = layer.state;
+      b.append(name, st);
+      if (layer.page) b.onclick = () => api.rail("page", layer.page);
+      else if (layer.command) b.onclick = () => api.rail("command", layer.command);
+      else if (layer.action === "overlay") b.onclick = () => api.rail("overlay", layer.state !== "over pages");
+      if (layer.detach) {
+        // Detach: Online leaves the page and floats over the real desktop.
+        const wrap = document.createElement("div");
+        wrap.className = "layerwrap";
+        const d = document.createElement("button");
+        d.className = "detach";
+        d.textContent = "⇱";
+        d.title = layer.state === "around you" ? "On your desktop now" : "Detach onto your desktop";
+        d.setAttribute("aria-label", "Detach AitherOS Online onto the desktop");
+        d.onclick = () => api.rail(layer.detach);
+        wrap.append(b, d);
+        layers.append(wrap);
+        continue;
+      }
+      layers.append(b);
+    }
+  }
+
+  function render(s) {
+    if (!s) return;
+    renderRail(s.rail, s.tabs);
+    pageArea = s.pageRect || null;
+    renderSplit(s);
+    renderTabs(s.tabs);
+    renderStages(s.stages);
+    $("star").innerHTML = s.bookmarked ? "&#9733;" : "&#9734;";
+    $("star").classList.toggle("on", Boolean(s.bookmarked));
+    $("star").setAttribute("aria-pressed", String(Boolean(s.bookmarked)));
+    renderSignIn(s.agentSignIn);
+    renderEveryday(s);
+    renderBookmarksBar(s);
+    if (!editing && typeof s.url === "string") $("url").value = s.url;
+    $("back").disabled = !s.canGoBack;
+    $("forward").disabled = !s.canGoForward;
+    $("reload").textContent = s.loading ? "×" : "↻";
+    $("reload").onclick = s.loading ? () => api.stop() : () => api.reload();
+    document.title = s.title ? `${s.title} — Aither Browser` : "Aither Browser";
+    const a = s.agent || {};
+    const banner = $("banner");
+    banner.className = "banner" + (a.paused ? " paused" : a.driving ? " driving" : " idle");
+    // Idle, the indicator is only a dot: the sentence lives in its tooltip.
+    if (a.paused && a.handoff) {
+      // The AGENT asked for this step (a captcha, a password, a final Send).
+      $("msg").textContent = `Your turn: ${a.handoff.reason} Press "Let the agent continue" when you are done.`;
+    } else if (a.paused) {
+      $("msg").textContent = "You have control. Agent browser tools are paused and refused until you hand back.";
+    } else if (a.driving) {
+      const last = a.lastAction ? ` (last: ${a.lastAction.tool})` : "";
+      $("msg").textContent = `Agent is driving${last}. You can watch, or take over at any time.`;
+    } else {
+      $("msg").textContent = "You are browsing. An agent can drive this window through the desk's browser tools.";
+    }
+    banner.title = a.paused || a.driving ? $("msg").textContent
+      : `${$("msg").textContent} Click to take over (agent browser tools pause until you hand back).`;
+    // Take over stays one click away whenever the agent holds (or may take) the window.
+    $("takeover").hidden = Boolean(a.paused) || !a.driving;
+    $("handback").hidden = !a.paused;
+  }
+  api.onState(render);
+  api.state().then(render);
+</script>
+</body>
+</html>

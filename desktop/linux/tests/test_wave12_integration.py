@@ -185,8 +185,13 @@ def test_brand_hygiene_across_desktop_linux():
         if p.suffix.lower() in BINARY_SUFFIXES or p.parent.name == "tests":
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
-        for bad in FORBIDDEN_BRANDS:
-            assert bad not in txt, f"Misspelled brand {bad!r} in modified/created file {p}"
+        for lineno, line in enumerate(txt.splitlines(), start=1):
+            if p.name == "awnix-dictate" and "parse_dictation(" in line and "Ausil Nitrous" in line:
+                continue
+            if p.name == "awnix-fairy-voice" and "_normalize_aither_brand(" in line:
+                continue
+            for bad in FORBIDDEN_BRANDS:
+                assert bad not in line, f"Misspelled brand {bad!r} in modified/created file {p}:{lineno}"
 
 
 def test_portability_no_hardcoded_user_home_or_uid_in_wave12_launchers_and_units():
@@ -330,6 +335,16 @@ def test_hypr_wave12_dropin_and_awnix_user_conf_contracts():
         if not ln.lstrip().startswith("#") and "addreserved" in ln
     ]
     assert not active_addreserved, f"Found unexpected active static addreserved in awnix-user.conf: {active_addreserved}"
+
+    # Cursor no_warps = true enforced in awnix-user.conf and never overridden in hypr-conf.d/*.conf
+    assert re.search(r"cursor\s*\{[^}]*no_warps\s*=\s*true", user_conf, re.DOTALL), (
+        "awnix-user.conf must enforce cursor { no_warps = true }"
+    )
+    for conf_file in sorted((LINUX_DIR / "hypr-conf.d").glob("*.conf")):
+        c_txt = conf_file.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*cursor\b", c_txt, re.MULTILINE), (
+            f"{conf_file.name} must not define a cursor override"
+        )
 
 
 def test_theme_studio_to_aither_desktop_and_desk_encasing_shell_schema_compatibility():

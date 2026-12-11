@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -33,6 +34,75 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 VALID_TABS = ("wifi", "bluetooth", "audio", "display")
+ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system")
+DOMAIN_TAB_MAP = {
+    "fleet": "wifi",
+    "fairies": "bluetooth",
+    "local_ai": "audio",
+    "local-ai": "audio",
+    "ai": "audio",
+    "system": "display",
+}
+TAB_DOMAIN_MAP = {
+    "wifi": "fleet",
+    "bluetooth": "fairies",
+    "audio": "local_ai",
+    "display": "system",
+}
+MESH_TARGETS = ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone")
+MESH_TARGET_LABELS = {
+    "auto": "Auto",
+    "dgx-spark": "DGX Spark",
+    "pc": "PC 5090",
+    "awnix0": "awnix0",
+    "optiplex": "OptiPlex",
+    "phone": "This Device",
+}
+MESH_POSTURES = ("fleet-multi", "heavy-moe", "creator", "quiet")
+MESH_POSTURE_LABELS = {
+    "fleet-multi": "Fleet Multi",
+    "heavy-moe": "Heavy MoE",
+    "creator": "Creator",
+    "quiet": "Quiet",
+}
+WEAR_PALETTES = {
+    "aither": {
+        "id": "aither",
+        "name": "Aither",
+        "theme_id": "aitherium-obsidian",
+        "bg_base": "#090b10",
+        "bg_surface": "#0e1118",
+        "accent_primary": "#00E5FF",
+        "accent_secondary": "#8B5CF6",
+    },
+    "hearth": {
+        "id": "hearth",
+        "name": "Hearth",
+        "theme_id": "aitherium-obsidian",
+        "bg_base": "#0A0604",
+        "bg_surface": "#140C08",
+        "accent_primary": "#FF8950",
+        "accent_secondary": "#F59E0B",
+    },
+    "violet": {
+        "id": "violet",
+        "name": "Violet",
+        "theme_id": "ethereal",
+        "bg_base": "#090812",
+        "bg_surface": "#110f1f",
+        "accent_primary": "#907AE9",
+        "accent_secondary": "#38BDF8",
+    },
+    "gargbot": {
+        "id": "gargbot",
+        "name": "GargBot",
+        "theme_id": "gargbot",
+        "bg_base": "#0D1117",
+        "bg_surface": "#111827",
+        "accent_primary": "#F4B740",
+        "accent_secondary": "#3B82F6",
+    },
+}
 SCALES = ("1.0", "1.25", "1.33", "1.5", "1.75", "2.0")
 DEV_TOOLS = ("btop", "lazygit", "lazydocker", "mise")
 
@@ -110,15 +180,33 @@ def _run_cmd(cmd: List[str], timeout: float = 2.0) -> Tuple[int, str]:
 # ---------------------------------------------------------------------------
 
 
+def normalize_tab_or_domain(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_TABS:
+        return val
+    if val in DOMAIN_TAB_MAP:
+        return DOMAIN_TAB_MAP[val]
+    return "wifi"
+
+
+def _parse_tab_cli(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_TABS:
+        return val
+    if val in DOMAIN_TAB_MAP:
+        return DOMAIN_TAB_MAP[val]
+    raise argparse.ArgumentTypeError(
+        f"invalid choice: {raw!r} (choose from {', '.join((*VALID_TABS, *ANDROID_DOMAINS))})"
+    )
+
+
 def parse_daemon_command(raw: str) -> Tuple[str, str]:
     """Parse socket command: 'toggle [tab]', 'show [tab]', 'hide', 'bench [tab]', 'ping'."""
     parts = raw.strip().split(None, 1)
     if not parts:
         return ("toggle", "wifi")
     action = parts[0].lower()
-    tab = parts[1].strip().lower() if len(parts) > 1 and parts[1].strip() else "wifi"
-    if tab not in VALID_TABS:
-        tab = "wifi"
+    tab = normalize_tab_or_domain(parts[1]) if len(parts) > 1 and parts[1].strip() else "wifi"
     if action not in ("toggle", "show", "hide", "bench", "ping"):
         return ("toggle", "wifi")
     return (action, tab)
@@ -456,6 +544,161 @@ def parse_brightness(raw: str) -> int:
     return 80
 
 
+_KBD_STATE_FILE = Path.home() / ".cache/awnix/kbd-backlight.json"
+_HIDIOCSFEATURE_BASE = 0xC0004806  # _IOWR('H', 0x06, len)
+
+
+def find_kbd_backlight_backend(
+    leds_root: Path = Path("/sys/class/leds"),
+    hid_root: Path = Path("/sys/bus/hid/devices"),
+) -> Optional[Dict[str, Any]]:
+    """Detect keyboard backlight backend: standard sysfs *kbd_backlight* or ASUS HID 0x5A (Zenbook Duo 0B05:1BF2/1B2C)."""
+    if leds_root.is_dir():
+        for entry in sorted(leds_root.iterdir()):
+            if "kbd_backlight" in entry.name.lower():
+                b_file = entry / "brightness"
+                m_file = entry / "max_brightness"
+                if b_file.exists():
+                    try:
+                        mx = max(1, int(m_file.read_text(encoding="utf-8").strip())) if m_file.exists() else 3
+                    except Exception:
+                        mx = 3
+                    return {"kind": "sysfs", "path": str(entry), "name": entry.name, "max": mx}
+    if hid_root.is_dir():
+        for dev in sorted(hid_root.iterdir()):
+            if ":0B05:" not in dev.name.upper():
+                continue
+            rd_file = dev / "report_descriptor"
+            hr_dir = dev / "hidraw"
+            if not (rd_file.is_file() and hr_dir.is_dir()):
+                continue
+            try:
+                rd = rd_file.read_bytes()
+            except OSError:
+                continue
+            # ASUS vendor usage page 0xFF31 (06 31 ff) + Feature Report ID 0x5A (85 5a)
+            if b"\x06\x31\xff" in rd and b"\x85\x5a" in rd:
+                nodes = sorted(hr_dir.glob("hidraw*"))
+                if nodes:
+                    return {
+                        "kind": "asus_hid_0x5a",
+                        "hidraw": f"/dev/{nodes[0].name}",
+                        "device": dev.name,
+                        "max": 3,
+                    }
+    return None
+
+
+def _load_kbd_state(state_file: Path = _KBD_STATE_FILE) -> Dict[str, Any]:
+    try:
+        if state_file.is_file():
+            d = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"level": 1, "last_nonzero": 2}
+
+
+def _save_kbd_state(level: int, *, state_file: Path = _KBD_STATE_FILE) -> None:
+    st = _load_kbd_state(state_file)
+    st["level"] = int(level)
+    if level > 0:
+        st["last_nonzero"] = int(level)
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_kbd_backlight(
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}
+    mx = max(1, int(be.get("max") or 3))
+    if be["kind"] == "sysfs":
+        try:
+            lvl = int((Path(be["path"]) / "brightness").read_text(encoding="utf-8").strip())
+        except Exception:
+            lvl = int(_load_kbd_state(state_file).get("level") or 0)
+        return {"available": True, "kind": "sysfs", "level": max(0, min(mx, lvl)), "max": mx, "device": be["name"]}
+    st = _load_kbd_state(state_file)
+    lvl = max(0, min(mx, int(st.get("level", 1))))
+    return {"available": True, "kind": "asus_hid_0x5a", "level": lvl, "max": mx, "device": be["hidraw"]}
+
+
+def set_kbd_backlight(
+    level: int,
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"ok": False, "error": "no keyboard backlight backend detected"}
+    mx = max(1, int(be.get("max") or 3))
+    lvl = max(0, min(mx, int(level)))
+    if be["kind"] == "sysfs":
+        b_file = Path(be["path"]) / "brightness"
+        try:
+            b_file.write_text(f"{lvl}\n", encoding="utf-8")
+        except OSError:
+            if shutil.which("brightnessctl"):
+                rc, out = _run_cmd(["brightnessctl", "-d", be["name"], "set", str(lvl)], timeout=1.5)
+                if rc != 0:
+                    return {"ok": False, "error": out or "brightnessctl failed"}
+            else:
+                return {"ok": False, "error": f"cannot write {b_file}"}
+        _save_kbd_state(lvl, state_file=state_file)
+        return {"ok": True, "kind": "sysfs", "level": lvl, "max": mx, "device": be["name"]}
+
+    # ASUS HID Feature Report 0x5A: [0x5A, 0xBA, 0xC5, 0xC4, level, 0..0] (16 bytes)
+    buf = bytearray(16)
+    buf[0:5] = bytes((0x5A, 0xBA, 0xC5, 0xC4, lvl))
+    try:
+        with open(be["hidraw"], "rb+", buffering=0) as fh:
+            fcntl.ioctl(fh, _HIDIOCSFEATURE_BASE | (len(buf) << 16), buf)
+    except OSError as exc:
+        return {"ok": False, "error": f"hidraw ioctl failed ({be['hidraw']}): {exc}"}
+    _save_kbd_state(lvl, state_file=state_file)
+    return {"ok": True, "kind": "asus_hid_0x5a", "level": lvl, "max": mx, "device": be["hidraw"]}
+
+
+def step_kbd_backlight(
+    action: str,
+    *,
+    backend: Optional[Dict[str, Any]] = None,
+    state_file: Path = _KBD_STATE_FILE,
+) -> Dict[str, Any]:
+    be = backend if backend is not None else find_kbd_backlight_backend()
+    if not be:
+        return {"ok": False, "error": "no keyboard backlight backend detected"}
+    cur = read_kbd_backlight(backend=be, state_file=state_file)
+    act = (action or "status").strip().lower()
+    if act == "status":
+        return {"ok": True, **cur}
+    if act == "off":
+        return set_kbd_backlight(0, backend=be, state_file=state_file)
+    if act == "up":
+        return set_kbd_backlight(min(cur["max"], cur["level"] + 1), backend=be, state_file=state_file)
+    if act == "down":
+        return set_kbd_backlight(max(0, cur["level"] - 1), backend=be, state_file=state_file)
+    if act == "toggle":
+        if cur["level"] > 0:
+            return set_kbd_backlight(0, backend=be, state_file=state_file)
+        st = _load_kbd_state(state_file)
+        restore = max(1, min(cur["max"], int(st.get("last_nonzero") or 2)))
+        return set_kbd_backlight(restore, backend=be, state_file=state_file)
+    if act.isdigit():
+        return set_kbd_backlight(int(act), backend=be, state_file=state_file)
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
 def render_nightlight_shader(temp_k: int = 3800) -> str:
     """Warm blue-light filter fragment shader for Hyprland `decoration:screen_shader`."""
     return (
@@ -523,6 +766,489 @@ def read_top_bar_mode(desktop_cfg: Optional[Path] = None) -> str:
         except Exception:
             pass
     return "dual"
+
+
+# ---------------------------------------------------------------------------
+# Android MDM Parity State (~/.aither/mesh-target.json, worker-lending.json,
+# hearth-consent.json, DeviceLink pairing, Child/Lite Guard, Wear Palettes)
+# ---------------------------------------------------------------------------
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _aither_dir(home: Optional[Path] = None) -> Path:
+    return (home or Path.home()) / ".aither"
+
+
+def read_device_policy(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read Child / Lite guard flags from hearth-consent, device-policy, auth.json, and desktop.json."""
+    base = home or Path.home()
+    a_dir = base / ".aither"
+    consent = _read_json_dict(a_dir / "hearth-consent.json")
+    dev_pol = _read_json_dict(a_dir / "device-policy.json")
+    auth = _read_json_dict(a_dir / "auth.json")
+    desk = _read_json_dict(base / ".config" / "awnix" / "desktop.json")
+
+    profile_kind = str(
+        consent.get("profile_kind")
+        or dev_pol.get("profile_kind")
+        or desk.get("profile_kind")
+        or ""
+    ).strip().lower()
+    if not profile_kind:
+        prof_name = str(auth.get("active_profile") or "")
+        profs = auth.get("profiles") if isinstance(auth.get("profiles"), dict) else {}
+        prof_obj = profs.get(prof_name) if isinstance(profs.get(prof_name), dict) else {}
+        user_obj = prof_obj.get("user") if isinstance(prof_obj.get("user"), dict) else {}
+        profile_kind = str(
+            prof_obj.get("profile_kind")
+            or user_obj.get("profile_kind")
+            or auth.get("profile_kind")
+            or "owner"
+        ).strip().lower()
+
+    child_device = bool(
+        consent.get("child_device")
+        or dev_pol.get("child_device")
+        or desk.get("child_device")
+        or auth.get("child_device")
+        or profile_kind == "child"
+    )
+    return {
+        "child_device": child_device,
+        "profile_kind": "child" if child_device else (profile_kind or "owner"),
+        "child_restricted": bool(child_device or profile_kind == "child"),
+    }
+
+
+def normalize_mesh_target(raw: str, fallback: str = "auto") -> str:
+    s = str(raw or "").strip().lower()
+    if s in MESH_TARGETS:
+        return s
+    if s in ("spark", "dgx"):
+        return "dgx-spark"
+    if s in ("5090", "desktop"):
+        return "pc"
+    if s in ("5070", "rtx5070", "rtx5070-awnix0", "laptop"):
+        return "awnix0"
+    if s in ("local", "device", "this-phone", "this-device"):
+        return "phone"
+    if fallback == "":
+        return ""
+    return fallback if fallback in MESH_TARGETS else "auto"
+
+
+def read_mesh_target(path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or (_aither_dir(home) / "mesh-target.json")
+    raw = _read_json_dict(p)
+    target = normalize_mesh_target(str(raw.get("target") or "auto"))
+    posture = str(raw.get("posture") or "fleet-multi").strip().lower()
+    if posture not in MESH_POSTURES:
+        posture = "fleet-multi"
+    return {
+        "schema_version": 1,
+        "target": target,
+        "posture": posture,
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def write_mesh_target(
+    target: Optional[str] = None,
+    posture: Optional[str] = None,
+    *,
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    pol = read_device_policy(home=home)
+    if pol["child_restricted"]:
+        return {
+            "ok": False,
+            "error": "child_device_restricted",
+            "detail": "Mesh target and posture controls are disabled on a child/lite device.",
+            **read_mesh_target(path=path, home=home),
+        }
+    p = path or (_aither_dir(home) / "mesh-target.json")
+    cur = read_mesh_target(path=p, home=home)
+    next_target = cur["target"]
+    if target is not None:
+        raw_t = str(target).strip()
+        cand = normalize_mesh_target(raw_t, fallback="") if raw_t else ""
+        if not cand or cand not in MESH_TARGETS:
+            return {"ok": False, "error": f"invalid mesh target: {target}", **cur}
+        next_target = cand
+    next_posture = cur["posture"]
+    if posture is not None:
+        cand_p = str(posture).strip().lower()
+        if cand_p not in MESH_POSTURES:
+            return {"ok": False, "error": f"invalid posture: {posture}", **cur}
+        next_posture = cand_p
+    doc = {
+        "schema_version": 1,
+        "target": next_target,
+        "posture": next_posture,
+        "updated_at": _iso_now(),
+    }
+    _atomic_write_json(p, doc)
+    return {"ok": True, **doc}
+
+
+def read_worker_lending(path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or (_aither_dir(home) / "worker-lending.json")
+    raw = _read_json_dict(p)
+    pol = read_device_policy(home=home)
+    try:
+        par = max(1, min(4, int(raw.get("parallel", 1))))
+    except (TypeError, ValueError):
+        par = 1
+    worker_on = bool(raw.get("worker_on", False)) and not pol["child_restricted"]
+    kv_lending = bool(raw.get("kv_lending", False)) and not pol["child_restricted"]
+    return {
+        "schema_version": 1,
+        "worker_on": worker_on,
+        "kv_lending": kv_lending,
+        "only_charging": bool(raw.get("only_charging", True)),
+        "only_wifi": bool(raw.get("only_wifi", True)),
+        "parallel": par,
+        "child_restricted": pol["child_restricted"],
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def write_worker_lending(
+    updates: Dict[str, Any],
+    *,
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    pol = read_device_policy(home=home)
+    p = path or (_aither_dir(home) / "worker-lending.json")
+    cur = read_worker_lending(path=p, home=home)
+    if pol["child_restricted"]:
+        return {
+            "ok": False,
+            "error": "child_device_restricted",
+            "detail": "Worker and KVHolder lending are disabled on a child/lite device.",
+            **cur,
+        }
+    try:
+        par = max(1, min(4, int(updates.get("parallel", cur["parallel"]))))
+    except (TypeError, ValueError):
+        par = cur["parallel"]
+    doc = {
+        "schema_version": 1,
+        "worker_on": bool(updates.get("worker_on", cur["worker_on"])),
+        "kv_lending": bool(updates.get("kv_lending", cur["kv_lending"])),
+        "only_charging": bool(updates.get("only_charging", cur["only_charging"])),
+        "only_wifi": bool(updates.get("only_wifi", cur["only_wifi"])),
+        "parallel": par,
+        "updated_at": _iso_now(),
+    }
+    _atomic_write_json(p, doc)
+    return {"ok": True, "child_restricted": False, **doc}
+
+
+def read_hearth_consent(path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or (_aither_dir(home) / "hearth-consent.json")
+    raw = _read_json_dict(p)
+    pol = read_device_policy(home=home)
+    restricted = pol["child_restricted"]
+    wear_style = str(raw.get("wear_style") or "aither").strip().lower()
+    if wear_style not in WEAR_PALETTES:
+        wear_style = "aither"
+    return {
+        "schema_version": 1,
+        "child_device": pol["child_device"],
+        "profile_kind": pol["profile_kind"],
+        "child_restricted": restricted,
+        "calendar_read_only": False if restricted else bool(raw.get("calendar_read_only", False)),
+        "mail_read_only": False if restricted else bool(raw.get("mail_read_only", False)),
+        "continuous_voice": False if restricted else bool(raw.get("continuous_voice", False)),
+        "wear_style": wear_style,
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+def write_hearth_consent(
+    updates: Dict[str, Any],
+    *,
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    p = path or (_aither_dir(home) / "hearth-consent.json")
+    raw = _read_json_dict(p)
+    cur = read_hearth_consent(path=p, home=home)
+    if cur["child_restricted"]:
+        req_clear_child = (updates.get("child_device") is False) or (
+            "profile_kind" in updates
+            and str(updates.get("profile_kind") or "").strip().lower() != "child"
+        )
+        req_enable_protected = any(
+            bool(updates.get(k)) for k in ("calendar_read_only", "mail_read_only", "continuous_voice")
+        )
+        if req_clear_child or req_enable_protected:
+            return {
+                "ok": False,
+                "error": "child_device_restricted",
+                "detail": "Child/lite device restrictions cannot be cleared or bypassed locally.",
+                **cur,
+            }
+    next_child = cur["child_device"] or bool(updates.get("child_device", False))
+    if cur["child_restricted"] or next_child:
+        next_kind = "child"
+    else:
+        next_kind = str(updates.get("profile_kind", cur["profile_kind"]) or "owner").strip().lower()
+    restricted = next_child or next_kind == "child"
+    if restricted and any(bool(updates.get(k)) for k in ("calendar_read_only", "mail_read_only", "continuous_voice")):
+        return {
+            "ok": False,
+            "error": "child_device_restricted",
+            "detail": "Calendar, Mail, and continuous assistant switches are disabled on a child/lite device.",
+            **cur,
+        }
+    wear_style = str(updates.get("wear_style", cur["wear_style"]) or "aither").strip().lower()
+    if wear_style not in WEAR_PALETTES:
+        wear_style = cur["wear_style"]
+    doc = {
+        "schema_version": 1,
+        "child_device": next_child,
+        "profile_kind": next_kind,
+        "calendar_read_only": False if restricted else bool(updates.get("calendar_read_only", raw.get("calendar_read_only", False))),
+        "mail_read_only": False if restricted else bool(updates.get("mail_read_only", raw.get("mail_read_only", False))),
+        "continuous_voice": False if restricted else bool(updates.get("continuous_voice", raw.get("continuous_voice", False))),
+        "wear_style": wear_style,
+        "updated_at": _iso_now(),
+    }
+    _atomic_write_json(p, doc)
+    return {"ok": True, "child_restricted": restricted, **doc}
+
+
+def read_fairy_alerts_cfg(
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    base = home or Path.home()
+    p = path or (base / ".config" / "awnix" / "fairy-alerts.json")
+    raw = _read_json_dict(p)
+    enabled = bool(raw.get("enabled", True))
+    until = raw.get("until")
+    if not enabled and until is not None:
+        try:
+            if time.time() >= float(until):
+                enabled = True
+                until = None
+        except (TypeError, ValueError):
+            pass
+    return {
+        "enabled": enabled,
+        "muted": not enabled,
+        "until": until if not enabled else None,
+        "updated_at": raw.get("updated_at") or "",
+    }
+
+
+def write_fairy_alerts_cfg(
+    enabled: bool,
+    *,
+    path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    notify_daemon: bool = True,
+) -> Dict[str, Any]:
+    base = home or Path.home()
+    p = path or (base / ".config" / "awnix" / "fairy-alerts.json")
+    doc: Dict[str, Any] = {
+        "enabled": bool(enabled),
+        "updated_at": round(time.time(), 3),
+    }
+    _atomic_write_json(p, doc)
+    if notify_daemon and home is None and path is None:
+        _launch_detached([_resolve_bin("awnix-fairy-voice"), "--unmute" if enabled else "--mute", "--quiet"])
+    return {"ok": True, "muted": not bool(enabled), **doc}
+
+
+def apply_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    sid = str(style_id or "aither").strip().lower()
+    pal = WEAR_PALETTES.get(sid)
+    if not pal:
+        return {"ok": False, "error": f"unknown palette: {style_id}"}
+    consent = write_hearth_consent({"wear_style": sid}, home=home)
+    base = home or Path.home()
+    payload = {
+        "updated_at": time.time(),
+        "source": "awnix-control-center",
+        "preset": sid,
+        "id": pal["theme_id"],
+        "name": pal["name"],
+        "bg_deep": pal["bg_base"],
+        "bg_base": pal["bg_base"],
+        "bg_surface": pal["bg_surface"],
+        "accent": pal["accent_primary"],
+        "accent_alt": pal["accent_secondary"],
+        "accent_primary": pal["accent_primary"],
+        "accent_secondary": pal["accent_secondary"],
+    }
+    try:
+        _atomic_write_json(base / ".aither" / "darkglass-theme.json", payload)
+        _atomic_write_json(base / ".config" / "awnix" / "theme" / "darkglass-live.json", payload)
+    except OSError:
+        pass
+    return {"ok": True, "palette": pal, "wear_style": sid, "consent": consent}
+
+
+def normalize_pair_code(raw: str) -> Optional[str]:
+    """Normalize an 8-char RFC 8628 device code or LinkActivity URL to 'ABCD-2345'."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "://" in s:
+        from urllib.parse import parse_qs, urlparse
+
+        u = urlparse(s)
+        scheme = (u.scheme or "").lower()
+        host = (u.hostname or "").lower()
+        path = (u.path or "/").rstrip("/") or "/"
+        if scheme == "aither":
+            if host != "link":
+                return None
+        elif scheme == "https":
+            if u.port is not None:
+                return None
+            if not (host == "aitherium.com" or host.endswith(".aitherium.com")):
+                return None
+            if path not in ("/auth/device", "/link"):
+                return None
+        else:
+            return None
+        qs = parse_qs(u.query)
+        cand = (qs.get("user_code") or qs.get("code") or [""])[0]
+        return normalize_pair_code(cand)
+    cleaned = re.sub(r"[-\s\u2011\u2013]", "", s).upper()
+    if len(cleaned) != 8 or not re.fullmatch(r"[A-Z0-9]{8}", cleaned):
+        return None
+    return f"{cleaned[:4]}-{cleaned[4:]}"
+
+
+def build_device_link_url(code: str) -> str:
+    norm = normalize_pair_code(code)
+    return f"https://app.aitherium.com/auth/device?code={norm}" if norm else ""
+
+
+def _read_auth_bearer(home: Optional[Path] = None) -> str:
+    auth = _read_json_dict(_aither_dir(home) / "auth.json")
+    profs = auth.get("profiles") if isinstance(auth.get("profiles"), dict) else {}
+    order = [auth.get("active_profile"), "api.aitherium.com", "idp.aitherium.com", "portal", *profs.keys()]
+    for key in order:
+        if not key or key == "local":
+            continue
+        p = profs.get(key)
+        if isinstance(p, dict):
+            tok = str(p.get("access_token") or p.get("token") or "").strip()
+            if tok:
+                return tok
+    return str(auth.get("access_token") or auth.get("token") or "").strip()
+
+
+def submit_pair_code(
+    raw: str,
+    *,
+    home: Optional[Path] = None,
+    opener: Optional[Callable[[str], Any]] = None,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Tuple[int, Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    pol = read_device_policy(home=home)
+    if pol["child_restricted"]:
+        return {
+            "ok": False,
+            "error": "child_device_restricted",
+            "detail": "A grown-up in your family links new devices. Ask them to approve the code.",
+        }
+    code = normalize_pair_code(raw)
+    if not code:
+        return {"ok": False, "error": "invalid_code", "detail": "Enter an 8-character device code like ABCD-2345."}
+    link_url = build_device_link_url(code)
+    token = _read_auth_bearer(home=home)
+    if post_fn is not None or token:
+        url = "https://app.aitherium.com/api/auth/device-authorize"
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            if post_fn is not None:
+                status, body = post_fn(url, {"user_code": code}, headers)
+            else:
+                import urllib.error
+                import urllib.request
+
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps({"user_code": code}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        status = int(resp.status)
+                        body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                except urllib.error.HTTPError as he:
+                    status = int(he.code)
+                    body = json.loads(he.read().decode("utf-8", errors="replace") or "{}")
+            if status == 200 and body.get("status") == "authorized":
+                client_name = str(body.get("client_name") or "The device").strip()
+                return {
+                    "ok": True,
+                    "code": code,
+                    "link_url": link_url,
+                    "client_name": client_name,
+                    "detail": f"{client_name} is signed in.",
+                }
+            if status in (400, 404):
+                return {"ok": False, "code": code, "link_url": link_url, "error": f"http_{status}", "detail": "Code wrong or expired."}
+            if status == 401:
+                return {"ok": False, "code": code, "link_url": link_url, "error": "unauthorized", "detail": "Sign in to Aither first."}
+            if status == 403:
+                return {"ok": False, "code": code, "link_url": link_url, "error": "forbidden", "detail": str(body.get("detail") or "Forbidden.")}
+        except Exception as exc:
+            return {"ok": False, "code": code, "link_url": link_url, "error": "network_error", "detail": str(exc)}
+    if opener is not None:
+        opener(link_url)
+    elif shutil.which("xdg-open"):
+        _launch_detached(["xdg-open", link_url])
+    return {
+        "ok": True,
+        "code": code,
+        "link_url": link_url,
+        "handed_off": True,
+        "detail": f"Opened device link for {code}.",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -623,12 +1349,13 @@ def collect_live_telemetry() -> Dict[str, Any]:
         _, wst = _run_cmd(["wpctl", "status"], timeout=1.5)
         sinks, sources = parse_wpctl_status_devices(wst)
 
-    # Display, Night Light, Monitors, Top Bar
+    # Display, Night Light, Monitors, Top Bar, Keyboard Backlight
     brightness = 80
     if shutil.which("brightnessctl"):
         rc_b, b_out = _run_cmd(["brightnessctl", "-m"], timeout=1.2)
         if rc_b == 0:
             brightness = parse_brightness(b_out)
+    kbd_backlight = read_kbd_backlight()
 
     monitors: List[Dict[str, Any]] = []
     if shutil.which("hyprctl"):
@@ -669,6 +1396,13 @@ def collect_live_telemetry() -> Dict[str, Any]:
     hidraw = [p.name for p in Path("/dev").glob("hidraw*")] if Path("/dev").is_dir() else []
     auth_hw = parse_fprintd_and_fido2(fp_out, hidraw, lsusb_out)
 
+    mdm = {
+        "policy": read_device_policy(),
+        "mesh_target": read_mesh_target(),
+        "worker_lending": read_worker_lending(),
+        "hearth_consent": read_hearth_consent(),
+    }
+
     return {
         "updated_at": time.time(),
         "wifi": {"enabled": wifi_on, "networks": wifi_nets, "tailscale": tailscale},
@@ -687,12 +1421,14 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "nightlight": nightlight,
             "monitors": monitors,
             "top_bar_mode": top_bar_mode,
+            "kbd_backlight": kbd_backlight,
         },
         "hardware": {
             "battery": battery,
             "snapshot": snapshot,
             "auth": auth_hw,
         },
+        "mdm": mdm,
     }
 
 
@@ -702,8 +1438,14 @@ def _default_telemetry() -> Dict[str, Any]:
         "wifi": {"enabled": True, "networks": [], "tailscale": {"installed": False, "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0}},
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
-        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode()},
+        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}},
         "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}},
+        "mdm": {
+            "policy": read_device_policy(),
+            "mesh_target": read_mesh_target(),
+            "worker_lending": read_worker_lending(),
+            "hearth_consent": read_hearth_consent(),
+        },
     }
 
 
@@ -963,8 +1705,51 @@ def _focused_gdk_monitor(display: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def should_backdrop_dismiss(
+    x: float,
+    y: float,
+    card_bounds: Optional[Tuple[float, float, float, float]],
+) -> bool:
+    """Return True only when a backdrop press lands outside the Control Center card."""
+    if card_bounds is None:
+        return True
+    bx, by, bw, bh = card_bounds
+    if bx <= x <= bx + bw and by <= y <= by + bh:
+        return False
+    return True
+
+
+def dismiss_control_center_window(
+    win: Any,
+    app: Any,
+    daemon: bool,
+    layer_shell: Any = None,
+) -> str:
+    """Reliably hide (daemon) or quit (standalone) the Control Center window."""
+    if layer_shell is not None:
+        try:
+            if layer_shell.is_supported():
+                layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+        except Exception:
+            pass
+    if daemon:
+        win.set_visible(False)
+        return "hidden"
+    try:
+        win.set_visible(False)
+    except Exception:
+        pass
+    app.quit()
+    return "quit"
+
+
 def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     _ensure_wayland_hypr_env()
+    import ctypes
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -1020,12 +1805,14 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
             for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
                 LayerShell.set_anchor(win, edge, True)
+            LayerShell.set_margin(win, LayerShell.Edge.TOP, 32)
+            LayerShell.set_exclusive_zone(win, -1)
 
         _hx = brand_accent.lstrip("#")
         _br, _bg, _bb = (int(_hx[0:2], 16), int(_hx[2:4], 16), int(_hx[4:6], 16)) if len(_hx) == 6 else (0, 229, 255)
         css = Gtk.CssProvider()
         css.load_from_data(f"""
-        window {{ background: transparent; }}
+        window, window.background {{ background: transparent; background-color: transparent; }}
         .cc-card {{
             background: #0D1117;
             border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.22);
@@ -1080,7 +1867,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             padding: 4px 8px;
         }}
         """.encode("utf-8"))
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
 
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         backdrop.set_hexpand(True)
@@ -1090,7 +1877,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         card.add_css_class("cc-card")
         card.set_halign(Gtk.Align.END)
         card.set_valign(Gtk.Align.START)
-        card.set_margin_top(34)
+        card.set_margin_top(6)
         card.set_margin_end(14)
         card.set_size_request(420, -1)
 
@@ -1102,15 +1889,28 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         title_lbl.set_hexpand(True)
         close_btn = Gtk.Button(label="✕")
         close_btn.add_css_class("cc-pill")
+        close_btn.set_tooltip_text("Close Control Center (Esc)")
+        close_btn.set_can_target(True)
         hdr.append(title_lbl)
         hdr.append(close_btn)
         card.append(hdr)
 
-        # Tab bar
+        mdm_strip = Gtk.Label(label="MDM · Mesh: auto · Worker: Off")
+        mdm_strip.add_css_class("cc-sub")
+        mdm_strip.set_xalign(0.0)
+        card.append(mdm_strip)
+
+        # Tab bar (4-domain Android MDM parity mapped onto VALID_TABS)
         tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         tab_bar.set_homogeneous(True)
         tab_btns: Dict[str, Gtk.Button] = {}
-        tab_titles = {"wifi": "Wi-Fi", "bluetooth": "Bluetooth", "audio": "Audio", "display": "Display"}
+        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System"}
+        tab_tips = {
+            "wifi": "Fleet · Wi-Fi, AitherMesh & Device Link",
+            "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth",
+            "audio": "Local AI · Worker Lending, KVHolder & Audio",
+            "display": "System · Hearth Consent, Wear Palette & Display",
+        }
 
         # Body ScrolledWindow
         scroll = Gtk.ScrolledWindow()
@@ -1121,10 +1921,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         scroll.set_child(body_box)
 
         def _hide_window() -> None:
-            if daemon:
-                win.set_visible(False)
-            else:
-                a.quit()
+            dismiss_control_center_window(win, a, daemon, LayerShell)
 
         def _clear_body() -> None:
             child = body_box.get_first_child()
@@ -1153,6 +1950,17 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     tb.remove_css_class("active")
 
             snap = cache.get()
+            pol = read_device_policy()
+            mt = read_mesh_target()
+            wl = read_worker_lending()
+            hc = read_hearth_consent()
+            fa = read_fairy_alerts_cfg()
+            child_restricted = bool(pol.get("child_restricted"))
+            mdm_strip.set_text(
+                f"MDM · Mesh: {mt.get('target', 'auto')} ({mt.get('posture', 'fleet-multi')}) · "
+                f"Worker: {'On (' + str(wl.get('parallel', 1)) + ')' if wl.get('worker_on') else 'Off'}"
+                f"{' · CHILD LITE' if child_restricted else ''}"
+            )
             if cur == "wifi":
                 w = snap["wifi"]
                 top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -1200,6 +2008,66 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 ts_row.append(ts_lbl)
                 ts_row.append(ts_btn)
                 body_box.append(ts_row)
+
+                _section_lbl("MESH TARGET & POSTURE")
+                mt_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+                mt_grid.set_column_homogeneous(True)
+                cur_target = mt.get("target", "auto")
+                for idx_t, tid in enumerate(MESH_TARGETS):
+                    tb = Gtk.Button(label=("● " if cur_target == tid else "") + MESH_TARGET_LABELS[tid])
+                    tb.add_css_class("cc-pill")
+                    if cur_target == tid:
+                        tb.add_css_class("accent")
+                    tb.set_sensitive(not child_restricted)
+                    tb.connect("clicked", lambda _b, _t=tid: (write_mesh_target(target=_t), cache.refresh_async(), _render_tab()))
+                    mt_grid.attach(tb, idx_t % 3, idx_t // 3, 1, 1)
+                body_box.append(mt_grid)
+
+                pos_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                pos_row.set_homogeneous(True)
+                cur_posture = mt.get("posture", "fleet-multi")
+                for pid in MESH_POSTURES:
+                    pb = Gtk.Button(label=MESH_POSTURE_LABELS[pid])
+                    pb.add_css_class("cc-pill")
+                    if cur_posture == pid:
+                        pb.add_css_class("accent")
+                    pb.set_sensitive(not child_restricted)
+                    pb.connect("clicked", lambda _b, _p=pid: (write_mesh_target(posture=_p), cache.refresh_async(), _render_tab()))
+                    pos_row.append(pb)
+                body_box.append(pos_row)
+
+                _section_lbl("LINK DEVICE / PAIR CODE & PC LINK")
+                pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                pair_entry = Gtk.Entry()
+                pair_entry.set_placeholder_text("ABCD-2345 or QR URL")
+                pair_entry.set_hexpand(True)
+                pair_entry.add_css_class("cc-entry")
+                pair_entry.set_sensitive(not child_restricted)
+                pair_btn = Gtk.Button(label="Link")
+                pair_btn.add_css_class("cc-pill")
+                pair_btn.add_css_class("accent")
+                pair_btn.set_sensitive(not child_restricted)
+                pc_btn = Gtk.Button(label="PC Link")
+                pc_btn.add_css_class("cc-pill")
+                pc_btn.set_sensitive(not child_restricted)
+                pair_status = Gtk.Label(label="Disabled on child/lite device." if child_restricted else "Enter device code or paste aither://link QR.")
+                pair_status.add_css_class("cc-sub")
+                pair_status.set_xalign(0.0)
+
+                def _do_pair(*_a: Any) -> None:
+                    res = submit_pair_code(pair_entry.get_text())
+                    pair_status.set_text(res.get("detail") or res.get("error") or "Done")
+                    if res.get("ok"):
+                        pair_entry.set_text("")
+
+                pair_entry.connect("activate", _do_pair)
+                pair_btn.connect("clicked", _do_pair)
+                pc_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-mission-control")]), _hide_window()))
+                pair_row.append(pair_entry)
+                pair_row.append(pair_btn)
+                pair_row.append(pc_btn)
+                body_box.append(pair_row)
+                body_box.append(pair_status)
 
                 _section_lbl("WI-FI NETWORKS")
                 if not w["networks"]:
@@ -1261,6 +2129,35 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
             elif cur == "bluetooth":
                 bt = snap["bluetooth"]
+                _section_lbl("FAIRIES, VOICE LOOP & ALERTS")
+                fa_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                fa_on = bool(fa.get("enabled", True))
+                fa_btn = Gtk.Button(label=f"Aither Voice Alerts: {'ON' if fa_on else 'MUTED (DND)'}")
+                fa_btn.add_css_class("cc-pill")
+                if fa_on:
+                    fa_btn.add_css_class("accent")
+                fa_btn.set_hexpand(True)
+                fa_btn.set_tooltip_text("Mute or unmute Aither speaking Decision Cards & desktop alerts aloud (Super+Shift+D). Auto-mutes on active calls.")
+                fa_btn.connect("clicked", lambda *_: (write_fairy_alerts_cfg(not fa_on), cache.refresh_async(), _render_tab()))
+                fa_row.append(fa_btn)
+                body_box.append(fa_row)
+
+                fv_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                cv_on = bool(hc.get("continuous_voice"))
+                cv_btn = Gtk.Button(label=f"Auto-Relisten Voice: {'ON' if cv_on else 'OFF'}")
+                cv_btn.add_css_class("cc-pill")
+                if cv_on:
+                    cv_btn.add_css_class("accent")
+                cv_btn.set_hexpand(True)
+                cv_btn.set_sensitive(not child_restricted)
+                cv_btn.connect("clicked", lambda *_: (write_hearth_consent({"continuous_voice": not cv_on}), cache.refresh_async(), _render_tab()))
+                inb_btn = Gtk.Button(label="Decisions")
+                inb_btn.add_css_class("cc-pill")
+                inb_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-mission-control")]), _hide_window()))
+                fv_row.append(cv_btn)
+                fv_row.append(inb_btn)
+                body_box.append(fv_row)
+
                 top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 tbtn = Gtk.Button(label=f"Bluetooth: {'ON' if bt['enabled'] else 'OFF'}")
                 tbtn.add_css_class("cc-pill")
@@ -1314,6 +2211,62 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
             elif cur == "audio":
                 au = snap["audio"]
+                _section_lbl("LOCAL AI & KVHOLDER / WORKER LENDING")
+                w_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                w_on = bool(wl.get("worker_on"))
+                kv_on = bool(wl.get("kv_lending"))
+                w_btn = Gtk.Button(label=f"Worker: {'ON' if w_on else 'OFF'}")
+                w_btn.add_css_class("cc-pill")
+                if w_on:
+                    w_btn.add_css_class("accent")
+                w_btn.set_hexpand(True)
+                w_btn.set_sensitive(not child_restricted)
+                w_btn.connect("clicked", lambda *_: (write_worker_lending({"worker_on": not w_on}), cache.refresh_async(), _render_tab()))
+                kv_btn = Gtk.Button(label=f"KVHolder: {'ON' if kv_on else 'OFF'}")
+                kv_btn.add_css_class("cc-pill")
+                if kv_on:
+                    kv_btn.add_css_class("accent")
+                kv_btn.set_hexpand(True)
+                kv_btn.set_sensitive(not child_restricted)
+                kv_btn.connect("clicked", lambda *_: (write_worker_lending({"kv_lending": not kv_on}), cache.refresh_async(), _render_tab()))
+                w_row.append(w_btn)
+                w_row.append(kv_btn)
+                body_box.append(w_row)
+
+                wg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                chg_on = bool(wl.get("only_charging", True))
+                wifi_g_on = bool(wl.get("only_wifi", True))
+                chg_btn = Gtk.Button(label=f"Charging Only: {'ON' if chg_on else 'OFF'}")
+                chg_btn.add_css_class("cc-pill")
+                if chg_on:
+                    chg_btn.add_css_class("accent")
+                chg_btn.set_hexpand(True)
+                chg_btn.set_sensitive(not child_restricted)
+                chg_btn.connect("clicked", lambda *_: (write_worker_lending({"only_charging": not chg_on}), cache.refresh_async(), _render_tab()))
+                wf_btn = Gtk.Button(label=f"Wi-Fi Only: {'ON' if wifi_g_on else 'OFF'}")
+                wf_btn.add_css_class("cc-pill")
+                if wifi_g_on:
+                    wf_btn.add_css_class("accent")
+                wf_btn.set_hexpand(True)
+                wf_btn.set_sensitive(not child_restricted)
+                wf_btn.connect("clicked", lambda *_: (write_worker_lending({"only_wifi": not wifi_g_on}), cache.refresh_async(), _render_tab()))
+                wg_row.append(chg_btn)
+                wg_row.append(wf_btn)
+                body_box.append(wg_row)
+
+                par_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                par_row.set_homogeneous(True)
+                cur_par = int(wl.get("parallel", 1))
+                for pn in (1, 2, 3, 4):
+                    pb = Gtk.Button(label=f"{pn}x")
+                    pb.add_css_class("cc-pill")
+                    if cur_par == pn:
+                        pb.add_css_class("accent")
+                    pb.set_sensitive(not child_restricted)
+                    pb.connect("clicked", lambda _b, _n=pn: (write_worker_lending({"parallel": _n}), cache.refresh_async(), _render_tab()))
+                    par_row.append(pb)
+                body_box.append(par_row)
+
                 _section_lbl("MASTER OUTPUT & MICROPHONE")
                 orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 omute = Gtk.Button(label="MUTED" if au["sink_muted"] else "OUT")
@@ -1348,6 +2301,18 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 mrow.append(msc)
                 mrow.append(mlbl)
                 body_box.append(mrow)
+
+                farow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                fa_on = bool(fa.get("enabled", True))
+                fabtn = Gtk.Button(label=f"Aither Alerts & Cards: {'SPEAKING' if fa_on else 'MUTED (DND)'}")
+                fabtn.add_css_class("cc-pill")
+                if fa_on:
+                    fabtn.add_css_class("accent")
+                fabtn.set_hexpand(True)
+                fabtn.set_tooltip_text("Silence Aither speaking Decision Cards & alerts without muting your call mic (Super+Shift+D)")
+                fabtn.connect("clicked", lambda *_: (write_fairy_alerts_cfg(not fa_on), cache.refresh_async(), _render_tab()))
+                farow.append(fabtn)
+                body_box.append(farow)
 
                 if au["sinks"]:
                     _section_lbl("OUTPUT DEVICES")
@@ -1409,6 +2374,23 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 brow.append(nl_btn)
                 body_box.append(brow)
 
+                kbd = dp.get("kbd_backlight") or {}
+                if kbd.get("available"):
+                    _section_lbl("KEYBOARD BACKLIGHT")
+                    krow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    krow.set_homogeneous(True)
+                    kmax = max(1, int(kbd.get("max") or 3))
+                    kcur = int(kbd.get("level") or 0)
+                    level_labels = {0: "Off", 1: "Low", 2: "Med", 3: "High"} if kmax == 3 else {i: ("Off" if i == 0 else str(i)) for i in range(kmax + 1)}
+                    for lv in range(kmax + 1):
+                        kb = Gtk.Button(label=("● " if kcur == lv else "") + level_labels.get(lv, str(lv)))
+                        kb.add_css_class("cc-pill")
+                        if kcur == lv:
+                            kb.add_css_class("accent")
+                        kb.connect("clicked", lambda _b, _lv=lv: (set_kbd_backlight(_lv), GLib.timeout_add(120, lambda: (cache.refresh_async(), False)[1])))
+                        krow.append(kb)
+                    body_box.append(krow)
+
                 _section_lbl("TOP BAR MODE")
                 tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 tb_row.set_homogeneous(True)
@@ -1447,6 +2429,41 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             srow.append(sb)
                         body_box.append(srow)
 
+                _section_lbl("HEARTH CONSENT & WEAR PALETTE")
+                hc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                cal_on = bool(hc.get("calendar_read_only"))
+                mail_on = bool(hc.get("mail_read_only"))
+                cal_btn = Gtk.Button(label=f"Hearth Calendar: {'ON' if cal_on else 'OFF'}")
+                cal_btn.add_css_class("cc-pill")
+                if cal_on:
+                    cal_btn.add_css_class("accent")
+                cal_btn.set_hexpand(True)
+                cal_btn.set_sensitive(not child_restricted)
+                cal_btn.connect("clicked", lambda *_: (write_hearth_consent({"calendar_read_only": not cal_on}), cache.refresh_async(), _render_tab()))
+                mail_btn = Gtk.Button(label=f"Hearth Mail: {'ON' if mail_on else 'OFF'}")
+                mail_btn.add_css_class("cc-pill")
+                if mail_on:
+                    mail_btn.add_css_class("accent")
+                mail_btn.set_hexpand(True)
+                mail_btn.set_sensitive(not child_restricted)
+                mail_btn.connect("clicked", lambda *_: (write_hearth_consent({"mail_read_only": not mail_on}), cache.refresh_async(), _render_tab()))
+                hc_row.append(cal_btn)
+                hc_row.append(mail_btn)
+                body_box.append(hc_row)
+
+                pal_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                pal_row.set_homogeneous(True)
+                cur_wear = hc.get("wear_style", "aither")
+                for sid in ("aither", "hearth", "violet", "gargbot"):
+                    spal = WEAR_PALETTES[sid]
+                    pb = Gtk.Button(label=spal["name"])
+                    pb.add_css_class("cc-pill")
+                    if cur_wear == sid:
+                        pb.add_css_class("accent")
+                    pb.connect("clicked", lambda _b, _s=sid: (apply_wear_palette(_s), cache.refresh_async(), _render_tab()))
+                    pal_row.append(pb)
+                body_box.append(pal_row)
+
                 _section_lbl("HARDWARE, SNAPSHOTS & POWER")
                 bat = hw["battery"]
                 bat_s = f"{bat['percent']}% ({bat['status']})" if bat.get("percent") is not None else ("AC Power" if bat.get("on_ac") else "Battery")
@@ -1479,6 +2496,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
         for tk in VALID_TABS:
             tb = Gtk.Button(label=tab_titles[tk])
+            tb.set_tooltip_text(tab_tips[tk])
             tb.add_css_class("cc-tab")
             tb.connect("clicked", lambda _b, _t=tk: (state.update({"active_tab": _t}), cache.refresh_async(), _render_tab()))
             tab_btns[tk] = tb
@@ -1488,17 +2506,24 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         card.append(tab_bar)
         card.append(scroll)
 
-        card_click = Gtk.GestureClick.new()
-        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
-        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
-        card.add_controller(card_click)
+        def _on_bg_press(_g: Any, _n: int, x: float, y: float) -> None:
+            ok, rect = card.compute_bounds(backdrop)
+            bounds = (
+                (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+                if ok
+                else None
+            )
+            if should_backdrop_dismiss(x, y, bounds):
+                _hide_window()
 
         bg_click = Gtk.GestureClick.new()
-        bg_click.connect("pressed", lambda *_: _hide_window())
+        bg_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        bg_click.connect("pressed", _on_bg_press)
         backdrop.add_controller(bg_click)
         backdrop.append(card)
 
         keys = Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", lambda _c, keyval, _kc, _mod: (_hide_window(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(keys)
         win.set_child(backdrop)
@@ -1595,6 +2620,20 @@ def run_self_test() -> int:
     ]), default_sink_name="s1")
     assert len(pw["sinks"]) == 1 and pw["sinks"][0]["is_default"] and pw["sinks"][0]["volume"] == 80
     assert len(pw["streams"]) == 1 and pw["streams"][0]["app"] == "Chromium"
+    assert normalize_tab_or_domain("fleet") == "wifi"
+    assert normalize_tab_or_domain("fairies") == "bluetooth"
+    assert normalize_tab_or_domain("local_ai") == "audio"
+    assert normalize_tab_or_domain("system") == "display"
+    assert normalize_pair_code("abcd2345") == "ABCD-2345"
+    assert build_device_link_url("abcd-2345") == "https://app.aitherium.com/auth/device?code=ABCD-2345"
+    with tempfile.TemporaryDirectory(prefix="awnix-cc-selftest-") as td:
+        h = Path(td)
+        assert write_mesh_target("dgx-spark", "heavy-moe", home=h)["ok"] is True
+        assert read_mesh_target(home=h)["target"] == "dgx-spark"
+        wl = write_worker_lending({"worker_on": True, "parallel": 9}, home=h)
+        assert wl["ok"] is True and wl["parallel"] == 4
+        assert write_hearth_consent({"child_device": True}, home=h)["child_restricted"] is True
+        assert write_worker_lending({"worker_on": True}, home=h)["ok"] is False
     print("awnix-control-center --self-test: PASS")
     return 0
 
@@ -1602,16 +2641,21 @@ def run_self_test() -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="awnix-control-center", description="AitherOS Obsidian Control Center")
     ap.add_argument("--daemon", action="store_true", help="Run persistent pre-warmed GTK4 LayerShell daemon")
-    ap.add_argument("--tab", choices=VALID_TABS, default="wifi", help="Initial tab to open")
+    ap.add_argument("--tab", type=_parse_tab_cli, default="wifi", help="Initial tab or Android MDM domain to open")
     ap.add_argument("--toggle", action="store_true", help="Toggle control center visibility")
     ap.add_argument("--show", action="store_true", help="Show control center")
     ap.add_argument("--hide", action="store_true", help="Hide control center")
     ap.add_argument("--bench", action="store_true", help="Benchmark daemon summon latency (<20ms target)")
+    ap.add_argument("--kbd-backlight", choices=("status", "up", "down", "off", "toggle", "0", "1", "2", "3"), default=None, help="Control keyboard backlight (sysfs *kbd_backlight* or ASUS HID 0x5A)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.kbd_backlight is not None:
+        res = step_kbd_backlight(args.kbd_backlight)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if args.bench:
         return run_bench(args.tab)
     if args.daemon:

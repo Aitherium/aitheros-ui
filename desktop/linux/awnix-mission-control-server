@@ -5,7 +5,7 @@ awnix-mission-control-server — AitherOS Command Center & Live Hands-Free Multi
 A real room full of collaborating Spirits (Aither, Atlas, Demiurge, Lyra, Iris, Vera, Saga, Hera):
   - Hands-Free Live Mic (`pw-record` + RMS VAD + warm Whisper `:10004/v1/audio/transcriptions`)
     auto-pauses while Spirits speak so there is ZERO echo loop, then auto-resumes listening!
-  - Smart Natural Room Router (backed by /home/wzns/.local/lib/awnix-voice-room):
+  - Smart Natural Room Router (backed by ~/.local/lib/awnix-voice-room):
       * Direct address ("Demiurge, ...", "Atlas and Iris, ...") -> those Spirits respond in turn
       * Domain keywords (code -> Demiurge, GPU/ops -> Atlas, visual -> Iris, research -> Lyra, etc.)
       * Roundtable ("hey team", "everyone", "brainstorm", "what do you all think") -> sequential
@@ -20,6 +20,8 @@ from __future__ import annotations
 import array
 import base64
 import concurrent.futures
+import contextlib
+import fcntl
 import hmac
 import http.server
 import io
@@ -2097,7 +2099,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div style="display:flex;gap:6px">
         <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'/home/wzns/.local/bin/awnix-strata-files'})">Strata</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-strata-files'})">Strata</button>
       </div>
     </div>
   </aside>
@@ -2701,18 +2703,22 @@ def _native_fusion_state() -> Dict[str, Any]:
 def _native_studio_state() -> Dict[str, Any]:
     draw_status = _kids_draw_status()
     gallery = _kids_draw_gallery()[:12]
-    iris = _mc_local_json("http://127.0.0.1:8786/health", timeout=1.5)
-    comfy = _mc_local_json("http://127.0.0.1:8188/system_stats", timeout=1.5)
-    return {
-        "ok": True,
-        "host": socket.gethostname(),
-        "draw_status": draw_status,
-        "gallery_count": len(gallery),
-        "gallery": gallery,
-        "iris_local_8786": bool(iris.get("ok")),
-        "comfyui_local_8188": bool(comfy.get("ok")),
-        "web_studio_url": "https://app.aitherium.com/studio?mode=media",
-    }
+    try:
+        import awnix_studio_native as _sn
+        return _sn.native_studio_state(draw_status, gallery)
+    except Exception:
+        iris = _mc_local_json("https://127.0.0.1:8786/health", timeout=1.5)
+        comfy = _mc_local_json("https://127.0.0.1:8188/system_stats", timeout=1.5)
+        return {
+            "ok": True,
+            "host": socket.gethostname(),
+            "draw_status": draw_status,
+            "gallery_count": len(gallery),
+            "gallery": gallery,
+            "iris_local_8786": bool(iris.get("ok")),
+            "comfyui_local_8188": bool(comfy.get("ok")),
+            "web_studio_url": "https://app.aitherium.com/studio?mode=media",
+        }
 
 
 def _find_tailscale_bin() -> str:
@@ -2824,19 +2830,18 @@ def _native_mesh_status() -> dict:
         except Exception:
             pass
 
-    ws = {}
-    try:
-        wsp = Path.home() / ".aither/workspace.json"
-        if wsp.is_file():
-            ws = json.loads(wsp.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        pass
+    ws = _load_workspace_record()
 
     return {
         "ok": True,
         "host": socket.gethostname(),
         "workspace": ws.get("name") or ws.get("brand") or "Aitherium",
-        "tenant_id": ws.get("tenant_id") or "local",
+        "brand": ws.get("brand") or "Aitherium",
+        "slug": ws.get("slug") or "aitherium",
+        "tenant_id": ws.get("tenant_id") or "tnt_aitherium",
+        "portal_url": ws.get("portal_url") or "https://app.aitherium.com",
+        "api_base_url": ws.get("api_base_url") or "https://api.aitherium.com",
+        "oidc_issuer": ws.get("oidc_issuer") or "https://idp.aitherium.com",
         "mesh": mesh,
         "interfaces": interfaces,
         "wifi": wifi,
@@ -3084,6 +3089,533 @@ setInterval(refresh, 10000);
 """
 
 
+_SHARE_VAULT_BASE = os.environ.get("AITHER_SHARE_URL", "https://share.aitherium.com").rstrip("/")
+_SHARE_VAULT_MAX_BYTES = 25 * 1024 * 1024
+
+
+def _share_vault_token() -> str:
+    for env_key in ("SHARE_ADMIN_TOKEN", "AITHER_SHARE_TOKEN"):
+        v = str(os.environ.get(env_key) or "").strip()
+        if v:
+            return v
+    return _read_cloud_auth_token()
+
+
+def _share_vault_headers(content_type: Optional[str] = None) -> Dict[str, str]:
+    hdrs: Dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "awdk/1.0",
+    }
+    if content_type:
+        hdrs["Content-Type"] = content_type
+    tok = _share_vault_token()
+    if tok:
+        hdrs["Authorization"] = f"Bearer {tok}"
+    return hdrs
+
+
+def _share_vault_proxy_json(
+    method: str,
+    path: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 25.0,
+) -> Tuple[int, Dict[str, Any]]:
+    url = f"{_SHARE_VAULT_BASE}{path}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    hdrs = _share_vault_headers("application/json" if body is not None else None)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {"ok": True}
+            except Exception:
+                parsed = {"ok": True, "raw": raw[:400]}
+            if isinstance(parsed, list):
+                parsed = {"ok": True, "grants": parsed, "items": parsed}
+            elif isinstance(parsed, dict) and "ok" not in parsed:
+                parsed["ok"] = True
+            return int(getattr(r, "status", 200)), parsed
+    except urllib.error.HTTPError as exc:
+        err_raw = ""
+        try:
+            err_raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        try:
+            err_obj = json.loads(err_raw) if err_raw.strip() else {}
+        except Exception:
+            err_obj = {}
+        msg = str(err_obj.get("error") or err_obj.get("message") or err_raw[:300] or f"HTTP {exc.code}").strip()
+        return int(exc.code or 502), {"ok": False, "status": int(exc.code or 502), "error": msg}
+    except Exception as exc:
+        return 502, {"ok": False, "status": 502, "error": str(exc)}
+
+
+def _share_vault_list() -> Tuple[int, Dict[str, Any]]:
+    tok_present = bool(_share_vault_token())
+    code, res = _share_vault_proxy_json("GET", "/api/share", timeout=15.0)
+    if isinstance(res, dict):
+        grants = res.get("grants")
+        if grants is None:
+            grants = res.get("items")
+        if not isinstance(grants, list):
+            grants = []
+        res.setdefault("grants", grants)
+        res.setdefault("items", grants)
+        res["endpoint"] = _SHARE_VAULT_BASE
+        res["authenticated"] = tok_present
+    return code, res
+
+
+def _share_vault_create(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    import base64
+    import mimetypes
+
+    if not isinstance(payload, dict):
+        return 400, {"ok": False, "error": "Invalid JSON body"}
+
+    local_path = str(payload.get("local_path") or "").strip()
+    filename = str(payload.get("filename") or "").strip()
+    content_type = str(payload.get("content_type") or "").strip()
+    content_b64 = str(payload.get("content_base64") or "").strip()
+    raw_text = payload.get("content")
+
+    if local_path:
+        try:
+            fp = Path(local_path).expanduser().resolve()
+        except Exception as exc:
+            return 400, {"ok": False, "error": f"Invalid local path: {exc}"}
+        if not fp.is_file():
+            return 404, {"ok": False, "error": f"Local file not found: {fp}"}
+        size = fp.stat().st_size
+        if size <= 0:
+            return 400, {"ok": False, "error": "Local file is empty"}
+        if size > _SHARE_VAULT_MAX_BYTES:
+            return 413, {"ok": False, "error": f"File exceeds 25 MiB limit ({size} bytes)"}
+        raw_bytes = fp.read_bytes()
+        content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        if not filename:
+            filename = fp.name
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(fp.name)
+            content_type = guessed or "application/octet-stream"
+    else:
+        if not content_b64 and isinstance(raw_text, str) and raw_text:
+            content_b64 = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+        if not content_b64:
+            return 400, {"ok": False, "error": "Provide either local_path or an uploaded file"}
+        if not filename:
+            filename = "artifact.html"
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(filename)
+            content_type = guessed or "application/octet-stream"
+
+    mode = str(payload.get("mode") or "email-gate").strip().lower()
+    if mode not in ("public", "signed-link", "email-gate", "sso"):
+        return 400, {"ok": False, "error": f"Unsupported access mode: {mode}"}
+
+    raw_emails = payload.get("allowed_emails")
+    if isinstance(raw_emails, str):
+        allowed_emails = [e.strip() for e in raw_emails.split(",") if e.strip()]
+    elif isinstance(raw_emails, list):
+        allowed_emails = [str(e).strip() for e in raw_emails if str(e).strip()]
+    else:
+        allowed_emails = []
+
+    upstream: Dict[str, Any] = {
+        "filename": os.path.basename(filename),
+        "content_type": content_type,
+        "content_base64": content_b64,
+        "encoding": "base64",
+        "mode": mode,
+        "nda_required": bool(payload.get("nda_required", mode == "email-gate")),
+    }
+    if allowed_emails:
+        upstream["allowed_emails"] = allowed_emails
+    slug = str(payload.get("slug") or "").strip()
+    if slug:
+        upstream["slug"] = slug
+    ttl = str(payload.get("ttl") or "").strip()
+    if ttl and ttl != "none":
+        upstream["ttl"] = ttl
+
+    return _share_vault_proxy_json("POST", "/api/share", payload=upstream, timeout=45.0)
+
+
+def _share_vault_revoke(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    slug = str((payload or {}).get("slug") or "").strip()
+    if not slug:
+        return 400, {"ok": False, "error": "slug is required"}
+    quoted = urllib.parse.quote(slug, safe="")
+    return _share_vault_proxy_json("POST", f"/api/share/{quoted}/revoke", payload={}, timeout=15.0)
+
+
+SHARE_VAULT_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Share Vault · AitherOS Native</title>
+<style>
+  :root {
+    --bg: #07080B; --surf: #0C0E13; --elev: #11151E; --line: #1E2433;
+    --fg: #F1F5F9; --dim: #94A3B8; --muted: #64748B;
+    --cyan: #00E5FF; --gold: #F4B740; --good: #34D399; --warn: #F59E0B; --bad: #F87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 Inter, system-ui, -apple-system, sans-serif; min-height: 100vh; }
+  code, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--surf); position: sticky; top: 0; z-index: 10; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font: 600 11px/1 "JetBrains Mono", monospace; border: 1px solid var(--line); background: var(--elev); color: var(--dim); }
+  .pill.good { color: var(--good); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .pill.bad { color: var(--bad); border-color: rgba(248,113,113,0.35); background: rgba(248,113,113,0.1); }
+  .pill.accent { color: var(--cyan); border-color: rgba(0,229,255,0.35); background: rgba(0,229,255,0.1); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button, a.btn { background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 11px; font: 600 12px/1 Inter, sans-serif; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover, a.btn:hover { border-color: var(--cyan); color: #fff; }
+  button.primary { background: rgba(0,229,255,0.14); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  button.danger { background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.4); color: var(--bad); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 18px 28px; display: grid; grid-template-columns: 430px 1fr; gap: 14px; }
+  @media (max-width: 980px) { .wrap { grid-template-columns: 1fr; } }
+  .card { background: var(--surf); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .chdr { display: flex; align-items: center; justify-content: space-between; font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font: 600 11px/1 "JetBrains Mono", monospace; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  input[type=text], select { width: 100%; background: var(--elev); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font: 12.5px/1.3 Inter, sans-serif; outline: none; }
+  input[type=text]:focus, select:focus { border-color: var(--cyan); }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tab { text-align: center; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--elev); color: var(--dim); font: 600 12px/1 Inter, sans-serif; cursor: pointer; }
+  .tab.active { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+  .tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tier { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--elev); cursor: pointer; display: flex; flex-direction: column; gap: 3px; text-align: left; }
+  .tier b { font-size: 12px; color: var(--fg); }
+  .tier span { font-size: 11px; color: var(--muted); }
+  .tier.active { border-color: var(--cyan); background: rgba(0,229,255,0.09); }
+  .tier.active b { color: var(--cyan); }
+  .drop { border: 1px dashed var(--line); border-radius: 8px; background: var(--elev); padding: 14px; text-align: center; cursor: pointer; color: var(--dim); transition: border-color .15s; }
+  .drop:hover, .drop.over { border-color: var(--cyan); color: var(--fg); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); cursor: pointer; }
+  .minted { background: var(--elev); border: 1px solid rgba(52,211,153,0.4); border-radius: 8px; padding: 10px; display: none; flex-direction: column; gap: 8px; }
+  .minted-row { display: flex; align-items: center; gap: 6px; }
+  .minted-row input { flex: 1; font-family: "JetBrains Mono", monospace; font-size: 11.5px; }
+  #toast { font: 12px/1.4 "JetBrains Mono", monospace; color: var(--dim); background: var(--elev); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; display: none; max-height: 130px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font: 600 10.5px/1 "JetBrains Mono", monospace; text-transform: uppercase; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid rgba(30,36,51,0.65); vertical-align: middle; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .tbl-wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">
+    <span style="color:var(--cyan)">◈</span>
+    <span id="brandTitle">Share Vault</span>
+    <span id="authPill" class="pill">Checking auth…</span>
+    <span id="epPill" class="pill mono">share.aitherium.com</span>
+  </div>
+  <div class="actions">
+    <button class="primary" onclick="loadGrants()">↻ Refresh</button>
+    <a class="btn" href="/decisions">Decisions</a>
+    <a class="btn" href="/mesh">Mesh &amp; Net</a>
+    <a class="btn" href="/">← Mission Control</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="card">
+    <div class="chdr"><span>Publish Secured Artifact</span><span id="wsLabel" class="mono">—</span></div>
+
+    <div class="tabs">
+      <button type="button" id="tabLocal" class="tab active" onclick="setSource('local')">Local File Path</button>
+      <button type="button" id="tabUpload" class="tab" onclick="setSource('upload')">Browser Upload</button>
+    </div>
+
+    <div id="srcLocal" class="field">
+      <label for="localPath">Local File Path</label>
+      <input id="localPath" type="text" class="mono" placeholder="~/aitherium-pitch-deck.html" value="~/aitherium-pitch-deck.html" />
+    </div>
+
+    <div id="srcUpload" class="field" style="display:none">
+      <label>Drop or Pick File (HTML, PDF, MD, PNG)</label>
+      <div id="dropZone" class="drop" onclick="document.getElementById('fileInput').click()">
+        <div id="dropLabel">Click or drop any file here (up to 25 MiB)</div>
+        <input id="fileInput" type="file" style="display:none" />
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Access Tier</label>
+      <div class="tier-grid">
+        <button type="button" class="tier" data-mode="public" onclick="setMode('public')">
+          <b>Public</b><span>Open direct link</span>
+        </button>
+        <button type="button" class="tier" data-mode="signed-link" onclick="setMode('signed-link')">
+          <b>Signed Link</b><span>Secret ?k= token</span>
+        </button>
+        <button type="button" class="tier active" data-mode="email-gate" onclick="setMode('email-gate')">
+          <b>Email + NDA</b><span>Gate + audit log</span>
+        </button>
+        <button type="button" class="tier" data-mode="sso" onclick="setMode('sso')">
+          <b>SSO</b><span>AitherIdentity OIDC</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="ndaRow" style="display:flex;flex-direction:column;gap:8px">
+      <label class="check"><input id="ndaCheck" type="checkbox" checked /> Require NDA clickwrap acceptance</label>
+      <div class="field">
+        <label for="allowedEmails">Allowed Emails (optional, comma-separated)</label>
+        <input id="allowedEmails" type="text" placeholder="investor@fund.com, partner@firm.com" />
+      </div>
+    </div>
+
+    <div class="row2">
+      <div class="field">
+        <label for="customSlug">Custom Slug (optional)</label>
+        <input id="customSlug" type="text" class="mono" placeholder="awz1-deck" />
+      </div>
+      <div class="field">
+        <label for="ttlSelect">Expiry TTL</label>
+        <select id="ttlSelect">
+          <option value="24h">24 hours</option>
+          <option value="7d">7 days</option>
+          <option value="14d" selected>14 days</option>
+          <option value="30d">30 days</option>
+          <option value="none">No expiry</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="mintBtn" class="primary" style="justify-content:center;padding:10px" onclick="mintShare()">◈ Mint Share Link</button>
+
+    <div id="mintedBox" class="minted">
+      <div class="chdr" style="color:var(--good)"><span>Minted Share Link</span><span id="mintedMode" class="mono">—</span></div>
+      <div class="minted-row">
+        <input id="mintedUrl" type="text" readonly />
+        <button type="button" onclick="copyText('mintedUrl')">Copy</button>
+      </div>
+      <div id="signedUrlRow" class="minted-row" style="display:none">
+        <input id="mintedSignedUrl" type="text" readonly />
+        <button type="button" onclick="copyText('mintedSignedUrl')">Copy VIP</button>
+      </div>
+    </div>
+
+    <div id="toast"></div>
+  </div>
+
+  <div class="card">
+    <div class="chdr"><span>Active Share Grants</span><span id="grantCount" class="mono">0 grants</span></div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Slug / File</th><th>Tier</th><th>Views</th><th>Expires</th><th>Status</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="grantRows">
+          <tr><td colspan="6" style="color:var(--muted)">Loading Share Vault grants…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let sourceKind = "local";
+let accessMode = "email-gate";
+let uploadedFile = null;
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.style.display = "block";
+  t.textContent = msg;
+}
+function setSource(kind) {
+  sourceKind = kind;
+  document.getElementById("tabLocal").classList.toggle("active", kind === "local");
+  document.getElementById("tabUpload").classList.toggle("active", kind === "upload");
+  document.getElementById("srcLocal").style.display = kind === "local" ? "flex" : "none";
+  document.getElementById("srcUpload").style.display = kind === "upload" ? "flex" : "none";
+}
+function setMode(mode) {
+  accessMode = mode;
+  document.querySelectorAll(".tier").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+  document.getElementById("ndaRow").style.display = mode === "email-gate" ? "flex" : "none";
+}
+function handleFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const res = String(reader.result || "");
+    const b64 = res.includes(",") ? res.split(",", 2)[1] : res;
+    uploadedFile = { name: file.name, type: file.type || "application/octet-stream", base64: b64, size: file.size };
+    document.getElementById("dropLabel").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+  };
+  reader.readAsDataURL(file);
+}
+const fi = document.getElementById("fileInput");
+fi.addEventListener("change", () => handleFile(fi.files && fi.files[0]));
+const dz = document.getElementById("dropZone");
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", e => {
+  e.preventDefault(); dz.classList.remove("over");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+
+async function copyText(idOrVal, direct) {
+  const txt = direct ? idOrVal : document.getElementById(idOrVal).value;
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("Copied to clipboard: " + txt);
+  } catch (e) {
+    showToast("URL: " + txt);
+  }
+}
+
+async function applyWorkspaceTheme() {
+  try {
+    const d = await fetch("/api/workspace").then(x => x.json());
+    const tid = (d.tenant_id || "").toLowerCase();
+    const ws = (d.workspace || d.name || "").toLowerCase();
+    document.getElementById("wsLabel").textContent = `${d.workspace || d.name || "aitherium"} · ${d.tenant_id || "platform"}`;
+    if (tid.includes("garg") || ws.includes("garg")) {
+      document.documentElement.style.setProperty("--bg", "#0D1117");
+      document.documentElement.style.setProperty("--surf", "#111827");
+      document.documentElement.style.setProperty("--elev", "#161F30");
+      document.documentElement.style.setProperty("--line", "#263248");
+      document.documentElement.style.setProperty("--cyan", "#F4B740");
+      document.title = "GargBot — Share Vault";
+      document.getElementById("brandTitle").textContent = "GargBot · Share Vault";
+    }
+  } catch (e) {}
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function loadGrants() {
+  try {
+    const r = await fetch("/api/share/list").then(x => x.json());
+    const authPill = document.getElementById("authPill");
+    authPill.textContent = r.authenticated ? "Auth OK (~/.aither/auth.json)" : "No Bearer Token";
+    authPill.className = "pill " + (r.authenticated ? "good" : "warn");
+    if (r.endpoint) document.getElementById("epPill").textContent = r.endpoint.replace(/^https?:\/\//, "");
+    const grants = Array.isArray(r.grants) ? r.grants : (Array.isArray(r.items) ? r.items : []);
+    document.getElementById("grantCount").textContent = `${grants.length} grant${grants.length === 1 ? "" : "s"}`;
+    const tbody = document.getElementById("grantRows");
+    if (!r.ok && !grants.length) {
+      tbody.innerHTML = `<tr><td colspan="6" style="color:var(--warn)">${esc(r.error || "Unable to reach share.aitherium.com")}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = grants.length ? grants.map(g => {
+      const revoked = !!g.revoked;
+      const url = g.url || `https://share.aitherium.com/s/${g.slug}`;
+      const modeLbl = g.mode === "email-gate" ? (g.nda_required ? "Email + NDA" : "Email Gate")
+        : g.mode === "signed-link" ? "Signed Link"
+        : g.mode === "sso" ? "SSO" : "Public";
+      const views = g.views != null ? g.views : (g.view_count != null ? g.view_count : 0);
+      const exp = g.expires_at ? String(g.expires_at).slice(0, 16).replace("T", " ") : "Never";
+      return `<tr>
+        <td><b>${esc(g.slug)}</b><div class="mono" style="font-size:11px;color:var(--muted)">${esc(g.filename || "")}</div></td>
+        <td><span class="pill accent">${esc(modeLbl)}</span></td>
+        <td class="mono">${esc(views)}</td>
+        <td class="mono" style="font-size:11px;color:var(--dim)">${esc(exp)}</td>
+        <td><span class="pill ${revoked ? "bad" : "good"}">${revoked ? "Revoked" : "Active"}</span></td>
+        <td style="white-space:nowrap">
+          <button type="button" onclick="copyText('${esc(url)}', true)">Copy</button>
+          ${revoked ? "" : `<button type="button" class="danger" onclick="revokeGrant('${esc(g.slug)}', this)">Revoke</button>`}
+        </td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="6" style="color:var(--muted)">No shared artifacts yet. Mint one on the left.</td></tr>`;
+  } catch (e) {
+    showToast("Load error: " + e);
+  }
+}
+
+async function mintShare() {
+  const btn = document.getElementById("mintBtn");
+  btn.disabled = true;
+  btn.textContent = "Minting…";
+  try {
+    const body = {
+      mode: accessMode,
+      nda_required: document.getElementById("ndaCheck").checked,
+      allowed_emails: document.getElementById("allowedEmails").value.trim(),
+      slug: document.getElementById("customSlug").value.trim(),
+      ttl: document.getElementById("ttlSelect").value,
+    };
+    if (sourceKind === "local") {
+      body.local_path = document.getElementById("localPath").value.trim();
+    } else {
+      if (!uploadedFile) {
+        showToast("Pick or drop a file first.");
+        return;
+      }
+      body.filename = uploadedFile.name;
+      body.content_type = uploadedFile.type;
+      body.content_base64 = uploadedFile.base64;
+    }
+    const r = await fetch("/api/share/create", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }).then(x => x.json());
+    if (!r.ok) {
+      showToast("Publish failed: " + (r.error || JSON.stringify(r)));
+      return;
+    }
+    const box = document.getElementById("mintedBox");
+    box.style.display = "flex";
+    document.getElementById("mintedMode").textContent = r.mode || accessMode;
+    document.getElementById("mintedUrl").value = r.url || `https://share.aitherium.com/s/${r.slug}`;
+    if (r.signed_url) {
+      document.getElementById("signedUrlRow").style.display = "flex";
+      document.getElementById("mintedSignedUrl").value = r.signed_url;
+    } else {
+      document.getElementById("signedUrlRow").style.display = "none";
+    }
+    showToast(`Published ${r.slug || "artifact"} (${r.mode || accessMode})`);
+    await loadGrants();
+  } catch (e) {
+    showToast("Publish error: " + e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "◈ Mint Share Link";
+  }
+}
+
+async function revokeGrant(slug, btn) {
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const r = await fetch("/api/share/revoke", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({slug}),
+    }).then(x => x.json());
+    showToast(r.ok ? `Revoked ${slug}` : `Revoke failed: ${r.error || JSON.stringify(r)}`);
+    await loadGrants();
+  } catch (e) {
+    showToast("Revoke error: " + e);
+    btn.disabled = false;
+    btn.textContent = "Revoke";
+  }
+}
+
+applyWorkspaceTheme();
+loadGrants();
+</script>
+</body>
+</html>
+"""
+
+
 def _render_native_obsidian_hub(mode: str) -> str:
     cfg_map = {
         "ops": ("Ops Board", "Live fleet health, local sovereign daemons, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status and top open decisions"),
@@ -3100,6 +3632,7 @@ def _render_native_obsidian_hub(mode: str) -> str:
         ("/brain", "Brain"),
         ("/decisions", "Decisions"),
         ("/mesh", "Mesh & Net"),
+        ("/share", "Share Vault"),
         ("/studio", "Studio"),
         ("/draw", "Draw"),
         ("http://127.0.0.1:8224/#publish", "AitherOne"),
@@ -3225,22 +3758,266 @@ refreshState();
 </html>"""
 
 
+_DEFAULT_OIDC_ISSUER = "https://idp.aitherium.com"
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_DESKTOP_CFG_LOCKS_GUARD = threading.Lock()
+_DESKTOP_CFG_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+@contextlib.contextmanager
+def _desktop_cfg_lock(cfg_path: Optional[Path] = None):
+    """Serialize desktop.json read-modify-write across threads (RLock) and processes (fcntl.flock)."""
+    p = (cfg_path or (Path.home() / ".config/awnix/desktop.json")).resolve()
+    key = str(p)
+    with _DESKTOP_CFG_LOCKS_GUARD:
+        tlock = _DESKTOP_CFG_THREAD_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _DESKTOP_CFG_THREAD_LOCKS[key] = tlock
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    with tlock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _valid_hex_color(val: Any, fallback: str) -> str:
+    s = str(val or "").strip()
+    return s.lower() if _HEX_COLOR_RE.match(s) else fallback.lower()
+
+
+def _mc_lbin(name: str) -> str:
+    cand = Path.home() / ".local/bin" / name
+    return str(cand) if cand.is_file() else name
+
+
+def _read_json_dict_safe(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_workspace_record(home: Optional[Path] = None, cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
+    h = home or Path.home()
+    ws_doc = _read_json_dict_safe(h / ".aither/workspace.json")
+    aw_doc = _read_json_dict_safe(h / ".aither/active-workspace.json")
+    dt_doc = _read_json_dict_safe(h / ".aither/desk-tenant.json")
+    d_cfg = _read_json_dict_safe(cfg_path or (h / ".config/awnix/desktop.json"))
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = re.sub(r"^tnt_", "", tenant_id.lower()).strip() if tenant_id else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    slug = slug or "aitherium"
+    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_platform = (
+        not is_garg
+        and slug in ("aitherium", "aither", "aitheros", "platform", "local")
+        and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
+        and brand.lower() in ("aitherium", "aither", "aitheros", "")
+    )
+    if is_platform:
+        brand = "Aitherium"
+        name = "Aitherium"
+        slug = "aitherium"
+        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+    elif is_garg:
+        slug = "garg"
+        tenant_id = tenant_id or "tnt_garg"
+        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            name = brand
+    else:
+        if not name:
+            name = brand or slug.replace("-", " ").title() or "Aitherium"
+        if not brand:
+            brand = name
+
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), "https://garg.aitherium.com" if is_garg else "https://app.aitherium.com")
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), "https://garg-api.aitherium.com" if is_garg else "https://api.aitherium.com")
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), _DEFAULT_OIDC_ISSUER)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace"))
+    accent_default = "#f4b740" if is_garg else "#00e5ff"
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and _HEX_COLOR_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+    if not accent:
+        accent = accent_default
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    theme_name = str(raw_th.get("preset") or "") if isinstance(raw_th, dict) else str(raw_th or "")
+    if not theme_name:
+        theme_name = "gargbot" if is_garg else "aitherium-obsidian"
+    return {
+        "schema_version": 1,
+        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": brand_subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    }
+
+
+def _save_workspace_record(target: Any, home: Optional[Path] = None, cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Persist canonical ~/.aither/workspace.json (no layout_mode) and mirror active-workspace.json, desk-tenant.json & desktop.json."""
+    h = home or Path.home()
+    cpath = cfg_path or (h / ".config/awnix/desktop.json")
+    tdict: Dict[str, Any] = dict(target) if isinstance(target, dict) else {"name": str(target or "Aitherium").strip()}
+    tdict.pop("layout_mode", None)
+    tdict.pop("top_bar_mode", None)
+    raw_name = str(tdict.get("name") or tdict.get("brand") or "").strip()
+    raw_slug = str(tdict.get("slug") or "").strip().lower()
+    raw_tid = str(tdict.get("tenant_id") or "").strip()
+    slug = raw_slug or re.sub(r"[^a-z0-9]+", "-", re.sub(r"^tnt_", "", (raw_tid or raw_name or "aitherium").lower())).strip("-") or "aitherium"
+    is_garg = slug == "garg" or "garg" in raw_tid.lower() or "garg" in raw_name.lower()
+    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    if is_platform:
+        slug, name, brand = "aitherium", "Aitherium", "Aitherium"
+        tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
+        subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "prime")
+    elif is_garg:
+        slug = "garg"
+        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
+        brand = str(tdict.get("brand") or name or "GargBot")
+        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        tenant_id = raw_tid or "tnt_garg"
+        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
+        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#f4b740")
+        theme_name = str(tdict.get("theme") or "gargbot")
+        tier = str(tdict.get("tier") or "tenant")
+    else:
+        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or name)
+        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or f"https://{slug}.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex_color(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "workspace")
+    oidc_issuer = str(tdict.get("oidc_issuer") or _DEFAULT_OIDC_ISSUER).strip() or _DEFAULT_OIDC_ISSUER
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ws_record = {
+        "schema_version": 1,
+        "id": str(tdict.get("id") or slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": tier,
+        "updated_at": now_iso,
+    }
+    _atomic_write_json(h / ".aither/workspace.json", ws_record)
+    _atomic_write_json(h / ".aither/active-workspace.json", {
+        "id": ws_record["id"],
+        "name": ws_record["name"],
+        "slug": ws_record["slug"],
+        "tenant_id": ws_record["tenant_id"],
+        "portal_url": ws_record["portal_url"],
+        "api_base_url": ws_record["api_base_url"],
+        "oidc_issuer": ws_record["oidc_issuer"],
+        "updatedAt": now_iso,
+    })
+    dt_path = h / ".aither/desk-tenant.json"
+    if is_platform:
+        try:
+            if dt_path.exists():
+                dt_path.unlink()
+        except OSError:
+            pass
+    else:
+        host = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+        _atomic_write_json(dt_path, {
+            "host": host,
+            "name": brand,
+            "accent": accent,
+            "tenant_id": tenant_id,
+            "oidc_issuer": oidc_issuer,
+        })
+    with _desktop_cfg_lock(cpath):
+        existing_raw = _read_json_dict_safe(cpath)
+        existing_raw["brand"] = brand
+        existing_raw["brand_subtitle"] = subtitle
+        existing_raw["tenant"] = tenant_id
+        existing_raw["portal_url"] = portal_url
+        existing_raw["oidc_issuer"] = oidc_issuer
+        existing_raw["accent"] = accent
+        if isinstance(existing_raw.get("theme"), dict):
+            existing_raw["theme"] = {"preset": theme_name, "accent": accent}
+        else:
+            existing_raw["theme"] = theme_name
+        _atomic_write_json(cpath, existing_raw)
+    return ws_record
+
+
 def _garg_endpoints() -> tuple[bool, str, str]:
     """Return (is_garg_workspace, api_base_url, portal_url) from ~/.aither/workspace.json.
     Supports untethered sovereign appliances (e.g. https://garg-core.aithr.net) as well as
     hybrid cloud fallback (https://garg-api.aitherium.com / https://garg.aitherium.com)."""
-    ws_data: Dict[str, Any] = {}
-    ws_txt = ""
+    ws_data = _load_workspace_record()
+    ws_txt = json.dumps(ws_data).lower()
     for wp in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
         if wp.is_file():
-            raw = wp.read_text(encoding="utf-8", errors="replace")
-            ws_txt += raw.lower()
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict) and wp.name == "workspace.json":
-                    ws_data = parsed
-            except Exception:
-                pass
+            ws_txt += wp.read_text(encoding="utf-8", errors="replace").lower()
     is_garg = "garg" in ws_txt
     portal = (
         os.environ.get("GARGBOT_PORTAL_URL")
@@ -4771,15 +5548,15 @@ AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
 <style>
   :root { --bg:#07080B; --panel:#0C0E13; --card:#11141C; --line:rgba(255,255,255,0.08); --text:#F1F5F9; --muted:#94A3B8; --cyan:#00E5FF; }
   * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { height:100%; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
+  html,body { height:100%; height:100dvh; background:var(--bg); color:var(--text); font-family:Inter,system-ui,sans-serif; overflow:hidden; }
   .mono { font-family:"JetBrains Mono",monospace; }
-  .shell { display:grid; grid-template-rows:48px 1fr; height:100vh; }
-  .topbar { display:flex; align-items:center; gap:8px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+  .shell { display:flex; flex-direction:column; height:100%; height:100dvh; max-height:100vh; overflow:hidden; }
+  .topbar { flex-shrink:0; min-height:48px; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
   .brand { font-size:12px; font-weight:700; letter-spacing:0.06em; color:#E2E8F0; }
-  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; }
+  .btn { background:rgba(255,255,255,0.04); border:1px solid var(--line); color:#E2E8F0; border-radius:6px; padding:5px 10px; font-size:12px; text-decoration:none; cursor:pointer; flex-shrink:0; }
   .btn:hover, .btn.active { border-color:rgba(255,255,255,0.3); background:rgba(255,255,255,0.09); color:#FFF; }
-  .main { display:grid; grid-template-columns:260px 1fr; min-height:0; }
-  .rail { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; overflow-y:auto; padding:10px; gap:4px; }
+  .main { flex:1 1 0; min-height:0; height:100%; display:grid; grid-template-columns:260px minmax(0,1fr); overflow:hidden; }
+  .rail { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; height:100%; overflow-y:auto; padding:10px; gap:4px; }
   .sec { font-size:10px; font-weight:700; letter-spacing:0.1em; color:var(--muted); margin:10px 4px 4px; text-transform:uppercase; }
   .peer { display:flex; align-items:center; gap:8px; padding:7px 9px; border-radius:7px; cursor:pointer; border:1px solid transparent; }
   .peer:hover { background:rgba(255,255,255,0.04); }
@@ -4787,17 +5564,18 @@ AITHERCHAT_DM_HTML = r"""<!DOCTYPE html>
   .dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
   .pname { font-size:12.5px; font-weight:600; }
   .prole { font-size:10.5px; color:var(--muted); }
-  .thread { display:flex; flex-direction:column; min-height:0; }
-  .thead { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:center; justify-content:space-between; }
-  .msgs { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  .thread { display:flex; flex-direction:column; min-height:0; height:100%; overflow:hidden; }
+  .thead { flex-shrink:0; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .msgs { flex:1 1 0; min-height:0; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
   .msg { max-width:78%; padding:10px 13px; border-radius:9px; border:1px solid var(--line); background:var(--card); }
   .msg.me { align-self:flex-end; background:#141925; border-color:rgba(255,255,255,0.14); }
   .mhead { font-size:11px; color:var(--muted); margin-bottom:4px; display:flex; gap:8px; }
   .mbody { font-size:13.5px; line-height:1.5; white-space:pre-wrap; }
-  .comp { padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); display:flex; gap:8px; }
-  input { flex:1; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:9px 12px; font-size:13px; outline:none; }
+  .comp { flex-shrink:0; position:sticky; bottom:0; z-index:2; padding:12px 16px; border-top:1px solid var(--line); background:var(--panel); display:flex; align-items:center; gap:8px; }
+  input { flex:1; min-width:0; background:var(--bg); border:1px solid var(--line); color:var(--text); border-radius:7px; padding:9px 12px; font-size:13px; outline:none; }
   input:focus { border-color:rgba(255,255,255,0.28); }
-  .add-row { display:flex; gap:4px; margin-top:6px; }
+  .add-row { display:flex; gap:4px; margin-top:6px; flex-shrink:0; }
+  @media (max-width:720px) { .main { grid-template-columns:180px minmax(0,1fr); } }
 </style>
 </head>
 <body>
@@ -6246,7 +7024,8 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "command", "GET") != "HEAD":
+            self.wfile.write(body)
 
     def _json(
         self,
@@ -6255,6 +7034,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", extra_headers=extra_headers)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
 
     def do_GET(self) -> None:
         p = urllib.parse.urlparse(self.path).path
@@ -6302,8 +7084,19 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/mesh":
             self._send(200, MESH_NETWORK_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
+        if p == "/share":
+            self._send(200, SHARE_VAULT_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/share/list":
+            code, res = _share_vault_list()
+            self._json(code, res)
+            return
         if p == "/api/mesh/status":
             self._json(200, _native_mesh_status())
+            return
+        if p == "/api/workspace":
+            ws = _load_workspace_record()
+            self._json(200, {"ok": True, "workspace": ws, **ws})
             return
         if p == "/expeditions":
             self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -6314,8 +7107,33 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/draw":
             self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
-        if p in ("/ops", "/swarm", "/fusion", "/studio"):
+        if p == "/studio":
+            try:
+                import awnix_studio_native as _sn
+                nav_links = [
+                    ("/", "Mission Control"), ("/ops", "Ops"), ("/swarm", "Swarm"),
+                    ("/fusion", "Fusion"), ("/brain", "Brain"), ("/decisions", "Decisions"),
+                    ("/mesh", "Mesh & Net"), ("/share", "Share Vault"), ("/studio", "Studio"), ("/draw", "Draw"),
+                    ("http://127.0.0.1:8224/#publish", "AitherOne"),
+                ]
+                nav_html = "".join(
+                    f'<a class="nav-pill{" active" if href == "/studio" else ""}" href="{href}">{label}</a>'
+                    for href, label in nav_links
+                )
+                self._send(200, _sn.render_native_studio_html(nav_html).encode("utf-8"), "text/html; charset=utf-8")
+            except Exception:
+                self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p in ("/ops", "/swarm", "/fusion"):
             self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/studio/sana/status":
+            import awnix_studio_native as _sn
+            self._json(200, _sn.sana_status())
+            return
+        if p == "/api/studio/roster":
+            import awnix_studio_native as _sn
+            self._json(200, {"ok": True, "agents": _sn.AGENTS_OF_AITHERIUM})
             return
         if p == "/api/ops/summary":
             self._json(200, _native_ops_state())
@@ -6530,12 +7348,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             layout = "desktop"
             try:
                 if cfg_path.is_file():
-                    mods = json.loads(cfg_path.read_text(encoding="utf-8")).get("modules") or {}
-                    if not any(bool(mods.get(k, False)) for k in ("left_rail", "bottom_dock", "mmo_hotbar")):
-                        layout = "minimal"
+                    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    lm = str(raw_cfg.get("layout_mode") or "").strip().lower()
+                    mods = raw_cfg.get("modules") or {}
+                    if lm in ("zen", "minimal") or (not lm and not any(bool(mods.get(k, False)) for k in ("left_rail", "bottom_dock", "mmo_hotbar"))):
+                        layout = "zen" if lm == "zen" else "minimal"
             except Exception:
                 pass
-            self._json(200, {"ok": True, "layout": layout})
+            self._json(200, {"ok": True, "layout": layout, "zen": layout in ("zen", "minimal")})
             return
         self._send(404, b"Not found", "text/plain")
 
@@ -6599,6 +7419,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             action = str((data or {}).get("action") or "").strip()
             self._json(200, _native_mesh_action(action))
             return
+        if p == "/api/share/create":
+            code, res = _share_vault_create(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/share/revoke":
+            code, res = _share_vault_revoke(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
 
         if p == "/api/decisions/answer":
             cid = str(data.get("id") or "").strip()
@@ -6610,11 +7438,43 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._json(200 if ok else 502, {"ok": ok, "msg": msg, "error": "" if ok else msg})
             return
 
+        if p == "/api/workspace":
+            tgt = data.get("workspace") if isinstance(data, dict) and data.get("workspace") is not None else data
+            ws = _save_workspace_record(tgt)
+            self._json(200, {"ok": True, "workspace": ws, **ws})
+            return
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
-            cmd = ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-card", cid] if cid else ["/home/wzns/.local/bin/awnix-fairy-voice", "--read-now"]
+            fv = _mc_lbin("awnix-fairy-voice")
+            cmd = [fv, "--read-card", cid] if cid else [fv, "--read-now"]
             _spawn(cmd)
             self._json(200, {"ok": True})
+            return
+
+        if p == "/api/studio/sana/generate":
+            import awnix_studio_native as _sn
+            code, res = _sn.sana_generate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/generate":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_generate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/animate":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_animate(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/voice":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_voice(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+        if p == "/api/studio/darkmatter":
+            import awnix_studio_native as _sn
+            code, res = _sn.studio_darkmatter_say(data if isinstance(data, dict) else {})
+            self._json(code, res)
             return
 
         if p == "/api/draw/bring-to-life":
@@ -6695,9 +7555,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/api/layout/toggle":
             try:
-                tool = "/home/wzns/.local/bin/aither-desktop"
-                if not os.path.isfile(tool):
-                    tool = "aither-desktop"
+                tool = _mc_lbin("aither-desktop")
                 out = subprocess.check_output(
                     [tool, "toggle-layout"],
                     env=_hypr_env(),
@@ -6796,7 +7654,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 if ws > 0:
                     _spawn(["hyprctl", "--batch", f"dispatch workspace {ws} ; dispatch focuswindow address:{addr} ; dispatch alterzorder top,address:{addr}"])
                 else:
-                    _spawn(["/home/wzns/.local/bin/awnix-mmo-hotbar", "recall"])
+                    _spawn([_mc_lbin("awnix-mmo-hotbar"), "recall"])
                 self._json(200, {"ok": True})
                 return
             if act == "close" and addr:
@@ -6806,7 +7664,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             if act == "launch":
                 url = str(data.get("url") or "")
                 if url:
-                    _spawn(["/home/wzns/.local/bin/awnix-open-app", url, "aitherchat"])
+                    _spawn([_mc_lbin("awnix-open-app"), url, "aitherchat"])
                 self._json(200, {"ok": True})
                 return
             if act == "cmd":
@@ -6830,7 +7688,98 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+class _SanaBridgeHandler(http.server.BaseHTTPRequestHandler):
+    """Strictly scoped Podman-bridge listener exposing ONLY local Sana 1.6B TRT."""
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/api/studio/sana/status":
+            try:
+                import awnix_studio_native as _sn
+                self._send_json(200, _sn.sana_status())
+            except Exception as exc:
+                self._send_json(503, {"ok": False, "ready": False, "error": f"studio native unavailable: {exc}"})
+            return
+        self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
+
+    def do_POST(self) -> None:
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/api/studio/sana/generate":
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(min(n, 2 * 1024 * 1024)) if n > 0 else b"{}"
+            try:
+                data = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:
+                data = {}
+            try:
+                import awnix_studio_native as _sn
+                code, res = _sn.sana_generate(data if isinstance(data, dict) else {})
+                self._send_json(code, res)
+            except Exception as exc:
+                self._send_json(503, {"ok": False, "error": f"studio native unavailable: {exc}"})
+            return
+        self._send_json(404, {"ok": False, "error": "bridge scope: /api/studio/sana/* only"})
+
+
+def _detect_sana_bridge_ips() -> List[str]:
+    explicit = os.environ.get("AWNIX_SANA_BRIDGE_HOST", "").strip()
+    if explicit:
+        return [h.strip() for h in explicit.split(",") if h.strip()]
+    try:
+        import awnix_studio_native as _sn
+        st = _sn.sana_status()
+        if not st.get("ready") or st.get("remote_base"):
+            return []
+    except Exception:
+        return []
+    ips: List[str] = []
+    ip_bin = "/usr/sbin/ip" if os.path.isfile("/usr/sbin/ip") else "ip"
+    try:
+        out = subprocess.check_output([ip_bin, "-4", "-o", "addr", "show"], text=True, timeout=1.5)
+        podman_ip = ""
+        mesh_ip = ""
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            iface = parts[1]
+            ip = parts[3].split("/")[0]
+            if iface.startswith("podman"):
+                if ip == "10.89.2.1":
+                    podman_ip = ip
+                elif not podman_ip and ip.startswith("10.89."):
+                    podman_ip = ip
+            elif iface.startswith("tailscale") and ip.startswith("100.64."):
+                mesh_ip = ip
+        if podman_ip:
+            ips.append(podman_ip)
+        if mesh_ip and mesh_ip not in ips:
+            ips.append(mesh_ip)
+    except Exception:
+        pass
+    return ips
+
+
 def main() -> None:
+    for bridge_ip in _detect_sana_bridge_ips():
+        if bridge_ip and bridge_ip != HOST:
+            try:
+                bsrv = ThreadingHTTPServer((bridge_ip, PORT), _SanaBridgeHandler)
+                threading.Thread(target=bsrv.serve_forever, daemon=True, name=f"sana-bridge-{bridge_ip}").start()
+                print(f"[awnix-mission-control] Scoped Sana TRT bridge on http://{bridge_ip}:{PORT}/api/studio/sana/*", flush=True)
+            except Exception as exc:
+                print(f"[awnix-mission-control] Sana bridge bind skipped on {bridge_ip}:{PORT}: {exc}", flush=True)
     srv = ThreadingHTTPServer((HOST, PORT), MCHandler)
     print(f"[awnix-mission-control] Live Multi-Agent Voice Room listening on http://{HOST}:{PORT}", flush=True)
     srv.serve_forever()

@@ -140,3 +140,70 @@ def test_chromium_session_backup_and_units_portable():
         assert "/home/wzns" not in txt
         assert "WantedBy=default.target" in txt
     assert "awnix-snapshot" in SNAP_DESKTOP.read_text(encoding="utf-8")
+
+
+def test_empty_shutdown_preserves_nonempty_latest_and_fallback():
+    mod = _load_snap()
+    with tempfile.TemporaryDirectory(prefix="awnix-snap-preserve-") as td:
+        sdir = Path(td)
+        clients = [
+            {
+                "address": "0x1",
+                "class": "foot",
+                "initialClass": "foot",
+                "title": "foot",
+                "workspace": {"id": 1, "name": "1"},
+                "at": [30, 80],
+                "size": [900, 620],
+                "floating": True,
+                "mapped": True,
+                "pid": 0,
+            },
+            {
+                "address": "0x2",
+                "class": "chromium-browser",
+                "initialClass": "chromium-browser",
+                "title": "AitherOS",
+                "workspace": {"id": 2, "name": "2"},
+                "at": [0, 76],
+                "size": [1920, 1050],
+                "floating": False,
+                "mapped": True,
+                "pid": 0,
+            },
+        ]
+        good = mod.save_snapshot(
+            reason="autosave-timer",
+            flush=False,
+            state_dir=sdir,
+            clients_override=clients,
+            active_ws_override={"id": 2, "name": "2"},
+        )
+        assert good["windows"] == 2
+        assert good["preserved_previous_latest"] is False
+
+        # Shutdown race where Hyprland already closed windows must NOT clobber latest.json
+        shut = mod.save_snapshot(
+            reason="shutdown",
+            flush=True,
+            state_dir=sdir,
+            clients_override=[],
+            active_ws_override={"id": 1, "name": "1"},
+        )
+        assert shut["ok"] is True
+        assert shut["windows"] == 0
+        assert shut["preserved_previous_latest"] is True
+        assert shut["skipped_empty"] is True
+        assert shut["id"] == good["id"]
+
+        dry = mod.restore_snapshot("latest", dry_run=True, state_dir=sdir, live_clients_override=[])
+        assert dry["ok"] is True
+        assert dry["to_launch"] == 2
+        assert dry["snapshot_id"] == good["id"]
+
+        # Even if latest.json was manually corrupted to windows=[], load_snapshot('latest') falls back
+        (sdir / "latest.json").write_text('{"id":"empty-clobber","windows":[]}\n', encoding="utf-8")
+        recovered = mod.load_snapshot("latest", state_dir=sdir)
+        assert recovered is not None
+        assert recovered["id"] == good["id"]
+        assert len(recovered["windows"]) == 2

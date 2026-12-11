@@ -350,6 +350,141 @@ def build_swaylock_shell_str() -> str:
     return " ".join(shlex.quote(x) for x in build_swaylock_cmd())
 
 
+_SCREEN_STATE_FILE = Path.home() / ".cache/awnix/screen-brightness.json"
+_IGNORED_BACKLIGHTS = frozenset({"asus_screenpad"})
+
+
+def list_display_backlights(backlight_dir: Path = Path("/sys/class/backlight")) -> List[str]:
+    """Return all valid display backlight device names (skipping broken firmware entries like asus_screenpad)."""
+    if not backlight_dir.is_dir():
+        return []
+    out: List[str] = []
+    for entry in sorted(backlight_dir.iterdir()):
+        if entry.name in _IGNORED_BACKLIGHTS:
+            continue
+        if (entry / "brightness").exists() and (entry / "max_brightness").exists():
+            out.append(entry.name)
+    return out
+
+
+def _read_backlight_pct(dev: str, backlight_dir: Path = Path("/sys/class/backlight")) -> Optional[int]:
+    try:
+        cur = int((backlight_dir / dev / "brightness").read_text(encoding="utf-8").strip())
+        mx = int((backlight_dir / dev / "max_brightness").read_text(encoding="utf-8").strip())
+        if mx > 0:
+            return max(0, min(100, round((cur * 100) / mx)))
+    except Exception:
+        pass
+    return None
+
+
+def _save_screen_brightness_if_needed(
+    devs: List[str],
+    *,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+) -> Dict[str, int]:
+    """Snapshot current non-zero display brightnesses once before dimming/blanking."""
+    if state_file.is_file():
+        try:
+            existing = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(existing, dict) and existing:
+                return {str(k): int(v) for k, v in existing.items()}
+        except Exception:
+            pass
+    saved: Dict[str, int] = {}
+    for d in devs:
+        pct = _read_backlight_pct(d, backlight_dir)
+        saved[d] = max(20, pct) if (pct is not None and pct > 0) else 80
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(saved), encoding="utf-8")
+    except OSError:
+        pass
+    return saved
+
+
+def _set_backlight_pct(dev: str, pct: int) -> bool:
+    val = f"{max(0, min(100, int(pct)))}%"
+    if shutil.which("brightnessctl"):
+        rc = subprocess.run(
+            ["brightnessctl", "-q", "-d", dev, "set", val],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        return rc == 0
+    return False
+
+
+def run_screen_dim(
+    *,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+) -> Dict[str, Any]:
+    devs = list_display_backlights(backlight_dir)
+    if not devs:
+        return {"ok": False, "devices": []}
+    _save_screen_brightness_if_needed(devs, backlight_dir=backlight_dir, state_file=state_file)
+    ok_devs = [d for d in devs if _set_backlight_pct(d, 25)]
+    return {"ok": bool(ok_devs), "action": "dim", "devices": ok_devs}
+
+
+def run_screen_off(
+    *,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+) -> Dict[str, Any]:
+    """Blank all display panels safely via backlight=0 (avoids Intel xe dual-OLED / NVIDIA DRM
+    'Couldn't commit output {}' permanent black-screen failures on hyprctl dpms off/on)."""
+    devs = list_display_backlights(backlight_dir)
+    if devs:
+        _save_screen_brightness_if_needed(devs, backlight_dir=backlight_dir, state_file=state_file)
+        ok_devs = [d for d in devs if _set_backlight_pct(d, 0)]
+        return {"ok": bool(ok_devs), "action": "off", "mode": "backlight", "devices": ok_devs}
+    # Desktop monitors without sysfs backlight fall back to DPMS off
+    _ensure_wayland_hypr_env()
+    rc = subprocess.run(["hyprctl", "dispatch", "dpms", "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode if shutil.which("hyprctl") else 1
+    return {"ok": rc == 0, "action": "off", "mode": "dpms", "devices": []}
+
+
+def run_screen_wake(
+    *,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+    state_file: Path = _SCREEN_STATE_FILE,
+) -> Dict[str, Any]:
+    """Unconditionally wake DPMS (global + per-monitor retry) and restore all display backlights."""
+    _ensure_wayland_hypr_env()
+    if shutil.which("hyprctl"):
+        subprocess.run(["hyprctl", "dispatch", "dpms", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        try:
+            mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.5))
+            for m in mons:
+                if isinstance(m, dict) and m.get("dpmsStatus") is False and m.get("name"):
+                    subprocess.run(["hyprctl", "dispatch", "dpms", "on", str(m["name"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except Exception:
+            pass
+    devs = list_display_backlights(backlight_dir)
+    saved: Dict[str, int] = {}
+    if state_file.is_file():
+        try:
+            raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                saved = {str(k): int(v) for k, v in raw.items()}
+        except Exception:
+            pass
+        try:
+            state_file.unlink()
+        except OSError:
+            pass
+    restored: Dict[str, int] = {}
+    for d in devs:
+        target = max(20, min(100, int(saved.get(d, 80))))
+        if _set_backlight_pct(d, target):
+            restored[d] = target
+    return {"ok": True, "action": "wake", "restored": restored}
+
+
 def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
     timers = cfg.get("ac_timers" if on_ac else "battery_timers") or {}
     dim_s = int(timers.get("dim_s", 0) or 0)
@@ -357,17 +492,21 @@ def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
     dpms_s = int(timers.get("dpms_s", 0) or 0)
     sleep_s = int(timers.get("sleep_s", 0) or 0)
 
+    power_bin = shlex.quote(str(Path.home() / ".local/bin/awnix-power"))
+    dim_cmd = f"{power_bin} screen-dim"
+    off_cmd = f"{power_bin} screen-off"
+    wake_cmd = f"{power_bin} screen-wake"
     lock_cmd = build_swaylock_shell_str()
     argv: List[str] = ["swayidle", "-w"]
     if dim_s > 0:
-        argv.extend(["timeout", str(dim_s), "brightnessctl -s set 25%", "resume", "brightnessctl -r"])
+        argv.extend(["timeout", str(dim_s), dim_cmd, "resume", wake_cmd])
     if lock_s > 0:
         argv.extend(["timeout", str(lock_s), lock_cmd])
     if dpms_s > 0:
-        argv.extend(["timeout", str(dpms_s), "hyprctl dispatch dpms off", "resume", "hyprctl dispatch dpms on"])
+        argv.extend(["timeout", str(dpms_s), off_cmd, "resume", wake_cmd])
     if sleep_s > 0:
         argv.extend(["timeout", str(sleep_s), "systemctl suspend"])
-    argv.extend(["before-sleep", lock_cmd, "lock", lock_cmd])
+    argv.extend(["before-sleep", lock_cmd, "after-resume", wake_cmd, "lock", lock_cmd])
     return argv
 
 
@@ -1160,6 +1299,16 @@ def _run_idle_daemon() -> int:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    def _kill_stray_swayidle() -> None:
+        """Stop any duplicate stock swayidle (e.g. from /usr/share/awnix/desktop/hyprland.conf)
+        so only our AC/Battery-aware supervisor manages lock/blank/wake."""
+        if not shutil.which("pkill"):
+            return
+        try:
+            subprocess.run(["pkill", "-x", "swayidle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except Exception:
+            pass
+
     last_sig: Optional[Tuple[bool, float, str]] = None
     while not stop_flag[0]:
         on_ac = is_on_ac_power()
@@ -1170,6 +1319,7 @@ def _run_idle_daemon() -> int:
         child_dead = proc_ref[0] is None or proc_ref[0].poll() is not None
         if sig != last_sig or child_dead:
             _stop_child()
+            _kill_stray_swayidle()
             _ensure_wayland_hypr_env()
             if shutil.which("swayidle") and os.environ.get("WAYLAND_DISPLAY"):
                 print(f"[awnix-idle] starting swayidle on_ac={on_ac} WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY')} argv={argv}", flush=True)
@@ -1927,6 +2077,18 @@ def main(argv: List[str]) -> int:
         return 0 if res["ok"] else 1
     if cmd == "idle-daemon":
         return _run_idle_daemon()
+    if cmd == "screen-dim":
+        res = run_screen_dim()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "screen-off":
+        res = run_screen_off()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "screen-wake":
+        res = run_screen_wake()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     print(f"Unknown awnix-power command: {cmd}", file=sys.stderr)
     return 2
 

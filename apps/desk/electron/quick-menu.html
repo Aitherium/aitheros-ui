@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Aither quick menu</title>
+<style>
+  :root {
+    --bg: rgba(9, 11, 16, 0.96);
+    --surface: rgba(16, 20, 28, 0.94);
+    --edge: rgba(255, 255, 255, 0.11);
+    --ink: #f1f5f9;
+    --muted: #8b95a7;
+    --cyan: #00e5ff;
+    --cyan-soft: rgba(0, 229, 255, 0.18);
+    --cyan-edge: rgba(0, 229, 255, 0.72);
+    --violet: rgba(139, 92, 246, 0.30);
+    --cell: 132px;
+    --tall: 78px;
+    --gap: 6px;
+    --pad: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent;
+    font: 13px/1.25 "Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink); user-select: none; -webkit-font-smoothing: antialiased;
+  }
+  body.radial { cursor: crosshair; }
+
+  /* ---- grid mode ---- */
+  #menu {
+    width: 100%; height: 100%; padding: var(--pad);
+    display: grid; grid-template-columns: repeat(3, var(--cell)); grid-auto-rows: var(--tall);
+    gap: var(--gap); align-content: start; justify-content: start;
+    background: var(--bg); border: 1px solid var(--edge); border-radius: 14px;
+    box-shadow: 0 20px 54px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(0, 229, 255, 0.10) inset;
+  }
+  #menu.wide { grid-template-columns: repeat(4, var(--cell)); }
+  #menu[hidden] { display: none; }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+    padding: 10px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    transition: background 75ms ease, border-color 75ms ease, transform 75ms ease;
+  }
+  button:hover, button:focus-visible {
+    background: var(--cyan-soft); border-color: var(--cyan-edge); outline: none;
+  }
+  button .name { font-weight: 600; font-size: 13px; line-height: 1.2; }
+  button .group { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+  #empty { grid-column: 1 / -1; color: var(--muted); padding: 18px 10px; }
+
+  /* ---- Aitherium Obsidian Radial HUD (hold Alt+Space / Ctrl+Alt+Q) ---- */
+  #radial { position: absolute; inset: 0; display: none; contain: layout style; }
+  body.radial #radial { display: block; }
+  body.radial #menu { display: none; }
+
+  #ring {
+    position: absolute; left: 50%; top: 50%; width: 386px; height: 386px;
+    margin: -193px 0 0 -193px; border-radius: 50%;
+    background:
+      radial-gradient(circle at 50% 50%,
+        rgba(0, 229, 255, 0.07) 0%,
+        rgba(11, 14, 21, 0.88) 40%,
+        rgba(7, 8, 12, 0.96) 72%,
+        rgba(12, 16, 26, 0.98) 100%);
+    border: 1px solid rgba(0, 229, 255, 0.24);
+    box-shadow:
+      0 0 0 1px rgba(139, 92, 246, 0.16) inset,
+      0 0 28px rgba(0, 229, 255, 0.12) inset,
+      0 22px 60px rgba(0, 0, 0, 0.72);
+    will-change: transform, opacity;
+    animation: ringin 65ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  #ring::before {
+    content: ""; position: absolute; inset: 14px; border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.06); pointer-events: none;
+  }
+  #ring::after {
+    content: ""; position: absolute; inset: 66px; border-radius: 50%;
+    border: 1px dashed rgba(0, 229, 255, 0.14); pointer-events: none;
+  }
+
+  /* Live GPU-rotated directional laser beam tracking pointer -> active slice */
+  #beam {
+    position: absolute; left: 50%; top: 50%; width: 2px; height: 142px;
+    margin: -142px 0 0 -1px; transform-origin: 50% 100%;
+    background: linear-gradient(to top,
+      rgba(0, 229, 255, 0.0) 0%,
+      rgba(0, 229, 255, 0.55) 42%,
+      rgba(0, 229, 255, 0.95) 100%);
+    box-shadow: 0 0 10px rgba(0, 229, 255, 0.65);
+    border-radius: 2px; pointer-events: none; opacity: 0;
+    will-change: transform, opacity;
+    transition: opacity 60ms ease;
+  }
+  #beam.on { opacity: 1; }
+
+  @keyframes ringin {
+    from { opacity: 0; transform: scale(0.90); }
+    to { opacity: 1; transform: scale(1); }
+  }
+
+  #hub {
+    position: absolute; left: 50%; top: 50%; width: 102px; height: 102px;
+    margin: -51px 0 0 -51px; border-radius: 50%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    padding: 8px; text-align: center; pointer-events: none;
+    background: radial-gradient(circle at 50% 35%, rgba(20, 26, 38, 0.96), rgba(7, 9, 14, 0.98));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6) inset, 0 8px 24px rgba(0, 0, 0, 0.6);
+    color: var(--muted); font-size: 10.5px; line-height: 1.2; letter-spacing: 0.02em;
+    transition: border-color 70ms ease, box-shadow 70ms ease, transform 70ms ease;
+  }
+  #hub .hub-glyph { font-size: 20px; line-height: 1; color: var(--cyan); display: none; }
+  #hub .hub-title { font-weight: 600; font-size: 11px; color: var(--muted); max-width: 86px; overflow: hidden; text-overflow: ellipsis; }
+  #hub.named {
+    border-color: var(--cyan-edge);
+    box-shadow: 0 0 18px rgba(0, 229, 255, 0.28), 0 0 0 1px rgba(0, 229, 255, 0.25) inset;
+    transform: scale(1.04);
+  }
+  #hub.named .hub-glyph { display: block; }
+  #hub.named .hub-title { color: #ffffff; }
+
+  #page {
+    position: absolute; left: 50%; top: calc(50% + 60px); transform: translateX(-50%);
+    font: 600 9.5px/1 "JetBrains Mono", "Cascadia Code", "Segoe UI", monospace;
+    letter-spacing: 0.11em; text-transform: uppercase;
+    color: rgba(139, 149, 167, 0.85); pointer-events: none;
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(7, 9, 14, 0.78); border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .slice {
+    position: absolute; width: 74px; height: 74px; margin: -37px 0 0 -37px;
+    border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; padding: 4px; text-align: center; cursor: pointer;
+    background: radial-gradient(circle at 50% 30%, rgba(28, 34, 48, 0.96), rgba(12, 15, 22, 0.96));
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+    will-change: transform, opacity;
+    transition: transform 65ms cubic-bezier(0.16, 1, 0.3, 1), border-color 65ms ease, background 65ms ease, box-shadow 65ms ease;
+    animation: slicein 65ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  @keyframes slicein {
+    from { opacity: 0; transform: scale(0.76); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .slice .key {
+    position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 999px; background: rgba(16, 22, 34, 0.96); color: var(--cyan);
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    font: 700 9.5px/14px "JetBrains Mono", "Segoe UI", monospace; text-align: center;
+    transition: background 65ms ease, color 65ms ease, transform 65ms ease;
+  }
+  .slice .glyph { font-size: 20px; line-height: 1; color: #dbeafe; transition: color 65ms ease; }
+  .slice .label {
+    font-size: 10.5px; font-weight: 600; line-height: 1.1; white-space: nowrap;
+    color: #cbd5e1; letter-spacing: 0.01em;
+  }
+  .slice:hover, .slice:focus-visible, .slice.hot {
+    transform: scale(1.16);
+    background: radial-gradient(circle at 50% 30%, rgba(0, 229, 255, 0.26), rgba(14, 24, 38, 0.98));
+    border-color: var(--cyan);
+    box-shadow: 0 0 22px rgba(0, 229, 255, 0.42), 0 10px 24px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(0, 229, 255, 0.35) inset;
+    outline: none; z-index: 4;
+  }
+  .slice:hover .glyph, .slice:focus-visible .glyph, .slice.hot .glyph { color: #ffffff; }
+  .slice:hover .label, .slice:focus-visible .label, .slice.hot .label { color: #ffffff; }
+  .slice:hover .key, .slice:focus-visible .key, .slice.hot .key {
+    background: var(--cyan); color: #050a12; border-color: #ffffff; transform: scale(1.1);
+  }
+</style>
+</head>
+<body>
+<div id="menu" role="menu" aria-label="Aither quick menu"></div>
+<div id="radial" role="menu" aria-label="Aither radial menu">
+  <div id="ring"></div>
+  <div id="beam"></div>
+  <div id="page"></div>
+  <div id="hub">
+    <span class="hub-glyph" id="hubGlyph"></span>
+    <span class="hub-title" id="hubTitle">release<br>to cancel</span>
+  </div>
+</div>
+<script>
+  const menu = document.getElementById("menu");
+  const radial = document.getElementById("radial");
+  const beam = document.getElementById("beam");
+  const hub = document.getElementById("hub");
+  const hubGlyph = document.getElementById("hubGlyph");
+  const hubTitle = document.getElementById("hubTitle");
+  const pageEl = document.getElementById("page");
+
+  let items = [];
+  let slices = [];
+  let sliceNodes = [];
+  let mode = "grid";
+  let hold = false;
+  let focusAt = 0;
+  let currentPage = 0;
+  let pages = [];
+  let lastPointer = null;
+  let lastHotIndex = -2;
+
+  const ID_GLYPHS = {
+    "snip.region": "✂", "snip.screen": "✂", "record.region": "●", "record.screen": "●",
+    "record.region.audio": "●", "note.new": "▤", "board.new": "▦", "chat.open": "◌",
+    "orb.ask": "✦", "orb.ask-screen": "✦", "desktop.overlay.toggle": "▭",
+    "terminal.open": "▸", "files.open": "⊞", "ink.toggle": "✎", "ink.laser": "✎",
+    "ink.spotlight": "✎", "audio.settings": "♪",
+    "avatar.from-fairy": "◈", "display.mode.fairy": "✦", "display.mode.avatar": "◎",
+    "display.mode.both": "❖", "display.mode.swarm": "✧", "osapp.spaces": "⬡", "console.open": "⌘",
+  };
+  const ICON_GLYPHS = {
+    folder: "⊞", terminal: "▸", desktop: "▭", chat: "◌", bell: "◔", grid: "›",
+    layers: "≡", mic: "♪", note: "▤", board: "▦", capture: "◎", files: "⊞",
+  };
+  function glyphFor(slice) {
+    if (String(slice.id || "").startsWith("radial:page:")) return String(slice.short || "").includes("‹") ? "‹" : "›";
+    return ID_GLYPHS[slice.id] || ICON_GLYPHS[String(slice.icon || "")] || "✦";
+  }
+
+  function renderGrid() {
+    menu.replaceChildren();
+    menu.classList.toggle("wide", items.length > 6);
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.id = "empty";
+      empty.textContent = "No quick actions available";
+      menu.append(empty);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    items.forEach((item, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.index = String(index);
+      button.dataset.id = item.id;
+      button.setAttribute("role", "menuitem");
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = item.label;
+      const group = document.createElement("span");
+      group.className = "group";
+      group.textContent = item.group || "";
+      button.append(name, group);
+      button.addEventListener("click", () => choose(item.id));
+      frag.append(button);
+    });
+    menu.append(frag);
+    focusAt = Math.min(focusAt, items.length - 1);
+    const first = menu.querySelector("button");
+    if (first) first.focus();
+  }
+
+  function setHot(index) {
+    if (index === lastHotIndex) return;
+    if (lastHotIndex >= 0 && sliceNodes[lastHotIndex]) sliceNodes[lastHotIndex].classList.remove("hot");
+    lastHotIndex = index;
+    const hot = index >= 0 ? slices[index] : null;
+    if (hot && sliceNodes[index]) {
+      sliceNodes[index].classList.add("hot");
+      // angle: 0° = right (3 o'clock), -90° = top (12 o'clock); beam points up at 0deg
+      beam.style.transform = `rotate(${hot.angle + 90}deg)`;
+      beam.classList.add("on");
+      hubGlyph.textContent = glyphFor(hot);
+      hubTitle.textContent = String(hot.label).replace(/\s+\(.*\)$/, "");
+      hub.classList.add("named");
+    } else {
+      beam.classList.remove("on");
+      hubGlyph.textContent = "";
+      hubTitle.innerHTML = "release<br>to cancel";
+      hub.classList.remove("named");
+    }
+  }
+
+  function renderRadial() {
+    document.body.classList.add("radial");
+    for (const node of sliceNodes) node.remove();
+    sliceNodes = [];
+    lastHotIndex = -2;
+    if (!slices.length) {
+      hubGlyph.textContent = "";
+      hubTitle.textContent = "No actions";
+      return;
+    }
+    const p = pages[currentPage];
+    pageEl.textContent = p ? `${p.label} ${currentPage + 1}/${pages.length}` : "";
+    const radius = 142;
+    const cx = window.innerWidth / 2;
+    const cy = window.innerHeight / 2;
+    const frag = document.createDocumentFragment();
+    slices.forEach((slice, index) => {
+      const rad = (slice.angle * Math.PI) / 180;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "slice";
+      button.dataset.index = String(index);
+      button.dataset.id = slice.id;
+      button.setAttribute("role", "menuitem");
+      button.style.left = `${cx + radius * Math.cos(rad)}px`;
+      button.style.top = `${cy + radius * Math.sin(rad)}px`;
+      const glyph = document.createElement("span");
+      glyph.className = "glyph";
+      glyph.textContent = glyphFor(slice);
+      const label = document.createElement("span");
+      label.className = "label";
+      label.textContent = slice.short || String(slice.label).split(/[\s(…]/)[0];
+      const key = document.createElement("span");
+      key.className = "key";
+      key.textContent = slice.key || String(index + 1);
+      button.title = slice.label;
+      button.append(glyph, label, key);
+      button.addEventListener("click", () => choose(slice.id));
+      sliceNodes.push(button);
+      frag.append(button);
+    });
+    radial.append(frag);
+    if (sliceNodes[focusAt]) sliceNodes[focusAt].focus();
+    setHot(-1);
+    if (lastPointer) highlightByPointer(lastPointer);
+  }
+
+  function highlightByPointer(point) {
+    lastPointer = point;
+    if (!point || mode !== "radial" || !slices.length) return;
+    const cx = window.innerWidth / 2;
+    const cy = window.innerHeight / 2;
+    const dx = point.x - cx;
+    const dy = point.y - cy;
+    let index = -1;
+    if (dx * dx + dy * dy >= 36 * 36) {
+      const fromTop = (((Math.atan2(dy, dx) * 180) / Math.PI + 90) % 360 + 360) % 360;
+      index = Math.round((fromTop * slices.length) / 360) % slices.length;
+    }
+    setHot(index);
+  }
+
+  function applyReply(reply) {
+    mode = reply && reply.mode === "radial" ? "radial" : "grid";
+    hold = Boolean(reply && reply.hold);
+    currentPage = reply && Number.isFinite(Number(reply.page)) ? Number(reply.page) : 0;
+    pages = reply && Array.isArray(reply.pages) ? reply.pages : [];
+    slices = reply && reply.ok && Array.isArray(reply.slices) ? reply.slices : [];
+    items = reply && reply.ok && Array.isArray(reply.items) ? reply.items : [];
+    document.body.classList.toggle("radial", mode === "radial");
+    if (mode === "radial") { focusAt = 0; renderRadial(); }
+    else { menu.hidden = false; renderGrid(); }
+  }
+
+  async function load(pushed) {
+    if (pushed && typeof pushed === "object" && "ok" in pushed) {
+      applyReply(pushed);
+      return;
+    }
+    applyReply(await window.aitherQuick.items());
+  }
+
+  async function choose(id) {
+    await window.aitherQuick.run(id);
+  }
+
+  function move(delta) {
+    const list = mode === "radial" ? slices : items;
+    if (!list.length) return;
+    focusAt = (focusAt + delta + list.length) % list.length;
+    if (mode === "radial") {
+      if (sliceNodes[focusAt]) sliceNodes[focusAt].focus();
+      setHot(focusAt);
+    } else {
+      const button = menu.querySelector(`button[data-index="${focusAt}"]`);
+      if (button) button.focus();
+    }
+  }
+
+  document.addEventListener("mousemove", (event) => highlightByPointer({ x: event.clientX, y: event.clientY }), { passive: true });
+
+  // Scroll wheel flips Tools / Fairy / More ring pages smoothly while holding Alt+Space.
+  document.addEventListener("wheel", (event) => {
+    if (mode !== "radial" || pages.length <= 1) return;
+    event.preventDefault();
+    const step = event.deltaY > 0 ? 1 : -1;
+    const next = (currentPage + step + pages.length) % pages.length;
+    void choose(`radial:page:${next}`);
+  }, { passive: false });
+
+  /* The HOLD half: main never sees a key RELEASE from a global shortcut, so the
+     focused page reports it. A release while the ring is up selects by pointer
+     direction (main measures the real cursor); a release before the ring is a
+     tap and main has already settled that. */
+  document.addEventListener("keyup", (event) => {
+    if (mode !== "radial" || !hold) return;
+    if (event.key === " " || event.key === "Spacebar" || event.key === "Alt" || event.key === "AltGraph") {
+      event.preventDefault();
+      hold = false;
+      void window.aitherQuick.release();
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (mode === "radial" && /^[1-9]$/.test(event.key)) {
+      const slice = slices[Number(event.key) - 1];
+      if (slice) { event.preventDefault(); void choose(slice.id); }
+      return;
+    }
+    if (mode === "radial" && event.key === "Tab" && pages.length > 1) {
+      event.preventDefault();
+      const next = (currentPage + (event.shiftKey ? -1 : 1) + pages.length) % pages.length;
+      void choose(`radial:page:${next}`);
+      return;
+    }
+    if (event.key === "Escape") { event.preventDefault(); void window.aitherQuick.hide(); return; }
+    if (event.key === "ArrowRight") { event.preventDefault(); move(1); return; }
+    if (event.key === "ArrowLeft") { event.preventDefault(); move(-1); return; }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const step = menu.classList.contains("wide") ? 4 : 3;
+      move(event.key === "ArrowDown" ? (mode === "radial" ? 1 : step) : (mode === "radial" ? -1 : -step));
+      return;
+    }
+    if (event.key === "Enter") {
+      const active = document.activeElement;
+      if (active && active.dataset && active.dataset.id) {
+        event.preventDefault();
+        void choose(active.dataset.id);
+      }
+      return;
+    }
+    if (event.key === " " && mode === "grid") {
+      const active = document.activeElement;
+      if (active && active.dataset && active.dataset.id) {
+        event.preventDefault();
+        void choose(active.dataset.id);
+      }
+    }
+  });
+
+  window.aitherQuick.onRefresh(load);
+  load();
+</script>
+</body>
+</html>

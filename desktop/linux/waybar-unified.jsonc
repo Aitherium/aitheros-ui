@@ -9,17 +9,16 @@
         "custom/files",
         "custom/terminal",
         "custom/awsh",
-        "custom/vision",
         "hyprland/workspaces",
+        "custom/ws-add",
         "custom/workspace",
         "custom/nav-left",
         "custom/win-0",
         "custom/win-1",
         "custom/win-2",
         "custom/win-3",
-        "custom/win-4",
-        "custom/win-5",
-        "custom/nav-right"
+        "custom/nav-right",
+        "custom/minimized"
     ],
     "modules-center": [
         "clock"
@@ -27,20 +26,16 @@
     "modules-right": [
         "custom/layout",
         "custom/recording",
-        "custom/posture",
-        "custom/agent",
-        "custom/voice",
-        "pulseaudio",
-        "bluetooth",
-        "network",
-        "battery",
-        "custom/theme",
-        "custom/user",
+        "custom/trio",
+        "custom/sysops",
+        "custom/device",
+        "custom/inbox",
+        "custom/mode",
         "tray"
     ],
     "custom/menu": {
-        "format": "",
-        "tooltip-format": "Aither Launcher (Super+Space) · Right-click: Radial",
+        "format": "◈ aitheros",
+        "tooltip-format": "Aitherium Launcher (Super+Space) · Right-click: Radial",
         "on-click": "$HOME/.local/bin/awnix-palette",
         "on-click-right": "$HOME/.local/bin/awnix-radial"
     },
@@ -60,12 +55,16 @@
         "tooltip-format": "Ask the agent (Super+A)",
         "on-click": "awnix-keys run awsh"
     },
-    "custom/vision": {
-        "format": "󰈈",
-        "tooltip-format": "Capture & Vision (Left: Capture | Right: Watch | Middle: Full)",
-        "on-click": "$HOME/.local/bin/awnix-screenshot region",
-        "on-click-right": "awnix-vision watch-toggle",
-        "on-click-middle": "awnix-vision full"
+    "custom/trio": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
+        "return-type": "json",
+        "interval": 2,
+        "signal": 10,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode trio",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
+        "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -RTMIN+10 waybar",
+        "on-scroll-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -RTMIN+10 waybar",
+        "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -RTMIN+10 waybar"
     },
     "hyprland/workspaces": {
         "format": "{id}",
@@ -73,87 +72,84 @@
         "on-scroll-up": "hyprctl dispatch workspace e-1",
         "on-scroll-down": "hyprctl dispatch workspace e+1"
     },
+    "custom/ws-add": {
+        "format": "+",
+        "tooltip-format": "New Desktop Workspace",
+        "on-click": "hyprctl dispatch workspace empty"
+    },
     "custom/workspace": {
         "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
         "interval": 5,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode user-hub"
+        "signal": 11,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",
+        "on-click-right": "$HOME/.local/bin/awnix-control-center"
     },
     "custom/nav-left": {
-        "exec": "$HOME/.local/bin/awnix-window-strip nav-left",
+        "exec": "$HOME/.local/bin/awnix-window-strip nav-left --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/win-0": {
         "exec": "$HOME/.local/bin/awnix-window-strip slot 0 --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 0",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 0",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 0",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "max-length": 11,
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip focus 0 --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 0 --unified",
+        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 0 --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/win-1": {
         "exec": "$HOME/.local/bin/awnix-window-strip slot 1 --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 1",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 1",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 1",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "max-length": 11,
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip focus 1 --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 1 --unified",
+        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 1 --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/win-2": {
         "exec": "$HOME/.local/bin/awnix-window-strip slot 2 --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 2",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 2",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 2",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "max-length": 11,
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip focus 2 --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 2 --unified",
+        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 2 --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/win-3": {
         "exec": "$HOME/.local/bin/awnix-window-strip slot 3 --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 3",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 3",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 3",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
-    },
-    "custom/win-4": {
-        "exec": "$HOME/.local/bin/awnix-window-strip slot 4 --unified",
-        "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 4",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 4",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 4",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
-    },
-    "custom/win-5": {
-        "exec": "$HOME/.local/bin/awnix-window-strip slot 5 --unified",
-        "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip focus 5",
-        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 5",
-        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 5",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "max-length": 11,
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip focus 3 --unified",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 3 --unified",
+        "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 3 --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/nav-right": {
-        "exec": "$HOME/.local/bin/awnix-window-strip nav-right",
+        "exec": "$HOME/.local/bin/awnix-window-strip nav-right --unified",
         "return-type": "json",
-        "interval": 1,
-        "on-click": "$HOME/.local/bin/awnix-window-strip scroll-right",
-        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left",
-        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right"
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip scroll-right --unified",
+        "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left --unified",
+        "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
+    },
+    "custom/minimized": {
+        "exec": "python3 -c 'import json,shutil,subprocess; cs=json.loads(subprocess.check_output([\"hyprctl\",\"clients\",\"-j\"],text=True,timeout=2)) if shutil.which(\"hyprctl\") else []; mins=[c for c in cs if isinstance(c,dict) and (c.get(\"workspace\") or {}).get(\"name\")==\"special:minimized\"]; print(json.dumps({\"text\":f\"\udb80\uddaf {len(mins)} min\" if mins else \"\",\"tooltip\":f\"{len(mins)} minimized window(s)\",\"class\":\"has-minimized\" if mins else \"empty\"}))' 2>/dev/null || printf '{\"text\":\"\",\"class\":\"empty\"}\\n'",
+        "return-type": "json",
+        "interval": 3,
+        "on-click": "hyprctl dispatch togglespecialworkspace minimized"
     },
     "clock": {
         "format": "{:%a %d %b  %H:%M}",
@@ -173,25 +169,20 @@
         "interval": 2,
         "on-click": "pkill -INT wf-recorder || true"
     },
-    "custom/posture": {
-        "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
+    "custom/sysops": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill",
         "return-type": "json",
-        "interval": 15,
+        "interval": 5,
         "signal": 9,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode posture"
-    },
-    "custom/agent": {
-        "exec": "awnix-agent-status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚩'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚩\",\"tooltip\":\"Local Agent Stack\",\"class\":\"online\"}'",
-        "return-type": "json",
-        "interval": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode agent"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode sysops",
+        "on-click-right": "$HOME/.local/bin/awnix-mission-control"
     },
     "custom/voice": {
-        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Mic MUTED — Left: Voice Dictate | Right: Unmute\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Mic LIVE — Left: Voice Dictate | Right: Mute\"}'",
+        "exec": "$HOME/.local/bin/awnix-shell-mode mic-pill",
         "return-type": "json",
         "interval": 3,
         "signal": 10,
-        "on-click": "$HOME/.local/bin/awnix-dictate toggle",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode mic",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
     },
     "pulseaudio": {
@@ -233,18 +224,53 @@
         "on-click": "$HOME/.local/bin/awnix-control-center --tab display",
         "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
     },
+    "custom/device": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode device-pill",
+        "return-type": "json",
+        "interval": 5,
+        "signal": 14,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode device",
+        "on-click-right": "$HOME/.local/bin/awnix-control-center",
+        "on-click-middle": "$HOME/.local/bin/awnix-shell-mode user-hub"
+    },
     "custom/theme": {
         "format": "",
         "tooltip-format": "Theme Studio — Left: Open Studio | Right: Next theme",
         "on-click": "$HOME/.local/bin/awnix-theme-studio",
         "on-click-right": "$HOME/.local/bin/awnix-theme next"
     },
+    "custom/hw": {
+        "exec": "python3 -c \"import json,glob,os; mem={}; [mem.__setitem__(l.split(':')[0], int(l.split()[1])) for l in open('/proc/meminfo') if ':' in l]; used=(mem.get('MemTotal',0)-mem.get('MemAvailable',0))/1048576.0; tot=max(1.0, mem.get('MemTotal',1)/1048576.0); pct=int(round(used/tot*100)); ts=[int(open(p).read().strip())//1000 for p in glob.glob('/sys/class/thermal/thermal_zone*/temp') if open(p).read().strip().isdigit()]; t=max(ts) if ts else 0; txt=f'✦ {used:.0f}G {t}°' if t else f'✦ {used:.0f}G'; cls='crit' if pct>=90 or t>=88 else ('warn' if pct>=75 or t>=75 else 'ok'); print(json.dumps({'text':txt,'class':cls,'tooltip':f'RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal {t}°C — Click: Mission Control'}))\" 2>/dev/null || echo '{\"text\":\"✦ HW\",\"class\":\"ok\"}'",
+        "return-type": "json",
+        "interval": 5,
+        "on-click": "$HOME/.local/bin/awnix-mission-control"
+    },
+    "custom/pulse": {
+        "exec": "python3 -c \"import json,urllib.request; r=json.loads(urllib.request.urlopen('http://127.0.0.1:9446/api/health',timeout=1.5).read()); ok=bool(r.get('ok',True)); print(json.dumps({'text':'♡ Live' if ok else '♡ Warn','class':'ok' if ok else 'warn','tooltip':'Mission Control &amp; Fleet Pulse — Click to open'}))\" 2>/dev/null || echo '{\"text\":\"♡ Pulse\",\"class\":\"ok\",\"tooltip\":\"Mission Control &amp; Fleet Pulse\"}'",
+        "return-type": "json",
+        "interval": 12,
+        "on-click": "$HOME/.local/bin/awnix-mission-control"
+    },
+    "custom/inbox": {
+        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-inbox 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox — Left: Inbox | Right: Mute Aither Alerts (Super+Shift+D)\"}'",
+        "return-type": "json",
+        "interval": 5,
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions",
+        "on-click-right": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
+    },
     "custom/user": {
-        "format": "",
-        "tooltip-format": "User Hub (Profile · Settings · Telemetry · Command)",
-        "on-click": "$HOME/.local/bin/awnix-shell-mode user-hub"
+        "format": "⚙",
+        "tooltip-format": "Settings & User Hub — Left: Control Center | Right: User Hub",
+        "on-click": "$HOME/.local/bin/awnix-control-center",
+        "on-click-right": "$HOME/.local/bin/awnix-shell-mode user-hub"
+    },
+    "custom/mode": {
+        "format": "TOUCHPAD",
+        "tooltip-format": "Touchpad Gestures Active (3F: Workspaces/Dock · 4F: Mission Control/Layout) — Click: Gesture Settings",
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab input"
     },
     "tray": {
-        "spacing": 8
+        "spacing": 6
     }
 }

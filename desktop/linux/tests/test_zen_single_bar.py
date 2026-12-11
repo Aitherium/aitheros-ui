@@ -74,6 +74,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
+        assert saved_zen["modules"]["bottom_dock"] is True
         assert saved_zen["modules"]["canvas"] is False
 
         # Toggling back to Command restores rail/hotbar/canvas & preserves theme!
@@ -121,8 +122,14 @@ def test_waybar_configs_parity_and_click_handlers():
 
     assert dual["height"] == 30
     assert uni["height"] == 32
-    for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/win-4", "custom/win-5", "custom/nav-right"):
+    for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/nav-right"):
         assert slot in uni["modules-left"]
+    for overflow_slot in ("custom/win-4", "custom/win-5"):
+        assert overflow_slot not in uni["modules-left"]
+    assert "--unified" in uni["custom/nav-left"]["exec"]
+    assert "--unified" in uni["custom/nav-right"]["exec"]
+    for idx in range(4):
+        assert uni[f"custom/win-{idx}"]["max-length"] <= 12
 
     for cfg in (dual, uni):
         assert "awnix-control-center --tab wifi" in cfg["network"]["on-click"]
@@ -133,6 +140,13 @@ def test_waybar_configs_parity_and_click_handlers():
         assert "awnix-theme-studio" in cfg["custom/theme"]["on-click"]
         assert "awnix-theme next" in cfg["custom/theme"]["on-click-right"]
         assert "('minimal','zen')" in cfg["custom/layout"]["exec"]
+        assert "aither-desktop toggle-layout" in cfg["custom/layout"]["on-click"]
+        assert "awnix-shell-mode workspace-pill" in cfg["custom/workspace"]["exec"]
+        assert "awnix-shell-mode workspace-menu" in cfg["custom/workspace"]["on-click"]
+        assert "awnix-control-center" in cfg["custom/workspace"]["on-click-right"]
+
+    assert "\uf30a" not in WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8")
+    assert "◈" in uni["custom/menu"]["format"]
 
     css_uni = WAYBAR_UNIFIED_CSS.read_text(encoding="utf-8")
     assert "#F472B6" in css_uni
@@ -158,12 +172,22 @@ def test_awnix_bars_sync_and_window_strip_unified():
         assert json.loads((home / ".config" / "waybar" / "config.jsonc").read_text(encoding="utf-8"))["height"] == 32
 
     payload = ws.format_slot_payload(
-        {"address": "0x1", "ws_id": 1, "ws_name": "1", "x": 0, "y": 0, "class": "foot", "title": "Very Long Terminal Title Here"},
+        {"address": "0x1", "ws_id": 1, "ws_name": "1", "x": 0, "y": 0, "class": "foot", "title": "A & B <Very Long> Terminal Title"},
         n_vis=4, compact=False, unified=True, active_addr="0x1", active_ws=1,
     )
     assert "active" in payload["class"]
     assert "unified" in payload["class"]
-    assert len(payload["text"]) <= 16
+    assert "&amp;" in payload["text"]
+    assert "&amp;" in payload["tooltip"]
+    assert "&lt;" in payload["tooltip"]
+    assert ws.VISIBLE_SLOTS_UNIFIED == 4
+
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "Mic & Aither Voice LIVE" not in sm_src
+    assert "Mic & Voice Menu" not in sm_src
+    assert "Webcam & Screen disabled" not in sm_src
+    assert "Mic &amp; Aither Voice LIVE" in sm_src
+    assert "Mic &amp; Voice Menu" in sm_src
 
 
 def test_m1_all_files_portability_brand_and_lf_endings():
@@ -191,7 +215,7 @@ def test_m1_all_files_portability_brand_and_lf_endings():
         assert "Aether" not in txt, f"Misspelled Aether found in {p}"
 
 
-def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
+def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_taskbar():
     from unittest import mock
 
     ad = _load("aither_desktop_zen_stop_test", AITHER_DESKTOP_BIN)
@@ -226,5 +250,151 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_clears_addreserved():
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        # Zen Mode keeps the real 56px AitherOS/GargBot bottom Taskbar alive with 56px reserved (no overlap).
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
+        assert not any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "embed_taskbar" in c[3]
+            for c in calls
+        ), f"Zen Mode must keep embed_taskbar bottom AitherOS Taskbar alive, got {calls}"
+
+
+def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
+    dual = json.loads(WAYBAR_JSONC.read_text(encoding="utf-8"))
+    unified = json.loads(WAYBAR_UNIFIED_JSONC.read_text(encoding="utf-8"))
+    dual_right = dual["modules-right"]
+    unified_right = unified["modules-right"]
+    assert unified_right == dual_right, (
+        f"waybar-unified.jsonc modules-right drifted from waybar.jsonc:\n"
+        f"  unified: {unified_right}\n  dual:    {dual_right}"
+    )
+    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
+        assert mod in unified, f"Missing module definition {mod} in waybar-unified.jsonc"
+    for name, cfg in (("waybar.jsonc", dual), ("waybar-unified.jsonc", unified)):
+        inbox = cfg["custom/inbox"]
+        assert "--waybar-inbox" in inbox["exec"], f"{name} custom/inbox must use awnix-fairy-voice --waybar-inbox"
+        assert "--toggle-mute" in inbox["on-click-right"], f"{name} custom/inbox right-click must toggle Fairy DND"
+        assert inbox.get("signal") == 12
+        voice = cfg["custom/voice"]
+        assert "mic-pill" in voice["exec"], f"{name} custom/voice must use awnix-shell-mode mic-pill"
+        assert "on-click-middle" not in voice, f"{name} custom/voice must NOT require middle-click (touchpad unusable)"
+    for css_name in ("waybar.css", "waybar-unified.css", "aither-desktop", "awnix-theme-studio"):
+        raw = (LINUX_DIR / css_name).read_text(encoding="utf-8")
+        assert "#custom-inbox.dnd" in raw and "#custom-inbox.call-dnd" in raw, f"{css_name} missing DND bell styles"
+        assert "#custom-fairy.dnd" in raw and "#custom-fairy.call-dnd" in raw, f"{css_name} missing DND fairy styles"
+
+
+def test_dual_topbar_zen_mode_switches_to_unified_inline_taskbar_and_restores_dual_in_command():
+    """GargBot/dual-bar laptops must never lose their taskbar in Zen Mode."""
+    from unittest import mock
+
+    ad = _load("aither_desktop_dual_zen_test", AITHER_DESKTOP_BIN)
+    bs = _load("awnix_bars_sync_dual_zen_test", BARS_SYNC_BIN)
+    assert bs.effective_bar_mode(is_zen=True, top_bar_mode="dual") == "single"
+    assert bs.effective_bar_mode(is_zen=False, top_bar_mode="dual") == "dual"
+    assert bs.effective_bar_mode(is_zen=False, top_bar_mode="single") == "single"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-garg-dual-zen-") as td:
+        home = Path(td)
+        cfg_path = home / ".config" / "awnix" / "desktop.json"
+        wb_dir = home / ".config" / "waybar"
+        th_dir = home / ".config" / "awnix" / "theme"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps({
+            "schema": 1,
+            "layout_mode": "command",
+            "top_bar_mode": "dual",
+            "theme": "gargbot",
+            "brand": "GargBot",
+            "tenant": "tnt_garg",
+        }), encoding="utf-8")
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res_zen = ad.apply_layout_command(
+                "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
+
+        assert res_zen["zen"] is True
+        assert res_zen["top_bar_mode"] == "dual"
+        assert res_zen["effective_top_bar_mode"] == "single"
+        wb_zen = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert wb_zen["height"] == 32
+        assert "custom/win-0" in wb_zen["modules-left"]
+        assert "custom/ws-add" in wb_zen["modules-left"]
+        assert "custom/minimized" in wb_zen["modules-left"]
+        assert wb_zen["custom/menu"]["format"] == "◈ GargBot"
+        assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in calls
+
+        # Returning to Command Mode restores dual waybar.jsonc + Row 2 taskbar
+        calls.clear()
+        with mock.patch.object(ad.shutil, "which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             mock.patch.object(ad.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(ad.subprocess, "check_output", return_value=""), \
+             mock.patch.object(ad.subprocess, "Popen", return_value=mock.Mock()), \
+             mock.patch.object(ad, "focused_monitor_name", return_value="eDP-1"), \
+             mock.patch.object(ad, "_api", return_value={"ok": True}):
+            res_cmd = ad.apply_layout_command(
+                "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=True,
+            )
+
+        assert res_cmd["zen"] is False
+        assert res_cmd["top_bar_mode"] == "dual"
+        assert res_cmd["effective_top_bar_mode"] == "dual"
+        wb_cmd = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
+        assert wb_cmd["height"] == 30
+        assert "custom/win-0" not in wb_cmd["modules-left"]
+        assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in calls
+        assert ["systemctl", "--user", "start", "awnix-taskbar-top.service"] in calls
+
+
+def test_workspace_pill_tooltip_escapes_pango_ampersand():
+    """Waybar parses custom tooltip as Pango markup; raw '&' breaks tooltip & spams logs."""
+    import xml.etree.ElementTree as ET
+
+    sm = _load("awnix_shell_mode_pango_test", LINUX_DIR / "awnix-shell-mode")
+    with tempfile.TemporaryDirectory(prefix="awnix-pango-") as td:
+        home = Path(td)
+        (home / ".config" / "awnix").mkdir(parents=True)
+        payload = sm.workspace_pill_payload(cfg_path=home / ".config" / "awnix" / "desktop.json", home=home)
+        tip = payload["tooltip"]
+        assert "&amp;" in tip
+        ET.fromstring(f"<markup>{tip}</markup>")
+
+
+def test_tenant_taskbar_url_and_hypr_rules():
+    """GargBot resolves garg.aitherium.com/embed/taskbar/?host=awnix and Hyprland rules match both tenants."""
+    import re
+
+    sm = _load("awnix_shell_mode_tb_url_test", LINUX_DIR / "awnix-shell-mode")
+    with tempfile.TemporaryDirectory(prefix="awnix-tb-url-") as td:
+        home = Path(td)
+        cfg = home / ".config" / "awnix" / "desktop.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://app.aitherium.com/embed/taskbar?host=awnix"
+
+        cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
+
+    assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True
+    assert sm._is_taskbar_class("chrome-garg.aitherium.com__embed_taskbar_-Default") is True
+
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
+    assert m is not None
+    pat = re.compile(f"^{m.group(1)}$")
+    assert pat.match("chrome-app.aitherium.com__embed_taskbar-Default")
+    assert pat.match("chrome-garg.aitherium.com__embed_taskbar_-Default")
+
+
 

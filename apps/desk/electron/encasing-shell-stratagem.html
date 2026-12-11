@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>AitherOS Stratagem Caller</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: #E8F0F8; user-select: none;
+    font: 12px/1.3 var(--font-sans, "Inter", "Segoe UI Variable Text", system-ui, sans-serif);
+  }
+  .hud {
+    width: 100%; height: 100%; display: flex; flex-direction: column; gap: 10px;
+    padding: 14px 16px 12px; border-radius: 14px;
+    background: linear-gradient(180deg, rgba(11, 14, 22, 0.97) 0%, rgba(7, 8, 11, 0.98) 100%);
+    border: 1px solid rgba(0, 229, 255, 0.34);
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: border-color 110ms ease, transform 90ms ease;
+  }
+  .hud.err {
+    border-color: #EF4444;
+    animation: shake 180ms ease;
+  }
+  .hud.deployed {
+    border-color: #22C55E;
+    box-shadow: 0 0 28px rgba(34, 197, 94, 0.35), 0 18px 46px rgba(0, 0, 0, 0.78);
+  }
+  @keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-6px); }
+    75% { transform: translateX(6px); }
+  }
+  .hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .title {
+    display: flex; align-items: center; gap: 7px;
+    font: 800 12px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace);
+    letter-spacing: 0.9px; color: #00E5FF; text-transform: uppercase;
+  }
+  .latch {
+    font: 700 9.5px/1 var(--font-mono, monospace);
+    padding: 3px 7px; border-radius: 999px;
+    background: rgba(250, 204, 21, 0.14); border: 1px solid rgba(250, 204, 21, 0.55);
+    color: #FACC15; display: none;
+  }
+  .latch.on { display: inline-flex; }
+  .banks { display: flex; gap: 5px; }
+  .bank-tab {
+    all: unset; cursor: pointer; padding: 4px 9px; border-radius: 7px;
+    font: 700 10px/1 var(--font-mono, monospace); letter-spacing: 0.5px;
+    background: #0C0E13; border: 1px solid rgba(255, 255, 255, 0.10); color: #8A9BB3;
+  }
+  .bank-tab.on {
+    color: #07080B; background: var(--bank-col, #00E5FF); border-color: transparent;
+  }
+  .buf-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border-radius: 9px;
+    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.10);
+    min-height: 36px;
+  }
+  .buf-arrows {
+    display: flex; align-items: center; gap: 6px;
+    font: 800 16px/1 var(--font-mono, monospace); color: #00E5FF;
+  }
+  .buf-empty { color: #526075; font: 600 11px/1 var(--font-mono, monospace); }
+  .status-pill {
+    font: 700 10.5px/1 var(--font-mono, monospace); color: #94A3B8;
+  }
+  .status-pill.ok { color: #22C55E; }
+  .status-pill.err { color: #F87171; }
+  .list {
+    flex: 1; min-height: 0; overflow-y: auto; display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; align-content: start;
+  }
+  .list::-webkit-scrollbar { width: 4px; }
+  .list::-webkit-scrollbar-thumb { background: #1E2738; border-radius: 4px; }
+  .item {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 8px;
+    background: #0C0E13; border: 1px solid rgba(255, 255, 255, 0.08);
+    transition: border-color 80ms ease, background 80ms ease, opacity 80ms ease;
+  }
+  .item:hover { background: #121723; border-color: rgba(0, 229, 255, 0.45); }
+  .item.dim { opacity: 0.28; }
+  .item.match { border-color: rgba(0, 229, 255, 0.72); background: #0E1722; }
+  .item.fired { border-color: #22C55E; background: rgba(34, 197, 94, 0.14); }
+  .item-l { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .item-ic { font-size: 14px; flex: none; }
+  .item-lb { font-weight: 700; font-size: 11.5px; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-hk { font: 600 9px/1 var(--font-mono, monospace); color: #64748B; }
+  .seq { display: flex; gap: 3px; flex: none; }
+  .ar {
+    width: 18px; height: 18px; border-radius: 4px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font: 800 11px/1 var(--font-mono, monospace);
+    background: #141926; border: 1px solid rgba(255, 255, 255, 0.10); color: #94A3B8;
+  }
+  .ar.hit {
+    background: rgba(0, 229, 255, 0.20); border-color: #00E5FF; color: #00E5FF;
+  }
+  .ar.hit.gold {
+    background: rgba(250, 204, 21, 0.20); border-color: #FACC15; color: #FACC15;
+  }
+  .foot {
+    display: flex; align-items: center; justify-content: space-between;
+    font: 600 9.5px/1 var(--font-mono, monospace); color: #64748B;
+    padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+</style>
+</head>
+<body>
+<div class="hud" id="hud">
+  <div class="hdr">
+    <div class="title">⚡ STRATAGEM CALLER <span class="latch" id="latchBadge">CAPS LATCH · MULTI-CALL</span></div>
+    <div class="banks" id="banks"></div>
+  </div>
+  <div class="buf-row">
+    <div class="buf-arrows" id="buf"><span class="buf-empty">↑ ↓ ← → or W A S D to call…</span></div>
+    <div class="status-pill" id="status">READY</div>
+  </div>
+  <div class="list" id="list"></div>
+  <div class="foot">
+    <span>Arrows/WASD · Shift/Caps=Spirits · Ctrl=Tactical · Alt=Capture</span>
+    <span>Tab Bank · Backspace Reset · Esc Close</span>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const SYM = { U: "↑", D: "↓", L: "←", R: "→" };
+  let manifest = { banks: [], stratagems: [] };
+  let activeBank = "command";
+  let buffer = [];
+  let capsLatched = false;
+  let firedId = "";
+
+  const hud = document.getElementById("hud");
+  const banksEl = document.getElementById("banks");
+  const bufEl = document.getElementById("buf");
+  const statusEl = document.getElementById("status");
+  const listEl = document.getElementById("list");
+  const latchEl = document.getElementById("latchBadge");
+
+  function setStatus(text, cls = "") {
+    statusEl.textContent = text;
+    statusEl.className = "status-pill" + (cls ? " " + cls : "");
+  }
+
+  function bankItems() {
+    return (manifest.stratagems || []).filter((s) => s.bank === activeBank);
+  }
+
+  function render() {
+    latchEl.classList.toggle("on", capsLatched);
+    banksEl.innerHTML = "";
+    for (const b of manifest.banks || []) {
+      const btn = document.createElement("button");
+      btn.className = "bank-tab" + (b.id === activeBank ? " on" : "");
+      btn.style.setProperty("--bank-col", b.color || "#00E5FF");
+      btn.textContent = b.label;
+      btn.title = b.badge || b.label;
+      btn.addEventListener("click", () => {
+        activeBank = b.id;
+        buffer = [];
+        setStatus(b.label);
+        render();
+      });
+      banksEl.appendChild(btn);
+    }
+
+    if (!buffer.length) {
+      bufEl.innerHTML = '<span class="buf-empty">↑ ↓ ← → or W A S D to call…</span>';
+    } else {
+      bufEl.innerHTML = buffer.map((d) => `<span>${SYM[d] || d}</span>`).join("");
+    }
+
+    const items = bankItems();
+    const isGold = activeBank === "spirits";
+    listEl.innerHTML = "";
+    for (const st of items) {
+      const seq = Array.isArray(st.seq) ? st.seq : [];
+      const prefixOk = buffer.every((d, i) => seq[i] === d);
+      const b = document.createElement("button");
+      b.className = "item"
+        + (firedId === st.id ? " fired" : (buffer.length ? (prefixOk ? " match" : " dim") : ""));
+      b.title = `${st.label}${st.hotkey ? " · " + st.hotkey : ""}${st.desc ? "\n" + st.desc : ""}`;
+      const arrowsHtml = seq.map((d, i) => {
+        const hit = prefixOk && i < buffer.length;
+        return `<span class="ar${hit ? " hit" + (isGold ? " gold" : "") : ""}">${SYM[d] || d}</span>`;
+      }).join("");
+      b.innerHTML =
+        `<div class="item-l"><span class="item-ic" style="color:${st.color || "#00E5FF"}">${st.icon || "✦"}</span>` +
+        `<div style="min-width:0"><div class="item-lb">${st.label}</div>` +
+        `<div class="item-hk">${st.hotkey || ""}${st.gesture ? " · " + st.gesture : ""}</div></div></div>` +
+        `<div class="seq">${arrowsHtml}</div>`;
+      b.addEventListener("click", () => void triggerDeploy(st));
+      listEl.appendChild(b);
+    }
+  }
+
+  async function triggerDeploy(st) {
+    firedId = st.id;
+    hud.classList.remove("err");
+    hud.classList.add("deployed");
+    setStatus(`STRATAGEM DEPLOYED · ${st.label.toUpperCase()}`, "ok");
+    render();
+    try { await api.deployStratagem?.(st.id); } catch {}
+    buffer = [];
+    setTimeout(() => {
+      hud.classList.remove("deployed");
+      firedId = "";
+      if (!capsLatched) {
+        api.run?.("stratagem.close");
+      } else {
+        setStatus("CAPS LATCH · NEXT CALL");
+        render();
+      }
+    }, 240);
+  }
+
+  function flashError() {
+    hud.classList.remove("err");
+    void hud.offsetWidth;
+    hud.classList.add("err");
+    setStatus("INVALID SEQUENCE · RESET", "err");
+    buffer = [];
+    render();
+    setTimeout(() => hud.classList.remove("err"), 220);
+  }
+
+  function keyToDir(e) {
+    switch (e.key) {
+      case "ArrowUp": case "w": case "W": return "U";
+      case "ArrowDown": case "s": case "S": return "D";
+      case "ArrowLeft": case "a": case "A": return "L";
+      case "ArrowRight": case "d": case "D": return "R";
+      default: return "";
+    }
+  }
+
+  window.addEventListener("keydown", (e) => {
+    const caps = Boolean(e.getModifierState && e.getModifierState("CapsLock"));
+    if (caps !== capsLatched) {
+      capsLatched = caps;
+      if (capsLatched) activeBank = "spirits";
+      render();
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      buffer = [];
+      api.run?.("stratagem.close");
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const ids = (manifest.banks || []).map((b) => b.id);
+      if (ids.length) {
+        activeBank = ids[(ids.indexOf(activeBank) + 1) % ids.length];
+        buffer = [];
+        setStatus(activeBank.toUpperCase());
+        render();
+      }
+      return;
+    }
+    if (e.key === "Backspace") {
+      e.preventDefault();
+      buffer = [];
+      setStatus("READY");
+      render();
+      return;
+    }
+    const dir = keyToDir(e);
+    if (!dir) return;
+    e.preventDefault();
+
+    let targetBank = activeBank;
+    if (e.ctrlKey) targetBank = "tactical";
+    else if (e.altKey) targetBank = "capture";
+    else if (e.shiftKey || capsLatched) targetBank = "spirits";
+    else if (buffer.length === 0) targetBank = "command";
+    if (targetBank !== activeBank) {
+      activeBank = targetBank;
+      buffer = [];
+    }
+
+    buffer.push(dir);
+    const items = bankItems();
+    const matches = items.filter((st) => buffer.every((d, i) => st.seq[i] === d));
+    if (!matches.length) {
+      flashError();
+      return;
+    }
+    const exact = matches.find((st) => st.seq.length === buffer.length);
+    if (exact) {
+      void triggerDeploy(exact);
+      return;
+    }
+    setStatus(`${matches.length} MATCH${matches.length > 1 ? "ES" : ""}`);
+    render();
+  });
+
+  api.onStratagemState?.((st) => {
+    buffer = [];
+    firedId = "";
+    activeBank = (st && st.bank) || "command";
+    setStatus("READY");
+    render();
+  });
+
+  api.getStratagems?.().then((m) => {
+    if (m && Array.isArray(m.stratagems)) manifest = m;
+    render();
+  }).catch(() => render());
+})();
+</script>
+</body>
+</html>

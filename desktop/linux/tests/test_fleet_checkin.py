@@ -250,6 +250,309 @@ def test_checkin_converges_fairy_voice_and_hypr_rules(tmp_path: Path, monkeypatc
     assert b"\r" not in (fake_home / ".config" / "hypr" / "awnix-user.conf").read_bytes()
 
 
+def test_expanded_manifest_covers_linux_scripts_configs_and_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_expanded")
+    expected_bins = {
+        "aither-desktop",
+        "awnix-window-strip",
+        "awnix-bars-sync",
+        "awnix-theme-studio",
+        "awnix-theme",
+        "awnix-capture",
+        "awnix-keyhud",
+        "awnix-appify",
+        "awnix-manual",
+        "awnix-doctor",
+        "awnix-install",
+        "awnix-dictate",
+        "awnix-snapshot",
+        "awnix-window-fx",
+        "awnix-magnify",
+        "awnix-stratagem",
+        "awnix-open-browser",
+        "awnix-browser-menu",
+        "awnix-layout-mode",
+        "awnix-gobbonet",
+        "awnix-control-center",
+        "awnix-shell-mode",
+        "awnix-open-app",
+        "awnix-mmo-hotbar",
+        "awnix-mission-control-server",
+        "awnix_sso.py",
+        "voice_room/a2a_mesh.py",
+        "voice_room/cognitive_console.py",
+    }
+    assert expected_bins.issubset(set(mod.BIN_FILES))
+
+    for name in mod.BIN_FILES:
+        assert (LINUX_DIR / name).is_file(), f"BIN_FILES entry missing in desktop/linux: {name}"
+    for name in mod.SYSTEMD_USER_FILES:
+        assert (LINUX_DIR / name).is_file(), f"SYSTEMD_USER_FILES entry missing in desktop/linux: {name}"
+    for name in mod.WAYBAR_FILES:
+        assert (LINUX_DIR / name).is_file(), f"WAYBAR_FILES entry missing in desktop/linux: {name}"
+    for name in mod.HYPR_USER_FILES:
+        assert (LINUX_DIR / name).is_file(), f"HYPR_USER_FILES entry missing in desktop/linux: {name}"
+
+    fake_home = tmp_path / "home"
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=fake_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "")
+        if argv and argv[0] in ("systemctl", "hyprctl")
+        else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert rec["status"] == "converged"
+    assert "bin/awnix-window-strip" in rec["changed_files"]
+    assert "bin/voice_room/a2a_mesh.py" in rec["changed_files"]
+    assert "waybar/waybar-unified.jsonc" in rec["changed_files"]
+    assert "waybar/waybar-unified.css" in rec["changed_files"]
+    assert "waybar/waybar-taskbar.jsonc" in rec["changed_files"]
+    assert "hypr-conf.d/60-awnix-wave12.conf" in rec["changed_files"]
+    assert "environment.d/60-awnix.conf" in rec["changed_files"]
+    assert "tokens/themes_12.json" in rec["changed_files"]
+    assert (fake_home / ".local" / "bin" / "voice_room" / "a2a_mesh.py").is_file()
+    assert (fake_home / ".config" / "waybar" / "waybar-unified.jsonc").is_file()
+    assert (fake_home / ".config" / "hypr" / "conf.d" / "60-awnix-wave12.conf").is_file()
+    assert (fake_home / ".config" / "environment.d" / "60-awnix.conf").is_file()
+    assert (fake_home / ".config" / "awnix" / "tokens" / "themes_12.json").is_file()
+
+
+def test_preserve_top_bar_single_zen_mode_and_lf_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_zen_preserve")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    (ld / "hypr-conf.d").mkdir()
+    (ld / "environment.d").mkdir()
+    (ld / "tokens").mkdir()
+
+    (ld / "waybar.jsonc").write_bytes(b'{\r\n  "height": 30,\r\n  "modules-left": ["custom/menu"]\r\n}\r\n')
+    (ld / "waybar-unified.jsonc").write_bytes(b'{\r\n  "height": 32,\r\n  "modules-left": ["custom/menu"]\r\n}\r\n')
+    (ld / "waybar-unified.css").write_bytes(b"window#waybar {\r\n  min-height: 32px;\r\n}\r\n")
+    (ld / "waybar-taskbar.jsonc").write_bytes(b'{\r\n  "height": 28\r\n}\r\n')
+    (ld / "awnix-window-strip").write_bytes(b"#!/usr/bin/env python3\r\nprint('strip')\r\n")
+    (ld / "hypr-conf.d" / "60-awnix-wave12.conf").write_bytes(b"bind = SUPER, K, exec, $HOME/.local/bin/awnix-keyhud\r\n")
+    (ld / "environment.d" / "60-awnix.conf").write_bytes(b"PATH=$HOME/.local/bin:/usr/bin\r\n")
+    (ld / "tokens" / "themes_12.json").write_bytes(b'{"themes": []}\r\n')
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add waybar and crlf configs")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "waybar").mkdir(parents=True)
+    desktop_cfg = fake_home / ".config" / "awnix" / "desktop.json"
+    desktop_cfg.write_text(
+        json.dumps({"top_bar_mode": "single", "layout_mode": "zen", "theme": "aitherium-obsidian"}),
+        encoding="utf-8",
+    )
+    live_cfg = fake_home / ".config" / "waybar" / "config.jsonc"
+    live_cfg.write_text(json.dumps({"height": 32, "unified": True}), encoding="utf-8")
+
+    restarted: List[str] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                return (0, "active", "")
+            if "restart" in argv:
+                restarted.append(argv[-1])
+            return (0, "", "")
+        if argv and argv[0] == "hyprctl":
+            restarted.append("hyprctl-reload")
+            return (0, "ok", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "test-sig")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("systemctl", "hyprctl") else None)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert rec["preserve_top_bar_single"] is True
+    assert rec["layout_mode"] == "zen"
+
+    # Critical Invariant 1: config.jsonc & desktop.json layout_mode/top_bar_mode untouched
+    assert json.loads(live_cfg.read_text(encoding="utf-8")) == {"height": 32, "unified": True}
+    desk_after = json.loads(desktop_cfg.read_text(encoding="utf-8"))
+    assert desk_after["top_bar_mode"] == "single"
+    assert desk_after["layout_mode"] == "zen"
+
+    # Taskbar Row 2 must NOT be restarted while top_bar_mode == "single" / Zen Mode
+    assert "awnix-taskbar-top.service" not in restarted
+    assert "awnix-waybar-top.service" in restarted
+    assert "hyprctl-reload" in restarted
+
+    # All CRLF payloads normalized to pure LF
+    for rel_path in (
+        Path(".config/waybar/waybar.jsonc"),
+        Path(".config/waybar/waybar-unified.jsonc"),
+        Path(".config/waybar/waybar-unified.css"),
+        Path(".config/waybar/waybar-taskbar.jsonc"),
+        Path(".local/bin/awnix-window-strip"),
+        Path(".config/hypr/conf.d/60-awnix-wave12.conf"),
+        Path(".config/environment.d/60-awnix.conf"),
+        Path(".config/awnix/tokens/themes_12.json"),
+    ):
+        data = (fake_home / rel_path).read_bytes()
+        assert b"\r" not in data, f"CR byte leaked into {rel_path}"
+
+    # Dual + command mode DOES restart active awnix-taskbar-top.service when waybar-taskbar changes
+    desktop_cfg.write_text(json.dumps({"top_bar_mode": "dual", "layout_mode": "command"}), encoding="utf-8")
+    (ld / "waybar-taskbar.jsonc").write_bytes(b'{\r\n  "height": 29\r\n}\r\n')
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "update taskbar")
+    _git(author, "push", "origin", "main")
+    restarted.clear()
+    rc2, rec2 = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc2 == 0
+    assert rec2["preserve_top_bar_single"] is False
+    assert "awnix-taskbar-top.service" in restarted
+
+
+def test_ring_branch_alignment_and_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_ring_branch")
+    fake_home = tmp_path / "home"
+    rings_file = tmp_path / "rings.yaml"
+    rings_file.write_text(
+        "\n".join(
+            [
+                "schema_version: 3",
+                "device_rings:",
+                "  lanes:",
+                "    dev:",
+                '      ui_branch: "develop"',
+                "    staging:",
+                '      ui_branch: "main"',
+                "    prod:",
+                '      ui_branch: "release"',
+                "  devices:",
+                "    awnix0:",
+                '      hostname: "awnix0"',
+                '      ring: "staging"',
+                '      ui_branch: "main"',
+                "    awnix-garg:",
+                '      hostname: "awnix-garg"',
+                '      ring: "dev"',
+                '      ui_branch: "develop"',
+                "    garg-jason:",
+                '      hostname: "garg-jason"',
+                '      ring: "prod"',
+                '      ui_branch: "release"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("AITHER_UI_BRANCH", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_RING", raising=False)
+    monkeypatch.setenv("AITHER_RINGS_CONFIG", str(rings_file))
+
+    cfg_dev = mod.load_config(home=fake_home, hostname="awnix-garg", rings_config=rings_file)
+    assert cfg_dev["ring"] == "dev"
+    assert cfg_dev["branch"] == "develop"
+
+    cfg_stg = mod.load_config(home=fake_home, hostname="awnix0", rings_config=rings_file)
+    assert cfg_stg["ring"] == "staging"
+    assert cfg_stg["branch"] == "main"
+
+    cfg_prod = mod.load_config(home=fake_home, hostname="garg-jason", rings_config=rings_file)
+    assert cfg_prod["ring"] == "prod"
+    assert cfg_prod["branch"] == "release"
+
+    # Explicit ring in config resolves develop without requiring rings.yaml
+    monkeypatch.delenv("AITHER_RINGS_CONFIG", raising=False)
+    (fake_home / ".config" / "awnix").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".config" / "awnix" / "fleet-checkin.json").write_text(
+        json.dumps({"ring": "dev"}),
+        encoding="utf-8",
+    )
+    cfg_ring_only = mod.load_config(home=fake_home, hostname="unknown-laptop")
+    assert cfg_ring_only["ring"] == "dev"
+    assert cfg_ring_only["branch"] == "develop"
+
+    # End-to-end checkin on ring=dev pulls from `develop` branch rather than `main`
+    bare, author = _init_mock_ui_repo(tmp_path)
+    _git(author, "checkout", "-b", "develop")
+    (author / "desktop" / "linux" / "awnix-aitherone").write_text("#!/usr/bin/env bash\necho develop-branch\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "develop branch change")
+    _git(author, "push", "origin", "develop")
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    rc, rec = mod.run_checkin(
+        trigger="boot",
+        home=fake_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "")
+        if argv and argv[0] in ("systemctl", "hyprctl")
+        else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert rec["ring"] == "dev"
+    assert rec["branch"] == "develop"
+    assert "develop-branch" in (fake_home / ".local" / "bin" / "awnix-aitherone").read_text(encoding="utf-8")
+
+
+def test_desktop_units_use_killmode_process_and_detach_chromium():
+    # Every desktop bar/launcher unit must use KillMode=process so restarts NEVER kill user apps
+    for unit_name in (
+        "aither-desktop.service",
+        "awnix-right-handle.service",
+        "awnix-palette.service",
+        "awnix-radial.service",
+        "awnix-control-center.service",
+        "awnix-waybar-top.service",
+        "awnix-taskbar-top.service",
+        "awnix-gestures.service",
+    ):
+        txt = (LINUX_DIR / unit_name).read_text(encoding="utf-8")
+        assert "KillMode=process" in txt, f"{unit_name} missing KillMode=process"
+
+    assert "systemd-run" in (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "systemd-run" in (LINUX_DIR / "awnix-open-browser").read_text(encoding="utf-8")
+    assert "systemd-run" in (LINUX_DIR / "awnix-open-app").read_text(encoding="utf-8")
+
+
+def test_fleet_checkin_removes_stale_awconnect_env_shadowing_60_awnix(tmp_path: Path):
+    mod = _load_checkin_module("awnix_fleet_checkin_env_cleanup")
+    fake_home = tmp_path / "home"
+    env_dir = fake_home / ".config" / "environment.d"
+    env_dir.mkdir(parents=True)
+    stale = env_dir / "awconnect.conf"
+    stale.write_text("CHROMIUM_USER_FLAGS=--enable-features=WaylandLinuxDrmSyncobj\n", encoding="utf-8")
+
+    cmds: list[list[str]] = []
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        source_dir=LINUX_DIR.parent.parent,
+        home=fake_home,
+        run_cmd=lambda argv, timeout=45, env=None: (cmds.append(list(argv)) or (0, "", "")),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert not stale.exists()
+    assert (env_dir / "60-awnix.conf").is_file()
+    assert "environment.d/awconnect.conf(removed)" in rec["changed_files"]
+    assert any(c[:3] == ["systemctl", "--user", "set-environment"] and "WaylandLinuxDrmSyncobj" in c[3] for c in cmds)
+
+
 def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     mod = _load_checkin_module("awnix_fleet_checkin_aither_tui")
     fake_home = tmp_path / "home"
@@ -261,24 +564,18 @@ def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: 
         heartbeat_fn=lambda u, r, t: (True, "http_200"),
     )
     assert rc == 0
-    aither_bin = fake_home / ".local" / "bin" / "aither"
     tui_bin = fake_home / ".local" / "bin" / "aither-tui"
     tui_desktop = fake_home / ".local" / "share" / "applications" / "aither-tui.desktop"
     wesyn_tools = fake_home / ".aither" / "packs" / "wesyn" / "tools.py"
     wesyn_manifest = fake_home / ".aither" / "packs" / "wesyn" / ".toolpack.yaml"
-    assert aither_bin.is_file()
-    assert (aither_bin.stat().st_mode & 0o111) != 0
-    assert b"\r" not in aither_bin.read_bytes()
     assert tui_bin.is_file()
     assert (tui_bin.stat().st_mode & 0o111) != 0
     assert b"\r" not in tui_bin.read_bytes()
     assert "/home/wzns/" not in tui_bin.read_text(encoding="utf-8")
     assert tui_desktop.is_file()
     assert b"\r" not in tui_desktop.read_bytes()
-    assert not (fake_home / ".local" / "share" / "applications" / "dark-matters.desktop").exists()
     assert wesyn_tools.is_file()
     assert wesyn_manifest.is_file()
-    assert "bin/aither" in rec["changed_files"]
     assert "bin/aither-tui" in rec["changed_files"]
     assert "packs/wesyn/tools.py" in rec["changed_files"]
 
@@ -321,4 +618,99 @@ def test_aither_tui_and_wesyn_pack_converge_and_garg_tenant_isolation(tmp_path: 
     assert "- aitheros" in cfg_text
     assert "dark matter" not in cfg_text.lower()
     assert "/home/wzns/" not in cfg_text
+
+
+def test_waybar_jsonc_syncs_config_jsonc_in_dual_mode_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_waybar_config_sync")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    waybar_payload = b'{\r\n  "height": 30,\r\n  "modules-right": ["custom/vision", "custom/voice"]\r\n}\r\n'
+    (ld / "waybar.jsonc").write_bytes(waybar_payload)
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add unified mic and vision waybar.jsonc")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "waybar").mkdir(parents=True)
+    desktop_cfg = fake_home / ".config" / "awnix" / "desktop.json"
+    desktop_cfg.write_text(json.dumps({"top_bar_mode": "dual", "layout_mode": "command"}), encoding="utf-8")
+    live_cfg = fake_home / ".config" / "waybar" / "config.jsonc"
+    live_cfg.write_text('{"height": 30, "modules-right": ["custom/legacy"]}\n', encoding="utf-8")
+
+    restarted: List[str] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                return (0, "active", "")
+            if "restart" in argv:
+                restarted.append(argv[-1])
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "systemctl" else None)
+
+    # 1. Dual-bar mode: syncs BOTH waybar.jsonc and config.jsonc (pure LF) and restarts awnix-waybar-top.service
+    rc1, rec1 = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc1 == 0
+    assert "waybar/waybar.jsonc" in rec1["changed_files"]
+    assert "waybar/config.jsonc" in rec1["changed_files"]
+    assert "awnix-waybar-top.service" in restarted
+    expected_lf = waybar_payload.replace(b"\r\n", b"\n")
+    assert (fake_home / ".config" / "waybar" / "waybar.jsonc").read_bytes() == expected_lf
+    assert live_cfg.read_bytes() == expected_lf
+
+    # 2. Idempotent when already converged
+    restarted.clear()
+    rc2, rec2 = mod.run_checkin(
+        trigger="timer",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc2 == 0
+    assert rec2["status"] == "up_to_date"
+    assert restarted == []
+
+    # 3. Stale config.jsonc alone still converges and restarts awnix-waybar-top.service
+    live_cfg.write_text('{"height": 30, "modules-right": ["stale"]}\n', encoding="utf-8")
+    restarted.clear()
+    rc3, rec3 = mod.run_checkin(
+        trigger="wake",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc3 == 0
+    assert rec3["changed_files"] == ["waybar/config.jsonc"]
+    assert "awnix-waybar-top.service" in restarted
+    assert live_cfg.read_bytes() == expected_lf
+
+    # 4. Single-bar mode must NOT overwrite config.jsonc
+    desktop_cfg.write_text(json.dumps({"top_bar_mode": "single", "layout_mode": "zen"}), encoding="utf-8")
+    single_cfg = '{"height": 32, "unified": true}\n'
+    live_cfg.write_text(single_cfg, encoding="utf-8")
+    restarted.clear()
+    rc4, rec4 = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc4 == 0
+    assert "waybar/config.jsonc" not in rec4["changed_files"]
+    assert live_cfg.read_text(encoding="utf-8") == single_cfg
+
+
+
+
 

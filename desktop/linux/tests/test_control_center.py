@@ -299,3 +299,140 @@ def test_collect_live_telemetry_populates_hypr_env_before_hyprctl(monkeypatch):
         assert len(snap["display"]["monitors"]) == 1
         assert snap["display"]["monitors"][0]["name"] == "eDP-1"
 
+
+def test_kbd_backlight_detects_sysfs_and_asus_hid_0x5a():
+    mod = _load_cc()
+    with tempfile.TemporaryDirectory(prefix="awnix-kbd-test-") as td:
+        root = Path(td)
+        leds = root / "leds"
+        hid = root / "hid"
+        leds.mkdir()
+        hid.mkdir()
+
+        # 1. ASUS Zenbook Duo 0B05:1BF2 HID 0x5A detection when no sysfs kbd_backlight exists
+        dev = hid / "0003:0B05:1BF2.0005"
+        (dev / "hidraw" / "hidraw4").mkdir(parents=True)
+        (dev / "report_descriptor").write_bytes(
+            bytes.fromhex("0631ff0976a101855a0976150026ff00750895058102855a09767508950fb102c0")
+        )
+        be = mod.find_kbd_backlight_backend(leds_root=leds, hid_root=hid)
+        assert be is not None
+        assert be["kind"] == "asus_hid_0x5a"
+        assert be["hidraw"] == "/dev/hidraw4"
+        assert be["max"] == 3
+
+        # 2. sysfs *kbd_backlight* takes priority when present + supports set/up/down/off/toggle
+        kbd_led = leds / "asus::kbd_backlight"
+        kbd_led.mkdir()
+        (kbd_led / "brightness").write_text("2\n", encoding="utf-8")
+        (kbd_led / "max_brightness").write_text("3\n", encoding="utf-8")
+        be_sys = mod.find_kbd_backlight_backend(leds_root=leds, hid_root=hid)
+        assert be_sys is not None and be_sys["kind"] == "sysfs"
+
+        st_file = root / "kbd-state.json"
+        r0 = mod.step_kbd_backlight("off", backend=be_sys, state_file=st_file)
+        assert r0["ok"] is True and r0["level"] == 0
+        assert (kbd_led / "brightness").read_text(encoding="utf-8").strip() == "0"
+        r1 = mod.step_kbd_backlight("up", backend=be_sys, state_file=st_file)
+        assert r1["ok"] is True and r1["level"] == 1
+        r2 = mod.step_kbd_backlight("toggle", backend=be_sys, state_file=st_file)
+        assert r2["ok"] is True and r2["level"] == 0
+        r3 = mod.step_kbd_backlight("toggle", backend=be_sys, state_file=st_file)
+        assert r3["ok"] is True and r3["level"] == 1
+
+
+def test_close_button_escape_and_backdrop_dismiss_regression():
+    mod = _load_cc()
+    bounds = (1400.0, 6.0, 420.0, 560.0)
+    # Click on top-right X button inside card must NOT trigger backdrop dismiss
+    assert mod.should_backdrop_dismiss(1800.0, 24.0, bounds) is False
+    # Click inside card body must NOT trigger backdrop dismiss
+    assert mod.should_backdrop_dismiss(1500.0, 300.0, bounds) is False
+    # Click outside card on transparent backdrop MUST dismiss
+    assert mod.should_backdrop_dismiss(200.0, 300.0, bounds) is True
+    assert mod.should_backdrop_dismiss(1500.0, 700.0, bounds) is True
+    assert mod.should_backdrop_dismiss(10.0, 10.0, None) is True
+
+    class FakeWin:
+        def __init__(self):
+            self.visible = True
+
+        def set_visible(self, v: bool):
+            self.visible = v
+
+    class FakeApp:
+        def __init__(self):
+            self.quit_calls = 0
+
+        def quit(self):
+            self.quit_calls += 1
+
+    class FakeLayerShell:
+        class KeyboardMode:
+            NONE = "NONE"
+
+        def __init__(self):
+            self.modes = []
+
+        def is_supported(self):
+            return True
+
+        def set_keyboard_mode(self, _w, mode):
+            self.modes.append(mode)
+
+    # Daemon mode: hides window and releases LayerShell keyboard mode without quitting app
+    w_d, a_d, ls_d = FakeWin(), FakeApp(), FakeLayerShell()
+    assert mod.dismiss_control_center_window(w_d, a_d, daemon=True, layer_shell=ls_d) == "hidden"
+    assert w_d.visible is False
+    assert a_d.quit_calls == 0
+    assert ls_d.modes == ["NONE"]
+
+    # Standalone mode: hides window, releases keyboard mode, and quits app
+    w_s, a_s, ls_s = FakeWin(), FakeApp(), FakeLayerShell()
+    assert mod.dismiss_control_center_window(w_s, a_s, daemon=False, layer_shell=ls_s) == "quit"
+    assert w_s.visible is False
+    assert a_s.quit_calls == 1
+    assert ls_s.modes == ["NONE"]
+
+    # Source invariants: no card_click CLAIMED swallowing close_btn; compute_bounds + CAPTURE Escape present
+    src = CC_BIN.read_text(encoding="utf-8")
+    assert "EventSequenceState.CLAIMED" not in src
+    assert "card.compute_bounds(backdrop)" in src
+    assert 'close_btn.connect("clicked"' in src
+    assert "keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)" in src
+
+
+def test_aitherchat_dm_composer_layout_regression():
+    mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    dm_start = mc_src.index("AITHERCHAT_DM_HTML =")
+    dm_end = mc_src.index("AEON_OPS_HTML =", dm_start)
+    dm_html = mc_src[dm_start:dm_end]
+    assert ".thread { display:flex; flex-direction:column; min-height:0; height:100%; overflow:hidden; }" in dm_html
+    assert ".msgs { flex:1 1 0; min-height:0; overflow-y:auto;" in dm_html
+    assert ".comp { flex-shrink:0; position:sticky; bottom:0;" in dm_html
+    assert 'id="dm-input"' in dm_html
+
+
+def test_fairy_alerts_dnd_toggle_roundtrip(tmp_path):
+    cc = _load_cc()
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is True
+
+    res_off = cc.write_fairy_alerts_cfg(False, home=tmp_path, notify_daemon=False)
+    assert res_off["ok"] is True and res_off["enabled"] is False and res_off["muted"] is True
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is False
+
+    # Expired timed mute auto-restores enabled=True
+    p = tmp_path / ".config" / "awnix" / "fairy-alerts.json"
+    p.write_text(json.dumps({"enabled": False, "until": 100.0}), encoding="utf-8")
+    assert cc.read_fairy_alerts_cfg(home=tmp_path)["enabled"] is True
+
+    res_on = cc.write_fairy_alerts_cfg(True, home=tmp_path, notify_daemon=False)
+    assert res_on["ok"] is True and res_on["enabled"] is True and res_on["muted"] is False
+
+    src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")
+    assert "Aither Alerts & Cards:" in src
+    assert "Aither Voice Alerts:" in src
+
+
+
+

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src file:; img-src data:;" />
+<title>Aither Virtual Phone</title>
+<link rel="stylesheet" href="aither-tokens.css" />
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--fk-bg, #050507); color: var(--fk-ink, #EDEFF5);
+    font: 13px/1.45 var(--font-sans, system-ui); overflow: hidden; }
+  .layout { display: grid; grid-template-columns: minmax(310px, 410px) 1fr; height: 100vh; }
+  .stage { display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 14px 14px 12px; background: #090b10; border-right: 1px solid rgba(237,239,245,.08); min-height: 0; }
+  .bezel { position: relative; flex: 1; width: 100%; display: flex; align-items: center; justify-content: center;
+    background: #020305; border: 1px solid rgba(237,239,245,.12); border-radius: 22px; overflow: hidden; min-height: 0;
+    box-shadow: 0 18px 40px rgba(0,0,0,.6); }
+  #screen { max-width: 100%; max-height: 100%; width: auto; height: auto; display: none; outline: none;
+    cursor: pointer; touch-action: none; user-select: none; }
+  #screen.live { display: block; }
+  .placeholder { text-align: center; padding: 20px; color: rgba(237,239,245,.65); max-width: 300px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .placeholder .big { font-size: 15px; color: var(--fk-ink, #EDEFF5); font-weight: 500; }
+  .qr-box { background: #fff; padding: 10px; border-radius: 14px; display: none; box-shadow: 0 10px 26px rgba(0,0,0,.45); }
+  .qr-box.on { display: block; }
+  .qr-box img { display: block; width: 208px; height: 208px; image-rendering: pixelated; }
+  .qr-status { font-size: 12px; color: var(--fk-accent, #62c6c8); }
+  .nav-bar { display: flex; gap: 6px; margin-top: 10px; width: 100%; justify-content: center; flex-wrap: wrap; }
+  .nav-bar button { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px;
+    border: 1px solid rgba(237,239,245,.14); background: rgba(255,255,255,.04); color: var(--fk-ink, #EDEFF5); cursor: pointer; }
+  .nav-bar button:hover:not(:disabled) { background: rgba(98,198,200,.14); border-color: rgba(98,198,200,.45); }
+  .nav-bar button:disabled { opacity: .35; cursor: default; }
+  .side { overflow-y: auto; padding: 18px 20px; }
+  h1 { font-size: 19px; font-weight: 400; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  .next { color: rgba(237,239,245,.65); margin: 0 0 12px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; background: rgba(237,239,245,.35); }
+  [data-status="linked"] .dot, [data-mirror="live"] .dot { background: var(--fk-accent, #62c6c8); box-shadow: 0 0 8px rgba(98,198,200,.7); }
+  .acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+  button { height: 31px; padding: 0 12px; border-radius: 8px; cursor: pointer; font: inherit;
+    border: 1px solid rgba(237,239,245,.18); background: none; color: inherit; }
+  button.primary { background: var(--fk-accent, #62c6c8); color: #050507; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  h2 { font-size: 10px; letter-spacing: .09em; text-transform: uppercase; color: rgba(237,239,245,.5);
+    margin: 16px 0 6px; font-weight: 600; }
+  .card { background: rgba(255,255,255,.03); border: 1px solid rgba(237,239,245,.09); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+  .wifi-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .wifi-row input { flex: 1; min-width: 130px; height: 30px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid rgba(237,239,245,.16); background: rgba(0,0,0,.35); color: inherit; font: 12px var(--font-mono, Consolas, monospace); }
+  .notif { padding: 8px 0; border-top: 1px solid rgba(237,239,245,.08); }
+  .notif:first-child { border-top: 0; padding-top: 0; }
+  .notif-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; font-size: 12.5px; }
+  .notif-app { color: var(--fk-accent, #62c6c8); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .notif-text { color: rgba(237,239,245,.75); font-size: 12px; margin: 2px 0 6px; }
+  .notif-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .notif-acts input { flex: 1; min-width: 120px; height: 26px; padding: 0 8px; border-radius: 6px;
+    border: 1px solid rgba(237,239,245,.16); background: rgba(0,0,0,.35); color: inherit; font-size: 12px; }
+  .notif-acts button { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { padding: 8px 0; border-top: 1px solid rgba(237,239,245,.08); display: flex; gap: 10px; align-items: flex-start; }
+  li .t { flex: 1; min-width: 0; }
+  li .n { font-size: 13px; font-weight: 500; }
+  li .d { color: rgba(237,239,245,.6); font-size: 11.5px; margin-bottom: 4px; }
+  .badge { font: 10.5px var(--font-mono, Consolas, monospace); color: rgba(237,239,245,.5); white-space: nowrap; }
+  .badge.ready { color: var(--fk-accent, #62c6c8); }
+  .err { color: #ff8a80; margin: 0 0 10px; font-size: 12px; }
+  .file { font: 11px var(--font-mono, Consolas, monospace); color: rgba(237,239,245,.6); word-break: break-all; margin: 8px 0 0; }
+  .empty { color: rgba(237,239,245,.45); font-size: 12px; }
+  .net-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; }
+  .net-pill { font: 11px var(--font-mono, Consolas, monospace); padding: 3px 8px; border-radius: 999px;
+    background: rgba(98,198,200,.10); border: 1px solid rgba(98,198,200,.28); color: var(--fk-accent, #62c6c8); }
+  details.adv { margin-top: 14px; border: 1px solid rgba(237,239,245,.08); border-radius: 10px; padding: 8px 12px; background: rgba(255,255,255,.02); }
+  details.adv summary { cursor: pointer; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: rgba(237,239,245,.55); font-weight: 600; user-select: none; }
+  details.adv[open] summary { margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<div class="layout" id="root" data-status="loading" data-mirror="stopped">
+  <section class="stage">
+    <div class="bezel" id="bezel">
+      <canvas id="screen" tabindex="0"></canvas>
+      <div class="placeholder" id="placeholder">
+        <div class="big" id="placeholder-title">Scan with the Aither app</div>
+        <div class="qr-box" id="qr-box"><img id="qr-img" alt="Aither Phone Link QR code" /></div>
+        <div id="placeholder-msg">Open <b>Aither</b> on your phone → <b>Scan QR</b>. Works over Wi-Fi, Mesh, or Tunnel — no USB, no Developer Options.</div>
+        <button id="qr-refresh-btn" style="display:none">New QR code</button>
+      </div>
+    </div>
+    <div class="nav-bar" id="nav-bar">
+      <button data-nav="back" title="Back (Esc)">◀ Back</button>
+      <button data-nav="home" title="Home">● Home</button>
+      <button data-nav="recents" title="Recent apps">■ Recents</button>
+      <button data-nav="notifications" title="Pull down shade">▾ Shade</button>
+      <button data-nav="rotate" title="Rotate">↻ Rotate</button>
+      <button data-nav="power" title="Screen power">⏻ Power</button>
+    </div>
+  </section>
+  <main class="side" id="side"></main>
+</div>
+<script src="phone-panel-page.js"></script>
+</body>
+</html>

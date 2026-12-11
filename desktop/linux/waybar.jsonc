@@ -15,25 +15,17 @@
         "clock"
     ],
     "modules-right": [
+        "custom/layout",
         "custom/recording",
-        "custom/vision",
-        "custom/voice",
-        "custom/posture",
-        "custom/agent",
-        "custom/theme",
-        "custom/hw",
-        "custom/pulse",
-        "pulseaudio",
-        "bluetooth",
-        "network",
-        "battery",
+        "custom/trio",
+        "custom/sysops",
+        "custom/device",
         "custom/inbox",
-        "custom/user",
         "custom/mode",
         "tray"
     ],
     "custom/menu": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Launcher\"}'",
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; b=str(d.get('brand') or 'aitheros').strip(); cls='garg' if str(d.get('tenant') or '').startswith('tnt_garg') else 'aither'; print(json.dumps({'text':f'◈ {b}','class':cls,'tooltip':f'{b} Launcher (Super+Space) · Right-click: Radial (Alt+Space)'}))\" 2>/dev/null || echo '{\"text\":\"◈ aitheros\",\"class\":\"aither\",\"tooltip\":\"Aitherium Launcher\"}'",
         "return-type": "json",
         "interval": 60,
         "on-click": "$HOME/.local/bin/awnix-palette",
@@ -62,11 +54,11 @@
         "on-click": "hyprctl dispatch workspace empty"
     },
     "custom/workspace": {
-        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; ws=str(d.get('brand_subtitle') or d.get('brand') or 'Aitherium').strip(); print(json.dumps({'text':f'◫ {ws} ▾','class':'ws','tooltip':f'Active Workspace: {ws} — Click to toggle Zen/Command · Right-click: Settings'}))\" 2>/dev/null || echo '{\"text\":\"◫ Aitherium ▾\",\"class\":\"ws\"}'",
+        "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
-        "interval": 15,
+        "interval": 5,
         "signal": 11,
-        "on-click": "$HOME/.local/bin/aither-desktop toggle-layout",
+        "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",
         "on-click-right": "$HOME/.local/bin/awnix-control-center"
     },
     "clock": {
@@ -74,39 +66,46 @@
         "tooltip": false,
         "on-click": "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/calendar --window-size=340,390"
     },
+    "custom/layout": {
+        "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); lm=str(d.get('layout_mode') or '').lower(); is_zen=(lm in ('minimal','zen')) or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Zen','class':'zen','tooltip':'Zen Mode active — Click to return to Command Cockpit (Super+Shift+A)'} if is_zen else {'text':'◫','class':'command','tooltip':'Command Cockpit — Click to enter Zen Mode (Super+Shift+A)'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"command\",\"tooltip\":\"Toggle Zen / Command\"}'",
+        "return-type": "json",
+        "interval": 3,
+        "signal": 11,
+        "on-click": "$HOME/.local/bin/aither-desktop toggle-layout"
+    },
     "custom/recording": {
         "exec": "pgrep -x wf-recorder >/dev/null && echo '{\"text\":\"● REC\",\"class\":\"rec\",\"tooltip\":\"Recording active — click to stop\"}' || echo '{\"text\":\"\",\"class\":\"idle\"}'",
         "return-type": "json",
         "interval": 2,
         "on-click": "pkill -INT wf-recorder || true"
     },
-    "custom/vision": {
-        "format": "󰈈",
-        "tooltip-format": "Vision & Region Snip (Left: Capture | Right: Watch | Middle: Full)",
-        "on-click": "$HOME/.local/bin/awnix-screenshot region",
-        "on-click-right": "awnix-vision watch-toggle",
-        "on-click-middle": "awnix-vision full"
-    },
-    "custom/voice": {
-        "exec": "wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED && echo '{\"text\":\"\",\"class\":\"muted\",\"tooltip\":\"Mic MUTED — Left: Voice Dictate | Right: Unmute\"}' || echo '{\"text\":\"\",\"class\":\"ready\",\"tooltip\":\"Mic LIVE — Left: Voice Dictate | Right: Mute\"}'",
+    "custom/trio": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
         "return-type": "json",
-        "interval": 3,
+        "interval": 2,
         "signal": 10,
-        "on-click": "$HOME/.local/bin/awnix-dictate toggle",
-        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode trio",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
+        "on-click-middle": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -RTMIN+10 waybar",
+        "on-scroll-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ && pkill -RTMIN+10 waybar",
+        "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && pkill -RTMIN+10 waybar"
     },
-    "custom/posture": {
-        "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
+    "custom/sysops": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill",
         "return-type": "json",
-        "interval": 15,
+        "interval": 5,
         "signal": 9,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode posture"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode sysops",
+        "on-click-right": "$HOME/.local/bin/awnix-mission-control"
     },
-    "custom/agent": {
-        "exec": "awnix-agent-status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚩'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚩\",\"tooltip\":\"Local Agent Stack\",\"class\":\"online\"}'",
+    "custom/device": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode device-pill",
         "return-type": "json",
-        "interval": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode agent"
+        "interval": 5,
+        "signal": 14,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode device",
+        "on-click-right": "$HOME/.local/bin/awnix-control-center",
+        "on-click-middle": "$HOME/.local/bin/awnix-shell-mode user-hub"
     },
     "custom/theme": {
         "format": "",
@@ -166,10 +165,12 @@
         "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
     },
     "custom/inbox": {
-        "exec": "python3 -c \"import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:10001/decisions?status=open',timeout=1.5).read()); n=len(d.get('decisions',d) if isinstance(d,dict) else d); print(json.dumps({'text':f' {n}' if n else '','class':'waiting' if n else 'clear','tooltip':f'{n} pending decision cards — Click to open Inbox'}))\" 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox\"}'",
+        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-inbox 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox — Left: Inbox | Right: Mute Aither Alerts (Super+Shift+D)\"}'",
         "return-type": "json",
-        "interval": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions"
+        "interval": 5,
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode decisions",
+        "on-click-right": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
     },
     "custom/user": {
         "format": "⚙",

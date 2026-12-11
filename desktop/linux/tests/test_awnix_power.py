@@ -123,6 +123,46 @@ def test_swayidle_argv_ac_vs_battery():
     assert "900" in batt_argv  # sleep_s
     assert "systemctl suspend" in batt_argv
     assert "before-sleep" in batt_argv
+    assert "after-resume" in batt_argv
+    assert any("screen-off" in a for a in batt_argv)
+    assert any("screen-wake" in a for a in batt_argv)
+    assert "hyprctl dispatch dpms off" not in batt_argv
+
+
+def test_screen_off_and_wake_ignores_asus_screenpad_and_restores_all_backlights(monkeypatch):
+    mod = _load_power_module()
+    with tempfile.TemporaryDirectory(prefix="awnix-screen-wake-") as td:
+        root = Path(td)
+        bl = root / "backlight"
+        for name, cur, mx in (
+            ("intel_backlight", 320, 400),
+            ("card1-eDP-2-backlight", 280, 400),
+            ("asus_screenpad", 130796, 235),
+        ):
+            d = bl / name
+            d.mkdir(parents=True)
+            (d / "brightness").write_text(f"{cur}\n", encoding="utf-8")
+            (d / "max_brightness").write_text(f"{mx}\n", encoding="utf-8")
+
+        devs = mod.list_display_backlights(bl)
+        assert devs == ["card1-eDP-2-backlight", "intel_backlight"]
+
+        calls = []
+        monkeypatch.setattr(mod, "_set_backlight_pct", lambda dev, pct: (calls.append((dev, pct)), True)[1])
+        monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+
+        st_file = root / "screen-brightness.json"
+        r_off = mod.run_screen_off(backlight_dir=bl, state_file=st_file)
+        assert r_off["ok"] is True and r_off["mode"] == "backlight"
+        assert ("card1-eDP-2-backlight", 0) in calls
+        assert ("intel_backlight", 0) in calls
+
+        calls.clear()
+        r_wake = mod.run_screen_wake(backlight_dir=bl, state_file=st_file)
+        assert r_wake["ok"] is True
+        assert r_wake["restored"]["intel_backlight"] == 80
+        assert r_wake["restored"]["card1-eDP-2-backlight"] == 70
+        assert not st_file.exists()
 
 
 def test_magic_packet_102_bytes_and_fleet_resolution():

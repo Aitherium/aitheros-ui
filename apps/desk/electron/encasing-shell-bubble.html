@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>Aither Fairy Action Card</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; color: #E8F0F8;
+    font: 13px/1.45 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .bubble {
+    width: 100%; height: 100%;
+    padding: 11px 13px;
+    background: linear-gradient(180deg, rgba(12, 14, 19, 0.98) 0%, rgba(7, 8, 11, 0.99) 100%);
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    border-radius: 14px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.82);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .hdr {
+    display: flex; align-items: center; gap: 8px;
+    -webkit-app-region: drag;
+    user-select: none;
+  }
+  .hdr button, .hdr .origin-pill, .hdr .prio-badge {
+    -webkit-app-region: no-drag;
+  }
+  .portrait {
+    position: relative;
+    width: 36px; height: 36px; flex: none;
+    border-radius: 50%;
+    overflow: hidden;
+    border: 1.5px solid rgba(0, 229, 255, 0.72);
+    background: radial-gradient(circle at 32% 28%, rgba(0, 229, 255, 0.28), rgba(12, 14, 19, 0.96));
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 12px rgba(0, 229, 255, 0.18);
+  }
+  .portrait img {
+    width: 100%; height: 100%; object-fit: cover; display: none;
+  }
+  .portrait.has-img img { display: block; }
+  .portrait.has-img .monogram { display: none; }
+  .monogram {
+    font: 800 14px/1 "JetBrains Mono", monospace;
+    color: #00E5FF;
+    letter-spacing: 0.4px;
+  }
+  .hdr-meta {
+    display: flex; flex-direction: column; gap: 3px; min-width: 0;
+  }
+  .hdr-top {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    font: 700 10.5px/1 "JetBrains Mono", monospace;
+    letter-spacing: 0.6px; color: #00E5FF;
+  }
+  .hdr-pills {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0;
+  }
+  .origin-pill {
+    font: 600 10px/1.1 "JetBrains Mono", monospace;
+    color: #CBD5E1;
+    background: rgba(30, 41, 59, 0.88);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 6px;
+    padding: 2px 6px;
+    max-width: 195px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+  }
+  .prio-badge {
+    display: none;
+    font: 700 9.5px/1.1 "JetBrains Mono", monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-radius: 5px;
+    padding: 2px 6px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: rgba(15, 23, 42, 0.9);
+    color: #94A3B8;
+  }
+  .prio-badge.show { display: inline-flex; align-items: center; }
+  .prio-badge.critical, .prio-badge.urgent {
+    color: #FDA4AF; background: rgba(136, 19, 55, 0.45); border-color: rgba(251, 113, 133, 0.6);
+  }
+  .prio-badge.high {
+    color: #FDE68A; background: rgba(120, 53, 15, 0.45); border-color: rgba(245, 158, 11, 0.58);
+  }
+  .prio-badge.normal, .prio-badge.medium {
+    color: #7DD3FC; background: rgba(12, 74, 110, 0.42); border-color: rgba(56, 189, 248, 0.42);
+  }
+  .prio-badge.low {
+    color: #94A3B8; background: rgba(30, 41, 59, 0.6); border-color: rgba(148, 163, 184, 0.28);
+  }
+  .hdr .spacer { flex: 1; }
+  .hdr-btns { display: flex; align-items: center; gap: 4px; flex: none; }
+  .hbtn {
+    all: unset; cursor: pointer; padding: 3px 7px; border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.24); background: rgba(255, 255, 255, 0.04);
+    color: #CBD5E1; font: 600 10px/1.2 "JetBrains Mono", monospace;
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  }
+  .hbtn:hover:not(:disabled) { border-color: #00E5FF; color: #00E5FF; background: rgba(0, 229, 255, 0.10); }
+  .hbtn:disabled { opacity: 0.45; cursor: default; }
+  .hbtn.pinned { background: #00E5FF; border-color: #00E5FF; color: #07080B; }
+  .hbtn.primary-act {
+    border-color: rgba(0, 229, 255, 0.48); color: #67E8F9; background: rgba(0, 229, 255, 0.10);
+  }
+  .hbtn.primary-act:hover:not(:disabled) { background: rgba(0, 229, 255, 0.22); color: #ECFEFF; }
+  .hbtn.thread-link {
+    display: none; border-color: rgba(56, 189, 248, 0.4); color: #7DD3FC;
+  }
+  .hbtn.thread-link.show { display: inline-flex; }
+  .hbtn.close:hover { border-color: #FB7185; color: #FB7185; background: rgba(251, 113, 133, 0.12); }
+
+  .card-body {
+    flex: 1; min-height: 0; max-height: 220px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 7px; padding-right: 3px;
+    scrollbar-width: thin; scrollbar-color: #263148 #07080B;
+  }
+  .card-body::-webkit-scrollbar { width: 5px; }
+  .card-body::-webkit-scrollbar-track { background: #07080B; border-radius: 3px; }
+  .card-body::-webkit-scrollbar-thumb { background: #263148; border-radius: 3px; }
+  .card-body::-webkit-scrollbar-thumb:hover { background: #334155; }
+
+  .ctx-box {
+    display: none;
+    flex-direction: column; gap: 3px;
+    padding: 7px 9px; border-radius: 9px;
+    background: rgba(15, 23, 42, 0.80);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    user-select: text;
+  }
+  .ctx-box.show { display: flex; }
+  .ctx-title { font-size: 12px; font-weight: 700; color: #E2E8F0; }
+  .ctx-detail {
+    font: 11px/1.4 "JetBrains Mono", "Inter", sans-serif;
+    color: #94A3B8; white-space: pre-wrap; word-break: break-word;
+  }
+  .thread {
+    display: flex; flex-direction: column; gap: 7px;
+    user-select: text;
+  }
+  .msg {
+    padding: 8px 10px; border-radius: 10px; font-size: 12.5px; line-height: 1.44;
+    white-space: pre-wrap; word-break: break-word; max-width: 98%;
+    user-select: text;
+  }
+  .msg.ai {
+    align-self: flex-start;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(0, 229, 255, 0.22);
+    color: #F1F5F9;
+  }
+  .msg.me {
+    align-self: flex-end;
+    background: rgba(0, 229, 255, 0.14);
+    border: 1px solid rgba(0, 229, 255, 0.42);
+    color: #ECFEFF;
+  }
+  .msg.thinking { color: #94A3B8; font-style: italic; }
+
+  .opts-row {
+    display: none; flex-wrap: wrap; gap: 6px;
+  }
+  .opts-row.show { display: flex; }
+  .opt-btn {
+    all: unset; cursor: pointer;
+    padding: 5px 10px; border-radius: 8px;
+    background: rgba(30, 41, 59, 0.88);
+    border: 1px solid rgba(148, 163, 184, 0.34);
+    color: #E2E8F0; font: 600 11.5px/1.2 "Inter", system-ui, sans-serif;
+  }
+  .opt-btn:hover:not(:disabled) { border-color: #00E5FF; color: #FFF; background: rgba(0, 229, 255, 0.16); }
+  .opt-btn.rec { border-color: #00E5FF; background: rgba(0, 229, 255, 0.16); color: #ECFEFF; }
+  .opt-btn:disabled { opacity: 0.45; cursor: default; }
+
+  .reply-row {
+    display: flex; align-items: center; gap: 6px;
+    padding-top: 4px; border-top: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .reply-in {
+    flex: 1; min-width: 0;
+    background: #060911; border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 8px; padding: 7px 10px; color: #F8FAFC;
+    font: 12.5px/1.3 "Inter", "Segoe UI", system-ui, sans-serif; outline: none;
+  }
+  .reply-in:focus { border-color: #00E5FF; box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.16); }
+  .send-btn {
+    all: unset; cursor: pointer; padding: 7px 11px; border-radius: 8px;
+    background: rgba(0, 229, 255, 0.16); border: 1px solid rgba(0, 229, 255, 0.48);
+    color: #00E5FF; font: 650 11.5px/1 "Inter", system-ui, sans-serif; white-space: nowrap;
+  }
+  .send-btn:hover:not(:disabled) { background: rgba(0, 229, 255, 0.26); color: #FFF; }
+  .send-btn:disabled { opacity: 0.45; cursor: default; }
+
+  .actions-bar {
+    display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+  }
+  .ftr {
+    display: flex; align-items: center; gap: 6px;
+    font: 500 10px/1 "JetBrains Mono", monospace; color: #94A3B8;
+  }
+  .ftr .sub { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="bubble" id="bubble">
+  <div class="hdr">
+    <div class="portrait" id="portraitWrap" aria-hidden="true">
+      <img id="portraitImg" alt="Aither" />
+      <span class="monogram" id="portraitMonogram">A</span>
+    </div>
+    <div class="hdr-meta">
+      <div class="hdr-top">
+        <span id="spiritLbl">✦ AITHER</span>
+      </div>
+      <div class="hdr-pills">
+        <span class="origin-pill" id="originPill" title="Where this alert came from">awdesk</span>
+        <span class="prio-badge" id="priorityBadge"></span>
+      </div>
+    </div>
+    <span class="spacer"></span>
+    <div class="hdr-btns">
+      <button class="hbtn" id="readBtn" title="Read aloud via Aither Voice">🔊</button>
+      <button class="hbtn" id="histBtn" title="Recall previous fairy message">↺</button>
+      <button class="hbtn" id="pinBtn" title="Pin bubble so it stays open">Pin</button>
+      <button class="hbtn" id="micBtn" title="Speak your reply (AI Voice Dictate)">◉</button>
+      <button class="hbtn close" id="closeBtn" title="Dismiss (Esc)">×</button>
+    </div>
+  </div>
+  <div class="card-body" id="cardBody">
+    <div class="ctx-box" id="ctxBox">
+      <div class="ctx-title" id="ctxTitle"></div>
+      <div class="ctx-detail" id="ctxDetail"></div>
+    </div>
+    <div class="thread" id="thread"></div>
+  </div>
+  <div class="opts-row" id="optsRow"></div>
+  <div class="reply-row">
+    <input class="reply-in" id="replyIn" placeholder="Reply, ask why, or steer… (Enter)" />
+    <button class="send-btn" id="sendBtn">Send</button>
+  </div>
+  <div class="actions-bar">
+    <button class="hbtn" id="copyBtn" title="Copy full context">Copy</button>
+    <button class="hbtn" id="chatBtn" title="Open in awcopilot Chat with context">Chat</button>
+    <button class="hbtn primary-act" id="fixBtn" title="Dispatch autonomous fix (Copilot Fusion + local/platform agents + Issue/PR/Review)">Fix with Aither</button>
+    <button class="hbtn thread-link" id="threadBtn" title="Open thread in browser">Open Thread ↗</button>
+    <button class="hbtn" id="snoozeBtn" title="Snooze for 15 minutes">Snooze 15m</button>
+  </div>
+  <div class="ftr">
+    <span class="sub" id="sub">live</span>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const spiritLbl = document.getElementById("spiritLbl");
+  const portraitWrap = document.getElementById("portraitWrap");
+  const portraitImg = document.getElementById("portraitImg");
+  const portraitMonogram = document.getElementById("portraitMonogram");
+  const originPill = document.getElementById("originPill");
+  const priorityBadge = document.getElementById("priorityBadge");
+  const cardBody = document.getElementById("cardBody");
+  const ctxBox = document.getElementById("ctxBox");
+  const ctxTitle = document.getElementById("ctxTitle");
+  const ctxDetail = document.getElementById("ctxDetail");
+  const threadEl = document.getElementById("thread");
+  const optsRow = document.getElementById("optsRow");
+  const subEl = document.getElementById("sub");
+  const bubble = document.getElementById("bubble");
+  const replyIn = document.getElementById("replyIn");
+  const sendBtn = document.getElementById("sendBtn");
+  const pinBtn = document.getElementById("pinBtn");
+  const histBtn = document.getElementById("histBtn");
+  const readBtn = document.getElementById("readBtn");
+  const fixBtn = document.getElementById("fixBtn");
+  const chatBtn = document.getElementById("chatBtn");
+  const copyBtn = document.getElementById("copyBtn");
+  const threadBtn = document.getElementById("threadBtn");
+  const snoozeBtn = document.getElementById("snoozeBtn");
+  const CARD_ACTION_RE = /^(?:@[A-Za-z0-9_-]+|\/[A-Za-z0-9_.:-]+)\b|\b(?:go\s+fix|fix\s+it|fix\s+this|fix\s+the|resolve(?:\s+it|\s+this)?|investigate(?:\s+it|\s+this)?|open\s+a\s+pr|make\s+a\s+pr|create\s+a\s+pr|file\s+an?\s+issue|handle\s+it|take\s+care\s+of|repair|patch(?:\s+it|\s+this)?|deploy(?:\s+it|\s+this)?|restart(?:\s+it|\s+this)?|debug(?:\s+it|\s+this)?)\b/i;
+  function isCardActionDirective(text) {
+    const s = String(text || "").trim();
+    return Boolean(s && CARD_ACTION_RE.test(s));
+  }
+
+  let stepTimer = null;
+  let hideTimer = null;
+  let hovered = false;
+  let engaged = false;
+  let answered = false;
+  let pinned = false;
+  let busy = false;
+  let activePayload = null;
+  let activeThreadUrl = "";
+  const history = [];
+  const bubbleLog = [];
+  let logPos = -1;
+
+  portraitImg.addEventListener("error", () => {
+    portraitWrap.classList.remove("has-img");
+  });
+  portraitImg.addEventListener("load", () => {
+    portraitWrap.classList.add("has-img");
+  });
+
+  function updatePortrait(payload) {
+    const agent = String(payload.agent || "aither").trim();
+    const monogram = (agent[0] || "A").toUpperCase();
+    portraitMonogram.textContent = monogram;
+    const dataUrl = String(payload.portraitDataUrl || "").trim();
+    if (/^data:image\//i.test(dataUrl)) {
+      if (portraitImg.src !== dataUrl) portraitImg.src = dataUrl;
+      else portraitWrap.classList.add("has-img");
+    } else {
+      portraitWrap.classList.remove("has-img");
+      portraitImg.removeAttribute("src");
+    }
+  }
+
+  function updatePriority(payload) {
+    const raw = String(payload.priority || payload.importance || payload.severity || "").trim().toLowerCase();
+    priorityBadge.className = "prio-badge";
+    if (!raw) {
+      priorityBadge.textContent = "";
+      return;
+    }
+    const cls = ["critical", "urgent", "high", "normal", "medium", "low"].includes(raw) ? raw : "normal";
+    priorityBadge.textContent = raw.toUpperCase();
+    priorityBadge.classList.add("show", cls);
+  }
+
+  function resolveThreadUrl(payload) {
+    const direct = String(payload.threadUrl || payload.url || "").trim();
+    if (/^https?:\/\//i.test(direct)) return direct;
+    const links = Array.isArray(payload.links) ? payload.links : [];
+    for (const lk of links) {
+      const u = typeof lk === "string" ? lk.trim() : String(lk?.url || "").trim();
+      if (/^https?:\/\//i.test(u)) return u;
+    }
+    return "";
+  }
+
+  function formatCopyText(p = {}) {
+    return [
+      `[${String(p.agent || "aither").toUpperCase()} · ${p.source || "awdesk"} · ${p.host || "local"}${p.cardId ? " · " + p.cardId : ""}]`,
+      p.title ? `Title: ${p.title}` : "",
+      p.text ? `Body: ${p.text}` : "",
+      p.summary && p.summary !== p.text ? `Summary: ${p.summary}` : "",
+      Array.isArray(p.facts) && p.facts.length ? "Facts:\n" + p.facts.map((f) => `- ${f}`).join("\n") : "",
+      activeThreadUrl ? `Thread: ${activeThreadUrl}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  function setPinned(val) {
+    pinned = Boolean(val);
+    pinBtn.classList.toggle("pinned", pinned);
+    pinBtn.textContent = pinned ? "PIN" : "Pin";
+    if (pinned) cancelHide();
+  }
+
+  function cancelHide() {
+    if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+  }
+  function scheduleHide(ms = 12000, { afterAnswer = false } = {}) {
+    cancelHide();
+    if (afterAnswer) {
+      if (pinned || busy) return;
+      hideTimer = setTimeout(() => {
+        if (answered && !pinned && !busy) api.run?.("bubble.close");
+      }, ms);
+      return;
+    }
+    if (hovered || engaged || pinned || busy) return;
+    hideTimer = setTimeout(() => {
+      if (!hovered && !engaged && !pinned && !busy) api.run?.("bubble.close");
+    }, ms);
+  }
+
+  bubble.addEventListener("mouseenter", () => { hovered = true; if (!(answered && !pinned)) cancelHide(); });
+  bubble.addEventListener("mouseleave", () => {
+    hovered = false;
+    if (answered && !pinned && !busy) { if (!hideTimer) scheduleHide(1200, { afterAnswer: true }); return; }
+    scheduleHide(4500);
+  });
+  replyIn.addEventListener("focus", () => { engaged = true; answered = false; setPinned(true); subEl.textContent = "replying · pinned"; });
+  document.getElementById("closeBtn").addEventListener("click", () => api.run?.("bubble.close"));
+  pinBtn.addEventListener("click", () => {
+    setPinned(!pinned);
+    if (pinned) answered = false;
+    subEl.textContent = pinned ? "pinned — stays until ×" : "unpinned";
+    if (!pinned) scheduleHide(5000);
+  });
+  document.getElementById("micBtn").addEventListener("click", () => {
+    engaged = true; setPinned(true);
+    api.run?.("input.dictate");
+  });
+  readBtn.addEventListener("click", () => {
+    const p = activePayload || {};
+    const text = String(p.text || p.summary || p.title || "").trim();
+    if (!text) return;
+    engaged = true; cancelHide();
+    subEl.textContent = "🔊 narrating via Chatterbox…";
+    api.run?.("voice.speak", {
+      text,
+      voice: p.voice || "chatterbox:aither",
+      cardId: p.cardId || "",
+    });
+  });
+  copyBtn.addEventListener("click", () => {
+    engaged = true; cancelHide();
+    const lines = formatCopyText(activePayload || {});
+    navigator.clipboard?.writeText(lines).then(() => { subEl.textContent = "✓ copied full context"; }).catch(() => {});
+  });
+  chatBtn.addEventListener("click", async () => {
+    engaged = true; setPinned(true); cancelHide();
+    const p = activePayload || {};
+    const prefill = p.title
+      ? `About "${p.title}" (${p.cardId || p.source || "alert"}): `
+      : "";
+    if (typeof api?.run === "function") {
+      try {
+        const res = await api.run("chat.open", {
+          cardId: p.cardId || "",
+          agent: p.agent || "aither",
+          title: p.title || "",
+          text: p.text || "",
+          summary: p.summary || "",
+          prefill,
+        });
+        if (res === undefined || res?.ok !== false) {
+          subEl.textContent = "opened in awcopilot · reply there";
+          setTimeout(() => api?.run?.("bubble.close"), 220);
+          return;
+        }
+      } catch { /* fallback to inline reply box */ }
+    }
+    if (prefill && !replyIn.value) replyIn.value = prefill;
+    replyIn.focus();
+    subEl.textContent = "ready in reply box · pinned";
+  });
+  threadBtn.addEventListener("click", () => {
+    if (!activeThreadUrl) return;
+    engaged = true; cancelHide();
+    api.run?.("open.url", activeThreadUrl);
+    subEl.textContent = "opening thread ↗";
+  });
+  snoozeBtn.addEventListener("click", async () => {
+    engaged = true; cancelHide();
+    const p = activePayload || {};
+    try {
+      await api.run?.("bubble.snooze", { cardId: p.cardId || "", minutes: 15 });
+    } catch { /* ignore */ }
+    subEl.textContent = "snoozed 15m";
+    api.run?.("bubble.close");
+  });
+  histBtn.addEventListener("click", () => {
+    if (bubbleLog.length < 2) { subEl.textContent = "no earlier fairy messages"; return; }
+    setPinned(true);
+    engaged = true;
+    logPos = logPos < 0 ? bubbleLog.length - 2 : (logPos - 1 + bubbleLog.length) % bubbleLog.length;
+    renderPayload(bubbleLog[logPos], { instant: true, record: false });
+    subEl.textContent = `↺ history ${logPos + 1}/${bubbleLog.length} · pinned`;
+  });
+
+  function appendMsg(role, text, extraCls = "") {
+    const div = document.createElement("div");
+    div.className = `msg ${role}` + (extraCls ? ` ${extraCls}` : "");
+    div.textContent = text;
+    threadEl.appendChild(div);
+    cardBody.scrollTop = cardBody.scrollHeight;
+    return div;
+  }
+
+  function renderOptions(payload) {
+    optsRow.innerHTML = "";
+    const opts = Array.isArray(payload.options) ? payload.options : [];
+    if (!opts.length) { optsRow.classList.remove("show"); return; }
+    optsRow.classList.add("show");
+    for (const o of opts) {
+      const btn = document.createElement("button");
+      btn.className = "opt-btn" + (o.recommended ? " rec" : "");
+      const lbl = String(o.label || o.key || "").trim();
+      btn.textContent = (o.recommended ? "★ " : "") + (lbl.length > 42 ? lbl.slice(0, 39) + "…" : lbl);
+      if (o.consequence) btn.title = String(o.consequence);
+      btn.addEventListener("click", async () => {
+        engaged = true; answered = false; busy = true; cancelHide();
+        optsRow.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+        subEl.textContent = `submitting '${lbl}'…`;
+        appendMsg("me", `You: ${lbl}`);
+        const ackDiv = appendMsg("ai", `Aither: Submitting '${lbl}'…`);
+        let didAnswer = false;
+        try {
+          const ok = payload.cardId
+            ? await Promise.race([
+                Promise.resolve(api.answerCard?.(payload.cardId, String(o.key || ""))),
+                new Promise((resolve) => setTimeout(() => resolve("__timeout__"), 15000)),
+              ])
+            : false;
+          if (ok === "__timeout__") {
+            ackDiv.textContent = `Aither: Timed out submitting '${lbl}' — try again or reply below.`;
+            subEl.textContent = "! Timed out — try again or reply below";
+            optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          } else if (ok !== false && !(ok && typeof ok === "object" && ok.ok === false)) {
+            didAnswer = true;
+            ackDiv.textContent = `Aither: Got it — '${lbl}' submitted.`;
+            subEl.textContent = `✓ Answered: ${lbl} · Closing…`;
+            answered = true;
+            engaged = false;
+            setPinned(false);
+          } else {
+            const errTxt = (ok && typeof ok === "object" && (ok.error || ok.detail)) ? ` (${String(ok.error || ok.detail).slice(0, 80)})` : "";
+            ackDiv.textContent = `Aither: Couldn't submit '${lbl}'${errTxt} — retry or reply below.`;
+            subEl.textContent = `! Submit failed${errTxt} — reply below`;
+            optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+          }
+        } catch (err) {
+          ackDiv.textContent = `Aither: Submit error (${String(err?.message || err || "error").slice(0, 80)}) — retry or reply below.`;
+          subEl.textContent = `! Submit error — reply below`;
+          optsRow.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+        } finally {
+          busy = false;
+          if (didAnswer) scheduleHide(2400, { afterAnswer: true });
+        }
+      });
+      optsRow.appendChild(btn);
+    }
+  }
+
+  function renderPayload(payload = {}, { instant = false, record = true } = {}) {
+    if (stepTimer) { clearInterval(stepTimer); stepTimer = null; }
+    cancelHide();
+    const full = String(payload.text || "").trim();
+    if (!full) return;
+    activePayload = payload;
+    if (record) {
+      bubbleLog.push(payload);
+      if (bubbleLog.length > 20) bubbleLog.shift();
+      logPos = -1;
+    }
+    updatePortrait(payload);
+    updatePriority(payload);
+    const agent = String(payload.agent || "aither").toUpperCase();
+    spiritLbl.textContent = `✦ ${agent}`;
+    const originParts = [payload.category || payload.source || "awdesk"];
+    if (payload.host && !String(payload.source || "").toLowerCase().includes(String(payload.host).toLowerCase())) {
+      originParts.push(payload.host);
+    }
+    if (payload.cardId) originParts.push(payload.cardId);
+    originPill.textContent = originParts.join(" · ");
+    originPill.title = originPill.textContent;
+
+    activeThreadUrl = resolveThreadUrl(payload);
+    threadBtn.classList.toggle("show", Boolean(activeThreadUrl));
+
+    const facts = Array.isArray(payload.facts) ? payload.facts.filter(Boolean) : [];
+    const links = Array.isArray(payload.links) ? payload.links.filter(Boolean) : [];
+    const detailLines = [];
+    if (payload.summary && payload.summary.trim() !== full) detailLines.push(payload.summary.trim().slice(0, 600));
+    for (const f of facts.slice(0, 8)) detailLines.push(`• ${String(f).slice(0, 240)}`);
+    for (const lk of links.slice(0, 3)) {
+      const u = typeof lk === "string" ? lk : String(lk?.url || "");
+      if (u) detailLines.push(`↗ ${u}`);
+    }
+    const hasCtx = Boolean(payload.title || detailLines.length);
+    ctxTitle.textContent = payload.title || "";
+    ctxDetail.textContent = detailLines.join("\n");
+    ctxBox.classList.toggle("show", hasCtx);
+
+    renderOptions(payload);
+
+    const mustPersist = payload.persistent !== undefined
+      ? Boolean(payload.persistent)
+      : Boolean(payload.cardId || (Array.isArray(payload.options) && payload.options.length) || full.includes("?"));
+    setPinned(mustPersist);
+
+    const last = history[history.length - 1];
+    if (!instant && last && last.role === "assistant" && last.text === full) return;
+    if (instant) threadEl.innerHTML = "";
+    history.push({ role: "assistant", text: full });
+    const node = appendMsg("ai", instant ? full : "");
+    if (instant) return;
+
+    const durationMs = Math.max(800, Number(payload.durationMs || Math.max(1200, full.split(/\s+/).length * 260)));
+    const words = full.split(/\s+/);
+    subEl.textContent = "● speaking…";
+    let idx = 0;
+    const perWord = Math.max(35, Math.min(260, Math.floor(durationMs / Math.max(1, words.length))));
+    stepTimer = setInterval(() => {
+      idx += 1;
+      node.textContent = words.slice(0, idx).join(" ");
+      cardBody.scrollTop = cardBody.scrollHeight;
+      if (idx >= words.length) {
+        clearInterval(stepTimer);
+        stepTimer = null;
+        if (pinned) {
+          subEl.textContent = "● waiting on you · pinned (× to close)";
+        } else {
+          subEl.textContent = engaged ? "your turn · Enter to reply" : "auto-closes in 12s · Pin to keep";
+          scheduleHide(12000);
+        }
+      }
+    }, perWord);
+  }
+
+  async function dispatchAutonomousFix(directive, waitEl) {
+    const p = activePayload || {};
+    const card = {
+      id: p.cardId || "",
+      title: p.title || "",
+      summary: p.text || "",
+      source: p.source || "awdesk",
+      host: p.host || "local",
+      facts: Array.isArray(p.facts) ? p.facts : [],
+    };
+    subEl.textContent = "dispatching autonomous fix (Copilot Fusion + agents)…";
+    const res = await api.fixCard?.(card, directive);
+    waitEl.classList.remove("thinking");
+    if (res && res.ok) {
+      const sess = res.session ? `session ${res.session}` : (res.backend || "harness");
+      const head = `Dispatched autonomous fix (${sess}) — Fusion + agents → Issue → Code Fix → PR → Review → Notify.`;
+      const body = String(res.reply || "").trim();
+      const out = body ? `${head}\n\n${body}` : head;
+      waitEl.textContent = out;
+      history.push({ role: "assistant", text: out });
+      subEl.textContent = "autonomous fix dispatched · pinned";
+    } else {
+      const err = String((res && (res.error || res.reply)) || "Could not dispatch autonomous fix.");
+      waitEl.textContent = err;
+      history.push({ role: "assistant", text: err });
+      subEl.textContent = "dispatch failed · pinned";
+    }
+  }
+
+  fixBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    const directive = "Go fix this end-to-end: diagnose, file/update issue, fix in isolated worktree with test, open PR, review, and notify me when ready.";
+    engaged = true;
+    setPinned(true);
+    busy = true;
+    cancelHide();
+    sendBtn.disabled = true;
+    if (fixBtn) fixBtn.disabled = true;
+    appendMsg("me", "Fix with Aither");
+    history.push({ role: "user", text: directive });
+    const waitEl = appendMsg("ai", "Dispatching autonomous fix (Copilot Fusion + local/platform agents)…", "thinking");
+    try {
+      await dispatchAutonomousFix(directive, waitEl);
+    } catch {
+      waitEl.classList.remove("thinking");
+      waitEl.textContent = "Autonomous dispatch unavailable — check :8362 harness daemon.";
+      subEl.textContent = "offline · pinned";
+    } finally {
+      busy = false;
+      sendBtn.disabled = false;
+      if (fixBtn) fixBtn.disabled = false;
+      cardBody.scrollTop = cardBody.scrollHeight;
+    }
+  });
+
+  async function sendReply() {
+    const text = replyIn.value.trim();
+    if (!text || busy) return;
+    engaged = true;
+    setPinned(true);
+    busy = true;
+    cancelHide();
+    replyIn.value = "";
+    sendBtn.disabled = true;
+    if (fixBtn) fixBtn.disabled = true;
+    appendMsg("me", text);
+    history.push({ role: "user", text });
+    const isAction = isCardActionDirective(text);
+    const waitEl = appendMsg("ai", isAction ? "Dispatching autonomous fix (Copilot Fusion + agents)…" : "Thinking…", "thinking");
+    subEl.textContent = isAction ? "dispatching…" : "thinking…";
+    try {
+      if (isAction && typeof api.fixCard === "function") {
+        await dispatchAutonomousFix(text, waitEl);
+        return;
+      }
+      const p = activePayload || {};
+      const ctxHdr = p.title || p.cardId ? `Context [${p.source || "awdesk"} · ${p.host || "local"}${p.cardId ? " · " + p.cardId : ""}]: ${p.title || ""}\n` : "";
+      const ctx = history.slice(-6).map((m) => `${m.role === "user" ? "David" : "Aither"}: ${m.text}`).join("\n");
+      const prompt = history.length > 1
+        ? `${ctxHdr}Continue this live desktop conversation directly and concisely (2-3 sentences).\n\n${ctx}\n\nRespond to David's latest message.`
+        : `${ctxHdr}${text}`;
+      const reply = await api.ask?.(prompt, true);
+      const ans = String(reply || "I didn't get a response from the local model.").trim();
+      waitEl.classList.remove("thinking");
+      waitEl.textContent = ans;
+      history.push({ role: "assistant", text: ans });
+      subEl.textContent = "pinned · Enter to reply";
+    } catch {
+      waitEl.classList.remove("thinking");
+      waitEl.textContent = "Local model unavailable — try again or open awcopilot.";
+      subEl.textContent = "offline · pinned";
+    } finally {
+      busy = false;
+      sendBtn.disabled = false;
+      if (fixBtn) fixBtn.disabled = false;
+      cardBody.scrollTop = cardBody.scrollHeight;
+      replyIn.focus();
+    }
+  }
+
+  sendBtn.addEventListener("click", sendReply);
+  replyIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void sendReply(); }
+    else if (e.key === "Escape") { api.run?.("bubble.close"); }
+  });
+
+  api.onBubble?.((payload = {}) => renderPayload(payload, { instant: false, record: true }));
+  api.onBubbleResolved?.((info = {}) => {
+    const cid = String(info.cardId || info.card_id || "").trim();
+    const curId = String(activePayload?.cardId || "").trim();
+    if (cid && curId && cid !== curId) return;
+    if (busy) return;
+    answered = true;
+    engaged = false;
+    setPinned(false);
+    optsRow.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    const why = String(info.reason || "Answered on another device").trim();
+    subEl.textContent = `✓ ${why} · Closing…`;
+    scheduleHide(1200, { afterAnswer: true });
+  });
+})();
+</script>
+</body>
+</html>

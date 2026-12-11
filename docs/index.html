@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>aitheros-ui — AitherOS DarkGlass Design System &amp; Desktop Surfaces</title>
+  <meta name="description" content="The unified AitherOS DarkGlass design system, live-changeable 6-preset color engine, and cross-platform desktop UI/UX surfaces across Web (awkit), Linux (awnix), and Windows (awdesk).">
+  <meta property="og:title" content="aitheros-ui — AitherOS DarkGlass Design System &amp; Desktop Surfaces">
+  <meta property="og:description" content="The unified AitherOS DarkGlass design system, live-changeable 6-preset color engine, and cross-platform desktop UI/UX surfaces across Web (awkit), Linux (awnix), and Windows (awdesk).">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://aitherium.github.io/aitheros-ui/">
+  <meta name="theme-color" content="#07080B">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cpolygon points='256,110 390,350 122,350' fill='none' stroke='%235EC9CC' stroke-width='30' stroke-linejoin='round'/%3E%3Ccircle cx='256' cy='262' r='50' fill='%235EC9CC'/%3E%3Ccircle cx='256' cy='262' r='24' fill='%2307080B'/%3E%3C/svg%3E">
+  <style>
+/* Aitherium Obsidian Family Style — self-contained, zero external CDNs */
+:root {
+  --bg: #07080B;
+  --surface: #0C0E13;
+  --surface-2: #11141C;
+  --ink: #EDEFF5;
+  --dim: rgba(237, 239, 245, 0.64);
+  --faint: rgba(237, 239, 245, 0.38);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --accent: #5EC9CC;
+  --accent-glow: rgba(94, 201, 204, 0.32);
+  --accent-wash: rgba(94, 201, 204, 0.10);
+  --sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --maxw: 1080px;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  padding-bottom: 76px;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+/* Top menubar matching Aitherium Family Kit */
+.fk-menubar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 20px;
+  background: rgba(7, 8, 11, 0.94);
+  border-bottom: 1px solid var(--hairline);
+}
+.fk-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font: 600 14px/1 var(--sans);
+  letter-spacing: -0.01em;
+}
+.fk-brand:hover { text-decoration: none; color: var(--ink); }
+.fk-sp { flex: 1; }
+.fk-links {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.fk-links a {
+  font: 400 13px/1 var(--sans);
+  color: var(--dim);
+}
+.fk-links a:hover {
+  color: var(--ink);
+  text-decoration: none;
+}
+.fk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--bg);
+  font: 500 12px/1 var(--mono);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.fk-pill:hover {
+  text-decoration: none;
+  color: var(--bg);
+  box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+/* Main Obsidian OS window */
+.fk-shell {
+  max-width: var(--maxw);
+  margin: 24px auto 0;
+  padding: 0 16px;
+}
+.fk-window {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.fk-titlebar {
+  position: relative;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 44px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--hairline);
+}
+.fk-titlebar::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 1px solid var(--faint);
+}
+.fk-title {
+  font: 400 12px/1 var(--mono);
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fk-title b {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* Hero */
+.hero {
+  padding: 40px 36px 32px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface);
+}
+.hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 11px/1 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 14px;
+}
+.hero-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent-glow);
+}
+.hero h1 {
+  margin: 0 0 12px;
+  font: 600 clamp(2rem, 4.2vw, 3rem)/1.12 var(--sans);
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+.hero-tagline {
+  margin: 0 0 22px;
+  max-width: 72ch;
+  font: 400 clamp(1rem, 1.6vw, 1.15rem)/1.55 var(--sans);
+  color: var(--dim);
+}
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 22px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  font: 400 12px/1 var(--mono);
+  color: var(--dim);
+}
+.badge b {
+  color: var(--ink);
+  font-weight: 500;
+}
+.hero-cmd {
+  margin: 0 0 22px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--hairline-strong);
+  font: 400 13px/1.55 var(--mono);
+  color: var(--ink);
+  overflow-x: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.hero-cmd code {
+  background: none;
+  padding: 0;
+  border: 0;
+  color: var(--ink);
+  font-family: var(--mono);
+  white-space: pre;
+}
+.hero-cmd .prompt {
+  color: var(--accent);
+  user-select: none;
+  margin-right: 8px;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: var(--radius-sm);
+  font: 500 13px/1 var(--mono);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg);
+  color: var(--ink);
+  text-decoration: none;
+}
+.btn:hover {
+  text-decoration: none;
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+.btn-primary:hover {
+  color: var(--bg);
+  box-shadow: 0 0 0 3px var(--accent-wash);
+}
+
+/* Rendered README body */
+.readme {
+  padding: 32px 36px 40px;
+  background: var(--surface);
+}
+.readme > :first-child { margin-top: 0; }
+.readme h1, .readme h2, .readme h3, .readme h4 {
+  color: var(--ink);
+  font-family: var(--sans);
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  margin-top: 1.8em;
+  margin-bottom: 0.6em;
+}
+.readme h1 {
+  font-size: 1.7rem;
+  padding-bottom: 0.4em;
+  border-bottom: 1px solid var(--hairline);
+}
+.readme h2 {
+  font-size: 1.3rem;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--hairline);
+}
+.readme h3 { font-size: 1.08rem; }
+.readme p, .readme li {
+  color: rgba(237, 239, 245, 0.86);
+  font-size: 0.96rem;
+}
+.readme ul, .readme ol {
+  padding-left: 1.5rem;
+}
+.readme li + li {
+  margin-top: 0.35rem;
+}
+.readme strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.readme code {
+  font-family: var(--mono);
+  font-size: 0.86em;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  padding: 0.14em 0.42em;
+  color: var(--ink);
+}
+.readme pre, .readme .highlight pre {
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+  overflow-x: auto;
+  font: 400 13px/1.55 var(--mono);
+  color: var(--ink);
+  margin: 14px 0;
+}
+.readme pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+}
+.readme .pl-c { color: var(--faint); }
+.readme .pl-s, .readme .pl-pds { color: var(--accent); }
+.readme img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  display: block;
+  margin: 16px 0;
+}
+.readme table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 16px 0;
+  font-size: 0.92rem;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.readme th, .readme td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+  vertical-align: top;
+}
+.readme th {
+  font: 500 12px/1.3 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  background: var(--surface-2);
+}
+.readme tr:last-child td {
+  border-bottom: 0;
+}
+.readme blockquote {
+  margin: 16px 0;
+  padding: 10px 16px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg);
+  color: var(--dim);
+}
+
+/* Footer */
+.site-footer {
+  max-width: var(--maxw);
+  margin: 18px auto 0;
+  padding: 18px 20px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font: 400 12px/1.5 var(--mono);
+  color: var(--dim);
+}
+.site-footer a { color: var(--dim); }
+.site-footer a:hover { color: var(--accent); }
+
+/* Bottom dock matching Aitherium Family Kit */
+.fk-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  min-height: 50px;
+  padding: 6px 12px calc(6px + env(safe-area-inset-bottom));
+  background: var(--bg);
+  border-top: 1px solid var(--hairline);
+  overflow-x: auto;
+}
+.fk-dock a {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font: 400 12px/1 var(--mono);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.fk-dock a:hover {
+  color: var(--ink);
+  background: var(--surface);
+  text-decoration: none;
+}
+.fk-dock a[aria-current="page"] {
+  color: var(--ink);
+}
+.fk-dock a[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+@media (max-width: 680px) {
+  .fk-links { display: none; }
+  .hero { padding: 26px 20px 22px; }
+  .readme { padding: 22px 20px 28px; }
+  .readme table { display: block; overflow-x: auto; }
+}
+
+  </style>
+</head>
+<body>
+  <header class="fk-menubar">
+    <a class="fk-brand" href="https://aitherium.github.io/aitheros-ui/">
+      <svg class="fk-mark" viewBox="0 0 512 512" width="20" height="20" aria-hidden="true"><polygon points="256,110 390,350 122,350" fill="none" stroke="#5EC9CC" stroke-width="30" stroke-linejoin="round"/><circle cx="256" cy="262" r="50" fill="#5EC9CC"/><circle cx="256" cy="262" r="24" fill="#07080B"/></svg>
+      <span>Aitherium / aitheros-ui</span>
+    </a>
+    <span class="fk-sp"></span>
+    <nav class="fk-links" aria-label="Primary">
+      <a href="#readme">README</a>
+      <a href="https://github.com/Aitherium/aitheros-ui">GitHub</a>
+      <a href="https://github.com/Aitherium/aitheros-ui/releases">Releases</a>
+      <a href="https://aitherium.com">Aitherium</a>
+    </nav>
+    <a class="fk-pill" href="https://github.com/Aitherium/aitheros-ui">source</a>
+  </header>
+
+  <main class="fk-shell">
+    <section class="fk-window" aria-label="aitheros-ui">
+      <div class="fk-titlebar">
+        <span class="fk-title"><b>aitheros-ui</b> — aitherium.github.io/aitheros-ui (main)</span>
+      </div>
+
+      <div class="hero">
+        <div class="hero-kicker"><span class="hero-dot"></span>Aitherium · DarkGlass Design System</div>
+        <h1>AitherOS UI (aitheros-ui)</h1>
+        <p class="hero-tagline">The unified AitherOS DarkGlass design system, live-changeable 6-preset color engine, and cross-platform desktop UI/UX surfaces across Web (awkit), Linux (awnix), and Windows (awdesk).</p>
+        <div class="badges">
+          <span class="badge"><span>surfaces</span><b>Web · awnix · awdesk</b></span>
+          <span class="badge"><span>presets</span><b>6 DarkGlass Palettes</b></span>
+          <span class="badge"><span>license</span><b>Apache-2.0</b></span>
+          <span class="badge"><span>repo</span><b>Aitherium/aitheros-ui</b></span>
+        </div>
+        <div class="hero-cmd" role="region" aria-label="Quick start command">
+          <code><span class="prompt">$</span>git clone https://github.com/Aitherium/aitheros-ui.git</code>
+        </div>
+        <div class="actions">
+          <a class="btn btn-primary" href="#readme">Explore Tokens</a>
+          <a class="btn" href="https://github.com/Aitherium/aitheros-ui">GitHub Repository</a>
+          <a class="btn" href="https://github.com/Aitherium/aitheros-ui/releases">Releases</a>
+        </div>
+      </div>
+
+      <article id="readme" class="readme">
+<!-- README:START -->
+<h1 dir="auto">AitherOS UI (<code class="notranslate">aitheros-ui</code>)</h1>
+<p dir="auto">The unified <strong>AitherOS DarkGlass</strong> design system, live-changeable color engine, and cross-platform desktop UI/UX surfaces for <strong>AitherOS</strong> across Web (<code class="notranslate">awkit</code>), Linux (<code class="notranslate">awnix</code>), and Windows (<code class="notranslate">awdesk</code>).</p>
+<h2 dir="auto">What's Inside</h2>
+<ul dir="auto">
+<li><strong><code class="notranslate">tokens/</code></strong> — Canonical DarkGlass CSS custom properties (<code class="notranslate">darkglass.css</code>) and shared 6-preset live palette schema (<code class="notranslate">presets.json</code> → <code class="notranslate">~/.aither/darkglass-theme.json</code>).</li>
+<li><strong><code class="notranslate">packages/awkit-theme/</code></strong> — React <code class="notranslate">ThemeProvider</code> + <code class="notranslate">awkit-vars.css</code> with WCAG-checked DarkGlass tokens, <code class="notranslate">DARKGLASS_PRESETS</code>, and persistent runtime <code class="notranslate">setPaletteColors()</code>.</li>
+<li><strong><code class="notranslate">desktop/gtk/</code></strong> — Native GTK3/GTK4 DarkGlass stylesheet (<code class="notranslate">gtk-darkglass.css</code>) for Linux file dialogs and desktop apps.</li>
+<li><strong><code class="notranslate">desktop/windows/</code></strong> — Windows <code class="notranslate">awdesk</code> DarkGlass shells: left rail (<code class="notranslate">encasing-shell-left.html</code>), 3-row F1–F10 MMO hotbar (<code class="notranslate">encasing-shell-hotbar.html</code>), and simplified customer wrapper (<code class="notranslate">gargbot-shell.html</code>).</li>
+<li><strong><code class="notranslate">desktop/linux/</code></strong> — Linux <code class="notranslate">awnix</code> desktop launchers (<code class="notranslate">awnix-strata-files</code>).</li>
+</ul>
+<h2 dir="auto">Live Changeable Colors</h2>
+<p dir="auto">All surfaces read from the same 6-preset DarkGlass palette schema (<code class="notranslate">obsidian</code>, <code class="notranslate">aither-gold</code>, <code class="notranslate">emerald-ops</code>, <code class="notranslate">crimson-ops</code>, <code class="notranslate">deep-violet</code>, <code class="notranslate">arctic-glass</code>) or any custom hex override persisted in <code class="notranslate">~/.aither/darkglass-theme.json</code> (desktop) and <code class="notranslate">localStorage</code> (<code class="notranslate">awkit-darkglass-override</code>, web).</p>
+<h2 dir="auto">License</h2>
+<p dir="auto">Apache-2.0 — see <a href="https://github.com/Aitherium/aitheros-ui/blob/main/LICENSE">LICENSE</a>.</p>
+<!-- README:END -->
+      </article>
+    </section>
+
+    <footer class="site-footer">
+      <span>Built from this repo's README — edit README.md and push to update.</span>
+      <span><a href="https://github.com/Aitherium/aitheros-ui">Aitherium/aitheros-ui</a> · Aitherium Obsidian</span>
+    </footer>
+  </main>
+
+  <nav class="fk-dock" aria-label="Aitherium family">
+  <a href="https://aitherium.com">aitherium.com</a>
+  <a href="https://aitherium.github.io/awnix/">awnix</a>
+  <a href="https://aitherium.github.io/awseal/">awseal</a>
+  <a href="https://aitherium.github.io/awzeal/">awzeal</a>
+  <a href="https://aitherium.github.io/aitheros-ui/" aria-current="page">aitheros-ui</a>
+  <a href="https://github.com/Aitherium">github</a>
+  </nav>
+</body>
+</html>

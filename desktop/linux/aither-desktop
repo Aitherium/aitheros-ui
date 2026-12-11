@@ -27,7 +27,9 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import re
@@ -40,6 +42,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -166,6 +169,31 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+_DESKTOP_CFG_LOCKS_GUARD = threading.Lock()
+_DESKTOP_CFG_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+@contextlib.contextmanager
+def _desktop_cfg_lock(cfg_path: Optional[Path] = None):
+    """Serialize desktop.json read-modify-write across threads (RLock) and processes (fcntl.flock)."""
+    p = (cfg_path or DESKTOP_CFG).resolve()
+    key = str(p)
+    with _DESKTOP_CFG_LOCKS_GUARD:
+        tlock = _DESKTOP_CFG_THREAD_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _DESKTOP_CFG_THREAD_LOCKS[key] = tlock
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    with tlock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -211,6 +239,19 @@ def is_zen_mode(cfg: Dict[str, Any]) -> bool:
 def get_top_bar_mode(cfg: Dict[str, Any]) -> str:
     mode = str(cfg.get("top_bar_mode") or "single").strip().lower()
     return "dual" if mode == "dual" else "single"
+
+
+def effective_top_bar_mode(cfg: Dict[str, Any]) -> str:
+    """Return active Waybar top-bar mode ('single' or 'dual').
+
+    Zen Mode stops Row 2 (`awnix-taskbar-top.service`), so Zen Mode must always render
+    the unified 32px single bar (`waybar-unified.jsonc` with inline `custom/win-0..5`
+    open-windows taskbar) even when `desktop.json` preserves `top_bar_mode='dual'` for
+    Command Mode — otherwise Zen Mode has zero taskbar anywhere on screen.
+    """
+    if is_zen_mode(cfg):
+        return "single"
+    return get_top_bar_mode(cfg)
 
 
 def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -263,6 +304,10 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
+                # Auto-heal legacy Zen Mode configs written by older builds that disabled bottom_dock:
+                # Zen Mode always keeps the real bottom AitherOS/GargBot <Taskbar/> unless user explicitly disabled it.
+                if is_zen_mode(cfg) and not cfg["modules"].get("bottom_dock", True) and not cfg.get("bottom_dock_user_disabled"):
+                    cfg["modules"]["bottom_dock"] = True
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
                     cfg["theme"] = raw["theme"]
@@ -361,35 +406,316 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
 """
 
 
-def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Resolve optional tenant brand metadata from desktop.json + ~/.aither/desk-tenant.json."""
+DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
+    "schema_version": 1,
+    "id": "aitherium",
+    "name": "Aitherium",
+    "brand": "Aitherium",
+    "brand_subtitle": "AitherOS",
+    "slug": "aitherium",
+    "tenant_id": "tnt_aitherium",
+    "portal_url": "https://app.aitherium.com",
+    "api_base_url": "https://api.aitherium.com",
+    "oidc_issuer": "https://idp.aitherium.com",
+    "accent": "#00e5ff",
+    "theme": "aitherium-obsidian",
+    "tier": "prime",
+}
+
+
+def _slugify_ws(val: str) -> str:
+    s = re.sub(r"^tnt_", "", str(val or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "aitherium"
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_workspace_record(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
     h = home or HOME
-    c = cfg if isinstance(cfg, dict) else {}
-    brand = str(c.get("brand") or "").strip()
-    tenant = str(c.get("tenant") or "").strip()
-    portal_url = str(c.get("portal_url") or "").strip()
-    subtitle = str(c.get("brand_subtitle") or "").strip()
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+    d_cfg = cfg if isinstance(cfg, dict) else _read_json_dict(cfg_path or (h / ".config" / "awnix" / "desktop.json"))
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
+    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = _slugify_ws(tenant_id or name or brand or "aitherium")
+
+    is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_platform = (
+        not is_garg
+        and slug in ("aitherium", "aither", "aitheros", "platform", "local")
+        and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
+        and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
+    )
+    if is_platform:
+        brand = "Aitherium"
+        name = "Aitherium"
+        slug = "aitherium"
+        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+    elif is_garg:
+        slug = "garg"
+        if not tenant_id:
+            tenant_id = "tnt_garg"
+        if not brand or brand.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
+            name = brand
+    else:
+        if not name:
+            name = brand or slug.replace("-", " ").title() or "Aitherium"
+        if not brand:
+            brand = name
+
+    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+    api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+    oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    accent_default = "#f4b740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
+    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
+    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+
+    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
+    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
+
     accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+    if not accent:
+        accent = accent_default
+
+    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    if isinstance(raw_th, dict):
+        theme_name = str(raw_th.get("preset") or theme_default)
+    else:
+        theme_name = str(raw_th or theme_default)
+
+    rec: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": brand_subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+    }
+    return rec
+
+
+def save_workspace_record(
+    target: Any,
+    *,
+    home: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Persist canonical ~/.aither/workspace.json and mirror active-workspace.json, desk-tenant.json & desktop.json.
+
+    Never writes layout_mode into workspace.json and never overwrites layout_mode or top_bar_mode in desktop.json.
+    """
+    h = home or HOME
+    cpath = cfg_path or (h / ".config" / "awnix" / "desktop.json")
+    tdict: Dict[str, Any] = dict(target) if isinstance(target, dict) else {"name": str(target or "Aitherium").strip()}
+    tdict.pop("layout_mode", None)
+    tdict.pop("top_bar_mode", None)
+
+    raw_name = str(tdict.get("name") or tdict.get("brand") or "").strip()
+    raw_slug = str(tdict.get("slug") or "").strip().lower()
+    raw_tid = str(tdict.get("tenant_id") or "").strip()
+    slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
+    is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
+    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+
+    def _valid_hex(val: Any, fallback: str) -> str:
+        s = str(val or "").strip()
+        return s.lower() if HEX_RE.match(s) else fallback.lower()
+
+    if is_platform:
+        slug = "aitherium"
+        name = "Aitherium"
+        brand = "Aitherium"
+        tenant_id = str(tdict.get("tenant_id") or "tnt_aitherium")
+        subtitle = str(tdict.get("brand_subtitle") or "AitherOS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "prime")
+    elif is_garg:
+        slug = "garg"
+        name = raw_name if (raw_name and raw_name.lower() not in ("garg", "aitherium", "aither", "aitheros")) else "GargBot"
+        brand = str(tdict.get("brand") or name or "GargBot")
+        if brand.lower() in ("garg", "aitherium", "aither", "aitheros"):
+            brand = "GargBot"
+        tenant_id = raw_tid or "tnt_garg"
+        subtitle = str(tdict.get("brand_subtitle") or "Garg Consulting")
+        portal_url = str(tdict.get("portal_url") or "https://garg.aitherium.com")
+        api_base_url = str(tdict.get("api_base_url") or "https://garg-api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#f4b740")
+        theme_name = str(tdict.get("theme") or "gargbot")
+        tier = str(tdict.get("tier") or "tenant")
+    else:
+        name = raw_name or slug.replace("-", " ").title() or "Aitherium"
+        brand = str(tdict.get("brand") or name)
+        tenant_id = raw_tid or f"tnt_{slug.replace('-', '_')}"
+        subtitle = str(tdict.get("brand_subtitle") or "Workspace")
+        portal_url = str(tdict.get("portal_url") or (f"https://{slug}.aitherium.com" if slug else "https://app.aitherium.com"))
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        theme_name = str(tdict.get("theme") or "aitherium-obsidian")
+        tier = str(tdict.get("tier") or "workspace")
+
+    oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ws_record: Dict[str, Any] = {
+        "schema_version": 1,
+        "id": str(tdict.get("id") or slug),
+        "name": name,
+        "brand": brand,
+        "brand_subtitle": subtitle,
+        "slug": slug,
+        "tenant_id": tenant_id,
+        "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
+        "accent": accent,
+        "theme": theme_name,
+        "tier": tier,
+        "updated_at": now_iso,
+    }
+    _atomic_write(h / ".aither" / "workspace.json", json.dumps(ws_record, indent=2) + "\n")
+
+    active_record = {
+        "id": ws_record["id"],
+        "name": ws_record["name"],
+        "slug": ws_record["slug"],
+        "tenant_id": ws_record["tenant_id"],
+        "portal_url": ws_record["portal_url"],
+        "api_base_url": ws_record["api_base_url"],
+        "oidc_issuer": ws_record["oidc_issuer"],
+        "updatedAt": now_iso,
+    }
+    _atomic_write(h / ".aither" / "active-workspace.json", json.dumps(active_record, indent=2) + "\n")
 
     dt_path = h / ".aither" / "desk-tenant.json"
-    if dt_path.is_file():
+    if is_platform:
         try:
-            dt = json.loads(dt_path.read_text(encoding="utf-8"))
-            if isinstance(dt, dict):
-                if not brand and dt.get("name"):
-                    brand = str(dt["name"]).strip()
-                if not tenant and dt.get("tenant_id"):
-                    tenant = str(dt["tenant_id"]).strip()
-                if not portal_url and dt.get("host"):
-                    portal_url = f"https://{str(dt['host']).strip()}"
-                if isinstance(dt.get("accent"), str) and HEX_RE.match(dt["accent"].strip()):
-                    accent = dt["accent"].strip().lower()
-        except Exception:
+            if dt_path.exists():
+                dt_path.unlink()
+        except OSError:
             pass
+    else:
+        host = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+        dt_obj = {
+            "host": host,
+            "name": brand,
+            "accent": accent,
+            "tenant_id": tenant_id,
+            "oidc_issuer": oidc_issuer,
+        }
+        _atomic_write(dt_path, json.dumps(dt_obj, indent=2) + "\n")
 
-    slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    # Sync brand/accent/theme into desktop.json WITHOUT overwriting layout_mode or top_bar_mode
+    with _desktop_cfg_lock(cpath):
+        existing_raw = _read_json_dict(cpath)
+        if is_platform:
+            existing_raw["brand"] = "Aitherium"
+            existing_raw["brand_subtitle"] = "AitherOS"
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        else:
+            existing_raw["brand"] = brand
+            existing_raw["brand_subtitle"] = subtitle
+            existing_raw["tenant"] = tenant_id
+            existing_raw["portal_url"] = portal_url
+            existing_raw["oidc_issuer"] = oidc_issuer
+        existing_raw["accent"] = accent
+        if isinstance(existing_raw.get("theme"), dict):
+            preset_vals = copy.deepcopy(PRESETS.get(theme_name, PRESETS["aitherium-obsidian"]))
+            existing_raw["theme"] = {"preset": theme_name, **preset_vals, "accent": accent}
+        else:
+            existing_raw["theme"] = theme_name
+        _atomic_write(cpath, json.dumps(existing_raw, indent=2) + "\n")
+    return ws_record
+
+
+def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve optional tenant brand metadata from workspace.json > active-workspace.json > desk-tenant.json > desktop.json."""
+    h = home or HOME
+    c = cfg if isinstance(cfg, dict) else {}
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    dt_host = str(dt_doc.get("host") or "").strip()
+    dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
+
+    brand = _first(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), c.get("brand"))
+    tenant = _first(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), c.get("tenant"))
+    portal_url = _first(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, c.get("portal_url"))
+    api_base_url = _first(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), c.get("api_base_url"))
+    oidc_issuer = _first(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), c.get("oidc_issuer"), DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+    subtitle = _first(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), c.get("brand_subtitle"))
+    accent = ""
+    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), c.get("accent")):
+        if isinstance(cand_acc, str) and HEX_RE.match(cand_acc.strip()):
+            accent = cand_acc.strip().lower()
+            break
+
+    slug = _first(ws_doc.get("slug"), aw_doc.get("slug"))
+    if not slug:
+        slug = re.sub(r"^tnt_", "", tenant.lower()).strip() if tenant else re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
     if not slug and brand:
         slug = re.sub(r"[^a-z0-9]+", "-", brand.lower()).strip("-")
+    if not brand and (slug == "garg" or "garg" in tenant.lower()):
+        brand = "GargBot"
+        if not tenant:
+            tenant = "tnt_garg"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
 
     if is_branded and slug == "garg":
@@ -397,8 +723,15 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
             subtitle = "Garg Consulting"
         if not portal_url:
             portal_url = "https://garg.aitherium.com"
+        if not api_base_url:
+            api_base_url = "https://garg-api.aitherium.com"
         if not accent:
             accent = "#f4b740"
+    elif not is_branded:
+        if not portal_url:
+            portal_url = DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+        if not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
 
     wp_path: Optional[Path] = None
     logo_path: Optional[Path] = None
@@ -427,6 +760,8 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         "slug": slug,
         "subtitle": subtitle,
         "portal_url": portal_url,
+        "api_base_url": api_base_url,
+        "oidc_issuer": oidc_issuer,
         "accent": accent,
         "wallpaper_path": str(wp_path) if wp_path else "",
         "logo_path": str(logo_path) if logo_path else "",
@@ -478,7 +813,7 @@ tooltip {{
 }}
 #workspaces button {{
     color: {muted};
-    padding: 0 7px;
+    padding: 0 5px;
     background: transparent;
 }}
 #workspaces button.active {{
@@ -501,11 +836,31 @@ tooltip {{
 #taskbar button.minimized {{ color: {muted}; font-style: italic; }}
 
 #custom-awsh, #custom-menu, #custom-files, #custom-terminal, #custom-vision,
-#custom-voice, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
+#custom-voice, #custom-fairy, #custom-posture, #clock, #pulseaudio, #network, #bluetooth,
 #battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout,
-#custom-user, #custom-recording {{
-    padding: 0 8px;
+#custom-inbox, #custom-user, #custom-recording, #custom-ws-add, #custom-workspace,
+#custom-hw, #custom-pulse, #custom-mode, #custom-minimized {{
+    padding: 0 6px;
     color: {fg_dim};
+}}
+#custom-ws-add {{
+    color: {muted};
+    font-weight: 700;
+    padding: 0 5px;
+}}
+#custom-ws-add:hover {{ color: {fg}; }}
+#custom-workspace {{
+    color: {fg};
+    font-weight: 600;
+    padding: 0 7px;
+    margin: 3px 3px;
+    border-radius: 6px;
+    background: {pill_bg};
+    border: 1px solid {border_hairline};
+}}
+#custom-workspace:hover {{
+    border-color: {_rgba(accent, 0.55)};
+    color: {fg};
 }}
 #custom-menu {{
     color: {menu_color};
@@ -542,17 +897,20 @@ tooltip {{
 #clock {{ color: {fg}; font-family: "JetBrains Mono", monospace; font-weight: 600; }}
 #battery.warning, #network.disconnected {{ color: {warn}; }}
 #battery.critical, #pulseaudio.muted {{ color: {urgent}; }}
+#custom-fairy.on {{ color: {accent}; }}
+#custom-inbox.waiting, #custom-inbox.call-dnd, #custom-fairy.call-dnd {{ color: {warn}; font-weight: 700; }}
+#custom-inbox.dnd, #custom-fairy.dnd {{ color: {urgent}; font-weight: 700; }}
 
-/* Unified 32px inline window strip (#custom-win-0..5 & #custom-nav-*) */
+/* Unified 32px inline window strip (#custom-win-0..3 & #custom-nav-*) */
 #custom-nav-left, #custom-nav-right {{
     background: {_rgba(accent, 0.10)};
     color: {accent};
     border: 1px solid {_rgba(accent, 0.30)};
     border-radius: 6px;
-    padding: 0 7px;
-    margin: 3px 2px;
+    padding: 0 5px;
+    margin: 3px 1px;
     font-weight: 600;
-    font-size: 9pt;
+    font-size: 8.5pt;
 }}
 #custom-nav-left.empty, #custom-nav-right.empty {{
     background: transparent;
@@ -567,10 +925,10 @@ tooltip {{
     color: {fg_dim};
     border: 1px solid {border_hairline};
     border-radius: 6px;
-    padding: 0 9px;
-    margin: 3px 2px;
+    padding: 0 6px;
+    margin: 3px 1px;
     min-height: 22px;
-    font-size: 9pt;
+    font-size: 8.5pt;
 }}
 #custom-win-0:hover, #custom-win-1:hover, #custom-win-2:hover,
 #custom-win-3:hover, #custom-win-4:hover, #custom-win-5:hover {{
@@ -594,6 +952,23 @@ tooltip {{
 }}
 #custom-win-0.empty, #custom-win-1.empty, #custom-win-2.empty,
 #custom-win-3.empty, #custom-win-4.empty, #custom-win-5.empty {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}}
+#custom-minimized.has-minimized {{
+    background: {_rgba(warn, 0.14)};
+    border: 1px solid {_rgba(warn, 0.45)};
+    color: {warn};
+    border-radius: 6px;
+    padding: 0 8px;
+    margin: 3px 2px;
+    font-weight: 600;
+    font-size: 9pt;
+}}
+#custom-minimized.empty {{
     background: transparent;
     border: none;
     padding: 0;
@@ -676,18 +1051,67 @@ def build_addreserved_cmd(zen: bool, monitor_name: str = "eDP-1") -> List[str]:
     return ["hyprctl", "keyword", "monitor", val]
 
 
-def apply_monitor_reserved(zen: bool, monitor_name: Optional[str] = None) -> None:
+def apply_monitor_reserved(
+    zen: bool,
+    monitor_name: Optional[str] = None,
+    *,
+    hotbar_reserves_native: bool = True,
+    bottom_dock_active: bool = False,
+) -> None:
     if not shutil.which("hyprctl"):
         return
     env = _hypr_env()
     mon = monitor_name or focused_monitor_name(env)
+    # awnix-mmo-hotbar reserves its own 56px bottom LayerShell exclusive_zone when running,
+    # so keep monitor addreserved at 0,0,0,0 to prevent double-reserving 112px (56 + 56).
+    # In Zen Mode (mmo_hotbar stopped, bottom_dock AitherOS Taskbar active), reserve 56px
+    # at the bottom via addreserved so tiled/maximized windows never slide behind the taskbar.
+    reserve_bottom = (not hotbar_reserves_native) and (bottom_dock_active or not zen)
     subprocess.run(
-        build_addreserved_cmd(zen, mon),
+        build_addreserved_cmd(not reserve_bottom, mon),
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     )
+
+
+def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
+    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock addreserved)."""
+    zen = is_zen_mode(cfg)
+    mods = cfg.get("modules") or {}
+    has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
+    hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
+    dock_on = bool(mods.get("bottom_dock", True))
+    apply_monitor_reserved(
+        zen,
+        monitor_name=monitor_name,
+        hotbar_reserves_native=hotbar_on,
+        bottom_dock_active=dock_on,
+    )
+
+
+def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
+    """Close pinned floating AitherVeil/tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
+    if shutil.which("hyprctl"):
+        subprocess.run(
+            [
+                "hyprctl",
+                "dispatch",
+                "closewindow",
+                r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+            ],
+            env=env or _hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    pid = _proc_running(r"\.aitherium\.com/embed/taskbar")
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -845,14 +1269,14 @@ def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]
         return raw_text
 
 
-def sync_waybar_config(
+def _sync_waybar_config_with_change(
     top_bar_mode: str,
     *,
     waybar_dir: Optional[Path] = None,
     src_dir: Optional[Path] = None,
     brand_info: Optional[Dict[str, Any]] = None,
-) -> Optional[Path]:
-    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+) -> Tuple[Optional[Path], bool]:
+    """Atomically sync ~/.config/waybar/config.jsonc and report whether contents changed."""
     wb_dir = waybar_dir or WAYBAR_DIR
     wb_dir.mkdir(parents=True, exist_ok=True)
     fname = "waybar-unified.jsonc" if top_bar_mode == "single" else "waybar.jsonc"
@@ -865,10 +1289,32 @@ def sync_waybar_config(
     ]
     src = next((c for c in candidates if c is not None and c.is_file()), None)
     if src is None:
-        return None
+        return None, False
     dst = wb_dir / "config.jsonc"
     text = _brand_waybar_config_text(src.read_text(encoding="utf-8"), brand_info)
+    try:
+        if dst.is_file() and dst.read_text(encoding="utf-8") == text:
+            return dst, False
+    except OSError:
+        pass
     _atomic_write(dst, text)
+    return dst, True
+
+
+def sync_waybar_config(
+    top_bar_mode: str,
+    *,
+    waybar_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    brand_info: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
+    """Atomically sync ~/.config/waybar/config.jsonc from waybar-unified.jsonc (single) or waybar.jsonc (dual)."""
+    dst, _ = _sync_waybar_config_with_change(
+        top_bar_mode,
+        waybar_dir=waybar_dir,
+        src_dir=src_dir,
+        brand_info=brand_info,
+    )
     return dst
 
 
@@ -881,15 +1327,15 @@ def apply_topbar_mode(
     src_dir: Optional[Path] = None,
 ) -> str:
     mode = get_top_bar_mode(cfg)
-    zen = is_zen_mode(cfg)
+    eff_mode = effective_top_bar_mode(cfg)
     brand_info = resolve_brand_info(cfg)
-    sync_waybar_config(mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
+    sync_waybar_config(eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=brand_info)
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
     tdir = theme_dir or THEME_DIR
     _atomic_write(tdir / "waybar.css", wb_css)
     _atomic_write(tdir / "waybar-unified.css", wb_css)
     if reload_services and shutil.which("systemctl"):
-        if mode == "single" or zen:
+        if eff_mode == "single":
             subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         else:
             subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
@@ -1175,7 +1621,7 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
     zen = is_zen_mode(cfg)
-    top_bar_mode = get_top_bar_mode(cfg)
+    eff_top_bar_mode = effective_top_bar_mode(cfg)
     unified = is_unified_shell_enabled(cfg_dir)
     st["unified_shell"] = unified
 
@@ -1188,16 +1634,19 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         st["bottom_dock"] = False
         st["right_rail"] = False
     else:
-        # Top bar & Row 2 taskbar enforcement
-        sync_waybar_config(top_bar_mode, brand_info=resolve_brand_info(cfg))
+        # Top bar & Row 2 taskbar enforcement (Zen always renders unified 32px inline taskbar)
+        _, wb_changed = _sync_waybar_config_with_change(eff_top_bar_mode, brand_info=resolve_brand_info(cfg))
         if not _unit_active("awnix-waybar-top.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
-        if top_bar_mode == "single" or zen:
+        elif wb_changed:
+            subprocess.run(["systemctl", "--user", "restart", "awnix-waybar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        if eff_top_bar_mode == "single":
             if _unit_active("awnix-taskbar-top.service"):
                 subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         else:
             if not _unit_active("awnix-taskbar-top.service"):
                 subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
+        apply_monitor_reserved_for_cfg(cfg)
 
     # 1. Desktop canvas (systemd user unit)
     if mods.get("canvas", True):
@@ -1264,6 +1713,8 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                         os.kill(pid, signal.SIGTERM)
                     except Exception:
                         pass
+                if key == "bottom_dock":
+                    _close_embed_taskbar_windows()
                 st[key] = False
 
         rh_pid = _proc_running("awnix-shell-mode --right-handle")
@@ -1343,7 +1794,7 @@ def run_daemon() -> int:
     }
     save_config(state["config"])
     apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
-    apply_monitor_reserved(is_zen_mode(state["config"]))
+    apply_monitor_reserved_for_cfg(state["config"])
     state["modules"] = reconcile_modules(state["config"])
     state["last_theme_sync"] = time.time()
 
@@ -1532,6 +1983,11 @@ def run_daemon() -> int:
                     if isinstance(data.get("modules"), dict):
                         for k, v in data["modules"].items():
                             state["config"]["modules"][k] = bool(v)
+                            if k == "bottom_dock":
+                                if bool(v):
+                                    state["config"].pop("bottom_dock_user_disabled", None)
+                                elif "layout_mode" not in data:
+                                    state["config"]["bottom_dock_user_disabled"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
@@ -1540,8 +1996,8 @@ def run_daemon() -> int:
                         apply_theme(resolve_theme_dict(state["config"]), sync_live_file=True)
                     if topbar_changed:
                         apply_topbar_mode(state["config"], reload_services=True)
-                    if layout_changed:
-                        apply_monitor_reserved(is_zen_mode(state["config"]))
+                    if layout_changed or isinstance(data.get("modules"), dict):
+                        apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
@@ -1551,7 +2007,7 @@ def run_daemon() -> int:
                     state["config"] = load_config()
                     apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
                     apply_topbar_mode(state["config"], reload_services=True)
-                    apply_monitor_reserved(is_zen_mode(state["config"]))
+                    apply_monitor_reserved_for_cfg(state["config"])
                     state["modules"] = reconcile_modules(state["config"])
                     self._send(200, json.dumps({"ok": True, "modules": state["modules"]}).encode())
                 else:
@@ -1588,7 +2044,7 @@ def run_daemon() -> int:
                             watch_mtimes[DESKTOP_CFG] = mt
                             state["config"] = load_config()
                             apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
-                            apply_monitor_reserved(is_zen_mode(state["config"]))
+                            apply_monitor_reserved_for_cfg(state["config"])
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
                                 watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
@@ -1639,7 +2095,6 @@ def apply_layout_command(
     live: bool = True,
 ) -> Dict[str, Any]:
     """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
-    cfg = load_config(cfg_path)
     norm = target_layout.strip().lower()
     if norm in ("zen", "minimal"):
         target = "zen" if norm == "zen" else "minimal"
@@ -1648,23 +2103,28 @@ def apply_layout_command(
         target = "command" if norm == "command" else "desktop"
         zen = False
 
-    cfg["layout_mode"] = target
-    if zen:
-        cfg["modules"]["left_rail"] = False
-        cfg["modules"]["right_rail"] = False
-        cfg["modules"]["mmo_hotbar"] = False
-        cfg["modules"]["bottom_dock"] = False
-        cfg["modules"]["canvas"] = False
-    else:
-        cfg["modules"]["left_rail"] = True
-        cfg["modules"]["right_rail"] = False
-        cfg["modules"]["mmo_hotbar"] = True
-        cfg["modules"]["bottom_dock"] = True
-        cfg["modules"]["canvas"] = True
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["layout_mode"] = target
+        if zen:
+            cfg["modules"]["left_rail"] = False
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = False
+            cfg["modules"]["bottom_dock"] = True
+            cfg["modules"]["canvas"] = False
+        else:
+            cfg["modules"]["left_rail"] = True
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = True
+            cfg["modules"]["bottom_dock"] = True
+            cfg["modules"]["canvas"] = True
 
-    save_config(cfg, cfg_path)
+        save_config(cfg, cfg_path)
     top_bar_mode = get_top_bar_mode(cfg)
-    sync_waybar_config(top_bar_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg))
+    eff_mode = effective_top_bar_mode(cfg)
+    _, wb_changed = _sync_waybar_config_with_change(
+        eff_mode, waybar_dir=waybar_dir, src_dir=src_dir, brand_info=resolve_brand_info(cfg)
+    )
     wb_css = render_waybar_css(resolve_theme_dict(cfg))
     tdir = theme_dir or THEME_DIR
     _atomic_write(tdir / "waybar.css", wb_css)
@@ -1672,7 +2132,8 @@ def apply_layout_command(
 
     if live:
         if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "start", "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wb_action = "restart" if wb_changed else "start"
+            subprocess.run(["systemctl", "--user", wb_action, "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if zen:
             if shutil.which("systemctl"):
                 subprocess.run(
@@ -1688,16 +2149,23 @@ def apply_layout_command(
             try:
                 out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
                 for ln in out_ps.splitlines():
-                    if any(k in ln for k in ("awnix-shell-mode", "awnix-mmo-hotbar")) and "awk" not in ln:
+                    if (
+                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-mmo-hotbar"))
+                        and "awk" not in ln
+                    ):
                         try:
                             os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
                         except Exception:
                             pass
             except Exception:
                 pass
-            apply_monitor_reserved(True)
+            lbin = HOME / ".local/bin"
+            # Keep the real AitherOS / GargBot bottom Taskbar alive in Zen Mode with 56px bottom reserve.
+            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=True)
+            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --bottom-dock"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
             if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Full-bleed apps · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "AitherOS Taskbar + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             if shutil.which("systemctl"):
                 if top_bar_mode == "single":
@@ -1705,12 +2173,15 @@ def apply_layout_command(
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            apply_monitor_reserved(False)
             lbin = HOME / ".local/bin"
-            if (lbin / "awnix-mmo-hotbar").exists():
+            has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
+            apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar)
+            if has_hotbar:
                 _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
             if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
                 _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
+            if (lbin / "awnix-shell-mode").exists() and cfg.get("modules", {}).get("bottom_dock", True) and not _proc_running("awnix-shell-mode --bottom-dock"):
+                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
             if shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1719,7 +2190,102 @@ def apply_layout_command(
             apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "theme": cfg.get("theme")}
+    return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
+
+
+_CUSTOMER_INTERNAL_GAME_IDS = frozenset({
+    "darkmatters",
+    "ctrl-darkmatters",
+    "saga-studio",
+    "ctrl-saga",
+    "world-studio-web",
+    "saga",
+})
+
+
+def _is_customer_hidden_game_entry(entry: Dict[str, Any]) -> bool:
+    rid = str(entry.get("id") or "").strip().lower()
+    target = str(entry.get("target") or "").strip().lower()
+    label = str(entry.get("label") or entry.get("title") or "").strip().lower()
+    cmd = str(entry.get("cmd") or "").strip().lower()
+    if rid in _CUSTOMER_INTERNAL_GAME_IDS or target in _CUSTOMER_INTERNAL_GAME_IDS:
+        return True
+    if "darkmatter" in label or "dark matters" in label or "darkmatters" in cmd or "dark-matters" in cmd:
+        return True
+    if "saga.aitherium.com" in cmd or label == "saga" or label.startswith("saga +"):
+        return True
+    return False
+
+
+def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Strip internal Aitherium game/RPG launchers (Dark Matters, Saga, World Studio) for customer tenants."""
+    result = {"removed_desktops": [], "hotbar_updated": False, "rolodex_updated": False}
+    if not (isinstance(binfo, dict) and binfo.get("is_branded")):
+        return result
+    h = home or Path.home()
+    apps_dir = h / ".local/share/applications"
+    for fname in ("dark-matters.desktop", "saga-studio.desktop"):
+        p = apps_dir / fname
+        if p.exists():
+            try:
+                p.unlink()
+                result["removed_desktops"].append(fname)
+            except OSError:
+                pass
+
+    brand_name = str(binfo.get("brand") or "Workspace").strip() or "Workspace"
+    accent = str(binfo.get("accent") or "#F4B740").strip() or "#F4B740"
+    portal_url = str(binfo.get("portal_url") or "").strip()
+
+    hb_path = h / ".config/awnix/mmo-hotbar-v2.json"
+    if hb_path.is_file():
+        try:
+            hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
+            changed = False
+            if isinstance(hb, dict):
+                for _k, items in list(hb.items()):
+                    if isinstance(items, list):
+                        for it in items:
+                            if isinstance(it, dict) and _is_customer_hidden_game_entry(it):
+                                lbl = str(it.get("label") or "").lower()
+                                cmd = str(it.get("cmd") or "").lower()
+                                if ("saga" in lbl or "saga.aitherium.com" in cmd) and portal_url:
+                                    it["label"] = brand_name
+                                    it["cmd"] = f"~/.local/bin/awnix-open-app {portal_url}"
+                                    it["color"] = accent
+                                    it["match"] = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
+                                else:
+                                    it["label"] = f"{brand_name} Desk"
+                                    it["cmd"] = "/usr/bin/awdesk"
+                                    it["color"] = accent
+                                    it["match"] = "Desk"
+                                changed = True
+            if changed:
+                hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
+                result["hotbar_updated"] = True
+        except Exception:
+            pass
+
+    rol_path = h / ".config/awnix/rolodex.json"
+    if rol_path.is_file():
+        try:
+            raw = json.loads(rol_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("items") if isinstance(raw, dict) else (raw if isinstance(raw, list) else None)
+            if isinstance(items, list):
+                filtered = [it for it in items if not (isinstance(it, dict) and _is_customer_hidden_game_entry(it))]
+                ver = int(raw.get("version") or 1) if isinstance(raw, dict) else 1
+                if len(filtered) != len(items) or ver < 8:
+                    for idx, it in enumerate(filtered):
+                        if isinstance(it, dict):
+                            it["order"] = idx
+                    rol_path.write_text(
+                        json.dumps({"version": max(ver, 8), "items": filtered}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    result["rolodex_updated"] = True
+        except Exception:
+            pass
+    return result
 
 
 def main(argv: List[str]) -> int:
@@ -1749,6 +2315,8 @@ def main(argv: List[str]) -> int:
     p_di.add_argument("module")
     p_us = sub.add_parser("unified-shell")
     p_us.add_argument("action", choices=["on", "off", "status"])
+    p_ws = sub.add_parser("set-workspace")
+    p_ws.add_argument("target")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -1795,37 +2363,9 @@ def main(argv: List[str]) -> int:
         binfo = resolve_brand_info(cfg)
         apply_theme(resolve_theme_dict(cfg), sync_live_file=(args.cmd == "apply-brand"), brand_info=binfo)
         if args.cmd == "apply-brand" and binfo.get("is_branded"):
-            # Customer-tenant hygiene: strip internal game launchers (Dark Matters) and ensure branded Desk shortcut exists
-            apps_dir = Path.home() / ".local/share/applications"
-            dm_desktop = apps_dir / "dark-matters.desktop"
-            if dm_desktop.exists():
-                try:
-                    dm_desktop.unlink()
-                except OSError:
-                    pass
-            hb_path = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
-            if hb_path.is_file():
-                try:
-                    hb = json.loads(hb_path.read_text(encoding="utf-8", errors="replace"))
-                    changed = False
-                    for _k, items in list(hb.items()):
-                        if isinstance(items, list):
-                            for it in items:
-                                if isinstance(it, dict) and (
-                                    "darkmatter" in str(it.get("label", "")).lower()
-                                    or "darkmatters" in str(it.get("cmd", "")).lower()
-                                ):
-                                    it["label"] = f"{binfo.get('brand') or 'Workspace'} Desk"
-                                    it["cmd"] = "/usr/bin/awdesk"
-                                    it["color"] = binfo.get("accent") or "#F4B740"
-                                    it["match"] = "Desk"
-                                    changed = True
-                    if changed:
-                        hb_path.write_text(json.dumps(hb, indent=2) + "\n", encoding="utf-8")
-                except Exception:
-                    pass
+            apply_customer_tenant_hygiene(binfo)
         apply_topbar_mode(cfg, reload_services=True)
-        apply_monitor_reserved(is_zen_mode(cfg))
+        apply_monitor_reserved_for_cfg(cfg)
         res = _api("POST", "/reload", {})
         if res is None:
             res = {"ok": True, "offline_reloaded": True, "top_bar_mode": get_top_bar_mode(cfg), "brand": binfo.get("brand")}
@@ -1869,6 +2409,18 @@ def main(argv: List[str]) -> int:
         out = set_unified_shell_mode(args.action == "on", live=True)
         _api("POST", "/reload", {})
         print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "set-workspace":
+        ws_rec = save_workspace_record(args.target)
+        cfg = load_config()
+        binfo = resolve_brand_info(cfg)
+        apply_theme(resolve_theme_dict(cfg), sync_live_file=True, brand_info=binfo)
+        if binfo.get("is_branded"):
+            apply_customer_tenant_hygiene(binfo)
+        apply_topbar_mode(cfg, reload_services=True)
+        _api("POST", "/reload", {})
+        subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(json.dumps({"ok": True, "workspace": ws_rec}, indent=2))
         return 0
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"

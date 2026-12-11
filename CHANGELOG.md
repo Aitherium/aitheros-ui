@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to **`aitheros-ui`** are documented in this file.
+
+## [1.0.0] — 2027-01-01
+
+### Highlights
+- **Cross-OS Zen Mode (Aitherium & GargBot):** Full single-bar / distraction-free Zen Mode (`Super+Shift+A` / `Ctrl+Shift+A`, top-bar `#layoutBtn` / `custom/layout`, and tray controls) across Linux (`aither-desktop`, `waybar.jsonc`, `waybar-unified.jsonc`) and Windows (`encasing-shell.cjs`, `encasing-shell-preload.cjs`), cleanly unregistering/restoring Win32 AppBars and Hyprland reserved margins without clobbering per-device layout state.
+- **Aitherium Branding & Workspace Switcher Dropdown:** Aligned Linux top-bar workspace branding (`◫ Aitherium ▾` with `◈ aitheros` obsidian mark) and interactive workspace switcher dropdown (`workspace-pill` / `workspace-menu`) with Windows `awdesk`, while keeping `"Aither"` for the companion/spirit identity and enforcing tenant isolation (`tnt_garg` Slate+Gold vs `tnt_aitherium` Cyan).
+- **Unified Cross-OS `workspace.json` Contract:** Standardized `~/.aither/workspace.json` (`schema_version`, `id`, `name`, `brand`, `brand_subtitle`, `slug`, `tenant_id`, `portal_url`, `api_base_url`, `oidc_issuer`, `accent`, `theme`, `tier`, `updated_at`) with bidirectional mirroring to `~/.aither/active-workspace.json`, `~/.aither/desk-tenant.json`, and `~/.config/awnix/desktop.json` while isolating device-local `layout_mode`.
+- **Screen-Bounds Clamping & Zero Cursor Warp:** Clamped GTK popouts, `awnix-open-app` Chromium launches, `awnix-layout-mode` cascades, and Windows `openGargbot` / `openNativeAppWindow` / `WorkspaceAppsPopup` geometries to logical monitor work areas so toolbars and pages never clip off-screen; enforced Hyprland `cursor { no_warps = true }` and Mission Control click targets on `"Aither"`.
+- **Native Aither Android Feature Parity:** Added 4-domain Control Center / Mission Control parity (`Fleet`, `Fairies`, `Local AI`, `System` with backward-compatible `VALID_TABS`), persisted Mesh target routing (`~/.aither/mesh-target.json`), KVHolder/worker lending toggles (`~/.aither/worker-lending.json`), Child/Lite & Hearth consent guards, QR/device pairing (`pair.code`), and DarkGlass/Wear palette alignment.
+- **Fleet Check-In & CI Parity Gate:** Expanded `awnix-fleet-checkin` artifact coverage with LF normalization, `top_bar_mode == "single"` / `layout_mode` preservation, and ring-aware branch syncing (`staging` vs `dev`, `approval_required: true` on `prod`), backed by `VERSION`, `.github/workflows/ci.yml`, `sync-awkit-shell.cjs --check`, and offline Windows launcher verification (`AITHER_TEST_OFFLINE=1`).

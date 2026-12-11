@@ -33,11 +33,13 @@ const UI_ROOT = path.resolve(PKG_ROOT, "..", "..");
 function resolveDeskRoot(override) {
   if (override) return path.resolve(override);
   if (process.env.AWDESK_ROOT) return path.resolve(process.env.AWDESK_ROOT);
+  const inRepo = path.resolve(UI_ROOT, "apps", "desk");
+  if (fs.existsSync(path.join(inRepo, "package.json"))) return inRepo;
   const sibling = path.resolve(UI_ROOT, "..", "desk");
   if (fs.existsSync(path.join(sibling, "package.json"))) return sibling;
   const winDefault = process.platform === "win32" ? "D:\\desk" : "/var/mnt/d/desk";
   if (fs.existsSync(path.join(winDefault, "package.json"))) return winDefault;
-  return sibling;
+  return inRepo;
 }
 
 function buildSyncPairs(deskRoot = resolveDeskRoot()) {
@@ -92,6 +94,16 @@ function buildSyncPairs(deskRoot = resolveDeskRoot()) {
     pairs.push({ src, dst: path.join(deskVendorPkg, "surfaces", f), group: "vendor-surfaces" });
     pairs.push({ src, dst: path.join(UI_ROOT, "desktop", "windows", f), group: "ui-windows" });
     pairs.push({ src, dst: path.join(deskRoot, "electron", f), group: "desk-electron" });
+  }
+
+  // Canonical Win32 window-fx module -> apps/desk/electron/window-fx-win.cjs
+  const winFxSrc = path.join(UI_ROOT, "desktop", "windows", "window-fx-win.cjs");
+  if (fs.existsSync(winFxSrc)) {
+    pairs.push({
+      src: winFxSrc,
+      dst: path.join(deskRoot, "electron", "window-fx-win.cjs"),
+      group: "desk-window-fx",
+    });
   }
 
   return pairs;

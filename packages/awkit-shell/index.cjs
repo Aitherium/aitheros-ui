@@ -18,6 +18,7 @@ const SURFACE_MAP = Object.freeze({
   left: "encasing-shell-left.html",
   right: "encasing-shell-right.html",
   bubble: "encasing-shell-bubble.html",
+  osd: "encasing-shell-osd.html",
   radial: "radial-constellation.html",
   launcher: "encasing-shell-launcher.html",
   missionControl: "encasing-shell-mission-control.html",

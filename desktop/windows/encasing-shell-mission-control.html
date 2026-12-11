@@ -159,7 +159,34 @@
   .ri-t { font-weight: 600; font-size: 11.5px; color: #E2E8F0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ri-s { font-size: 10px; color: #8B9BB4; font-family: "JetBrains Mono", monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .bar-track { width: 88px; height: 6px; border-radius: 999px; background: #172033; overflow: hidden; flex: none; }
-  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #00E5FF, #8B5CF6); }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent-primary, #00E5FF), var(--accent-secondary, #8B5CF6)); }
+  .mdm-tabs, .cluster-strip, .pill-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .mdm-tab, .chip-btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    padding: 4px 8px; border-radius: 6px; font: 600 10.5px/1.1 "JetBrains Mono", monospace;
+    background: #0E1422; border: 1px solid #1E2A42; color: #94A3B8;
+  }
+  .mdm-tab:hover, .chip-btn:hover { border-color: var(--accent-primary, #00E5FF); color: #F8FAFC; }
+  .mdm-tab.active, .chip-btn.active {
+    background: color-mix(in srgb, var(--accent-primary, #00E5FF) 16%, #0D1320);
+    border-color: var(--accent-primary, #00E5FF); color: var(--accent-primary, #00E5FF);
+  }
+  .chip-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .badge-urg {
+    font: 700 9px/1 "JetBrains Mono", monospace; padding: 2px 5px; border-radius: 4px;
+    background: rgba(251, 113, 133, 0.16); border: 1px solid rgba(251, 113, 133, 0.5); color: #FB7185;
+  }
+  .badge-quorum {
+    font: 600 9.5px/1 "JetBrains Mono", monospace; padding: 2px 5px; border-radius: 4px;
+    background: #131B2E; border: 1px solid #24324F; color: #94A3B8;
+  }
+  .mdm-input {
+    flex: 1; min-width: 140px; height: 26px; padding: 0 8px; border-radius: 6px;
+    background: #0C111C; border: 1px solid #202E48; color: #F1F5F9;
+    font: 11px/1 "JetBrains Mono", monospace; outline: none;
+  }
+  .mdm-input:focus { border-color: var(--accent-primary, #00E5FF); }
+  .mdm-msg { font: 10.5px/1.35 "JetBrains Mono", monospace; color: #94A3B8; }
 
   /* Attached Tinted awsh Terminal at Bottom */
   .term-dock {
@@ -283,6 +310,7 @@
         <input class="search-in" id="q" placeholder="Filter panels, agents, alerts, or commands… (Enter to run)" />
         <button class="btn" id="btnRunSearch">Go</button>
       </div>
+      <div class="cluster-strip" id="clusterStrip" aria-label="Android OS Clusters"></div>
       <div class="sq-grid" id="sqGrid"></div>
       <div class="blade" id="blade">
         <div class="blade-hdr">
@@ -335,14 +363,75 @@
   const TILES = [
     { id: "pulse",     name: "Fleet Pulse",     tag: "LIVE",  sub: "Visual GPUs, services & edge",   act: "blade:pulse" },
     { id: "decisions", name: "Decision Cards",  tag: "INBOX", sub: "Approve & answer waiting cards", act: "blade:decisions" },
+    { id: "mdm",       name: "Device MDM",      tag: "4-TAB", sub: "Fleet, Fairies, Local AI, System", act: "blade:mdm" },
     { id: "agents",    name: "Agents & Talk",   tag: "CREW",  sub: "Unified roster + live chat",     act: "spirit.demiurge" },
     { id: "dreams",    name: "Dreams & Sense",  tag: "MIND",  sub: "Dream, Daydream, Slumber & Sense", act: "app.dreams" },
     { id: "fusion",    name: "Router & Fusion", tag: "LLM",   sub: "AitherZeal-35B & Spark lanes",   act: "app.fusion" },
-    { id: "artcraft",  name: "ArtCraft Studio", tag: "MEDIA", sub: "Sovereign local 2D/3D & Comfy",  act: "app.artcraft" },
+    { id: "studio",    name: "Iris & Eusyra Studio", tag: "ART+VID", sub: "ComfyUI · Sana TRT · NB3 · WAN 2.2 · 49 Agents", act: "app.mediaforge" },
+    { id: "darkmatters", name: "DarkMatter 3D Stage", tag: "3D VRM", sub: "Kimodo mocap · 3D twins · live acting", act: "app.darkmatters" },
+  ];
+
+  const ANDROID_CLUSTERS = [
+    { id: "Home",      act: "app.cmdctr.web" },
+    { id: "Agents",    act: "spirit.demiurge" },
+    { id: "Make",      act: "app.artcraft" },
+    { id: "Community", act: "app.relay" },
+    { id: "You",       act: "settings.open" },
+    { id: "Fleet",     act: "blade:mdm" },
+    { id: "Market",    act: "app.openaw" },
+    { id: "More",      act: "launcher.open" },
+  ];
+
+  const MESH_TARGET_CHOICES = [
+    ["auto", "Auto"],
+    ["dgx-spark", "DGX Spark"],
+    ["pc", "PC 5090"],
+    ["awnix0", "awnix0"],
+    ["optiplex", "OptiPlex"],
+    ["phone", "This Device"],
+  ];
+
+  const POSTURE_CHOICES = [
+    ["fleet-multi", "Fleet Multi"],
+    ["heavy-moe", "Heavy MoE"],
+    ["creator", "Creator"],
+    ["quiet", "Quiet"],
+  ];
+
+  const WEAR_PALETTES = [
+    { id: "aither",  name: "Aither",  bg_base: "#090b10", bg_surface: "#0e1118", accent_primary: "#00E5FF", accent_secondary: "#8B5CF6" },
+    { id: "hearth",  name: "Hearth",  bg_base: "#0A0604", bg_surface: "#140C08", accent_primary: "#FF8950", accent_secondary: "#F59E0B" },
+    { id: "violet",  name: "Violet",  bg_base: "#090812", bg_surface: "#110f1f", accent_primary: "#907AE9", accent_secondary: "#38BDF8" },
+    { id: "gargbot", name: "GargBot", bg_base: "#0D1117", bg_surface: "#111827", accent_primary: "#F4B740", accent_secondary: "#3B82F6" },
   ];
 
   let activeBlade = "pulse";
+  let activeMdmDomain = "fleet";
+  let mdmFeedback = "";
   let snap = null;
+
+  function applyPalette(p) {
+    if (!p || typeof p !== "object") return;
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(p)) {
+      if (v && k !== "name" && k !== "id" && k !== "preset") {
+        r.setProperty("--" + k.replace(/_/g, "-"), String(v));
+      }
+    }
+  }
+  api.getTheme?.().then(applyPalette).catch(() => {});
+  api.onTheme?.(applyPalette);
+
+  function renderClusters() {
+    const strip = document.getElementById("clusterStrip");
+    if (!strip) return;
+    strip.innerHTML = ANDROID_CLUSTERS.map((c) =>
+      `<button type="button" class="chip-btn${activeBlade === "mdm" && c.id === "Fleet" ? " active" : ""}" data-cact="${esc(c.act)}">${esc(c.id)}</button>`
+    ).join("");
+    strip.querySelectorAll("[data-cact]").forEach((b) => {
+      b.addEventListener("click", () => runAct(b.dataset.cact));
+    });
+  }
 
   function polar(r, deg) {
     const rad = (deg - 90) * Math.PI / 180;
@@ -434,6 +523,160 @@
       }).join("");
       return;
     }
+    if (activeBlade === "mdm") {
+      title.textContent = "DEVICE MDM · 4-DOMAIN ANDROID PARITY";
+      const restricted = Boolean(s.childRestricted || s.devicePolicy?.child_restricted);
+      const disAttr = restricted ? " disabled" : "";
+      const mt = s.meshTarget || { target: "auto", posture: "fleet-multi" };
+      const wl = s.workerLending || { worker_on: false, kv_lending: false, only_charging: true, only_wifi: true, parallel: 1 };
+      const hc = s.hearthConsent || { calendar_read_only: false, mail_read_only: false, continuous_voice: false, wear_style: "aither" };
+
+      let domainHtml = "";
+      if (activeMdmDomain === "fleet") {
+        domainHtml = `
+          <div class="row-item"><div class="ri-main">
+            <div class="ri-t">AitherMesh Target ${restricted ? '<span class="badge-urg">CHILD LITE</span>' : ""}</div>
+            <div class="pill-row" style="margin-top:5px;">
+              ${MESH_TARGET_CHOICES.map(([id, lbl]) => `<button type="button" class="chip-btn${mt.target === id ? " active" : ""}" data-mtarget="${id}"${disAttr}>${lbl}</button>`).join("")}
+            </div>
+            <div class="pill-row" style="margin-top:5px;">
+              ${POSTURE_CHOICES.map(([id, lbl]) => `<button type="button" class="chip-btn${mt.posture === id ? " active" : ""}" data-mposture="${id}"${disAttr}>${lbl}</button>`).join("")}
+            </div>
+          </div></div>
+          <div class="row-item"><div class="ri-main">
+            <div class="ri-t">Link Device / Pair Code &amp; PC Link</div>
+            <div class="pill-row" style="margin-top:5px;">
+              <input class="mdm-input" id="mdmPairInput" placeholder="ABCD-2345 or aither://link?code=..."${disAttr} />
+              <button type="button" class="btn primary" id="mdmPairBtn"${disAttr}>Link</button>
+              <button type="button" class="btn" id="mdmPcLinkBtn"${disAttr}>Mesh / PC Link</button>
+            </div>
+          </div></div>`;
+      } else if (activeMdmDomain === "fairies") {
+        const cards = s.decisions || [];
+        domainHtml = `
+          <div class="row-item">
+            <div class="ri-main"><div class="ri-t">Continuous Voice Loop (Auto-Relisten)</div><div class="ri-s">Keeps hands-free voice loop active after spoken replies.</div></div>
+            <button type="button" class="chip-btn${hc.continuous_voice ? " active" : ""}" id="mdmVoiceToggle"${disAttr}>${hc.continuous_voice ? "ON" : "OFF"}</button>
+          </div>
+          ${cards.length ? cards.slice(0, 4).map((c) => `
+            <div class="row-item">
+              <span class="dot ${c.urgent ? "crit" : "warn"}"></span>
+              <div class="ri-main">
+                <div class="ri-t">${c.urgent ? '<span class="badge-urg">URGENT</span> ' : ""}${esc(c.summary || c.title || c.id)}</div>
+                <div class="ri-s"><span class="badge-quorum">${Number(c.have || 0)} of ${Number(c.need || 1)}</span> · ${esc(c.state || c.source || "pending")}</div>
+              </div>
+              <button type="button" class="btn primary" data-quick-ans="${esc(c.id)}" data-quick-key="approve">Approve</button>
+              <button type="button" class="btn" data-quick-ans="${esc(c.id)}" data-quick-key="deny">Deny</button>
+            </div>`).join("") : `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">No pending approvals</div><div class="ri-s">Fairies &amp; decisions nominal.</div></div></div>`}`;
+      } else if (activeMdmDomain === "local_ai") {
+        domainHtml = `
+          <div class="row-item"><div class="ri-main">
+            <div class="ri-t">Worker &amp; KVHolder Lending ${restricted ? '<span class="badge-urg">DISABLED (CHILD)</span>' : ""}</div>
+            <div class="pill-row" style="margin-top:5px;">
+              <button type="button" class="chip-btn${wl.worker_on ? " active" : ""}" data-wset="worker_on:${!wl.worker_on}"${disAttr}>Worker: ${wl.worker_on ? "ON" : "OFF"}</button>
+              <button type="button" class="chip-btn${wl.kv_lending ? " active" : ""}" data-wset="kv_lending:${!wl.kv_lending}"${disAttr}>KVHolder: ${wl.kv_lending ? "ON" : "OFF"}</button>
+              <button type="button" class="chip-btn${wl.only_charging ? " active" : ""}" data-wset="only_charging:${!wl.only_charging}"${disAttr}>Charging Only: ${wl.only_charging ? "ON" : "OFF"}</button>
+              <button type="button" class="chip-btn${wl.only_wifi ? " active" : ""}" data-wset="only_wifi:${!wl.only_wifi}"${disAttr}>Wi-Fi Only: ${wl.only_wifi ? "ON" : "OFF"}</button>
+            </div>
+            <div class="pill-row" style="margin-top:5px;">
+              <span class="ri-s">Parallel jobs:</span>
+              ${[1, 2, 3, 4].map((n) => `<button type="button" class="chip-btn${Number(wl.parallel) === n ? " active" : ""}" data-wset="parallel:${n}"${disAttr}>${n}x</button>`).join("")}
+            </div>
+          </div></div>`;
+      } else {
+        domainHtml = `
+          <div class="row-item"><div class="ri-main">
+            <div class="ri-t">Hearth Consent &amp; Child / Lite Guard</div>
+            <div class="pill-row" style="margin-top:5px;">
+              <button type="button" class="chip-btn${hc.calendar_read_only ? " active" : ""}" data-hset="calendar_read_only:${!hc.calendar_read_only}"${disAttr}>Calendar (read-only): ${hc.calendar_read_only ? "ON" : "OFF"}</button>
+              <button type="button" class="chip-btn${hc.mail_read_only ? " active" : ""}" data-hset="mail_read_only:${!hc.mail_read_only}"${disAttr}>Mail (read-only): ${hc.mail_read_only ? "ON" : "OFF"}</button>
+            </div>
+            <div class="ri-s" style="margin-top:4px;">Profile: ${esc(s.devicePolicy?.profile_kind || hc.profile_kind || "owner")} · Child Guard: ${restricted ? "ACTIVE" : "OFF"}</div>
+          </div></div>
+          <div class="row-item"><div class="ri-main">
+            <div class="ri-t">Wear &amp; DarkGlass Palette</div>
+            <div class="pill-row" style="margin-top:5px;">
+              ${WEAR_PALETTES.map((p) => `<button type="button" class="chip-btn${hc.wear_style === p.id ? " active" : ""}" data-wpal="${p.id}">${p.name}</button>`).join("")}
+            </div>
+          </div></div>`;
+      }
+
+      body.innerHTML = `
+        <div class="mdm-tabs">
+          ${[["fleet", "Fleet"], ["fairies", "Fairies"], ["local_ai", "Local AI"], ["system", "System"]].map(([id, lbl]) =>
+            `<button type="button" class="mdm-tab${activeMdmDomain === id ? " active" : ""}" data-mdmtab="${id}">${lbl}</button>`
+          ).join("")}
+        </div>
+        ${domainHtml}
+        ${mdmFeedback ? `<div class="mdm-msg">${esc(mdmFeedback)}</div>` : ""}`;
+
+      body.querySelectorAll("[data-mdmtab]").forEach((b) => {
+        b.addEventListener("click", () => { activeMdmDomain = b.dataset.mdmtab; renderBlade(); });
+      });
+      body.querySelectorAll("[data-mtarget]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const res = await api.mcExec?.(`mesh.target ${b.dataset.mtarget}`);
+          mdmFeedback = res?.output || res?.error || "updated";
+          await refresh();
+        });
+      });
+      body.querySelectorAll("[data-mposture]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const res = await api.mcExec?.(`mesh.target ${mt.target || "auto"} ${b.dataset.mposture}`);
+          mdmFeedback = res?.output || res?.error || "updated";
+          await refresh();
+        });
+      });
+      body.querySelector("#mdmPairBtn")?.addEventListener("click", async () => {
+        const val = body.querySelector("#mdmPairInput")?.value || "";
+        const res = await api.mcExec?.(`pair.code ${val}`);
+        mdmFeedback = res?.output || res?.error || "pair.code sent";
+        renderBlade();
+      });
+      body.querySelector("#mdmPcLinkBtn")?.addEventListener("click", () => api.run?.("app.mesh"));
+      body.querySelector("#mdmVoiceToggle")?.addEventListener("click", async () => {
+        const res = await api.mcExec?.(`hearth.consent continuous_voice=${!hc.continuous_voice}`);
+        mdmFeedback = res?.output || res?.error || "updated";
+        await refresh();
+      });
+      body.querySelectorAll("[data-wset]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const [k, v] = b.dataset.wset.split(":");
+          const res = await api.mcExec?.(`worker.set ${k}=${v}`);
+          mdmFeedback = res?.output || res?.error || "updated";
+          await refresh();
+        });
+      });
+      body.querySelectorAll("[data-hset]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const [k, v] = b.dataset.hset.split(":");
+          const res = await api.mcExec?.(`hearth.consent ${k}=${v}`);
+          mdmFeedback = res?.output || res?.error || "updated";
+          await refresh();
+        });
+      });
+      body.querySelectorAll("[data-wpal]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const pal = WEAR_PALETTES.find((x) => x.id === b.dataset.wpal);
+          const res = await api.mcExec?.(`hearth.consent wear_style=${b.dataset.wpal}`);
+          if (pal) {
+            applyPalette(pal);
+            try { await api.setTheme?.(pal); } catch {}
+          }
+          mdmFeedback = res?.output || res?.error || "palette updated";
+          await refresh();
+        });
+      });
+      body.querySelectorAll("[data-quick-ans]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          const r = await api.answerCard?.(b.dataset.quickAns, b.dataset.quickKey).catch((e) => ({ ok: false, error: String(e) }));
+          mdmFeedback = r && r.ok ? "Decision sent." : (r?.error || "Could not answer decision card.");
+          await refresh();
+        });
+      });
+      return;
+    }
     if (activeBlade === "decisions") {
       title.textContent = "WAITING DECISION CARDS";
       const cards = s.decisions || [];
@@ -441,12 +684,28 @@
         body.innerHTML = `<div class="row-item"><span class="dot ok"></span><div class="ri-main"><div class="ri-t">No pending decision cards</div><div class="ri-s">Fleet is autonomous and nominal.</div></div></div>`;
         return;
       }
-      body.innerHTML = cards.slice(0, 8).map((c) => `
+      body.innerHTML = cards.slice(0, 8).map((c) => {
+        const opts = Array.isArray(c.options) && c.options.length ? c.options.slice(0, 2) : [
+          { key: "approve", label: "Approve", recommended: true },
+          { key: "deny", label: "Deny", recommended: false },
+        ];
+        return `
         <div class="row-item">
-          <span class="dot warn"></span>
-          <div class="ri-main"><div class="ri-t">${esc(c.summary || c.title || c.id)}</div><div class="ri-s">${esc(c.source || c.id || "")}</div></div>
-          <button class="btn primary" data-open-dec="1">Review</button>
-        </div>`).join("");
+          <span class="dot ${c.urgent ? "crit" : "warn"}"></span>
+          <div class="ri-main">
+            <div class="ri-t">${c.urgent ? '<span class="badge-urg">URGENT</span> ' : ""}${esc(c.summary || c.title || c.id)}</div>
+            <div class="ri-s"><span class="badge-quorum">${Number(c.have || 0)} of ${Number(c.need || 1)}</span> · ${esc(c.state || c.source || "pending")}</div>
+          </div>
+          ${opts.map((o) => `<button type="button" class="btn${o.recommended ? " primary" : ""}" data-dec-id="${esc(c.id)}" data-dec-key="${esc(o.key)}">${esc(o.label || o.key)}</button>`).join("")}
+          <button type="button" class="btn" data-open-dec="1">Review</button>
+        </div>`;
+      }).join("") + (mdmFeedback ? `<div class="mdm-msg">${esc(mdmFeedback)}</div>` : "");
+      body.querySelectorAll("[data-dec-id]").forEach((b) => b.addEventListener("click", async () => {
+        b.disabled = true;
+        const r = await api.answerCard?.(b.dataset.decId, b.dataset.decKey).catch((e) => ({ ok: false, error: String(e) }));
+        mdmFeedback = r && r.ok ? "Decision answered." : (r?.error || "Not answered — open Inbox.");
+        await refresh();
+      }));
       body.querySelectorAll("[data-open-dec]").forEach((b) => b.addEventListener("click", () => api.run?.("inbox.open")));
       return;
     }
@@ -529,6 +788,7 @@
     if (act.startsWith("blade:")) {
       activeBlade = act.slice(6);
       renderRadial();
+      renderClusters();
       renderTiles(document.getElementById("q").value);
       renderBlade();
       return;
@@ -601,6 +861,7 @@
   window.addEventListener("keydown", (e) => { if (e.key === "Escape") api.run?.("app.cmdctr.close"); });
 
   renderRadial();
+  renderClusters();
   renderTiles();
   renderBlade();
   void refresh();

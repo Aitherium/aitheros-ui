@@ -39,10 +39,14 @@ function hexToRgb(hex) {
 function spawnBurst(ev) {
   const { kind, x, y, w, h } = ev || {};
   if (!w || !h || w < 80 || h < 60) return;
+  if (rings.length >= 3) rings.shift();
   const isClose = kind === "close";
   const [r, g, b] = hexToRgb(ev.accent || accent);
   rings.push({ x, y, w, h, r, g, b, t: 0, dur: isClose ? 0.24 : 0.28, isClose });
-  const count = Math.min(72, Math.max(24, Math.floor((w + h) / 28)));
+  const count = Math.min(48, Math.max(20, Math.floor((w + h) / 36)));
+  if (particles.length + count > 180) {
+    particles.splice(0, Math.max(0, particles.length + count - 180));
+  }
   for (let i = 0; i < count; i++) {
     const side = i % 4;
     let px = x, py = y;

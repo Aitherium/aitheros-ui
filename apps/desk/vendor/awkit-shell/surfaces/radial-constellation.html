@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:;" />
+<title>Aither Radial Constellation</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: transparent; user-select: none;
+    font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const api = window.aitherRadial || {};
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const SPIRITS = [
+    { id: "aither", name: "Aither", role: "Prime Orchestrator", color: [0, 229, 255], cmd: "app.cmdctr" },
+    { id: "atlas", name: "Atlas", role: "Ops Bridge · Pulse", color: [245, 158, 11], cmd: "spirit.atlas" },
+    { id: "demiurge", name: "Demiurge", role: "Code Forge Studio", color: [139, 92, 246], cmd: "spirit.demiurge" },
+    { id: "lyra", name: "Lyra", role: "Research Studio", color: [56, 189, 248], cmd: "spirit.lyra" },
+    { id: "iris", name: "Iris", role: "Media & DJ Studio", color: [236, 72, 153], cmd: "spirit.iris" },
+    { id: "vera", name: "Vera", role: "Spec & Docs Studio", color: [74, 222, 128], cmd: "spirit.vera" },
+    { id: "saga", name: "Saga", role: "Story & RPG Studio", color: [250, 204, 21], cmd: "spirit.saga" },
+    { id: "hera", name: "Hera", role: "Newsroom Studio", color: [251, 113, 133], cmd: "spirit.hera" },
+  ];
+
+  const TIERS = [
+    {
+      id: "ask", label: "Ask Aither", sub: "Chat & Voice", icon: "✦", color: [0, 229, 255],
+      defaultCmd: "chat.open",
+      children: [
+        { label: "awcopilot", hint: "Sidecar Chat", icon: "◈", cmd: "chat.open" },
+        { label: "Talk Now", hint: "Mic Toggle", icon: "◉", cmd: "voice.talk" },
+        { label: "AI Dictate", hint: "Voice to Text", icon: "🎙", cmd: "input.dictate" },
+        { label: "Ask Vision", hint: "Ask Screen", icon: "✦", cmd: "orb.ask-screen" },
+        { label: "Terminal", hint: "awsh / WT", icon: "⌘", cmd: "terminal.open" },
+      ],
+    },
+    {
+      id: "apps", label: "Apps", sub: "Rolodex & Create", icon: "❖", color: [56, 189, 248],
+      defaultCmd: "rolodex.open",
+      children: [
+        { label: "Rolodex", hint: "Synced App Deck", icon: "◈", cmd: "rolodex.open", color: [0, 229, 255] },
+        { label: "Launcher", hint: "Universal Search", icon: "⌕", cmd: "launcher.open" },
+        { label: "AitherOne", hint: "Office Suite", icon: "▤", cmd: "app.aitherone" },
+        { label: "ArtCraft", hint: "2D/3D Studio", icon: "✦", cmd: "app.artcraft" },
+        { label: "Dark Matters", hint: "RPG & 3D World", icon: "✧", cmd: "app.darkmatters" },
+        { label: "Living OS", hint: "aitherium.com", icon: "⌘", cmd: "desktop.overlay.toggle" },
+      ],
+    },
+    {
+      id: "files", label: "Files", sub: "AitherStrata", icon: "▤", color: [245, 158, 11],
+      defaultCmd: "files.open",
+      children: [
+        { label: "AitherStrata", hint: "Mesh Files", icon: "▤", cmd: "files.open" },
+        { label: "New Note", hint: "Scratchpad", icon: "✎", cmd: "note.new" },
+        { label: "Canvas", hint: "Pinned Boards", icon: "⊞", cmd: "board.new" },
+        { label: "Spaces", hint: "Workspaces", icon: "◈", cmd: "osapp.spaces" },
+        { label: "Freeze Snip", hint: "PrintScreen", icon: "✂", cmd: "snip.region" },
+      ],
+    },
+    {
+      id: "media", label: "Media", sub: "Iris & Studio", icon: "◆", color: [236, 72, 153],
+      defaultCmd: "app.mediaforge",
+      children: [
+        { label: "MediaForge", hint: "Iris Studio", icon: "◆", cmd: "app.mediaforge" },
+        { label: "Eusyra", hint: "Video Studio", icon: "▶", cmd: "app.eusyra" },
+        { label: "Record Area", hint: "Video Clip", icon: "●", cmd: "record.region" },
+        { label: "Annotate", hint: "Ink Overlay", icon: "✎", cmd: "ink.toggle" },
+        { label: "Play/Pause", hint: "Media Key", icon: "⏯", cmd: "media.playpause" },
+        { label: "Music", hint: "YT Music", icon: "♪", cmd: "app.music" },
+      ],
+    },
+    {
+      id: "decisions", label: "Decisions", sub: "Inbox & Runs", icon: "◈", color: [74, 222, 128],
+      defaultCmd: "inbox.open",
+      children: [
+        { label: "Decision Inbox", hint: "Needs You", icon: "🔔", cmd: "inbox.open" },
+        { label: "Expeditions", hint: "Active Runs", icon: "✦", cmd: "app.expeditions" },
+        { label: "Atlas PM", hint: "Ops Board", icon: "◈", cmd: "spirit.atlas" },
+        { label: "AitherRelay", hint: "Team Chat", icon: "💬", cmd: "app.relay" },
+        { label: "AitherMail", hint: "Inbox", icon: "✉", cmd: "app.mail" },
+      ],
+    },
+    {
+      id: "settings", label: "Settings", sub: "System & Shell", icon: "⚙", color: [139, 92, 246],
+      defaultCmd: "settings.open",
+      children: [
+        { label: "Settings", hint: "Workspace", icon: "⚙", cmd: "settings.open" },
+        { label: "Model Posture", hint: "Router / GPU", icon: "⚡", cmd: "shell.model-posture" },
+        { label: "System HUD", hint: "CPU & GPU", icon: "▦", cmd: "shell.system" },
+        { label: "Sleep", hint: "Suspend PC", icon: "☾", cmd: "power.sleep" },
+        { label: "Hibernate", hint: "Save to Disk", icon: "❄", cmd: "power.hibernate" },
+        { label: "Wake Fleet", hint: "Power & WoL", icon: "⏻", cmd: "power.menu" },
+        { label: "Fleet Pulse", hint: "pulse.aitherium", icon: "♥", cmd: "app.pulse" },
+        { label: "Shell ⇄ Desk", hint: "Ctrl+Alt+Shift+A", icon: "◫", cmd: "shell.toggle" },
+      ],
+    },
+  ];
+
+  const R_CENTER = 64;
+  const R_FAIRY = 94;
+  const R_T1_IN = 116;
+  const R_T1_OUT = 196;
+  const R_T2_IN = 208;
+  const R_T2_OUT = 290;
+
+  let t0 = performance.now();
+  let state = {
+    activeTier: -1,
+    hoverTier: -1,
+    hoverChild: -1,
+    hoverFairy: -1,
+    hoverCenter: false,
+    bloom: 0,
+    openAnim: 0,
+    shellLabel: "Desk",
+    gpuLabel: "",
+    cursorX: null,
+    cursorY: null,
+    fairyPos: [],
+    childArcs: [],
+  };
+
+  function getCenter() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const margin = Math.min(R_T2_OUT + 44, Math.min(w, h) / 2);
+    const rawX = typeof state.cursorX === "number" && Number.isFinite(state.cursorX) ? state.cursorX : w / 2;
+    const rawY = typeof state.cursorY === "number" && Number.isFinite(state.cursorY) ? state.cursorY : h / 2;
+    return {
+      cx: Math.max(margin, Math.min(w - margin, rawX)),
+      cy: Math.max(margin, Math.min(h - margin, rawY)),
+    };
+  }
+
+  if (api.onState) {
+    api.onState((payload) => {
+      if (!payload) return;
+      if (payload.telemetryOnly) {
+        if (typeof payload.gpuLabel === "string") state.gpuLabel = payload.gpuLabel;
+        return;
+      }
+      state.shellLabel = payload.shellActive ? "Encased" : "Desk";
+      state.gpuLabel = payload.gpuLabel || "";
+      state.cursorX = typeof payload.cursorX === "number" ? payload.cursorX : null;
+      state.cursorY = typeof payload.cursorY === "number" ? payload.cursorY : null;
+      if (typeof payload.initialTier === "number") {
+        state.activeTier = payload.initialTier;
+        state.bloom = payload.initialTier >= 0 ? 0.65 : 0;
+      }
+      t0 = performance.now();
+      state.openAnim = 0.55;
+    });
+  }
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(window.innerWidth * dpr);
+    canvas.height = Math.round(window.innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const rgba = (rgb, a) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a})`;
+  const angleNorm = (a) => ((a % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+  const angleDiff = (a, b) => {
+    let d = (a - b + Math.PI) % (Math.PI * 2);
+    if (d < 0) d += Math.PI * 2;
+    return d - Math.PI;
+  };
+
+  function wedgePath(cx, cy, rIn, rOut, a0, a1) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, rOut, a0, a1);
+    ctx.arc(cx, cy, rIn, a1, a0, true);
+    ctx.closePath();
+  }
+
+  function draw() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const { cx, cy } = getCenter();
+    const now = (performance.now() - t0) / 1000;
+
+    if (state.openAnim < 1) state.openAnim = Math.min(1, state.openAnim + 0.28);
+    if (state.activeTier >= 0 && state.bloom < 1) state.bloom = Math.min(1, state.bloom + 0.30);
+    else if (state.activeTier < 0 && state.bloom > 0) state.bloom = Math.max(0, state.bloom - 0.28);
+
+    const oa = state.openAnim;
+    const sOpen = 0.88 + 0.12 * oa;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = `rgba(5, 7, 11, ${0.30 * oa})`;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(sOpen, sOpen);
+    ctx.translate(-cx, -cy);
+
+    // Ambient Obsidian Glow
+    const aura = ctx.createRadialGradient(cx, cy, R_CENTER * 0.4, cx, cy, R_T2_OUT + 45);
+    aura.addColorStop(0, `rgba(0,229,255,${0.17 * oa})`);
+    aura.addColorStop(0.45, `rgba(10,13,22,${0.58 * oa})`);
+    aura.addColorStop(1, "rgba(7,8,11,0)");
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R_T2_OUT + 45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Orbital guide hairlines
+    for (const [rr, al] of [[R_FAIRY, 0.20], [R_T1_IN - 4, 0.14], [R_T1_OUT + 4, 0.12]]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(0,229,255,${al * oa})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    const step = (Math.PI * 2) / TIERS.length;
+    const gap = 0.044;
+
+    // 1. Tier-1 sculpted ring
+    TIERS.forEach((tier, idx) => {
+      const mid = -Math.PI / 2 + idx * step;
+      const a0 = mid - step / 2 + gap / 2;
+      const a1 = mid + step / 2 - gap / 2;
+      const isActive = state.activeTier === idx;
+      const isHover = state.hoverTier === idx;
+      const rOut = R_T1_OUT + (isHover || isActive ? 7 : 0);
+
+      wedgePath(cx, cy, R_T1_IN, rOut, a0, a1);
+      if (isHover || isActive) {
+        const g = ctx.createRadialGradient(cx, cy, R_T1_IN, cx, cy, rOut);
+        g.addColorStop(0, `rgba(${Math.round(tier.color[0]*0.28+14)},${Math.round(tier.color[1]*0.28+18)},${Math.round(tier.color[2]*0.28+26)},0.96)`);
+        g.addColorStop(1, `rgba(${Math.round(tier.color[0]*0.14+12)},${Math.round(tier.color[1]*0.14+15)},${Math.round(tier.color[2]*0.14+22)},0.93)`);
+        ctx.fillStyle = g;
+      } else {
+        ctx.fillStyle = "rgba(12, 14, 20, 0.91)";
+      }
+      ctx.fill();
+      ctx.strokeStyle = rgba(tier.color, isHover || isActive ? 0.94 : 0.25);
+      ctx.lineWidth = isHover || isActive ? 2 : 1;
+      ctx.stroke();
+
+      // Colored outer rim accent
+      ctx.beginPath();
+      ctx.arc(cx, cy, rOut - 2, a0 + 0.04, a1 - 0.04);
+      ctx.strokeStyle = rgba(tier.color, isHover || isActive ? 0.96 : 0.45);
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+
+      const rm = (R_T1_IN + rOut) / 2;
+      const lx = cx + rm * Math.cos(mid);
+      const ly = cy + rm * Math.sin(mid);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "16px 'Segoe UI Symbol', 'Inter', sans-serif";
+      ctx.fillStyle = isHover || isActive ? rgba(tier.color, 1) : "rgba(226,238,248,0.92)";
+      ctx.fillText(tier.icon, lx, ly - 14);
+      ctx.font = "700 12px 'Inter', 'Segoe UI', sans-serif";
+      ctx.fillStyle = "#F4F8FF";
+      ctx.fillText(tier.label, lx, ly + 6);
+      ctx.font = "10px 'JetBrains Mono', 'Consolas', monospace";
+      ctx.fillStyle = "rgba(148,163,194,0.92)";
+      ctx.fillText(`${idx + 1} · ${tier.sub}`, lx, ly + 21);
+    });
+
+    // 2. Tier-2 blooming sub-petals
+    state.childArcs = [];
+    if (state.activeTier >= 0 && state.bloom > 0.02) {
+      const tier = TIERS[state.activeTier];
+      const children = tier.children;
+      const nc = children.length;
+      const tMid = -Math.PI / 2 + state.activeTier * step;
+      const span = Math.min(Math.PI * 0.96, Math.max(Math.PI * 0.62, nc * 0.48));
+      const cStep = span / nc;
+      const cGap = 0.028;
+      const b = state.bloom;
+      const rOutBase = R_T2_IN + (R_T2_OUT - R_T2_IN) * b;
+
+      children.forEach((ch, ci) => {
+        const cmid = tMid - span / 2 + (ci + 0.5) * cStep;
+        const ca0 = cmid - cStep / 2 + cGap / 2;
+        const ca1 = cmid + cStep / 2 - cGap / 2;
+        const col = ch.color || tier.color;
+        const hov = state.hoverChild === ci;
+        const rOut = rOutBase + (hov ? 6 : 0);
+
+        wedgePath(cx, cy, R_T2_IN, rOut, ca0, ca1);
+        ctx.fillStyle = hov
+          ? `rgba(${Math.round(col[0]*0.30+18)},${Math.round(col[1]*0.30+20)},${Math.round(col[2]*0.30+30)},${0.97*b})`
+          : `rgba(14, 17, 25, ${0.94 * b})`;
+        ctx.fill();
+        ctx.strokeStyle = rgba(col, (hov ? 0.98 : 0.56) * b);
+        ctx.lineWidth = hov ? 2 : 1.1;
+        ctx.stroke();
+
+        if (b > 0.25) {
+          const rm = (R_T2_IN + rOut) / 2;
+          const tx = cx + rm * Math.cos(cmid);
+          const ty = cy + rm * Math.sin(cmid);
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.font = "13px 'Segoe UI Symbol', sans-serif";
+          ctx.fillStyle = rgba(col, b);
+          ctx.fillText(ch.icon, tx, ty - 13);
+          ctx.font = "700 11px 'Inter', 'Segoe UI', sans-serif";
+          ctx.fillStyle = `rgba(240,247,255,${b})`;
+          ctx.fillText(ch.label, tx, ty + 3);
+          ctx.font = "9px 'JetBrains Mono', 'Consolas', monospace";
+          ctx.fillStyle = `rgba(150,166,198,${0.88 * b})`;
+          ctx.fillText(ch.hint, tx, ty + 16);
+        }
+        state.childArcs.push({ ci, ca0, ca1, rIn: R_T2_IN, rOut, cmd: ch.cmd });
+      });
+    }
+
+    // 3. 8 Orbiting Luminous Spirit Fairies
+    state.fairyPos = [];
+    const orbitSpeed = 0.24;
+    SPIRITS.forEach((sp, fi) => {
+      const ang = now * orbitSpeed + fi * ((Math.PI * 2) / SPIRITS.length) - Math.PI / 2;
+      const rr = R_FAIRY + Math.sin(now * 2.1 + fi * 1.3) * 3.2;
+      const fx = cx + rr * Math.cos(ang);
+      const fy = cy + rr * Math.sin(ang);
+      const hov = state.hoverFairy === fi;
+      const fr = hov ? 10.5 : 6.8;
+
+      // Stardust trail
+      for (const k of [1, 2, 3]) {
+        const ta = ang - k * 0.085;
+        const tx = cx + (rr - k * 0.6) * Math.cos(ta);
+        const ty = cy + (rr - k * 0.6) * Math.sin(ta);
+        ctx.beginPath();
+        ctx.arc(tx, ty, Math.max(1.2, 2.8 - k * 0.7), 0, Math.PI * 2);
+        ctx.fillStyle = rgba(sp.color, (0.44 - k * 0.11) * oa);
+        ctx.fill();
+      }
+
+      // Luminous halo
+      const fg = ctx.createRadialGradient(fx, fy, 1, fx, fy, fr * 2.6);
+      fg.addColorStop(0, `rgba(255,255,255,${0.96 * oa})`);
+      fg.addColorStop(0.35, rgba(sp.color, (hov ? 0.94 : 0.74) * oa));
+      fg.addColorStop(1, rgba(sp.color, 0));
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.arc(fx, fy, fr * 2.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Fluttering fairy wings
+      const flap = Math.sin(now * 7.0 + fi * 2.0) * 0.28;
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.rotate(side * (0.55 + flap));
+        ctx.scale(1, 0.45);
+        ctx.beginPath();
+        ctx.arc(side * fr * 0.95, 0, fr * 0.85, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(sp.color, 0.46 * oa);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(fx, fy, fr * 0.55, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(246,252,255,${0.96 * oa})`;
+      ctx.fill();
+
+      if (hov) {
+        ctx.font = "700 11px 'Inter', 'Segoe UI', sans-serif";
+        ctx.fillStyle = "#FFFFFF";
+        ctx.textAlign = "center";
+        ctx.fillText(sp.name, fx, fy - fr - 12);
+      }
+      state.fairyPos.push({ fi, fx, fy, r: fr + 7 });
+    });
+
+    // 4. Center Aither Prime Orb
+    const pulse = 0.5 + 0.5 * Math.sin(now * 2.8);
+    const cg = ctx.createRadialGradient(cx, cy, 4, cx, cy, R_CENTER + 14);
+    cg.addColorStop(0, "rgba(15, 36, 56, 0.98)");
+    cg.addColorStop(0.72, "rgba(9, 12, 19, 0.97)");
+    cg.addColorStop(1, `rgba(0, 229, 255, ${state.hoverCenter ? 0.34 : 0.09 + 0.08 * pulse})`);
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R_CENTER + (state.hoverCenter ? 4 : 0), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, R_CENTER, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(0, 229, 255, ${state.hoverCenter ? 0.95 : 0.52 + 0.25 * pulse})`;
+    ctx.lineWidth = state.hoverCenter ? 2.2 : 1.5;
+    ctx.stroke();
+
+    let title = "AITHER", sub = `Shell: ${state.shellLabel}`, sub2 = state.gpuLabel || "Type to search";
+    let accent = "#00E5FF";
+    if (state.hoverFairy >= 0) {
+      const sp = SPIRITS[state.hoverFairy];
+      title = sp.name; sub = sp.role; sub2 = "Click to summon"; accent = rgba(sp.color, 1);
+    } else if (state.hoverChild >= 0 && state.activeTier >= 0) {
+      const t = TIERS[state.activeTier];
+      const ch = t.children[state.hoverChild];
+      title = ch.label; sub = ch.hint; sub2 = "Click to launch"; accent = rgba(ch.color || t.color, 1);
+    } else if (state.hoverTier >= 0) {
+      const t = TIERS[state.hoverTier];
+      title = t.label; sub = t.sub; sub2 = "Click or pick outer"; accent = rgba(t.color, 1);
+    } else if (state.hoverCenter) {
+      title = "Shell ⇄ Desk"; sub = `Now: ${state.shellLabel}`; sub2 = "Click to switch"; accent = "#4ADE80";
+    }
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "700 13px 'Inter', 'Segoe UI', sans-serif";
+    ctx.fillStyle = accent;
+    ctx.fillText(title, cx, cy - 15);
+    ctx.font = "11px 'Inter', 'Segoe UI', sans-serif";
+    ctx.fillStyle = "#E8F0F8";
+    ctx.fillText(sub, cx, cy + 4);
+    ctx.font = "9.5px 'JetBrains Mono', 'Consolas', monospace";
+    ctx.fillStyle = "#8A94B0";
+    ctx.fillText(sub2, cx, cy + 19);
+
+    ctx.font = "11px 'JetBrains Mono', 'Consolas', monospace";
+    ctx.fillStyle = `rgba(174, 192, 220, ${0.86 * oa})`;
+    const hintText = "0 Rolodex  ·  1–6 Rings  ·  Scroll Rotate  ·  Click Fairy Summon  ·  Type to Search  ·  Esc Close";
+    const hintPad = 24;
+    const hintMaxW = Math.max(200, w - hintPad * 2);
+    const hintW = Math.min(ctx.measureText(hintText).width, hintMaxW);
+    const hintX = Math.max(hintPad + hintW / 2, Math.min(w - hintPad - hintW / 2, cx));
+    const hintY = Math.min(h - 18, cy + R_T2_OUT + 30);
+    ctx.fillText(hintText, hintX, hintY, hintMaxW);
+
+    ctx.restore();
+    requestAnimationFrame(draw);
+  }
+
+  function hitTest(x, y) {
+    const { cx, cy } = getCenter();
+    const dx = x - cx, dy = y - cy;
+    const dist = Math.hypot(dx, dy);
+    const ang = Math.atan2(dy, dx);
+
+    state.hoverCenter = dist <= R_CENTER;
+    state.hoverFairy = -1;
+    state.hoverTier = -1;
+    state.hoverChild = -1;
+    if (state.hoverCenter) return;
+
+    if (dist > R_CENTER && dist < R_T1_IN) {
+      let best = -1, bestD = 9999;
+      for (const f of state.fairyPos) {
+        const d = Math.hypot(x - f.fx, y - f.fy);
+        if (d <= f.r && d < bestD) { bestD = d; best = f.fi; }
+      }
+      if (best >= 0) { state.hoverFairy = best; return; }
+    }
+
+    if (dist >= R_T1_IN && dist <= R_T1_OUT + 8) {
+      const step = (Math.PI * 2) / TIERS.length;
+      const rel = angleNorm(ang + Math.PI / 2 + step / 2);
+      const idx = Math.floor(rel / step) % TIERS.length;
+      state.hoverTier = idx;
+      if (state.activeTier !== idx) {
+        state.activeTier = idx;
+        state.bloom = 0.45;
+      }
+      return;
+    }
+
+    if (state.activeTier >= 0 && dist >= R_T2_IN && dist <= R_T2_OUT + 12) {
+      for (const c of state.childArcs) {
+        if (dist >= c.rIn && dist <= c.rOut + 8) {
+          const mid = (c.ca0 + c.ca1) / 2;
+          const half = (c.ca1 - c.ca0) / 2;
+          if (Math.abs(angleDiff(ang, mid)) <= half) {
+            state.hoverChild = c.ci;
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener("mousemove", (e) => hitTest(e.clientX, e.clientY));
+  canvas.addEventListener("wheel", (e) => {
+    const cur = state.activeTier >= 0 ? state.activeTier : 0;
+    state.activeTier = (cur + (e.deltaY > 0 ? 1 : -1) + TIERS.length) % TIERS.length;
+    state.bloom = 0.45;
+  });
+  canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (state.activeTier >= 0) { state.activeTier = -1; state.bloom = 0; }
+    else api.close?.();
+  });
+  canvas.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    hitTest(e.clientX, e.clientY);
+    if (state.hoverCenter) { api.run?.("shell.toggle"); return; }
+    if (state.hoverFairy >= 0) { api.run?.(SPIRITS[state.hoverFairy].cmd); return; }
+    if (state.hoverChild >= 0 && state.activeTier >= 0) {
+      api.run?.(TIERS[state.activeTier].children[state.hoverChild].cmd); return;
+    }
+    if (state.hoverTier >= 0) { api.run?.(TIERS[state.hoverTier].defaultCmd); return; }
+    api.close?.();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { api.close?.(); return; }
+    if (e.key === "Tab" || e.key === "ArrowRight") {
+      e.preventDefault();
+      state.activeTier = (state.activeTier + 1) % TIERS.length;
+      state.bloom = 0.45;
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      state.activeTier = (state.activeTier - 1 + TIERS.length) % TIERS.length;
+      state.bloom = 0.45;
+      return;
+    }
+    if (e.key === "0") {
+      api.run?.("rolodex.open");
+      return;
+    }
+    if (e.key >= "1" && e.key <= "6") {
+      state.activeTier = Number(e.key) - 1;
+      state.bloom = 0.45;
+      return;
+    }
+    if (e.key === "Enter") {
+      const cmd = state.activeTier >= 0 ? TIERS[state.activeTier].defaultCmd : "rolodex.open";
+      api.run?.(cmd);
+      return;
+    }
+    if (e.key.length === 1 && /^[a-zA-Z>?@/]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      api.run?.(e.key === "/" ? "launcher.open" : `launcher.open:${e.key}`);
+    }
+  });
+
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
