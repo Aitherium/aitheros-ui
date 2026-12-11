@@ -122,8 +122,14 @@ def test_waybar_configs_parity_and_click_handlers():
 
     assert dual["height"] == 30
     assert uni["height"] == 32
-    for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/win-4", "custom/win-5", "custom/nav-right"):
+    for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/nav-right"):
         assert slot in uni["modules-left"]
+    for overflow_slot in ("custom/win-4", "custom/win-5"):
+        assert overflow_slot not in uni["modules-left"]
+    assert "--unified" in uni["custom/nav-left"]["exec"]
+    assert "--unified" in uni["custom/nav-right"]["exec"]
+    for idx in range(4):
+        assert uni[f"custom/win-{idx}"]["max-length"] <= 12
 
     for cfg in (dual, uni):
         assert "awnix-control-center --tab wifi" in cfg["network"]["on-click"]
@@ -166,12 +172,22 @@ def test_awnix_bars_sync_and_window_strip_unified():
         assert json.loads((home / ".config" / "waybar" / "config.jsonc").read_text(encoding="utf-8"))["height"] == 32
 
     payload = ws.format_slot_payload(
-        {"address": "0x1", "ws_id": 1, "ws_name": "1", "x": 0, "y": 0, "class": "foot", "title": "Very Long Terminal Title Here"},
+        {"address": "0x1", "ws_id": 1, "ws_name": "1", "x": 0, "y": 0, "class": "foot", "title": "A & B <Very Long> Terminal Title"},
         n_vis=4, compact=False, unified=True, active_addr="0x1", active_ws=1,
     )
     assert "active" in payload["class"]
     assert "unified" in payload["class"]
-    assert len(payload["text"]) <= 16
+    assert "&amp;" in payload["text"]
+    assert "&amp;" in payload["tooltip"]
+    assert "&lt;" in payload["tooltip"]
+    assert ws.VISIBLE_SLOTS_UNIFIED == 4
+
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "Mic & Aither Voice LIVE" not in sm_src
+    assert "Mic & Voice Menu" not in sm_src
+    assert "Webcam & Screen disabled" not in sm_src
+    assert "Mic &amp; Aither Voice LIVE" in sm_src
+    assert "Mic &amp; Voice Menu" in sm_src
 
 
 def test_m1_all_files_portability_brand_and_lf_endings():
@@ -251,18 +267,15 @@ def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
         f"waybar-unified.jsonc modules-right drifted from waybar.jsonc:\n"
         f"  unified: {unified_right}\n  dual:    {dual_right}"
     )
-    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/fairy", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
+    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
         assert mod in unified, f"Missing module definition {mod} in waybar-unified.jsonc"
     for name, cfg in (("waybar.jsonc", dual), ("waybar-unified.jsonc", unified)):
         inbox = cfg["custom/inbox"]
         assert "--waybar-inbox" in inbox["exec"], f"{name} custom/inbox must use awnix-fairy-voice --waybar-inbox"
         assert "--toggle-mute" in inbox["on-click-right"], f"{name} custom/inbox right-click must toggle Fairy DND"
         assert inbox.get("signal") == 12
-        fairy = cfg["custom/fairy"]
-        assert "--waybar-fairy" in fairy["exec"], f"{name} custom/fairy must use awnix-fairy-voice --waybar-fairy"
-        assert "--toggle-mute" in fairy["on-click"], f"{name} custom/fairy must be 1-tap left-click for laptop touchpads"
-        assert fairy.get("signal") == 12
         voice = cfg["custom/voice"]
+        assert "mic-pill" in voice["exec"], f"{name} custom/voice must use awnix-shell-mode mic-pill"
         assert "on-click-middle" not in voice, f"{name} custom/voice must NOT require middle-click (touchpad unusable)"
     for css_name in ("waybar.css", "waybar-unified.css", "aither-desktop", "awnix-theme-studio"):
         raw = (LINUX_DIR / css_name).read_text(encoding="utf-8")

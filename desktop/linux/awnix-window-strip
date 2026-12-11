@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """awnix-window-strip — Scrollable & Compactable Spatial Hyprland window bar for Waybar.
 
-Supports both Row 2 taskbar (`slot 0..9`) and Unified 32px Single Top Bar (`slot 0..5 --unified`).
+Supports both Row 2 taskbar (`slot 0..9`) and Unified 32px Single Top Bar (`slot 0..3 --unified`).
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 STATE_FILE = Path.home() / ".cache/awnix/window-strip-state.json"
+VISIBLE_SLOTS_UNIFIED = 4
 VISIBLE_SLOTS_NORMAL = 6
 VISIBLE_SLOTS_COMPACT = 10
 
@@ -170,7 +172,7 @@ def format_slot_payload(
     if compact:
         text = f"{ws_badge}·{ico}"
     elif unified:
-        max_ch = 14 if n_vis <= 3 else (10 if n_vis == 4 else 8)
+        max_ch = 10 if n_vis <= 2 else (8 if n_vis == 3 else 7)
         short = _clean_title(w["class"], w["title"], max_ch)
         text = f"{ico} {short}"
     else:
@@ -191,9 +193,13 @@ def format_slot_payload(
     else:
         cls_list.append("other-ws")
     tip_extra = " (shelved — click to restore here)" if w["ws_id"] < 0 else ""
+    raw_tip = (
+        f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\n"
+        "Left: focus/restore · Scroll: pan bar · Right: minimize · Middle: close"
+    )
     return {
-        "text": text,
-        "tooltip": f"[WS {ws_badge}] {w['title']} ({w['class']}) @ ({w['x']},{w['y']}){tip_extra}\nLeft: focus/restore · Scroll: pan bar · Right: minimize · Middle: close",
+        "text": html.escape(text, quote=False),
+        "tooltip": html.escape(raw_tip, quote=False),
         "class": cls_list,
     }
 
@@ -207,7 +213,7 @@ def main(argv: List[str]) -> int:
     action = clean_argv[1]
     st = _load_state()
     wins = _sorted_windows()
-    max_slots = 6 if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
+    max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
     sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
     if action == "scroll-left":
