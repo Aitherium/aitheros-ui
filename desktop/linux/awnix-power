@@ -496,7 +496,7 @@ def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
     dim_cmd = f"{power_bin} screen-dim"
     off_cmd = f"{power_bin} screen-off"
     wake_cmd = f"{power_bin} screen-wake"
-    lock_cmd = build_swaylock_shell_str()
+    lock_cmd = f"pgrep -x swaylock >/dev/null 2>&1 || {build_swaylock_shell_str()}"
     argv: List[str] = ["swayidle", "-w"]
     if dim_s > 0:
         argv.extend(["timeout", str(dim_s), dim_cmd, "resume", wake_cmd])
