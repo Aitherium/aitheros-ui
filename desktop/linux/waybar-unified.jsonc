@@ -27,11 +27,8 @@
         "custom/layout",
         "custom/recording",
         "custom/trio",
-        "custom/posture",
-        "custom/agent",
+        "custom/sysops",
         "custom/theme",
-        "custom/hw",
-        "custom/pulse",
         "bluetooth",
         "network",
         "battery",
@@ -176,18 +173,13 @@
         "interval": 2,
         "on-click": "pkill -INT wf-recorder || true"
     },
-    "custom/posture": {
-        "exec": "awnix-posture status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚀'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚀\",\"tooltip\":\"Model Posture\",\"class\":\"dual\"}'",
+    "custom/sysops": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill",
         "return-type": "json",
-        "interval": 15,
+        "interval": 5,
         "signal": 9,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode posture"
-    },
-    "custom/agent": {
-        "exec": "awnix-agent-status --waybar | python3 -c \"import json,sys; d=json.load(sys.stdin); d['text']=(d.get('text','').split() or ['󰚩'])[0]; print(json.dumps(d))\" 2>/dev/null || echo '{\"text\":\"󰚩\",\"tooltip\":\"Local Agent Stack\",\"class\":\"online\"}'",
-        "return-type": "json",
-        "interval": 10,
-        "on-click": "$HOME/.local/bin/awnix-shell-mode agent"
+        "on-click": "$HOME/.local/bin/awnix-shell-mode sysops",
+        "on-click-right": "$HOME/.local/bin/awnix-mission-control"
     },
     "custom/voice": {
         "exec": "$HOME/.local/bin/awnix-shell-mode mic-pill",

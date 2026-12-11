@@ -5082,6 +5082,101 @@ def trio_pill_payload() -> Dict[str, str]:
     }
 
 
+def _probe_tcp_port(port: int, timeout: float = 0.18) -> bool:
+    import socket as _sock
+    try:
+        with _sock.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_hw_telemetry() -> Tuple[float, float, int, int]:
+    """Return (used_gib, total_gib, ram_pct, max_temp_c)."""
+    used, tot, pct, temp_c = 0.0, 0.0, 0, 0
+    try:
+        mem: Dict[str, int] = {}
+        with open("/proc/meminfo", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if ":" in ln:
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        mem[parts[0].rstrip(":")] = int(parts[1])
+        tot = max(1.0, mem.get("MemTotal", 1) / 1048576.0)
+        used = max(0.0, (mem.get("MemTotal", 0) - mem.get("MemAvailable", 0)) / 1048576.0)
+        pct = int(round(used / tot * 100.0))
+    except Exception:
+        pass
+    try:
+        import glob as _glob
+        ts = []
+        for p in _glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                raw = Path(p).read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.isdigit():
+                    ts.append(int(raw) // 1000)
+            except Exception:
+                pass
+        if ts:
+            temp_c = max(ts)
+    except Exception:
+        pass
+    return (used, tot, pct, temp_c)
+
+
+def _read_active_posture() -> str:
+    try:
+        pf = Path.home() / ".config/aither/active-posture.json"
+        if pf.is_file():
+            return str(json.loads(pf.read_text(encoding="utf-8")).get("posture") or "dual-spirit")
+    except Exception:
+        pass
+    return "dual-spirit"
+
+
+def _probe_pulse_health() -> Tuple[bool, str]:
+    try:
+        req = urllib.request.Request("http://127.0.0.1:9446/api/health", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=0.6) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+            ok = bool(d.get("ok", True)) if isinstance(d, dict) else True
+            return (ok, "Live" if ok else "Warn")
+    except Exception:
+        return (False, "Offline")
+
+
+def sysops_pill_payload() -> Dict[str, str]:
+    """Unified Model Posture + Agent Stack + HW + Pulse pill."""
+    used, tot, pct, temp_c = _read_hw_telemetry()
+    posture = _read_active_posture()
+    m_up = _probe_tcp_port(10000)
+    a_up = _probe_tcp_port(10001)
+    h_up = _probe_tcp_port(10002)
+    mcp_up = _probe_tcp_port(10003)
+    pulse_ok, pulse_lbl = _probe_pulse_health()
+
+    hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
+    heart = "♡" if pulse_ok else "♥"
+    if pct >= 90 or temp_c >= 88 or (not a_up):
+        cls = "crit"
+    elif pct >= 75 or temp_c >= 75 or (not m_up) or (not pulse_ok):
+        cls = "warn"
+    else:
+        cls = "ok"
+    tip = (
+        f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
+        f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
+        f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
+        f"Harness (:10002): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
+        "Left: Fleet & System Menu | Right: Open Mission Control"
+    )
+    return {
+        "text": f"󰚩 {hw_s} · {heart}",
+        "class": cls,
+        "tooltip": tip,
+    }
+
+
 def _run_topbar_pulldown(kind: str) -> int:
     """Unified AitherOS Obsidian DarkGlass pull-down menu anchored under top-right Waybar icons."""
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
@@ -5106,6 +5201,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         "mic": 280,
         "vision": 315,
         "trio": 265,
+        "sysops": 200,
     }
     width_map = {
         "power": 300,
@@ -5118,6 +5214,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         "mic": 350,
         "vision": 350,
         "trio": 380,
+        "sysops": 380,
     }
 
     app = Gtk.Application(
@@ -5268,6 +5365,173 @@ def _run_topbar_pulldown(kind: str) -> int:
                 b.connect("clicked", lambda *_, _c=cmd: (_launch(_c), a.quit()))
                 sgrid.attach(b, idx % 2, idx // 2, 1, 1)
             card.append(sgrid)
+
+        elif base_kind == "sysops":
+            used, tot, pct, temp_c = _read_hw_telemetry()
+            cur_posture = _read_active_posture()
+            m_up = _probe_tcp_port(10000)
+            a_up = _probe_tcp_port(10001)
+            h_up = _probe_tcp_port(10002)
+            mcp_up = _probe_tcp_port(10003)
+            pulse_ok, pulse_lbl = _probe_pulse_health()
+
+            sys_col = "#FB7185" if (pct >= 90 or temp_c >= 88 or not a_up) else ("#FBBF24" if (not m_up or not pulse_ok) else "#34D399")
+            _hdr(
+                "Fleet & System",
+                f"<span foreground='{sys_col}' size='x-small'><b>{used:.1f}G · {temp_c}°C · {pulse_lbl}</b></span>",
+            )
+
+            # Always-visible Quick-Launch strip
+            sqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            sqrow.set_homogeneous(True)
+            b_mc = Gtk.Button(label="✦ Mission Control")
+            b_mc.add_css_class("primary-pill")
+            b_mc.connect("clicked", lambda *_: (_launch(_lbin("awnix-mission-control")), a.quit()))
+            b_dec = Gtk.Button(label=" Decisions")
+            b_dec.add_css_class("user-action-btn")
+            b_dec.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+            sqrow.append(b_mc)
+            sqrow.append(b_dec)
+            card.append(sqrow)
+
+            # 3-Tab Switcher: Stack & HW | Posture | Pulse
+            stab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            stab_row.set_homogeneous(True)
+            sstack = Gtk.Stack()
+            sstack.set_vhomogeneous(False)
+            stab_btns: Dict[str, Any] = {}
+            init_stab = trio_init_tab if trio_init_tab in ("stack", "posture", "pulse") else "stack"
+
+            def _select_stab(tid: str):
+                sstack.set_visible_child_name(tid)
+                for k, b in stab_btns.items():
+                    b.add_css_class("primary-pill" if k == tid else "user-action-btn")
+                    b.remove_css_class("user-action-btn" if k == tid else "primary-pill")
+
+            for tid, tlbl in (("stack", "󰚩 Stack & HW"), ("posture", "󰚀 Posture"), ("pulse", "♡ Pulse")):
+                tb = Gtk.Button(label=tlbl)
+                tb.add_css_class("primary-pill" if tid == init_stab else "user-action-btn")
+                tb.connect("clicked", lambda *_, _t=tid: _select_stab(_t))
+                stab_btns[tid] = tb
+                stab_row.append(tb)
+            card.append(stab_row)
+
+            def _stab_sub(box, text: str):
+                l = Gtk.Label()
+                l.set_xalign(0.0)
+                l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
+                box.append(l)
+
+            # --- TAB 1: STACK & HW ---
+            p_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            _stab_sub(p_stack, f"HARDWARE · RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · {temp_c}°C")
+            _stab_sub(p_stack, "LOCAL AGENT STACK")
+            for svc_lbl, port, is_up in (
+                ("Local Model (:10000)", 10000, m_up),
+                ("Agent Daemon (:10001)", 10001, a_up),
+                ("Harness Daemon (:10002)", 10002, h_up),
+                ("MCP Hub (:10003)", 10003, mcp_up),
+            ):
+                srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                sl = Gtk.Label()
+                sl.set_xalign(0.0)
+                sl.set_hexpand(True)
+                sl.set_markup(f"<span foreground='#E2E8F0' size='small'>{GLib.markup_escape_text(svc_lbl)}</span>")
+                sr = Gtk.Label()
+                sr.set_markup(
+                    f"<span foreground='{'#34D399' if is_up else '#FB7185'}' size='small'><b>{'● UP' if is_up else '○ DOWN'}</b></span>"
+                )
+                srow.append(sl)
+                srow.append(sr)
+                p_stack.append(srow)
+
+            act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            act_row.set_homogeneous(True)
+            b_rmod = Gtk.Button(label="Start Model" if not m_up else "Restart Model")
+            b_rmod.add_css_class("primary-pill" if not m_up else "user-action-btn")
+            b_rmod.connect(
+                "clicked",
+                lambda *_: (
+                    _launch("systemctl --user restart awnix-model.service awzeal-v2-5070.service 2>/dev/null || systemctl --user start awnix-model.service; pkill -RTMIN+9 waybar"),
+                    a.quit(),
+                ),
+            )
+            b_rstack = Gtk.Button(label="Restart Agent")
+            b_rstack.add_css_class("user-action-btn")
+            b_rstack.connect(
+                "clicked",
+                lambda *_: (
+                    _launch("systemctl --user restart awsh-agent.service awnix-fairy-voice.service; pkill -RTMIN+9 waybar"),
+                    a.quit(),
+                ),
+            )
+            act_row.append(b_rmod)
+            act_row.append(b_rstack)
+            p_stack.append(act_row)
+            sstack.add_named(p_stack, "stack")
+
+            # --- TAB 2: MODEL POSTURE ---
+            p_pos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            _stab_sub(p_pos, f"ACTIVE POSTURE: {cur_posture.upper()} · :8092 PROTECTED")
+            postures_s: List[Dict[str, Any]] = []
+            try:
+                raw_p = subprocess.check_output(["awnix-posture", "list", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=1.8)
+                postures_s = (json.loads(raw_p) or {}).get("postures") or []
+            except Exception:
+                postures_s = [
+                    {"id": "dual-spirit", "label": "Dual Spirit", "summary": "Host 5090 (:8092 protected) + Spark/local"},
+                    {"id": "fleet-multi", "label": "Fleet Multi", "summary": "Hot local + Spark specialists"},
+                    {"id": "heavy-moe", "label": "Heavy MoE", "summary": "DeepSeek-V4-Flash across Spark + RPC"},
+                    {"id": "creator", "label": "Creator", "summary": "Media/image/voice headroom"},
+                    {"id": "quiet", "label": "Quiet", "summary": "Park local model (leaves :8092 protected)"},
+                ]
+            for pitem in postures_s:
+                pid = str(pitem.get("id") or "")
+                plbl = str(pitem.get("label") or pid)
+                psum = str(pitem.get("summary") or "")
+                is_act = (pid == cur_posture)
+                pb = Gtk.Button()
+                pb.add_css_class("primary-pill" if is_act else "user-action-btn")
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                t = Gtk.Label()
+                t.set_xalign(0.0)
+                t.set_markup(f"<b>{'● ' if is_act else ''}{GLib.markup_escape_text(plbl)}</b> <span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(pid)}</span>")
+                s = Gtk.Label()
+                s.set_xalign(0.0)
+                s.set_wrap(True)
+                s.set_max_width_chars(38)
+                s.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(psum)}</span>")
+                col.append(t)
+                col.append(s)
+                pb.set_child(col)
+                pb.connect(
+                    "clicked",
+                    lambda *_, _pid=pid: (
+                        _launch(f"awnix-posture apply {_pid} --json >/dev/null 2>&1; pkill -RTMIN+9 waybar 2>/dev/null || true"),
+                        a.quit(),
+                    ),
+                )
+                p_pos.append(pb)
+            sstack.add_named(p_pos, "posture")
+
+            # --- TAB 3: FLEET PULSE ---
+            p_pul = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            _stab_sub(p_pul, f"MISSION CONTROL (:9446) · {pulse_lbl.upper()}")
+            for plbl, pcmd in (
+                ("Open Mission Control Dashboard", _lbin("awnix-mission-control")),
+                ("Open Fleet & Hardware Pulse", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/"),
+                ("Open Decisions Inbox", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"),
+                ("Sync Fleet Checkin Now", f"{_lbin('awnix-fleet-checkin')} run --trigger manual"),
+                ("Run System Doctor", _lbin("awnix-doctor")),
+            ):
+                b = Gtk.Button(label=plbl)
+                b.add_css_class("user-action-btn")
+                b.connect("clicked", lambda *_, _c=pcmd: (_launch(_c), a.quit()))
+                p_pul.append(b)
+            sstack.add_named(p_pul, "pulse")
+
+            sstack.set_visible_child_name(init_stab)
+            card.append(sstack)
 
         elif base_kind == "trio":
             out_vol, out_muted = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
@@ -6517,6 +6781,9 @@ def main(argv: List[str]) -> int:
                 start_new_session=True,
             )
             return 0
+    if cmd == "sysops-pill":
+        print(json.dumps(sysops_pill_payload()))
+        return 0
     if cmd == "trio-pill":
         print(json.dumps(trio_pill_payload()))
         return 0
@@ -6533,10 +6800,12 @@ def main(argv: List[str]) -> int:
         res = _vision_look(prompt=prompt)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision", "trio"):
+    if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision", "trio", "sysops"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
         if kind == "trio" and len(argv) > 2 and argv[2] in ("audio", "mic", "vision"):
             kind = f"trio:{argv[2]}"
+        if kind == "sysops" and len(argv) > 2 and argv[2] in ("stack", "posture", "pulse"):
+            kind = f"sysops:{argv[2]}"
         prev_kind = PULLDOWN_KIND_FILE.read_text().strip() if PULLDOWN_KIND_FILE.is_file() else ""
         if _pid_alive(PULLDOWN_PID_FILE):
             _kill_pidfile(PULLDOWN_PID_FILE)
