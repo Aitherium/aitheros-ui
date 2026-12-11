@@ -1780,7 +1780,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         if state["win"] is not None:
             return
         brand_name = "AitherOS"
-        brand_accent = "#00E5FF"
+        brand_accent = "#E2E8F0"
         try:
             _dcfg_p = Path.home() / ".config" / "awnix" / "desktop.json"
             if _dcfg_p.is_file():
@@ -1809,62 +1809,138 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             LayerShell.set_exclusive_zone(win, -1)
 
         _hx = brand_accent.lstrip("#")
-        _br, _bg, _bb = (int(_hx[0:2], 16), int(_hx[2:4], 16), int(_hx[4:6], 16)) if len(_hx) == 6 else (0, 229, 255)
+        _br, _bg, _bb = (int(_hx[0:2], 16), int(_hx[2:4], 16), int(_hx[4:6], 16)) if len(_hx) == 6 else (226, 232, 240)
         css = Gtk.CssProvider()
         css.load_from_data(f"""
         window, window.background {{ background: transparent; background-color: transparent; }}
+        window * {{ outline: none; outline-width: 0px; box-shadow: none; }}
+        button {{ background-image: none; box-shadow: none; }}
         .cc-card {{
-            background: #0D1117;
-            border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.22);
+            background-color: rgba(7, 8, 11, 0.96);
+            border: 1px solid rgba(255, 255, 255, 0.09);
             border-radius: 12px;
             padding: 14px;
             color: #F1F5F9;
+            font-family: "Inter", "Noto Sans", sans-serif;
         }}
-        .cc-hdr {{ color: #F1F5F9; font-weight: 700; font-size: 12pt; }}
+        .cc-hdr {{ color: #F1F5F9; font-family: "Inter", "Noto Sans", sans-serif; font-weight: 700; font-size: 12pt; }}
         .cc-sub {{ color: #64748B; font-size: 8.5pt; font-family: "JetBrains Mono", monospace; }}
-        .cc-sec {{ color: #94A3B8; font-size: 8pt; font-weight: 700; letter-spacing: 0.6px; }}
+        .cc-sec {{ color: #94A3B8; font-size: 8pt; font-family: "JetBrains Mono", monospace; font-weight: 700; letter-spacing: 0.6px; }}
         .cc-tab {{
-            background: #0C0E13;
+            background-color: #0C0E13;
+            background-image: none;
+            box-shadow: none;
             color: #94A3B8;
-            border: 1px solid rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.09);
             border-radius: 8px;
             padding: 5px 10px;
+            font-family: "Inter", "Noto Sans", sans-serif;
             font-weight: 600;
             font-size: 9pt;
         }}
+        .cc-tab:hover {{
+            background-color: rgba(255, 255, 255, 0.06);
+            color: #F1F5F9;
+            border-color: rgba(255, 255, 255, 0.16);
+        }}
         .cc-tab.active {{
-            background: rgba({_br}, {_bg}, {_bb}, 0.14);
+            background-color: rgba({_br}, {_bg}, {_bb}, 0.12);
             color: {brand_accent};
-            border-color: rgba({_br}, {_bg}, {_bb}, 0.50);
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.30);
         }}
         .cc-row {{
-            background: #0C0E13;
+            background-color: #0C0E13;
+            background-image: none;
+            box-shadow: none;
             color: #E2E8F0;
-            border: 1px solid rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.09);
             border-radius: 8px;
             padding: 7px 10px;
+            font-family: "Inter", "Noto Sans", sans-serif;
         }}
-        .cc-row:hover {{ background: #141824; border-color: rgba({_br}, {_bg}, {_bb}, 0.35); }}
-        .cc-row.active {{ border-color: {brand_accent}; background: rgba({_br}, {_bg}, {_bb}, 0.10); }}
+        .cc-row:hover {{ background-color: rgba(255, 255, 255, 0.05); border-color: rgba({_br}, {_bg}, {_bb}, 0.24); }}
+        .cc-row.active {{ border-color: rgba({_br}, {_bg}, {_bb}, 0.34); background-color: rgba({_br}, {_bg}, {_bb}, 0.09); }}
         .cc-pill {{
-            background: #141824;
+            background-color: rgba(255, 255, 255, 0.05);
+            background-image: none;
+            box-shadow: none;
             color: #CBD5E1;
-            border: 1px solid rgba(255, 255, 255, 0.10);
+            border: 1px solid rgba(255, 255, 255, 0.09);
             border-radius: 6px;
             padding: 4px 9px;
+            font-family: "Inter", "Noto Sans", sans-serif;
             font-size: 8.5pt;
         }}
+        .cc-pill:hover {{
+            background-color: rgba(255, 255, 255, 0.10);
+            border-color: rgba(255, 255, 255, 0.18);
+            color: #F8FAFC;
+        }}
         .cc-pill.accent {{
-            background: rgba({_br}, {_bg}, {_bb}, 0.16);
+            background-color: rgba({_br}, {_bg}, {_bb}, 0.14);
             color: {brand_accent};
-            border-color: rgba({_br}, {_bg}, {_bb}, 0.45);
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.32);
         }}
         .cc-entry {{
-            background: #0C0E13;
+            background-color: #0C0E13;
+            background-image: none;
+            box-shadow: none;
             color: #F1F5F9;
-            border: 1px solid rgba({_br}, {_bg}, {_bb}, 0.40);
+            border: 1px solid rgba(255, 255, 255, 0.14);
             border-radius: 6px;
             padding: 4px 8px;
+            font-family: "JetBrains Mono", monospace;
+            caret-color: {brand_accent};
+        }}
+        .cc-entry:focus-within {{
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.35);
+        }}
+        scale trough {{
+            background-color: rgba(255, 255, 255, 0.10);
+            background-image: none;
+            border: none;
+            border-radius: 4px;
+            min-height: 4px;
+        }}
+        scale highlight {{
+            background-color: {brand_accent};
+            background-image: none;
+            border: none;
+            border-radius: 4px;
+        }}
+        scale slider {{
+            background-color: #F1F5F9;
+            background-image: none;
+            border: 1px solid rgba(255, 255, 255, 0.25);
+            border-radius: 999px;
+            min-width: 14px;
+            min-height: 14px;
+            box-shadow: none;
+        }}
+        switch {{
+            background-color: rgba(255, 255, 255, 0.10);
+            background-image: none;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 999px;
+        }}
+        switch:checked {{
+            background-color: rgba({_br}, {_bg}, {_bb}, 0.28);
+            border-color: rgba({_br}, {_bg}, {_bb}, 0.45);
+        }}
+        switch slider {{
+            background-color: #F1F5F9;
+            background-image: none;
+            border-radius: 999px;
+        }}
+        scrollbar {{
+            background-color: transparent;
+            border: none;
+        }}
+        scrollbar slider {{
+            background-color: rgba(255, 255, 255, 0.18);
+            border-radius: 4px;
+            min-width: 5px;
+            min-height: 24px;
         }}
         """.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
