@@ -157,8 +157,8 @@ AWCONNECT_EXT_DIR = (
     else Path("/usr/share/awnix/awconnect")
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
-TASKBAR_CLASS = "chrome-app.aitherium.com__embed_taskbar-Default"
-TASKBAR_URL = "https://app.aitherium.com/embed/taskbar?host=awnix"
+TASKBAR_CLASS = "chrome-127.0.0.1__-Default"
+TASKBAR_URL = "http://127.0.0.1:9446/?embed=1&host=awnix"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
@@ -289,28 +289,28 @@ def compute_left_rail_layer_spec(
     }
 
 
-# Core 8 Spirit Studios (live-QA verified: Aither -> AitherChat, all Spirits -> Agents Talk — ZERO AitherRelay!)
+def _agent_talk_cmd(slug: str) -> str:
+    return f"{_lbin('awnix-open-app')} 'http://127.0.0.1:9446/chat?peer={slug}'"
+
+
+# Core 8 Spirit Studios (local-first: Aither -> Mission Control, all Spirits -> local Mission Control /chat)
 SPIRITS = [
     ("aither", "Aither", "Command Center & Orchestrator", "#00E5FF", _lbin("awnix-mission-control")),
-    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'"),
-    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'"),
-    ("lyra", "Lyra", "Library & Research", "#38BDF8", f"{_lbin('awnix-open-app')} 'https://lyra.aitherium.com/lyra?embed=1&host=os'"),
+    ("atlas", "Atlas", "Planner & Ops Bridge", "#F59E0B", _agent_talk_cmd("atlas")),
+    ("demiurge", "Demiurge", "Code Forge Studio", "#8B5CF6", _agent_talk_cmd("demiurge")),
+    ("lyra", "Lyra", "Library & Research", "#38BDF8", _agent_talk_cmd("lyra")),
     ("iris", "Iris", "Visual Artisan & Media", "#EC4899", _lbin("awnix-media-director")),
-    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'"),
-    ("saga", "Saga", "World Builder & Story", "#FACC15", f"{_lbin('awnix-open-app')} 'https://saga.aitherium.com/?view=creative&embed=1&host=os'"),
-    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'"),
+    ("vera", "Vera", "Docs & Spec Studio", "#4ADE80", _agent_talk_cmd("vera")),
+    ("saga", "Saga", "World Builder & Story", "#FACC15", _agent_talk_cmd("saga")),
+    ("hera", "Hera", "News Wire & Broadcast", "#FB7185", _agent_talk_cmd("hera")),
 ]
 
-# Full Signed-In Sovereign Roster (david@aitherium.com — all 44 agents -> verified Agents Talk, right-click: awsh)
+# Full Signed-In Sovereign Roster (all 44 spirits -> local Mission Control /chat, right-click: awsh)
 def active_spirits(brand: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str, str, str, str]]:
     b = brand if brand is not None else load_brand_profile()
     if isinstance(b, dict) and b.get("is_branded"):
         return [sp for sp in SPIRITS if sp[0] != "saga"]
     return list(SPIRITS)
-
-
-def _agent_talk_cmd(slug: str) -> str:
-    return f"{_lbin('awnix-open-app')} 'https://app.aitherium.com/solo?app=agents&tab=talk&agent={slug}&embed=1'"
 
 
 FULL_AGENT_TIERS = [
@@ -1788,7 +1788,11 @@ def _is_taskbar_class(cls_name: str) -> bool:
     cl = str(cls_name or "").strip().lower()
     if not cl:
         return False
-    return cl == TASKBAR_CLASS.lower() or ("aitherium.com" in cl and "embed_taskbar" in cl)
+    return (
+        cl == TASKBAR_CLASS.lower()
+        or "chrome-127.0.0.1__" in cl
+        or ("aitherium.com" in cl and "embed_taskbar" in cl)
+    )
 
 
 def _taskbar_clients() -> List[Dict[str, Any]]:
@@ -1800,7 +1804,7 @@ def _taskbar_clients() -> List[Dict[str, Any]]:
             title = str(c.get("title") or "").strip()
             if _is_taskbar_class(cls_name) or (
                 title.startswith("Aither taskbar")
-                and ("local-handoff" in cls_name or "embed_taskbar" in cls_name or "aitherium.com" in cls_name)
+                and ("local-handoff" in cls_name or "embed_taskbar" in cls_name or "127.0.0.1__" in cls_name or "aitherium.com" in cls_name)
             ):
                 found.append(c)
     except Exception:
@@ -2163,13 +2167,18 @@ def _read_linux_system_snapshot() -> Dict[str, Any]:
 def _fetch_fleet_pulse() -> Dict[str, Any]:
     try:
         req = urllib.request.Request(
-            "https://pulse.aitherium.com/status",
+            "http://127.0.0.1:9446/api/ops/summary",
             headers={"Accept": "application/json", "User-Agent": "awnix-shell/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("hosts"):
+                return data
+            if isinstance(data, dict):
+                return {"hosts": [{"host": socket.gethostname(), "units_active": "local", "units_total": "mc", "failed": 0, "age_s": 0, "stale": False}], **data}
     except Exception as exc:
         return {"error": str(exc)[:120], "hosts": []}
+    return {"error": "mission control offline", "hosts": []}
 
 
 def _init_gtk():
@@ -2666,11 +2675,11 @@ def _run_left_rail() -> int:
             rol_btn.set_hexpand(True)
             rol_btn.set_size_request(0, -1)
             rol_btn.add_css_class("primary-pill")
-            rol_btn.set_tooltip_text("Open Rolodex (Left-click: Native Deck · Right-click: Web Living Desktop)")
+            rol_btn.set_tooltip_text("Open Rolodex (Left-click: Rolodex Deck · Right-click: Command Palette)")
             rol_btn.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-palette')} --rolodex"))
             rol_rc = Gtk.GestureClick.new()
             rol_rc.set_button(3)
-            rol_rc.connect("pressed", lambda *_a: _launch(f"{_lbin('awnix-open-app')} https://aitherium.com/?app=rolodex"))
+            rol_rc.connect("pressed", lambda *_a: _launch(_lbin("awnix-palette")))
             rol_btn.add_controller(rol_rc)
             btn_row.append(cop_btn)
             btn_row.append(rol_btn)
@@ -3317,11 +3326,11 @@ def _run_left_rail() -> int:
                         live_n = sum(1 for h in hosts if not h.get("stale"))
                         tip_lines = [telem_text] + [f"{'●' if not h.get('stale') else '○'} {h.get('host')} {h.get('units_active','?')}/{h.get('units_total','?')}" for h in hosts]
                         fl_text = f"♥ {live_n}/{len(hosts)}"
-                        fl_tip = "\n".join(tip_lines) + "\nClick: pulse.aitherium.com"
+                        fl_tip = "\n".join(tip_lines) + "\nClick: Mission Control (:9446)"
                         fl_cls = "ok" if (live_n == len(hosts) and all_ok) else "warn"
                     else:
                         fl_text = "♥ 1/1"
-                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: pulse.aitherium.com"
+                        fl_tip = f"{telem_text}\nawnix0 · load {snap['load']}\nClick: Mission Control (:9446)"
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
@@ -3873,10 +3882,10 @@ def _start_window_bridge() -> None:
 
         def _cors(self):
             origin = self.headers.get("Origin") or ""
-            if origin == "http://127.0.0.1:3000" or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin, flags=re.IGNORECASE):
+            if origin in ("http://127.0.0.1:9446", "http://localhost:9446", "http://127.0.0.1:3000") or re.match(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$", origin, flags=re.IGNORECASE):
                 allow = origin
             else:
-                allow = "https://app.aitherium.com"
+                allow = "http://127.0.0.1:9446"
             self.send_header("Access-Control-Allow-Origin", allow)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -4054,7 +4063,7 @@ def _run_bottom_dock() -> int:
                 _snap_nudge_to_fairy(_mx, _my, _mw, _mh, _lr, _th)
             info = _taskbar_client_info()
             taskbar_url = resolve_taskbar_url()
-            want_host = (urllib.parse.urlparse(taskbar_url).hostname or "app.aitherium.com").lower()
+            want_host = (urllib.parse.urlparse(taskbar_url).hostname or "127.0.0.1").lower()
             if info:
                 cur_cls = str(info.get("class") or "").lower()
                 if "embed_taskbar" in cur_cls and want_host not in cur_cls:
@@ -4262,7 +4271,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         btn_model.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9444/"))
         btn_pulse = Gtk.Button(label="♥ Full Pulse")
         btn_pulse.add_css_class("nav-btn")
-        btn_pulse.set_tooltip_text("Drop down live pulse.aitherium.com metrics")
+        btn_pulse.set_tooltip_text("Drop down local Mission Control (:9446) metrics")
         btn_pulse.connect("clicked", lambda *_: (win.close(), _launch(f"{_lbin('awnix-shell-mode')} fleet-drop")))
         btn_layout = Gtk.Button(label="⇄ Minimal/Desk")
         btn_layout.add_css_class("nav-btn")
@@ -4275,7 +4284,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         fleet_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         fleet_card.add_css_class("card")
-        fleet_lbl = Gtk.Label(label="Querying pulse.aitherium.com…")
+        fleet_lbl = Gtk.Label(label="Querying local Mission Control (:9446)…")
         fleet_lbl.set_xalign(0.0)
         fleet_lbl.set_wrap(True)
         fleet_lbl.add_css_class("mono")
@@ -4383,9 +4392,9 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
 
 def _toggle_pulse_dropdown() -> int:
-    """Toggle Fleet Pulse (pulse.aitherium.com) as a flush top-bar dropdown directly under the top Waybar (y=30)."""
-    PULSE_CLS = "chrome-pulse.aitherium.com__-Default"
-    existing = _find_client_by_class(PULSE_CLS)
+    """Toggle local Mission Control (:9446) Pulse as a flush top-bar dropdown directly under the top Waybar (y=30)."""
+    PULSE_CLS = "chrome-127.0.0.1__-Default"
+    existing = _find_client_by_class(PULSE_CLS) or _find_client_by_class("chrome-pulse.aitherium.com__-Default")
     if existing:
         addr = str(existing.get("address") or "")
         if addr:
@@ -4404,7 +4413,7 @@ def _toggle_pulse_dropdown() -> int:
         pass
     py = 30  # Flush directly beneath the 30px top Waybar
     subprocess.Popen(
-        _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=https://pulse.aitherium.com/"]),
+        _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", "--app=http://127.0.0.1:9446/"]),
         env=_hypr_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -4679,7 +4688,7 @@ def _run_user_hub_popup() -> int:
             _hub_btn(
                 "System HUD",
                 f"{_lbin('awnix-shell-mode')} system",
-                f"{_lbin('awnix-open-app')} https://pulse.aitherium.com/",
+                f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/",
                 "Local GPU/VRAM HUD",
             ),
             0, 1, 1, 1,
@@ -5452,6 +5461,33 @@ def _run_topbar_pulldown(kind: str) -> int:
             l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
             card.append(l)
 
+        def _omni_row_btn(label: str, active: bool = False, hint: str = "", show_dot: bool = True):
+            btn = Gtk.Button()
+            btn.add_css_class("primary-pill" if active else "user-action-btn")
+            btn.add_css_class("omni-row-btn")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.set_hexpand(True)
+            if show_dot:
+                dot = Gtk.Label()
+                dot.set_markup(
+                    f"<span foreground='{'#34D399' if active else '#64748B'}' size='x-small'>{'●' if active else '○'}</span>"
+                )
+                row.append(dot)
+            lbl = Gtk.Label(label=label)
+            lbl.set_xalign(0.0)
+            lbl.set_hexpand(True)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            row.append(lbl)
+            if hint:
+                hlbl = Gtk.Label()
+                hlbl.set_xalign(1.0)
+                hlbl.set_markup(
+                    f"<span foreground='{'#CBD5E1' if active else '#64748B'}' size='x-small'>{GLib.markup_escape_text(hint)}</span>"
+                )
+                row.append(hlbl)
+            btn.set_child(row)
+            return btn
+
         if kind == "power":
             bat_pct, bat_st = "—", "AC"
             try:
@@ -5707,8 +5743,11 @@ def _run_topbar_pulldown(kind: str) -> int:
                         ssid_w = parts[1]
                         sec_w = parts[3].strip() if len(parts) >= 4 else ""
                         is_saved = ssid_w in saved_cons
-                        wb = Gtk.Button(label=f"{'● ' if in_use else '○ '}{ssid_w[:26]}  {parts[2]}%")
-                        wb.add_css_class("primary-pill" if in_use else "user-action-btn")
+                        wb = _omni_row_btn(
+                            ssid_w[:28],
+                            active=in_use,
+                            hint=f"{parts[2]}%" + (" · Lock" if (sec_w and sec_w != "--" and not is_saved) else ""),
+                        )
                         if is_saved or not sec_w or sec_w == "--":
                             wb.connect("clicked", lambda *_, _s=ssid_w: (_launch(f"nmcli dev wifi connect '{_s}' && pkill -RTMIN+14 waybar"), a.quit()))
                         else:
@@ -5718,8 +5757,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                             break
             except Exception:
                 pass
-            wcc = Gtk.Button(label="Network Settings…")
-            wcc.add_css_class("user-action-btn")
+            wcc = _omni_row_btn("Network Settings…", active=False, hint="›", show_dot=False)
             wcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
             p_wifi.append(wcc)
             dstack.add_named(p_wifi, "wifi")
@@ -5740,14 +5778,12 @@ def _run_topbar_pulldown(kind: str) -> int:
                         if len(parts) == 3 and parts[0] == "Device":
                             mac, dname = parts[1], parts[2]
                             is_c = mac in conn_out
-                            bb = Gtk.Button(label=f"{'● ' if is_c else '○ '}{dname[:30]}")
-                            bb.add_css_class("primary-pill" if is_c else "user-action-btn")
+                            bb = _omni_row_btn(dname[:30], active=is_c, hint="Connected" if is_c else "Paired")
                             bb.connect("clicked", lambda *_, _m=mac, _ic=is_c: (_launch(f"bluetoothctl {'disconnect' if _ic else 'connect'} {_m} && pkill -RTMIN+14 waybar"), a.quit()))
                             p_bt.append(bb)
                 except Exception:
                     pass
-            btcc = Gtk.Button(label="Bluetooth Settings…")
-            btcc.add_css_class("user-action-btn")
+            btcc = _omni_row_btn("Bluetooth Settings…", active=False, hint="›", show_dot=False)
             btcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab bluetooth"), a.quit()))
             p_bt.append(btcc)
             dstack.add_named(p_bt, "bt")
@@ -5769,12 +5805,11 @@ def _run_topbar_pulldown(kind: str) -> int:
                 ("daylight", "Daylight (Light)"),
                 ("midnight-violet", "Midnight Violet"),
             ):
-                tb = Gtk.Button(label=f"{'● ' if tid_m == cur_thm_d else '○ '}{tname_m}")
-                tb.add_css_class("primary-pill" if tid_m == cur_thm_d else "user-action-btn")
+                is_cur_thm = tid_m == cur_thm_d
+                tb = _omni_row_btn(tname_m, active=is_cur_thm, hint="Active" if is_cur_thm else "")
                 tb.connect("clicked", lambda *_, _t=tid_m: (_launch(f"{_lbin('awnix-theme')} {_t}"), a.quit()))
                 p_thm.append(tb)
-            tstd = Gtk.Button(label="Open Theme Studio…")
-            tstd.add_css_class("user-action-btn")
+            tstd = _omni_row_btn("Open Theme Studio…", active=False, hint="›", show_dot=False)
             tstd.connect("clicked", lambda *_: (_launch(_lbin("awnix-theme-studio")), a.quit()))
             p_thm.append(tstd)
             dstack.add_named(p_thm, "theme")
@@ -5934,15 +5969,14 @@ def _run_topbar_pulldown(kind: str) -> int:
             # --- TAB 3: FLEET PULSE ---
             p_pul = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             _stab_sub(p_pul, f"MISSION CONTROL (:9446) · {pulse_lbl.upper()}")
-            for plbl, pcmd in (
-                ("Open Mission Control Dashboard", _lbin("awnix-mission-control")),
-                ("Open Fleet & Hardware Pulse", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/"),
-                ("Open Decisions Inbox", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"),
-                ("Sync Fleet Checkin Now", f"{_lbin('awnix-fleet-checkin')} run --trigger manual"),
-                ("Run System Doctor", _lbin("awnix-doctor")),
+            for plbl, pcmd, phint in (
+                ("Open Mission Control Dashboard", _lbin("awnix-mission-control"), ":9446"),
+                ("Open Fleet & Hardware Pulse", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/", "Live"),
+                ("Open Decisions Inbox", f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions", "Queue"),
+                ("Sync Fleet Checkin Now", f"{_lbin('awnix-fleet-checkin')} run --trigger manual", "Sync"),
+                ("Run System Doctor", _lbin("awnix-doctor"), "CLI"),
             ):
-                b = Gtk.Button(label=plbl)
-                b.add_css_class("user-action-btn")
+                b = _omni_row_btn(plbl, active=False, hint=phint, show_dot=False)
                 b.connect("clicked", lambda *_, _c=pcmd: (_launch(_c), a.quit()))
                 p_pul.append(b)
             sstack.add_named(p_pul, "pulse")
@@ -6106,15 +6140,13 @@ def _run_topbar_pulldown(kind: str) -> int:
             if sinks_t:
                 _tab_sub(p_audio, "OUTPUT DEVICE")
                 for sid, sname, sdef in sinks_t[:4]:
-                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:38])
-                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb = _omni_row_btn(sname[:38], active=sdef, hint="Default" if sdef else "")
                     sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
                     p_audio.append(sb)
             if sources_t:
                 _tab_sub(p_audio, "INPUT MICROPHONE")
                 for sid, sname, sdef in sources_t[:3]:
-                    sb = Gtk.Button(label=("● " if sdef else "○ ") + sname[:38])
-                    sb.add_css_class("primary-pill" if sdef else "user-action-btn")
+                    sb = _omni_row_btn(sname[:38], active=sdef, hint="Default" if sdef else "")
                     sb.connect("clicked", lambda *_, _id=sid: (subprocess.run(["wpctl", "set-default", _id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
                     p_audio.append(sb)
 
