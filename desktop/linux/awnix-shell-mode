@@ -1264,6 +1264,47 @@ button.tier-btn:hover {
     border-radius: 11px;
     padding: 8px;
 }
+.omni-seg {
+    background-color: #0B0D12;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 7px;
+    padding: 2px;
+}
+button.omni-seg-btn {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 6px;
+    min-height: 22px;
+    min-width: 0;
+    color: #7C8699;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 500;
+}
+button.omni-seg-btn:hover {
+    color: #E2E8F0;
+    background-color: rgba(255, 255, 255, 0.04);
+}
+button.omni-seg-active {
+    background-color: #171B24;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 5px;
+    padding: 3px 6px;
+    min-height: 22px;
+    min-width: 0;
+    color: #F8FAFC;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.omni-row-btn label {
+    margin-left: 2px;
+}
 .user-card {
     background-color: rgba(7, 8, 11, 0.96);
     background-image: none;
@@ -5530,9 +5571,10 @@ def _run_topbar_pulldown(kind: str) -> int:
                 dqrow.append(db)
             card.append(dqrow)
 
-            # 4-Tab Switcher: Power | Wi-Fi | BT | Theme
-            dtab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            # 4-Tab Recessed Segmented Switcher: Power | Wi-Fi | BT | Theme
+            dtab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
             dtab_row.set_homogeneous(True)
+            dtab_row.add_css_class("omni-seg")
             dstack = Gtk.Stack()
             dstack.set_vhomogeneous(False)
             dtab_btns: Dict[str, Any] = {}
@@ -5541,12 +5583,12 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _select_dtab(tid: str):
                 dstack.set_visible_child_name(tid)
                 for k, b in dtab_btns.items():
-                    b.add_css_class("primary-pill" if k == tid else "user-action-btn")
-                    b.remove_css_class("user-action-btn" if k == tid else "primary-pill")
+                    b.add_css_class("omni-seg-active" if k == tid else "omni-seg-btn")
+                    b.remove_css_class("omni-seg-btn" if k == tid else "omni-seg-active")
 
             for tid, tlbl in (("power", " Power"), ("wifi", " Wi-Fi"), ("bt", " BT"), ("theme", " Theme")):
                 tb = Gtk.Button(label=tlbl)
-                tb.add_css_class("primary-pill" if tid == init_dtab else "user-action-btn")
+                tb.add_css_class("omni-seg-active" if tid == init_dtab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_dtab(_t))
                 dtab_btns[tid] = tb
                 dtab_row.append(tb)
@@ -5654,16 +5696,23 @@ def _run_topbar_pulldown(kind: str) -> int:
             wtog_d.connect("clicked", lambda *_: (_launch(f"nmcli radio wifi {'off' if wifi_on_d else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
             p_wifi.append(wtog_d)
             try:
-                wlist = subprocess.check_output(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"], text=True, stderr=subprocess.DEVNULL, timeout=1.8)
+                saved_cons = set(subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).splitlines())
+                wlist = subprocess.check_output(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"], text=True, stderr=subprocess.DEVNULL, timeout=1.8)
                 seen_w = set()
                 for ln in wlist.splitlines():
                     parts = ln.split(":")
                     if len(parts) >= 3 and parts[1] and parts[1] not in seen_w:
                         seen_w.add(parts[1])
                         in_use = parts[0].strip() == "*"
-                        wb = Gtk.Button(label=f"{'● ' if in_use else '○ '}{parts[1][:28]}  {parts[2]}%")
+                        ssid_w = parts[1]
+                        sec_w = parts[3].strip() if len(parts) >= 4 else ""
+                        is_saved = ssid_w in saved_cons
+                        wb = Gtk.Button(label=f"{'● ' if in_use else '○ '}{ssid_w[:26]}  {parts[2]}%")
                         wb.add_css_class("primary-pill" if in_use else "user-action-btn")
-                        wb.connect("clicked", lambda *_, _s=parts[1]: (_launch(f"nmcli dev wifi connect '{_s}' && pkill -RTMIN+14 waybar"), a.quit()))
+                        if is_saved or not sec_w or sec_w == "--":
+                            wb.connect("clicked", lambda *_, _s=ssid_w: (_launch(f"nmcli dev wifi connect '{_s}' && pkill -RTMIN+14 waybar"), a.quit()))
+                        else:
+                            wb.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
                         p_wifi.append(wb)
                         if len(seen_w) >= 5:
                             break
@@ -5761,9 +5810,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             sqrow.append(b_dec)
             card.append(sqrow)
 
-            # 3-Tab Switcher: Stack & HW | Posture | Pulse
-            stab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            # 3-Tab Recessed Segmented Switcher: Stack & HW | Posture | Pulse
+            stab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
             stab_row.set_homogeneous(True)
+            stab_row.add_css_class("omni-seg")
             sstack = Gtk.Stack()
             sstack.set_vhomogeneous(False)
             stab_btns: Dict[str, Any] = {}
@@ -5772,12 +5822,12 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _select_stab(tid: str):
                 sstack.set_visible_child_name(tid)
                 for k, b in stab_btns.items():
-                    b.add_css_class("primary-pill" if k == tid else "user-action-btn")
-                    b.remove_css_class("user-action-btn" if k == tid else "primary-pill")
+                    b.add_css_class("omni-seg-active" if k == tid else "omni-seg-btn")
+                    b.remove_css_class("omni-seg-btn" if k == tid else "omni-seg-active")
 
             for tid, tlbl in (("stack", "󰚩 Stack & HW"), ("posture", "󰚀 Posture"), ("pulse", "♡ Pulse")):
                 tb = Gtk.Button(label=tlbl)
-                tb.add_css_class("primary-pill" if tid == init_stab else "user-action-btn")
+                tb.add_css_class("omni-seg-active" if tid == init_stab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_stab(_t))
                 stab_btns[tid] = tb
                 stab_row.append(tb)
@@ -5975,9 +6025,10 @@ def _run_topbar_pulldown(kind: str) -> int:
             qrow.append(q_vis)
             card.append(qrow)
 
-            # 3-Tab Switcher: Audio | Mic & Voice | Vision
-            tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            # 3-Tab Recessed Segmented Switcher: Audio | Mic & Voice | Vision
+            tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
             tab_row.set_homogeneous(True)
+            tab_row.add_css_class("omni-seg")
             stack = Gtk.Stack()
             stack.set_vhomogeneous(False)
             tab_btns: Dict[str, Any] = {}
@@ -5986,15 +6037,15 @@ def _run_topbar_pulldown(kind: str) -> int:
                 stack.set_visible_child_name(tid)
                 for k, b in tab_btns.items():
                     if k == tid:
-                        b.add_css_class("primary-pill")
-                        b.remove_css_class("user-action-btn")
+                        b.add_css_class("omni-seg-active")
+                        b.remove_css_class("omni-seg-btn")
                     else:
-                        b.remove_css_class("primary-pill")
-                        b.add_css_class("user-action-btn")
+                        b.remove_css_class("omni-seg-active")
+                        b.add_css_class("omni-seg-btn")
 
             for tid, tlbl in (("audio", " Audio"), ("mic", " Mic & Voice"), ("vision", "󰈈 Vision")):
                 tb = Gtk.Button(label=tlbl)
-                tb.add_css_class("primary-pill" if tid == trio_init_tab else "user-action-btn")
+                tb.add_css_class("omni-seg-active" if tid == trio_init_tab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_trio_tab(_t))
                 tab_btns[tid] = tb
                 tab_row.append(tb)
@@ -7172,6 +7223,18 @@ def main(argv: List[str]) -> int:
         return 0 if res.get("ok") else 1
     if cmd in ("pulldown", "power", "audio", "wifi", "bluetooth", "agent", "posture", "theme", "mic", "vision", "trio", "sysops", "device"):
         kind = argv[2] if (cmd == "pulldown" and len(argv) > 2) else (cmd if cmd != "pulldown" else "power")
+        _legacy_route = {
+            "audio": "trio:audio",
+            "mic": "trio:mic",
+            "vision": "trio:vision",
+            "agent": "sysops:stack",
+            "posture": "sysops:posture",
+            "wifi": "device:wifi",
+            "bluetooth": "device:bt",
+            "theme": "device:theme",
+            "power": "device:power",
+        }
+        kind = _legacy_route.get(kind, kind)
         if kind == "trio" and len(argv) > 2 and argv[2] in ("audio", "mic", "vision"):
             kind = f"trio:{argv[2]}"
         if kind == "sysops" and len(argv) > 2 and argv[2] in ("stack", "posture", "pulse"):
