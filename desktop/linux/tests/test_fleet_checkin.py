@@ -714,3 +714,45 @@ def test_waybar_jsonc_syncs_config_jsonc_in_dual_mode_only(tmp_path: Path, monke
 
 
 
+
+
+def test_single_bar_legacy_config_migrates_to_omni_pills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_single_omni_migrate")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    unified_doc = {
+        "height": 32,
+        "modules-right": ["custom/layout", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "tray"],
+        "custom/trio": {"exec": "$HOME/.local/bin/awnix-shell-mode trio-pill", "return-type": "json"},
+        "custom/sysops": {"exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill", "return-type": "json"},
+        "custom/device": {"exec": "$HOME/.local/bin/awnix-shell-mode device-pill", "return-type": "json"},
+    }
+    (ld / "waybar-unified.jsonc").write_text(json.dumps(unified_doc, indent=2) + "\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add omni pills to waybar-unified.jsonc")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "waybar").mkdir(parents=True)
+    (fake_home / ".config" / "awnix" / "desktop.json").write_text(
+        json.dumps({"top_bar_mode": "single", "layout_mode": "command"}), encoding="utf-8"
+    )
+    live_cfg = fake_home / ".config" / "waybar" / "config.jsonc"
+    live_cfg.write_text(json.dumps({
+        "height": 32,
+        "custom_user_key": "keep_me",
+        "modules-right": ["custom/layout", "custom/vision", "custom/voice", "pulseaudio", "custom/posture", "battery", "custom/inbox", "tray"],
+    }), encoding="utf-8")
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None)
+
+    rc, rec = mod.run_checkin(trigger="manual", home=fake_home, heartbeat_fn=lambda u, r, t: (True, "http_200"))
+    assert rc == 0
+    migrated = json.loads(live_cfg.read_text(encoding="utf-8"))
+    assert migrated["custom_user_key"] == "keep_me"
+    assert migrated["modules-right"] == ["custom/layout", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "tray"]
+    assert "custom/trio" in migrated and "custom/sysops" in migrated and "custom/device" in migrated

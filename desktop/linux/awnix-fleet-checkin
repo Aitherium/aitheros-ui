@@ -821,6 +821,49 @@ def _default_send_heartbeat(url: str, receipt: Dict[str, Any], timeout_s: float 
         return False, f"{type(exc).__name__}: {exc}"
 
 
+_LEGACY_OMNI_MODULES = frozenset({
+    "custom/vision", "custom/voice", "custom/fairy",
+    "custom/posture", "custom/agent", "custom/hw", "custom/pulse", "pulseaudio",
+    "custom/theme", "bluetooth", "network", "battery", "custom/user",
+})
+
+
+def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
+    """In-place upgrade of legacy single-bar config.jsonc right-bar modules to the 3 Omni pills
+    (custom/trio, custom/sysops, custom/device) while preserving custom keys, height, and custom/inbox."""
+    if not live_cfg.is_file() or not unified_src.is_file():
+        return False
+    try:
+        cur = json.loads(live_cfg.read_text(encoding="utf-8"))
+        uni = json.loads(unified_src.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(cur, dict) or not isinstance(uni, dict):
+        return False
+    m_right = cur.get("modules-right")
+    if not isinstance(m_right, list):
+        return False
+    has_omni = all(k in m_right for k in ("custom/trio", "custom/sysops", "custom/device"))
+    has_legacy = any(k in _LEGACY_OMNI_MODULES for k in m_right)
+    if has_omni or not has_legacy:
+        return False
+    new_right: List[str] = []
+    inserted = False
+    for mod in m_right:
+        if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
+            if not inserted:
+                new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
+                inserted = True
+            continue
+        new_right.append(mod)
+    cur["modules-right"] = new_right
+    for key in ("custom/trio", "custom/sysops", "custom/device"):
+        if key in uni:
+            cur[key] = uni[key]
+    _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
+    return True
+
+
 def run_checkin(
     *,
     trigger: str = "timer",
@@ -963,6 +1006,11 @@ def run_checkin(
 
         if not dry_run:
             _atomic_write_bytes(dst, src_bytes, mode=mode)
+
+    if top_bar_mode == "single" and not dry_run:
+        if _migrate_single_bar_omni_pills(h / ".config" / "waybar" / "config.jsonc", source_linux / "waybar-unified.jsonc"):
+            changed_files.append("waybar/config.jsonc")
+            changed_names.add("config.jsonc")
 
     # Remove stale legacy environment.d/awconnect.conf that sorts after 60-awnix.conf
     # and re-enables WaylandLinuxDrmSyncobj (causing Chromium SIGTRAP crashes on Hyprland).
