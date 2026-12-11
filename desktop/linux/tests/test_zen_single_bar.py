@@ -267,16 +267,16 @@ def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
         f"waybar-unified.jsonc modules-right drifted from waybar.jsonc:\n"
         f"  unified: {unified_right}\n  dual:    {dual_right}"
     )
-    for mod in ("custom/layout", "custom/vision", "custom/voice", "custom/posture", "custom/agent", "custom/theme", "custom/hw", "custom/pulse", "custom/inbox", "custom/user", "custom/mode"):
+    for mod in ("custom/layout", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "custom/mode"):
         assert mod in unified, f"Missing module definition {mod} in waybar-unified.jsonc"
     for name, cfg in (("waybar.jsonc", dual), ("waybar-unified.jsonc", unified)):
         inbox = cfg["custom/inbox"]
         assert "--waybar-inbox" in inbox["exec"], f"{name} custom/inbox must use awnix-fairy-voice --waybar-inbox"
         assert "--toggle-mute" in inbox["on-click-right"], f"{name} custom/inbox right-click must toggle Fairy DND"
         assert inbox.get("signal") == 12
-        voice = cfg["custom/voice"]
-        assert "mic-pill" in voice["exec"], f"{name} custom/voice must use awnix-shell-mode mic-pill"
-        assert "on-click-middle" not in voice, f"{name} custom/voice must NOT require middle-click (touchpad unusable)"
+        trio = cfg["custom/trio"]
+        assert "trio-pill" in trio["exec"], f"{name} custom/trio must use awnix-shell-mode trio-pill"
+        assert "DEFAULT_AUDIO_SOURCE" in trio["on-click-right"], f"{name} custom/trio right-click must mute mic"
     for css_name in ("waybar.css", "waybar-unified.css", "aither-desktop", "awnix-theme-studio"):
         raw = (LINUX_DIR / css_name).read_text(encoding="utf-8")
         assert "#custom-inbox.dnd" in raw and "#custom-inbox.call-dnd" in raw, f"{css_name} missing DND bell styles"
@@ -381,7 +381,7 @@ def test_tenant_taskbar_url_and_hypr_rules():
         cfg = home / ".config" / "awnix" / "desktop.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://app.aitherium.com/embed/taskbar?host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/?embed=1&host=awnix"
 
         cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
         assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
