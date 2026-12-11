@@ -851,26 +851,33 @@ def compute_bottom_dock_rect(
     top_h: int = 0,
     cursor_x: Optional[int] = None,
 ) -> Tuple[int, int, int, int]:
-    """Compute (x, y, w, h) for the bottom dock bar or open popover relative to monitor (mon_x, mon_y)."""
+    """Compute (x, y, w, h) for the bottom dock bar or open popover relative to monitor (mon_x, mon_y).
+
+    When a popover is open, keep the window anchored flush to the bottom edge (never floating
+    above a gap) and at least 680px wide (above Tailwind's 640px `sm:` breakpoint so <Taskbar/>
+    never collapses into mobile phone layout).
+    """
     mx, my, mw, mh = int(mon_x), int(mon_y), int(mon_w), int(mon_h)
     if not is_open:
         return (mx, my + mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
-    usable_h = max(320, mh - max(0, int(top_h)) - BOTTOM_DOCK_H - 18)
+    usable_h = max(360, mh - max(0, int(top_h)) - 12)
     min_local_x = max(0, int(left_r)) + 8 if int(left_r) > 0 else 8
+    max_w = max(360, mw - min_local_x - 8)
+    desktop_min_w = min(680, max_w)
     local_cx = (int(cursor_x) - mx) if cursor_x is not None else (mw - 80)
     if local_cx >= int(mw * 0.62):
-        pw = min(380, max(280, mw - min_local_x - 16))
-        ph = min(520, usable_h)
+        pw = min(720, max(desktop_min_w, min(680, max_w)))
+        ph = min(560, usable_h)
         local_px = max(min_local_x, mw - pw - 8)
     elif local_cx <= int(mw * 0.42):
-        pw = min(560, max(360, mw - min_local_x - 24))
+        pw = min(720, max(desktop_min_w, min(720, max_w)))
         ph = min(680, usable_h)
         local_px = min_local_x
     else:
-        pw = min(560, max(360, mw - min_local_x - 24))
-        ph = min(560, usable_h)
+        pw = min(720, max(desktop_min_w, min(720, max_w)))
+        ph = min(600, usable_h)
         local_px = max(min_local_x, min(mw - pw - 8, local_cx - pw // 2))
-    py = my + max(int(top_h) + 8, mh - BOTTOM_DOCK_H - ph - 8)
+    py = my + max(int(top_h) + 8, mh - ph)
     return (mx + local_px, py, pw, ph)
 
 
@@ -1881,7 +1888,11 @@ def _needs_isolated_awconnect_profile(url: str = AWCONNECT_URL) -> bool:
 
 
 def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
-    cmd = ["chromium-browser", "--ozone-platform=wayland"]
+    cmd = [
+        "chromium-browser",
+        "--ozone-platform=wayland",
+        "--disable-features=WaylandLinuxDrmSyncobj,LocalNetworkAccessChecks",
+    ]
     if AWCONNECT_EXT_DIR.joinpath("manifest.json").is_file():
         cmd.append(f"--load-extension={AWCONNECT_EXT_DIR}")
     if for_awconnect:

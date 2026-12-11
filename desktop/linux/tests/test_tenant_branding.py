@@ -356,4 +356,5 @@ def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_of
     dock_open = shell_mod.compute_bottom_dock_rect(-1920, 0, 1920, 1080, is_open=True, left_r=248, top_h=32, cursor_x=-1800)
     assert -1920 < dock_open[0] < 0
     assert dock_open[0] + dock_open[2] <= 0
-    assert dock_open[1] >= 32 and dock_open[1] + dock_open[3] <= 1080 - shell_mod.BOTTOM_DOCK_H
+    assert dock_open[2] >= 640, f"open dock width {dock_open[2]} must stay >= 640px (Tailwind sm:) to avoid mobile layout"
+    assert dock_open[1] >= 32 and dock_open[1] + dock_open[3] == 1080
