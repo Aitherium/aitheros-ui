@@ -96,6 +96,25 @@ const AW_VERBS = Object.freeze({
     bin: "awnode", needsArg: false, title: "AitherNode Status",
     argv: () => ["status"],
   }),
+  "aw-repl": Object.freeze({
+    bin: "awrepl", needsArg: false, title: "awrepl Sandbox",
+    placeholder: "Python expression to evaluate (empty runs --self-test)…",
+    argv: (arg) => {
+      const s = String(arg || "").trim();
+      return s ? ["run", s] : ["--self-test"];
+    },
+  }),
+  "aw-predict": Object.freeze({
+    bin: "awpredict", needsArg: false, title: "awpredict Engines",
+    argv: () => ["engines"],
+  }),
+  "aw-relay": Object.freeze({
+    bin: "awrelay", needsArg: false, title: "awrelay Channels",
+    argv: (arg) => {
+      const s = String(arg || "").trim();
+      return s ? splitArgs(s) : ["channels"];
+    },
+  }),
 });
 
 /** Canonical aw* stack binaries probed by `probeAwStack`. */
@@ -110,6 +129,9 @@ const AW_STACK_TOOLS = Object.freeze([
   Object.freeze({ id: "awshare", bin: "awshare", verb: "aw-share" }),
   Object.freeze({ id: "awtunnel", bin: "awtunnel", verb: "aw-tunnel" }),
   Object.freeze({ id: "awnode", bin: "awnode", verb: "aw-node" }),
+  Object.freeze({ id: "awrepl", bin: "awrepl", verb: "aw-repl" }),
+  Object.freeze({ id: "awpredict", bin: "awpredict", verb: "aw-predict" }),
+  Object.freeze({ id: "awrelay", bin: "awrelay", verb: "aw-relay" }),
 ]);
 
 /** Split typed text into tokens; "double quotes" keep spaces. Pure. */

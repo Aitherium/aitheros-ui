@@ -219,7 +219,7 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
   const botStackPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "aw-bot-stack-manifest.json");
   assert.ok(fs.existsSync(botStackPath), "Missing canonical aw-bot-stack-manifest.json");
   const botStack = JSON.parse(fs.readFileSync(botStackPath, "utf8"));
-  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode", "awdk", "awsh"]) {
+  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode", "awdk", "awsh", "awrepl", "awpredict", "awrelay"]) {
     assert.ok(botStack.capabilities && botStack.capabilities[cap], `aw-bot-stack-manifest.json missing capability: ${cap}`);
   }
   const gargHtml = fs.readFileSync(awkit.resolveSurfacePath("gargbot"), "utf8");
@@ -230,6 +230,8 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
   const rightHtml = fs.readFileSync(awkit.resolveSurfacePath("right"), "utf8");
   assert.match(rightHtml, /data-tab="harness"/, 'encasing-shell-right.html must expose data-tab="harness"');
   assert.match(rightHtml, /id="awStackGrid"/, "encasing-shell-right.html must expose #awStackGrid");
+  assert.match(rightHtml, /data-cmd="aw\.quiet\.status"/, "encasing-shell-right.html must expose Quiet Mode status");
+  assert.match(rightHtml, /data-cmd="aw\.quiet\.scream"/, "encasing-shell-right.html must expose Scream Check");
 
   const leftHtml = fs.readFileSync(awkit.resolveSurfacePath("left"), "utf8");
   assert.match(leftHtml, /shell\.harness/, "encasing-shell-left.html must wire shell.harness");

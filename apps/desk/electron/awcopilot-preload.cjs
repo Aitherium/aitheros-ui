@@ -42,6 +42,9 @@ const AWSTACK_ACTIONS = Object.freeze([
   Object.freeze({ id: "awsettings", label: "awsettings", type: "verb", verb: "aw-settings" }),
   Object.freeze({ id: "awtunnel", label: "awtunnel", type: "verb", verb: "aw-tunnel" }),
   Object.freeze({ id: "awnode", label: "awnode", type: "verb", verb: "aw-node" }),
+  Object.freeze({ id: "awrepl", label: "awrepl", type: "verb", verb: "aw-repl" }),
+  Object.freeze({ id: "awpredict", label: "awpredict", type: "verb", verb: "aw-predict" }),
+  Object.freeze({ id: "awrelay", label: "awrelay", type: "verb", verb: "aw-relay" }),
   Object.freeze({ id: "harness", label: "Harness", type: "cmd", cmd: "shell.harness" }),
 ]);
 

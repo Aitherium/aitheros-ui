@@ -2166,6 +2166,9 @@ function createEncasingShell({
       || cmd === "aw.tunnel.status"
       || cmd === "aw.node.status"
       || cmd === "aw.sessions"
+      || cmd === "aw.repl"
+      || cmd === "aw.predict"
+      || cmd === "aw.relay"
     ) {
       try {
         const verbMap = {
@@ -2176,6 +2179,9 @@ function createEncasingShell({
           "aw.tunnel.status": ["aw-tunnel", ""],
           "aw.node.status": ["aw-node", ""],
           "aw.sessions": ["aw-sessions", ""],
+          "aw.repl": ["aw-repl", String(arg || "")],
+          "aw.predict": ["aw-predict", ""],
+          "aw.relay": ["aw-relay", String(arg || "")],
         };
         const [verb, verbArg] = verbMap[cmd];
         if (cmd === "aw.share.status" && !verbArg) {
@@ -2197,6 +2203,37 @@ function createEncasingShell({
             sounds: false,
           });
         }).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
+    if (
+      cmd === "aw.quiet.status"
+      || cmd === "aw.quiet.scream"
+      || cmd === "aw.quiet.sleep"
+      || cmd === "aw.quiet.wake"
+    ) {
+      try {
+        const subMap = {
+          "aw.quiet.status": ["status"],
+          "aw.quiet.scream": ["scream-check", "--since", "15m"],
+          "aw.quiet.sleep": ["sleep", "all"],
+          "aw.quiet.wake": ["wake", "all"],
+        };
+        const subArgs = subMap[cmd];
+        const bin = process.platform === "win32" ? "wsl.exe" : "/usr/local/bin/aither-quiet";
+        const argv = process.platform === "win32"
+          ? ["-e", "/usr/local/bin/aither-quiet", ...subArgs]
+          : subArgs;
+        execFile(bin, argv, { timeout: 60000, windowsHide: true }, (err, stdout, stderr) => {
+          const text = String(stdout || stderr || (err ? err.message : "Done.")).trim().slice(0, 600);
+          showBubble(text || "Done.", 6000, {
+            title: `aither-quiet · ${subArgs[0]}`,
+            source: "aw-quiet",
+            persistent: false,
+            autoSpeak: false,
+            sounds: false,
+          });
+        });
       } catch { /* ignore */ }
       return;
     }

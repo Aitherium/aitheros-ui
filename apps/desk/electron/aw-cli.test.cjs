@@ -128,13 +128,13 @@ test("probeAwStack probes all canonical aw* binaries in parallel and summarizes 
   });
 
   assert.equal(res.ok, true);
-  assert.equal(res.total, 10);
+  assert.equal(res.total, 13);
   assert.equal(res.installedCount, 5);
   assert.deepEqual(
     res.tools.map((t) => t.bin),
-    ["adk", "awsh", "awm", "awgraph", "awgit", "awsettings", "awrecover", "awshare", "awtunnel", "awnode"]
+    ["adk", "awsh", "awm", "awgraph", "awgit", "awsettings", "awrecover", "awshare", "awtunnel", "awnode", "awrepl", "awpredict", "awrelay"]
   );
-  assert.equal(seen.length, 10);
+  assert.equal(seen.length, 13);
 
   const awdk = res.tools.find((t) => t.bin === "adk");
   assert.deepEqual(awdk, {
