@@ -25,6 +25,7 @@ const SURFACE_MAP = Object.freeze({
   mesh: "encasing-shell-mesh.html",
   winfx: "encasing-shell-winfx.html",
   gargbot: "gargbot-shell.html",
+  aetherBeadspace: "aether-beadspace.html",
 });
 
 function resolveSurfacePath(nameOrFilename) {

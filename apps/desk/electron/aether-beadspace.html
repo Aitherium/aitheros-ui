@@ -1,0 +1,1712 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AitherOS × Aether × BeadSpace — Live Operational C2 Field</title>
+<style>
+  :root {
+    --bg: #07080B;
+    --panel: rgba(11, 15, 24, 0.84);
+    --border: rgba(34, 211, 238, 0.26);
+    --cyan: #22D3EE;
+    --violet: #A855F7;
+    --emerald: #34D399;
+    --amber: #F59E0B;
+    --rose: #FB7185;
+    --text: #E2E8F0;
+    --muted: #94A3B8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; background: var(--bg); color: var(--text);
+    overflow: hidden; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #beadLayer { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
+  .bead-node {
+    position: absolute; transform: translate(-50%, -50%); pointer-events: auto; cursor: pointer;
+    display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+    background: rgba(10, 14, 23, 0.80); border: 1px solid rgba(34, 211, 238, 0.42);
+    backdrop-filter: blur(8px); font-size: 11px; font-weight: 600; color: var(--text);
+    box-shadow: 0 0 18px rgba(34, 211, 238, 0.22);
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    white-space: nowrap;
+  }
+  .bead-node:hover { transform: translate(-50%, -50%) scale(1.08); border-color: #fff; }
+  .bead-node.selected { border-color: #fff; box-shadow: 0 0 24px rgba(34, 211, 238, 0.55); }
+  .bead-node.live { border-color: rgba(52, 211, 153, 0.65); box-shadow: 0 0 20px rgba(52, 211, 153, 0.28); }
+  .bead-node.warn { border-color: rgba(245, 158, 11, 0.72); box-shadow: 0 0 22px rgba(245, 158, 11, 0.35); }
+  .bead-node.offline { border-color: rgba(251, 113, 133, 0.80); box-shadow: 0 0 22px rgba(251, 113, 133, 0.42); }
+  .bead-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; transition: background 0.2s ease, box-shadow 0.2s ease; }
+  .bead-tag {
+    font-size: 9.5px; font-weight: 700; font-family: "JetBrains Mono", "Consolas", monospace;
+    padding: 1px 5px; border-radius: 999px; background: rgba(34, 211, 238, 0.14); color: var(--cyan);
+  }
+  .bead-tag.up { background: rgba(52, 211, 153, 0.16); color: var(--emerald); }
+  .bead-tag.warn { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+  .bead-tag.down { background: rgba(251, 113, 133, 0.20); color: var(--rose); }
+
+  .hud-top {
+    position: fixed; top: 14px; left: 14px; right: 14px; z-index: 10;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; pointer-events: none;
+  }
+  .hud-box {
+    pointer-events: auto; background: var(--panel); border: 1px solid var(--border);
+    backdrop-filter: blur(12px); border-radius: 14px; padding: 11px 14px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  }
+  .title { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); transition: background 0.25s ease, box-shadow 0.25s ease; }
+  .meta { font-size: 10.5px; color: var(--muted); margin-top: 3px; font-family: "JetBrains Mono", "Consolas", monospace; }
+  .controls-col { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; max-width: 72%; }
+  .controls { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+  .btn {
+    background: rgba(34, 211, 238, 0.10); color: var(--cyan); border: 1px solid var(--border);
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: all 0.16s ease; white-space: nowrap;
+  }
+  .btn:hover, .btn.active { background: var(--cyan); color: #05070A; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn.fire { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.5); }
+  .btn.fire:hover { background: var(--amber); color: #05070A; box-shadow: 0 0 22px rgba(245, 158, 11, 0.55); }
+  .btn.violet { background: rgba(168, 85, 247, 0.16); color: #D8B4FE; border-color: rgba(168, 85, 247, 0.5); }
+  .btn.violet:hover { background: var(--violet); color: #05070A; }
+  .btn.audio-on { background: rgba(52, 211, 153, 0.20); color: var(--emerald); border-color: rgba(52, 211, 153, 0.65); }
+  .btn.audio-on:hover { background: var(--emerald); color: #05070A; }
+
+  .hud-bottom {
+    position: fixed; bottom: 14px; left: 14px; right: 14px; z-index: 10;
+    display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; pointer-events: none;
+  }
+  .inspector {
+    width: min(520px, 60vw);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .inspector-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .inspector h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--cyan); }
+  .inspector p { font-size: 11.5px; color: var(--text); line-height: 1.45; }
+  .inspector-metrics {
+    font-family: "JetBrains Mono", "Consolas", monospace; font-size: 10.5px; color: #CBD5E1;
+    background: rgba(7, 8, 11, 0.72); border: 1px solid rgba(34, 211, 238, 0.18);
+    border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; word-break: break-word;
+    max-height: 110px; overflow-y: auto;
+  }
+  .inspector-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .inspector-output {
+    font-family: "JetBrains Mono", "Consolas", monospace; font-size: 10.5px; color: #E2E8F0;
+    background: rgba(7, 8, 11, 0.84); border: 1px solid rgba(168, 85, 247, 0.30);
+    border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; word-break: break-word;
+    max-height: 120px; overflow-y: auto; display: none;
+  }
+  .hint { font-size: 10.5px; color: var(--muted); max-width: 36vw; }
+</style>
+</head>
+<body>
+<canvas id="gpuCanvas"></canvas>
+<canvas id="threadCanvas" style="pointer-events:none;z-index:4;"></canvas>
+<div id="beadLayer"></div>
+
+<div class="hud-top">
+  <div class="hud-box">
+    <div class="title"><span class="pulse" id="titlePulse"></span> AitherOS × Aether × BeadSpace C2</div>
+    <div class="meta" id="gpuStats">Initializing WebGPU…</div>
+    <div class="meta" id="muxStats">Polling :8127 · :8126 · :8182 · :8362 · :8363…</div>
+  </div>
+  <div class="controls-col">
+    <div class="hud-box controls">
+      <button type="button" class="btn active" onclick="setScene(0)" id="sc0">0 · BeadSpace</button>
+      <button type="button" class="btn" onclick="setScene(1)" id="sc1">1 · Galaxy</button>
+      <button type="button" class="btn" onclick="setScene(2)" id="sc2">2 · Iris</button>
+      <button type="button" class="btn" onclick="setScene(3)" id="sc3">3 · Ocean</button>
+      <button type="button" class="btn" onclick="setScene(4)" id="sc4">4 · Whale</button>
+      <button type="button" class="btn" onclick="setScene(5)" id="sc5">5 · Flock</button>
+      <button type="button" class="btn" onclick="setScene(6)" id="sc6">6 · Metropolis</button>
+      <button type="button" class="btn" onclick="setScene(7)" id="sc7">7 · Mercury</button>
+      <button type="button" class="btn" onclick="setScene(8)" id="sc8">8 · Heart</button>
+      <button type="button" class="btn" onclick="setScene(9)" id="sc9">9 · Resonance</button>
+    </div>
+    <div class="hud-box controls">
+      <button type="button" class="btn fire" onclick="fire1MNeurons()" id="fireBtn">⚡ Fire 1M-Neuron Rust SIMD Gate</button>
+      <button type="button" class="btn violet" onclick="runLiveMuxSweep()" id="sweepBtn">✦ Run Live Mux Sweep</button>
+      <button type="button" class="btn" onclick="toggleAudio()" id="audioBtn">♪ Audio</button>
+      <button type="button" class="btn" onclick="toggleBeads()" id="beadBtn">Beads: ON</button>
+    </div>
+  </div>
+</div>
+
+<div class="hud-bottom">
+  <div class="hud-box inspector" id="inspectorBox">
+    <div class="inspector-hdr">
+      <h3 id="inspectorTitle">BeadSpace C2 Inspector · 0 · BeadSpace</h3>
+      <span class="bead-tag" id="inspectorStatus">POLLING</span>
+    </div>
+    <p id="inspectorText">Click any BeadSpace node for live telemetry &amp; C2 controls, switch across all 10 WebGPU scenes (0–9), toggle 80 BPM ambient audio (M), or fire a live 1M-Neuron SIMD Gate / Mux Sweep.</p>
+    <div class="inspector-metrics" id="inspectorMetrics">Waiting for live node telemetry (:8127, :8126, :8182, :8362, :8363)…</div>
+    <div class="inspector-actions" id="inspectorActions"></div>
+    <div class="inspector-output" id="inspectorOutput"></div>
+  </div>
+  <div class="hud-box hint">
+    Drag: push force-field · Shift+Drag: attract · Right-Drag: orbit · Scroll: zoom · Keys 0–9: scenes · M: audio · C: reset cam · Space: pause
+  </div>
+</div>
+
+<script>
+const SCENE_NAMES = [
+  "0 · BeadSpace",
+  "1 · Galaxy",
+  "2 · Iris",
+  "3 · Ocean",
+  "4 · Whale",
+  "5 · Flock",
+  "6 · Metropolis",
+  "7 · Mercury",
+  "8 · Heart (80 BPM)",
+  "9 · Resonance",
+];
+
+// ── BeadSpace Graph Nodes (live AitherOS Constellation) ─────────────────────
+const BEADS = [
+  { id: "awzeal-mux", label: "awzeal-mux :8127", role: "Tier-0 Rust SIMD 1M-Neuron Gate & Parallel Mux Engine", pos: [0.0, 0.0, 0.0], color: "#A855F7", links: ["awzeal-35b", "mcpgateway", "atlas"], probed: true },
+  { id: "awzeal-35b", label: "AitherZeal-35B :8126", role: "$0 Local 35B MoE Silicon (CUDA Graph + DFlash2 + 8 Slots)", pos: [-0.85, 0.32, 0.25], color: "#22D3EE", links: ["mcpgateway", "demi"], probed: true },
+  { id: "mcpgateway", label: "MCPGateway :8182", role: "Unified MCP Router & Tool Registry", pos: [0.85, 0.28, -0.15], color: "#34D399", links: ["atlas", "pulse", "watch"], probed: true },
+  { id: "atlas", label: "AitherAtlas :8778", role: "A2A v0.3 · ecosystem_intelligence · Roadmap & Fleet PM", pos: [0.55, -0.58, 0.42], color: "#22D3EE", links: ["pulse", "watch"], probed: false },
+  { id: "pulse", label: "AitherPulse :8081", role: "A2A v0.3 · get_pain_level · Telemetry Bus", pos: [-0.48, -0.62, -0.35], color: "#F59E0B", links: ["watch"], probed: false },
+  { id: "watch", label: "AitherWatch :8082", role: "A2A v0.3 · health_check · Fleet Watchdog", pos: [0.05, 0.72, -0.45], color: "#34D399", links: ["awsh"], probed: false },
+  { id: "awsh", label: "awsh :8362/:8363", role: "Local & Remote Harness Control Daemon", pos: [-0.95, -0.25, -0.42], color: "#22D3EE", links: ["awzeal-mux"], probed: true },
+  { id: "demi", label: "Demiurge · 63 Agents", role: "Aitherium Roster + Composable aw* Bricks", pos: [0.98, -0.22, 0.38], color: "#A855F7", links: ["awzeal-mux"], probed: false },
+];
+
+// ── Live Service State & GPU Telemetry Uniforms ─────────────────────────────
+const LIVE = {
+  mux: { ok: false, data: null },
+  zeal: { ok: false, data: null },
+  mcp: { ok: false, data: null },
+  awsh62: { ok: false, data: null },
+  awsh63: { ok: false, data: null },
+  slotLoad: 0.0,
+  alertLevel: 0.0,
+  turbulence: 0.0,
+};
+let selectedBeadId = "awzeal-mux";
+
+// ── Camera & Interaction State ──────────────────────────────────────────────
+let sceneIdx = 0, targetScene = 0, sceneMix = 0;
+let yaw = 0.0, pitch = 0.18, zoom = 1.0;
+let paused = false, showBeads = true;
+let simTime = 0, shockwave = 0.0;
+let handX = 0, handY = 0, handForce = 0;
+let dragging = false, rightDrag = false, lastX = 0, lastY = 0;
+
+function setScene(i) {
+  const idx = Math.max(0, Math.min(9, Number(i) || 0));
+  targetScene = idx;
+  for (let k = 0; k < 10; k++) {
+    const btn = document.getElementById("sc" + k);
+    if (btn) btn.classList.toggle("active", k === idx);
+  }
+  renderInspector(false);
+  if (audioState.on) updatePadChord(idx);
+}
+
+function toggleBeads() {
+  showBeads = !showBeads;
+  document.getElementById("beadBtn").textContent = "Beads: " + (showBeads ? "ON" : "OFF");
+  document.getElementById("beadLayer").style.display = showBeads ? "block" : "none";
+}
+
+// ── Procedural WebAudio Ambient Score (80 BPM double-beat + harmonic pad) ───
+// Off by default until user clicks "♪ Audio" or presses M so autoplay never blocks.
+const SCENE_CHORDS = [
+  [130.81, 196.00, 246.94, 293.66], // 0 BeadSpace: Cmaj9
+  [110.00, 164.81, 220.00, 261.63], // 1 Galaxy: Am7
+  [146.83, 220.00, 261.63, 329.63], // 2 Iris: Dm9
+  [116.54, 174.61, 233.08, 293.66], // 3 Ocean: Bbmaj7
+  [98.00,  146.83, 196.00, 246.94], // 4 Whale: Gsus/maj
+  [130.81, 196.00, 261.63, 329.63], // 5 Flock: Cmaj
+  [123.47, 185.00, 246.94, 293.66], // 6 Metropolis: Bm7
+  [138.59, 207.65, 277.18, 329.63], // 7 Mercury: C#m7
+  [110.00, 164.81, 196.00, 246.94], // 8 Heart: Am9
+  [130.81, 196.00, 246.94, 329.63], // 9 Resonance: Cmaj7 open
+];
+
+const audioState = {
+  on: false,
+  ctx: null,
+  master: null,
+  padFilter: null,
+  padOscs: [],
+  lfo: null,
+  beatTimer: null,
+  nextBeatTime: 0,
+};
+
+function triggerHeartbeat(ctx, dest, when, intensity = 1.0) {
+  // 80 BPM double-beat: "lub" at when, "dub" at when + 0.185s
+  const hits = [
+    { offset: 0.0, f0: 84, f1: 38, gain: 0.24 * intensity, dur: 0.16 },
+    { offset: 0.185, f0: 68, f1: 34, gain: 0.14 * intensity, dur: 0.14 },
+  ];
+  for (const h of hits) {
+    const t0 = when + h.offset;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(h.f0, t0);
+    osc.frequency.exponentialRampToValueAtTime(h.f1, t0 + h.dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(h.gain, t0 + 0.014);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + h.dur);
+    osc.connect(g);
+    g.connect(dest);
+    osc.start(t0);
+    osc.stop(t0 + h.dur + 0.02);
+  }
+}
+
+function updatePadChord(idx) {
+  if (!audioState.ctx || !audioState.padOscs.length) return;
+  const chord = SCENE_CHORDS[idx % SCENE_CHORDS.length];
+  const now = audioState.ctx.currentTime;
+  audioState.padOscs.forEach((o, k) => {
+    const base = chord[k % chord.length];
+    const detuneHz = k >= 4 ? base * 1.003 : base;
+    o.frequency.setTargetAtTime(detuneHz, now, 0.45);
+  });
+}
+
+function startAudioEngine() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return false;
+  if (!audioState.ctx) {
+    const ctx = new AC();
+    const master = ctx.createGain();
+    master.gain.value = 0.0001;
+    master.connect(ctx.destination);
+
+    const padBus = ctx.createGain();
+    padBus.gain.value = 0.18;
+    const padFilter = ctx.createBiquadFilter();
+    padFilter.type = "lowpass";
+    padFilter.frequency.value = 680;
+    padFilter.Q.value = 1.4;
+    padBus.connect(padFilter);
+    padFilter.connect(master);
+
+    // Subtle filter breath LFO
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.12;
+    lfoGain.gain.value = 220;
+    lfo.connect(lfoGain);
+    lfoGain.connect(padFilter.frequency);
+    lfo.start();
+
+    const chord = SCENE_CHORDS[targetScene % SCENE_CHORDS.length];
+    const padOscs = [];
+    for (let i = 0; i < 6; i++) {
+      const osc = ctx.createOscillator();
+      const vGain = ctx.createGain();
+      osc.type = i % 2 === 0 ? "triangle" : "sine";
+      const base = chord[i % chord.length];
+      osc.frequency.value = i >= 4 ? base * 1.003 : base;
+      vGain.gain.value = i < 4 ? 0.16 : 0.09;
+      osc.connect(vGain);
+      vGain.connect(padBus);
+      osc.start();
+      padOscs.push(osc);
+    }
+
+    audioState.ctx = ctx;
+    audioState.master = master;
+    audioState.padFilter = padFilter;
+    audioState.padOscs = padOscs;
+    audioState.lfo = lfo;
+  }
+
+  const ctx = audioState.ctx;
+  if (ctx.state === "suspended") ctx.resume().catch(() => {});
+  const now = ctx.currentTime;
+  audioState.master.gain.cancelScheduledValues(now);
+  audioState.master.gain.setTargetAtTime(0.65, now, 0.18);
+  updatePadChord(targetScene);
+
+  // 80 BPM scheduler (0.75s per beat)
+  audioState.nextBeatTime = now + 0.05;
+  if (audioState.beatTimer) clearInterval(audioState.beatTimer);
+  audioState.beatTimer = setInterval(() => {
+    if (!audioState.on || !audioState.ctx) return;
+    const tNow = audioState.ctx.currentTime;
+    while (audioState.nextBeatTime < tNow + 0.18) {
+      const intense = (targetScene === 8 || targetScene === 9) ? 1.35 : 0.9;
+      triggerHeartbeat(audioState.ctx, audioState.master, audioState.nextBeatTime, intense);
+      audioState.nextBeatTime += 0.75; // 80 BPM
+    }
+  }, 60);
+  return true;
+}
+
+function stopAudioEngine() {
+  if (audioState.beatTimer) {
+    clearInterval(audioState.beatTimer);
+    audioState.beatTimer = null;
+  }
+  if (audioState.ctx && audioState.master) {
+    const now = audioState.ctx.currentTime;
+    audioState.master.gain.cancelScheduledValues(now);
+    audioState.master.gain.setTargetAtTime(0.0001, now, 0.12);
+  }
+}
+
+function toggleAudio() {
+  const btn = document.getElementById("audioBtn");
+  if (!audioState.on) {
+    const ok = startAudioEngine();
+    if (!ok) {
+      document.getElementById("inspectorText").textContent = "WebAudio API is unavailable in this browser context.";
+      return;
+    }
+    audioState.on = true;
+    btn.classList.add("audio-on");
+    btn.textContent = "♪ Audio: ON (80 BPM)";
+  } else {
+    audioState.on = false;
+    stopAudioEngine();
+    btn.classList.remove("audio-on");
+    btn.textContent = "♪ Audio";
+  }
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  if (e.key >= "0" && e.key <= "9") setScene(Number(e.key));
+  if (e.code === "Space") { e.preventDefault(); paused = !paused; }
+  if (e.key.toLowerCase() === "c") { yaw = 0; pitch = 0.18; zoom = 1.0; }
+  if (e.key.toLowerCase() === "m") toggleAudio();
+});
+window.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("pointerdown", (e) => {
+  if (e.target.closest(".hud-box") || e.target.closest(".bead-node")) return;
+  dragging = true;
+  rightDrag = e.button === 2 || e.altKey;
+  lastX = e.clientX; lastY = e.clientY;
+  if (!rightDrag) handForce = e.shiftKey ? -1.2 : 1.2;
+});
+window.addEventListener("pointermove", (e) => {
+  handX = (e.clientX / window.innerWidth) * 2 - 1;
+  handY = -((e.clientY / window.innerHeight) * 2 - 1);
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  if (rightDrag) {
+    yaw += dx * 0.006;
+    pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * 0.006));
+  } else {
+    handForce = e.shiftKey ? -1.4 : 1.4;
+  }
+});
+window.addEventListener("pointerup", () => { dragging = false; rightDrag = false; handForce = 0; });
+window.addEventListener("wheel", (e) => {
+  zoom = Math.max(0.45, Math.min(2.6, zoom * (e.deltaY > 0 ? 0.93 : 1.07)));
+}, { passive: true });
+
+// ── BeadSpace 2D Projection Overlay (DOM Beads + Canvas Threads) ────────────
+const beadLayer = document.getElementById("beadLayer");
+const threadCanvas = document.getElementById("threadCanvas");
+const tCtx = threadCanvas.getContext("2d");
+const beadEls = new Map();
+
+for (const b of BEADS) {
+  const el = document.createElement("div");
+  el.className = "bead-node";
+  if (b.id === selectedBeadId) el.classList.add("selected");
+  const dot = document.createElement("span");
+  dot.className = "bead-dot";
+  dot.dataset.dotFor = b.id;
+  dot.style.background = b.color;
+  dot.style.boxShadow = `0 0 10px ${b.color}`;
+  const lbl = document.createElement("span");
+  lbl.textContent = b.label;
+  el.appendChild(dot);
+  el.appendChild(lbl);
+  if (b.probed) {
+    const tag = document.createElement("span");
+    tag.className = "bead-tag";
+    tag.dataset.tagFor = b.id;
+    tag.textContent = "POLL";
+    el.appendChild(tag);
+  }
+  el.onclick = () => selectBead(b.id);
+  beadLayer.appendChild(el);
+  beadEls.set(b.id, el);
+}
+
+function selectBead(id) {
+  selectedBeadId = id;
+  shockwave = Math.max(shockwave, 0.55);
+  for (const [bid, el] of beadEls.entries()) {
+    el.classList.toggle("selected", bid === id);
+  }
+  renderInspector(true);
+}
+
+function setBeadVisualState(id, state, tagText) {
+  const bead = BEADS.find((x) => x.id === id);
+  const el = beadEls.get(id);
+  if (!el || !bead) return;
+  el.classList.toggle("live", state === "up");
+  el.classList.toggle("warn", state === "warn");
+  el.classList.toggle("offline", state === "down");
+  const dot = el.querySelector(`[data-dot-for="${id}"]`);
+  if (dot) {
+    const dotCol = state === "down" ? "#FB7185" : (state === "warn" ? "#F59E0B" : bead.color);
+    dot.style.background = dotCol;
+    dot.style.boxShadow = `0 0 12px ${dotCol}`;
+  }
+  let tag = el.querySelector(`[data-tag-for="${id}"]`);
+  if (!tag) {
+    tag = document.createElement("span");
+    tag.dataset.tagFor = id;
+    el.appendChild(tag);
+  }
+  tag.className = `bead-tag ${state}`;
+  tag.textContent = tagText;
+}
+
+function setInspectorOutput(text) {
+  const out = document.getElementById("inspectorOutput");
+  if (!out) return;
+  if (!text) {
+    out.style.display = "none";
+    out.textContent = "";
+    return;
+  }
+  out.style.display = "block";
+  out.textContent = text;
+}
+
+function addActionButton(container, label, cls, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = `btn ${cls || ""}`.trim();
+  btn.textContent = label;
+  btn.addEventListener("click", onClick);
+  container.appendChild(btn);
+  return btn;
+}
+
+function runDeskCmd(cmd, label) {
+  if (window.aitherShell && typeof window.aitherShell.run === "function") {
+    window.aitherShell.run(cmd);
+    setInspectorOutput(`Dispatched Desk C2 command: ${cmd} (${label})`);
+  } else {
+    setInspectorOutput(`Desk shell IPC unavailable outside Electron for ${cmd}.`);
+  }
+}
+
+function openExternalTarget(url) {
+  if (window.aitherShell && typeof window.aitherShell.openExternal === "function") {
+    window.aitherShell.openExternal(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+  setInspectorOutput(`Opened Remote Control: ${url}`);
+}
+
+function renderInspector(clearOutput = false) {
+  const b = BEADS.find((x) => x.id === selectedBeadId) || BEADS[0];
+  const titleEl = document.getElementById("inspectorTitle");
+  const statusEl = document.getElementById("inspectorStatus");
+  const textEl = document.getElementById("inspectorText");
+  const metricsEl = document.getElementById("inspectorMetrics");
+  const actionsEl = document.getElementById("inspectorActions");
+
+  if (clearOutput) setInspectorOutput("");
+  if (titleEl) titleEl.textContent = `${b.label} · ${SCENE_NAMES[targetScene]}`;
+  if (textEl) textEl.textContent = `${b.role} — connected threads: ${b.links.join(", ")}`;
+
+  let stClass = "up";
+  let stText = "MESH";
+  let metrics = "";
+  const hasDeskShell = Boolean(window.aitherShell && typeof window.aitherShell.run === "function");
+
+  if (actionsEl) actionsEl.innerHTML = "";
+
+  if (b.id === "awzeal-mux") {
+    if (LIVE.mux.ok && LIVE.mux.data) {
+      const d = LIVE.mux.data;
+      const comp = d.compute || {};
+      const t0 = d.tier0_gate || {};
+      const slotsActive = Number(comp.slots_active ?? 0);
+      const slotsTotal = Number(comp.slots_total ?? 8);
+      stClass = slotsActive >= slotsTotal - 1 ? "warn" : "up";
+      stText = d.upstream_ok === false ? "DEGRADED" : `LIVE ${slotsActive}/${slotsTotal}`;
+      metrics = [
+        `runtime: ${d.runtime || "rust-awzeal-mux"} · model: ${d.model || "aitherzeal-35b"}`,
+        `compute: slots ${slotsActive}/${slotsTotal} · queued ${comp.queued_total ?? 0} · upstream_ok=${d.upstream_ok ?? "?"}`,
+        `tier0_gate: evaluated=${(t0.total_evaluated || 0).toLocaleString()} · skipped=${(t0.total_skipped || 0).toLocaleString()} · last=${Math.round(t0.last_bench_nps || 0).toLocaleString()} n/s (${t0.last_bench_ms ?? "?"} ms)`,
+      ].join("\n");
+    } else {
+      stClass = "down";
+      stText = "UNREACHABLE";
+      metrics = "http://127.0.0.1:8127/health unreachable — Rust SIMD Gate & Mux offline.";
+    }
+    if (actionsEl) {
+      addActionButton(actionsEl, "⚡ Fire 1M-Neuron SIMD Gate", "fire", () => void fire1MNeurons());
+      addActionButton(actionsEl, "✦ Run Live Mux Sweep", "violet", () => void runLiveMuxSweep());
+      addActionButton(actionsEl, "↻ Refresh", "", () => void pollHealth());
+    }
+  } else if (b.id === "awzeal-35b") {
+    if (LIVE.zeal.ok && LIVE.zeal.data) {
+      const d = LIVE.zeal.data;
+      const activeSlots = Number(d.active_slots ?? 0);
+      const gpu = d.gpu || {};
+      stClass = activeSlots >= 7 ? "warn" : "up";
+      stText = `SLOTS ${activeSlots}/8`;
+      metrics = [
+        `engine: ${d.engine || "awzeal"} · gguf: ${d.gguf || "AitherZeal-35B"}`,
+        `active_slots: ${activeSlots}/8 · dflash2_ready=${Boolean(d.dflash2_ready)} (${d.dflash2_weights_gib ?? "?"} GiB) · cuda_graph=${Boolean(d.cuda_graph)}`,
+        gpu.gpu_name
+          ? `gpu: ${gpu.gpu_name} · ${gpu.gpu_util_pct ?? 0}% util · ${gpu.temp_c ?? "?"}°C · VRAM ${Math.round(gpu.vram_used_mb || 0)}/${Math.round(gpu.vram_total_mb || 0)} MiB`
+          : `gpu_weights: ${d.gpu_weights_gib ?? "?"} GiB`,
+      ].join("\n");
+    } else {
+      stClass = "down";
+      stText = "UNREACHABLE";
+      metrics = "http://127.0.0.1:8126/health unreachable — local AitherZeal-35B daemon offline.";
+    }
+    if (actionsEl) {
+      addActionButton(actionsEl, "↻ Refresh :8126", "", () => void pollHealth());
+      addActionButton(actionsEl, "✦ Run Live Mux Sweep", "violet", () => void runLiveMuxSweep());
+      if (hasDeskShell) addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+    }
+  } else if (b.id === "mcpgateway") {
+    if (LIVE.mcp.ok && LIVE.mcp.data) {
+      const d = LIVE.mcp.data;
+      const be = d.backends || {};
+      const checked = be.checked ?? "?";
+      const unreach = Array.isArray(be.unreachable) ? be.unreachable : [];
+      stClass = unreach.length > 0 || d.status !== "healthy" ? "warn" : "up";
+      stText = `${String(d.status || "OK").toUpperCase()} · ${checked} BE`;
+      metrics = [
+        `service: ${d.service || "AitherMCPGateway"} · status: ${d.status || "ok"}`,
+        `backends: ${checked} checked · primary_ok=${be.primary_ok ?? "?"} · unreachable=${unreach.length}${unreach.length ? " (" + unreach.join(", ") + ")" : ""}`,
+      ].join("\n");
+    } else {
+      stClass = "down";
+      stText = "UNREACHABLE";
+      metrics = "http://127.0.0.1:8182/health unreachable — AitherMCPGateway offline.";
+    }
+    if (actionsEl) {
+      addActionButton(actionsEl, "↻ Refresh :8182", "", () => void pollHealth());
+      if (hasDeskShell) {
+        addActionButton(actionsEl, "⌘ Swarm UI", "", () => runDeskCmd("shell.swarm", "Swarm UI"));
+        addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+      }
+    }
+  } else if (b.id === "awsh") {
+    const s62 = LIVE.awsh62.ok ? (Array.isArray(LIVE.awsh62.data?.sessions) ? LIVE.awsh62.data.sessions.length : Number(LIVE.awsh62.data?.sessions || 0)) : 0;
+    const s63 = LIVE.awsh63.ok ? (Array.isArray(LIVE.awsh63.data?.sessions) ? LIVE.awsh63.data.sessions.length : Number(LIVE.awsh63.data?.sessions || 0)) : 0;
+    const total = s62 + s63;
+    const upAny = LIVE.awsh62.ok || LIVE.awsh63.ok;
+    const h62List = Array.isArray(LIVE.awsh62.data?.harnesses_installed) ? LIVE.awsh62.data.harnesses_installed.length : 0;
+    const h63List = Array.isArray(LIVE.awsh63.data?.harnesses_installed) ? LIVE.awsh63.data.harnesses_installed.length : 0;
+    stClass = !upAny ? "down" : (LIVE.awsh62.ok && LIVE.awsh63.ok ? "up" : "warn");
+    stText = upAny ? `${total} SESSIONS` : "UNREACHABLE";
+    metrics = [
+      `win :8362 -> ${LIVE.awsh62.ok ? `UP (${s62} sessions · ${h62List} harnesses)` : "UNREACHABLE"}`,
+      `wsl :8363 -> ${LIVE.awsh63.ok ? `UP (${s63} sessions · ${h63List} harnesses)` : "UNREACHABLE"}`,
+      `total live sessions: ${total} · remote: https://tunnel.aitherium.com/r/bold-ridge-b150`,
+    ].join("\n");
+    if (actionsEl) {
+      addActionButton(actionsEl, "↗ Open Remote Control", "violet", () => openExternalTarget("https://tunnel.aitherium.com/r/bold-ridge-b150"));
+      if (hasDeskShell) {
+        addActionButton(actionsEl, "⚡ Harness Cockpit", "", () => runDeskCmd("shell.harness", "Harness Cockpit"));
+        addActionButton(actionsEl, "☽ Quiet Status", "", () => runDeskCmd("aw.quiet.status", "Quiet Status"));
+        addActionButton(actionsEl, "⚡ Scream Check", "fire", () => runDeskCmd("aw.quiet.scream", "Scream Check"));
+      }
+      addActionButton(actionsEl, "↻ Refresh", "", () => void pollHealth());
+    }
+  } else {
+    stClass = LIVE.alertLevel > 0.2 ? "warn" : "up";
+    stText = "CONSTELLATION";
+    metrics = `Mesh node ${b.label} · linked to ${b.links.join(", ")}\nSlot load: ${Math.round(LIVE.slotLoad * 100)}% · Fleet alert level: ${Math.round(LIVE.alertLevel * 100)}%`;
+    if (actionsEl) {
+      if (hasDeskShell) {
+        if (b.id === "atlas") addActionButton(actionsEl, "◈ Open Atlas PM", "", () => runDeskCmd("spirit.atlas", "Atlas PM"));
+        if (b.id === "pulse") addActionButton(actionsEl, "♡ Open Pulse Live", "", () => runDeskCmd("app.pulse", "Pulse Live"));
+        if (b.id === "watch") addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+        if (b.id === "demi") addActionButton(actionsEl, "✦ Demiurge Forge", "", () => runDeskCmd("spirit.demiurge", "Demiurge"));
+      }
+      addActionButton(actionsEl, "↻ Refresh Fleet", "", () => void pollHealth());
+    }
+  }
+
+  if (statusEl) {
+    statusEl.className = `bead-tag ${stClass}`;
+    statusEl.textContent = stText;
+  }
+  if (metricsEl) metricsEl.textContent = metrics;
+}
+
+// ── Live Polling: :8127, :8126, :8182, :8362, :8363 ─────────────────────────
+const MUX_BASE = "http://127.0.0.1:8127";
+const ZEAL_BASE = "http://127.0.0.1:8126";
+const MCP_BASE = "http://127.0.0.1:8182";
+const AWSH_8362 = "http://127.0.0.1:8362";
+const AWSH_8363 = "http://127.0.0.1:8363";
+
+async function probeJson(url, timeoutMs = 1800) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const r = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+    if (!r.ok) return { ok: false, status: r.status, data: null };
+    const data = await r.json().catch(() => ({}));
+    return { ok: true, data };
+  } catch {
+    return { ok: false, data: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function pollHealth() {
+  const [muxRes, zealRes, mcpRes, h62, h63] = await Promise.all([
+    probeJson(`${MUX_BASE}/health`),
+    probeJson(`${ZEAL_BASE}/health`),
+    probeJson(`${MCP_BASE}/health`),
+    probeJson(`${AWSH_8362}/health`),
+    probeJson(`${AWSH_8363}/health`),
+  ]);
+
+  LIVE.mux = muxRes;
+  LIVE.zeal = zealRes;
+  LIVE.mcp = mcpRes;
+  LIVE.awsh62 = h62;
+  LIVE.awsh63 = h63;
+
+  let unreachableCount = 0;
+
+  let muxSlots = 0;
+  let muxTotal = 8;
+  if (muxRes.ok && muxRes.data) {
+    const comp = muxRes.data.compute || {};
+    muxSlots = Number(comp.slots_active ?? 0);
+    muxTotal = Math.max(1, Number(comp.slots_total ?? 8));
+    const st = muxRes.data.upstream_ok === false ? "warn" : (muxSlots >= muxTotal - 1 ? "warn" : "up");
+    setBeadVisualState("awzeal-mux", st, `LIVE ${muxSlots}/${muxTotal}`);
+  } else {
+    unreachableCount++;
+    setBeadVisualState("awzeal-mux", "down", "OFFLINE");
+  }
+
+  let zealSlots = 0;
+  if (zealRes.ok && zealRes.data) {
+    zealSlots = Number(zealRes.data.active_slots ?? 0);
+    const st = zealSlots >= 7 ? "warn" : "up";
+    setBeadVisualState("awzeal-35b", st, `${zealSlots}/8${zealRes.data.dflash2_ready ? " · DF2" : ""}`);
+  } else {
+    unreachableCount++;
+    setBeadVisualState("awzeal-35b", "down", "OFFLINE");
+  }
+
+  if (mcpRes.ok && mcpRes.data) {
+    const be = mcpRes.data.backends || {};
+    const bad = Array.isArray(be.unreachable) ? be.unreachable.length : 0;
+    const st = bad > 0 || mcpRes.data.status !== "healthy" ? "warn" : "up";
+    setBeadVisualState("mcpgateway", st, `${be.checked ?? "?"} BE${bad ? ` · ${bad}!` : ""}`);
+  } else {
+    unreachableCount++;
+    setBeadVisualState("mcpgateway", "down", "OFFLINE");
+  }
+
+  const s62 = h62.ok ? (Array.isArray(h62.data?.sessions) ? h62.data.sessions.length : Number(h62.data?.sessions || 0)) : 0;
+  const s63 = h63.ok ? (Array.isArray(h63.data?.sessions) ? h63.data.sessions.length : Number(h63.data?.sessions || 0)) : 0;
+  if (h62.ok || h63.ok) {
+    setBeadVisualState("awsh", (h62.ok && h63.ok) ? "up" : "warn", `${s62 + s63}s`);
+  } else {
+    unreachableCount++;
+    setBeadVisualState("awsh", "down", "OFFLINE");
+  }
+
+  const activeSlots = zealRes.ok ? zealSlots : muxSlots;
+  LIVE.slotLoad = Math.max(0, Math.min(1, activeSlots / 8));
+  LIVE.alertLevel = Math.max(0, Math.min(1, unreachableCount / 4));
+
+  const pulseEl = document.getElementById("titlePulse");
+  if (pulseEl) {
+    const col = LIVE.alertLevel > 0.2 ? "#FB7185" : (LIVE.slotLoad > 0.6 ? "#F59E0B" : "#22D3EE");
+    pulseEl.style.background = col;
+    pulseEl.style.boxShadow = `0 0 12px ${col}`;
+  }
+
+  const muxTxt = muxRes.ok ? `:8127 UP (${muxSlots}/${muxTotal})` : ":8127 DOWN";
+  const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 DOWN";
+  const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 DOWN";
+  const awshTxt = `awsh :8362=${h62.ok ? s62 : "DOWN"} :8363=${h63.ok ? s63 : "DOWN"}`;
+  document.getElementById("muxStats").textContent = `${muxTxt} · ${zealTxt} · ${mcpTxt} · ${awshTxt}`;
+
+  renderInspector(false);
+}
+setInterval(pollHealth, 4000);
+pollHealth();
+
+async function fire1MNeurons() {
+  const btn = document.getElementById("fireBtn");
+  if (btn) btn.textContent = "⚡ Scanning 1,000,000 Neurons…";
+  shockwave = 1.0;
+  if (audioState.on && audioState.ctx && audioState.master) {
+    triggerHeartbeat(audioState.ctx, audioState.master, audioState.ctx.currentTime + 0.01, 1.5);
+  }
+  try {
+    const r = await fetch(`${MUX_BASE}/v1/neurons/gate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ benchmark_count: 1000000, changed_count: 128, threshold: 0.02 }),
+    });
+    const d = await r.json();
+    shockwave = 1.35;
+    setInspectorOutput(
+      `⚡ 1,000,000-NEURON RUST SIMD SWEEP\n` +
+      `${d.elapsed_ms} ms (${Math.round(d.neurons_per_sec).toLocaleString()} neurons/sec) · ` +
+      `${d.skipped_count.toLocaleString()} skipped (${d.skip_pct}% GPU calls saved) · ` +
+      `${d.woken_count} anomalies woken · ${d.arena_fp16_equiv_mb} MB fp16 arena.`
+    );
+    pollHealth();
+  } catch {
+    setInspectorOutput("Could not reach http://127.0.0.1:8127/v1/neurons/gate — triggered local visual shockwave.");
+  } finally {
+    if (btn) btn.textContent = "⚡ Fire 1M-Neuron Rust SIMD Gate";
+  }
+}
+
+async function runLiveMuxSweep() {
+  const btn = document.getElementById("sweepBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "✦ Running Mux Sweep…"; }
+  shockwave = 0.85;
+  setInspectorOutput("Step 1/3: POST /v1/mux/seed …");
+  try {
+    const liveContext = `AitherOS live snapshot: awzeal-mux=${LIVE.mux.ok ? "UP" : "DOWN"}, AitherZeal-35B=${LIVE.zeal.ok ? `UP (${LIVE.zeal.data?.active_slots ?? 0}/8 slots)` : "DOWN"}, MCPGateway=${LIVE.mcp.ok ? `UP (${LIVE.mcp.data?.backends?.checked ?? "?"} backends)` : "DOWN"}, awsh :8362=${LIVE.awsh62.ok ? LIVE.awsh62.data?.sessions ?? 0 : "DOWN"}, :8363=${LIVE.awsh63.ok ? LIVE.awsh63.data?.sessions ?? 0 : "DOWN"}.`;
+    const seedResp = await fetch(`${MUX_BASE}/v1/mux/seed`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: liveContext }),
+    });
+    const seed = await seedResp.json();
+    if (!seed || seed.ok === false) throw new Error(seed?.error || "seed failed");
+
+    setInspectorOutput(`Step 2/3: POST /v1/mux/fork_slice (slot ${seed.slot}, prefill ${seed.prefill_ms} ms) …`);
+    const forkResp = await fetch(`${MUX_BASE}/v1/mux/fork_slice`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        src_slot: seed.slot ?? 0,
+        branches: [
+          { id: "silicon", prompt: "Summarize local silicon and slot capacity in 1 crisp sentence." },
+          { id: "c2", prompt: "Summarize MCPGateway and awsh C2 readiness in 1 crisp sentence." },
+        ],
+      }),
+    });
+    const fork = await forkResp.json();
+    const branches = Array.isArray(fork?.branches) ? fork.branches : [];
+    const findings = branches.map((br) => `[${br.id || "branch"}] ${String(br.text || br.output || "").trim()}`).filter(Boolean);
+
+    setInspectorOutput(`Step 3/3: POST /v1/mux/join (${branches.length} branches · ${Math.round(fork?.agg_decode_tps || 0)} tok/s) …`);
+    const joinResp = await fetch(`${MUX_BASE}/v1/mux/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        src_slot: seed.slot ?? 0,
+        findings,
+        prompt: "Synthesize these branch findings into one concise AitherOS C2 status brief.",
+      }),
+    });
+    const joined = await joinResp.json();
+    shockwave = 1.25;
+    const synth = String(joined?.synthesis || joined?.text || findings.join(" | ") || "(empty synthesis)").trim();
+    setInspectorOutput(
+      `✦ LIVE MUX SWEEP COMPLETE (seed ${seed.prefill_ms ?? "?"} ms · fork ${Math.round(fork?.agg_decode_tps || 0)} tok/s · join ${Math.round(joined?.decode_tps || 0)} tok/s)\n` +
+      synth
+    );
+    pollHealth();
+  } catch (err) {
+    setInspectorOutput(`Mux sweep failed: ${err && err.message ? err.message : String(err)}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "✦ Run Live Mux Sweep"; }
+  }
+}
+
+function project3D(p, w, h) {
+  let x = p[0], y = p[1], z = p[2];
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const rx = x * cy - z * sy, rz = x * sy + z * cy;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const ry = y * cp - rz * sp, fz = y * sp + rz * cp;
+  const dist = 3.2 / zoom - fz;
+  const scale = (Math.min(w, h) * 0.62) / Math.max(0.4, dist);
+  return [w * 0.5 + rx * scale, h * 0.5 - ry * scale, dist];
+}
+
+function renderBeadSpace() {
+  const w = window.innerWidth, h = window.innerHeight;
+  if (threadCanvas.width !== w || threadCanvas.height !== h) {
+    threadCanvas.width = w; threadCanvas.height = h;
+  }
+  tCtx.clearRect(0, 0, w, h);
+  if (!showBeads) return;
+  const proj = {};
+  for (const b of BEADS) {
+    const bob = Math.sin(simTime * 1.1 + b.pos[0] * 3.0) * 0.04;
+    const p = project3D([b.pos[0], b.pos[1] + bob, b.pos[2]], w, h);
+    proj[b.id] = p;
+    const el = beadEls.get(b.id);
+    el.style.left = `${p[0]}px`;
+    el.style.top = `${p[1]}px`;
+    el.style.opacity = sceneIdx === 0 ? "0.95" : "0.46";
+  }
+  tCtx.lineWidth = 1.25;
+  for (const b of BEADS) {
+    const a = proj[b.id];
+    for (const lid of b.links) {
+      const c = proj[lid];
+      if (!c) continue;
+      const grad = tCtx.createLinearGradient(a[0], a[1], c[0], c[1]);
+      grad.addColorStop(0, b.color + "88");
+      grad.addColorStop(1, LIVE.alertLevel > 0.2 ? "#FB718566" : (LIVE.slotLoad > 0.5 ? "#F59E0B66" : "#22D3EE44"));
+      tCtx.strokeStyle = grad;
+      tCtx.beginPath();
+      tCtx.moveTo(a[0], a[1]);
+      tCtx.lineTo(c[0], c[1]);
+      tCtx.stroke();
+      const u = (simTime * (0.45 + LIVE.slotLoad * 0.5) + b.pos[0] * 0.7 + 10) % 1;
+      const px = a[0] + (c[0] - a[0]) * u;
+      const py = a[1] + (c[1] - a[1]) * u;
+      tCtx.fillStyle = shockwave > 0.2 || LIVE.slotLoad > 0.5 ? "#F59E0B" : (LIVE.alertLevel > 0.2 ? "#FB7185" : "#22D3EE");
+      tCtx.beginPath();
+      tCtx.arc(px, py, 2.4 + shockwave * 2.0, 0, Math.PI * 2);
+      tCtx.fill();
+    }
+  }
+}
+
+// ── WebGPU (WGSL) 10-Scene Port of wizzense/aether + BeadSpace ──────────────
+const WGSL_SHADER = /* wgsl */`
+struct Uniforms {
+  time_scene: vec4<f32>,   // x=time, y=sceneA, z=sceneB, w=mix
+  cam: vec4<f32>,          // x=yaw, y=pitch, z=zoom, w=aspect
+  hand: vec4<f32>,         // x=hx, y=hy, z=force, w=shockwave
+  telemetry: vec4<f32>,    // x=slotLoad(0..1), y=alertLevel(0..1), z=turbulence, w=unused
+};
+@group(0) @binding(0) var<uniform> U: Uniforms;
+
+struct VSOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec3<f32>,
+};
+
+struct Sample { p: vec3<f32>, c: vec3<f32> };
+struct Seed {
+  u: f32, v: f32, w: f32, k: f32,
+  a: f32, b: f32, h: f32, j: f32,
+  id: u32,
+};
+struct PipeOut { p: vec3<f32>, n: vec3<f32> };
+
+const PI: f32 = 3.14159265;
+const TAU: f32 = 6.28318530;
+const GOLD: vec3<f32> = vec3<f32>(1.0, 0.43, 0.105);
+const HONEY: vec3<f32> = vec3<f32>(1.0, 0.69, 0.29);
+const ICE: vec3<f32> = vec3<f32>(0.19, 0.75, 1.0);
+const BLUE: vec3<f32> = vec3<f32>(0.055, 0.21, 0.74);
+const PEARL: vec3<f32> = vec3<f32>(0.93, 0.95, 1.0);
+const ROSE: vec3<f32> = vec3<f32>(1.0, 0.105, 0.048);
+
+fn hashU(x_in: u32) -> u32 {
+  var x = x_in;
+  x ^= x >> 16u; x *= 0x7feb352du;
+  x ^= x >> 15u; x *= 0x846ca68bu;
+  return x ^ (x >> 16u);
+}
+fn rand1(x: u32) -> f32 { return f32(hashU(x) >> 8u) * (1.0 / 16777216.0); }
+fn seedFor(i: u32) -> Seed {
+  return Seed(
+    rand1(i), rand1(i + 3232181u), rand1(i + 7598591u), rand1(i + 10687729u),
+    rand1(i + 13799143u), rand1(i + 16778357u), rand1(i + 19473681u), rand1(i + 22469543u),
+    i
+  );
+}
+fn sq(x: f32) -> f32 { return x * x; }
+fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+fn bell(x: f32) -> f32 { return exp2(-1.44 * x * x); }
+fn band(x: f32, w: f32) -> f32 { return bell(x / w); }
+fn rot2(v: vec2<f32>, a: f32) -> vec2<f32> {
+  let c = cos(a); let s = sin(a);
+  return vec2<f32>(v.x * c - v.y * s, v.y * c + v.x * s);
+}
+fn polar(a: f32) -> vec2<f32> { return vec2<f32>(cos(a), sin(a)); }
+fn sphere(u: f32, v: f32) -> vec3<f32> {
+  let y = v * 2.0 - 1.0;
+  let r = polar(TAU * u) * sqrt(max(0.0, 1.0 - y * y));
+  return vec3<f32>(r.x, y, r.y);
+}
+fn hash2(p: vec2<f32>) -> f32 {
+  var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.11369, 0.13787));
+  p3 += vec3<f32>(dot(p3, p3.yzx + vec3<f32>(19.19)));
+  return fract((p3.x + p3.y) * p3.z);
+}
+fn n2(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  var f = fract(p);
+  f = f * f * (vec2<f32>(3.0) - 2.0 * f);
+  return mix(
+    mix(hash2(i), hash2(i + vec2<f32>(1.0, 0.0)), f.x),
+    mix(hash2(i + vec2<f32>(0.0, 1.0)), hash2(i + vec2<f32>(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+fn bez(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
+  let x = 1.0 - t;
+  return a * (x * x * x) + 3.0 * b * (x * x * t) + 3.0 * c * (x * t * t) + d * (t * t * t);
+}
+fn pipeAt(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, t: f32, angle: f32, radius: f32) -> PipeOut {
+  let tangent = normalize(mix(mix(b - a, c - b, t), mix(c - b, d - c, t), t) + vec3<f32>(0.00001));
+  let side = normalize(cross(tangent, vec3<f32>(0.01, 0.01, 1.0)) + vec3<f32>(0.00001));
+  let norm = side * cos(angle) + cross(tangent, side) * sin(angle);
+  return PipeOut(bez(a, b, c, d, t) + norm * radius, norm);
+}
+// 80 BPM double-beat pulse (0.75s period, lub at 0.14, dub at 0.36)
+fn beat80(t: f32) -> f32 {
+  let x = fract(t / 0.75);
+  return band(x - 0.14, 0.062) + 0.58 * band(x - 0.36, 0.082);
+}
+
+// ── Scene 0: BeadSpace ──────────────────────────────────────────────────────
+fn sample_beadspace(s: Seed, t: f32) -> Sample {
+  let idx = s.id % 8u;
+  var center = vec3<f32>(0.0, 0.0, 0.0);
+  var col = vec3<f32>(0.13, 0.83, 0.93);
+  if (idx == 0u) { center = vec3<f32>(0.0, 0.0, 0.0); col = vec3<f32>(0.66, 0.33, 0.97); }
+  else if (idx == 1u) { center = vec3<f32>(-0.85, 0.32, 0.25); col = vec3<f32>(0.13, 0.83, 0.93); }
+  else if (idx == 2u) { center = vec3<f32>(0.85, 0.28, -0.15); col = vec3<f32>(0.20, 0.83, 0.60); }
+  else if (idx == 3u) { center = vec3<f32>(0.55, -0.58, 0.42); col = vec3<f32>(0.13, 0.83, 0.93); }
+  else if (idx == 4u) { center = vec3<f32>(-0.48, -0.62, -0.35); col = vec3<f32>(0.96, 0.62, 0.04); }
+  else if (idx == 5u) { center = vec3<f32>(0.05, 0.72, -0.45); col = vec3<f32>(0.20, 0.83, 0.60); }
+  else if (idx == 6u) { center = vec3<f32>(-0.95, -0.25, -0.42); col = vec3<f32>(0.13, 0.83, 0.93); }
+  else { center = vec3<f32>(0.98, -0.22, 0.38); col = vec3<f32>(0.66, 0.33, 0.97); }
+
+  var p: vec3<f32>;
+  if (s.k < 0.72) {
+    let rad = 0.08 + 0.34 * pow(max(0.0001, s.u), 1.4);
+    let ang = s.v * TAU + t * (0.35 + 0.4 * s.w);
+    let sp = sphere(s.v + t * 0.04, s.w);
+    p = center + sp * rad + vec3<f32>(cos(ang), sin(ang * 0.7), sin(ang)) * 0.05;
+    col *= (0.32 + 0.85 * pow(s.w, 3.0));
+  } else {
+    let f = fract(s.u + t * (0.12 + 0.1 * s.w));
+    let arc = sin(f * PI) * 0.18;
+    p = mix(center, vec3<f32>(0.0, 0.0, 0.0), f) + vec3<f32>(0.0, arc, 0.0) + sphere(s.v, s.w) * 0.025;
+    col = mix(col, vec3<f32>(0.98, 0.69, 0.25), U.hand.w * 0.85) * 0.75;
+  }
+  return Sample(p, col);
+}
+
+// ── Scene 1: Galaxy (Cosmos.metal) ──────────────────────────────────────────
+fn sample_galaxy(s: Seed, t: f32) -> Sample {
+  let arm = floor(s.k * 5.0);
+  let r = 1.78 * pow(max(0.0001, s.u), 1.16);
+  let fuzz = s.w + s.a + s.b - 1.5;
+  let dust = s.h + s.v + s.j - 1.5;
+  var angle = arm * TAU / 5.0 + 0.22 * sin(arm * 3.0) - 3.55 * log(r + 0.18) + 0.12 * t;
+  angle += 0.14 * sin(r * 4.0 + arm + t * 0.09) + 0.09 * sin(arm * 7.0 + r * 9.0);
+  let lane = floor(s.v * 13.0);
+  angle += 0.29 * sin(lane * 3.4 + arm) + 0.046 * sin(14.0 * r + lane) + 0.02 * sin(32.0 * r + lane);
+  angle += fuzz * (0.025 + 0.32 * sq(s.j)) + 0.28 * exp(-3.0 * r) * dust;
+  let thickness = 0.025 + 0.09 * sq(s.j);
+  var h = thickness * dust + 0.04 * sin(angle * 3.0 + 3.0 * r) * r;
+  if (s.k < 0.14) { angle = s.v * TAU + 0.09 * t; h *= 1.9; }
+  let disk = polar(angle) * r;
+  var p = vec3<f32>(disk.x, h, disk.y);
+  let cloud = n2(disk * 7.0 + vec2<f32>(n2(21.0 * disk)));
+  let hot = smoothstep(0.38, 0.89, cloud);
+  var c = mix(vec3<f32>(0.12, 0.11, 0.4), ICE, hot);
+  c = mix(c, vec3<f32>(1.0, 0.26, 0.12), 0.68 * band(r - 0.64, 0.28));
+  c = mix(c, HONEY, band(r, 0.41));
+  c *= (0.18 + 0.55 * hot + 0.45 * pow(s.h, 6.0));
+  c *= 1.0 - smoothstep(1.18, 1.82, r);
+  if (s.k < 0.14) { c *= 0.51; }
+  if (s.w > 0.992) { c = mix(vec3<f32>(0.18, 0.39, 0.85), vec3<f32>(1.0, 0.67, 0.33), s.a) * (0.7 + 1.4 * s.h); }
+  if (s.k > 0.93) {
+    p = sphere(s.b, s.h) * (0.003 + 0.45 * sq(s.u)) * vec3<f32>(1.0, 0.54, 1.0);
+    c = HONEY * 0.25;
+  }
+  let pyz = rot2(p.yz, -0.48 - 0.15 * sin(0.26 * t));
+  p = vec3<f32>(p.x, pyz.x, pyz.y);
+  let pxy = rot2(p.xy, 0.323 + 0.031 * sin(t * 0.25));
+  p = vec3<f32>(pxy.x, pxy.y, p.z);
+  return Sample(p, c);
+}
+
+// ── Scene 2: Iris (Cosmos.metal) ────────────────────────────────────────────
+fn lid(x: f32, side: f32) -> f32 {
+  let f = 1.0 - pow(max(0.0001, abs(x)), 1.75);
+  let coeff = select(0.452, 0.605, side > 0.0);
+  return 0.018 * x + side * coeff * f + 0.064 * sin(4.0 * x) * f;
+}
+fn sample_iris(s: Seed, t: f32) -> Sample {
+  let blink = 1.0 - 0.91 * band(fract(t / 5.5) * 5.5 - 2.75, 0.16);
+  var p = vec3<f32>(0.0);
+  var c = vec3<f32>(0.0);
+  if (s.k < 0.60) {
+    let ray = floor(s.v * 1800.0);
+    var a = ray * (TAU / 1800.0);
+    let f = rand1(u32(ray) + 99u);
+    let u = s.u;
+    let r0 = 0.189 + 0.019 * sin(t * 1.7) + 0.008 * sin(4.0 * t);
+    let r = mix(r0, 0.595, u);
+    let twist = 0.047 * sin(7.0 * a + u * 5.0 + t * 0.21) + 0.023 * sin(19.0 * a - u * 9.0);
+    let collar = 0.30 + 0.07 * sin(11.0 * a) + 0.053 * sin(34.0 * a) + 0.022 * sin(70.0 * a);
+    let wave = band(u - collar, 0.083);
+    a += twist * sq(sin(PI * u)) + 0.015 * sin(u * 17.0 + f * TAU) + 0.008 * (s.a - 0.5);
+    let pxy = polar(a) * r + vec2<f32>(0.052 * sin(0.72 * t), 0.031 * sin(1.3 * t) + 0.033);
+    p = vec3<f32>(pxy.x, pxy.y, 0.25 - 0.37 * r * r + 0.03 * (s.b - 0.5) + 0.022 * wave);
+    var val = 0.12 + 0.62 * pow(f, 4.0) + 0.12 * sq(sin(122.0 * a));
+    val *= 0.34 + 0.66 * n2(vec2<f32>(u * 12.0, ray * 0.031));
+    c = mix(vec3<f32>(0.022, 0.22, 0.72), vec3<f32>(0.23, 0.98, 1.0), 0.3 + 0.69 * sin(41.0 * a + 3.0 * u));
+    c = max(c, BLUE * 0.4);
+    c = mix(c, GOLD, 0.95 * band(u, 0.285) + 0.63 * wave);
+    c *= val * (1.0 - 0.82 * smoothstep(0.75, 1.0, u));
+    c += HONEY * (0.38 * wave * pow(s.h, 3.0) + 0.35 * band(u, 0.023));
+    if (s.k < 0.012) {
+      let hx = -0.187 + (s.u - 0.5) * 0.168;
+      let hy = 0.226 + (s.h - 0.5) * 0.071 + hx * 0.18;
+      p = vec3<f32>(hx, hy, 0.29);
+      c = PEARL * select(0.10, 0.95, s.w > 0.968);
+    }
+    let lx = clamp(p.x / 1.345, -0.99, 0.99);
+    let limit = lid(lx, select(-1.0, 1.0, p.y > 0.0)) * blink;
+    c *= 1.0 - smoothstep(-0.04, 0.008, abs(p.y) - abs(limit));
+  } else {
+    var x = s.u * 2.0 - 1.0;
+    let sg = select(-1.0, 1.0, s.a > 0.47);
+    let y = lid(x, sg);
+    p = vec3<f32>(x * 1.345, y * blink, 0.164 - 0.285 * x * x);
+    let fibre = sin(51.0 * s.u + 3.0 * sin(26.0 * s.u));
+    if (s.k < 0.77) {
+      let py = mix(0.018 * x * blink, p.y, s.v);
+      p = vec3<f32>(p.x, py, 0.145 - 0.24 * x * x - py * py * 0.7);
+      c = mix(vec3<f32>(0.02, 0.06, 0.18), ICE * 0.22, s.h);
+      c *= smoothstep(0.563, 0.65, length(p.xy)) * blink;
+      c += GOLD * 0.42 * band(s.v - 0.99, 0.025);
+    } else if (s.k < 0.935) {
+      let l = sq(s.v);
+      p = vec3<f32>(
+        p.x + x * l * 0.27,
+        p.y + sg * (l * 0.34 + 0.01 * (s.w - 0.5) + 0.024 * sin(l * 8.0 + s.u * 7.0)),
+        p.z + 0.029 * sin(14.0 * l + fibre)
+      );
+      c = mix(ICE, GOLD, s.v * 0.7 + (0.5 + 0.5 * fibre) * 0.17) * (0.14 + 0.22 * s.h) * sq(1.0 - l);
+    } else {
+      let lash = floor(s.u * 152.0);
+      let l = rand1(u32(lash)) * 0.19 + 0.112;
+      x = lash / 76.0 - 1.0;
+      let px = x * 1.345 + s.v * (x + 0.26) * 0.197 + 0.008 * s.w;
+      let py = lid(x, sg) * blink + sg * (s.v * l * select(0.52, 1.0, sg > 0.0) + 0.07 * s.v * s.v);
+      p = vec3<f32>(px, py, p.z + s.v * 0.126);
+      c = mix(GOLD, ICE, s.b) * 0.42 * (1.0 - s.v);
+    }
+  }
+  let pxz = rot2(p.xz, 0.14 * sin(t * 0.37));
+  p = vec3<f32>(pxz.x, p.y, pxz.y);
+  let pxy2 = rot2(p.xy, -0.053 + 0.04 * sin(t * 0.2));
+  p = vec3<f32>(pxy2.x, pxy2.y, p.z) * 1.18;
+  return Sample(p, c * 1.35);
+}
+
+// ── Scene 3: Ocean (Cosmos.metal) ───────────────────────────────────────────
+fn swell(x: f32, z: f32, t: f32) -> f32 {
+  let big = 0.155 * sin(x * 2.83 + z * 3.39 - t * 1.11 + 0.47 * sin(z * 2.77 + t * 0.6));
+  let medium = 0.086 * sin(x * 4.8 - z * 5.1 - t * 1.43 + big * 4.0);
+  let ripples = 0.035 * sin(z * 10.0 + x * 9.0 + t * 2.1 + medium * 9.0);
+  let fine = 0.023 * sin(z * 21.0 - x * 13.0 + t * 2.63 + big * 15.0);
+  return big + medium + ripples + fine + 0.011 * sin(33.0 * x + 29.0 * z - t * 3.0 + medium * 22.0);
+}
+fn sample_ocean(s: Seed, t: f32) -> Sample {
+  let z = 1.9 - 8.5 * sq(s.u);
+  let x = (s.v - 0.5) * (3.6 - z * 0.62) * 1.15;
+  let phase = t + 0.3 * z;
+  let h = swell(x, z, phase);
+  let dx = (swell(x + 0.014, z, phase) - h) * 71.0;
+  let dz = (swell(x, z + 0.014, phase) - h) * 71.0;
+  let n = normalize(vec3<f32>(-dx, 1.0, -dz));
+  var p = vec3<f32>(x, h - 0.46, z * 0.42);
+  let facing = dot(n, normalize(vec3<f32>(0.0, 0.0, 4.0) - p));
+  let shine = pow(sat(dot(n, normalize(vec3<f32>(0.2 - x * 0.48, 1.0, 0.07)))), 22.0);
+  let crest = smoothstep(0.09, 0.23, h);
+  var c = mix(BLUE * 0.35, ICE, 0.26 * crest + 0.25 * sat(facing));
+  c += ICE * 0.68 * band(facing - 0.025, 0.155) * crest;
+  c += GOLD * shine * 1.85 * band(x - 0.36, 1.32);
+  c *= mix(0.35, 1.0, smoothstep(-0.05, 0.24, facing));
+  if (s.w > 0.87) {
+    let spray = pow((s.w - 0.87) / 0.13, 3.0);
+    p = vec3<f32>(p.x + spray * crest * 0.27, p.y + spray * crest * (0.16 + 0.24 * s.j), p.z);
+    c += mix(ICE, HONEY, s.h) * crest * 0.91;
+  }
+  if (s.k < 0.062) {
+    let a = s.u * TAU + t * 0.08;
+    let sun = polar(a) * (0.62 + 0.06 * sqrt(s.v) + 0.06 * pow(s.w, 10.0));
+    p = vec3<f32>(sun.x + 0.92, sun.y + 0.82, -2.6 + 0.2 * s.h);
+    c = GOLD * (0.28 + 0.42 * s.v);
+  }
+  let pyz = rot2(p.yz, 0.026 * sin(t * 0.61) - 0.048);
+  p = vec3<f32>(p.x, pyz.x, pyz.y);
+  let pxy = rot2(p.xy, 0.039 * sin(t * 0.41));
+  p = vec3<f32>(pxy.x, pxy.y, p.z);
+  return Sample(p, c * 0.68);
+}
+
+// ── Scene 4: Whale (Life.metal) ─────────────────────────────────────────────
+fn backWhale(u: f32, time: f32) -> f32 {
+  return 0.04 + 0.12 * sin(4.9 * u + 0.3) - 0.135 * u + 0.385 * pow(max(0.0001, u), 3.0) * sin(time * 1.31 - 4.5 * u + 4.0);
+}
+fn widthOfWhale(u: f32) -> f32 {
+  return 0.36 * pow(max(0.0001, sat(1.0 - exp(-u * 12.0))), 0.48) * (0.16 + 0.92 * (1.0 - smoothstep(0.23, 0.98, u)));
+}
+fn sample_whale(s: Seed, t: f32) -> Sample {
+  let angle = s.v * TAU;
+  let dir = polar(angle);
+  let u = s.u;
+  var p = vec3<f32>(0.0);
+  var c = vec3<f32>(0.0);
+  let texture = n2(vec2<f32>(23.0 * u, 38.0 * s.v)) * 0.7 + 0.3 * n2(vec2<f32>(u * 46.0, s.v * 97.0));
+  if (s.k < 0.576) {
+    var w = widthOfWhale(u);
+    let rib = sin(angle * 49.0 + 6.0 * u + 1.5 * sin(8.0 * u));
+    let jaw = 0.32 - 0.69 * smoothstep(0.0, 0.28, u);
+    let groove = band(dir.y - jaw, 0.048) * (1.0 - smoothstep(0.265, 0.315, u));
+    let belly = (1.0 - smoothstep(jaw - 0.36, jaw, dir.y)) * (1.0 - smoothstep(0.32, 0.66, u));
+    w += 0.006 * rib * belly - 0.021 * groove + 0.006 * texture;
+    let dorsal = 0.129 * band(u - 0.653, 0.032) * band(dir.y - 1.0, 0.014);
+    p = vec3<f32>(mix(-1.31, 1.11, u) + dorsal * 0.36, backWhale(u, t) + dir.y * w + dorsal, dir.x * w * 0.88);
+    let n = vec3<f32>(0.75 * (u - 0.31), dir.y, dir.x);
+    let top = sat(dot(n, vec3<f32>(-0.34, 0.86, 0.33)));
+    c = mix(vec3<f32>(0.03, 0.16, 0.32), ICE, pow(max(0.0001, top), 2.4)) * (0.18 + 0.65 * sq(texture));
+    c += mix(ICE, HONEY, 0.24) * (0.22 + 0.12 * rib) * belly;
+    c *= 1.0 - 0.95 * groove;
+    c += HONEY * 0.34 * band(dir.y - jaw - 0.052, 0.018) * (1.0 - smoothstep(0.224, 0.31, u));
+    let eye = vec2<f32>((u - 0.245) * 2.42, (dir.y + 0.298) * 0.345);
+    let d = length(eye);
+    c *= (0.043 + 0.957 * smoothstep(0.022, 0.037, d));
+    c += GOLD * (1.25 * band(d - 0.019, 0.0035) + 0.67 * band(d, 0.006));
+    c += ICE * (0.15 + 0.32 * texture) * pow(max(0.0001, abs(dir.y)), 11.0);
+    if (s.a > 0.983) { c += PEARL * 0.6 * sq(texture); }
+    c *= 0.32 + 0.68 * smoothstep(-0.1, 0.41, dir.x);
+  } else if (s.k < 0.73) {
+    let side = select(-1.0, 1.0, s.b > 0.5);
+    let span = 0.58 * side * u;
+    let flap = sin(t * 1.31 - 0.73);
+    let chord = (0.23 + 0.073 * sin(3.0 * u)) * pow(max(0.0001, 1.0 - u), 0.63);
+    p = vec3<f32>(
+      1.04 + 0.392 * pow(max(0.0001, u), 1.7) + chord * s.v,
+      backWhale(1.0, t) + 0.086 * u - 0.053 * sin(u * 3.0) + 0.16 * flap * (s.v - 0.5) + span * 0.625,
+      span * 0.78 + 0.14 * sin(u * 3.0) + 0.032 * (s.h - 0.5)
+    );
+    c = mix(BLUE * 0.32, ICE, 0.5 * s.h + 0.42 * band(s.v, 0.14)) * 0.48;
+    c += HONEY * 0.42 * band(s.v - 1.0, 0.044);
+  } else if (s.k < 0.888) {
+    let side = select(-1.0, 1.0, s.b > 0.46);
+    let chord = pow(max(0.0001, 1.0 - u), 0.53) * (0.172 + 0.114 * sin(PI * u));
+    var px = -0.56 + 0.78 * u + 0.128 * sin(u * 4.1) + chord * (s.v - 0.5);
+    px += 0.016 * sin(u * 54.0) * band(s.v, 0.3);
+    let py = backWhale(0.325, t) - 0.059 - (0.57 + 0.2 * sin(1.29 * t + 0.9)) * u - 0.093 * sin(u * PI);
+    let pz = side * (0.29 + 0.59 * u + 0.07 * sin(5.0 * u)) + 0.037 * (s.h - 0.5);
+    p = vec3<f32>(px, py, pz);
+    c = mix(vec3<f32>(0.03, 0.18, 0.40), ICE, 0.63 * band(s.v, 0.214) + 0.16 * s.h) * 0.46;
+    c += HONEY * 0.42 * band(s.v, 0.04);
+    if (side < 0.0) { c *= 0.35; }
+  } else {
+    let a = s.h * TAU;
+    let q = 0.16 + 1.79 * s.v;
+    let px = -1.32 + s.u * 3.48;
+    var py = backWhale(s.u, t) + cos(a) * q * (0.29 + 0.17 * sin(px * 3.0 - t)) - 0.36 * s.v;
+    py -= 0.44 * band(px + 0.98, 0.49);
+    py += 0.054 * sin(16.0 * s.u + t + s.w);
+    p = vec3<f32>(px, py, sin(a) * q * 0.76);
+    c = mix(ICE, HONEY, s.b) * (0.08 + 0.65 * sq(s.w)) * (1.0 - s.v);
+  }
+  let pxy = rot2(p.xy, -0.212 + 0.095 * sin(t * 0.67));
+  p = vec3<f32>(pxy.x, pxy.y + 0.098 * sin(t * 0.94) - 0.025, p.z);
+  let pxz = rot2(p.xz, -0.19 + 0.18 * sin(t * 0.46));
+  p = vec3<f32>(pxz.x, p.y, pxz.y) * 0.96;
+  return Sample(p, c * 1.15);
+}
+
+// ── Scene 5: Flock / Flight (Life.metal) ────────────────────────────────────
+fn sample_flock(s: Seed, t: f32) -> Sample {
+  let near = s.id < 131072u;
+  let i = select(s.id / 512u, s.id / 4096u, near);
+  let q = rand1(i + 38911u); let r = rand1(i + 41788u); let k = rand1(i + 63334u);
+  let h = rand1(i + 78991u); let j = rand1(i + 87875u);
+  let u = fract(q + 0.047 * t + 0.018 * sin(t * 0.74 + 6.28 * q));
+  var x = (u - 0.5) * 4.4;
+  let phase = x * 2.0 - t * 0.39;
+  var y = 0.374 * sin(phase) + 0.539 * (r + k - 1.0) * (1.0 + 0.52 * sin(2.7 * x - t));
+  var z = -0.64 + 0.52 * cos(phase) + (j + h - 1.1) * 1.1;
+  var bank = 0.32 * cos(phase) + 0.26 * sin(6.28 * r + t);
+  var span = 0.035 + 0.055 * sq(h);
+  if (near) {
+    x = (fract(q + t * 0.065) - 0.5) * 3.8;
+    y = 0.351 * sin(x * 1.62 - t * 0.39) + 1.05 * (r - 0.5);
+    z = 0.25 + 1.05 * j + 0.2 * sin(t + h * 4.0);
+    span = 0.10 + 0.12 * sq(h);
+    bank = 0.236 * cos(x * 2.0 - t * 0.39) + 0.12 * sin(t * 1.1 + h * 5.0);
+  }
+  let flap = t * (4.23 + r * 3.2) + TAU * j;
+  let side = select(-1.0, 1.0, s.k > 0.5);
+  let w = s.u;
+  var b = vec3<f32>(0.0);
+  if (s.w < 0.815) {
+    let flex = sin(flap - 0.99 * w) * 0.681;
+    let chord = (0.327 - 0.26 * w) * (0.69 + 0.31 * sin(PI * w));
+    let feather = fract(w * 14.0);
+    let bx = 0.157 * sin(4.97 * w) - 0.047 + (s.v - 0.5) * chord - 0.049 * sq(1.0 - s.v) * feather;
+    let bz = w * side * sqrt(max(0.01, 1.0 - sq(flex)));
+    let by = 0.211 * sin(PI * w) + w * flex - 0.049 * w + 0.059 * s.v;
+    b = vec3<f32>(bx, by, bz);
+  } else {
+    let bx = (s.u - 0.5) * 0.943;
+    let by = 0.059 * sin(s.u * 6.0) + 0.061 * s.v;
+    let bz = (s.b - 0.5) * (0.122 * sqrt(max(0.0001, sin(s.u * PI))) + 0.243 * band(s.u, 0.137));
+    b = vec3<f32>(bx, by, bz);
+  }
+  let byz = rot2(b.yz, 0.121 * sin(phase * 2.0));
+  b = vec3<f32>(b.x, byz.x, byz.y);
+  let bxz = rot2(b.xz, 1.09 + 0.25 * sin(t * 0.91 + q * 16.0));
+  b = vec3<f32>(bxz.x, b.y, bxz.y);
+  let bxy = rot2(b.xy, bank);
+  b = vec3<f32>(bxy.x, bxy.y, b.z);
+  let p = vec3<f32>(x, y, z) + b * span;
+  var c = mix(vec3<f32>(0.10, 0.28, 0.78), HONEY, smoothstep(-0.4, 0.33, y + 0.21 * cos(phase) + 0.2 * j));
+  c = mix(c, PEARL, 0.44 * pow(s.u, 3.0));
+  if (near) {
+    c = mix(GOLD, PEARL, s.v) * (0.20 + 0.42 * pow(s.v, 4.0) + 0.65 * band(s.v - 0.985, 0.02));
+  } else {
+    c *= 0.28 * (0.35 + 0.9 * s.v);
+  }
+  c *= 1.0 - smoothstep(1.65, 2.05, abs(x));
+  return Sample(p, c);
+}
+
+// ── Scene 6: Metropolis / Skyline (Metamorphosis.metal) ─────────────────────
+fn sample_metropolis(s: Seed, t: f32) -> Sample {
+  let i = (s.id / 2600u) % 196u;
+  let row = i / 14u;
+  let col = i % 14u;
+  let lot = rand1(i + 33841u); let f = rand1(i + 4326u); let g = rand1(i + 54577u);
+  var x = (f32(col) - 6.5) * 0.52 + 0.075 * (lot - 0.5);
+  x += sign(x + 0.0001) * 0.217;
+  var z = 1.54 - 0.74 * f32(row) + 0.08 * (f - 0.5);
+  var height = 0.68 + 1.16 * sq(f) + 0.28 * lot;
+  height *= 1.0 - 0.62 * smoothstep(-0.51, 1.48, z);
+  if (i == 63u || i == 61u || i == 78u) { height = 2.06 + 0.397 * f; }
+  let w = 0.119 + 0.101 * g;
+  var p = vec3<f32>(0.0);
+  var c = vec3<f32>(0.0);
+  if (s.k < 0.82) {
+    var y = s.u;
+    let edge = s.k < 0.224;
+    let mast = s.k > 0.792;
+    let wall = select(-1.0, 1.0, s.a > 0.5);
+    let lateral = select((floor(s.v * 13.0) / 12.0 - 0.5) * 1.87, select(-1.0, 1.0, s.w > 0.5), edge);
+    if (!edge) { y = floor(y * height * 36.0) / (height * 36.0); }
+    var setback = select(select(1.0, 0.85, y > 0.84), 0.621, y > 0.955);
+    if (lot > 0.47) { setback = select(1.0, 0.88, y > 0.94); }
+    var off = vec2<f32>(lateral, wall) * w * setback;
+    if (s.b > 0.48) { off = off.yx; }
+    if (mast) { off *= 0.039; y = 1.0 + s.u * 0.158; }
+    p = vec3<f32>(x + off.x, y * height - 0.973, z + off.y);
+    let lit = rand1(i * 7431u + u32(max(0.0, y * height * 36.0)) * 32u + u32(s.v * 13.0));
+    c = mix(BLUE, ICE, 0.24 + 0.76 * lot);
+    if (f > 0.65) { c = mix(ICE, HONEY, 0.79); }
+    if (g > 0.842) { c = vec3<f32>(1.0, 0.076, 0.042); }
+    if (!edge && !mast) { c *= 0.02 + 0.88 * smoothstep(0.54, 0.94, lit); }
+    if (edge) { c *= 0.22 + 0.34 * g; }
+    if (mast) { c = select(ICE * 0.18, ROSE * 2.1, s.u > 0.948); }
+    if (s.k > 0.682 && !mast) {
+      let floorY = floor(y * height * 11.0) / (height * 11.0);
+      p = vec3<f32>(p.x, floorY * height - 0.973, p.z);
+      c = mix(ICE, GOLD, g) * 0.28;
+    }
+    if (s.k > 0.62 && s.k < 0.68) {
+      p = vec3<f32>(p.x, height - 0.973, p.z);
+      c = ICE * 0.58;
+    }
+    c *= 0.38 + 0.62 * smoothstep(-0.78, 0.37, p.y);
+    if (z > -0.5 && abs(x) < 0.57) { c *= 0.72; }
+  } else if (s.k < 0.948) {
+    let lane = floor(s.v * 14.0);
+    z = 2.4 - 9.5 * s.u;
+    let line = lane - 6.5;
+    x = line * 0.023 + 0.153 * sin(z * 0.91 + 0.4);
+    let pulse = fract((z + t * select(-2.35, 2.35, line > 0.0)) * 0.57 + sin(lane * 126.0));
+    p = vec3<f32>(x + 0.003 * s.b, -0.423 + 0.081 * sin(z * 0.53) + 0.006 * s.h + 0.001 * line, z);
+    c = select(ICE, ROSE, line > 0.0) * (0.12 + 0.75 * pow(pulse, 6.0));
+  } else {
+    let lane = floor(s.j * 8.0);
+    let a = TAU * (s.v + t * 0.051);
+    let track = polar(a) * (1.85 + 0.023 * lane);
+    p = vec3<f32>(track.x, 0.053 + 0.003 * s.h + 0.51 * sin(a + 0.68), track.y - 1.21);
+    c = mix(ICE, HONEY, 0.78) * (0.14 + 1.15 * pow(fract(a * 1.91 + lane * 0.19), 11.0));
+  }
+  p = vec3<f32>(p.x - 0.21 * sin(0.61 * t), p.y, p.z * 0.45 + 0.35 * sin(t * 0.25));
+  let pxz = rot2(p.xz, 0.15 * sin(0.37 * t));
+  p = vec3<f32>(pxz.x, p.y, pxz.y);
+  let pyz = rot2(p.yz, -0.06 - 0.03 * sin(t * 0.2));
+  p = vec3<f32>(p.x, pyz.x, pyz.y);
+  let pxy = rot2(p.xy, -0.068 * sin(t * 0.49));
+  p = vec3<f32>(pxy.x, pxy.y, p.z);
+  return Sample(p, c * mix(0.22, 1.0, smoothstep(-3.8, 0.4, p.z)));
+}
+
+// ── Scene 7: Mercury (Metamorphosis.metal) ──────────────────────────────────
+fn radiusMercury(n: vec3<f32>, t: f32) -> f32 {
+  var v = n * 3.7 + vec3<f32>(0.33 * t, 0.69 * t, 0.56 * t);
+  v += 0.61 * sin(v.zxy * 1.18 + vec3<f32>(t * 0.64));
+  let a = dot(sin(v), cos(v.yzx));
+  return 0.661 + 0.092 * a + 0.04 * sin(3.7 * a + t) + 0.018 * sin(6.8 * a - t);
+}
+fn chromeColor(n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+  let v = normalize(vec3<f32>(0.0, 0.0, 4.0) - p);
+  let r = reflect(-v, n);
+  var c = BLUE * 0.05;
+  c += mix(ICE, PEARL, 0.41) * (0.13 * band(r.x + 0.4, 0.28) + 0.82 * band(r.x + 0.4, 0.051)) * smoothstep(-0.76, 0.3, r.y);
+  c += HONEY * band(r.y - 0.44 + 0.31 * r.x, 0.18) * 0.65;
+  c += GOLD * band(r.y - 0.68 + 0.31 * r.x, 0.052) * 1.2;
+  c += vec3<f32>(0.67, 0.86, 1.0) * (0.132 * band(r.z + 0.15, 0.33) + 0.91 * band(r.z + 0.15, 0.046)) * (1.0 - smoothstep(-0.53, 0.41, r.y));
+  c += HONEY * 0.43 * band(r.x - 0.51, 0.036);
+  c += ICE * 0.51 * band(dot(n, v), 0.18);
+  return c * (0.16 + 0.84 * smoothstep(-0.22, 0.16, dot(n, v)));
+}
+fn sample_mercury(s: Seed, t: f32) -> Sample {
+  let time = t * 0.85;
+  let d = sphere(s.u, s.v);
+  var p = vec3<f32>(0.0);
+  var n = d;
+  var scale = 1.0;
+  if (s.k > 0.83) {
+    let i = (s.id / 256u) % 74u;
+    let j = rand1(5291u + i);
+    var a = sphere(rand1(i + 7278u) + time * 0.061, rand1(i + 8004u));
+    let ayz = rot2(a.yz, time * 0.25);
+    a = vec3<f32>(a.x, ayz.x, ayz.y);
+    let dist = 0.72 + 0.56 * sq(sin(j * TAU + 0.71 * time));
+    p = a * dist * vec3<f32>(1.34, 0.716, 0.911) + d * (0.011 + 0.089 * pow(j, 3.0));
+    n = d;
+    scale = 0.52;
+  } else {
+    let r = radiusMercury(d, time);
+    let e = 0.002;
+    let g = (vec3<f32>(
+      radiusMercury(d + vec3<f32>(e, 0.0, 0.0), time),
+      radiusMercury(d + vec3<f32>(0.0, e, 0.0), time),
+      radiusMercury(d + vec3<f32>(0.0, 0.0, e), time)
+    ) - vec3<f32>(r)) / e;
+    n = normalize(d - (g - d * dot(d, g)) / r);
+    p = d * r;
+    p = vec3<f32>(p.x * 1.31, p.y, p.z);
+  }
+  return Sample(p, chromeColor(n, p) * scale * 0.85);
+}
+
+// ── Scenes 8 & 9: Heart (80 BPM) & Resonance (Metamorphosis.metal) ──────────
+fn heartBody(u: f32, a: f32) -> vec3<f32> {
+  let d = polar(a);
+  let w = 0.53 * pow(max(0.00001, sin(PI * pow(max(0.00001, u), 0.71))), 0.59);
+  let x = w * d.x * (1.0 + 0.11 * sin(a * 3.0 + u * 6.0)) - 0.067 + 0.32 * pow(max(0.00001, u), 2.7);
+  let y = 0.49 - 1.2 * u + 0.054 * d.x - 0.088 * band(d.x + 0.066, 0.36) * (1.0 - u);
+  let z = w * d.y * 0.743 + 0.059 * sin(4.0 * u + 2.0 * d.x);
+  return vec3<f32>(x, y, z);
+}
+fn sample_heart(s: Seed, t: f32, resonance: bool) -> Sample {
+  let pulse = beat80(t);
+  let u = s.u;
+  let a = TAU * s.v;
+  var p = vec3<f32>(0.0);
+  var n = vec3<f32>(0.0, 0.0, 1.0);
+  var c = vec3<f32>(0.0);
+  if (s.k < 0.59) {
+    p = heartBody(u, a);
+    n = normalize(cross(heartBody(u + 0.001, a) - p, heartBody(u, a + 0.001) - p) + vec3<f32>(1e-6));
+    if (dot(n, p - vec3<f32>(0.08, -0.11, 0.0)) < 0.0) { n = -n; }
+    let folds = sin(41.0 * a + 26.0 * u + 1.81 * sin(23.0 * u + a * 7.0));
+    p += n * (0.003 * folds + 0.008 * n2(vec2<f32>(u * 42.0, a * 5.0)));
+    let light = sat(dot(n, vec3<f32>(-0.53, 0.673, 0.51)));
+    let val = 0.22 + 0.36 * light + 0.38 * pow(max(0.0001, light), 9.0) + 0.04 * folds;
+    c = mix(vec3<f32>(0.94, 0.028, 0.018), vec3<f32>(1.0, 0.215, 0.063), light) * val;
+    c += GOLD * 0.32 * pow(max(0.0001, 1.0 - abs(n.z)), 3.0);
+    c *= 0.22 + 0.78 * smoothstep(-0.15, 0.22, n.z);
+  } else if (s.k < 0.807) {
+    var A = vec3<f32>(0.0); var B = vec3<f32>(0.0); var C = vec3<f32>(0.0); var D = vec3<f32>(0.0);
+    var r = 0.08;
+    if (s.k < 0.671) {
+      A = vec3<f32>(-0.095, 0.241, 0.042); B = vec3<f32>(-0.218, 0.983, 0.028);
+      C = vec3<f32>(0.438, 0.818, -0.111); D = vec3<f32>(0.27, 0.227, -0.104); r = 0.098;
+    } else if (s.k < 0.721) {
+      A = vec3<f32>(-0.039, 0.11, 0.26); B = vec3<f32>(0.015, 0.55, 0.34);
+      C = vec3<f32>(0.235, 0.537, 0.04); D = vec3<f32>(0.488, 0.481, -0.097); r = 0.074;
+    } else if (s.k < 0.759) {
+      A = vec3<f32>(-0.28, 0.153, 0.067); B = vec3<f32>(-0.435, 0.393, -0.083);
+      C = vec3<f32>(-0.32, 0.493, -0.11); D = vec3<f32>(-0.425, 0.696, -0.164); r = 0.079;
+    } else {
+      let v = floor(s.b * 3.0) * 0.098;
+      A = vec3<f32>(-0.069 + v, 0.646, -0.035); B = vec3<f32>(-0.115 + v * 1.14, 0.77, -0.03);
+      C = vec3<f32>(-0.104 + v * 1.52, 0.82, -0.06); D = vec3<f32>(-0.131 + v * 1.65, 0.86 - 0.39 * v, -0.051); r = 0.025;
+    }
+    let po = pipeAt(A, B, C, D, u, a, r * (1.0 + 0.096 * sin(9.0 * u) + 0.17 * pow(max(0.0001, u), 12.0)));
+    p = po.p; n = po.n;
+    c = mix(ROSE, HONEY, 0.15 + 0.56 * pow(max(0.0001, sat(dot(n, vec3<f32>(-0.6, 0.6, 0.52)))), 3.0)) * 0.42;
+    if (s.k > 0.671 && s.k < 0.759) { c = mix(c, BLUE * 0.55, 0.69); }
+    c += GOLD * 0.35 * band(u - 0.985, 0.013);
+    c *= 0.32 + 0.68 * smoothstep(-0.11, 0.4, n.z);
+  } else {
+    let branch = floor(s.v * 26.0);
+    let f = rand1(u32(branch) + 431u);
+    let isMain = branch < 5.0;
+    let q = select(0.13 + 0.48 * f + 0.286 * u, u * 0.8 + 0.093, isMain);
+    var angle = 1.19 + 0.71 * q + 0.142 * sin(8.0 * q);
+    if (isMain) {
+      angle += floor(branch * 0.61) * 1.89;
+    } else {
+      angle += select(-1.0, 1.0, s.v * 26.0 - branch > 0.5) * u * (0.42 + f) + 0.042 * sin(12.0 * u + branch);
+    }
+    let thickness = select(0.006, 0.014, isMain);
+    p = heartBody(q, angle) + sphere(s.a, s.w) * thickness + vec3<f32>(0.0, 0.0, 0.019);
+    c = mix(ROSE, HONEY, 0.17 + 0.47 * s.b + 0.27 * band(fract(t * 1.3333 - q) - 0.5, 0.097)) * select(0.45, 0.32, isMain);
+  }
+  p -= vec3<f32>(0.044, 0.052, 0.0);
+  p *= vec3<f32>(1.0) + vec3<f32>(0.085, 0.058, 0.105) * pulse;
+  let pxz = rot2(p.xz, 0.59 * sin(0.36 * t));
+  p = vec3<f32>(pxz.x, p.y, pxz.y);
+  let pxy = rot2(p.xy, 0.128 + 0.048 * sin(t));
+  p = vec3<f32>(pxy.x, pxy.y, p.z) * 1.15;
+  c *= 0.92 + 0.65 * pulse;
+
+  if (resonance && s.j < 0.44) {
+    let phase = fract(t / 1.5 - 0.14 + floor(s.a * 2.0) * 0.5);
+    let ang = TAU * s.b;
+    let ring = polar(ang) * (0.26 + phase * 2.2 + 0.042 * sin(ang * 9.0 + t * 2.0) + 0.22 * pow(s.u, 3.0));
+    var rp = vec3<f32>(ring.x, ring.y, (s.v - 0.5) * (0.11 + 0.12 * phase) + 0.22 * sin(ang * 4.0 + t * 3.0));
+    let ryz = rot2(rp.yz, 0.91 * sin(0.51 * t));
+    rp = vec3<f32>(rp.x, ryz.x, ryz.y);
+    let rxy = rot2(rp.xy, 0.27 * t);
+    p = vec3<f32>(rxy.x, rxy.y, rp.z);
+    c = mix(GOLD, ROSE, s.h) * (0.42 + 0.72 * pow(s.w, 6.0)) * sq(sin(PI * phase)) * (1.0 - s.u);
+  }
+  return Sample(p, c);
+}
+
+fn eval_scene(sc: f32, s: Seed, t: f32) -> Sample {
+  if (sc < 0.5) { return sample_beadspace(s, t); }
+  if (sc < 1.5) { return sample_galaxy(s, t); }
+  if (sc < 2.5) { return sample_iris(s, t); }
+  if (sc < 3.5) { return sample_ocean(s, t); }
+  if (sc < 4.5) { return sample_whale(s, t); }
+  if (sc < 5.5) { return sample_flock(s, t); }
+  if (sc < 6.5) { return sample_metropolis(s, t); }
+  if (sc < 7.5) { return sample_mercury(s, t); }
+  if (sc < 8.5) { return sample_heart(s, t, false); }
+  return sample_heart(s, t, true);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
+  let t = U.time_scene.x;
+  let s = seedFor(vid);
+  let m = U.time_scene.w;
+  var p: vec3<f32>;
+  var c: vec3<f32>;
+  if (m < 0.001) {
+    let a = eval_scene(U.time_scene.y, s, t);
+    p = a.p; c = a.c;
+  } else {
+    let a = eval_scene(U.time_scene.y, s, t);
+    let b = eval_scene(U.time_scene.z, s, t);
+    p = mix(a.p, b.p, m);
+    c = mix(a.c, b.c, m);
+  }
+
+  // Data-driven GPU turbulence & heat color from live awzeal slot load & fleet alert level
+  let slotLoad = U.telemetry.x;
+  let alertLvl = U.telemetry.y;
+  let turb = U.telemetry.z;
+  if (turb > 0.005) {
+    let wv = vec3<f32>(
+      sin(p.y * 5.0 + t * 2.4 + s.u * TAU),
+      cos(p.z * 5.0 - t * 2.1 + s.v * TAU),
+      sin(p.x * 5.0 + t * 1.9 + s.w * TAU)
+    );
+    p += wv * (0.045 * turb);
+  }
+  let heat = sat(slotLoad * 0.85 + alertLvl * 0.65);
+  if (heat > 0.02) {
+    let warmTarget = mix(vec3<f32>(0.96, 0.62, 0.08), vec3<f32>(0.98, 0.25, 0.35), alertLvl);
+    c = mix(c, warmTarget * max(0.35, length(c)), heat * 0.58);
+  }
+
+  // Shockwave ripple from live 1M-neuron awzeal-mux gate
+  let sw = U.hand.w;
+  if (sw > 0.01) {
+    let rad = length(p);
+    let ring = band(rad - (1.4 - sw), 0.18);
+    p += normalize(p + vec3<f32>(0.0001)) * ring * sw * 0.22;
+    c = mix(c, vec3<f32>(1.0, 0.69, 0.15), ring * min(1.0, sw));
+  }
+
+  // Camera orbit
+  let xz = rot2(p.xz, U.cam.x);
+  p = vec3<f32>(xz.x, p.y, xz.y);
+  let yz = rot2(p.yz, U.cam.y);
+  p = vec3<f32>(p.x, yz.x, yz.y);
+
+  // Perspective projection
+  let dist = max(0.35, 3.2 / U.cam.z - p.z);
+  var ndc = vec2<f32>(p.x / (dist * U.cam.w), p.y / dist) * 1.45;
+
+  // Interactive cursor force field
+  if (abs(U.hand.z) > 0.05) {
+    let diff = ndc - U.hand.xy;
+    let d2 = dot(diff, diff) + 0.035;
+    ndc += normalize(diff + vec2<f32>(0.0001)) * (U.hand.z * 0.045 / d2);
+  }
+
+  var out: VSOut;
+  out.pos = vec4<f32>(ndc, 0.0, 1.0);
+  out.color = c;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(in.color, 0.55);
+}
+`;
+
+async function boot() {
+  const canvas = document.getElementById("gpuCanvas");
+  const statsEl = document.getElementById("gpuStats");
+
+  if (navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+      if (adapter) {
+        const device = await adapter.requestDevice();
+        const ctx = canvas.getContext("webgpu");
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        ctx.configure({ device, format, alphaMode: "premultiplied" });
+
+        const PARTICLE_COUNT = 524288; // 2^19 live GPU particles at 60fps
+        const shader = device.createShaderModule({ code: WGSL_SHADER });
+        const pipeline = device.createRenderPipeline({
+          layout: "auto",
+          vertex: { module: shader, entryPoint: "vs_main" },
+          fragment: {
+            module: shader,
+            entryPoint: "fs_main",
+            targets: [{
+              format,
+              blend: {
+                color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+                alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+              },
+            }],
+          },
+          primitive: { topology: "point-list" },
+        });
+        const uBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: { buffer: uBuf } }],
+        });
+        const uData = new Float32Array(16);
+        let frames = 0, lastFpsT = performance.now(), fps = 60;
+
+        function frame(now) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const cw = Math.floor(window.innerWidth * dpr), ch = Math.floor(window.innerHeight * dpr);
+          if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+          if (!paused) simTime += 0.016;
+          if (sceneIdx !== targetScene) {
+            sceneMix = Math.min(1, sceneMix + 0.04);
+            if (sceneMix >= 1) { sceneIdx = targetScene; sceneMix = 0; }
+          }
+          shockwave = Math.max(0, shockwave * 0.965 - 0.003);
+          const targetTurb = Math.min(1, LIVE.slotLoad * 0.9 + LIVE.alertLevel * 0.75 + shockwave * 0.4);
+          LIVE.turbulence += (targetTurb - LIVE.turbulence) * 0.08;
+
+          uData[0] = simTime; uData[1] = sceneIdx; uData[2] = targetScene; uData[3] = sceneMix;
+          uData[4] = yaw; uData[5] = pitch; uData[6] = zoom; uData[7] = cw / Math.max(1, ch);
+          uData[8] = handX; uData[9] = handY; uData[10] = handForce; uData[11] = shockwave;
+          uData[12] = LIVE.slotLoad; uData[13] = LIVE.alertLevel; uData[14] = LIVE.turbulence; uData[15] = 0.0;
+          device.queue.writeBuffer(uBuf, 0, uData);
+
+          const enc = device.createCommandEncoder();
+          const pass = enc.beginRenderPass({
+            colorAttachments: [{
+              view: ctx.getCurrentTexture().createView(),
+              clearValue: { r: 0.027, g: 0.031, b: 0.043, a: 1 },
+              loadOp: "clear",
+              storeOp: "store",
+            }],
+          });
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.draw(PARTICLE_COUNT, 1, 0, 0);
+          pass.end();
+          device.queue.submit([enc.finish()]);
+
+          renderBeadSpace();
+          frames++;
+          if (now - lastFpsT > 600) {
+            fps = Math.round((frames * 1000) / (now - lastFpsT));
+            frames = 0; lastFpsT = now;
+            statsEl.textContent = `WebGPU WGSL · ${PARTICLE_COUNT.toLocaleString()} particles · ${fps} FPS · ${SCENE_NAMES[targetScene]}`;
+          }
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+        return;
+      }
+    } catch (err) {
+      console.warn("WebGPU init fell back:", err);
+    }
+  }
+
+  // Graceful Canvas2D fallback when WebGPU is unavailable
+  const c2 = canvas.getContext("2d");
+  const N = 3500;
+  statsEl.textContent = `Canvas2D fallback · ${N.toLocaleString()} particles · ${SCENE_NAMES[targetScene]}`;
+  function frame2D() {
+    const w = window.innerWidth, h = window.innerHeight;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    if (!paused) simTime += 0.016;
+    if (sceneIdx !== targetScene) sceneIdx = targetScene;
+    shockwave = Math.max(0, shockwave * 0.95);
+    c2.fillStyle = "rgba(7, 8, 11, 0.25)";
+    c2.fillRect(0, 0, w, h);
+    for (let i = 0; i < N; i++) {
+      const b = BEADS[i % BEADS.length];
+      const ang = (i * 0.6180339) * 6.283 + simTime * 0.5;
+      const r = 0.08 + ((i * 13) % 100) / 280.0;
+      const p = project3D([b.pos[0] + Math.cos(ang) * r, b.pos[1] + Math.sin(ang * 0.7) * r, b.pos[2] + Math.sin(ang) * r], w, h);
+      c2.fillStyle = shockwave > 0.2 ? "#F59E0B" : b.color;
+      c2.fillRect(p[0], p[1], 1.6, 1.6);
+    }
+    renderBeadSpace();
+    requestAnimationFrame(frame2D);
+  }
+  requestAnimationFrame(frame2D);
+}
+boot();
+</script>
+</body>
+</html>

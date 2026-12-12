@@ -2623,6 +2623,7 @@ function createEncasingShell({
       return;
     }
     if (cmd === "app.cmdctr") { toggleMissionControl(); return; }
+    if (cmd === "app.aether-beadspace") { toggleAetherBeadspaceWindow(); return; }
     if (cmd === "app.cmdctr.close") { closeMissionControl(); return; }
     if (cmd === "app.cmdctr.web") { openNativeAppWindow("https://app.aitherium.com/mission-control", /mission control|command center/i, { width: 1360, height: 880, title: "Mission Control", key: "cmdctr-web" }); return; }
     if (cmd === "app.openaw") { openNativeAppWindow("https://openaw.org/", /openaw/i, { width: 1280, height: 840, title: "openAW", key: "openaw" }); return; }
@@ -5664,6 +5665,46 @@ function createEncasingShell({
     });
     meshWin.loadFile(resolveAwkitSurface("encasing-shell-mesh.html"));
     meshWin.on("closed", () => { meshWin = null; });
+  }
+
+  let aetherBeadspaceWin = null;
+  function toggleAetherBeadspaceWindow() {
+    if (!BrowserWindow || !screen) return;
+    if (aetherBeadspaceWin && !aetherBeadspaceWin.isDestroyed()) {
+      if (aetherBeadspaceWin.isVisible()) { aetherBeadspaceWin.hide(); return; }
+      if (aetherBeadspaceWin.isMinimized()) aetherBeadspaceWin.restore();
+      aetherBeadspaceWin.show();
+      aetherBeadspaceWin.focus();
+      return;
+    }
+    const disp = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const wa = disp.workArea || disp.bounds || { x: 0, y: 0, width: 1600, height: 960 };
+    const w = Math.min(1440, Math.max(1020, Math.round(wa.width * 0.82)));
+    const h = Math.min(900, Math.max(680, Math.round(wa.height * 0.84)));
+    aetherBeadspaceWin = new BrowserWindow({
+      x: Math.round(wa.x + (wa.width - w) / 2),
+      y: Math.round(wa.y + (wa.height - h) / 2),
+      width: w, height: h,
+      minWidth: 860, minHeight: 560,
+      show: false,
+      frame: true,
+      autoHideMenuBar: true,
+      resizable: true,
+      movable: true,
+      skipTaskbar: false,
+      title: "AitherOS × Aether × BeadSpace",
+      backgroundColor: "#07080B",
+      webPreferences: {
+        preload: path.join(__dirname, "encasing-shell-preload.cjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    aetherBeadspaceWin.loadFile(resolveAwkitSurface("aether-beadspace.html"));
+    aetherBeadspaceWin.once("ready-to-show", () => {
+      try { aetherBeadspaceWin?.show(); aetherBeadspaceWin?.focus(); } catch { /* ignore */ }
+    });
+    aetherBeadspaceWin.on("closed", () => { aetherBeadspaceWin = null; });
   }
 
   function closeStratagem() {
