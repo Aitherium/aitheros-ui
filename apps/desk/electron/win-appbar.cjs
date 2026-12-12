@@ -149,8 +149,25 @@ public static class AitherAppBar {
     [DllImport("user32.dll")]
     public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
+    [DllImport("user32.dll")]
+    public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_APPWINDOW = 0x00040000;
+    public const uint SWP_FRAMECHANGED = 0x0020;
+
+    // Ensure registered shell chrome AppBars carry WS_EX_TOOLWINDOW (and drop WS_EX_APPWINDOW)
+    // so Windows 10/11 displays them across ALL Virtual Desktops and omits them from Alt+Tab.
+    public static void EnsureShellChromeStyle(IntPtr h) {
+        if (h == IntPtr.Zero || !IsWindow(h)) return;
+        int ex = GetWindowLong(h, GWL_EXSTYLE);
+        int want = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+        if (want != ex) {
+            SetWindowLong(h, GWL_EXSTYLE, want);
+            SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
 
     private static string EscJson(string s) {
         if (s == null) return "";
@@ -171,7 +188,9 @@ public static class AitherAppBar {
             if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
             int cloaked = 0;
             try {
-                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && (cloaked == 1 || cloaked == 4)) return true;
+                // Skip ALL cloaked windows (1=APP, 2=SHELL/other virtual desktop, 4=INHERITED).
+                // Minimized windows on the current desktop have cloaked == 0 with IsIconic == true.
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
             } catch {}
             var tsb = new System.Text.StringBuilder(256);
             int len = GetWindowText(h, tsb, 256);
@@ -417,6 +436,7 @@ public static class AitherAppBar {
             Edges.TryGetValue(hwndVal, out edge);
         }
         IntPtr h = new IntPtr(hwndVal);
+        EnsureShellChromeStyle(h);
         int w = rc.right - rc.left;
         int ht = rc.bottom - rc.top;
         int top = rc.top;
@@ -468,6 +488,7 @@ public static class AitherAppBar {
         APPBARDATA abd = new APPBARDATA();
         abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
         abd.hWnd = new IntPtr(hwndVal);
+        EnsureShellChromeStyle(abd.hWnd);
         abd.uCallbackMessage = 0x0400 + 88;
         abd.uEdge = edge;
         RECT exact = new RECT { left = left, top = top, right = right, bottom = bottom };
@@ -521,6 +542,10 @@ public static class AitherAppBar {
             if (skipHwnds != null && skipHwnds.Contains(hv)) return true;
             int ex = GetWindowLong(h, GWL_EXSTYLE);
             if ((ex & 0x00000008) != 0 || (ex & WS_EX_TOOLWINDOW) != 0) return true; // never refit topmost overlays/cards/toolwindows
+            int cloaked = 0;
+            try {
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) return true;
+            } catch {}
             var sb = new System.Text.StringBuilder(128);
             GetClassName(h, sb, 128);
             string cls = sb.ToString();

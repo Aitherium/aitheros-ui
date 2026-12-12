@@ -512,3 +512,57 @@ test("workbench-layout, preload, main.cjs tray/shortcuts, and awkit-shell surfac
   assert.match(hotbarHtml, /lb:\s*"Aither",\s*cmd:\s*"app\.cmdctr"/);
   assert.match(hotbarHtml, /radial\.open/);
 });
+
+test("win-appbar pins shell chrome across all virtual desktops and skips all DWM-cloaked windows", () => {
+  if (!HAS_DESK) return;
+  const appBarSrc = fs.readFileSync(path.join(DESK_ELECTRON_DIR, "win-appbar.cjs"), "utf8");
+  assert.match(appBarSrc, /EnsureShellChromeStyle\s*\(/, "win-appbar must set WS_EX_TOOLWINDOW so shell chrome appears on all Virtual Desktops");
+  assert.match(appBarSrc, /WS_EX_APPWINDOW\s*=\s*0x00040000/);
+  assert.match(appBarSrc, /DWMWA_CLOAKED[\s\S]{0,120}cloaked\s*!=\s*0/, "ListWindows & RefitWindows must skip all cloaked windows (including DWM_CLOAKED_SHELL=2 from other virtual desktops)");
+  assert.doesNotMatch(appBarSrc, /cloaked\s*==\s*1\s*\|\|\s*cloaked\s*==\s*4/, "Must not leave DWM_CLOAKED_SHELL=2 windows unskipped");
+
+  const topHtml = fs.readFileSync(path.join(UI_ROOT, "packages", "awkit-shell", "surfaces", "encasing-shell-topbar.html"), "utf8");
+  assert.match(topHtml, /AITHERIUM_OBSIDIAN/, "Topbar must restore Aitherium Obsidian palette when leaving GargBot workspace");
+  assert.match(topHtml, /gargbot\.hide/, "Topbar must hide GargBot when switching away from GargBot workspace");
+  assert.match(topHtml, /openWorkspaceMenu\?\.\(\)[\s\S]{0,80}userSwitched:\s*false/, "Opening workspace menu must not trigger userSwitched side-effects before selection");
+});
+
+test("switching tenant workspace GargBot -> Aitherium restores Aitherium theme and hides GargBot", async (t) => {
+  if (!HAS_DESK) { t.skip("Desk repo unavailable"); return; }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "awdesk-ws-switch-"));
+  const statePath = path.join(tmpDir, "encasing-shell-state.json");
+  const themePath = path.join(tmpDir, "darkglass-theme.json");
+  const liveThemePath = path.join(tmpDir, "darkglass-live.json");
+  const { electron, handles, windows } = createMockElectron({ width: 1920, height: 1080 });
+  const mockAppBar = createMockWinAppBar();
+
+  const sh = encasingShellMod.createEncasingShell({
+    electron,
+    platform: "win32",
+    winAppBar: mockAppBar,
+    homeDir: tmpDir,
+    statePath,
+    themePath,
+    liveThemePath,
+  });
+
+  try {
+    await sh.openShell();
+    const setWs = handles.get("aither-shell:set-workspace");
+    assert.equal(typeof setWs, "function");
+
+    await setWs(null, "GargBot");
+    const gargTheme = sh.getTheme();
+    assert.equal(gargTheme.preset, "gargbot");
+    const gargWin = windows.find((w) => w.opts.title === "GargBot" && !w.isDestroyed());
+    assert.ok(gargWin && gargWin.isVisible(), "Switching to GargBot should show GargBot window");
+
+    await setWs(null, "Aitherium");
+    const aitherTheme = sh.getTheme();
+    assert.equal(aitherTheme.preset, "aither", "Switching back to Aitherium must restore Aitherium theme");
+    assert.equal(gargWin.isVisible(), false, "Switching back to Aitherium must hide GargBot window");
+  } finally {
+    await sh.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -82,17 +82,27 @@
   .rec-pill.on { display: inline-flex; }
   .rec-pill:hover { background: rgba(239, 68, 68, 0.28); color: #FFF; border-color: #EF4444; }
   .rec-dot { width: 6px; height: 6px; border-radius: 50%; background: #EF4444; box-shadow: 0 0 6px #EF4444; }
-  .ic-btn { padding: 4px 5px; color: #CBD5E1; }
-  .ic-btn:hover { color: var(--accent-primary, #00E5FF); }
-  .ic-btn.muted { color: #F87171; }
-  .ic-pink { color: #F9A8D4; }
-  .ic-green { color: #34D399; }
-  .vol-btn { gap: 4px; padding: 3px 5px; font-size: 11px; }
-  .vol-btn.muted { color: #64748B; }
-  .vol-pct { min-width: 26px; text-align: left; }
-  .stat { padding: 3px 5px; color: #E2E8F0; font-size: 11px; }
-  .stat.ok { color: #E2E8F0; }
-  .stat.warn { color: #F59E0B; }
+  .omni-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 6px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #E2E8F0; font-size: 11px; font-weight: 500;
+  }
+  .omni-pill:hover {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #F8FAFC;
+  }
+  .omni-pill.warn { color: #FBBF24; }
+  .omni-pill.crit, .omni-pill.muted { color: #FB7185; border-color: rgba(251, 113, 133, 0.28); }
+  .omni-pill svg { width: 12.5px; height: 12.5px; display: block; flex: none; }
+  .omni-sep { opacity: 0.45; }
+  .omni-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent-primary, #00E5FF); display: inline-block; flex: none;
+  }
+  .vol-pct { min-width: 24px; text-align: left; }
   .badge-btn { position: relative; padding: 4px 5px; color: #CBD5E1; }
   .badge-btn:hover { color: var(--accent-primary, #00E5FF); }
   .badge-ct {
@@ -101,15 +111,13 @@
     text-align: center; display: none;
   }
   .badge-ct.on { display: inline-block; }
-  .user-hub-btn {
-    padding: 3px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
-    color: #E2E8F0; background: #0E1320; border: 1px solid #1E293B; gap: 4px;
-  }
-  .user-hub-btn:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; background: #141A28; }
   .mode {
-    background: #0D111A; border: 1px solid color-mix(in srgb, var(--accent-primary, #00E5FF) 35%, transparent); color: var(--accent-primary, #00E5FF);
-    padding: 3px 6px; border-radius: 5px; font-size: 9.5px; letter-spacing: 0.4px;
+    background: rgba(168, 85, 247, 0.14);
+    border: 1px solid rgba(192, 132, 252, 0.45);
+    color: #E879F9;
+    padding: 3px 8px; border-radius: 6px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.4px;
   }
+  .mode:hover { background: rgba(168, 85, 247, 0.25); color: #FFF; border-color: rgba(192, 132, 252, 0.75); }
   .layout-btn {
     padding: 3px 7px; border-radius: 5px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px;
     color: #CBD5E1; background: #0E1320; border: 1px solid #1E293B;
@@ -157,46 +165,27 @@
     <button class="rec-pill" id="recBtn" title="Screen Recording Active — Click to Stop / Toggle">
       <span class="rec-dot"></span><span id="recLabel">REC</span>
     </button>
-    <button class="ic-btn" id="visionBtn" data-cmd="snip.region" title="Vision &amp; Freeze-Frame Snip (Click: Region Snip · Right-click: Ask Screen / Watch · Middle-click: Full)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-    </button>
-    <button class="ic-btn" data-cmd="avatar.toggle" title="Toggle 3D Desktop Avatar (Aither VRM) — Right-click: Avatar + Fairy" id="avatar3dBtn">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="7" r="4"/><path d="M5.5 21a6.5 6.5 0 0 1 13 0"/></svg>
-    </button>
-    <button class="ic-btn" id="voiceBtn" data-cmd="input.dictate" title="AI Voice Dictate (Click: Dictate · Right-click: Toggle Mic Mute)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-    </button>
-    <button class="ic-btn ic-pink" data-cmd="shell.model-posture" title="Model Posture Quick-Switcher (Router / Local Spine)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-    </button>
-    <button class="ic-btn ic-green" data-cmd="app.expeditions" title="Agent Status &amp; Active Expeditions">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="7" width="16" height="12" rx="3"/><circle cx="9.5" cy="13" r="1.3" fill="currentColor"/><circle cx="14.5" cy="13" r="1.3" fill="currentColor"/><line x1="12" y1="3" x2="12" y2="7"/></svg>
-    </button>
-    <button class="ic-btn" id="themeBtn" title="DarkGlass Theme (Click / Right-click: Cycle next preset)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h4a5 5 0 0 0 0-9h-4Z"/></svg>
-    </button>
-    <button class="stat" id="hwPill" data-cmd="shell.system" title="Local GPU VRAM · Temp · RAM">✦ --</button>
-    <button class="stat ok" id="pulsePill" data-cmd="app.pulse" title="Live Fleet Pulse (pulse.aitherium.com)">♡ --</button>
-    <button class="ic-btn vol-btn" id="volBtn" data-cmd="input.key.volume_mute" title="Audio (Click: Mute · Scroll: Volume · Right-click: Audio Settings)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
+    <button class="omni-pill" id="trioPill" title="Senses &amp; Audio Trio · Left: Dictate/Vision | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%">
+      <svg id="trioEye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      <svg id="trioMic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+      <svg id="trioSpk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
       <span class="vol-pct" id="volPct">--%</span>
     </button>
-    <button class="ic-btn" data-cmd="app.bluetooth" title="Bluetooth Settings">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="6.5 6.5 17.5 17.5 12 22 12 2 17.5 6.5 6.5 17.5"/></svg>
+    <button class="omni-pill" id="sysopsPill" data-cmd="shell.system" title="System &amp; Fleet · Left: System Panel | Right: Mission Control | Middle: Model Posture">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="7" width="16" height="12" rx="3"/><circle cx="9.5" cy="13" r="1.3" fill="currentColor"/><circle cx="14.5" cy="13" r="1.3" fill="currentColor"/><line x1="12" y1="3" x2="12" y2="7"/></svg>
+      <span id="hwPill">--</span>
+      <span class="omni-sep">·</span>
+      <span id="pulsePill">♡ --</span>
     </button>
-    <button class="ic-btn" id="netBtn" data-cmd="app.mesh" title="AitherMesh &amp; Network Manager (Click: Mesh · Right-click: Windows Network Settings)">
+    <button class="omni-pill" id="devicePill" data-cmd="settings.open" title="Device &amp; Power · Left: Control Center | Right: Cycle DarkGlass Theme | Middle: User Hub">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg>
-    </button>
-    <button class="badge-btn" data-cmd="inbox.open" title="Decision Cards Inbox" id="inboxBtn">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-      <span class="badge-ct" id="inboxCt">0</span>
-    </button>
-    <button class="user-hub-btn" id="userHubBtn" title="User Hub &amp; Workspace Account (Click: User Hub · Right-click: Profile Settings)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="6.5 6.5 17.5 17.5 12 22 12 2 17.5 6.5 6.5 17.5"/></svg>
+      <span class="omni-dot" id="themeDot"></span>
       <span class="btn-lbl" id="userHubLabel">Hub</span>
     </button>
-    <button class="ic-btn" id="settingsBtn" data-cmd="settings.open" title="Settings (Click: Workspace Settings · Right-click: awsettings)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+    <button class="badge-btn" data-cmd="inbox.open" title="Decision Inbox — Click: Cards" id="inboxBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      <span class="badge-ct" id="inboxCt">0</span>
     </button>
     <button class="mode" id="modePill" data-cmd="shell.mouse-cycle" title="Cycle Mouse Hand Mode (M4+M5): BROWSE / TOUCHPAD / OFF">BROWSE</button>
   </div>
@@ -228,11 +217,12 @@
     const accent = String(p.accent_primary || "").toUpperCase();
     const match = DARKGLASS_PRESETS.findIndex((x) => (pid && (x.id === pid || x.preset === pid)) || x.accent_primary.toUpperCase() === accent);
     if (match >= 0) themeIdx = match;
-    const tb = document.getElementById("themeBtn");
-    if (tb) {
-      if (p.accent_primary) tb.style.color = p.accent_primary;
+    const td = document.getElementById("themeDot");
+    if (td && p.accent_primary) td.style.background = p.accent_primary;
+    const dp = document.getElementById("devicePill");
+    if (dp) {
       const presetName = p.name || DARKGLASS_PRESETS[themeIdx]?.name || "Custom";
-      tb.title = `DarkGlass Theme: ${presetName} (Click / Right-click: Next theme)`;
+      dp.title = `Device & Power · Theme: ${presetName}\nLeft: Control Center | Right: Cycle Theme | Middle: User Hub`;
     }
   }
 
@@ -277,56 +267,72 @@
     e.preventDefault();
     api.run?.("app.calendar.web");
   });
-  document.getElementById("visionBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    visionWatching = !visionWatching;
-    if (typeof api.toggleVisionWatch === "function") {
-      void api.toggleVisionWatch();
-    } else {
-      api.run?.("orb.ask-screen");
+  // Omni Pill 1: Senses & Audio Trio (waybar.jsonc custom/trio parity)
+  const trioPill = document.getElementById("trioPill");
+  trioPill?.addEventListener("click", (e) => {
+    const tgt = e.target;
+    if (tgt && tgt.closest && tgt.closest("#trioEye")) {
+      api.run?.("snip.region");
+      return;
     }
-  });
-  document.getElementById("visionBtn")?.addEventListener("mousedown", (e) => {
-    if (e.button === 1) e.preventDefault();
-  });
-  document.getElementById("visionBtn")?.addEventListener("auxclick", (e) => {
-    if (e.button === 1) {
-      e.preventDefault();
-      api.run?.("snip.screen");
+    if (tgt && tgt.closest && (tgt.closest("#trioSpk") || tgt.closest("#volPct"))) {
+      api.run?.("input.key.volume_mute");
+      setTimeout(() => refreshVolume(true), 220);
+      return;
     }
+    api.run?.("input.dictate");
   });
-  document.getElementById("avatar3dBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    api.run?.("avatar.both");
-  });
-  document.getElementById("voiceBtn")?.addEventListener("contextmenu", (e) => {
+  trioPill?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     micMuted = !micMuted;
-    const vb = document.getElementById("voiceBtn");
-    if (vb) {
-      vb.classList.toggle("muted", micMuted);
-      vb.title = micMuted
-        ? "Mic MUTED — Click: Dictate · Right-click: Unmute Mic"
-        : "Mic LIVE — Click: Dictate · Right-click: Mute Mic";
-    }
+    trioPill.classList.toggle("muted", micMuted);
     api.run?.("audio.mic.mute");
   });
-  document.getElementById("volBtn")?.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    api.run?.("app.audio");
+  trioPill?.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  trioPill?.addEventListener("auxclick", (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      api.run?.("input.key.volume_mute");
+      setTimeout(() => refreshVolume(true), 220);
+    }
   });
-  document.getElementById("volBtn")?.addEventListener("wheel", (e) => {
+  trioPill?.addEventListener("wheel", (e) => {
     e.preventDefault();
     api.run?.(e.deltaY < 0 ? "input.key.volume_up" : "input.key.volume_down");
     setTimeout(() => refreshVolume(true), 220);
   }, { passive: false });
-  document.getElementById("netBtn")?.addEventListener("contextmenu", (e) => {
+
+  // Omni Pill 2: System & Fleet (waybar.jsonc custom/sysops parity)
+  const sysopsPill = document.getElementById("sysopsPill");
+  sysopsPill?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    api.run?.("app.network-settings");
+    api.run?.("app.cmdctr");
   });
-  document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
+  sysopsPill?.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  sysopsPill?.addEventListener("auxclick", (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      api.run?.("shell.model-posture");
+    }
+  });
+
+  // Omni Pill 3: Device & Power (waybar.jsonc custom/device parity)
+  const devicePill = document.getElementById("devicePill");
+  devicePill?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    api.run?.("app.awsettings");
+    void cycleNextTheme();
+  });
+  devicePill?.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  devicePill?.addEventListener("auxclick", async (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      try {
+        if (typeof api.openUserHub === "function") await api.openUserHub();
+        else api.run?.("shell.user-hub");
+      } catch {
+        api.run?.("shell.user-hub");
+      }
+    }
   });
 
   // Recording pill (waybar.jsonc custom/recording parity)
@@ -374,16 +380,12 @@
     try {
       const v = await api.getVolume?.(force);
       const vp = document.getElementById("volPct");
-      const vb = document.getElementById("volBtn");
-      if (v && v.ok && typeof v.volume === "number" && vp && vb) {
+      const tp = document.getElementById("trioPill");
+      if (v && v.ok && typeof v.volume === "number" && vp && tp) {
         vp.textContent = v.muted ? "MUTE" : `${v.volume}%`;
-        vb.classList.toggle("muted", Boolean(v.muted));
-        vb.title = `Audio: ${v.muted ? `Muted (${v.volume}%)` : `${v.volume}%`} (Click: Mute · Scroll: Volume · Right-click: Audio Settings)`;
-      }
-      if (v && typeof v.micMuted === "boolean") {
-        micMuted = v.micMuted;
-        const micBtn = document.getElementById("voiceBtn");
-        micBtn?.classList.toggle("muted", micMuted);
+        if (typeof v.micMuted === "boolean") micMuted = v.micMuted;
+        tp.classList.toggle("muted", Boolean(v.muted || micMuted));
+        tp.title = `Senses & Audio Trio · Mic: ${micMuted ? "MUTED" : "LIVE"} · Volume: ${v.muted ? `Muted (${v.volume}%)` : `${v.volume}%`}\nLeft: Dictate/Vision | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%`;
       }
     } catch {}
   }
@@ -437,6 +439,15 @@
     accent_primary: "#E8B84B",
     accent_secondary: "#3B82F6",
   };
+  const AITHERIUM_OBSIDIAN = {
+    id: "aither",
+    preset: "aither",
+    name: "Aither",
+    bg_base: "#090b10",
+    bg_surface: "#0e1118",
+    accent_primary: "#00E5FF",
+    accent_secondary: "#8B5CF6",
+  };
 
   function isGargBotWorkspace(ws) {
     if (!ws || typeof ws !== "object") return false;
@@ -461,14 +472,20 @@
 
     const slug = String(ws.activeSlug || ws.slug || displayName || "").toLowerCase();
     const isGarg = isGargBotWorkspace(ws);
+    const wasGarg = lastWorkspaceSlug === "garg" || lastWorkspaceSlug === "gargbot" || lastWorkspaceSlug.includes("garg");
     document.body.classList.toggle("garg-mode", isGarg);
     const switchedToGarg = isGarg && (Boolean(opts.userSwitched) || (lastWorkspaceSlug && lastWorkspaceSlug !== slug));
+    const switchedFromGarg = !isGarg && (Boolean(opts.userSwitched) || wasGarg);
     if (isGarg) {
       applyPalette(GARGBOT_SLATE_GOLD);
       if (switchedToGarg) {
         try { void api.setTheme?.(GARGBOT_SLATE_GOLD); } catch {}
         api.run?.("gargbot.show");
       }
+    } else if (switchedFromGarg) {
+      applyPalette(AITHERIUM_OBSIDIAN);
+      try { void api.setTheme?.(AITHERIUM_OBSIDIAN); } catch {}
+      api.run?.("gargbot.hide");
     }
     lastWorkspaceSlug = slug;
   }
@@ -501,7 +518,7 @@
 
   document.getElementById("workspacePill")?.addEventListener("click", async () => {
     const ws = await api.openWorkspaceMenu?.();
-    if (ws) renderWorkspace(ws, { userSwitched: true });
+    if (ws) renderWorkspace(ws, { userSwitched: false });
   });
   document.getElementById("workspacePill")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -515,7 +532,12 @@
     const vramG = t.vramTot ? (t.vramUsed / 1024).toFixed(1) + "G" : "";
     const temp = t.gpuTemp ? ` ${t.gpuTemp}°` : "";
     const hw = document.getElementById("hwPill");
-    if (hw) hw.textContent = `✦ ${vramG}${temp} · ${t.ramPct}%`;
+    if (hw) hw.textContent = `${vramG}${temp}`.trim() || `${t.ramPct}%`;
+    const sp = document.getElementById("sysopsPill");
+    if (sp) {
+      sp.classList.toggle("crit", Boolean((t.ramPct >= 90) || (t.gpuTemp >= 88)));
+      sp.classList.toggle("warn", Boolean((t.ramPct >= 75 || t.gpuTemp >= 75) && !(t.ramPct >= 90 || t.gpuTemp >= 88)));
+    }
   }
   api.onTelemetry?.(renderTelemetry);
 
@@ -535,10 +557,11 @@
       if (ws) renderWorkspace(ws);
       if (t) renderTelemetry(t);
       const pp = document.getElementById("pulsePill");
+      const sp = document.getElementById("sysopsPill");
       if (pp && p && Array.isArray(p.hosts) && p.hosts.length) {
         const up = p.hosts.filter((h) => !h.stale).length;
         pp.textContent = `♡ ${up}/${p.hosts.length}`;
-        pp.className = "stat " + (up === p.hosts.length ? "ok" : "warn");
+        if (sp && up < p.hosts.length && !sp.classList.contains("crit")) sp.classList.add("warn");
       }
       const ct = document.getElementById("inboxCt");
       if (ct && Array.isArray(inb)) {

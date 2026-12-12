@@ -1,0 +1,153 @@
+<#
+.SYNOPSIS
+  aither-windows-fleet-checkin.ps1 — Windows parity counterpart to Linux awnix-fleet-checkin.
+  Pulls Aitherium/aitheros-ui on schedule (15m timer + logon), runs sync-awkit-shell.cjs,
+  reloads AitherOS Desk when files change, and writes a receipt to ~/.aither/state/fleet-checkin.json.
+#>
+[CmdletBinding()]
+param(
+  [string]$RepoDir = "D:\aitheros-ui",
+  [string]$Branch = "",
+  [string]$Trigger = "manual",
+  [switch]$NoRestart,
+  [switch]$DryRun
+)
+
+$ErrorActionPreference = "Stop"
+
+$stateDir = Join-Path $HOME ".aither\state"
+$receiptPath = Join-Path $stateDir "fleet-checkin.json"
+$cfgPath = Join-Path $HOME ".config\awnix\fleet-checkin.json"
+
+if (-not (Test-Path $stateDir)) {
+  New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+}
+
+if (-not $Branch) {
+  $Branch = "main"
+  if (Test-Path $cfgPath) {
+    try {
+      $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+      if ($cfg.branch) { $Branch = [string]$cfg.branch }
+    } catch {}
+  }
+}
+
+function Write-Receipt {
+  param([hashtable]$Data)
+  $Data["host"] = $env:COMPUTERNAME
+  $Data["platform"] = "win32"
+  $Data["repo_dir"] = $RepoDir
+  $Data["branch"] = $Branch
+  $Data["trigger"] = $Trigger
+  $Data["updated_at"] = (Get-Date).ToUniversalTime().ToString("o")
+  $json = $Data | ConvertTo-Json -Depth 5
+  $tmp = "$receiptPath.tmp"
+  Set-Content -Path $tmp -Value $json -Encoding UTF8
+  Move-Item -Path $tmp -Destination $receiptPath -Force
+}
+
+if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
+  Write-Receipt @{ ok = $false; status = "missing_repo"; changed = $false }
+  Write-Error "aitheros-ui repo not found at $RepoDir"
+  exit 1
+}
+
+$commitBefore = (& git -C $RepoDir rev-parse --short HEAD 2>$null).Trim()
+$dirty = (& git -C $RepoDir status --porcelain 2>$null)
+$syncScript = Join-Path $RepoDir "packages\awkit-shell\sync-awkit-shell.cjs"
+
+if ($dirty) {
+  # Never clobber uncommitted local changes; still ensure awkit-shell parity is intact.
+  $syncChanged = $false
+  if (Test-Path $syncScript) {
+    & node $syncScript --check *> $null
+    if ($LASTEXITCODE -ne 0 -and -not $DryRun) {
+      & node $syncScript *> $null
+      $syncChanged = ($LASTEXITCODE -eq 0)
+    }
+  }
+  Write-Receipt @{
+    ok = $true
+    status = "skipped_dirty"
+    commit_before = $commitBefore
+    commit_after = $commitBefore
+    changed = $syncChanged
+  }
+  Write-Output "fleet-checkin: skipped git pull (dirty worktree at $commitBefore)"
+  exit 0
+}
+
+& git -C $RepoDir fetch origin $Branch --quiet 2>$null
+if ($LASTEXITCODE -ne 0) {
+  Write-Receipt @{
+    ok = $false
+    status = "fetch_failed"
+    commit_before = $commitBefore
+    commit_after = $commitBefore
+    changed = $false
+  }
+  Write-Output "fleet-checkin: git fetch origin $Branch failed"
+  exit 0
+}
+
+$remoteHead = (& git -C $RepoDir rev-parse --short "origin/$Branch" 2>$null).Trim()
+$changed = $false
+
+if ($remoteHead -and $remoteHead -ne $commitBefore) {
+  if ($DryRun) {
+    Write-Output "fleet-checkin: dry-run would fast-forward $commitBefore -> $remoteHead"
+    exit 0
+  }
+  & git -C $RepoDir pull --ff-only origin $Branch --quiet 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    Write-Receipt @{
+      ok = $false
+      status = "ff_failed"
+      commit_before = $commitBefore
+      commit_after = $commitBefore
+      remote_head = $remoteHead
+      changed = $false
+    }
+    Write-Output "fleet-checkin: git pull --ff-only failed ($commitBefore -> $remoteHead)"
+    exit 1
+  }
+  $changed = $true
+}
+
+$commitAfter = (& git -C $RepoDir rev-parse --short HEAD 2>$null).Trim()
+
+if (Test-Path $syncScript) {
+  & node $syncScript --check *> $null
+  if ($LASTEXITCODE -ne 0 -and -not $DryRun) {
+    & node $syncScript *> $null
+    if ($LASTEXITCODE -eq 0) { $changed = $true }
+  }
+}
+
+$restarted = $false
+if ($changed -and -not $NoRestart -and -not $DryRun) {
+  $deskElectron = Join-Path $RepoDir "apps\desk\node_modules\electron\dist\electron.exe"
+  $deskDir = Join-Path $RepoDir "apps\desk"
+  $running = Get-CimInstance Win32_Process -Filter "Name='electron.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*aitheros-ui*desk*" -and $_.CommandLine -notlike "*--type=*" }
+  if ($running -and (Test-Path $deskElectron)) {
+    foreach ($p in $running) {
+      Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Seconds 2
+    Start-Process -FilePath $deskElectron -ArgumentList $deskDir, "--keepalive" -WorkingDirectory $deskDir
+    $restarted = $true
+  }
+}
+
+Write-Receipt @{
+  ok = $true
+  status = $(if ($changed) { "updated" } else { "up_to_date" })
+  commit_before = $commitBefore
+  commit_after = $commitAfter
+  remote_head = $remoteHead
+  changed = $changed
+  restarted_desk = $restarted
+}
+Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted"

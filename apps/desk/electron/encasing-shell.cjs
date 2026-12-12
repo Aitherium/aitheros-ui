@@ -2743,6 +2743,7 @@ function createEncasingShell({
       }
       await new Promise((r) => setTimeout(r, Math.max(220, steps * 165 + 140)));
       shellTelemetry.invalidateVirtualDesktops();
+      void pushWindowsToStrip(true);
       return getVirtualDesktopsCached(true);
     });
     ipcMain.handle("aither-shell:new-desktop", async () => {
@@ -2758,6 +2759,7 @@ function createEncasingShell({
       if (!sent) await sendWinCtrlD();
       await new Promise((r) => setTimeout(r, 260));
       shellTelemetry.invalidateVirtualDesktops();
+      void pushWindowsToStrip(true);
       return getVirtualDesktopsCached(true);
     });
     const getDetectedWorkspaceHint = async () => {
@@ -2874,9 +2876,27 @@ function createEncasingShell({
         });
       });
     });
+    const applyWorkspaceSideEffects = (ws) => {
+      const slug = String(ws?.activeSlug || ws?.active || "").toLowerCase();
+      const brand = String(ws?.activeBrand || "").toLowerCase();
+      const isGarg = slug === "garg" || slug === "gargbot" || slug.includes("garg") || brand.includes("garg");
+      if (isGarg) {
+        try { setTheme(WEAR_PALETTES.gargbot); } catch { /* ignore */ }
+        openGargbot();
+      } else {
+        hideGargbot();
+        try {
+          const curTheme = loadSavedTheme();
+          if (String(curTheme?.preset || curTheme?.id || "").toLowerCase() === "gargbot") {
+            setTheme(WEAR_PALETTES.aither);
+          }
+        } catch { /* ignore */ }
+      }
+    };
     ipcMain.handle("aither-shell:set-workspace", async (_e, nameOrId) => {
       const hint = await getDetectedWorkspaceHint();
       const ws = saveActiveWorkspace(nameOrId, { detectedHint: hint });
+      applyWorkspaceSideEffects(ws);
       broadcastWorkspace(ws);
       return ws;
     });
@@ -2896,10 +2916,8 @@ function createEncasingShell({
             checked: item.slug === ws.activeSlug,
             click: () => {
               const updated = saveActiveWorkspace(item.name, { detectedHint: hint });
+              applyWorkspaceSideEffects(updated);
               broadcastWorkspace(updated);
-              if (/garg/i.test(String(item.slug || item.name || item.brand || ""))) {
-                openGargbot();
-              }
             },
           })),
           { type: "separator" },
@@ -3614,9 +3632,11 @@ function createEncasingShell({
     const wa = disp.workArea || b;
     // When auto-hide is active, start Left Rail below the full-width Open-Window Strip so it never overlaps window pills
     const top = b.y + TOPBAR_HEIGHT + (autoHideLeft ? WINSTRIP_HEIGHT : 0);
-    // Stop cleanly above BOTH the Windows taskbar (workArea) AND the MMO Hotbar — never cover wing hotkey badges!
-    let bottom = Math.min(b.y + b.height, wa.y + wa.height) - HOTBAR_HEIGHT - 4;
-    if (hotbarWin && !hotbarWin.isDestroyed()) {
+    // Stop cleanly above BOTH the Windows taskbar (workArea) AND the MMO Hotbar without double-subtracting HOTBAR_HEIGHT.
+    const hasHotbar = Boolean(hotbarWin && !hotbarWin.isDestroyed());
+    let bottom = Math.min(b.y + b.height, wa.y + wa.height);
+    if (hasHotbar) {
+      bottom = Math.min(bottom, (b.y + b.height) - HOTBAR_HEIGHT - 4);
       try {
         const hb = hotbarWin.getBounds();
         if (hb && Number.isFinite(hb.y) && hb.y > top + 200) {
@@ -4266,6 +4286,16 @@ function createEncasingShell({
     if (appBar.isSupported()) {
       try { await appBar.setTaskbarAutoHide(false); } catch { /* ignore */ }
       try { await appBar.refitWindows?.(); } catch { /* ignore */ }
+      // Windows Explorer updates SPI_GETWORKAREA asynchronously after ABM_REMOVE + taskbar unhide;
+      // schedule follow-up refits so maximized windows expand cleanly full-bleed.
+      for (const delayMs of [120, 380]) {
+        const zenRefitTimer = setTimeout(() => {
+          if (layoutMode === "zen" && appBar.isSupported()) {
+            void appBar.refitWindows?.().catch(() => {});
+          }
+        }, delayMs);
+        if (zenRefitTimer.unref) zenRefitTimer.unref();
+      }
     } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
       await syncHyprShellMargins();
     }
@@ -4295,24 +4325,34 @@ function createEncasingShell({
     const wantWinStrip = savedPre ? savedPre.hadWinStrip !== false : true;
     const wantRight = Boolean(savedPre && savedPre.hadRight);
 
-    if (appBar.isSupported()) {
-      try { await appBar.setTaskbarAutoHide(wantHotbar); } catch { /* ignore */ }
-    } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
-      try { await hyprAdapter.syncHyprWindowRules?.(); } catch { /* ignore */ }
+    try {
+      if (appBar.isSupported()) {
+        try { await appBar.setTaskbarAutoHide(wantHotbar); } catch { /* ignore */ }
+      } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
+        try { await hyprAdapter.syncHyprWindowRules?.(); } catch { /* ignore */ }
+      }
+
+      await openTopBar();
+      if (wantHotbar) await openHotbar({ dockBottom: true });
+      if (wantLeft) await openLeft({ reserveBottom: 0 });
+      if (wantWinStrip) await openWinStrip();
+      if (wantRight) await openRight(savedPre?.rightTab || "connect");
+      if (wantLeft && autoHideLeft) await setAutoHideLeft(true);
+      if (wantRight && autoHideRight) await setAutoHideRight(true);
+    } finally {
+      preZenShellState = null;
+      pinPaused = false;
     }
-
-    await openTopBar();
-    if (wantHotbar) await openHotbar({ dockBottom: true });
-    if (wantLeft) await openLeft({ reserveBottom: 0 });
-    if (wantWinStrip) await openWinStrip();
-    if (wantRight) await openRight(savedPre?.rightTab || "connect");
-    if (wantLeft && autoHideLeft) await setAutoHideLeft(true);
-    if (wantRight && autoHideRight) await setAutoHideRight(true);
-
-    preZenShellState = null;
-    pinPaused = false;
     if (appBar.isSupported()) {
       try { await appBar.refitWindows?.(); } catch { /* ignore */ }
+      for (const delayMs of [150, 420]) {
+        const cmdRefitTimer = setTimeout(() => {
+          if (layoutMode === "command" && active && appBar.isSupported()) {
+            void appBar.refitWindows?.().catch(() => {});
+          }
+        }, delayMs);
+        if (cmdRefitTimer.unref) cmdRefitTimer.unref();
+      }
       schedulePinSettle();
     } else if (hyprAdapter && isUnifiedLinuxShellEnabled()) {
       await syncHyprShellMargins();
@@ -5559,6 +5599,16 @@ function createEncasingShell({
     startThemeWatcher();
   }
 
+  async function pushWindowsToStrip(force = false) {
+    if (!winStripWin || winStripWin.isDestroyed()) return;
+    try {
+      const wins = await listWindowsCached({ force });
+      if (winStripWin && !winStripWin.isDestroyed()) {
+        winStripWin.webContents.send("aither-shell:windows-changed", wins);
+      }
+    } catch { /* ignore */ }
+  }
+
   function notifyVirtualDesktopsChanged() {
     shellTelemetry.invalidateVirtualDesktops();
     const reader = hyprAdapter && typeof hyprAdapter.readVirtualDesktops === "function"
@@ -5570,6 +5620,7 @@ function createEncasingShell({
           try { topWin.webContents.send("aither-shell:virtual-desktops-changed", vd); } catch { /* ignore */ }
         }
       }).catch(() => {});
+      void pushWindowsToStrip(true);
     }, 180);
     if (vdTimer.unref) vdTimer.unref();
   }
