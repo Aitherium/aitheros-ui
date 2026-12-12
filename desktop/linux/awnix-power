@@ -73,6 +73,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "power_button_long": "auto",
     "lid_battery": "suspend",
     "lid_ac": "lock",
+    "stay_awake": False,
+    "stay_awake_reason": "Keep GargBot & workstation awake",
     "ac_timers": {
         "dim_s": 300,
         "lock_s": 600,
@@ -111,7 +113,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 
 def _ensure_wayland_hypr_env() -> None:
-    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
     if not os.environ.get("WAYLAND_DISPLAY"):
         for cand in sorted(rt_dir.glob("wayland-*")):
             if cand.name.endswith(".lock"):
@@ -176,6 +179,10 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                                     cfg[key][tk] = max(0, int(raw[key][tk]))
                                 except (TypeError, ValueError):
                                     pass
+                if "stay_awake" in raw:
+                    cfg["stay_awake"] = bool(raw["stay_awake"])
+                if isinstance(raw.get("stay_awake_reason"), str) and raw["stay_awake_reason"].strip():
+                    cfg["stay_awake_reason"] = raw["stay_awake_reason"].strip()
                 if "wol_wired" in raw:
                     cfg["wol_wired"] = bool(raw["wol_wired"])
                 if "wol_wifi" in raw:
@@ -487,10 +494,11 @@ def run_screen_wake(
 
 def build_swayidle_argv(cfg: Dict[str, Any], on_ac: bool) -> List[str]:
     timers = cfg.get("ac_timers" if on_ac else "battery_timers") or {}
+    stay_awake = bool(cfg.get("stay_awake", False))
     dim_s = int(timers.get("dim_s", 0) or 0)
     lock_s = int(timers.get("lock_s", 0) or 0)
     dpms_s = int(timers.get("dpms_s", 0) or 0)
-    sleep_s = int(timers.get("sleep_s", 0) or 0)
+    sleep_s = 0 if stay_awake else int(timers.get("sleep_s", 0) or 0)
 
     power_bin = shlex.quote(str(Path.home() / ".local/bin/awnix-power"))
     dim_cmd = f"{power_bin} screen-dim"
@@ -621,14 +629,80 @@ def _detect_ram_gb() -> int:
     return 16
 
 
+def _run_privileged_script(script: str, timeout: int = 120) -> Tuple[bool, str, str]:
+    """Run a root shell script via sudo -n first, falling back to pkexec (native GUI auth dialog)."""
+    if os.geteuid() == 0 if hasattr(os, "geteuid") else False:
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=timeout, check=False)
+        return (r.returncode == 0, (r.stdout or "").strip(), (r.stderr or "").strip())
+
+    attempts: List[List[str]] = []
+    if shutil.which("sudo"):
+        attempts.append(["sudo", "-n", "sh", "-c", script])
+    if shutil.which("pkexec"):
+        attempts.append(["pkexec", "sh", "-c", script])
+    if not attempts:
+        return (False, "", "Neither sudo nor pkexec is available for privileged power operations.")
+
+    last_out, last_err = "", ""
+    for cmd in attempts:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            last_out = (r.stdout or "").strip()
+            last_err = (r.stderr or "").strip()
+            if r.returncode == 0:
+                return (True, last_out, last_err)
+            # If sudo -n failed because a password/TTY is required, fall through to pkexec
+            if cmd[0] == "sudo" and (
+                "password" in last_err.lower()
+                or "terminal" in last_err.lower()
+                or "a password is required" in last_err.lower()
+            ):
+                continue
+            return (False, last_out, last_err)
+        except Exception as exc:
+            last_err = str(exc)
+    return (False, last_out, last_err)
+
+
+def set_stay_awake(mode: str = "toggle", path: Path = CONFIG_FILE) -> Dict[str, Any]:
+    """Enable, disable, toggle, or inspect Stay-Awake (keeps GargBot & workstation awake)."""
+    cfg = load_config(path)
+    cur = bool(cfg.get("stay_awake", False))
+    m = mode.strip().lower()
+    if m in ("on", "true", "1", "enable"):
+        nxt = True
+    elif m in ("off", "false", "0", "disable"):
+        nxt = False
+    elif m == "status":
+        return {"ok": True, "stay_awake": cur, "reason": cfg.get("stay_awake_reason", "Keep GargBot & workstation awake")}
+    else:
+        nxt = not cur
+    cfg["stay_awake"] = nxt
+    save_config(cfg, path)
+    if shutil.which("systemctl"):
+        try:
+            subprocess.run(["systemctl", "--user", "restart", "awnix-idle.service"], capture_output=True, timeout=4, check=False)
+        except Exception:
+            pass
+    _notify_power(
+        "⚡ Stay Awake: ON" if nxt else "🌙 Stay Awake: OFF",
+        "GargBot & workstation will stay awake (sleep inhibited)." if nxt else "Normal sleep & idle timers restored.",
+    )
+    return {"ok": True, "stay_awake": nxt, "reason": cfg.get("stay_awake_reason", "Keep GargBot & workstation awake")}
+
+
 def arm_hibernate(size_gb: int = 0, dry_run: bool = False) -> Dict[str, Any]:
-    """Create btrfs /var/swap/swapfile + rpm-ostree resume kargs (supports --dry-run)."""
+    """Create persistent disk swapfile (btrfs or ext4/xfs) + fstab + resume kargs via sudo -n / pkexec."""
     target_gb = int(size_gb) if int(size_gb or 0) > 0 else _detect_ram_gb()
     swapfile = "/var/swap/swapfile"
-    steps = [
-        ["sudo", "mkdir", "-p", "/var/swap"],
-        ["sudo", "btrfs", "filesystem", "mkswapfile", "--size", f"{target_gb}g", "--uuid", "clear", swapfile],
-        ["sudo", "swapon", swapfile],
+    plan_cmds = [
+        "mkdir -p /var/swap",
+        f"btrfs filesystem mkswapfile --size {target_gb}g --uuid clear {swapfile}  # (or fallocate + mkswap on ext4/xfs)",
+        f"swapon {swapfile}",
+        f"grep -q '{swapfile}' /etc/fstab || echo '{swapfile} none swap defaults 0 0' >> /etc/fstab",
+        f"OFFSET=$(btrfs inspect-internal map-swapfile -r {swapfile} || filefrag -v {swapfile} | awk '$1==\"0:\" {{print substr($4,1,length($4)-2)}}')",
+        f"UUID=$(findmnt -no UUID -T {swapfile})",
+        "rpm-ostree kargs --append-if-missing=resume=UUID=$UUID --append-if-missing=resume_offset=$OFFSET  # (or grubby)",
     ]
     if dry_run:
         return {
@@ -636,48 +710,51 @@ def arm_hibernate(size_gb: int = 0, dry_run: bool = False) -> Dict[str, Any]:
             "dry_run": True,
             "size_gb": target_gb,
             "swapfile": swapfile,
-            "commands": [
-                " ".join(s) for s in steps
-            ] + [
-                f"btrfs inspect-internal map-swapfile -r {swapfile}",
-                f"findmnt -no UUID -T {swapfile}",
-                "sudo rpm-ostree kargs --append-if-missing=resume=UUID=<UUID> --append-if-missing=resume_offset=<OFFSET>",
-            ],
-            "note": "Dry-run only. Re-run without --dry-run and reboot to activate disk hibernate.",
+            "commands": plan_cmds,
+            "note": "Dry-run only. Click '1-Click Arm Disk Hibernate' to create swapfile + fstab + kernel resume args.",
         }
 
-    for cmd in steps:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0 and "File exists" not in (res.stderr or ""):
-            return {"ok": False, "step": " ".join(cmd), "error": (res.stderr or res.stdout).strip()}
-
-    offset_res = subprocess.run(
-        ["sudo", "btrfs", "inspect-internal", "map-swapfile", "-r", swapfile],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    uuid_res = subprocess.run(
-        ["findmnt", "-no", "UUID", "-T", swapfile],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    offset = (offset_res.stdout or "").strip()
-    uuid = (uuid_res.stdout or "").strip()
-    if not offset or not uuid:
-        return {"ok": False, "error": f"Could not resolve swapfile UUID/offset (uuid={uuid!r}, offset={offset!r})"}
-
-    kargs_cmd = [
-        "sudo",
-        "rpm-ostree",
-        "kargs",
-        f"--append-if-missing=resume=UUID={uuid}",
-        f"--append-if-missing=resume_offset={offset}",
-    ]
-    k_res = subprocess.run(kargs_cmd, capture_output=True, text=True, check=False)
-    if k_res.returncode != 0:
-        return {"ok": False, "step": " ".join(kargs_cmd), "error": (k_res.stderr or k_res.stdout).strip()}
+    script = f"""set -eu
+SWAPFILE="{swapfile}"
+mkdir -p /var/swap
+FSTYPE=$(findmnt -no FSTYPE -T /var/swap 2>/dev/null || echo "")
+if [ ! -f "$SWAPFILE" ]; then
+  if [ "$FSTYPE" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
+    btrfs filesystem mkswapfile --size {target_gb}g --uuid clear "$SWAPFILE"
+  else
+    fallocate -l {target_gb}G "$SWAPFILE" || dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(( {target_gb} * 1024 )) status=none
+    chmod 600 "$SWAPFILE"
+    mkswap "$SWAPFILE"
+  fi
+fi
+swapon "$SWAPFILE" 2>/dev/null || true
+grep -Fq "$SWAPFILE" /etc/fstab || echo "$SWAPFILE none swap defaults 0 0" >> /etc/fstab
+if [ "$FSTYPE" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
+  OFFSET=$(btrfs inspect-internal map-swapfile -r "$SWAPFILE")
+else
+  OFFSET=$(filefrag -v "$SWAPFILE" | awk '$1=="0:" {{gsub(/\\./, "", $4); print $4; exit}}')
+fi
+UUID=$(findmnt -no UUID -T "$SWAPFILE")
+if [ -z "$UUID" ] || [ -z "$OFFSET" ]; then
+  echo "ERR: Could not resolve UUID=$UUID or OFFSET=$OFFSET" >&2
+  exit 1
+fi
+if command -v rpm-ostree >/dev/null 2>&1; then
+  rpm-ostree kargs --append-if-missing="resume=UUID=$UUID" --append-if-missing="resume_offset=$OFFSET"
+elif command -v grubby >/dev/null 2>&1; then
+  grubby --update-kernel=ALL --args="resume=UUID=$UUID resume_offset=$OFFSET"
+fi
+echo "UUID=$UUID OFFSET=$OFFSET FSTYPE=$FSTYPE"
+"""
+    ok, out, err = _run_privileged_script(script, timeout=180)
+    if not ok:
+        return {"ok": False, "error": err or out or "Privileged hibernate setup failed"}
+    uuid, offset = "", ""
+    for tok in out.splitlines()[-1].split():
+        if tok.startswith("UUID="):
+            uuid = tok.split("=", 1)[1]
+        elif tok.startswith("OFFSET="):
+            offset = tok.split("=", 1)[1]
     return {
         "ok": True,
         "dry_run": False,
@@ -685,7 +762,7 @@ def arm_hibernate(size_gb: int = 0, dry_run: bool = False) -> Dict[str, Any]:
         "swapfile": swapfile,
         "uuid": uuid,
         "resume_offset": offset,
-        "note": "Hibernate swapfile + kargs armed. Reboot once to activate disk hibernate.",
+        "note": f"Hibernate swapfile ({target_gb}GB) + /etc/fstab + kernel resume args armed. Reboot once to activate disk hibernate.",
     }
 
 
@@ -770,59 +847,43 @@ def _sudo_write_file(target: Path, content: str) -> Tuple[bool, str]:
 
 def apply_system_power_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Write logind/sleep/WoL drop-ins, SAFE SIGHUP logind, apply live WoL, and restart awnix-idle."""
+    import base64
+
     results: Dict[str, Any] = {"ok": True, "steps": [], "errors": []}
 
     hib_ready = check_hibernate_readiness()["ready"]
-    for path, content in (
+    files_to_write = (
         (LOGIND_DROPIN, render_logind_conf(cfg, hibernate_ready=hib_ready)),
         (SLEEP_DROPIN, render_sleep_conf(cfg)),
         (WOL_LINK, render_wol_link(cfg)),
         (UPOWER_CONF, render_upower_conf(cfg, hibernate_ready=hib_ready)),
-    ):
-        ok, info = _sudo_write_file(path, content)
-        if ok:
-            results["steps"].append(f"wrote {info}")
-        else:
-            results["ok"] = False
-            results["errors"].append(info)
-
+    )
+    script_lines = ["set -eu"]
+    for target, content in files_to_write:
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        script_lines.append(f"mkdir -p {shlex.quote(str(target.parent))}")
+        script_lines.append(f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(str(target))}")
     # SAFE reload of systemd-logind (NEVER restart systemd-logind — kills Wayland session!)
-    try:
-        subprocess.run(
-            ["sudo", "-n", "systemctl", "kill", "-s", "HUP", "systemd-logind"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        )
-        results["steps"].append("SIGHUP systemd-logind")
-    except Exception as exc:
-        results["errors"].append(f"SIGHUP logind: {exc}")
+    script_lines.append("systemctl kill -s HUP systemd-logind || true")
 
-    # Live wired WoL + nmcli persistence
     wol_wired = bool(cfg.get("wol_wired", True))
     wol_wifi = bool(cfg.get("wol_wifi", False))
     for nic in inspect_wol_interfaces():
         if nic["type"] == "wired" and shutil.which("ethtool"):
             mode = "g" if wol_wired else "d"
-            r = subprocess.run(
-                ["sudo", "-n", "ethtool", "-s", nic["name"], "wol", mode],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            if r.returncode == 0:
-                results["steps"].append(f"ethtool {nic['name']} wol={mode}")
+            script_lines.append(f"ethtool -s {shlex.quote(nic['name'])} wol {mode} || true")
         if nic["type"] == "wifi" and shutil.which("iw"):
-            iw_cmd = (
-                ["sudo", "-n", "iw", "phy0", "wowlan", "enable", "magic-packet"]
-                if wol_wifi
-                else ["sudo", "-n", "iw", "phy0", "wowlan", "disable"]
-            )
-            r = subprocess.run(iw_cmd, capture_output=True, text=True, timeout=3, check=False)
-            if r.returncode == 0:
-                results["steps"].append(f"iw phy0 wowlan={'magic-packet' if wol_wifi else 'disable'}")
+            iw_sub = "enable magic-packet" if wol_wifi else "disable"
+            script_lines.append(f"iw phy0 wowlan {iw_sub} || true")
+
+    ok, _out, err = _run_privileged_script("\n".join(script_lines), timeout=30)
+    if ok:
+        for target, _ in files_to_write:
+            results["steps"].append(f"wrote {target}")
+        results["steps"].append("SIGHUP systemd-logind")
+    else:
+        results["ok"] = False
+        results["errors"].append(err or "Privileged power config apply failed")
 
     if shutil.which("nmcli"):
         try:
@@ -1189,12 +1250,12 @@ def _run_critical_battery_banner() -> int:
         b_snooze.add_css_class("pwr-btn")
 
         def _do_sleep(*_):
+            _launch_power_detached(["sleep"])
             win.close()
-            threading.Thread(target=run_power_action, args=("sleep",), daemon=True).start()
 
         def _do_hib(*_):
+            _launch_power_detached(["hibernate"])
             win.close()
-            threading.Thread(target=run_power_action, args=("hibernate",), daemon=True).start()
 
         def _do_snooze(*_):
             try:
@@ -1250,26 +1311,45 @@ def run_power_action(action: str) -> int:
     if act == "lock":
         return run_lock()
     if act in ("sleep", "suspend"):
-        trigger_snapshot_save("sleep", flush=True, background=False)
+        trigger_snapshot_save("sleep", flush=True, background=True)
         run_lock()
-        time.sleep(0.15)
-        return subprocess.run(["systemctl", "suspend"], check=False).returncode
+        time.sleep(0.25)
+        r = subprocess.run(["systemctl", "suspend", "-i"], check=False)
+        if r.returncode != 0:
+            r = subprocess.run(["loginctl", "suspend"], check=False)
+        return r.returncode
     if act == "hibernate":
+        if not check_hibernate_readiness()["ready"]:
+            _notify_power(
+                "❄ Hibernate Not Armed",
+                "No disk swapfile configured yet — opening Hibernate Settings to arm 1-click swap.",
+                urgency="critical",
+            )
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "settings", "--tab", "hibernate"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return 1
         trigger_snapshot_save("hibernate", flush=True, background=False)
         run_lock()
-        time.sleep(0.15)
-        return subprocess.run(["systemctl", "hibernate"], check=False).returncode
+        time.sleep(0.25)
+        return subprocess.run(["systemctl", "hibernate", "-i"], check=False).returncode
     if act == "suspend-then-hibernate":
-        trigger_snapshot_save("suspend-then-hibernate", flush=True, background=False)
+        trigger_snapshot_save("suspend-then-hibernate", flush=True, background=True)
         run_lock()
-        time.sleep(0.15)
-        return subprocess.run(["systemctl", "suspend-then-hibernate"], check=False).returncode
+        time.sleep(0.25)
+        r = subprocess.run(["systemctl", "suspend-then-hibernate", "-i"], check=False)
+        if r.returncode != 0:
+            r = subprocess.run(["systemctl", "suspend", "-i"], check=False)
+        return r.returncode
     if act == "reboot":
         trigger_snapshot_save("reboot", flush=True, background=False)
-        return subprocess.run(["systemctl", "reboot"], check=False).returncode
+        return subprocess.run(["systemctl", "reboot", "-i"], check=False).returncode
     if act == "poweroff":
         trigger_snapshot_save("poweroff", flush=True, background=False)
-        return subprocess.run(["systemctl", "poweroff"], check=False).returncode
+        return subprocess.run(["systemctl", "poweroff", "-i"], check=False).returncode
     return 1
 
 
@@ -1278,9 +1358,10 @@ def _run_idle_daemon() -> int:
     _ensure_wayland_hypr_env()
     stop_flag = [False]
     proc_ref: List[Optional[subprocess.Popen]] = [None]
+    inhibit_ref: List[Optional[subprocess.Popen]] = [None]
 
-    def _stop_child() -> None:
-        p = proc_ref[0]
+    def _stop_proc(ref: List[Optional[subprocess.Popen]]) -> None:
+        p = ref[0]
         if p is not None and p.poll() is None:
             try:
                 p.terminate()
@@ -1290,11 +1371,41 @@ def _run_idle_daemon() -> int:
                     p.kill()
                 except Exception:
                     pass
-        proc_ref[0] = None
+        ref[0] = None
+
+    def _stop_child() -> None:
+        _stop_proc(proc_ref)
+
+    def _sync_stay_awake_inhibitor(cfg_now: Dict[str, Any]) -> None:
+        want = bool(cfg_now.get("stay_awake", False))
+        alive = inhibit_ref[0] is not None and inhibit_ref[0].poll() is None
+        if want and not alive and shutil.which("systemd-inhibit"):
+            reason = str(cfg_now.get("stay_awake_reason") or "Keep GargBot & workstation awake")
+            try:
+                inhibit_ref[0] = subprocess.Popen(
+                    [
+                        "systemd-inhibit",
+                        "--what=idle:sleep:handle-lid-switch",
+                        "--who=AitherOS Stay-Awake",
+                        f"--why={reason}",
+                        "--mode=block",
+                        "sleep",
+                        "infinity",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                print(f"[awnix-idle] stay-awake inhibitor active ({reason})", flush=True)
+            except Exception:
+                pass
+        elif not want and alive:
+            _stop_proc(inhibit_ref)
+            print("[awnix-idle] stay-awake inhibitor released", flush=True)
 
     def _on_sig(_signum: int, _frame: Any) -> None:
         stop_flag[0] = True
         _stop_child()
+        _stop_proc(inhibit_ref)
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
@@ -1331,6 +1442,7 @@ def _run_idle_daemon() -> int:
         on_ac = is_on_ac_power()
         mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.is_file() else 0.0
         cfg = load_config()
+        _sync_stay_awake_inhibitor(cfg)
         if on_ac != last_ac:
             _apply_power_profile(on_ac, cfg)
             last_ac = on_ac
@@ -1358,29 +1470,68 @@ window, .background {
     background-color: transparent;
 }
 .power-card {
-    background-color: #07080B;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-    padding: 18px 20px;
+    background-color: #06080D;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-top: 2px solid #22D3EE;
+    border-radius: 16px;
+    padding: 20px 22px;
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.78);
 }
 .settings-root {
-    background-color: #07080B;
+    background-color: #06080D;
     color: #E2E8F0;
 }
 .section-card {
-    background-color: #0C0E13;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 10px;
-    padding: 14px;
+    background-color: #0B0F17;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 12px;
+    padding: 16px;
+}
+.kicker-lbl {
+    color: #22D3EE;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.6px;
 }
 .title-lbl {
     color: #F8FAFC;
-    font-size: 16px;
+    font-size: 18px;
     font-weight: 700;
 }
 .sub-lbl {
     color: #94A3B8;
     font-size: 11px;
+}
+.tele-pill {
+    background-color: #0D1320;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 999px;
+    padding: 3px 10px;
+    color: #CBD5E1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+.tele-pill-ok {
+    background-color: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    border-radius: 999px;
+    padding: 3px 10px;
+    color: #34D399;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+}
+.tele-pill-warn {
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 999px;
+    padding: 3px 10px;
+    color: #FBBF24;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
 }
 .badge-ready {
     color: #34D399;
@@ -1392,40 +1543,84 @@ window, .background {
     font-size: 11px;
     font-weight: 600;
 }
+button.pwr-tile {
+    background-color: #0C111C;
+    color: #F1F5F9;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 12px;
+    padding: 13px 14px;
+    font-weight: 600;
+}
+button.pwr-tile:hover {
+    background-color: #131B2D;
+    border-color: rgba(34, 211, 238, 0.55);
+}
+button.pwr-tile-hero {
+    background-color: rgba(34, 211, 238, 0.12);
+    color: #E0F9FF;
+    border: 1px solid rgba(34, 211, 238, 0.55);
+    border-radius: 12px;
+    padding: 13px 14px;
+    font-weight: 700;
+}
+button.pwr-tile-hero:hover {
+    background-color: rgba(34, 211, 238, 0.22);
+    border-color: #22D3EE;
+}
+button.pwr-tile-awake {
+    background-color: rgba(16, 185, 129, 0.16);
+    color: #D1FAE5;
+    border: 1px solid rgba(16, 185, 129, 0.60);
+    border-radius: 12px;
+    padding: 13px 14px;
+    font-weight: 700;
+}
+button.pwr-tile-awake:hover {
+    background-color: rgba(16, 185, 129, 0.25);
+}
+.tile-title {
+    color: #F8FAFC;
+    font-size: 13px;
+    font-weight: 700;
+}
+.tile-sub {
+    color: #94A3B8;
+    font-size: 10.5px;
+}
 button.pwr-btn {
-    background-color: #0C0E13;
+    background-color: #0C111C;
     color: #E2E8F0;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(148, 163, 184, 0.16);
     border-radius: 9px;
-    padding: 10px 14px;
+    padding: 9px 12px;
     font-weight: 600;
 }
 button.pwr-btn:hover {
-    background-color: #141925;
-    border-color: rgba(0, 229, 255, 0.55);
+    background-color: #151E30;
+    border-color: rgba(34, 211, 238, 0.55);
 }
 button.pwr-danger {
-    background-color: rgba(239, 68, 68, 0.12);
+    background-color: rgba(239, 68, 68, 0.10);
     color: #FCA5A5;
     border: 1px solid rgba(239, 68, 68, 0.35);
     border-radius: 9px;
-    padding: 10px 14px;
+    padding: 9px 12px;
     font-weight: 600;
 }
 button.pwr-danger:hover {
-    background-color: rgba(239, 68, 68, 0.24);
-    border-color: rgba(239, 68, 68, 0.70);
+    background-color: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.75);
 }
 button.pwr-accent {
-    background-color: rgba(0, 229, 255, 0.14);
+    background-color: rgba(34, 211, 238, 0.14);
     color: #67E8F9;
-    border: 1px solid rgba(0, 229, 255, 0.45);
-    border-radius: 8px;
-    padding: 7px 12px;
+    border: 1px solid rgba(34, 211, 238, 0.45);
+    border-radius: 9px;
+    padding: 8px 13px;
     font-weight: 600;
 }
 button.pwr-accent:hover {
-    background-color: rgba(0, 229, 255, 0.24);
+    background-color: rgba(34, 211, 238, 0.24);
 }
 """
 
@@ -1449,10 +1644,22 @@ def _import_gtk4():
     return Gtk, Gdk, Gio, GLib, layer_shell
 
 
+def _launch_power_detached(args: List[str]) -> None:
+    """Spawn a detached awnix-power action so it survives GTK window close."""
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def _run_power_menu() -> int:
     Gtk, Gdk, Gio, GLib, layer_shell = _import_gtk4()
+    cfg = load_config()
     hib = check_hibernate_readiness()
     batt = read_battery_summary()
+    awake_on = [bool(cfg.get("stay_awake", False))]
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.powermenu.p{os.getpid()}",
@@ -1467,9 +1674,9 @@ def _run_power_menu() -> int:
         )
 
         win = Gtk.ApplicationWindow(application=a)
-        win.set_title("Aither Power Menu")
+        win.set_title("Aitherium Power Command")
         win.set_decorated(False)
-        win.set_default_size(400, 440)
+        win.set_default_size(460, 420)
 
         if layer_shell is not None and layer_shell.is_supported():
             layer_shell.init_for_window(win)
@@ -1477,29 +1684,36 @@ def _run_power_menu() -> int:
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         card.add_css_class("power-card")
-        card.set_size_request(380, -1)
+        card.set_size_request(456, -1)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        t_lbl = Gtk.Label(label="⚡ Power & Sleep")
+        # Header + Aitherium Engineering Telemetry Strip
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        kicker = Gtk.Label(label="AITHERIUM // POWER & ENERGY")
+        kicker.add_css_class("kicker-lbl")
+        kicker.set_xalign(0.0)
+        t_lbl = Gtk.Label(label="Workstation Power Control")
         t_lbl.add_css_class("title-lbl")
         t_lbl.set_xalign(0.0)
-        mode_str = "AC Power" if batt["on_ac"] else "Battery"
-        pct_str = f" · {batt['percent']}% ({batt['status']})" if batt["percent"] is not None else ""
-        s_lbl = Gtk.Label(label=f"{mode_str}{pct_str}  ·  Esc to close")
-        s_lbl.add_css_class("sub-lbl")
-        s_lbl.set_xalign(0.0)
+        hdr.append(kicker)
         hdr.append(t_lbl)
-        hdr.append(s_lbl)
+
+        tele = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mode_str = "AC MAINS" if batt["on_ac"] else "BATTERY"
+        pct_str = f" {batt['percent']}%" if batt["percent"] is not None else ""
+        p_pwr = Gtk.Label(label=f"{mode_str}{pct_str}")
+        p_pwr.add_css_class("tele-pill")
+        p_hib = Gtk.Label(label="HIBERNATE: ARMED" if hib["ready"] else "HIBERNATE: NO SWAP")
+        p_hib.add_css_class("tele-pill-ok" if hib["ready"] else "tele-pill-warn")
+        p_awk = Gtk.Label(label="STAY AWAKE: ON" if awake_on[0] else "STAY AWAKE: OFF")
+        p_awk.add_css_class("tele-pill-ok" if awake_on[0] else "tele-pill")
+        tele.append(p_pwr)
+        tele.append(p_hib)
+        tele.append(p_awk)
+        hdr.append(tele)
         card.append(hdr)
 
-        last_snap = _read_last_snapshot_summary()
-        snap_sub = (
-            f"Last: {last_snap['windows']}w ({last_snap['reason']})"
-            if last_snap
-            else "Instant workspace checkpoint"
-        )
         sleep_act = "suspend-then-hibernate" if hib["ready"] else "sleep"
         poweroff_armed = [False]
 
@@ -1507,25 +1721,33 @@ def _run_power_menu() -> int:
             if act == "poweroff" and not poweroff_armed[0]:
                 poweroff_armed[0] = True
                 if lbl_ref is not None:
-                    lbl_ref.set_text("⏻   Confirm Power Off (click again)")
+                    lbl_ref.set_text("⏻  Confirm Power Off")
                 return
-            win.close()
+            if act == "stay-awake-toggle":
+                res = set_stay_awake("toggle")
+                awake_on[0] = bool(res.get("stay_awake", False))
+                p_awk.set_text("STAY AWAKE: ON" if awake_on[0] else "STAY AWAKE: OFF")
+                p_awk.remove_css_class("tele-pill-ok" if not awake_on[0] else "tele-pill")
+                p_awk.add_css_class("tele-pill-ok" if awake_on[0] else "tele-pill")
+                if btn_ref is not None:
+                    btn_ref.remove_css_class("pwr-tile-awake" if not awake_on[0] else "pwr-tile")
+                    btn_ref.add_css_class("pwr-tile-awake" if awake_on[0] else "pwr-tile")
+                if lbl_ref is not None:
+                    lbl_ref.set_text("GargBot stays awake (ON)" if awake_on[0] else "Keep GargBot awake (OFF)")
+                return
             if act == "settings":
-                subprocess.Popen(
-                    [str(Path(__file__).resolve()), "settings"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                _launch_power_detached(["settings"])
+            elif act == "settings-hibernate":
+                _launch_power_detached(["settings", "--tab", "hibernate"])
             elif act == "snapshot-save":
-                def _do_snap() -> None:
-                    res = trigger_snapshot_save("menu", flush=True, background=False)
-                    if res.get("ok"):
-                        _notify_power(
-                            "✦ Live Snapshot Saved",
-                            f"Captured {res.get('windows', 0)} windows, {res.get('cdp_tabs', 0)} tabs",
-                        )
-                threading.Thread(target=_do_snap, daemon=True).start()
+                snap_bin = _find_snapshot_bin()
+                if snap_bin:
+                    subprocess.Popen(
+                        [snap_bin, "save", "--reason", "menu", "--flush"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
             elif act == "snapshot-restore":
                 snap_bin = _find_snapshot_bin()
                 if snap_bin:
@@ -1536,40 +1758,90 @@ def _run_power_menu() -> int:
                         start_new_session=True,
                     )
             else:
-                threading.Thread(target=run_power_action, args=(act,), daemon=True).start()
+                _launch_power_detached([act])
+            win.close()
 
-        actions = [
-            ("🌙  Sleep & Snapshot", "Primary · saves live snapshot + locks", sleep_act, "accent"),
-            ("❄️  Deep Sleep (Hibernate)", hib["badge"], "hibernate", "normal"),
-            ("💾  Save Live Snapshot Now", snap_sub, "snapshot-save", "normal"),
-            ("↺   Restore Last Snapshot", "Reopen saved windows & terminal CWDs", "snapshot-restore", "normal"),
-            ("🔒  Lock Screen", "swaylock (Super+L)", "lock", "normal"),
-            ("⚙   Power & Snapshot Settings", "Timers, Battery Guard, Snapshots & WoL", "settings", "normal"),
-            ("↻   Restart", "Saves snapshot then reboots", "reboot", "normal"),
-            ("⏻   Power Off", "Requires second click to confirm", "poweroff", "danger"),
-        ]
-
-        first_btn = None
-        for label, sub, act, style in actions:
+        def _make_tile(title: str, sub: str, css_cls: str, act: str):
             btn = Gtk.Button()
-            btn.add_css_class("pwr-accent" if style == "accent" else ("pwr-danger" if style == "danger" else "pwr-btn"))
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            l1 = Gtk.Label(label=label)
+            btn.add_css_class(css_cls)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            l1 = Gtk.Label(label=title)
+            l1.add_css_class("tile-title")
             l1.set_xalign(0.0)
-            l1.set_hexpand(True)
             l2 = Gtk.Label(label=sub)
-            l2.add_css_class(
-                "badge-ready" if (act == "hibernate" and hib["ready"]) else (
-                    "badge-warn" if act == "hibernate" else "sub-lbl"
-                )
-            )
-            row.append(l1)
-            row.append(l2)
-            btn.set_child(row)
-            btn.connect("clicked", lambda _b, k=act, b=btn, l=l1: _spawn_action(k, b, l))
-            card.append(btn)
-            if first_btn is None:
-                first_btn = btn
+            l2.add_css_class("tile-sub")
+            l2.set_xalign(0.0)
+            box.append(l1)
+            box.append(l2)
+            btn.set_child(box)
+            btn.connect("clicked", lambda _b, k=act, b=btn, s=l2: _spawn_action(k, b, s))
+            return btn
+
+        # Primary 2x2 Command Grid
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8)
+        grid.set_column_homogeneous(True)
+        first_btn = _make_tile(
+            "⏾  Sleep for Travel",
+            "Snapshot + lock + suspend now",
+            "pwr-tile-hero",
+            sleep_act,
+        )
+        awake_btn = _make_tile(
+            "⚡  Stay Awake",
+            "GargBot stays awake (ON)" if awake_on[0] else "Keep GargBot awake (OFF)",
+            "pwr-tile-awake" if awake_on[0] else "pwr-tile",
+            "stay-awake-toggle",
+        )
+        hib_btn = _make_tile(
+            "❄  Hibernate",
+            "Save RAM to disk swap" if hib["ready"] else "Arm disk swapfile (1-click)",
+            "pwr-tile",
+            "hibernate" if hib["ready"] else "settings-hibernate",
+        )
+        lock_btn = _make_tile(
+            "⊘  Lock Screen",
+            "Immediate swaylock",
+            "pwr-tile",
+            "lock",
+        )
+        grid.attach(first_btn, 0, 0, 1, 1)
+        grid.attach(awake_btn, 1, 0, 1, 1)
+        grid.attach(hib_btn, 0, 1, 1, 1)
+        grid.attach(lock_btn, 1, 1, 1, 1)
+        card.append(grid)
+
+        # Secondary Utility Row
+        util = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        util.set_homogeneous(True)
+        for lbl, act in (
+            ("◈  Snapshot", "snapshot-save"),
+            ("↺  Restore", "snapshot-restore"),
+            ("⚙  Power Settings", "settings"),
+        ):
+            ub = Gtk.Button(label=lbl)
+            ub.add_css_class("pwr-btn")
+            ub.connect("clicked", lambda _b, k=act: _spawn_action(k))
+            util.append(ub)
+        card.append(util)
+
+        # Footer Danger Strip
+        ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rb = Gtk.Button(label="↻  Restart")
+        rb.add_css_class("pwr-btn")
+        rb.set_hexpand(True)
+        rb.connect("clicked", lambda *_: _spawn_action("reboot"))
+        pb = Gtk.Button()
+        pb.add_css_class("pwr-danger")
+        pb.set_hexpand(True)
+        pb_lbl = Gtk.Label(label="⏻  Power Off")
+        pb.set_child(pb_lbl)
+        pb.connect("clicked", lambda *_: _spawn_action("poweroff", pb, pb_lbl))
+        esc_lbl = Gtk.Label(label="ESC")
+        esc_lbl.add_css_class("sub-lbl")
+        ftr.append(rb)
+        ftr.append(pb)
+        ftr.append(esc_lbl)
+        card.append(ftr)
 
         keys = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _kc, _mod):
@@ -1593,7 +1865,7 @@ def _run_power_menu() -> int:
     return 0
 
 
-def _run_power_settings() -> int:
+def _run_power_settings(initial_tab: str = "") -> int:
     Gtk, Gdk, Gio, GLib, _layer_shell = _import_gtk4()
     cfg = load_config()
     hib = check_hibernate_readiness()
@@ -1654,6 +1926,16 @@ def _run_power_settings() -> int:
         # --- Tab 1: Buttons & Lid ---
         t1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         t1.add_css_class("section-card")
+
+        awake_sw = Gtk.Switch()
+        awake_sw.set_active(bool(cfg.get("stay_awake", False)))
+        awake_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        al = Gtk.Label(label="Stay Awake (keep GargBot & workstation awake via systemd-inhibit)")
+        al.set_xalign(0.0)
+        al.set_hexpand(True)
+        awake_row.append(al)
+        awake_row.append(awake_sw)
+        t1.append(awake_row)
 
         pb_dd = _make_dropdown(list(VALID_POWER_BUTTON_ACTIONS), VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
         pbl_dd = _make_dropdown(list(VALID_POWER_LONG_ACTIONS), VALID_POWER_LONG_ACTIONS.index(cfg.get("power_button_long", "auto")))
@@ -1957,6 +2239,7 @@ def _run_power_settings() -> int:
         root.append(ftr)
 
         def _on_save(*_):
+            cfg["stay_awake"] = bool(awake_sw.get_active())
             cfg["power_button"] = VALID_POWER_BUTTON_ACTIONS[pb_dd.get_selected()]
             cfg["power_button_long"] = VALID_POWER_LONG_ACTIONS[pbl_dd.get_selected()]
             cfg["lid_battery"] = VALID_LID_ACTIONS[lb_dd.get_selected()]
@@ -1985,6 +2268,8 @@ def _run_power_settings() -> int:
         save_btn.connect("clicked", _on_save)
         close_btn.connect("clicked", lambda *_: win.close())
 
+        if initial_tab in ("buttons", "timers", "hibernate", "wol", "snapshots"):
+            stack.set_visible_child_name(initial_tab)
         win.set_child(root)
         win.present()
 
@@ -2051,7 +2336,16 @@ def main(argv: List[str]) -> int:
         cfg = load_config()
         return run_power_action(cfg.get("power_button", "menu"))
     if cmd == "settings":
-        return _run_power_settings()
+        init_tab = ""
+        for i, a in enumerate(argv[2:], start=2):
+            if a == "--tab" and i + 1 < len(argv):
+                init_tab = argv[i + 1].strip().lower()
+        return _run_power_settings(initial_tab=init_tab)
+    if cmd in ("stay-awake", "keep-awake"):
+        mode = argv[2] if len(argv) > 2 else "toggle"
+        res = set_stay_awake(mode)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
     if cmd in ("lock", "sleep", "suspend", "hibernate", "suspend-then-hibernate", "reboot", "poweroff"):
         return run_power_action(cmd)
     if cmd == "wake":
