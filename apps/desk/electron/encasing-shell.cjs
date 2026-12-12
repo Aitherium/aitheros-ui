@@ -652,7 +652,7 @@ function createEncasingShell({
   liveThemePath = path.join(os.homedir(), ".config", "awnix", "theme", "darkglass-live.json"),
   watchDebounceMs = 50,
 } = {}) {
-  const { BrowserWindow, WebContentsView, ipcMain, screen, shell, clipboard, Menu, globalShortcut } = electron || {};
+  const { BrowserWindow, WebContentsView, ipcMain, screen, shell, clipboard, Menu, globalShortcut, powerSaveBlocker } = electron || {};
   const appBar = winAppBar || createWinAppBar({ platform });
   const hyprAdapter = linuxAdapter || (platform === "linux" ? createLinuxHyprAdapter() : null);
   const winOps = {
@@ -710,6 +710,7 @@ function createEncasingShell({
   let bubblePersistent = false;
   let bubbleReconcileTimer = null;
   let readAloudProc = null;
+  let stayAwakeBlockerId = null;
   let leftMinimized = false;
   let autoHideLeft = false;
   let leftOverlay = false;
@@ -762,6 +763,52 @@ function createEncasingShell({
     } catch { /* ignore */ }
   }
 
+  function isStayAwakeActive() {
+    if (stayAwakeBlockerId === null) return false;
+    try {
+      if (powerSaveBlocker && typeof powerSaveBlocker.isStarted === "function") {
+        return Boolean(powerSaveBlocker.isStarted(stayAwakeBlockerId));
+      }
+    } catch { /* ignore */ }
+    return true;
+  }
+
+  function stopStayAwake({ silent = false } = {}) {
+    if (stayAwakeBlockerId === null) return false;
+    const id = stayAwakeBlockerId;
+    stayAwakeBlockerId = null;
+    try {
+      if (powerSaveBlocker && typeof powerSaveBlocker.stop === "function") {
+        if (typeof powerSaveBlocker.isStarted !== "function" || powerSaveBlocker.isStarted(id)) {
+          powerSaveBlocker.stop(id);
+        }
+      }
+    } catch { /* ignore */ }
+    if (!silent) {
+      showOsd("Stay Awake: OFF", 2400, { sub: "Normal sleep restored", source: "fleet-power" });
+    }
+    return true;
+  }
+
+  function toggleStayAwake() {
+    if (isStayAwakeActive()) {
+      stopStayAwake({ silent: false });
+      return { ok: true, active: false };
+    }
+    if (!powerSaveBlocker || typeof powerSaveBlocker.start !== "function") {
+      showOsd("Stay Awake unavailable", 2200, { sub: "powerSaveBlocker not supported", source: "fleet-power" });
+      return { ok: false, active: false };
+    }
+    try {
+      stayAwakeBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      showOsd("Stay Awake: ON", 2600, { sub: "Keeping GargBot & workstation online", source: "fleet-power" });
+      return { ok: true, active: true, id: stayAwakeBlockerId };
+    } catch {
+      stayAwakeBlockerId = null;
+      return { ok: false, active: false };
+    }
+  }
+
   function getState() {
     return {
       active: Boolean(active || (leftWin && !leftWin.isDestroyed()) || (topWin && !topWin.isDestroyed())),
@@ -777,6 +824,7 @@ function createEncasingShell({
       layoutMode,
       layout_mode: layoutMode,
       zen: layoutMode === "zen",
+      stayAwake: isStayAwakeActive(),
       platform: process.platform,
       appBarSupported: Boolean(appBar.isSupported()),
     };
@@ -2085,6 +2133,10 @@ function createEncasingShell({
       try { fleetPower.lock(); } catch { /* ignore */ }
       return;
     }
+    if (cmd === "power.stay-awake") {
+      toggleStayAwake();
+      return;
+    }
     if (cmd === "power.sleep") {
       try { fleetPower.sleep(); } catch { /* ignore */ }
       return;
@@ -2114,8 +2166,15 @@ function createEncasingShell({
       try {
         if (Menu && typeof Menu.buildFromTemplate === "function") {
           const hosts = fleetPower.loadWolHosts();
+          const stayAwakeOn = isStayAwakeActive();
           const template = [
             { label: "Lock Workstation", click: () => dispatchAction("power.lock") },
+            {
+              label: "Stay Awake (Keep GargBot Online)",
+              type: "checkbox",
+              checked: stayAwakeOn,
+              click: () => dispatchAction("power.stay-awake"),
+            },
             { label: "Sleep", click: () => dispatchAction("power.sleep") },
             { label: "Hibernate", click: () => dispatchAction("power.hibernate") },
             { label: "Power & Sleep Settings…", click: () => dispatchAction("power.settings") },
@@ -5922,6 +5981,7 @@ function createEncasingShell({
     closeBubble();
     closeCalendar();
     stopReadAloud();
+    stopStayAwake({ silent: true });
     stopThemeWatcher();
     clearPinTimers();
     if (hoverTimer) { clearInterval(hoverTimer); hoverTimer = null; }
@@ -6024,6 +6084,8 @@ function createEncasingShell({
     toggleCalendar,
     closeCalendar,
     playSynthWav,
+    toggleStayAwake,
+    isStayAwakeActive,
     shutdown,
     getTheme: loadSavedTheme,
     setTheme,

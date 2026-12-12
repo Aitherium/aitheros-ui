@@ -130,9 +130,30 @@ def _ensure_wayland_hypr_env() -> None:
                     break
 
 
-def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+def _is_gargbot_tenant(home: Optional[Path] = None) -> bool:
+    base = home or Path.home()
+    aither_dir = base / ".aither"
+    for fname in ("workspace.json", "tenant.json"):
+        p = aither_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for key in ("slug", "host", "portal_url", "active_slug", "activeSlug", "tenant_id"):
+            val = raw.get(key)
+            if isinstance(val, str) and "garg" in val.lower():
+                return True
+    return False
+
+
+def load_config(path: Optional[Path] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
     cfg_path = path or CONFIG_FILE
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    stay_awake_explicit = False
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -181,6 +202,7 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                                     pass
                 if "stay_awake" in raw:
                     cfg["stay_awake"] = bool(raw["stay_awake"])
+                    stay_awake_explicit = True
                 if isinstance(raw.get("stay_awake_reason"), str) and raw["stay_awake_reason"].strip():
                     cfg["stay_awake_reason"] = raw["stay_awake_reason"].strip()
                 if "wol_wired" in raw:
@@ -200,6 +222,8 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                         cfg["fleet_wol_hosts"] = cleaned
         except Exception:
             pass
+    if not stay_awake_explicit and _is_gargbot_tenant(home=home):
+        cfg["stay_awake"] = True
     return cfg
 
 
