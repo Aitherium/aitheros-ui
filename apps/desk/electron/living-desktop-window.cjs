@@ -1220,11 +1220,42 @@ function showDesktopApp({ app = "" } = {}) {
     appWin.show();
     appWin.focus();
   });
+  // On Windows 11 with auto-hide taskbar, a maximized window extends flush to the
+  // physical bottom edge so the popped-up Windows taskbar clips the bottom ~32px of
+  // the Living OS dock. Reserve --sab so dock.tsx's pb-[var(--sab)] lifts the bar above it.
+  let winAutoHideCssKey = null;
+  const syncWinAutoHideDockInset = () => {
+    if (process.platform !== "win32" || !appWin || appWin.isDestroyed()) return;
+    let need = false;
+    try {
+      if (appWin.isMaximized()) {
+        const disp = screen.getDisplayMatching(appWin.getBounds());
+        if (disp && disp.bounds && disp.workArea) {
+          need = disp.workArea.y + disp.workArea.height >= disp.bounds.y + disp.bounds.height - 2;
+        }
+      }
+    } catch { /* display metrics optional */ }
+    const wc = appWin.webContents;
+    if (need && !winAutoHideCssKey) {
+      wc.insertCSS(":root{--sab:40px !important;--os-dock-h:calc(3.5rem + 40px) !important;}")
+        .then((k) => { winAutoHideCssKey = k; })
+        .catch(() => {});
+    } else if (!need && winAutoHideCssKey) {
+      const k = winAutoHideCssKey;
+      winAutoHideCssKey = null;
+      wc.removeInsertedCSS(k).catch(() => {});
+    }
+  };
   appWin.webContents.on("did-finish-load", () => {
+    winAutoHideCssKey = null;
     forgetPageFairy(appWin);
     hidePageFairy(appWin);
     reapplyTenantCompanion(appWin);
+    syncWinAutoHideDockInset();
   });
+  for (const event of ["maximize", "unmaximize", "restore", "moved"]) {
+    appWin.on(event, syncWinAutoHideDockInset);
+  }
   for (const event of ["show", "hide", "minimize", "restore"]) appWin.on(event, () => syncFairyDock());
   appWin.on("closed", () => {
     appWin = null;
