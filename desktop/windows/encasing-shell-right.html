@@ -31,7 +31,7 @@
   }
   .icon-btn { padding: 4px 8px; border-radius: 7px; color: #8A94B0; border: 1px solid transparent; }
   .icon-btn:hover { background: #141824; color: #FFF; border-color: #1E2433; }
-  .tabs { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; }
+  .tabs { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; }
   .tab {
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 7px;
     padding: 5px 2px; color: #8A94B0; font-weight: 600; font-size: 10.5px;
@@ -188,6 +188,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="connect">Copilot</button>
+    <button class="tab" data-tab="ops">C2 Ops</button>
     <button class="tab" data-tab="harness">Harness</button>
     <button class="tab" data-tab="spirits">Spirits</button>
     <button class="tab" data-tab="system">System</button>
@@ -227,7 +228,51 @@
     </div>
   </div>
 
-  <!-- TAB 2: HARNESS + AW* STACK COCKPIT -->
+  <!-- TAB 2: ADMIN / OPS / COMMAND & CONTROL (C2) -->
+  <div class="pane" id="pane-ops">
+    <div class="sec" style="margin-top:0;">FLEET C2 &amp; REMOTE AWSH SESSIONS</div>
+    <div class="card" style="gap:6px;">
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="shell.swarm">⌘ Swarm UI</button>
+        <button type="button" class="action-btn" data-cmd="shell.awsh-sessions">⚡ Live Sessions</button>
+      </div>
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="shell.awsh-rc">⇄ awsh rc (Link)</button>
+        <button type="button" class="action-btn" data-cmd="shell.fleet-checkin">↻ Fleet Sync Now</button>
+      </div>
+      <div class="muted">Ctrl+Alt+Shift+O toggles C2 Ops · Ctrl+Alt+Shift+C toggles awcopilot.</div>
+    </div>
+
+    <div class="sec">FUSION ROUTING &amp; MODEL POSTURE</div>
+    <div class="card" style="gap:6px;">
+      <div class="pill-grid">
+        <button type="button" class="mdm-pill" data-cmd="fusion.preset:sovereign">Sovereign ($0)</button>
+        <button type="button" class="mdm-pill active" data-cmd="fusion.preset:balanced">Balanced</button>
+        <button type="button" class="mdm-pill" data-cmd="fusion.preset:max">Max</button>
+        <button type="button" class="mdm-pill" data-cmd="shell.model-posture">Posture ▾</button>
+      </div>
+      <div class="muted">Tier 0: AitherZeal-35B · Tier 1: DeepSeek 4.1 / AitherApex · Tier 2: Gemini 4</div>
+    </div>
+
+    <div class="sec">ADMIN &amp; AW* STACK OPERATIONS</div>
+    <div class="card" style="gap:6px;">
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="app.cmdctr">✦ Mission Control</button>
+        <button type="button" class="action-btn" data-cmd="app.pulse">♡ Pulse Live</button>
+      </div>
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="spirit.atlas">◈ Atlas PM</button>
+        <button type="button" class="action-btn" data-cmd="app.expeditions">↗ Expeditions</button>
+      </div>
+      <div class="row">
+        <button type="button" class="action-btn" data-cmd="aw.settings.sync">⚙ awsettings</button>
+        <button type="button" class="action-btn" data-cmd="aw.recover.list">↺ awrecover</button>
+        <button type="button" class="action-btn" data-cmd="aw.share.status">↗ awshare</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: HARNESS + AW* STACK COCKPIT -->
   <div class="pane" id="pane-harness">
     <div class="card" id="harnessHealthCard">
       <div class="row" style="align-items:center;justify-content:space-between;">
@@ -247,6 +292,8 @@
         <select id="spawnHarnessSel" title="Select harness">
           <option value="awdk">awdk</option>
           <option value="aither">aither</option>
+          <option value="antigravity">antigravity</option>
+          <option value="claude">claude</option>
           <option value="hermes-ultra">hermes-ultra</option>
         </select>
         <input type="text" id="spawnAgentInput" placeholder="@agent (optional)" style="flex:0.85;" />

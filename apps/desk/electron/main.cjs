@@ -9110,6 +9110,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       ["CommandOrControl+Alt+Shift+A", () => { void encasingShell.toggleShell().then(() => refreshTrayMenu()); }],
       ["Super+Shift+A", () => { void encasingShell.toggleZen().then(() => refreshTrayMenu()); }],
       ["CommandOrControl+Alt+Shift+C", () => { void encasingShell.toggleRight("connect"); }],
+      ["CommandOrControl+Alt+Shift+O", () => { void encasingShell.toggleRight("ops"); }],
       ["CommandOrControl+Alt+R", () => { void encasingShell.toggleRadial(); }],
       ["CommandOrControl+Alt+A", () => { encasingShell.dispatchAction?.("agent.do"); }],
       ["CommandOrControl+Alt+Shift+D", () => { encasingShell.dispatchAction?.("input.dictate"); }],

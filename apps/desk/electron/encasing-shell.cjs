@@ -2179,9 +2179,63 @@ function createEncasingShell({
       return;
     }
     if (cmd === "shell.sidecar") { void toggleRight("connect"); return; }
+    if (cmd === "shell.ops" || cmd === "shell.c2") { void openRight("ops"); return; }
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }
     if (cmd === "shell.system") { void openRight("system"); return; }
+    if (cmd === "shell.swarm") {
+      openNativeAppWindow("https://app.aitherium.com/swarm", /swarm.*aither/i, { width: 1320, height: 860, title: "AitherOS Swarm C2", key: "swarm" });
+      return;
+    }
+    if (cmd === "shell.awsh-sessions" || cmd === "shell.awsh-rc") {
+      const sub = cmd === "shell.awsh-rc" ? "rc" : "sessions live";
+      try {
+        if (process.platform === "win32") {
+          spawn("wt.exe", ["new-tab", "powershell.exe", "-NoExit", "-Command", `awsh ${sub}`], { detached: true, stdio: "ignore" }).unref();
+        } else {
+          spawn("foot", ["-e", "bash", "-lc", `awsh ${sub}; exec bash`], { detached: true, stdio: "ignore" }).unref();
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+    if (cmd === "shell.fleet-checkin") {
+      try {
+        if (process.platform === "win32") {
+          const psScript = path.join(rootDir, "..", "..", "desktop", "windows", "aither-windows-fleet-checkin.ps1");
+          void runCmdAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psScript, "-Trigger", "manual"], 30000)
+            .then((out) => showBubble(String(out || "Fleet check-in completed.").trim(), 5000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false }))
+            .catch(() => {});
+        } else {
+          const bin = path.join(homeDir, ".local", "bin", "awnix-fleet-checkin");
+          void runCmdAsync(bin, ["run", "--trigger", "manual"], 30000)
+            .then((out) => showBubble(String(out || "Fleet check-in completed.").trim().slice(-240), 5000, { title: "Fleet Check-In", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false }))
+            .catch(() => {});
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+    if (cmd.startsWith("fusion.preset:")) {
+      const preset = cmd.slice("fusion.preset:".length).trim().toLowerCase();
+      if (["sovereign", "balanced", "max"].includes(preset)) {
+        const https = require("node:https");
+        const payload = JSON.stringify({ preset });
+        const req = https.request({
+          hostname: "127.0.0.1",
+          port: 8150,
+          path: "/v1/fusion/policy",
+          method: "PUT",
+          rejectUnauthorized: false,
+          headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+        }, (res) => {
+          res.resume();
+          showBubble(`Fusion preset switched to ${preset.toUpperCase()}.`, 4000, { title: "Fusion C2", source: "c2-ops", persistent: false, autoSpeak: false, sounds: false });
+        });
+        req.on("error", () => {});
+        req.write(payload);
+        req.end();
+      }
+      return;
+    }
     if (cmd === "shell.harness") { void openRight("harness"); return; }
     if (cmd === "shell.awstack") { void openRight("harness"); return; }
     if (cmd === "shell.model-posture") {
