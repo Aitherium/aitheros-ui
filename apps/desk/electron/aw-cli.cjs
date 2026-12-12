@@ -71,6 +71,15 @@ const AW_VERBS = Object.freeze({
     bin: "awsettings", needsArg: false, title: "Settings sync",
     argv: () => ["--quiet", "pull"],
   }),
+  "aw-share": Object.freeze({
+    bin: "awshare", needsArg: true, title: "Verified artifact share",
+    placeholder: "File path to publish or bundle URL/hash to fetch…",
+    argv: (arg) => {
+      const s = String(arg || "").trim();
+      if (/^(https?:\/\/|sha256:|awshare:\/\/)/i.test(s)) return ["fetch", s];
+      return ["publish", s];
+    },
+  }),
 });
 
 /** Split typed text into tokens; "double quotes" keep spaces. Pure. */

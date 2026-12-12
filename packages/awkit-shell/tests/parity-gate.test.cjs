@@ -214,4 +214,22 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
     assert.ok(waybarJsonc.includes(`"${linuxMod}"`), `Linux waybar.jsonc missing ${linuxMod}`);
     assert.ok(topbarHtml.includes(winId), `Windows encasing-shell-topbar.html drifted from Linux ${linuxMod} (missing ${winId})`);
   }
+
+  // 3. Canonical aw* Bot Stack Contract (vertical + horizontal) wired into GargBot & Desk
+  const botStackPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "aw-bot-stack-manifest.json");
+  assert.ok(fs.existsSync(botStackPath), "Missing canonical aw-bot-stack-manifest.json");
+  const botStack = JSON.parse(fs.readFileSync(botStackPath, "utf8"));
+  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode"]) {
+    assert.ok(botStack.capabilities && botStack.capabilities[cap], `aw-bot-stack-manifest.json missing capability: ${cap}`);
+  }
+  const gargHtml = fs.readFileSync(awkit.resolveSurfacePath("gargbot"), "utf8");
+  assert.match(gargHtml, /data-cmd="aw\.settings\.sync"/, "gargbot-shell.html must expose awsettings sync");
+  assert.match(gargHtml, /data-cmd="aw\.recover\.list"/, "gargbot-shell.html must expose awrecover snapshots");
+  assert.match(gargHtml, /data-cmd="aw\.share\.status"/, "gargbot-shell.html must expose awshare bundles");
+  if (fs.existsSync(path.join(deskRoot, "electron", "aw-cli.cjs"))) {
+    const awCliSrc = fs.readFileSync(path.join(deskRoot, "electron", "aw-cli.cjs"), "utf8");
+    for (const verb of ['"aw-settings"', '"aw-recover"', '"aw-share"', '"aw-recall"']) {
+      assert.ok(awCliSrc.includes(verb), `aw-cli.cjs missing ${verb}`);
+    }
+  }
 });

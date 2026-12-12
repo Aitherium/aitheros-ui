@@ -2134,6 +2134,37 @@ function createEncasingShell({
     if (cmd === "shell.hotbar") { void toggleHotbar(); return; }
     if (cmd === "gargbot.open" || cmd === "gargbot.show") { openGargbot(); return; }
     if (cmd === "gargbot.hide") { hideGargbot(); return; }
+    if (cmd === "aw.settings.sync" || cmd === "aw.recover.list" || cmd === "aw.share.status") {
+      try {
+        const awCli = require("./aw-cli.cjs");
+        const verbMap = {
+          "aw.settings.sync": ["aw-settings", ""],
+          "aw.recover.list": ["aw-recover", String(arg || path.join(homeDir, ".aither", "snapshots"))],
+          "aw.share.status": ["aw-share", String(arg || "")],
+        };
+        const [verb, verbArg] = verbMap[cmd];
+        if (cmd === "aw.share.status" && !verbArg) {
+          showBubble("Use `awshare publish <file>` or Alt+Space -> aw-share to publish/fetch verified bundles.", 4500, {
+            title: "awshare · Verified Bundles",
+            source: "aw-bot-stack",
+            persistent: false,
+            autoSpeak: false,
+            sounds: false,
+          });
+          return;
+        }
+        void awCli.runAw(verb, verbArg).then((res) => {
+          showBubble(String(res?.text || (res?.ok ? "Done." : "Unavailable.")), 5000, {
+            title: res?.title || cmd,
+            source: "aw-bot-stack",
+            persistent: false,
+            autoSpeak: false,
+            sounds: false,
+          });
+        }).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
     if (cmd === "shell.sidecar") { void toggleRight("connect"); return; }
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }
