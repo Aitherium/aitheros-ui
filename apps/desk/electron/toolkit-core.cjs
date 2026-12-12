@@ -185,14 +185,14 @@ const VOICE_RULES = Object.freeze([
  * only an utterance that STARTS with it is acted on, and the word is stripped. Push-to-talk
  * is an explicit press, so it never needs one. Returns {pass, text}.
  */
-const AITHER_WAKE_ALT = "aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither";
+const { AITHER_ALIASES_ALT: AITHER_WAKE_ALT, WAKE_GREETINGS_ALT } = require("../vendor/awkit-shell/shared/voice-wake.cjs");
 
 function wakeGate(said, { wakeWord = "", openMic = false } = {}) {
   const text = String(said || "").trim();
   const word = String(wakeWord || "").trim().toLowerCase().replace(/[^a-z0-9 ]/g, "");
   if (!openMic || !word) return { pass: Boolean(text), text };
   const pattern = word === "aither" ? `(?:${AITHER_WAKE_ALT})` : word;
-  const re = new RegExp(`^(?:(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)?${pattern}\\b[\\s,.!?:]+`, "i");
+  const re = new RegExp(`^(?:(?:${WAKE_GREETINGS_ALT})[\\s,]+)?${pattern}\\b[\\s,.!?:]+`, "i");
   const m = text.match(re);
   if (!m) return { pass: false, text: "" };
   return { pass: true, text: text.slice(m[0].length).trim() };

@@ -57,10 +57,10 @@ const DANGLING = new Set([
 ]);
 
 /** How the desk can be addressed by name. */
-// Phonetic STT aliases for "Aither" (1:1 parity with Linux awnix-fairy-voice _WAKE_RE)
-const AITHER_PHONETIC = "aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither";
+// Canonical wake-word aliases from @aitherium/awkit-shell (shared with Linux awnix-fairy-voice)
+const { AITHER_ALIASES_ALT: AITHER_PHONETIC, WAKE_GREETINGS_ALT } = require("../vendor/awkit-shell/shared/voice-wake.cjs");
 const ADDRESS = new RegExp(
-  `^(?:(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)?(?:(?:${AITHER_PHONETIC}|desk|computer)\\b|(?<=\\b(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)either\\b|either(?=[,:!?]))[\\s,.!?:-]*`,
+  `^(?:(?:${WAKE_GREETINGS_ALT})[\\s,]+)?(?:(?:${AITHER_PHONETIC}|desk|computer)\\b|(?<=\\b(?:${WAKE_GREETINGS_ALT})[\\s,]+)either\\b|either(?=[,:!?]))[\\s,.!?:-]*`,
   "i",
 );
 

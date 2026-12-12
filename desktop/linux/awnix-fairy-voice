@@ -477,11 +477,40 @@ DAEMON_TOKEN_FILE = Path.home() / ".aither/daemon-token"
 ROOM_EAR_PORT = int(os.environ.get("AWNIX_ROOM_EAR_PORT", "47942"))
 ROOM_NODE_NAME = os.environ.get("AWNIX_NODE_NAME", "").strip() or socket.gethostname()
 
-_WAKE_RE = re.compile(r"\b(?:hey\s+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b", re.IGNORECASE)
+def _load_awkit_voice_wake() -> Tuple[str, str, str]:
+    """Load canonical wake aliases from @aitherium/awkit-shell voice-wake-manifest.json."""
+    default_aliases = ("aither", "aether", "ether", "ayther", "eyther", "eather", "ather", "aithor", "aithur", "ither")
+    default_greetings = ("hey", "hi", "ok", "okay", "yo", "hello", "hay")
+    default_extra = ("hey fairy",)
+    candidates = [
+        Path.home() / ".config" / "awnix" / "voice-wake-manifest.json",
+        Path(__file__).resolve().parent.parent.parent / "packages" / "awkit-shell" / "shared" / "voice-wake-manifest.json",
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                d = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and isinstance(d.get("aliases"), list) and d["aliases"]:
+                    aliases = "|".join(re.escape(str(x).strip()) for x in d["aliases"] if str(x).strip())
+                    greets = "|".join(re.escape(str(x).strip()) for x in (d.get("greetings") or default_greetings) if str(x).strip())
+                    extras = "|".join(re.escape(str(x).strip()).replace(r"\ ", r"\s+") for x in (d.get("extra_phrases") or default_extra) if str(x).strip())
+                    return (aliases, greets, extras)
+        except Exception:
+            pass
+    return (
+        "|".join(default_aliases),
+        "|".join(default_greetings),
+        "|".join(p.replace(" ", r"\s+") for p in default_extra),
+    )
+
+
+_WAKE_ALIASES_ALT, _WAKE_GREETINGS_ALT, _WAKE_EXTRA_ALT = _load_awkit_voice_wake()
+_WAKE_NAME_ALT = f"{_WAKE_ALIASES_ALT}|{_WAKE_EXTRA_ALT}" if _WAKE_EXTRA_ALT else _WAKE_ALIASES_ALT
+_WAKE_RE = re.compile(rf"\b(?:hey\s+)?(?:{_WAKE_NAME_ALT})\b", re.IGNORECASE)
 _WAKE_START_RE = re.compile(
     r"^\s*(?:(?:uh+|um+|oh+|so+|well+|please+)[\s,]+)*"
-    r"(?:(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:aither|aether|ether|ayther|eather|aithor|aithur|hey\s+fairy)\b|"
-    r"(?:hey|hi|ok|okay|yo)[\s,]+(?:(?:hey|hi)[\s,]+)?(?:either|third)\b|"
+    rf"(?:(?:(?:{_WAKE_GREETINGS_ALT})[\s,]+)?(?:{_WAKE_NAME_ALT})\b|"
+    rf"(?:{_WAKE_GREETINGS_ALT})[\s,]+(?:(?:hey|hi)[\s,]+)?(?:either|third)\b|"
     r"either\s*[.?!]*$)[\s,:\-?!]*",
     re.IGNORECASE,
 )

@@ -175,3 +175,43 @@ test("zero-drift gate: sync-awkit-shell --check passes with 0 drifted files", ()
   assert.equal(res.drifted.length, 0);
   assert.ok(res.total >= 40);
 });
+
+test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fairy Card match Windows awkit-shell", () => {
+  // 1. Canonical voice-wake-manifest.json exists and is loaded by BOTH Linux & Windows
+  const wakeManifestPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "voice-wake-manifest.json");
+  assert.ok(fs.existsSync(wakeManifestPath), "Missing canonical voice-wake-manifest.json in packages/awkit-shell/shared/");
+  const wakeManifest = JSON.parse(fs.readFileSync(wakeManifestPath, "utf8"));
+  for (const required of ["aither", "aether", "ether", "ayther", "eather"]) {
+    assert.ok(wakeManifest.aliases.includes(required), `voice-wake-manifest.json missing alias: ${required}`);
+  }
+
+  const linuxVoice = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "awnix-fairy-voice"), "utf8");
+  assert.match(linuxVoice, /voice-wake-manifest\.json/, "Linux awnix-fairy-voice must load canonical voice-wake-manifest.json");
+
+  const deskRoot = syncTool.resolveDeskRoot();
+  if (fs.existsSync(path.join(deskRoot, "electron", "voice-gate.cjs"))) {
+    for (const f of ["voice-gate.cjs", "toolkit-core.cjs", "win-input-bridge.cjs"]) {
+      const src = fs.readFileSync(path.join(deskRoot, "electron", f), "utf8");
+      assert.match(src, /awkit-shell\/shared\/voice-wake\.cjs/, `Windows ${f} must load canonical awkit-shell voice-wake.cjs`);
+    }
+    const mainSrc = fs.readFileSync(path.join(deskRoot, "electron", "main.cjs"), "utf8");
+    assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "Windows sendBubble must use unified awnix0 Fairy Card");
+  }
+
+  // 2. Linux Waybar right-side Omni pills match Windows encasing-shell-topbar.html
+  const waybarJsonc = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "waybar.jsonc"), "utf8");
+  const topbarHtml = fs.readFileSync(awkit.resolveSurfacePath("topbar"), "utf8");
+  const omniPairs = [
+    ["custom/layout", 'id="layoutBtn"'],
+    ["custom/recording", 'id="recBtn"'],
+    ["custom/trio", 'id="trioPill"'],
+    ["custom/sysops", 'id="sysopsPill"'],
+    ["custom/device", 'id="devicePill"'],
+    ["custom/inbox", 'id="inboxBtn"'],
+    ["custom/mode", 'id="modePill"'],
+  ];
+  for (const [linuxMod, winId] of omniPairs) {
+    assert.ok(waybarJsonc.includes(`"${linuxMod}"`), `Linux waybar.jsonc missing ${linuxMod}`);
+    assert.ok(topbarHtml.includes(winId), `Windows encasing-shell-topbar.html drifted from Linux ${linuxMod} (missing ${winId})`);
+  }
+});

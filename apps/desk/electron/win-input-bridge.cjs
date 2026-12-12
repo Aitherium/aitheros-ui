@@ -122,8 +122,10 @@ function parseDictation(raw) {
   const original = String(raw || "").trim();
   if (isHallucination(original)) return { kind: "empty" };
 
-  // Strip optional polite wake prefix like "hey," / "aither," / "hey aether,"
-  const stripped = original.replace(/^(?:(?:hey|hi|ok|okay)(?:\s+(?:aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither))?|(?:aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither))[,\s]+/i, "").trim();
+  // Strip optional polite wake prefix from canonical awkit-shell voice-wake-manifest.json
+  const { AITHER_ALIASES_ALT, WAKE_GREETINGS_ALT } = require("../vendor/awkit-shell/shared/voice-wake.cjs");
+  const wakePrefixRe = new RegExp(`^(?:(?:${WAKE_GREETINGS_ALT})(?:\\s+(?:${AITHER_ALIASES_ALT}))?|(?:${AITHER_ALIASES_ALT}))[,\\s]+`, "i");
+  const stripped = original.replace(wakePrefixRe, "").trim();
   const norm = stripped.toLowerCase().replace(/[.!?]+$/g, "").trim();
 
   if (SIMPLE_VOICE_KEYS.has(norm)) {
