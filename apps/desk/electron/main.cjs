@@ -2079,46 +2079,32 @@ function sendBubble(slotId, text, { muted = false, durationMs = 0 } = {}) {
   const body = String(text == null ? "" : text).trim();
   if (!body) return 0;
   const targetSlot = slotId || "slot0";
-  // Never leave a disembodied SpeechBubbleView floating in empty space when slot0's
-  // 3D avatar window is hidden or destroyed — route the visible fairy instead.
-  if (targetSlot === "slot0") {
-    // When Aither's fairy is visibly on screen (and no Decision Card nudge is open),
-    // anchor the spoken caption right beside the fairy so text is never detached from her.
+  const agent = agentForSlot(targetSlot) || "aither";
+  const ttl = Number.isFinite(durationMs) && durationMs > 0
+    ? durationMs
+    : Math.max(5000, Math.min(18000, Math.round(body.length * 65 + 2800)));
+
+  // Route spoken lines through the unified Aither Fairy Card (encasing-shell-bubble.html,
+  // 1:1 parity with awnix0) instead of a disembodied SpeechBubbleView box floating in mid-air.
+  if (encasingShell && typeof encasingShell.showBubble === "function") {
     try {
-      if (orbWindow.orbVisible && orbWindow.orbVisible() && !(orbWindow.nudgeCard && orbWindow.nudgeCard())) {
-        if (typeof orbWindow.showSpeechCaption === "function") {
-          orbWindow.showSpeechCaption(body, durationMs);
-        }
-      }
-    } catch { /* cosmetic */ }
-    const avatarShown = Boolean(avatarWindow && !avatarWindow.isDestroyed() && avatarWindow.isVisible());
-    if (!avatarShown) {
-      try {
-        if (orbWindow.orbVisible && orbWindow.orbVisible()) {
-          orbWindow.setSpeaker("aither", body);
-          return 1;
-        }
-      } catch { /* cosmetic */ }
-      return 0;
-    }
-  }
-  let delivered = 0;
-  try {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (win.isDestroyed()) continue;
-      win.webContents.send("desk:event", {
-        type: "bubble",
-        slotId: targetSlot,
-        text: body,
-        muted: Boolean(muted),
-        durationMs: Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0,
+      encasingShell.showBubble(body, ttl, {
+        agent,
+        source: muted ? "voice-muted" : "voice",
+        category: "speech",
+        persistent: false,
+        autoSpeak: false,
+        sounds: false,
       });
-      delivered += 1;
+      if (targetSlot === "slot0" && orbWindow.orbVisible && orbWindow.orbVisible()) {
+        try { orbWindow.setSpeaker(agent, body); } catch { /* cosmetic */ }
+      }
+      return 1;
+    } catch (error) {
+      debugLog("fairy card bubble failed", error?.message || error);
     }
-  } catch (error) {
-    debugLog("bubble send failed", error?.message || error);
   }
-  return delivered;
+  return 0;
 }
 
 /** The agent a body speaks for: the resident body is Aither, a spawned body

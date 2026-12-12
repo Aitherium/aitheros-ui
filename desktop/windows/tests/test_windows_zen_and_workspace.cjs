@@ -525,6 +525,10 @@ test("win-appbar pins shell chrome across all virtual desktops and skips all DWM
   assert.match(topHtml, /AITHERIUM_OBSIDIAN/, "Topbar must restore Aitherium Obsidian palette when leaving GargBot workspace");
   assert.match(topHtml, /gargbot\.hide/, "Topbar must hide GargBot when switching away from GargBot workspace");
   assert.match(topHtml, /openWorkspaceMenu\?\.\(\)[\s\S]{0,80}userSwitched:\s*false/, "Opening workspace menu must not trigger userSwitched side-effects before selection");
+
+  const mainSrc = fs.readFileSync(path.join(DESK_ELECTRON_DIR, "main.cjs"), "utf8");
+  assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "sendBubble must route spoken lines to unified awnix0 Fairy Card (encasingShell.showBubble)");
+  assert.doesNotMatch(mainSrc, /function sendBubble[\s\S]{0,900}type:\s*"bubble"/, "sendBubble must not emit disembodied floating SpeechBubbleView boxes");
 });
 
 test("switching tenant workspace GargBot -> Aitherium restores Aitherium theme and hides GargBot", async (t) => {
