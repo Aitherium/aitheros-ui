@@ -5280,10 +5280,23 @@ function deliverArrival(n) {
   return { ok: hookValue("speak", line, { force: true }) !== false, mode: "say" };
 }
 
+const PASSIVE_ACK_LABEL_RE = /^(?:i am looking now|not now|later|dismiss|got it|ok|okay|noted)$/i;
+
+function isPassiveAckOnlyCard(card, view) {
+  if (!card || !Array.isArray(card.options) || !card.options.length) return false;
+  if (view && Array.isArray(view.sessionChoices) && view.sessionChoices.length > 0) return false;
+  return card.options.every((o) => PASSIVE_ACK_LABEL_RE.test(String(o?.label || o?.key || "").trim()));
+}
+
 function startNudge(decision, { peek = false } = {}) {
   if (!alive(orbWindow) || !decision || !decision.card) return { ok: false };
   const view = fairyAttention.whisperView(decision, Date.now());
   if (!view) return { ok: false };
+  // Do not auto-hijack the screen with passive "I am looking now / Not now" ack-only cards;
+  // they remain accessible in Left Rail & Decisions and still open on explicit click (peek=true).
+  if (!peek && isPassiveAckOnlyCard(decision.card, view)) {
+    return { ok: false, suppressed: "passive-ack-only" };
+  }
   const nowMs = Date.now();
   const id = decision.card.id;
   if (!peek) {

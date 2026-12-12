@@ -4056,15 +4056,47 @@ function createEncasingShell({
     try { void wc.executeJavaScript(js, true).catch(() => {}); } catch { /* ignore */ }
   }
 
+  async function syncAitherCookiesToDefaultSession() {
+    try {
+      const sesApi = electron?.session;
+      if (!sesApi || typeof sesApi.fromPartition !== "function" || !sesApi.defaultSession) return;
+      const src = sesApi.fromPartition("persist:living-desktop");
+      const dst = sesApi.defaultSession;
+      if (!src?.cookies || !dst?.cookies) return;
+      const cookies = await src.cookies.get({ domain: "aitherium.com" });
+      for (const c of cookies || []) {
+        if (!c || !c.name || !c.domain) continue;
+        const host = String(c.domain).replace(/^\./, "");
+        const url = `https://${host}${c.path || "/"}`;
+        try {
+          await dst.cookies.set({
+            url,
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path || "/",
+            secure: true,
+            httpOnly: Boolean(c.httpOnly),
+            sameSite: "no_restriction",
+            expirationDate: c.expirationDate,
+          });
+        } catch { /* ignore individual cookie errors */ }
+      }
+    } catch { /* best-effort */ }
+  }
+
   async function openRight(tab = "connect", opts = {}) {
     if (linuxDelegate("awnix-shell-mode", [tab === "connect" ? "copilot" : tab])) return;
-    const focusTab = opts && opts.focusTab ? String(opts.focusTab) : (tab === "chat" ? "chat" : "");
+    const focusTab = opts && opts.focusTab ? String(opts.focusTab) : (tab === "chat" ? "chat" : (tab === "ops" ? "c2 ops" : ""));
     const prefill = opts && opts.prefill ? String(opts.prefill) : "";
-    const useRealCopilot = (tab === "connect" || tab === "chat");
+    const useRealCopilot = (tab === "connect" || tab === "chat" || tab === "ops");
     const extId = useRealCopilot
       ? (typeof resolveAwcopilotExtId === "function" ? String(await resolveAwcopilotExtId() || "") : await ensureAwcopilotExtension())
       : "";
     const desiredMode = (useRealCopilot && extId) ? "copilot" : "fallback";
+    if (desiredMode === "copilot") {
+      await syncAitherCookiesToDefaultSession();
+    }
     const deliverFallbackTab = () => {
       if (!rightWin || rightWin.isDestroyed()) return;
       try { rightWin.webContents.send("aither-shell:tab", tab); } catch { /* ignore */ }
