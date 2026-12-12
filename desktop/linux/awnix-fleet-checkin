@@ -966,6 +966,16 @@ def run_checkin(
             _atomic_write_json(rc_path, receipt)
         return 1, receipt
 
+    if not dry_run:
+        # Best-effort portable Desk settings sync via awsettings (matches Windows fleet-checkin)
+        aw_bin = shutil.which("awsettings")
+        awsettings_pull = "unavailable"
+        if aw_bin:
+            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=12)
+            awsettings_pull = "ok" if rc_aw == 0 else f"error:{rc_aw}"
+    else:
+        awsettings_pull = "skipped"
+
     top_bar_mode, layout_mode = _read_desktop_modes(h)
     plan = _collect_artifact_plan(source_linux, h, top_bar_mode=top_bar_mode)
     awkit_wake_manifest = source_linux.parent.parent / "packages" / "awkit-shell" / "shared" / "voice-wake-manifest.json"
@@ -1147,6 +1157,7 @@ def run_checkin(
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
         "awzeal_loras": lora_sync,
+        "awsettings_pull": awsettings_pull,
     }
 
     hb_url = str(cfg.get("heartbeat_url") or "").strip()

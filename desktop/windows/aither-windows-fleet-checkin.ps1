@@ -17,20 +17,30 @@ $ErrorActionPreference = "Stop"
 
 $stateDir = Join-Path $HOME ".aither\state"
 $receiptPath = Join-Path $stateDir "fleet-checkin.json"
+$awsettingsPath = Join-Path $HOME ".aither\settings.json"
 $cfgPath = Join-Path $HOME ".config\awnix\fleet-checkin.json"
 
 if (-not (Test-Path $stateDir)) {
   New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
 }
 
-if (-not $Branch) {
-  $Branch = "main"
-  if (Test-Path $cfgPath) {
+# Respect awsettings (~/.aither/settings.json fleet_checkin section) + ~/.config/awnix/fleet-checkin.json
+$enabled = $true
+$cfgBranch = ""
+foreach ($p in @($awsettingsPath, $cfgPath)) {
+  if (Test-Path $p) {
     try {
-      $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
-      if ($cfg.branch) { $Branch = [string]$cfg.branch }
+      $raw = Get-Content $p -Raw | ConvertFrom-Json
+      $sec = if ($p -eq $awsettingsPath) { $raw.fleet_checkin } else { $raw }
+      if ($null -ne $sec) {
+        if ($null -ne $sec.enabled) { $enabled = [bool]$sec.enabled }
+        if ($sec.branch) { $cfgBranch = [string]$sec.branch }
+      }
     } catch {}
   }
+}
+if (-not $Branch) {
+  $Branch = if ($cfgBranch) { $cfgBranch } else { "main" }
 }
 
 function Write-Receipt {
@@ -45,6 +55,28 @@ function Write-Receipt {
   $tmp = "$receiptPath.tmp"
   Set-Content -Path $tmp -Value $json -Encoding UTF8
   Move-Item -Path $tmp -Destination $receiptPath -Force
+}
+
+if (-not $enabled) {
+  Write-Receipt @{ ok = $true; status = "disabled"; changed = $false }
+  Write-Output "fleet-checkin: disabled via awsettings / fleet-checkin.json"
+  exit 0
+}
+
+# Sync portable Desk preferences via awsettings (best-effort, non-blocking)
+$awsettingsSync = "skipped"
+if (-not $DryRun) {
+  $awCmd = Get-Command awsettings -ErrorAction SilentlyContinue
+  if ($awCmd) {
+    try {
+      & $awCmd.Source --quiet --domain desk pull *> $null
+      $awsettingsSync = if ($LASTEXITCODE -eq 0) { "ok" } else { "error:$LASTEXITCODE" }
+    } catch {
+      $awsettingsSync = "error"
+    }
+  } else {
+    $awsettingsSync = "unavailable"
+  }
 }
 
 if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
@@ -149,5 +181,6 @@ Write-Receipt @{
   remote_head = $remoteHead
   changed = $changed
   restarted_desk = $restarted
+  awsettings_pull = $awsettingsSync
 }
-Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted"
+Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted awsettings=$awsettingsSync"
