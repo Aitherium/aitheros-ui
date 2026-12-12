@@ -86,3 +86,95 @@ test("aw-recover-restore: exact argv, never --discard-replaced, refuses a root o
   assert.match(aw.plan("aw-recover-restore", "E:/snaps only-two", { home: "/h" }).error, /exactly/);
   assert.equal(aw.plan("aw-recover-restore", "", { home: "/h" }).error, "needs-arg");
 });
+
+test("new safe aw* stack verbs: aw-doctor, aw-sessions, aw-tunnel, aw-node", async () => {
+  assert.deepEqual(aw.plan("aw-doctor", "", { home: "/h" }),
+    { bin: "adk", args: ["doctor"], cwd: "/h", title: "awdk Doctor" });
+  assert.deepEqual(aw.plan("aw-sessions", "", { home: "/h" }),
+    { bin: "adk", args: ["harness", "sessions"], cwd: "/h", title: "Harness Sessions" });
+  assert.deepEqual(aw.plan("aw-tunnel", "", { home: "/h" }),
+    { bin: "awtunnel", args: ["status"], cwd: "/h", title: "AitherTunnel Status" });
+  assert.deepEqual(aw.plan("aw-node", "", { home: "/h" }),
+    { bin: "awnode", args: ["status"], cwd: "/h", title: "AitherNode Status" });
+
+  for (const verb of ["aw-doctor", "aw-sessions", "aw-tunnel", "aw-node"]) {
+    assert.equal(aw.AW_VERBS[verb].needsArg, false);
+  }
+
+  const runs = [];
+  const execFile = (cmd, args, opts, cb) => { runs.push({ cmd, args, opts }); cb(null, "healthy\n", ""); };
+  const r = await aw.runAw("aw-doctor", "", { execFile, resolve: async () => "/usr/local/bin/adk", home: "/h" });
+  assert.deepEqual(r, { ok: true, code: 0, title: "awdk Doctor", text: "healthy" });
+  assert.equal(runs[0].cmd, "/usr/local/bin/adk");
+  assert.deepEqual(runs[0].args, ["doctor"]);
+  assert.equal(runs[0].opts.shell, false);
+});
+
+test("probeAwStack probes all canonical aw* binaries in parallel and summarizes install state", async () => {
+  const installedMap = {
+    adk: "C:\\bin\\adk.exe",
+    awsh: "C:\\bin\\awsh.exe",
+    awm: "C:\\bin\\awm.exe",
+    awtunnel: "C:\\bin\\awtunnel.exe",
+    awnode: "C:\\bin\\awnode.exe",
+  };
+  const seen = [];
+  const res = await aw.probeAwStack({
+    resolve: async (bin) => {
+      seen.push(bin);
+      if (bin === "awshare") throw new Error("probe error");
+      return installedMap[bin] || null;
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.total, 10);
+  assert.equal(res.installedCount, 5);
+  assert.deepEqual(
+    res.tools.map((t) => t.bin),
+    ["adk", "awsh", "awm", "awgraph", "awgit", "awsettings", "awrecover", "awshare", "awtunnel", "awnode"]
+  );
+  assert.equal(seen.length, 10);
+
+  const awdk = res.tools.find((t) => t.bin === "adk");
+  assert.deepEqual(awdk, {
+    id: "awdk",
+    bin: "adk",
+    installed: true,
+    path: "C:\\bin\\adk.exe",
+    verb: "aw-doctor",
+    needsArg: false,
+    title: "awdk Doctor",
+  });
+
+  const awsh = res.tools.find((t) => t.bin === "awsh");
+  assert.deepEqual(awsh, {
+    id: "awsh",
+    bin: "awsh",
+    installed: true,
+    path: "C:\\bin\\awsh.exe",
+    verb: "aw-sessions",
+    needsArg: false,
+    title: "Harness Sessions",
+  });
+
+  const awm = res.tools.find((t) => t.bin === "awm");
+  assert.equal(awm.needsArg, true);
+  assert.equal(awm.verb, "aw-recall");
+
+  const awshare = res.tools.find((t) => t.bin === "awshare");
+  assert.equal(awshare.installed, false);
+  assert.equal(awshare.path, null);
+
+  // Also verify execFile/platform path skips .cmd shims
+  const execFile = (_finder, [bin], _opts, cb) => {
+    if (bin === "adk") return cb(null, "C:\\shims\\adk.cmd\r\nC:\\bin\\adk.exe\r\n");
+    if (bin === "awnode") return cb(null, "C:\\shims\\awnode.cmd\r\n");
+    cb(new Error("not found"), "");
+  };
+  const winRes = await aw.probeAwStack({ execFile, platform: "win32" });
+  assert.equal(winRes.ok, true);
+  assert.equal(winRes.installedCount, 1);
+  assert.equal(winRes.tools.find((t) => t.bin === "adk").path, "C:\\bin\\adk.exe");
+  assert.equal(winRes.tools.find((t) => t.bin === "awnode").installed, false);
+});

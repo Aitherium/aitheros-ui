@@ -80,7 +80,37 @@ const AW_VERBS = Object.freeze({
       return ["publish", s];
     },
   }),
+  "aw-doctor": Object.freeze({
+    bin: "adk", needsArg: false, title: "awdk Doctor",
+    argv: () => ["doctor"],
+  }),
+  "aw-sessions": Object.freeze({
+    bin: "adk", needsArg: false, title: "Harness Sessions",
+    argv: () => ["harness", "sessions"],
+  }),
+  "aw-tunnel": Object.freeze({
+    bin: "awtunnel", needsArg: false, title: "AitherTunnel Status",
+    argv: () => ["status"],
+  }),
+  "aw-node": Object.freeze({
+    bin: "awnode", needsArg: false, title: "AitherNode Status",
+    argv: () => ["status"],
+  }),
 });
+
+/** Canonical aw* stack binaries probed by `probeAwStack`. */
+const AW_STACK_TOOLS = Object.freeze([
+  Object.freeze({ id: "awdk", bin: "adk", verb: "aw-doctor" }),
+  Object.freeze({ id: "awsh", bin: "awsh", verb: "aw-sessions" }),
+  Object.freeze({ id: "awm", bin: "awm", verb: "aw-recall" }),
+  Object.freeze({ id: "awgraph", bin: "awgraph", verb: "aw-graph" }),
+  Object.freeze({ id: "awgit", bin: "awgit", verb: "aw-git" }),
+  Object.freeze({ id: "awsettings", bin: "awsettings", verb: "aw-settings" }),
+  Object.freeze({ id: "awrecover", bin: "awrecover", verb: "aw-recover" }),
+  Object.freeze({ id: "awshare", bin: "awshare", verb: "aw-share" }),
+  Object.freeze({ id: "awtunnel", bin: "awtunnel", verb: "aw-tunnel" }),
+  Object.freeze({ id: "awnode", bin: "awnode", verb: "aw-node" }),
+]);
 
 /** Split typed text into tokens; "double quotes" keep spaces. Pure. */
 function splitArgs(text) {
@@ -179,4 +209,37 @@ async function runAw(verb, arg, {
   });
 }
 
-module.exports = { AW_VERBS, TIMEOUT_MS, OUTPUT_MAX, plan, cleanArg, splitArgs, parseRestoreArg, resolveBin, runAw, clip };
+/**
+ * Probe PATH availability in parallel for the canonical aw* stack binaries.
+ */
+async function probeAwStack({
+  resolve = null,
+  execFile = require("node:child_process").execFile,
+  platform = process.platform,
+} = {}) {
+  const find = resolve || ((b) => resolveBin(b, { execFile, platform }));
+  const tools = await Promise.all(
+    AW_STACK_TOOLS.map(async (entry) => {
+      let found = null;
+      try {
+        found = (await find(entry.bin)) || null;
+      } catch {
+        found = null;
+      }
+      const spec = AW_VERBS[entry.verb] || {};
+      return {
+        id: entry.id,
+        bin: entry.bin,
+        installed: Boolean(found),
+        path: found,
+        verb: entry.verb,
+        needsArg: Boolean(spec.needsArg),
+        title: spec.title || entry.id,
+      };
+    })
+  );
+  const installedCount = tools.filter((t) => t.installed).length;
+  return { ok: true, installedCount, total: tools.length, tools };
+}
+
+module.exports = { AW_VERBS, AW_STACK_TOOLS, TIMEOUT_MS, OUTPUT_MAX, plan, cleanArg, splitArgs, parseRestoreArg, resolveBin, runAw, probeAwStack, clip };

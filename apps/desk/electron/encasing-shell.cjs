@@ -29,6 +29,8 @@ const winFx = require("./window-fx-win.cjs");
 const orbVision = require("./orb-vision.cjs");
 const voiceSynth = require("./voice-synth.cjs");
 const shellTelemetry = require("./shell-telemetry.cjs");
+const harnessBridge = require("./harness-bridge.cjs");
+const awCli = require("./aw-cli.cjs");
 
 function resolveAwkitSurface(filename, { surfacesDir = process.env.AWKIT_SHELL_SURFACES_DIR } = {}) {
   const clean = path.basename(String(filename || ""));
@@ -2134,13 +2136,24 @@ function createEncasingShell({
     if (cmd === "shell.hotbar") { void toggleHotbar(); return; }
     if (cmd === "gargbot.open" || cmd === "gargbot.show") { openGargbot(); return; }
     if (cmd === "gargbot.hide") { hideGargbot(); return; }
-    if (cmd === "aw.settings.sync" || cmd === "aw.recover.list" || cmd === "aw.share.status") {
+    if (
+      cmd === "aw.settings.sync"
+      || cmd === "aw.recover.list"
+      || cmd === "aw.share.status"
+      || cmd === "aw.doctor"
+      || cmd === "aw.tunnel.status"
+      || cmd === "aw.node.status"
+      || cmd === "aw.sessions"
+    ) {
       try {
-        const awCli = require("./aw-cli.cjs");
         const verbMap = {
           "aw.settings.sync": ["aw-settings", ""],
           "aw.recover.list": ["aw-recover", String(arg || path.join(homeDir, ".aither", "snapshots"))],
           "aw.share.status": ["aw-share", String(arg || "")],
+          "aw.doctor": ["aw-doctor", ""],
+          "aw.tunnel.status": ["aw-tunnel", ""],
+          "aw.node.status": ["aw-node", ""],
+          "aw.sessions": ["aw-sessions", ""],
         };
         const [verb, verbArg] = verbMap[cmd];
         if (cmd === "aw.share.status" && !verbArg) {
@@ -2169,6 +2182,8 @@ function createEncasingShell({
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }
     if (cmd === "shell.system") { void openRight("system"); return; }
+    if (cmd === "shell.harness") { void openRight("harness"); return; }
+    if (cmd === "shell.awstack") { void openRight("harness"); return; }
     if (cmd === "shell.model-posture") {
       if (Menu && typeof Menu.buildFromTemplate === "function") {
         try {
@@ -2388,7 +2403,32 @@ function createEncasingShell({
     }
     if (cmd === "terminal.open") {
       if (process.platform === "win32") {
-        try { spawn("wt.exe", [], { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
+        const cleanLabel = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80);
+        let wtArgs = ["-w", "0", "nt", "--title", "✦ awsh", "--suppressApplicationTitle"];
+        if (typeof arg === "string" && cleanLabel(arg)) {
+          const raw = cleanLabel(arg);
+          const tabTitle = raw.startsWith("✦") ? raw : `✦ ${raw}`;
+          wtArgs = ["-w", "0", "nt", "--title", tabTitle, "--suppressApplicationTitle", "powershell.exe"];
+        } else if (arg && typeof arg === "object") {
+          const title = cleanLabel(arg.title);
+          const sessionId = cleanLabel(arg.sessionId);
+          const harness = cleanLabel(arg.harness);
+          const agent = cleanLabel(arg.agent);
+          const cwd = typeof arg.cwd === "string" ? arg.cwd.trim() : "";
+          let tabTitle = "✦ awsh";
+          if (title) {
+            tabTitle = title.startsWith("✦") ? title : `✦ ${title}`;
+          } else if (sessionId) {
+            const prefix = [harness || "awsh", agent].filter(Boolean).join("/");
+            tabTitle = `✦ ${prefix} · ${sessionId.slice(0, 8)}`;
+          } else if (harness || agent) {
+            tabTitle = `✦ ${[harness || "awsh", agent].filter(Boolean).join(" · ")}`;
+          } else if (cwd) {
+            tabTitle = `✦ ${path.basename(cwd) || "awsh"}`;
+          }
+          wtArgs = ["-w", "0", "nt", "--title", tabTitle, "--suppressApplicationTitle", ...(cwd ? ["-d", cwd] : []), "powershell.exe"];
+        }
+        try { spawn("wt.exe", wtArgs, { detached: true, stdio: "ignore" }).unref(); return; } catch { /* fall through */ }
       } else if (hyprAdapter && typeof hyprAdapter.openTerminal === "function") {
         if (hyprAdapter.openTerminal()) return;
       }
@@ -2992,6 +3032,84 @@ function createEncasingShell({
         return { ok: Boolean(tok), token: tok };
       } catch {
         return { ok: false, token: "" };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-health", async () => {
+      try {
+        return await harnessBridge.getHarnessHealth();
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-sessions", async () => {
+      try {
+        return await harnessBridge.listUnifiedSessions();
+      } catch (err) {
+        return { ok: false, sessions: [], error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-swarms", async () => {
+      try {
+        return await harnessBridge.listSwarms();
+      } catch (err) {
+        return { ok: false, swarms: [], error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-spawn", async (_e, opts = {}) => {
+      try {
+        const safeOpts = opts && typeof opts === "object" ? opts : {};
+        return await harnessBridge.spawnSession(safeOpts);
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-steer", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        const opts = p.submit !== undefined ? { submit: Boolean(p.submit) } : undefined;
+        return await harnessBridge.steerSession(p.sessionId, p.text, opts);
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-interrupt", async (_e, payload = {}) => {
+      try {
+        const sid = typeof payload === "string" ? payload : (payload && typeof payload === "object" ? payload.sessionId : "");
+        return await harnessBridge.interruptSession(sid);
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-tail", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        return harnessBridge.getSessionTail(String(p.transcriptPath || ""), { maxLines: Number(p.maxLines) || 60 });
+      } catch (err) {
+        return { ok: false, lines: [], error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-dispatch", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        const { text = "", ...rest } = p;
+        return await harnessBridge.dispatchPrompt(String(text || ""), rest);
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:aw-stack-probe", async () => {
+      try {
+        return await awCli.probeAwStack();
+      } catch (err) {
+        return { ok: false, tools: [], error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:aw-verb", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        return await awCli.runAw(String(p.verb || ""), String(p.arg || ""));
+      } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
       }
     });
     ipcMain.handle("aither-shell:pulse", () => fetchJson("https://pulse.aitherium.com/status", 3500));

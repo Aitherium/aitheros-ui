@@ -219,16 +219,35 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
   const botStackPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "aw-bot-stack-manifest.json");
   assert.ok(fs.existsSync(botStackPath), "Missing canonical aw-bot-stack-manifest.json");
   const botStack = JSON.parse(fs.readFileSync(botStackPath, "utf8"));
-  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode"]) {
+  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode", "awdk", "awsh"]) {
     assert.ok(botStack.capabilities && botStack.capabilities[cap], `aw-bot-stack-manifest.json missing capability: ${cap}`);
   }
   const gargHtml = fs.readFileSync(awkit.resolveSurfacePath("gargbot"), "utf8");
   assert.match(gargHtml, /data-cmd="aw\.settings\.sync"/, "gargbot-shell.html must expose awsettings sync");
   assert.match(gargHtml, /data-cmd="aw\.recover\.list"/, "gargbot-shell.html must expose awrecover snapshots");
   assert.match(gargHtml, /data-cmd="aw\.share\.status"/, "gargbot-shell.html must expose awshare bundles");
+
+  const rightHtml = fs.readFileSync(awkit.resolveSurfacePath("right"), "utf8");
+  assert.match(rightHtml, /data-tab="harness"/, 'encasing-shell-right.html must expose data-tab="harness"');
+  assert.match(rightHtml, /id="awStackGrid"/, "encasing-shell-right.html must expose #awStackGrid");
+
+  const leftHtml = fs.readFileSync(awkit.resolveSurfacePath("left"), "utf8");
+  assert.match(leftHtml, /shell\.harness/, "encasing-shell-left.html must wire shell.harness");
+
+  for (const [label, html] of [["right", rightHtml], ["left", leftHtml]]) {
+    const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scripts.length > 0, `encasing-shell-${label}.html must contain a <script> block`);
+    for (const [, code] of scripts) {
+      assert.doesNotThrow(() => new Function(code), `encasing-shell-${label}.html inline script has syntax error`);
+    }
+  }
+
+  const harnessBridgePath = path.join(syncTool.UI_ROOT, "apps", "desk", "electron", "harness-bridge.cjs");
+  assert.ok(fs.existsSync(harnessBridgePath), "Missing apps/desk/electron/harness-bridge.cjs");
+
   if (fs.existsSync(path.join(deskRoot, "electron", "aw-cli.cjs"))) {
     const awCliSrc = fs.readFileSync(path.join(deskRoot, "electron", "aw-cli.cjs"), "utf8");
-    for (const verb of ['"aw-settings"', '"aw-recover"', '"aw-share"', '"aw-recall"']) {
+    for (const verb of ['"aw-settings"', '"aw-recover"', '"aw-share"', '"aw-recall"', '"aw-doctor"', '"aw-tunnel"', '"aw-node"']) {
       assert.ok(awCliSrc.includes(verb), `aw-cli.cjs missing ${verb}`);
     }
   }

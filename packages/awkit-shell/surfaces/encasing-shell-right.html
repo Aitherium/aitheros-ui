@@ -31,10 +31,11 @@
   }
   .icon-btn { padding: 4px 8px; border-radius: 7px; color: #8A94B0; border: 1px solid transparent; }
   .icon-btn:hover { background: #141824; color: #FFF; border-color: #1E2433; }
-  .tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .tabs { display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; }
   .tab {
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 7px;
-    padding: 5px 4px; color: #8A94B0; font-weight: 600; font-size: 11px;
+    padding: 5px 2px; color: #8A94B0; font-weight: 600; font-size: 10.5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .tab.active { background: color-mix(in srgb, var(--accent-primary, #00E5FF) 14%, transparent); border-color: var(--accent-primary, #00E5FF); color: var(--accent-primary, #00E5FF); }
   .pill-grid { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -73,12 +74,13 @@
   .msg.ai { align-self: flex-start; background: rgba(0,229,255,0.08); border: 1px solid rgba(0,229,255,0.22); }
   .chk { display: flex; align-items: center; gap: 6px; color: #8A94B0; font-size: 11.5px; cursor: pointer; }
   .composer { display: flex; gap: 6px; }
-  input[type="text"], textarea {
+  input[type="text"], textarea, select {
     background: #0C0E13; color: #E8F0F8; border: 1px solid #1E2433;
     border-radius: 8px; padding: 7px 9px; font: inherit; outline: none;
   }
-  input[type="text"] { flex: 1; }
-  input[type="text"]:focus, textarea:focus { border-color: #00E5FF; }
+  input[type="text"] { flex: 1; min-width: 0; }
+  select { padding: 6px 7px; font-size: 11.5px; cursor: pointer; }
+  input[type="text"]:focus, textarea:focus, select:focus { border-color: #00E5FF; }
   .primary {
     background: rgba(0,229,255,0.16); border: 1px solid rgba(0,229,255,0.55);
     border-radius: 8px; padding: 7px 14px; color: #00E5FF; font-weight: 700;
@@ -104,6 +106,75 @@
   }
   body.minimized .side { display: none; }
   body.minimized .mini-handle { display: block; }
+  /* Harness + aw* Stack Cockpit */
+  .dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+    background: #64748B;
+  }
+  .dot.ok { background: #4ADE80; box-shadow: 0 0 6px rgba(74,222,128,0.55); }
+  .dot.warn { background: #F59E0B; box-shadow: 0 0 6px rgba(245,158,11,0.5); }
+  .dot.off { background: #FB7185; }
+  .dot.dim { background: #475569; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 5px;
+    font: 600 9.5px/1.3 "JetBrains Mono", monospace; border: 1px solid #25304A;
+    background: #141A29; color: #94A3B8; white-space: nowrap;
+  }
+  .badge.harness { color: var(--accent-primary, #00E5FF); border-color: rgba(0,229,255,0.35); background: rgba(0,229,255,0.09); }
+  .badge.st-working { color: #4ADE80; border-color: rgba(74,222,128,0.4); background: rgba(74,222,128,0.12); }
+  .badge.st-waiting { color: #F59E0B; border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.13); }
+  .badge.st-idle { color: #94A3B8; border-color: #25304A; background: #141A29; }
+  .btn-xs {
+    background: #121622; border: 1px solid #222B3E; border-radius: 6px;
+    padding: 3px 7px; color: #DCE6F2; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  }
+  .btn-xs:hover { background: #182032; border-color: rgba(0,229,255,0.45); color: #FFF; }
+  .btn-xs.accent { color: #00E5FF; border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.12); }
+  .btn-xs.accent:hover { background: rgba(0,229,255,0.22); }
+  .btn-xs.danger { color: #FB7185; border-color: rgba(251,113,133,0.4); background: rgba(251,113,133,0.1); }
+  .btn-xs.danger:hover { background: rgba(251,113,133,0.2); }
+  .btn-xs:disabled { opacity: 0.45; cursor: not-allowed; }
+  .sess-card { gap: 6px; }
+  .sess-hdr { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .sess-title { font-weight: 600; font-size: 11.5px; color: #E8F0F8; flex: 1; min-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess-meta { color: #8A94B0; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .steer-row { display: flex; gap: 4px; align-items: center; }
+  .steer-row input[type="text"] { padding: 4px 7px; font-size: 11px; border-radius: 6px; }
+  .tail-box {
+    background: #07080B; border: 1px solid #1E2433; border-radius: 7px;
+    padding: 6px 8px; max-height: 150px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-word; color: #CBD5E1; font-size: 10.5px;
+  }
+  .aw-pill {
+    background: #0C0E13; border: 1px solid #1E2433; border-radius: 6px;
+    padding: 4px 7px; color: #CBD5E1; font: 600 10.5px/1.15 "JetBrains Mono", monospace;
+    gap: 5px;
+  }
+  .aw-pill:hover { border-color: var(--accent-primary, #00E5FF); color: #FFF; background: #141824; }
+  .aw-pill.missing { opacity: 0.48; color: #64748B; }
+  .aw-pill.selected { background: rgba(0,229,255,0.14); border-color: var(--accent-primary, #00E5FF); color: var(--accent-primary, #00E5FF); }
+  .aw-output {
+    background: #07080B; border: 1px solid #1E2433; border-radius: 8px;
+    padding: 7px 9px; max-height: 170px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-word; color: #CBD5E1;
+  }
+  .aw-output::-webkit-scrollbar, .tail-box::-webkit-scrollbar { width: 4px; }
+  .aw-output::-webkit-scrollbar-thumb, .tail-box::-webkit-scrollbar-thumb { background: #252D40; border-radius: 4px; }
+  .msg-badge {
+    display: inline-block; margin-bottom: 4px; padding: 1px 6px; border-radius: 5px;
+    font: 600 9.5px/1.3 "JetBrains Mono", monospace;
+    background: rgba(0,229,255,0.14); border: 1px solid rgba(0,229,255,0.38); color: #00E5FF;
+  }
+  .chk-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border-radius: 6px; border: 1px solid #1E2433; background: #0C0E13;
+    color: #94A3B8; font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: border-color 90ms ease, background 90ms ease, color 90ms ease;
+  }
+  .chk-pill:has(input:checked) {
+    border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.14); color: #00E5FF;
+  }
+  .chk-pill input { margin: 0; accent-color: #00E5FF; }
 </style>
 </head>
 <body>
@@ -117,6 +188,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="connect">Copilot</button>
+    <button class="tab" data-tab="harness">Harness</button>
     <button class="tab" data-tab="spirits">Spirits</button>
     <button class="tab" data-tab="system">System</button>
     <button class="tab" data-tab="inbox">Inbox</button>
@@ -132,15 +204,16 @@
       <button class="action-btn" data-cmd="spirit.atlas">◈ Atlas PM</button>
     </div>
     <div class="thread" id="thread">
-      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
+      <div class="msg sys">✦ AitherOS awcopilot active. Ask Aither below, use @agent /skill or /aw &lt;verb&gt;, click 🎙 Dictate to speak into any Windows app with real-time awzeal AI cleanup, or link another device.</div>
     </div>
-    <div class="row" style="align-items:center;justify-content:space-between;">
+    <div class="row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;">
       <label class="chk"><input type="checkbox" id="speakChk" /> Speak replies</label>
+      <label class="chk-pill" title="Route prompts directly through AitherOS Harness"><input type="checkbox" id="harnessDispatchChk" /> ⚡ Harness</label>
       <label class="chk"><input type="checkbox" id="autoRelistenChk" /> Auto-relisten</label>
       <span class="muted" id="voiceStatusLbl">idle</span>
     </div>
     <div class="composer">
-      <input type="text" id="chatInput" placeholder="Ask Aither…" />
+      <input type="text" id="chatInput" placeholder="Ask Aither, @agent, /skill, or /aw &lt;verb&gt;…" />
       <button class="primary" id="askBtn">Ask</button>
     </div>
     <div class="card">
@@ -154,11 +227,75 @@
     </div>
   </div>
 
-  <!-- TAB 2: SPIRITS -->
+  <!-- TAB 2: HARNESS + AW* STACK COCKPIT -->
+  <div class="pane" id="pane-harness">
+    <div class="card" id="harnessHealthCard">
+      <div class="row" style="align-items:center;justify-content:space-between;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="dot dim" id="harnessDot"></span>
+          <b id="harnessSvcTitle">Harness Daemon (:8362/:8363)</b>
+        </div>
+        <button type="button" class="btn-xs" id="harnessRefreshBtn" title="Refresh Harness &amp; aw* Stack">↻ Refresh</button>
+      </div>
+      <div class="muted mono" id="harnessHealthMeta">Probing harness daemon…</div>
+      <div class="pill-grid" id="harnessInstalledPills"></div>
+    </div>
+
+    <div class="card" id="quickSpawnCard">
+      <div class="sec" style="margin-top:0;">QUICK SPAWN</div>
+      <div class="row">
+        <select id="spawnHarnessSel" title="Select harness">
+          <option value="awdk">awdk</option>
+          <option value="aither">aither</option>
+          <option value="hermes-ultra">hermes-ultra</option>
+        </select>
+        <input type="text" id="spawnAgentInput" placeholder="@agent (optional)" style="flex:0.85;" />
+      </div>
+      <div class="row">
+        <input type="text" id="spawnPromptInput" placeholder="Task prompt to spawn…" />
+        <button type="button" class="primary" id="spawnBtn" style="padding:6px 10px;white-space:nowrap;">⚡ Spawn</button>
+      </div>
+      <div class="muted" id="spawnStatus">Ready to spawn a live harness session.</div>
+    </div>
+
+    <div class="sec" id="harnessSessionsTitle">LIVE SESSIONS (0)</div>
+    <div id="harnessSessionsList" style="display:flex;flex-direction:column;gap:6px;">
+      <div class="card muted">Loading live sessions…</div>
+    </div>
+
+    <div class="sec" id="harnessSwarmsTitle">SWARMS (0)</div>
+    <div id="harnessSwarmsList" style="display:flex;flex-direction:column;gap:5px;">
+      <div class="card muted">No active swarms.</div>
+    </div>
+
+    <div class="sec" id="awStackTitle">AW* STACK CONTROL GRID</div>
+    <div class="card" style="gap:6px;">
+      <div class="pill-grid" id="awStackGrid">
+        <span class="muted">Probing aw* CLI stack…</span>
+      </div>
+      <div class="row" style="align-items:center;">
+        <input type="text" id="awStackArgInput" placeholder="Select a tool pill above or enter arg…" style="padding:5px 8px;font-size:11px;" />
+        <button type="button" class="btn-xs accent" id="awStackRunBtn" style="padding:5px 9px;">Run</button>
+      </div>
+      <div class="aw-output mono" id="awStackOutput">Click an aw* pill to execute a verb or enter an argument.</div>
+    </div>
+  </div>
+
+  <!-- TAB 3: SPIRITS -->
   <div class="pane" id="pane-spirits"></div>
 
-  <!-- TAB 3: REAL SYSTEM + FLEET PULSE + ANDROID MDM PARITY -->
+  <!-- TAB 4: REAL SYSTEM + FLEET PULSE + ANDROID MDM PARITY -->
   <div class="pane" id="pane-system">
+    <div class="sec" style="margin-top:0;">AW* STACK &amp; HARNESS</div>
+    <div class="card" id="sysHarnessCard">
+      <div class="row" style="align-items:center;justify-content:space-between;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="dot dim" id="sysHarnessDot"></span>
+          <span class="mono" id="sysHarnessSummary">Probing harness &amp; aw* stack…</span>
+        </div>
+        <button type="button" class="btn-xs accent" id="jumpHarnessBtn">⚡ Harness →</button>
+      </div>
+    </div>
     <div class="card mono" id="hwCard">Reading GPU & host telemetry…</div>
     <div class="card mono" id="fleetCard">Querying pulse.aitherium.com…</div>
     <div class="sec">FLEET · AITHERMESH TARGET</div>
@@ -226,14 +363,18 @@
 
   function selectTab(id) {
     const raw = String(id || "").trim().toLowerCase();
-    const norm = (raw === "chat" || raw === "messenger") ? "connect" : raw;
+    const norm = (raw === "chat" || raw === "messenger") ? "connect" : (raw === "aw" ? "harness" : raw);
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === norm));
     document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === `pane-${norm}`));
     if (raw === "chat" || raw === "messenger") {
       setTimeout(() => { try { document.getElementById("chatInput")?.focus(); } catch {} }, 40);
     }
+    if (norm === "harness") {
+      void refreshHarness(false);
+    }
   }
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
+  document.getElementById("jumpHarnessBtn")?.addEventListener("click", () => selectTab("harness"));
   api.onTab?.((t) => {
     if (t === "__right_min") { document.body.classList.add("minimized"); return; }
     if (t === "__right_max") { document.body.classList.remove("minimized"); return; }
@@ -261,6 +402,7 @@
   const thread = document.getElementById("thread");
   const input = document.getElementById("chatInput");
   const speakChk = document.getElementById("speakChk");
+  const harnessDispatchChk = document.getElementById("harnessDispatchChk");
   const autoRelistenChk = document.getElementById("autoRelistenChk");
   const voiceStatusLbl = document.getElementById("voiceStatusLbl");
   function appendMsg(cls, txt) {
@@ -270,11 +412,77 @@
     thread.appendChild(d);
     thread.scrollTop = thread.scrollHeight;
   }
+  function appendRichMsg(cls, badgeText, bodyText, isMono) {
+    const d = document.createElement("div");
+    d.className = `msg ${cls}`;
+    if (badgeText) {
+      const b = document.createElement("div");
+      b.className = "msg-badge";
+      b.textContent = badgeText;
+      d.appendChild(b);
+    }
+    const body = document.createElement("div");
+    if (isMono) body.className = "mono";
+    body.textContent = bodyText;
+    d.appendChild(body);
+    thread.appendChild(d);
+    thread.scrollTop = thread.scrollHeight;
+  }
   async function sendChat() {
     const q = input.value.trim();
     if (!q) return;
     input.value = "";
     appendMsg("me", q);
+
+    // 1. /aw <verb> [arg] inline CLI verb dispatch
+    const awMatch = q.match(/^\/aw(?:\s+([^\s]+))?(?:\s+([\s\S]+))?$/i);
+    if (awMatch) {
+      const rawVerb = (awMatch[1] || "").trim();
+      const arg = (awMatch[2] || "").trim();
+      if (!rawVerb) {
+        appendRichMsg("ai", "⚡ /aw", "Usage: /aw <verb> [arg] (e.g. /aw doctor, /aw git, /aw recall query)", true);
+        if (voiceStatusLbl) voiceStatusLbl.textContent = "idle";
+        return;
+      }
+      const verb = rawVerb.toLowerCase().startsWith("aw-") ? rawVerb.toLowerCase() : `aw-${rawVerb.toLowerCase()}`;
+      if (voiceStatusLbl) voiceStatusLbl.textContent = `running ${verb}…`;
+      const res = await api.runAwVerb?.(verb, arg).catch((e) => ({ ok: false, text: String(e) }));
+      if (!res) {
+        appendRichMsg("ai", `⚡ ${verb}`, "aw* verb runner is unavailable.", true);
+      } else if (res.needsArg) {
+        appendRichMsg("ai", `⚡ ${res.title || verb}`, res.text || `Argument required. Example: /aw ${rawVerb} <arg>`, true);
+      } else if (res.missing) {
+        appendRichMsg("ai", `⚡ ${res.title || verb}`, res.text || `Tool not installed for ${verb}.`, true);
+      } else {
+        appendRichMsg("ai", `⚡ ${res.title || verb}${res.ok === false ? " · error" : ""}`, res.text || "(no output)", true);
+      }
+      if (voiceStatusLbl) voiceStatusLbl.textContent = "idle";
+      return;
+    }
+
+    // 2. @agent, /skill, or Harness mode toggle dispatch (with fallback to api.ask)
+    const forceHarness = Boolean(harnessDispatchChk?.checked);
+    const isHarnessSyntax = /^@[a-z0-9_.-]+/i.test(q) || /^\/[a-z0-9_.-]+/i.test(q);
+    if ((forceHarness || isHarnessSyntax) && typeof api.dispatchHarnessPrompt === "function") {
+      if (voiceStatusLbl) voiceStatusLbl.textContent = "harness…";
+      const res = await api.dispatchHarnessPrompt(q, { forceHarness }).catch((e) => ({ ok: false, error: String(e) }));
+      if (res && res.ok && res.routed !== false) {
+        const sessId = typeof res.session === "string"
+          ? res.session
+          : (res.session?.sessionId || res.session?.session_id || res.session?.id || "");
+        const hName = (res.session && typeof res.session === "object" && res.session.harness) ? res.session.harness : "";
+        const parts = ["⚡ Harness"];
+        if (hName) parts.push(hName);
+        if (sessId) parts.push(String(sessId).slice(0, 12));
+        if (res.verdict) parts.push(String(res.verdict));
+        appendRichMsg("ai", parts.join(" · "), res.reply || "(dispatched to harness)", false);
+        void refreshHarness(false);
+        if (voiceStatusLbl) voiceStatusLbl.textContent = "idle";
+        return;
+      }
+    }
+
+    // 3. Default / fallback AitherOS ask
     if (voiceStatusLbl) voiceStatusLbl.textContent = speakChk.checked ? "speaking…" : "thinking…";
     const ans = await api.ask?.(q, speakChk.checked).catch((e) => `(error: ${e})`);
     appendMsg("ai", ans || "(no reply)");
@@ -327,6 +535,468 @@
     clearTimeout(noteTimer);
     noteTimer = setTimeout(() => api.saveNotes?.(notesBox.value), 350);
   });
+
+  // Harness + aw* Stack Cockpit
+  const harnessDot = document.getElementById("harnessDot");
+  const harnessSvcTitle = document.getElementById("harnessSvcTitle");
+  const harnessHealthMeta = document.getElementById("harnessHealthMeta");
+  const harnessInstalledPills = document.getElementById("harnessInstalledPills");
+  const harnessRefreshBtn = document.getElementById("harnessRefreshBtn");
+  const spawnHarnessSel = document.getElementById("spawnHarnessSel");
+  const spawnAgentInput = document.getElementById("spawnAgentInput");
+  const spawnPromptInput = document.getElementById("spawnPromptInput");
+  const spawnBtn = document.getElementById("spawnBtn");
+  const spawnStatus = document.getElementById("spawnStatus");
+  const harnessSessionsTitle = document.getElementById("harnessSessionsTitle");
+  const harnessSessionsList = document.getElementById("harnessSessionsList");
+  const harnessSwarmsTitle = document.getElementById("harnessSwarmsTitle");
+  const harnessSwarmsList = document.getElementById("harnessSwarmsList");
+  const awStackTitle = document.getElementById("awStackTitle");
+  const awStackGrid = document.getElementById("awStackGrid");
+  const awStackArgInput = document.getElementById("awStackArgInput");
+  const awStackRunBtn = document.getElementById("awStackRunBtn");
+  const awStackOutput = document.getElementById("awStackOutput");
+  const sysHarnessDot = document.getElementById("sysHarnessDot");
+  const sysHarnessSummary = document.getElementById("sysHarnessSummary");
+
+  const openTails = new Map(); // sessionId -> { text, loading }
+  let selectedAwTool = null;
+  let lastAwProbe = null;
+  let lastHealthState = { ok: false, sessions: 0 };
+
+  function updateSysHarnessSummary() {
+    if (!sysHarnessSummary || !sysHarnessDot) return;
+    const online = Boolean(lastHealthState.ok);
+    sysHarnessDot.className = `dot ${online ? "ok" : "off"}`;
+    const sessCount = Number(lastHealthState.sessions || 0);
+    const awPart = lastAwProbe
+      ? ` · aw* ${lastAwProbe.installedCount ?? 0}/${lastAwProbe.total ?? (lastAwProbe.tools?.length || 0)}`
+      : "";
+    sysHarnessSummary.textContent = `${online ? "Daemon UP" : "Daemon OFF"} · ${sessCount} session${sessCount === 1 ? "" : "s"}${awPart}`;
+  }
+
+  function statusClassFor(rawStatus) {
+    const s = String(rawStatus || "idle").toLowerCase();
+    if (s.includes("work") || s.includes("run") || s.includes("active") || s.includes("busy")) return "st-working";
+    if (s.includes("wait") || s.includes("input") || s.includes("prompt") || s.includes("pause")) return "st-waiting";
+    return "st-idle";
+  }
+
+  function renderHarnessHealth(h) {
+    if (!harnessDot || !harnessHealthMeta) return;
+    const online = Boolean(h && h.ok);
+    const harnesses = Array.isArray(h?.harnesses_installed) ? h.harnesses_installed : [];
+    const sessCount = typeof h?.sessions === "number"
+      ? h.sessions
+      : (Array.isArray(h?.sessions) ? h.sessions.length : Number(h?.sessions || 0));
+    lastHealthState = { ok: online, sessions: sessCount };
+    harnessDot.className = `dot ${online ? "ok" : "off"}`;
+    if (harnessSvcTitle) {
+      const svc = h?.service || "Harness Daemon";
+      const url = h?.url ? ` (${String(h.url).replace(/^https?:\/\//, "")})` : " (:8362/:8363)";
+      harnessSvcTitle.textContent = `${svc}${url}`;
+    }
+    const metaParts = [online ? "ONLINE" : "OFFLINE", `${sessCount} active`];
+    if (h?.swarm_capacity != null) metaParts.push(`swarm cap ${h.swarm_capacity}`);
+    if (h?.note) metaParts.push(String(h.note));
+    harnessHealthMeta.textContent = metaParts.join(" · ");
+
+    if (harnessInstalledPills) {
+      harnessInstalledPills.innerHTML = "";
+      if (harnesses.length) {
+        for (const name of harnesses) {
+          const b = document.createElement("span");
+          b.className = "badge harness";
+          b.textContent = String(name);
+          harnessInstalledPills.appendChild(b);
+        }
+      } else {
+        const m = document.createElement("span");
+        m.className = "muted";
+        m.textContent = online ? "No harnesses reported." : "Start awsh daemon on :8362/:8363.";
+        harnessInstalledPills.appendChild(m);
+      }
+    }
+    updateSysHarnessSummary();
+  }
+
+  async function loadTailForSession(sessionId, transcriptPath, boxEl) {
+    if (!boxEl) return;
+    boxEl.textContent = "Loading transcript tail…";
+    const res = await api.tailHarnessSession?.(transcriptPath, 40).catch((e) => ({ ok: false, note: String(e) }));
+    let text = "(no transcript lines)";
+    if (res && Array.isArray(res.lines) && res.lines.length) {
+      text = res.lines.join("\n");
+    } else if (res && res.note) {
+      text = String(res.note);
+    } else if (!res) {
+      text = "tailHarnessSession unavailable.";
+    }
+    openTails.set(sessionId, text);
+    boxEl.textContent = text;
+    boxEl.scrollTop = boxEl.scrollHeight;
+  }
+
+  function renderHarnessSessions(res) {
+    if (!harnessSessionsList) return;
+    // Do not clobber active steer input while user is typing inside it
+    const activeEl = document.activeElement;
+    if (activeEl && harnessSessionsList.contains(activeEl) && activeEl.tagName === "INPUT") {
+      return;
+    }
+    const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+    if (harnessSessionsTitle) {
+      harnessSessionsTitle.textContent = `LIVE SESSIONS (${sessions.length})`;
+    }
+    if (sessions.length > (lastHealthState.sessions || 0)) {
+      lastHealthState.sessions = sessions.length;
+      updateSysHarnessSummary();
+    }
+    harnessSessionsList.innerHTML = "";
+    if (!sessions.length) {
+      const empty = document.createElement("div");
+      empty.className = "card muted";
+      empty.textContent = res?.note || "No live harness sessions.";
+      harnessSessionsList.appendChild(empty);
+      return;
+    }
+
+    for (const s of sessions) {
+      const sid = String(s.sessionId || s.session_id || s.id || "");
+      const harnessName = String(s.harness || s.kind || "awdk");
+      const rawStatus = String(s.status || s.state || "idle");
+      const title = String(s.title || s.focus || s.goal || sid || "Untitled session");
+      const cwd = String(s.cwd || s.workdir || "");
+      const lastAct = String(s.lastActivity || s.last_activity || s.updatedAt || s.updated_at || s.age || "");
+      const transcriptPath = s.transcriptPath || s.transcript_path || s.logPath || s.log_path || sid;
+
+      const card = document.createElement("div");
+      card.className = "card sess-card";
+
+      const hdr = document.createElement("div");
+      hdr.className = "sess-hdr";
+
+      const stBadge = document.createElement("span");
+      stBadge.className = `badge ${statusClassFor(rawStatus)}`;
+      stBadge.textContent = rawStatus;
+
+      const hBadge = document.createElement("span");
+      hBadge.className = "badge harness";
+      hBadge.textContent = harnessName;
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "sess-title";
+      titleEl.title = title;
+      titleEl.textContent = title;
+
+      hdr.appendChild(stBadge);
+      hdr.appendChild(hBadge);
+      hdr.appendChild(titleEl);
+      card.appendChild(hdr);
+
+      if (cwd || lastAct) {
+        const meta = document.createElement("div");
+        meta.className = "sess-meta mono";
+        meta.title = [cwd, lastAct].filter(Boolean).join(" · ");
+        meta.textContent = [cwd, lastAct].filter(Boolean).join(" · ");
+        card.appendChild(meta);
+      }
+
+      // Inline Steer row
+      const steerRow = document.createElement("div");
+      steerRow.className = "steer-row";
+
+      const steerInput = document.createElement("input");
+      steerInput.type = "text";
+      steerInput.placeholder = "Steer session…";
+
+      const sendBtn = document.createElement("button");
+      sendBtn.type = "button";
+      sendBtn.className = "btn-xs accent";
+      sendBtn.textContent = "Send";
+
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "btn-xs danger";
+      stopBtn.textContent = "Stop";
+      stopBtn.title = "Interrupt session";
+
+      const tailBtn = document.createElement("button");
+      tailBtn.type = "button";
+      tailBtn.className = "btn-xs";
+      tailBtn.textContent = openTails.has(sid) ? "Hide Tail" : "Tail";
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn-xs";
+      openBtn.textContent = "Open Tab";
+
+      const sessFeedback = document.createElement("div");
+      sessFeedback.className = "muted";
+      sessFeedback.style.display = "none";
+
+      async function doSteer() {
+        const txt = steerInput.value.trim();
+        if (!txt) return;
+        sendBtn.disabled = true;
+        sessFeedback.style.display = "block";
+        sessFeedback.textContent = "Steering…";
+        const r = await api.steerHarnessSession?.(sid, txt).catch((e) => ({ ok: false, error: String(e) }));
+        sendBtn.disabled = false;
+        if (r && r.ok) {
+          steerInput.value = "";
+          sessFeedback.textContent = "Steer sent.";
+          setTimeout(() => void refreshHarness(false), 450);
+        } else {
+          sessFeedback.textContent = (r && r.error) || "Steer failed.";
+        }
+      }
+      sendBtn.addEventListener("click", () => void doSteer());
+      steerInput.addEventListener("keydown", (e) => { if (e.key === "Enter") void doSteer(); });
+
+      stopBtn.addEventListener("click", async () => {
+        stopBtn.disabled = true;
+        sessFeedback.style.display = "block";
+        sessFeedback.textContent = "Interrupting…";
+        const r = await api.interruptHarnessSession?.(sid).catch((e) => ({ ok: false, error: String(e) }));
+        stopBtn.disabled = false;
+        sessFeedback.textContent = (r && r.ok) ? "Interrupt signal sent." : ((r && r.error) || "Interrupt failed.");
+        setTimeout(() => void refreshHarness(false), 450);
+      });
+
+      openBtn.addEventListener("click", () => {
+        api.run?.("terminal.open", { title, sessionId: sid, cwd, harness: harnessName });
+      });
+
+      const tailBox = document.createElement("div");
+      tailBox.className = "tail-box mono";
+      tailBox.style.display = openTails.has(sid) ? "block" : "none";
+      if (openTails.has(sid)) {
+        tailBox.textContent = openTails.get(sid);
+      }
+
+      tailBtn.addEventListener("click", async () => {
+        if (openTails.has(sid)) {
+          openTails.delete(sid);
+          tailBox.style.display = "none";
+          tailBtn.textContent = "Tail";
+        } else {
+          tailBox.style.display = "block";
+          tailBtn.textContent = "Hide Tail";
+          await loadTailForSession(sid, transcriptPath, tailBox);
+        }
+      });
+
+      steerRow.appendChild(steerInput);
+      steerRow.appendChild(sendBtn);
+      card.appendChild(steerRow);
+
+      const actRow = document.createElement("div");
+      actRow.className = "row";
+      actRow.style.flexWrap = "wrap";
+      actRow.appendChild(stopBtn);
+      actRow.appendChild(tailBtn);
+      actRow.appendChild(openBtn);
+      card.appendChild(actRow);
+
+      card.appendChild(sessFeedback);
+      card.appendChild(tailBox);
+      harnessSessionsList.appendChild(card);
+    }
+  }
+
+  function renderHarnessSwarms(res) {
+    if (!harnessSwarmsList) return;
+    const swarms = Array.isArray(res?.swarms) ? res.swarms : [];
+    if (harnessSwarmsTitle) {
+      harnessSwarmsTitle.textContent = `SWARMS (${swarms.length})`;
+    }
+    harnessSwarmsList.innerHTML = "";
+    if (!swarms.length) {
+      const empty = document.createElement("div");
+      empty.className = "card muted";
+      empty.textContent = res?.note || "No active swarms.";
+      harnessSwarmsList.appendChild(empty);
+      return;
+    }
+    for (const sw of swarms) {
+      const c = document.createElement("div");
+      c.className = "card";
+      const name = String(sw.name || sw.title || sw.id || "Swarm");
+      const status = String(sw.status || sw.state || "active");
+      const members = Array.isArray(sw.members) ? sw.members.length : (sw.agents ?? sw.size ?? sw.count ?? "");
+      const goal = String(sw.goal || sw.summary || sw.task || "");
+
+      const top = document.createElement("div");
+      top.className = "sess-hdr";
+      const st = document.createElement("span");
+      st.className = `badge ${statusClassFor(status)}`;
+      st.textContent = status;
+      const nm = document.createElement("span");
+      nm.className = "sess-title";
+      nm.textContent = name;
+      top.appendChild(st);
+      top.appendChild(nm);
+      if (members !== "") {
+        const cnt = document.createElement("span");
+        cnt.className = "badge";
+        cnt.textContent = `${members} agents`;
+        top.appendChild(cnt);
+      }
+      c.appendChild(top);
+      if (goal) {
+        const g = document.createElement("div");
+        g.className = "muted";
+        g.textContent = goal;
+        c.appendChild(g);
+      }
+      harnessSwarmsList.appendChild(c);
+    }
+  }
+
+  function highlightSelectedAwPill() {
+    if (!awStackGrid) return;
+    awStackGrid.querySelectorAll(".aw-pill").forEach((el) => {
+      el.classList.toggle("selected", Boolean(selectedAwTool && el.dataset.awId === selectedAwTool.id));
+    });
+  }
+
+  async function executeAwTool(tool, arg) {
+    if (!tool || !awStackOutput) return;
+    const verb = tool.verb || tool.id;
+    awStackOutput.textContent = `Running ${verb}${arg ? " " + arg : ""}…`;
+    const res = await api.runAwVerb?.(verb, arg || "").catch((e) => ({ ok: false, text: String(e) }));
+    if (!res) {
+      awStackOutput.textContent = "runAwVerb API unavailable.";
+      return;
+    }
+    if (res.needsArg) {
+      selectedAwTool = tool;
+      highlightSelectedAwPill();
+      if (awStackArgInput) {
+        awStackArgInput.placeholder = `Arg for ${verb} (${tool.title || tool.bin || tool.id})…`;
+        awStackArgInput.focus();
+      }
+      awStackOutput.textContent = res.text || `Enter an argument above for ${verb} and click Run.`;
+      return;
+    }
+    if (res.missing) {
+      awStackOutput.textContent = `[${res.title || verb}] Tool missing: ${res.text || tool.bin || tool.id}`;
+      return;
+    }
+    const header = `[${res.title || tool.title || verb}${res.ok === false ? " · error" : ""}]`;
+    awStackOutput.textContent = `${header}\n${res.text || "(no output)"}`;
+  }
+
+  function renderAwStack(probe) {
+    if (!awStackGrid) return;
+    lastAwProbe = probe || null;
+    updateSysHarnessSummary();
+    const tools = Array.isArray(probe?.tools) ? probe.tools : [];
+    const installedCount = probe?.installedCount ?? tools.filter((t) => t.installed).length;
+    const total = probe?.total ?? tools.length;
+    if (awStackTitle) {
+      awStackTitle.textContent = total ? `AW* STACK CONTROL GRID (${installedCount}/${total})` : "AW* STACK CONTROL GRID";
+    }
+    awStackGrid.innerHTML = "";
+    if (!tools.length) {
+      const m = document.createElement("span");
+      m.className = "muted";
+      m.textContent = "aw* stack probe unavailable.";
+      awStackGrid.appendChild(m);
+      return;
+    }
+    for (const tool of tools) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `aw-pill${tool.installed ? "" : " missing"}${selectedAwTool && selectedAwTool.id === tool.id ? " selected" : ""}`;
+      btn.dataset.awId = tool.id;
+      btn.title = `${tool.title || tool.bin || tool.id}${tool.path ? " · " + tool.path : ""}${tool.needsArg ? " (requires arg)" : ""}`;
+
+      const dot = document.createElement("span");
+      dot.className = `dot ${tool.installed ? "ok" : "dim"}`;
+
+      const lbl = document.createElement("span");
+      lbl.textContent = `${tool.id || tool.bin}${tool.needsArg ? " …" : ""}`;
+
+      btn.appendChild(dot);
+      btn.appendChild(lbl);
+      btn.addEventListener("click", () => {
+        selectedAwTool = tool;
+        highlightSelectedAwPill();
+        if (tool.needsArg) {
+          if (awStackArgInput) {
+            awStackArgInput.placeholder = `Arg for ${tool.verb || tool.id} (${tool.title || tool.bin || tool.id})…`;
+            awStackArgInput.focus();
+          }
+          if (awStackOutput) {
+            awStackOutput.textContent = `Selected ${tool.verb || tool.id} (${tool.title || tool.id}) — enter argument above and press Enter or Run.`;
+          }
+        } else {
+          void executeAwTool(tool, "");
+        }
+      });
+      awStackGrid.appendChild(btn);
+    }
+  }
+
+  async function runSelectedAwWithArg() {
+    const arg = String(awStackArgInput?.value || "").trim();
+    if (!selectedAwTool) {
+      if (awStackOutput) awStackOutput.textContent = "Select an aw* tool pill first.";
+      return;
+    }
+    await executeAwTool(selectedAwTool, arg);
+  }
+  awStackRunBtn?.addEventListener("click", () => void runSelectedAwWithArg());
+  awStackArgInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") void runSelectedAwWithArg(); });
+
+  async function doQuickSpawn() {
+    const harness = String(spawnHarnessSel?.value || "awdk");
+    const agent = String(spawnAgentInput?.value || "").trim().replace(/^@/, "");
+    const prompt = String(spawnPromptInput?.value || "").trim();
+    if (!prompt && !agent) {
+      if (spawnStatus) spawnStatus.textContent = "Enter a prompt or @agent to spawn.";
+      return;
+    }
+    if (spawnBtn) spawnBtn.disabled = true;
+    if (spawnStatus) spawnStatus.textContent = `Spawning ${harness}${agent ? " @" + agent : ""}…`;
+    const payload = {
+      harness,
+      agent: agent || undefined,
+      prompt: prompt || undefined,
+      title: (prompt || `@${agent}`).slice(0, 48),
+    };
+    const res = await api.spawnHarnessSession?.(payload).catch((e) => ({ ok: false, error: String(e) }));
+    if (spawnBtn) spawnBtn.disabled = false;
+    if (res && res.ok) {
+      if (spawnPromptInput) spawnPromptInput.value = "";
+      if (spawnStatus) spawnStatus.textContent = `Spawned session ${res.sessionId || "ok"}.`;
+      void refreshHarness(false);
+    } else {
+      if (spawnStatus) spawnStatus.textContent = (res && res.error) || "Spawn failed (daemon offline?).";
+    }
+  }
+  spawnBtn?.addEventListener("click", () => void doQuickSpawn());
+  spawnPromptInput?.addEventListener("keydown", (e) => { if (e.key === "Enter") void doQuickSpawn(); });
+
+  async function refreshHarness(forceAwProbe) {
+    try {
+      const [h, s, sw] = await Promise.all([
+        api.getHarnessHealth?.().catch(() => null),
+        api.listHarnessSessions?.().catch(() => null),
+        api.listSwarms?.().catch(() => null),
+      ]);
+      renderHarnessHealth(h);
+      renderHarnessSessions(s);
+      renderHarnessSwarms(sw);
+      if (forceAwProbe || !lastAwProbe) {
+        const probe = await api.probeAwStack?.().catch(() => null);
+        if (probe) renderAwStack(probe);
+      }
+    } catch {}
+  }
+  harnessRefreshBtn?.addEventListener("click", () => void refreshHarness(true));
 
   // Live Telemetry + Pulse + Inbox
   async function refresh() {
@@ -463,9 +1133,11 @@
           }));
         }
       }
+      await refreshHarness(false);
     } catch {}
   }
   refresh();
+  void refreshHarness(true);
   setInterval(refresh, 6000);
 })();
 </script>
