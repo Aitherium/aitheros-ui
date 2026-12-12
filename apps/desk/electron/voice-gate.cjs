@@ -57,7 +57,12 @@ const DANGLING = new Set([
 ]);
 
 /** How the desk can be addressed by name. */
-const ADDRESS = /^(?:(?:hey|hi|ok|okay|yo|hello|hay)\s+)?(?:aither|desk|computer)\b[\s,.!?:-]*/i;
+// Phonetic STT aliases for "Aither" (1:1 parity with Linux awnix-fairy-voice _WAKE_RE)
+const AITHER_PHONETIC = "aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither";
+const ADDRESS = new RegExp(
+  `^(?:(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)?(?:(?:${AITHER_PHONETIC}|desk|computer)\\b|(?<=\\b(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)either\\b|either(?=[,:!?]))[\\s,.!?:-]*`,
+  "i",
+);
 
 function normalize(text) {
   return String(text == null ? "" : text).replace(/\s+/g, " ").trim();
@@ -80,7 +85,8 @@ function stripAddress(text, wakeWord = "") {
   const said = normalize(text);
   const word = normalize(wakeWord).toLowerCase().replace(/[^a-z0-9 ]/g, "").trim();
   if (word) {
-    const re = new RegExp(`^(?:(?:hey|hi|ok|okay|yo|hello|hay)\\s+)?${word}[\\s,.!?:-]+`, "i");
+    const pattern = word === "aither" ? `(?:${AITHER_PHONETIC})` : word;
+    const re = new RegExp(`^(?:(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)?${pattern}\\b[\\s,.!?:-]*`, "i");
     const match = said.match(re);
     if (match) return { addressed: true, text: said.slice(match[0].length).trim() };
   }

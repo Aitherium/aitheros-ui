@@ -185,11 +185,14 @@ const VOICE_RULES = Object.freeze([
  * only an utterance that STARTS with it is acted on, and the word is stripped. Push-to-talk
  * is an explicit press, so it never needs one. Returns {pass, text}.
  */
+const AITHER_WAKE_ALT = "aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither";
+
 function wakeGate(said, { wakeWord = "", openMic = false } = {}) {
   const text = String(said || "").trim();
-  const word = String(wakeWord || "").trim().toLowerCase();
+  const word = String(wakeWord || "").trim().toLowerCase().replace(/[^a-z0-9 ]/g, "");
   if (!openMic || !word) return { pass: Boolean(text), text };
-  const re = new RegExp(`^(hey |ok |okay )?${word.replace(/[^a-z0-9 ]/g, "")}[\\s,.!?:]+`, "i");
+  const pattern = word === "aither" ? `(?:${AITHER_WAKE_ALT})` : word;
+  const re = new RegExp(`^(?:(?:hey|hi|ok|okay|yo|hello|hay)[\\s,]+)?${pattern}\\b[\\s,.!?:]+`, "i");
   const m = text.match(re);
   if (!m) return { pass: false, text: "" };
   return { pass: true, text: text.slice(m[0].length).trim() };
@@ -197,8 +200,9 @@ function wakeGate(said, { wakeWord = "", openMic = false } = {}) {
 
 function parseVoiceCommand(text) {
   const spoken = String(text || "").toLowerCase().replace(/[.!?,]+/g, " ").replace(/\s+/g, " ").trim();
-  const addressed = /^(hey |ok |okay )?(aither|desk)\s+/.test(spoken);
-  const raw = spoken.replace(/^(hey |ok |okay )?(aither|desk)\s+/, "").replace(/^(please |can you |could you )/, "")
+  const prefixRe = new RegExp(`^(?:(?:hey|hi|ok|okay)\\s+)?(?:${AITHER_WAKE_ALT}|desk)\\s+`);
+  const addressed = prefixRe.test(spoken);
+  const raw = spoken.replace(prefixRe, "").replace(/^(please |can you |could you )/, "")
     .replace(/ please$/, "").trim();
   if (!raw || raw.split(" ").length > 6) return null;
   const send = raw.match(/^send (it |this |that )?to (.+)$/);

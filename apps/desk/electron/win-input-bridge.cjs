@@ -122,8 +122,8 @@ function parseDictation(raw) {
   const original = String(raw || "").trim();
   if (isHallucination(original)) return { kind: "empty" };
 
-  // Strip optional polite wake prefix like "hey," / "aither," / "hey aither,"
-  const stripped = original.replace(/^(?:hey(?:\s+aither)?|aither|ok\s+aither)[,\s]+/i, "").trim();
+  // Strip optional polite wake prefix like "hey," / "aither," / "hey aether,"
+  const stripped = original.replace(/^(?:(?:hey|hi|ok|okay)(?:\s+(?:aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither))?|(?:aither|aether|ether|ayther|eyther|eather|ather|aithor|aithur|ither))[,\s]+/i, "").trim();
   const norm = stripped.toLowerCase().replace(/[.!?]+$/g, "").trim();
 
   if (SIMPLE_VOICE_KEYS.has(norm)) {
