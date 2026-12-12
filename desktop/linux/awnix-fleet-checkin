@@ -968,6 +968,15 @@ def run_checkin(
 
     top_bar_mode, layout_mode = _read_desktop_modes(h)
     plan = _collect_artifact_plan(source_linux, h, top_bar_mode=top_bar_mode)
+    awkit_wake_manifest = source_linux.parent.parent / "packages" / "awkit-shell" / "shared" / "voice-wake-manifest.json"
+    if awkit_wake_manifest.is_file():
+        plan.append((
+            awkit_wake_manifest,
+            h / ".config" / "awnix" / "voice-wake-manifest.json",
+            0o644,
+            "awnix-config",
+            "awnix/voice-wake-manifest.json",
+        ))
     changed_files: List[str] = []
     changed_names: set[str] = set()
     unchanged_count = 0
