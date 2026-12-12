@@ -175,6 +175,11 @@ const BEADS = [
   { id: "watch", label: "AitherWatch :8082", role: "A2A v0.3 · health_check · Fleet Watchdog", pos: [0.05, 0.72, -0.45], color: "#34D399", links: ["awsh"], probed: false },
   { id: "awsh", label: "awsh :8362/:8363", role: "Local & Remote Harness Control Daemon", pos: [-0.95, -0.25, -0.42], color: "#22D3EE", links: ["awzeal-mux"], probed: true },
   { id: "demi", label: "Demiurge · 63 Agents", role: "Aitherium Roster + Composable aw* Bricks", pos: [0.98, -0.22, 0.38], color: "#A855F7", links: ["awzeal-mux"], probed: false },
+  { id: "shadowbroker-soc", label: "ShadowBroker SOC", role: "Autonomous SOC · 8 aw* Bricks (awdit Merkle + awseal Ed25519)", pos: [-0.72, 0.78, 0.48], color: "#FB7185", links: ["awzeal-mux", "sb-milano", "mcpgateway"], probed: true },
+  { id: "sb-milano", label: "OP-MILANO-SILK", role: "ShadowBroker IMF Dossier · Confidence 88% · Merkle 44771178", pos: [-1.18, 0.56, 0.12], color: "#F59E0B", links: ["shadowbroker-soc"], probed: false },
+  { id: "dgx-spark", label: "DGX Spark GB10", role: "AitherNet Universe · 100.64.0.1 · 121GB Unified Memory Pool", pos: [0.72, 0.82, 0.32], color: "#22D3EE", links: ["awzeal-35b", "awzeal-mux"], probed: false },
+  { id: "awnix0", label: "awnix0 Framework", role: "AitherNet Universe · 100.64.0.3 · Linux Hyprland awkit-shell", pos: [1.16, 0.48, -0.36], color: "#34D399", links: ["awsh", "mcpgateway"], probed: false },
+  { id: "awmobile", label: "awmobile Android", role: "AitherNet Universe · tunnel.aitherium.com · Floating Fairy RC", pos: [-0.08, -0.88, 0.52], color: "#A855F7", links: ["awsh", "pulse"], probed: false },
 ];
 
 // ── Live Service State & GPU Telemetry Uniforms ─────────────────────────────
@@ -182,8 +187,12 @@ const LIVE = {
   mux: { ok: false, data: null },
   zeal: { ok: false, data: null },
   mcp: { ok: false, data: null },
+  atlas: { ok: false, data: null },
   awsh62: { ok: false, data: null },
   awsh63: { ok: false, data: null },
+  shadowbroker: null,
+  universe: null,
+  quietSlept: 0,
   slotLoad: 0.0,
   alertLevel: 0.0,
   turbulence: 0.0,
@@ -672,19 +681,61 @@ async function probeJson(url, timeoutMs = 1800) {
 }
 
 async function pollHealth() {
-  const [muxRes, zealRes, mcpRes, h62, h63] = await Promise.all([
-    probeJson(`${MUX_BASE}/health`),
-    probeJson(`${ZEAL_BASE}/health`),
-    probeJson(`${MCP_BASE}/health`),
-    probeJson(`${AWSH_8362}/health`),
-    probeJson(`${AWSH_8363}/health`),
-  ]);
+  // Single CORS-clean C2 snapshot from awzeal-mux (:8127) eliminates browser CORS false-OFFLINEs
+  const snapRes = await probeJson(`${MUX_BASE}/v1/c2/snapshot`, 3500);
+  let muxRes, zealRes, mcpRes, h62, h63, atlasRes;
+  if (snapRes.ok && snapRes.data && snapRes.data.ok) {
+    const s = snapRes.data;
+    const m = s.awzeal_mux || {};
+    muxRes = {
+      ok: true,
+      data: {
+        ok: true,
+        runtime: "rust-awzeal-mux",
+        model: "aitherzeal-35b",
+        upstream_ok: Boolean(s.awzeal_35b?.ok),
+        compute: { slots_active: m.slots_active ?? 0, slots_total: m.slots_total ?? 8, queued_total: 0 },
+        tier0_gate: {
+          total_evaluated: m.total_evaluated ?? 0,
+          total_skipped: m.total_skipped ?? 0,
+          last_bench_ms: m.last_bench_ms ?? 0,
+          last_bench_nps: m.last_bench_nps ?? 0,
+        },
+      },
+    };
+    zealRes = { ok: Boolean(s.awzeal_35b?.ok), data: s.awzeal_35b?.data || null };
+    mcpRes = { ok: Boolean(s.mcpgateway?.ok), data: s.mcpgateway?.data || null };
+    atlasRes = { ok: Boolean(s.atlas?.ok), data: s.atlas?.data || null };
+    h62 = { ok: Boolean(s.awsh_wsl?.ok), data: s.awsh_wsl?.data || { sessions: s.awsh_wsl?.sessions || 0 } };
+    h63 = { ok: Boolean(s.awsh_win?.ok), data: s.awsh_win?.data || null };
+    LIVE.shadowbroker = s.shadowbroker || null;
+    LIVE.universe = s.aithernet_universe || null;
+    LIVE.quietSlept = Number(s.quiet_mode?.slept_units || 0);
+  } else {
+    [muxRes, zealRes, mcpRes, h62, h63] = await Promise.all([
+      probeJson(`${MUX_BASE}/health`),
+      probeJson(`${ZEAL_BASE}/health`),
+      probeJson(`${MCP_BASE}/health`),
+      probeJson(`${AWSH_8362}/health`),
+      probeJson(`${AWSH_8363}/health`),
+    ]);
+    atlasRes = { ok: false, data: null };
+  }
 
   LIVE.mux = muxRes;
   LIVE.zeal = zealRes;
   LIVE.mcp = mcpRes;
+  LIVE.atlas = atlasRes;
   LIVE.awsh62 = h62;
   LIVE.awsh63 = h63;
+
+  if (atlasRes && atlasRes.ok) {
+    setBeadVisualState("atlas", "up", "A2A 0.3");
+  }
+  if (LIVE.shadowbroker) {
+    const sbUp = LIVE.shadowbroker.state === "active";
+    setBeadVisualState("shadowbroker-soc", sbUp ? "up" : "warn", sbUp ? "SOC LIVE" : "SLEEPING");
+  }
 
   let unreachableCount = 0;
 
@@ -745,7 +796,10 @@ async function pollHealth() {
   const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 DOWN";
   const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 DOWN";
   const awshTxt = `awsh :8362=${h62.ok ? s62 : "DOWN"} :8363=${h63.ok ? s63 : "DOWN"}`;
-  document.getElementById("muxStats").textContent = `${muxTxt} · ${zealTxt} · ${mcpTxt} · ${awshTxt}`;
+  const sbTxt = LIVE.shadowbroker ? `SB=${LIVE.shadowbroker.state.toUpperCase()}` : "SB=N/A";
+  const quietTxt = LIVE.quietSlept ? `Quiet=${LIVE.quietSlept} slept` : "";
+  document.getElementById("muxStats").textContent =
+    `${muxTxt} · ${zealTxt} · ${mcpTxt} · ${awshTxt} · ${sbTxt}${quietTxt ? ` · ${quietTxt}` : ""}`;
 
   renderInspector(false);
 }
