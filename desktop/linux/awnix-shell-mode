@@ -21,7 +21,7 @@ Encases your REAL native Linux desktop windows inside the AitherOS Living Deskto
   4. Instant 1-hotkey switch (Super+Shift+A) cleanly restores Standard Hyprland Desktop + plain waybar-taskbar!
 
 Usage:
-  awnix-shell-mode [toggle|on|off|copilot|awconnect|system|spirits|notes|pin-left|pin-right|status|--self-test]
+  awnix-shell-mode [toggle|on|off|copilot|awconnect|harness|awstack|system|spirits|notes|pin-left|pin-right|status|--self-test]
 """
 
 from __future__ import annotations
@@ -76,6 +76,8 @@ AWCONNECT_CLASSES = (
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
 )
 AWCONNECT_URL = "http://127.0.0.1:9446/copilot/sidepanel.html"
+HARNESS_PORTS = (8362, 10002)
+HARNESS_COCKPIT_URL = "http://127.0.0.1:9446/aeon"
 
 
 def _is_awconnect_class(cls_name: Any) -> bool:
@@ -2063,6 +2065,8 @@ def _read_linux_system_snapshot() -> Dict[str, Any]:
         "gpu_temp": 0,
         "bat_pct": "",
         "awsh_ok": False,
+        "harness_ok": False,
+        "harness_port": None,
         "node_ok": False,
         "model_ok": False,
         "voice_ok": False,
@@ -2118,6 +2122,11 @@ def _read_linux_system_snapshot() -> Dict[str, Any]:
             snap["awsh_ok"] = r.status == 200
     except Exception:
         snap["awsh_ok"] = False
+    h_ok, h_port = _probe_local_harness(timeout=0.25)
+    snap["harness_ok"] = h_ok
+    snap["harness_port"] = h_port
+    if h_ok:
+        snap["awsh_ok"] = True
     try:
         with urllib.request.urlopen("http://127.0.0.1:9001/health", timeout=0.4) as r:
             snap["node_ok"] = r.status == 200
@@ -5218,6 +5227,24 @@ def _probe_tcp_port(port: int, timeout: float = 0.18) -> bool:
         return False
 
 
+def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
+    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (awnix0)."""
+    for port in HARNESS_PORTS:
+        if _probe_tcp_port(port, timeout=timeout):
+            return (True, port)
+    return (False, None)
+
+
+def _open_harness_cockpit(mode: str = "harness") -> int:
+    """Open the Harness/Sessions cockpit on Linux awnix0 (parity with Windows shell.harness)."""
+    url = HARNESS_COCKPIT_URL
+    if _probe_tcp_port(9446, timeout=0.25):
+        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")
+        return 0
+    _launch("foot --app-id=awnix-awsh --title='awsh Harness' -e awsh")
+    return 0
+
+
 def _read_hw_telemetry() -> Tuple[float, float, int, int]:
     """Return (used_gib, total_gib, ram_pct, max_temp_c)."""
     used, tot, pct, temp_c = 0.0, 0.0, 0, 0
@@ -5280,7 +5307,7 @@ def sysops_pill_payload() -> Dict[str, str]:
     posture = _read_active_posture()
     m_up = _probe_tcp_port(10000)
     a_up = _probe_tcp_port(10001)
-    h_up = _probe_tcp_port(10002)
+    h_up, h_port = _probe_local_harness()
     mcp_up = _probe_tcp_port(10003)
     pulse_ok, pulse_lbl = _probe_pulse_health()
 
@@ -5292,11 +5319,12 @@ def sysops_pill_payload() -> Dict[str, str]:
         cls = "warn"
     else:
         cls = "ok"
+    h_lbl = f":{h_port}" if h_port else ":8362/:10002"
     tip = (
         f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
         f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
-        f"Harness (:10002): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
+        f"Harness ({h_lbl}): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
         "Left: Fleet & System Menu | Right: Open Mission Control"
     )
     return {
@@ -5843,7 +5871,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             cur_posture = _read_active_posture()
             m_up = _probe_tcp_port(10000)
             a_up = _probe_tcp_port(10001)
-            h_up = _probe_tcp_port(10002)
+            h_up, h_port = _probe_local_harness()
             mcp_up = _probe_tcp_port(10003)
             pulse_ok, pulse_lbl = _probe_pulse_health()
 
@@ -5902,7 +5930,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             for svc_lbl, port, is_up in (
                 ("Local Model (:10000)", 10000, m_up),
                 ("Agent Daemon (:10001)", 10001, a_up),
-                ("Harness Daemon (:10002)", 10002, h_up),
+                (f"Harness Daemon (:{h_port})" if h_port else "Harness Daemon (:8362/:10002)", h_port or 8362, h_up),
                 ("MCP Hub (:10003)", 10003, mcp_up),
             ):
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -6790,7 +6818,8 @@ def _run_topbar_pulldown(kind: str) -> int:
             checks = [
                 ("Local LLM", 10000),
                 ("Agent Daemon", 10001),
-                ("Harness Daemon", 10002),
+                ("Harness Daemon (:8362)", 8362),
+                ("Harness Daemon (:10002)", 10002),
                 ("MCP Hub", 10003),
                 ("Voice STT", 10004),
                 ("awdesk Fairies", 47931),
@@ -7349,6 +7378,8 @@ def main(argv: List[str]) -> int:
             else:
                 _spawn_self("--right-handle-open")
         return 0
+    if cmd in ("harness", "awstack", "sessions"):
+        return _open_harness_cockpit(cmd)
     if cmd in ("system", "spirits", "notes"):
         if _pid_alive(RIGHT_PID_FILE):
             _kill_pidfile(RIGHT_PID_FILE)
@@ -7379,15 +7410,18 @@ def main(argv: List[str]) -> int:
         print(json.dumps({"ok": True, "left_rail_mode": new_mode, "left_rail_pinned": True, "pid": pid}))
         return 0
     if cmd == "status":
+        h_up, h_port = _probe_local_harness()
         print(json.dumps({
             "mode": "shell" if (_pid_alive(LEFT_PID_FILE) or _pid_alive(DOCK_PID_FILE)) else "desktop",
             "left_pid": _pid_alive(LEFT_PID_FILE),
             "right_handle_pid": _pid_alive(RIGHT_HANDLE_PID_FILE),
             "dock_pid": _pid_alive(DOCK_PID_FILE),
             "hud_pid": _pid_alive(RIGHT_PID_FILE),
+            "harness_up": h_up,
+            "harness_port": h_port,
         }))
         return 0
-    print("usage: awnix-shell-mode [toggle|on|off|copilot|system|spirits|notes|status|--self-test]", file=sys.stderr)
+    print("usage: awnix-shell-mode [toggle|on|off|copilot|harness|awstack|system|spirits|notes|status|--self-test]", file=sys.stderr)
     return 2
 
 

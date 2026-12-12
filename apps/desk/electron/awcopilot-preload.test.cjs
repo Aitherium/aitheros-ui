@@ -77,6 +77,7 @@ test("IPC_CHANNELS exposes exact expected channel names", () => {
     harnessSpawn: "aither-shell:harness-spawn",
     harnessSteer: "aither-shell:harness-steer",
     harnessInterrupt: "aither-shell:harness-interrupt",
+    harnessEvents: "aither-shell:harness-events",
     awStackProbe: "aither-shell:aw-stack-probe",
     awVerb: "aither-shell:aw-verb",
   });
@@ -109,7 +110,11 @@ test("createAitherShellBridge wires all existing and new IPC methods with normal
   await api.spawnHarnessSession({ harness: "awdk", cwd: "D:/repo" });
   await api.spawnHarnessSession();
   await api.steerHarnessSession("sess-1", "run tests");
+  await api.steerHarnessSession("sess-1", "run tests", "awsh-remote");
   await api.interruptHarnessSession("sess-1");
+  await api.interruptHarnessSession("sess-1", "awsh-remote");
+  await api.pollHarnessEvents("sess-1");
+  await api.pollHarnessEvents("sess-1", 42, "awsh-remote");
   await api.probeAwStack();
   await api.runAwVerb("aw-doctor");
   await api.runAwVerb("aw-git", "D:/aitheros-ui");
@@ -123,7 +128,11 @@ test("createAitherShellBridge wires all existing and new IPC methods with normal
     ["aither-shell:harness-spawn", { harness: "awdk", cwd: "D:/repo" }],
     ["aither-shell:harness-spawn", {}],
     ["aither-shell:harness-steer", { sessionId: "sess-1", text: "run tests" }],
+    ["aither-shell:harness-steer", { sessionId: "sess-1", text: "run tests", daemon: "awsh-remote" }],
     ["aither-shell:harness-interrupt", { sessionId: "sess-1" }],
+    ["aither-shell:harness-interrupt", { sessionId: "sess-1", daemon: "awsh-remote" }],
+    ["aither-shell:harness-events", { sessionId: "sess-1", since: 0 }],
+    ["aither-shell:harness-events", { sessionId: "sess-1", since: 42, daemon: "awsh-remote" }],
     ["aither-shell:aw-stack-probe", undefined],
     ["aither-shell:aw-verb", { verb: "aw-doctor", arg: "" }],
     ["aither-shell:aw-verb", { verb: "aw-git", arg: "D:/aitheros-ui" }],

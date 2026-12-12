@@ -25,6 +25,7 @@ const IPC_CHANNELS = Object.freeze({
   harnessSpawn: "aither-shell:harness-spawn",
   harnessSteer: "aither-shell:harness-steer",
   harnessInterrupt: "aither-shell:harness-interrupt",
+  harnessEvents: "aither-shell:harness-events",
   awStackProbe: "aither-shell:aw-stack-probe",
   awVerb: "aither-shell:aw-verb",
 });
@@ -73,12 +74,19 @@ function createAitherShellBridge(ipc = ipcRenderer) {
     listHarnessSessions: () => ipc.invoke(IPC_CHANNELS.harnessSessions),
     listSwarms: () => ipc.invoke(IPC_CHANNELS.harnessSwarms),
     spawnHarnessSession: (opts) => ipc.invoke(IPC_CHANNELS.harnessSpawn, opts || {}),
-    steerHarnessSession: (sessionId, text) => ipc.invoke(IPC_CHANNELS.harnessSteer, {
+    steerHarnessSession: (sessionId, text, daemon = "") => ipc.invoke(IPC_CHANNELS.harnessSteer, {
       sessionId: String(sessionId || ""),
       text: String(text || ""),
+      ...(daemon ? { daemon: String(daemon) } : {}),
     }),
-    interruptHarnessSession: (sessionId) => ipc.invoke(IPC_CHANNELS.harnessInterrupt, {
+    interruptHarnessSession: (sessionId, daemon = "") => ipc.invoke(IPC_CHANNELS.harnessInterrupt, {
       sessionId: String(sessionId || ""),
+      ...(daemon ? { daemon: String(daemon) } : {}),
+    }),
+    pollHarnessEvents: (sessionId, since = 0, daemon = "") => ipc.invoke(IPC_CHANNELS.harnessEvents, {
+      sessionId: String(sessionId || ""),
+      since: Number(since) || 0,
+      ...(daemon ? { daemon: String(daemon) } : {}),
     }),
     probeAwStack: () => ipc.invoke(IPC_CHANNELS.awStackProbe),
     runAwVerb: (verb, arg = "") => ipc.invoke(IPC_CHANNELS.awVerb, {

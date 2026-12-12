@@ -13,8 +13,12 @@ const {
   spawnSession,
   steerSession,
   interruptSession,
+  pollSessionEvents,
   getSessionTail,
   dispatchPrompt,
+  resolveDaemonList,
+  laneForUrl,
+  sessionDaemonMap,
 } = require("./harness-bridge.cjs");
 
 function jsonRes(status, data) {
@@ -34,6 +38,35 @@ function connRefused(msg = "fetch failed") {
 const noSleep = async () => {};
 
 // ---------------------------------------------------------------------------
+// 0. resolveDaemonList & laneForUrl
+// ---------------------------------------------------------------------------
+
+test("resolveDaemonList & laneForUrl: deduplicates defaults and maps lanes", () => {
+  const prevUrl = process.env.AITHER_HARNESS_URL;
+  delete process.env.AITHER_HARNESS_URL;
+  try {
+    assert.deepEqual(resolveDaemonList(), [
+      "http://127.0.0.1:8362",
+      "http://127.0.0.1:8363",
+    ]);
+    assert.deepEqual(resolveDaemonList({ daemon: "http://127.0.0.1:8363/" }), [
+      "http://127.0.0.1:8363",
+    ]);
+    assert.deepEqual(
+      resolveDaemonList({ daemons: ["http://127.0.0.1:8363/", "http://127.0.0.1:8362", "http://127.0.0.1:8363"] }),
+      ["http://127.0.0.1:8363", "http://127.0.0.1:8362"],
+    );
+    assert.equal(laneForUrl("http://127.0.0.1:8363"), "win");
+    assert.equal(laneForUrl("http://127.0.0.1:8362/"), "wsl");
+    assert.equal(laneForUrl("http://127.0.0.1:9000"), "local");
+    assert.equal(laneForUrl("http://d"), "local");
+  } finally {
+    if (prevUrl === undefined) delete process.env.AITHER_HARNESS_URL;
+    else process.env.AITHER_HARNESS_URL = prevUrl;
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 1. getHarnessHealth
 // ---------------------------------------------------------------------------
 
@@ -51,7 +84,7 @@ test("getHarnessHealth: returns parsed health payload from primary daemon", asyn
     });
   };
 
-  const res = await getHarnessHealth({ daemon: "http://127.0.0.1:8362/", fetchImpl });
+  const res = await getHarnessHealth({ daemon: "http://127.0.0.1:8362/", fallbackDaemons: [], fetchImpl });
   assert.equal(seen.length, 1);
   assert.equal(seen[0].url, "http://127.0.0.1:8362/health");
   assert.equal(seen[0].method, "GET");
@@ -63,8 +96,71 @@ test("getHarnessHealth: returns parsed health payload from primary daemon", asyn
     sessions: 4,
     swarm_capacity: { active: 1, max: 6 },
     well: true,
+    daemons: [
+      {
+        url: "http://127.0.0.1:8362",
+        lane: "wsl",
+        ok: true,
+        service: "awdk-harness",
+        sessions: 4,
+        harnesses_installed: ["awdk", "claude", "codex"],
+        node_link: null,
+        note: "all systems nominal",
+      },
+    ],
     note: "all systems nominal",
   });
+});
+
+test("getHarnessHealth: merges dual daemons (:8362 0 sessions + :8363 2 sessions)", async () => {
+  const probed = [];
+  const fetchImpl = async (url) => {
+    probed.push(url);
+    if (url === "http://127.0.0.1:8362/health") {
+      return jsonRes(200, {
+        service: "awsh-wsl",
+        harnesses_installed: ["awdk", "claude"],
+        sessions: 0,
+        swarm_capacity: 2,
+        well: true,
+        node_link: { connected: false },
+      });
+    }
+    if (url === "http://127.0.0.1:8363/health") {
+      return jsonRes(200, {
+        service: "awsh-win",
+        harnesses_installed: ["claude", "codex", "gemini"],
+        sessions: 2,
+        swarm_capacity: 8,
+        well: true,
+        node_link: { connected: true, node: "win-rc" },
+        note: "windows rc nominal",
+      });
+    }
+    return jsonRes(404, { detail: "not found" });
+  };
+
+  const res = await getHarnessHealth({ daemon: "http://127.0.0.1:8362", fetchImpl });
+  assert.deepEqual(probed.sort(), [
+    "http://127.0.0.1:8362/health",
+    "http://127.0.0.1:8363/health",
+  ]);
+  assert.equal(res.ok, true);
+  assert.equal(res.url, "http://127.0.0.1:8363");
+  assert.equal(res.service, "awsh-win");
+  assert.equal(res.sessions, 2);
+  assert.deepEqual(res.harnesses_installed, ["awdk", "claude", "codex", "gemini"]);
+  assert.equal(res.swarm_capacity, 8);
+  assert.equal(res.well, true);
+  assert.equal(res.note, "windows rc nominal");
+  assert.equal(res.daemons.length, 2);
+  assert.deepEqual(
+    res.daemons.map((d) => ({ url: d.url, lane: d.lane, ok: d.ok, sessions: d.sessions })),
+    [
+      { url: "http://127.0.0.1:8362", lane: "wsl", ok: true, sessions: 0 },
+      { url: "http://127.0.0.1:8363", lane: "win", ok: true, sessions: 2 },
+    ],
+  );
 });
 
 test("getHarnessHealth: falls back to :8363 when primary :8362 is unreachable", async () => {
@@ -149,13 +245,16 @@ test("getHarnessHealth: handles AbortError timeout without throwing", async () =
 // 2. listUnifiedSessions
 // ---------------------------------------------------------------------------
 
-test("listUnifiedSessions: wraps sessions-client.listSessions and lifts actions", async () => {
+test("listUnifiedSessions: queries /sessions/unified and lifts actions", async () => {
   const prevToken = process.env.AITHER_HARNESS_TOKEN;
   process.env.AITHER_HARNESS_TOKEN = "test-unified-token";
   try {
     const fetchImpl = async (url, init) => {
       assert.match(url, /\/sessions\/unified$/);
       assert.equal(init.headers.Authorization, "Bearer test-unified-token");
+      if (url.startsWith("http://127.0.0.1:8363")) {
+        return jsonRes(200, { sessions: [] });
+      }
       return jsonRes(200, {
         sessions: [
           {
@@ -168,37 +267,128 @@ test("listUnifiedSessions: wraps sessions-client.listSessions and lifts actions"
         ],
       });
     };
-    const res = await listUnifiedSessions({ fetchImpl });
+    const res = await listUnifiedSessions({ daemon: "http://127.0.0.1:8362", fetchImpl });
     assert.equal(res.ok, true);
     assert.equal(res.sessions.length, 1);
     assert.equal(res.sessions[0].id, "sess-a");
     assert.equal(res.sessions[0].actions.message, true);
     assert.equal(res.sessions[0].actions.focus, false);
     assert.equal(res.sessions[0].why_not.focus, "headless");
+    assert.equal(res.sessions[0].daemon_url, "http://127.0.0.1:8362");
+    assert.equal(res.sessions[0].lane, "wsl");
   } finally {
     if (prevToken === undefined) delete process.env.AITHER_HARNESS_TOKEN;
     else process.env.AITHER_HARNESS_TOKEN = prevToken;
   }
 });
 
+test("listUnifiedSessions: merges dual daemons, tags lane/daemon_url, deduplicates by richer owner, and populates sessionDaemonMap", async () => {
+  sessionDaemonMap.clear();
+  const fetchImpl = async (url) => {
+    if (url === "http://127.0.0.1:8362/sessions/unified") {
+      return jsonRes(200, {
+        sessions: [
+          {
+            id: "win-1",
+            harness: "claude",
+            status: "idle",
+            source: "discovered",
+            actions: { message: false, interrupt: false, focus: false, input: false },
+          },
+        ],
+      });
+    }
+    if (url === "http://127.0.0.1:8363/sessions/unified") {
+      return jsonRes(200, {
+        sessions: [
+          {
+            id: "win-1",
+            harness: "claude",
+            status: "working",
+            owned: true,
+            title: "Win RC session 1",
+            actions: { message: true, interrupt: true, focus: true, input: false },
+          },
+          {
+            id: "win-2",
+            harness: "codex",
+            status: "waiting-input",
+            title: "Win RC session 2",
+            actions: { message: true, interrupt: true, focus: false, input: true },
+          },
+        ],
+      });
+    }
+    return jsonRes(404, { detail: "unexpected" });
+  };
+
+  const res = await listUnifiedSessions({
+    daemon: "http://127.0.0.1:8362",
+    token: "dual-tok",
+    fetchImpl,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.sessions.length, 2);
+
+  const byId = new Map(res.sessions.map((s) => [s.id, s]));
+  assert.equal(byId.get("win-1").daemon_url, "http://127.0.0.1:8363");
+  assert.equal(byId.get("win-1").lane, "win");
+  assert.equal(byId.get("win-1").status, "working");
+  assert.equal(byId.get("win-1").actions.message, true);
+  assert.equal(byId.get("win-2").daemon_url, "http://127.0.0.1:8363");
+  assert.equal(byId.get("win-2").lane, "win");
+  assert.equal(sessionDaemonMap.get("win-1"), "http://127.0.0.1:8363");
+  assert.equal(sessionDaemonMap.get("win-2"), "http://127.0.0.1:8363");
+});
+
 // ---------------------------------------------------------------------------
 // 3. listSwarms
 // ---------------------------------------------------------------------------
 
-test("listSwarms: queries GET /swarms with Bearer token", async () => {
+test("listSwarms: queries GET /swarms with Bearer token and tags daemon_url & lane", async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url, init });
     return jsonRes(200, { swarms: [{ id: "sw-1", state: "running" }, { id: "sw-2", state: "done" }] });
   };
 
-  const res = await listSwarms({ daemon: "http://127.0.0.1:8362", token: "tok-1", fetchImpl });
+  const res = await listSwarms({
+    daemon: "http://127.0.0.1:8362",
+    fallbackDaemons: [],
+    token: "tok-1",
+    fetchImpl,
+  });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "http://127.0.0.1:8362/swarms");
   assert.equal(calls[0].init.headers.Authorization, "Bearer tok-1");
   assert.equal(res.ok, true);
   assert.equal(res.swarms.length, 2);
+  assert.equal(res.swarms[0].daemon_url, "http://127.0.0.1:8362");
+  assert.equal(res.swarms[0].lane, "wsl");
   assert.equal(res.note, "2 swarm(s)");
+});
+
+test("listSwarms: fans out across dual daemons and merges swarms", async () => {
+  const fetchImpl = async (url) => {
+    if (url === "http://127.0.0.1:8362/swarms") {
+      return jsonRes(200, { swarms: [{ id: "sw-wsl", state: "idle" }] });
+    }
+    if (url === "http://127.0.0.1:8363/swarms") {
+      return jsonRes(200, { swarms: [{ id: "sw-win", state: "running" }] });
+    }
+    return jsonRes(404, {});
+  };
+
+  const res = await listSwarms({ daemon: "http://127.0.0.1:8362", token: "tok-2", fetchImpl });
+  assert.equal(res.ok, true);
+  assert.equal(res.swarms.length, 2);
+  assert.deepEqual(
+    res.swarms.map((s) => ({ id: s.id, daemon_url: s.daemon_url, lane: s.lane })),
+    [
+      { id: "sw-wsl", daemon_url: "http://127.0.0.1:8362", lane: "wsl" },
+      { id: "sw-win", daemon_url: "http://127.0.0.1:8363", lane: "win" },
+    ],
+  );
 });
 
 test("listSwarms: fails closed on missing token, 401, and network error", async () => {
@@ -412,6 +602,127 @@ test("interruptSession: fails closed on missing id, missing token, and unreachab
   });
   assert.equal(down.ok, false);
   assert.match(down.error, /daemon unreachable/);
+});
+
+test("steerSession & interruptSession: auto-route to :8363 via sessionDaemonMap and allow explicit opts.daemon override", async () => {
+  sessionDaemonMap.clear();
+  // Seed sessionDaemonMap via listUnifiedSessions
+  await listUnifiedSessions({
+    daemon: "http://127.0.0.1:8362",
+    token: "tok",
+    fetchImpl: async (url) => {
+      if (url.startsWith("http://127.0.0.1:8363")) {
+        return jsonRes(200, { sessions: [{ id: "win-routed-1", status: "working" }] });
+      }
+      return jsonRes(200, { sessions: [] });
+    },
+  });
+
+  const routedUrls = [];
+  const fetchImpl = async (url) => {
+    routedUrls.push(url);
+    return jsonRes(200, { ok: true });
+  };
+
+  const steerRes = await steerSession("win-routed-1", "continue", { token: "tok", fetchImpl });
+  assert.equal(steerRes.ok, true);
+  assert.equal(routedUrls[0], "http://127.0.0.1:8363/sessions/win-routed-1/submit");
+
+  const intRes = await interruptSession("win-routed-1", { token: "tok", fetchImpl });
+  assert.equal(intRes.ok, true);
+  assert.equal(routedUrls[1], "http://127.0.0.1:8363/sessions/win-routed-1/interrupt");
+
+  // Explicit opts.daemon overrides sessionDaemonMap
+  const overrideRes = await steerSession("win-routed-1", "override", {
+    daemon: "http://127.0.0.1:8362",
+    token: "tok",
+    fetchImpl,
+  });
+  assert.equal(overrideRes.ok, true);
+  assert.equal(routedUrls[2], "http://127.0.0.1:8362/sessions/win-routed-1/submit");
+});
+
+// ---------------------------------------------------------------------------
+// 6b. pollSessionEvents
+// ---------------------------------------------------------------------------
+
+test("pollSessionEvents: returns incremental events, advances cursor, and routes via sessionDaemonMap", async () => {
+  sessionDaemonMap.set("win-ev-1", "http://127.0.0.1:8363");
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, method: init.method, auth: init.headers.Authorization });
+    if (url.endsWith("since=0")) {
+      return jsonRes(200, {
+        state: "running",
+        events: [
+          { seq: 1, kind: "text.delta", text: "Hello " },
+          { seq: 2, kind: "text.delta", text: "world" },
+        ],
+      });
+    }
+    if (url.endsWith("since=2")) {
+      return jsonRes(200, {
+        state: "idle",
+        cursor: 5,
+        events: [{ seq: 3, kind: "turn.completed" }],
+      });
+    }
+    return jsonRes(404, { detail: "unexpected" });
+  };
+
+  const first = await pollSessionEvents("win-ev-1", { since: 0, token: "ev-tok", fetchImpl });
+  assert.equal(first.ok, true);
+  assert.equal(first.sessionId, "win-ev-1");
+  assert.equal(first.daemon_url, "http://127.0.0.1:8363");
+  assert.equal(first.state, "running");
+  assert.equal(first.cursor, 2);
+  assert.equal(first.events.length, 2);
+  assert.equal(first.error, null);
+  assert.equal(seen[0].url, "http://127.0.0.1:8363/sessions/win-ev-1/events?since=0");
+  assert.equal(seen[0].method, "GET");
+  assert.equal(seen[0].auth, "Bearer ev-tok");
+
+  const second = await pollSessionEvents("win-ev-1", { since: first.cursor, token: "ev-tok", fetchImpl });
+  assert.equal(second.ok, true);
+  assert.equal(second.state, "idle");
+  assert.equal(second.cursor, 5);
+  assert.equal(second.events.length, 1);
+  assert.equal(seen[1].url, "http://127.0.0.1:8363/sessions/win-ev-1/events?since=2");
+});
+
+test("pollSessionEvents: fails closed on missing id, missing token, HTTP error, and network error", async () => {
+  const noId = await pollSessionEvents("", { token: "t", fetchImpl: async () => jsonRes(200, {}) });
+  assert.equal(noId.ok, false);
+  assert.equal(noId.sessionId, null);
+  assert.deepEqual(noId.events, []);
+  assert.match(noId.error, /sessionId is required/);
+
+  const noTok = await pollSessionEvents("sess-e", { token: "", fetchImpl: async () => jsonRes(200, {}) });
+  assert.equal(noTok.ok, false);
+  assert.match(noTok.error, /harness_token/);
+
+  const httpErr = await pollSessionEvents("sess-e", {
+    since: 4,
+    daemon: "http://127.0.0.1:8363",
+    token: "t",
+    fetchImpl: async () => jsonRes(404, { detail: "session gone" }),
+  });
+  assert.equal(httpErr.ok, false);
+  assert.equal(httpErr.daemon_url, "http://127.0.0.1:8363");
+  assert.equal(httpErr.cursor, 4);
+  assert.deepEqual(httpErr.events, []);
+  assert.match(httpErr.error, /refused events \(404\): session gone/);
+
+  const netErr = await pollSessionEvents("sess-e", {
+    since: 7,
+    daemon: "http://127.0.0.1:8363",
+    token: "t",
+    fetchImpl: async () => { throw connRefused("rc down"); },
+  });
+  assert.equal(netErr.ok, false);
+  assert.equal(netErr.cursor, 7);
+  assert.deepEqual(netErr.events, []);
+  assert.match(netErr.error, /daemon unreachable/);
 });
 
 // ---------------------------------------------------------------------------

@@ -234,7 +234,10 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
   const leftHtml = fs.readFileSync(awkit.resolveSurfacePath("left"), "utf8");
   assert.match(leftHtml, /shell\.harness/, "encasing-shell-left.html must wire shell.harness");
 
-  for (const [label, html] of [["right", rightHtml], ["left", leftHtml]]) {
+  assert.match(topbarHtml, /id="harnessPill"/, 'encasing-shell-topbar.html must expose id="harnessPill"');
+  assert.match(topbarHtml, /data-cmd="shell\.harness"/, 'encasing-shell-topbar.html must wire data-cmd="shell.harness"');
+
+  for (const [label, html] of [["right", rightHtml], ["left", leftHtml], ["topbar", topbarHtml]]) {
     const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
     assert.ok(scripts.length > 0, `encasing-shell-${label}.html must contain a <script> block`);
     for (const [, code] of scripts) {
@@ -244,6 +247,20 @@ test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fai
 
   const harnessBridgePath = path.join(syncTool.UI_ROOT, "apps", "desk", "electron", "harness-bridge.cjs");
   assert.ok(fs.existsSync(harnessBridgePath), "Missing apps/desk/electron/harness-bridge.cjs");
+  const harnessBridge = require(harnessBridgePath);
+  assert.equal(typeof harnessBridge.pollSessionEvents, "function", "harness-bridge.cjs must export pollSessionEvents");
+  const harnessBridgeSrc = fs.readFileSync(harnessBridgePath, "utf8");
+  assert.match(harnessBridgeSrc, /8362/, "harness-bridge.cjs must support primary :8362 daemon");
+  assert.match(harnessBridgeSrc, /8363/, "harness-bridge.cjs must support fallback :8363 daemon");
+  assert.ok(
+    Array.isArray(harnessBridge.FALLBACK_DAEMONS) && harnessBridge.FALLBACK_DAEMONS.some((u) => String(u).includes(":8363")),
+    "harness-bridge.cjs FALLBACK_DAEMONS must include :8363",
+  );
+
+  const linuxShellMode = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "awnix-shell-mode"), "utf8");
+  assert.match(linuxShellMode, /cmd in \([^)]*"harness"/, "desktop/linux/awnix-shell-mode must handle harness mode");
+  assert.match(linuxShellMode, /8362/, "desktop/linux/awnix-shell-mode must probe local harness :8362");
+  assert.match(linuxShellMode, /10002/, "desktop/linux/awnix-shell-mode must probe local harness :10002");
 
   if (fs.existsSync(path.join(deskRoot, "electron", "aw-cli.cjs"))) {
     const awCliSrc = fs.readFileSync(path.join(deskRoot, "electron", "aw-cli.cjs"), "utf8");

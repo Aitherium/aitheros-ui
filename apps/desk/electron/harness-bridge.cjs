@@ -2,7 +2,7 @@
 
 /**
  * harness-bridge.cjs — unified, fail-closed backend bridge for the local
- * awdk/awsh harness daemon (primary loopback :8362, Windows RC fallback :8363).
+ * awdk/awsh harness daemons (WSL loopback :8362 + Windows RC loopback :8363).
  *
  * Reuses sessions-client.cjs and command-harness.cjs so auth resolution,
  * session verb verdicts, transcript tailing, and @agent / /skill addressing
@@ -13,10 +13,10 @@
  */
 
 const {
-  listSessions,
   tailTranscript,
   harnessToken,
-  DAEMON,
+  withActions,
+  withFocusAsync,
 } = require("./sessions-client.cjs");
 
 const {
@@ -25,10 +25,14 @@ const {
   DEFAULT_HARNESS,
 } = require("./command-harness.cjs");
 
+const DEFAULT_PRIMARY_DAEMON = "http://127.0.0.1:8362";
 const FALLBACK_DAEMONS = Object.freeze(["http://127.0.0.1:8363"]);
 const DEFAULT_HEALTH_TIMEOUT_MS = 4000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 6000;
 const DEFAULT_SPAWN_TIMEOUT_MS = 15000;
+
+/** Maps sessionId -> owning daemon base URL discovered via listUnifiedSessions / spawnSession. */
+const sessionDaemonMap = new Map();
 
 function normalizeBaseUrl(url) {
   return String(url || "").trim().replace(/\/+$/, "");
@@ -38,7 +42,60 @@ function defaultDaemon(override) {
   if (override !== undefined && override !== null && String(override).trim()) {
     return normalizeBaseUrl(override);
   }
-  return normalizeBaseUrl(process.env.AITHER_HARNESS_URL || DAEMON);
+  return normalizeBaseUrl(process.env.AITHER_HARNESS_URL || DEFAULT_PRIMARY_DAEMON);
+}
+
+/**
+ * Resolve the deduplicated list of daemon base URLs to fan out across.
+ * Defaults to [process.env.AITHER_HARNESS_URL || "http://127.0.0.1:8362", "http://127.0.0.1:8363"].
+ */
+function resolveDaemonList({ daemons, daemon, fallbackDaemons = FALLBACK_DAEMONS } = {}) {
+  const candidates = [];
+  const pushUnique = (raw) => {
+    const normalized = normalizeBaseUrl(raw);
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
+  };
+
+  if (Array.isArray(daemons)) {
+    for (const d of daemons) pushUnique(d);
+    return candidates;
+  }
+
+  pushUnique(defaultDaemon(daemon));
+  if (Array.isArray(fallbackDaemons)) {
+    for (const fb of fallbackDaemons) pushUnique(fb);
+  }
+  return candidates;
+}
+
+/**
+ * Map a daemon URL to its execution lane: :8363 -> "win", :8362 -> "wsl", else "local".
+ */
+function laneForUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "local";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.port === "8363") return "win";
+    if (parsed.port === "8362") return "wsl";
+    return "local";
+  } catch {
+    if (/:8363(?:\/|$)/.test(raw)) return "win";
+    if (/:8362(?:\/|$)/.test(raw)) return "wsl";
+    return "local";
+  }
+}
+
+function resolveSessionDaemon(sessionId, override) {
+  if (override !== undefined && override !== null && String(override).trim()) {
+    return normalizeBaseUrl(override);
+  }
+  if (sessionId && sessionDaemonMap.has(sessionId)) {
+    return sessionDaemonMap.get(sessionId);
+  }
+  return defaultDaemon();
 }
 
 function resolveToken(token) {
@@ -74,27 +131,34 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
   }
 }
 
+function extractSessionCount(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value === "object" && typeof value.active === "number" && Number.isFinite(value.active)) {
+    return value.active;
+  }
+  return null;
+}
+
+function healthPriorityScore(entry) {
+  const count = typeof entry.sessions === "number" && Number.isFinite(entry.sessions) ? entry.sessions : 0;
+  const linked = Boolean(entry.node_link && entry.node_link.connected);
+  return (count > 0 ? 2 : 0) + (linked ? 1 : 0);
+}
+
 /**
- * Probe GET /health on the primary daemon, falling back to fallbackDaemons
- * (default: http://127.0.0.1:8363) when the primary is unreachable.
+ * Probe GET /health across ALL configured daemons in parallel and merge results.
  */
 async function getHarnessHealth({
+  daemons,
   daemon,
   fallbackDaemons = FALLBACK_DAEMONS,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS,
 } = {}) {
-  const primary = defaultDaemon(daemon);
-  const candidates = [];
-  if (primary) candidates.push(primary);
-  if (Array.isArray(fallbackDaemons)) {
-    for (const fb of fallbackDaemons) {
-      const normalized = normalizeBaseUrl(fb);
-      if (normalized && !candidates.includes(normalized)) candidates.push(normalized);
-    }
-  }
+  const candidates = resolveDaemonList({ daemons, daemon, fallbackDaemons });
+  const primary = candidates[0] || defaultDaemon(daemon);
 
-  const failed = (note, url = primary) => ({
+  const failed = (note, url = primary, daemonSummaries = []) => ({
     ok: false,
     url,
     service: null,
@@ -102,6 +166,7 @@ async function getHarnessHealth({
     sessions: null,
     swarm_capacity: null,
     well: null,
+    daemons: daemonSummaries,
     note,
   });
 
@@ -112,50 +177,241 @@ async function getHarnessHealth({
     return failed("no harness daemon URL configured", "");
   }
 
-  let lastNote = "daemon unreachable";
-  for (const url of candidates) {
+  const probeOne = async (url) => {
+    const lane = laneForUrl(url);
+    const failEntry = (note) => ({
+      summary: {
+        url,
+        lane,
+        ok: false,
+        service: null,
+        sessions: null,
+        harnesses_installed: [],
+        node_link: null,
+        note,
+      },
+      swarm_capacity: null,
+      well: null,
+    });
+
     try {
       const res = await fetchWithTimeout(fetchImpl, `${url}/health`, { method: "GET" }, timeoutMs);
       if (!res.ok) {
         const detail = await detailOf(res);
-        lastNote = `daemon answered ${res.status} at ${url}: ${detail}`;
-        continue;
+        return failEntry(`daemon answered ${res.status} at ${url}: ${detail}`);
       }
       let body;
       try {
         body = await res.json();
       } catch {
-        lastNote = `daemon returned invalid JSON at ${url}/health`;
-        continue;
+        return failEntry(`daemon returned invalid JSON at ${url}/health`);
       }
       if (!body || typeof body !== "object") {
-        lastNote = `daemon returned empty health payload at ${url}`;
-        continue;
+        return failEntry(`daemon returned empty health payload at ${url}`);
       }
+      const harnesses = Array.isArray(body.harnesses_installed) ? body.harnesses_installed : [];
+      const sessions = extractSessionCount(body.sessions);
+      const nodeLink = body.node_link ?? null;
+      const note = (typeof body.note === "string" && body.note) || `healthy (${url})`;
       return {
-        ok: true,
-        url,
-        service: body.service ?? null,
-        harnesses_installed: Array.isArray(body.harnesses_installed) ? body.harnesses_installed : [],
-        sessions: body.sessions ?? null,
+        summary: {
+          url,
+          lane,
+          ok: true,
+          service: body.service ?? null,
+          sessions,
+          harnesses_installed: harnesses,
+          node_link: nodeLink,
+          note,
+        },
         swarm_capacity: body.swarm_capacity ?? null,
         well: body.well ?? null,
-        note: (typeof body.note === "string" && body.note) || `healthy (${url})`,
       };
     } catch (error) {
-      lastNote = formatFetchError(error, timeoutMs, url);
+      return failEntry(formatFetchError(error, timeoutMs, url));
+    }
+  };
+
+  const results = await Promise.all(candidates.map(probeOne));
+  const daemonSummaries = results.map((r) => r.summary);
+  const healthy = results.filter((r) => r.summary.ok);
+
+  if (!healthy.length) {
+    const lastNote = daemonSummaries[daemonSummaries.length - 1]?.note || "daemon unreachable";
+    return failed(lastNote, primary, daemonSummaries);
+  }
+
+  let best = healthy[0];
+  let bestScore = healthPriorityScore(best.summary);
+  for (let i = 1; i < healthy.length; i += 1) {
+    const candidate = healthy[i];
+    const score = healthPriorityScore(candidate.summary);
+    const candSessions = typeof candidate.summary.sessions === "number" ? candidate.summary.sessions : 0;
+    const bestSessions = typeof best.summary.sessions === "number" ? best.summary.sessions : 0;
+    if (score > bestScore || (score === bestScore && candSessions > bestSessions)) {
+      best = candidate;
+      bestScore = score;
     }
   }
 
-  return failed(lastNote, primary);
+  const harnessSet = new Set();
+  let totalSessions = 0;
+  let hasNumericSessions = false;
+  for (const r of healthy) {
+    for (const h of r.summary.harnesses_installed) {
+      if (h !== undefined && h !== null && String(h).trim()) {
+        harnessSet.add(h);
+      }
+    }
+    if (typeof r.summary.sessions === "number" && Number.isFinite(r.summary.sessions)) {
+      totalSessions += r.summary.sessions;
+      hasNumericSessions = true;
+    }
+  }
+
+  const firstNonNullWell = best.well !== null
+    ? best.well
+    : (healthy.find((r) => r.well !== null)?.well ?? null);
+
+  return {
+    ok: true,
+    url: best.summary.url,
+    service: best.summary.service,
+    harnesses_installed: Array.from(harnessSet),
+    sessions: hasNumericSessions ? totalSessions : null,
+    swarm_capacity: best.swarm_capacity,
+    well: firstNonNullWell,
+    daemons: daemonSummaries,
+    note: best.summary.note,
+  };
+}
+
+function sessionRowScore(row) {
+  if (!row || typeof row !== "object") return 0;
+  let score = 0;
+  if (row.owned === true || row.source === "daemon" || row.origin === "daemon") score += 8;
+  const actions = row.actions && typeof row.actions === "object" ? row.actions : null;
+  if (actions) {
+    if (actions.message === true) score += 2;
+    if (actions.interrupt === true) score += 2;
+    if (actions.input === true) score += 1;
+    if (actions.focus === true) score += 1;
+  }
+  if (row.status === "working") score += 3;
+  else if (row.status === "waiting-input") score += 2;
+  else if (row.status === "idle") score += 1;
+  if (row.last_activity_summary) score += 1;
+  if (row.transcript_path) score += 1;
+  return score;
 }
 
 /**
- * Wrap sessions-client.listSessions(opts) with fail-closed error handling.
+ * Query GET /sessions/unified across ALL configured daemons in parallel,
+ * enrich with focus + action verdicts, tag each row with daemon_url & lane,
+ * deduplicate by id, and remember sessionId -> daemon_url for routing.
  */
-async function listUnifiedSessions(opts = {}) {
+async function listUnifiedSessions({
+  daemons,
+  daemon,
+  fallbackDaemons = FALLBACK_DAEMONS,
+  token,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+} = {}) {
   try {
-    return await listSessions(opts);
+    const bearer = resolveToken(token);
+    if (!bearer) {
+      return { ok: false, sessions: [], note: "no harness token (~/.aither/harness_token) — daemon never ran here?" };
+    }
+    if (typeof fetchImpl !== "function") {
+      return { ok: false, sessions: [], note: "fetch implementation is unavailable" };
+    }
+    const targets = resolveDaemonList({ daemons, daemon, fallbackDaemons });
+    if (!targets.length) {
+      return { ok: false, sessions: [], note: "no harness daemon URL configured" };
+    }
+
+    const queryOne = async (baseUrl) => {
+      const lane = laneForUrl(baseUrl);
+      try {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          `${baseUrl}/sessions/unified`,
+          { method: "GET", headers: { Authorization: `Bearer ${bearer}` } },
+          timeoutMs,
+        );
+        if (res.status === 401 || res.status === 403) {
+          return {
+            ok: false,
+            url: baseUrl,
+            sessions: [],
+            note: `daemon refused the token (${res.status}) — restart it: adk harness serve`,
+          };
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            url: baseUrl,
+            sessions: [],
+            note: `daemon answered ${res.status}: ${await detailOf(res)}`,
+          };
+        }
+        const body = await res.json();
+        const rawRows = Array.isArray(body && body.sessions)
+          ? body.sessions
+          : (Array.isArray(body) ? body : []);
+        const focused = await withFocusAsync(rawRows);
+        const sessions = focused.map((row) => ({
+          ...withActions(row),
+          daemon_url: baseUrl,
+          lane,
+        }));
+        return { ok: true, url: baseUrl, sessions, note: `${sessions.length} session(s)` };
+      } catch (error) {
+        return {
+          ok: false,
+          url: baseUrl,
+          sessions: [],
+          note: formatFetchError(error, timeoutMs, baseUrl),
+        };
+      }
+    };
+
+    const results = await Promise.all(targets.map(queryOne));
+    const succeeded = results.filter((r) => r.ok);
+    if (!succeeded.length) {
+      return {
+        ok: false,
+        sessions: [],
+        note: results[0]?.note || "daemon unreachable",
+      };
+    }
+
+    const byId = new Map();
+    const anonymous = [];
+    for (const res of succeeded) {
+      for (const row of res.sessions) {
+        const sid = row && row.id != null ? String(row.id).trim() : "";
+        if (!sid) {
+          anonymous.push(row);
+          continue;
+        }
+        const existing = byId.get(sid);
+        if (!existing || sessionRowScore(row) > sessionRowScore(existing)) {
+          byId.set(sid, row);
+        }
+      }
+    }
+
+    const merged = [...byId.values(), ...anonymous];
+    for (const row of merged) {
+      const sid = row && row.id != null ? String(row.id).trim() : "";
+      if (sid && row.daemon_url) {
+        sessionDaemonMap.set(sid, row.daemon_url);
+      }
+    }
+
+    return { ok: true, sessions: merged, note: `${merged.length} session(s)` };
   } catch (error) {
     return {
       ok: false,
@@ -166,10 +422,13 @@ async function listUnifiedSessions(opts = {}) {
 }
 
 /**
- * Query GET /swarms with Bearer auth.
+ * Query GET /swarms across ALL configured daemons in parallel with Bearer auth,
+ * tagging each swarm with daemon_url and lane.
  */
 async function listSwarms({
+  daemons,
   daemon,
+  fallbackDaemons = FALLBACK_DAEMONS,
   token,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -181,26 +440,67 @@ async function listSwarms({
   if (typeof fetchImpl !== "function") {
     return { ok: false, swarms: [], note: "fetch implementation is unavailable" };
   }
-  const base = defaultDaemon(daemon);
-  try {
-    const res = await fetchWithTimeout(
-      fetchImpl,
-      `${base}/swarms`,
-      { method: "GET", headers: { Authorization: `Bearer ${bearer}` } },
-      timeoutMs,
-    );
-    if (res.status === 401 || res.status === 403) {
-      return { ok: false, swarms: [], note: `daemon refused the token (${res.status}) — restart it: adk harness serve` };
-    }
-    if (!res.ok) {
-      return { ok: false, swarms: [], note: `daemon answered ${res.status}: ${await detailOf(res)}` };
-    }
-    const body = await res.json();
-    const swarms = Array.isArray(body) ? body : (Array.isArray(body && body.swarms) ? body.swarms : []);
-    return { ok: true, swarms, note: `${swarms.length} swarm(s)` };
-  } catch (error) {
-    return { ok: false, swarms: [], note: formatFetchError(error, timeoutMs, base) };
+  const targets = resolveDaemonList({ daemons, daemon, fallbackDaemons });
+  if (!targets.length) {
+    return { ok: false, swarms: [], note: "no harness daemon URL configured" };
   }
+
+  const queryOne = async (baseUrl) => {
+    const lane = laneForUrl(baseUrl);
+    try {
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/swarms`,
+        { method: "GET", headers: { Authorization: `Bearer ${bearer}` } },
+        timeoutMs,
+      );
+      if (res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          swarms: [],
+          note: `daemon refused the token (${res.status}) — restart it: adk harness serve`,
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          swarms: [],
+          note: `daemon answered ${res.status}: ${await detailOf(res)}`,
+        };
+      }
+      const body = await res.json();
+      const rawSwarms = Array.isArray(body) ? body : (Array.isArray(body && body.swarms) ? body.swarms : []);
+      const swarms = rawSwarms.map((sw) => (
+        sw && typeof sw === "object"
+          ? { ...sw, daemon_url: baseUrl, lane }
+          : { value: sw, daemon_url: baseUrl, lane }
+      ));
+      return { ok: true, swarms, note: `${swarms.length} swarm(s)` };
+    } catch (error) {
+      return { ok: false, swarms: [], note: formatFetchError(error, timeoutMs, baseUrl) };
+    }
+  };
+
+  const results = await Promise.all(targets.map(queryOne));
+  const succeeded = results.filter((r) => r.ok);
+  if (!succeeded.length) {
+    return { ok: false, swarms: [], note: results[0]?.note || "daemon unreachable" };
+  }
+
+  const byId = new Map();
+  const anonymous = [];
+  for (const res of succeeded) {
+    for (const sw of res.swarms) {
+      const sid = sw && sw.id != null ? String(sw.id).trim() : "";
+      if (!sid) {
+        anonymous.push(sw);
+      } else if (!byId.has(sid)) {
+        byId.set(sid, sw);
+      }
+    }
+  }
+  const swarms = [...byId.values(), ...anonymous];
+  return { ok: true, swarms, note: `${swarms.length} swarm(s)` };
 }
 
 /**
@@ -276,6 +576,7 @@ async function spawnSession({
   if (!sessionId) {
     return failed("daemon created no session id", { session: session || null });
   }
+  sessionDaemonMap.set(String(sessionId), base);
 
   const promptText = prompt == null ? "" : String(prompt);
   if (!promptText.trim()) {
@@ -327,7 +628,7 @@ async function steerSession(sessionId, text, {
     return { ok: false, sessionId: sid, error: "fetch implementation is unavailable" };
   }
 
-  const base = defaultDaemon(daemon);
+  const base = resolveSessionDaemon(sid, daemon);
   const headers = {
     Authorization: `Bearer ${bearer}`,
     "Content-Type": "application/json",
@@ -350,6 +651,7 @@ async function steerSession(sessionId, text, {
 
 /**
  * Interrupt a running session via POST /sessions/:id/interrupt.
+ * Automatically routes to the daemon recorded in sessionDaemonMap when opts.daemon is omitted.
  */
 async function interruptSession(sessionId, {
   daemon,
@@ -369,7 +671,7 @@ async function interruptSession(sessionId, {
     return { ok: false, sessionId: sid, error: "fetch implementation is unavailable" };
   }
 
-  const base = defaultDaemon(daemon);
+  const base = resolveSessionDaemon(sid, daemon);
   try {
     const res = await fetchWithTimeout(
       fetchImpl,
@@ -383,6 +685,86 @@ async function interruptSession(sessionId, {
     return { ok: true, sessionId: sid, error: null };
   } catch (error) {
     return { ok: false, sessionId: sid, error: formatFetchError(error, timeoutMs, base) };
+  }
+}
+
+/**
+ * Poll incremental session events via GET <daemon>/sessions/<id>/events?since=<since>.
+ * Automatically routes to the daemon recorded in sessionDaemonMap when opts.daemon is omitted.
+ * Never throws; returns { ok, sessionId, daemon_url, state, cursor, events, error }.
+ */
+async function pollSessionEvents(sessionId, {
+  since = 0,
+  daemon,
+  token,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+} = {}) {
+  const sid = sessionId == null ? "" : String(sessionId).trim();
+  const sinceNum = Number.isFinite(Number(since)) && Number(since) >= 0 ? Math.floor(Number(since)) : 0;
+  const base = resolveSessionDaemon(sid, daemon);
+
+  const failed = (error, id = sid || null) => ({
+    ok: false,
+    sessionId: id,
+    daemon_url: base,
+    state: null,
+    cursor: sinceNum,
+    events: [],
+    error,
+  });
+
+  if (!sid) {
+    return failed("sessionId is required", null);
+  }
+  const bearer = resolveToken(token);
+  if (!bearer) {
+    return failed("no harness token (~/.aither/harness_token) — start it: adk harness serve");
+  }
+  if (typeof fetchImpl !== "function") {
+    return failed("fetch implementation is unavailable");
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      `${base}/sessions/${encodeURIComponent(sid)}/events?since=${encodeURIComponent(String(sinceNum))}`,
+      { method: "GET", headers: { Authorization: `Bearer ${bearer}` } },
+      timeoutMs,
+    );
+    if (!res.ok) {
+      return failed(`daemon refused events (${res.status}): ${await detailOf(res)}`);
+    }
+    const body = await res.json();
+    const events = Array.isArray(body && body.events)
+      ? body.events
+      : (Array.isArray(body) ? body : []);
+    const state = (body && typeof body.state === "string") ? body.state : null;
+
+    let cursor = sinceNum;
+    if (body && typeof body.cursor === "number" && Number.isFinite(body.cursor)) {
+      cursor = Math.max(sinceNum, body.cursor);
+    } else if (events.length > 0) {
+      let maxSeq = null;
+      for (const ev of events) {
+        if (ev && typeof ev.seq === "number" && Number.isFinite(ev.seq)) {
+          maxSeq = maxSeq === null ? ev.seq : Math.max(maxSeq, ev.seq);
+        }
+      }
+      cursor = maxSeq !== null ? Math.max(sinceNum, maxSeq) : sinceNum + events.length;
+    }
+
+    return {
+      ok: true,
+      sessionId: sid,
+      daemon_url: base,
+      state,
+      cursor,
+      events,
+      error: null,
+    };
+  } catch (error) {
+    return failed(formatFetchError(error, timeoutMs, base));
   }
 }
 
@@ -440,7 +822,11 @@ module.exports = {
   spawnSession,
   steerSession,
   interruptSession,
+  pollSessionEvents,
   getSessionTail,
   dispatchPrompt,
+  resolveDaemonList,
+  laneForUrl,
+  sessionDaemonMap,
   FALLBACK_DAEMONS,
 };

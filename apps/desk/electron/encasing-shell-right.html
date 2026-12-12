@@ -121,6 +121,10 @@
     background: #141A29; color: #94A3B8; white-space: nowrap;
   }
   .badge.harness { color: var(--accent-primary, #00E5FF); border-color: rgba(0,229,255,0.35); background: rgba(0,229,255,0.09); }
+  .badge.daemon-up { color: #4ADE80; border-color: rgba(74,222,128,0.4); background: rgba(74,222,128,0.10); }
+  .badge.daemon-off { color: #94A3B8; border-color: #25304A; background: #141A29; opacity: 0.72; }
+  .badge.lane-win { color: #38BDF8; border-color: rgba(56,189,248,0.4); background: rgba(56,189,248,0.12); }
+  .badge.lane-wsl { color: #C084FC; border-color: rgba(192,132,252,0.4); background: rgba(192,132,252,0.12); }
   .badge.st-working { color: #4ADE80; border-color: rgba(74,222,128,0.4); background: rgba(74,222,128,0.12); }
   .badge.st-waiting { color: #F59E0B; border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.13); }
   .badge.st-idle { color: #94A3B8; border-color: #25304A; background: #141A29; }
@@ -144,6 +148,10 @@
     background: #07080B; border: 1px solid #1E2433; border-radius: 7px;
     padding: 6px 8px; max-height: 150px; overflow-y: auto;
     white-space: pre-wrap; word-break: break-word; color: #CBD5E1; font-size: 10.5px;
+  }
+  .live-box {
+    border-color: rgba(0,229,255,0.32);
+    max-height: 180px;
   }
   .aw-pill {
     background: #0C0E13; border: 1px solid #1E2433; border-radius: 6px;
@@ -283,6 +291,7 @@
         <button type="button" class="btn-xs" id="harnessRefreshBtn" title="Refresh Harness &amp; aw* Stack">↻ Refresh</button>
       </div>
       <div class="muted mono" id="harnessHealthMeta">Probing harness daemon…</div>
+      <div class="pill-grid" id="harnessDaemonsPills" style="display:none;"></div>
       <div class="pill-grid" id="harnessInstalledPills"></div>
     </div>
 
@@ -418,12 +427,14 @@
     }
     if (norm === "harness") {
       void refreshHarness(false);
+    } else {
+      stopAllLiveStreams();
     }
   }
   document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
   document.getElementById("jumpHarnessBtn")?.addEventListener("click", () => selectTab("harness"));
   api.onTab?.((t) => {
-    if (t === "__right_min") { document.body.classList.add("minimized"); return; }
+    if (t === "__right_min") { stopAllLiveStreams(); document.body.classList.add("minimized"); return; }
     if (t === "__right_max") { document.body.classList.remove("minimized"); return; }
     if (t) selectTab(t);
   });
@@ -587,6 +598,7 @@
   const harnessDot = document.getElementById("harnessDot");
   const harnessSvcTitle = document.getElementById("harnessSvcTitle");
   const harnessHealthMeta = document.getElementById("harnessHealthMeta");
+  const harnessDaemonsPills = document.getElementById("harnessDaemonsPills");
   const harnessInstalledPills = document.getElementById("harnessInstalledPills");
   const harnessRefreshBtn = document.getElementById("harnessRefreshBtn");
   const spawnHarnessSel = document.getElementById("spawnHarnessSel");
@@ -606,10 +618,139 @@
   const sysHarnessDot = document.getElementById("sysHarnessDot");
   const sysHarnessSummary = document.getElementById("sysHarnessSummary");
 
-  const openTails = new Map(); // sessionId -> { text, loading }
+  const openTails = new Map(); // sessionId -> text
+  const liveStreams = new Map(); // sessionId -> { timer, cursor, daemonUrl, boxId, lines, lastKind, active, polling, lastErr }
   let selectedAwTool = null;
   let lastAwProbe = null;
   let lastHealthState = { ok: false, sessions: 0 };
+
+  function stopLiveStream(sessionId) {
+    const st = liveStreams.get(sessionId);
+    if (!st) return;
+    st.active = false;
+    if (st.timer) clearInterval(st.timer);
+    liveStreams.delete(sessionId);
+  }
+
+  function stopAllLiveStreams() {
+    for (const sid of Array.from(liveStreams.keys())) {
+      stopLiveStream(sid);
+    }
+  }
+  window.addEventListener("beforeunload", stopAllLiveStreams);
+
+  function appendLiveEvent(st, ev, state) {
+    if (!ev || typeof ev !== "object") return;
+    const kind = String(ev.kind || "");
+    if (kind === "text.delta") {
+      const chunk = String(ev.text || "");
+      if (!chunk) return;
+      if (st.lastKind === "text.delta" && st.lines.length > 0) {
+        st.lines[st.lines.length - 1] += chunk;
+      } else {
+        st.lines.push(chunk);
+      }
+      st.lastKind = "text.delta";
+      return;
+    }
+    let line = "";
+    if (kind === "tool.call") {
+      const toolName = String(ev.tool || ev.data?.tool || ev.data?.name || "call");
+      const detail = ev.text
+        ? String(ev.text)
+        : (ev.data?.input ? JSON.stringify(ev.data.input).slice(0, 120) : "");
+      line = `[tool.call] ${toolName}${detail ? " · " + detail : ""}`;
+    } else if (kind === "error") {
+      const errTxt = ev.text || ev.data?.message || ev.data?.error || (ev.data ? JSON.stringify(ev.data).slice(0, 160) : "unknown error");
+      line = `[error] ${errTxt}`;
+    } else if (kind === "turn.completed") {
+      const note = ev.text ? ` · ${ev.text}` : (state ? ` (${state})` : "");
+      line = `✓ turn.completed${note}`;
+    } else {
+      const body = ev.text || (ev.data ? JSON.stringify(ev.data).slice(0, 140) : "");
+      if (!kind && !body) return;
+      line = `[${kind || "event"}]${ev.tool ? " " + ev.tool : ""}${body ? " " + body : ""}`;
+    }
+    if (line) {
+      st.lines.push(line);
+      st.lastKind = kind;
+    }
+  }
+
+  async function pollLiveOnce(sessionId) {
+    const st = liveStreams.get(sessionId);
+    if (!st || !st.active || st.polling) return;
+    if (document.hidden) return;
+    const harnessPane = document.getElementById("pane-harness");
+    if (harnessPane && !harnessPane.classList.contains("on")) {
+      stopAllLiveStreams();
+      return;
+    }
+    st.polling = true;
+    try {
+      const res = await api.pollHarnessEvents?.(sessionId, st.cursor, st.daemonUrl)?.catch((e) => ({ ok: false, error: String(e) }));
+      if (!st.active) return;
+      const box = document.getElementById(st.boxId);
+      if (res && res.ok) {
+        st.lastErr = "";
+        const evs = Array.isArray(res.events) ? res.events : [];
+        let maxSeq = st.cursor;
+        for (const ev of evs) {
+          appendLiveEvent(st, ev, res.state);
+          if (typeof ev?.seq === "number" && ev.seq > maxSeq) maxSeq = ev.seq;
+        }
+        if (res.cursor !== undefined && res.cursor !== null) {
+          st.cursor = res.cursor;
+        } else if (maxSeq !== st.cursor) {
+          st.cursor = maxSeq;
+        }
+        if (st.lines.length > 200) {
+          st.lines = st.lines.slice(-200);
+        }
+        if (box) {
+          box.textContent = st.lines.length
+            ? st.lines.join("\n")
+            : `[${res.state || "live"}] Waiting for events…`;
+          box.scrollTop = box.scrollHeight;
+        }
+      } else if (res && res.error) {
+        const errLine = `[poll error] ${res.error}`;
+        if (st.lastErr !== errLine) {
+          st.lastErr = errLine;
+          st.lines.push(errLine);
+          st.lastKind = "error";
+        }
+        if (box) {
+          box.textContent = st.lines.join("\n");
+          box.scrollTop = box.scrollHeight;
+        }
+      } else if (!res && box && !st.lines.length) {
+        box.textContent = "pollHarnessEvents unavailable.";
+      }
+    } finally {
+      st.polling = false;
+    }
+  }
+
+  function startLiveStream(sessionId, daemonUrl, boxId) {
+    stopLiveStream(sessionId);
+    const st = {
+      timer: null,
+      cursor: 0,
+      daemonUrl: daemonUrl || "",
+      boxId,
+      lines: [],
+      lastKind: "",
+      active: true,
+      polling: false,
+      lastErr: "",
+    };
+    liveStreams.set(sessionId, st);
+    const box = document.getElementById(boxId);
+    if (box) box.textContent = "Connecting to live event stream…";
+    void pollLiveOnce(sessionId);
+    st.timer = setInterval(() => void pollLiveOnce(sessionId), 1500);
+  }
 
   function updateSysHarnessSummary() {
     if (!sysHarnessSummary || !sysHarnessDot) return;
@@ -647,6 +788,27 @@
     if (h?.swarm_capacity != null) metaParts.push(`swarm cap ${h.swarm_capacity}`);
     if (h?.note) metaParts.push(String(h.note));
     harnessHealthMeta.textContent = metaParts.join(" · ");
+
+    if (harnessDaemonsPills) {
+      const daemons = Array.isArray(h?.daemons) ? h.daemons : [];
+      harnessDaemonsPills.innerHTML = "";
+      if (daemons.length > 0) {
+        harnessDaemonsPills.style.display = "flex";
+        for (const d of daemons) {
+          const lane = String(d.lane || "local").toUpperCase();
+          const portMatch = String(d.url || "").match(/:(\d+)/);
+          const portStr = portMatch ? ` :${portMatch[1]}` : "";
+          const cnt = Number(d.sessions || 0);
+          const pill = document.createElement("span");
+          pill.className = `badge ${d.ok ? "daemon-up" : "daemon-off"}`;
+          pill.textContent = `● ${lane}${portStr} (${cnt})`;
+          pill.title = [d.url, d.node_link ? `node: ${d.node_link}` : "", d.ok ? "online" : "offline"].filter(Boolean).join(" · ");
+          harnessDaemonsPills.appendChild(pill);
+        }
+      } else {
+        harnessDaemonsPills.style.display = "none";
+      }
+    }
 
     if (harnessInstalledPills) {
       harnessInstalledPills.innerHTML = "";
@@ -700,6 +862,10 @@
       updateSysHarnessSummary();
     }
     harnessSessionsList.innerHTML = "";
+    const activeIds = new Set(sessions.map((s) => String(s.sessionId || s.session_id || s.id || "")));
+    for (const sid of Array.from(liveStreams.keys())) {
+      if (!activeIds.has(sid)) stopLiveStream(sid);
+    }
     if (!sessions.length) {
       const empty = document.createElement("div");
       empty.className = "card muted";
@@ -711,11 +877,14 @@
     for (const s of sessions) {
       const sid = String(s.sessionId || s.session_id || s.id || "");
       const harnessName = String(s.harness || s.kind || "awdk");
+      const lane = String(s.lane || "").trim().toLowerCase();
+      const daemonUrl = String(s.daemon_url || "");
       const rawStatus = String(s.status || s.state || "idle");
       const title = String(s.title || s.focus || s.goal || sid || "Untitled session");
       const cwd = String(s.cwd || s.workdir || "");
       const lastAct = String(s.lastActivity || s.last_activity || s.updatedAt || s.updated_at || s.age || "");
       const transcriptPath = s.transcriptPath || s.transcript_path || s.logPath || s.log_path || sid;
+      const liveBoxId = `live-${sid.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
       const card = document.createElement("div");
       card.className = "card sess-card";
@@ -738,6 +907,13 @@
 
       hdr.appendChild(stBadge);
       hdr.appendChild(hBadge);
+      if (lane) {
+        const laneBadge = document.createElement("span");
+        laneBadge.className = `badge ${lane === "win" ? "lane-win" : (lane === "wsl" ? "lane-wsl" : "")}`;
+        laneBadge.textContent = lane.toUpperCase();
+        if (daemonUrl) laneBadge.title = daemonUrl;
+        hdr.appendChild(laneBadge);
+      }
       hdr.appendChild(titleEl);
       card.appendChild(hdr);
 
@@ -773,6 +949,19 @@
       tailBtn.className = "btn-xs";
       tailBtn.textContent = openTails.has(sid) ? "Hide Tail" : "Tail";
 
+      const existingLive = liveStreams.get(sid);
+      const isLiveOn = Boolean(existingLive && existingLive.active);
+      if (existingLive) {
+        existingLive.daemonUrl = daemonUrl;
+        existingLive.boxId = liveBoxId;
+      }
+
+      const liveBtn = document.createElement("button");
+      liveBtn.type = "button";
+      liveBtn.className = isLiveOn ? "btn-xs accent" : "btn-xs";
+      liveBtn.textContent = isLiveOn ? "⚡ Stop Live" : "⚡ Live";
+      liveBtn.title = "Stream live harness events (1.5s incremental poll)";
+
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "btn-xs";
@@ -788,7 +977,7 @@
         sendBtn.disabled = true;
         sessFeedback.style.display = "block";
         sessFeedback.textContent = "Steering…";
-        const r = await api.steerHarnessSession?.(sid, txt).catch((e) => ({ ok: false, error: String(e) }));
+        const r = await api.steerHarnessSession?.(sid, txt, daemonUrl)?.catch((e) => ({ ok: false, error: String(e) }));
         sendBtn.disabled = false;
         if (r && r.ok) {
           steerInput.value = "";
@@ -805,7 +994,7 @@
         stopBtn.disabled = true;
         sessFeedback.style.display = "block";
         sessFeedback.textContent = "Interrupting…";
-        const r = await api.interruptHarnessSession?.(sid).catch((e) => ({ ok: false, error: String(e) }));
+        const r = await api.interruptHarnessSession?.(sid, daemonUrl)?.catch((e) => ({ ok: false, error: String(e) }));
         stopBtn.disabled = false;
         sessFeedback.textContent = (r && r.ok) ? "Interrupt signal sent." : ((r && r.error) || "Interrupt failed.");
         setTimeout(() => void refreshHarness(false), 450);
@@ -822,6 +1011,14 @@
         tailBox.textContent = openTails.get(sid);
       }
 
+      const liveBox = document.createElement("div");
+      liveBox.id = liveBoxId;
+      liveBox.className = "tail-box live-box mono";
+      liveBox.style.display = isLiveOn ? "block" : "none";
+      if (isLiveOn && existingLive) {
+        liveBox.textContent = existingLive.lines.length ? existingLive.lines.join("\n") : "Listening for live events…";
+      }
+
       tailBtn.addEventListener("click", async () => {
         if (openTails.has(sid)) {
           openTails.delete(sid);
@@ -834,6 +1031,20 @@
         }
       });
 
+      liveBtn.addEventListener("click", () => {
+        if (liveStreams.has(sid)) {
+          stopLiveStream(sid);
+          liveBox.style.display = "none";
+          liveBtn.textContent = "⚡ Live";
+          liveBtn.classList.remove("accent");
+        } else {
+          liveBox.style.display = "block";
+          liveBtn.textContent = "⚡ Stop Live";
+          liveBtn.classList.add("accent");
+          startLiveStream(sid, daemonUrl, liveBoxId);
+        }
+      });
+
       steerRow.appendChild(steerInput);
       steerRow.appendChild(sendBtn);
       card.appendChild(steerRow);
@@ -843,11 +1054,13 @@
       actRow.style.flexWrap = "wrap";
       actRow.appendChild(stopBtn);
       actRow.appendChild(tailBtn);
+      actRow.appendChild(liveBtn);
       actRow.appendChild(openBtn);
       card.appendChild(actRow);
 
       card.appendChild(sessFeedback);
       card.appendChild(tailBox);
+      card.appendChild(liveBox);
       harnessSessionsList.appendChild(card);
     }
   }

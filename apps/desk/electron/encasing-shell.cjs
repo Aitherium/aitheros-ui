@@ -3120,18 +3120,32 @@ function createEncasingShell({
     ipcMain.handle("aither-shell:harness-steer", async (_e, payload = {}) => {
       try {
         const p = payload && typeof payload === "object" ? payload : {};
-        const opts = p.submit !== undefined ? { submit: Boolean(p.submit) } : undefined;
-        return await harnessBridge.steerSession(p.sessionId, p.text, opts);
+        const opts = {};
+        if (p.submit !== undefined) opts.submit = Boolean(p.submit);
+        if (p.daemon) opts.daemon = String(p.daemon);
+        return await harnessBridge.steerSession(p.sessionId, p.text, Object.keys(opts).length ? opts : undefined);
       } catch (err) {
         return { ok: false, error: String(err?.message || err) };
       }
     });
     ipcMain.handle("aither-shell:harness-interrupt", async (_e, payload = {}) => {
       try {
-        const sid = typeof payload === "string" ? payload : (payload && typeof payload === "object" ? payload.sessionId : "");
-        return await harnessBridge.interruptSession(sid);
+        const isObj = Boolean(payload && typeof payload === "object");
+        const sid = typeof payload === "string" ? payload : (isObj ? payload.sessionId : "");
+        const opts = isObj && payload.daemon ? { daemon: String(payload.daemon) } : undefined;
+        return await harnessBridge.interruptSession(sid, opts);
       } catch (err) {
         return { ok: false, error: String(err?.message || err) };
+      }
+    });
+    ipcMain.handle("aither-shell:harness-events", async (_e, payload = {}) => {
+      try {
+        const p = payload && typeof payload === "object" ? payload : {};
+        const opts = { since: Number(p.since) || 0 };
+        if (p.daemon) opts.daemon = String(p.daemon);
+        return await harnessBridge.pollSessionEvents(String(p.sessionId || ""), opts);
+      } catch (err) {
+        return { ok: false, events: [], error: String(err?.message || err) };
       }
     });
     ipcMain.handle("aither-shell:harness-tail", async (_e, payload = {}) => {

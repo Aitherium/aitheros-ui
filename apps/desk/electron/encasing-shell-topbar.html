@@ -96,6 +96,17 @@
   }
   .omni-pill.warn { color: #FBBF24; }
   .omni-pill.crit, .omni-pill.muted { color: #FB7185; border-color: rgba(251, 113, 133, 0.28); }
+  .omni-pill.harness-active {
+    color: #4ADE80;
+    background: rgba(0, 229, 255, 0.10);
+    border-color: rgba(0, 229, 255, 0.42);
+    box-shadow: 0 0 8px rgba(0, 229, 255, 0.16);
+  }
+  .omni-pill.harness-active:hover {
+    background: rgba(0, 229, 255, 0.18);
+    border-color: rgba(0, 229, 255, 0.65);
+    color: #E2FCEF;
+  }
   .omni-pill svg { width: 12.5px; height: 12.5px; display: block; flex: none; }
   .omni-sep { opacity: 0.45; }
   .omni-dot {
@@ -183,6 +194,7 @@
       <span class="omni-dot" id="themeDot"></span>
       <span class="btn-lbl" id="userHubLabel">Hub</span>
     </button>
+    <button class="omni-pill" id="harnessPill" data-cmd="shell.harness" title="awdk/awsh Harness Cockpit (Click: open Harness · Right-click: labeled awsh terminal)">⚡ <span id="harnessCt">0</span></button>
     <button class="badge-btn" data-cmd="inbox.open" title="Decision Inbox — Click: Cards" id="inboxBtn">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
       <span class="badge-ct" id="inboxCt">0</span>
@@ -333,6 +345,12 @@
         api.run?.("shell.user-hub");
       }
     }
+  });
+
+  // Harness Cockpit pill (Click: shell.harness via data-cmd · Right-click: labeled awsh terminal)
+  document.getElementById("harnessPill")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("terminal.open", { title: "awsh", harness: "awsh" });
   });
 
   // Recording pill (waybar.jsonc custom/recording parity)
@@ -544,14 +562,16 @@
   async function refresh() {
     if (document.hidden) return;
     try {
-      const [vd, ws, t, p, inb, inp, rec] = await Promise.all([
-        api.getVirtualDesktops?.().catch(() => null),
-        api.getWorkspaces?.().catch(() => null),
-        api.getTelemetry?.().catch(() => null),
-        api.getPulse?.().catch(() => null),
-        api.getInbox?.().catch(() => null),
-        api.getInputState?.().catch(() => null),
-        api.getRecordingState?.().catch(() => null),
+      const [vd, ws, t, p, inb, inp, rec, hHealth, hSess] = await Promise.all([
+        api.getVirtualDesktops?.()?.catch(() => null),
+        api.getWorkspaces?.()?.catch(() => null),
+        api.getTelemetry?.()?.catch(() => null),
+        api.getPulse?.()?.catch(() => null),
+        api.getInbox?.()?.catch(() => null),
+        api.getInputState?.()?.catch(() => null),
+        api.getRecordingState?.()?.catch(() => null),
+        api.getHarnessHealth?.()?.catch(() => null),
+        api.listHarnessSessions?.()?.catch(() => null),
       ]);
       if (vd) renderVirtualDesktops(vd);
       if (ws) renderWorkspace(ws);
@@ -562,6 +582,22 @@
         const up = p.hosts.filter((h) => !h.stale).length;
         pp.textContent = `♡ ${up}/${p.hosts.length}`;
         if (sp && up < p.hosts.length && !sp.classList.contains("crit")) sp.classList.add("warn");
+      }
+      const hPill = document.getElementById("harnessPill");
+      const hCt = document.getElementById("harnessCt");
+      if (hPill && hCt) {
+        const sessArr = Array.isArray(hSess?.sessions) ? hSess.sessions : (Array.isArray(hSess) ? hSess : null);
+        const healthCt = typeof hHealth?.sessions === "number"
+          ? hHealth.sessions
+          : (Array.isArray(hHealth?.sessions) ? hHealth.sessions.length : 0);
+        const liveCt = sessArr ? sessArr.length : healthCt;
+        hCt.textContent = String(liveCt);
+        hPill.classList.toggle("harness-active", liveCt > 0);
+        const daemons = Array.isArray(hHealth?.daemons) ? hHealth.daemons : [];
+        const daemonInfo = daemons.length
+          ? daemons.map((d) => `${d.ok ? "●" : "○"} ${String(d.lane || "local").toUpperCase()} (${Number(d.sessions || 0)})`).join(" · ")
+          : (hHealth?.ok ? "Daemon UP" : "Daemon OFF");
+        hPill.title = `awdk/awsh Harness Cockpit · ${liveCt} active · ${daemonInfo} (Click: open Harness · Right-click: labeled awsh terminal)`;
       }
       const ct = document.getElementById("inboxCt");
       if (ct && Array.isArray(inb)) {
