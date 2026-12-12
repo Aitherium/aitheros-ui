@@ -1686,6 +1686,9 @@ function createEncasingShell({
           sandbox: true,
         },
       });
+      if (typeof view.setBackgroundColor === "function") {
+        view.setBackgroundColor("#07080B");
+      }
       const HEADER_H = 32;
       const layoutView = () => {
         if (win.isDestroyed()) return;
@@ -1788,6 +1791,21 @@ function createEncasingShell({
         view.webContents.on("did-navigate-in-page", onHostedNav);
       }
 
+      const renderLoadError = (code, desc, failedUrl) => {
+        if (win.isDestroyed() || view.webContents.isDestroyed()) return;
+        const safeDesc = String(desc || "Unable to load page").replace(/[<>&"]/g, "");
+        const safeUrl = String(failedUrl || targetUrl).replace(/[<>&"]/g, "");
+        const html = `<!doctype html><html><body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#07080B;color:#E2E8F0;font-family:system-ui,-apple-system,sans-serif"><div style="max-width:440px;padding:28px;border:1px solid #1E293B;border-radius:12px;background:#0C0E13"><div style="font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#38BDF8;margin-bottom:8px">AitherOS · Connection Interrupted</div><div style="font-size:15px;font-weight:600;margin-bottom:8px">${safeDesc} (${Number(code) || 0})</div><div style="font-size:12px;color:#94A3B8;word-break:break-all;margin-bottom:18px">${safeUrl}</div><button onclick="location.href=${JSON.stringify(String(targetUrl))}" style="background:#38BDF8;color:#07080B;border:none;border-radius:8px;padding:8px 16px;font-weight:600;cursor:pointer">Retry</button></div></body></html>`;
+        void view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+      };
+      view.webContents.on("did-fail-load", (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (isMainFrame === false || errorCode === -3) return;
+        renderLoadError(errorCode, errorDescription, validatedURL);
+      });
+      view.webContents.on("render-process-gone", (_ev, details) => {
+        renderLoadError(-1, `Renderer exited (${details?.reason || "crashed"})`, targetUrl);
+      });
+
       win.on("closed", () => {
         appWindows.delete(appKey);
         try { if (!view.webContents.isDestroyed()) view.webContents.close(); } catch { /* ignore */ }
@@ -1797,7 +1815,11 @@ function createEncasingShell({
         query: { key: appKey, title: appTitle, url: targetUrl },
       });
       if (hosted) {
-        void ensureHostedSession({ force: false, targetUrl }).finally(() => {
+        const sessionWithBudget = Promise.race([
+          ensureHostedSession({ force: false, targetUrl }).catch(() => false),
+          new Promise((resolve) => setTimeout(() => resolve(false), 3500)),
+        ]);
+        void sessionWithBudget.finally(() => {
           if (!win.isDestroyed() && !view.webContents.isDestroyed()) {
             void view.webContents.loadURL(targetUrl).catch(() => {});
           }
