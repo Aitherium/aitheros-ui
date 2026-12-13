@@ -97,7 +97,26 @@ def detect_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
             "slug": "garg",
             "brand": "GargBot",
             "skin": "garg",
+            "ring": "prod",
             "is_garg": True,
+            "plugins": ["aitheros", "wesyn"],
+        }
+    is_uprize = (
+        slug in ("uprize", "uprizeos", "rizeros")
+        or "uprize" in tenant_id
+        or brand in ("uprize", "uprizeos", "rizeros")
+        or host.startswith("uprize")
+        or "-uprize" in host
+    )
+    if is_uprize:
+        return {
+            "tenant_id": tenant_id or "tnt_uprize",
+            "slug": "uprize",
+            "brand": "UprizeOS",
+            "skin": "uprize",
+            "ring": "staging",
+            "is_garg": False,
+            "is_uprize": True,
             "plugins": ["aitheros", "wesyn"],
         }
     return {
@@ -105,6 +124,7 @@ def detect_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
         "slug": slug or "aitherium",
         "brand": "AitherOS",
         "skin": "aither",
+        "ring": "dev",
         "is_garg": False,
         "plugins": ["aitheros", "wesyn"],
     }

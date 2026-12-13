@@ -63,6 +63,28 @@ def activity_history_path(home: Optional[Path] = None) -> Path:
     return (home or Path.home()) / ".local/state/awnix/activity-history.json"
 
 
+def is_uprize_host(home: Optional[Path] = None) -> bool:
+    """True when this host is configured for Ring 1 (Upstream/Staging) UprizeOS."""
+    h = home or Path.home()
+    for rel in (".config/awnix/desktop.json", ".aither/desk-tenant.json", ".aither/workspace.json"):
+        p = h / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                continue
+            vals = [
+                str(data.get(k) or "").strip().lower()
+                for k in ("theme", "brand", "name", "slug", "tenant", "tenant_id")
+            ]
+            if any(v in ("uprize", "uprizeos", "tnt_uprize", "rizeros") or "uprize" in v for v in vals):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
     """True when host is configured for a non-platform customer tenant (e.g. tnt_garg)."""
     h = home or Path.home()

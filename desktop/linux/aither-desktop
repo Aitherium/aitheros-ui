@@ -115,6 +115,43 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
         "accent": "#f4b740", "accent_alt": "#3b82f6",
         "good": "#34d399", "warn": "#fb923c", "urgent": "#f87171", "border": "#262d3d", "opacity": 0.94, "radius": 10, "is_light": False,
     },
+    "uprizeos": {
+        "bg_deep": "#080a0c", "bg_base": "#0e1115", "bg_surface": "#141920", "bg_elevated": "#1d2530",
+        "fg": "#f3f6f9", "fg_dim": "#cbd5e1", "muted": "#7b8794",
+        "accent": "#10b981", "accent_alt": "#f97316",
+        "good": "#34d399", "warn": "#f59e0b", "urgent": "#fb7185", "border": "#1f2937", "opacity": 0.94, "radius": 10, "is_light": False,
+    },
+}
+
+# 3-Ring OS Product Ladder: Ring 0 (dev) = AitherOS -> Ring 1 (upstream/staging) = UprizeOS -> Ring 2 (prod) = GargBot
+RING_PROFILES: Dict[str, Dict[str, str]] = {
+    "dev": {
+        "ring": "dev",
+        "brand": "AitherOS",
+        "slug": "aitherium",
+        "tenant_id": "tnt_aitherium",
+        "theme": "aitherium-obsidian",
+        "default_ui_mode": "power",
+        "branch": "develop",
+    },
+    "staging": {
+        "ring": "staging",
+        "brand": "UprizeOS",
+        "slug": "uprize",
+        "tenant_id": "tnt_uprize",
+        "theme": "uprizeos",
+        "default_ui_mode": "activity",
+        "branch": "main",
+    },
+    "prod": {
+        "ring": "prod",
+        "brand": "GargBot",
+        "slug": "garg",
+        "tenant_id": "tnt_garg",
+        "theme": "gargbot",
+        "default_ui_mode": "zen",
+        "branch": "release",
+    },
 }
 
 
@@ -469,8 +506,17 @@ def load_workspace_record(
         slug = _slugify_ws(tenant_id or name or brand or "aitherium")
 
     is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
+    is_uprize = (
+        not is_garg
+        and (
+            slug in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in tenant_id.lower()
+            or brand.lower() in ("uprize", "uprizeos", "rizeros")
+        )
+    )
     is_platform = (
         not is_garg
+        and not is_uprize
         and slug in ("aitherium", "aither", "aitheros", "platform", "local")
         and (not tenant_id or tenant_id.lower() in ("tnt_aitherium", "platform", "local"))
         and (not brand or brand.lower() in ("aitherium", "aither", "aitheros"))
@@ -488,18 +534,34 @@ def load_workspace_record(
             brand = "GargBot"
         if not name or name.lower() in ("garg", "gargbot", "aitherium", "aither", "aitheros"):
             name = brand
+    elif is_uprize:
+        slug = "uprize"
+        if not tenant_id:
+            tenant_id = "tnt_uprize"
+        if not brand or brand.lower() in ("uprize", "uprizeos", "rizeros", "aitherium", "aither", "aitheros"):
+            brand = "UprizeOS"
+        if not name or name.lower() in ("uprize", "uprizeos", "rizeros", "aitherium", "aither", "aitheros"):
+            name = brand
     else:
         if not name:
             name = brand or slug.replace("-", " ").title() or "Aitherium"
         if not brand:
             brand = name
 
-    portal_default = "https://garg.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["portal_url"]
+    portal_default = (
+        "https://garg.aitherium.com"
+        if is_garg
+        else ("https://app.aitherium.com/uprize" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["portal_url"])
+    )
     api_default = "https://garg-api.aitherium.com" if is_garg else DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
     oidc_default = DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-    accent_default = "#f4b740" if is_garg else DEFAULT_PLATFORM_WORKSPACE["accent"]
-    theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
-    subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
+    accent_default = "#f4b740" if is_garg else ("#10b981" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["accent"])
+    theme_default = "gargbot" if is_garg else ("uprizeos" if is_uprize else DEFAULT_PLATFORM_WORKSPACE["theme"])
+    subtitle_default = (
+        "Garg Consulting"
+        if is_garg
+        else ("Human-First Sovereign OS" if is_uprize else ("AitherOS" if is_platform else "Workspace"))
+    )
 
     portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
     api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
@@ -560,7 +622,16 @@ def save_workspace_record(
     raw_tid = str(tdict.get("tenant_id") or "").strip()
     slug = raw_slug or _slugify_ws(raw_tid or raw_name or "aitherium")
     is_garg = slug == "garg" or "garg" in raw_tid.lower() or raw_name.lower() in ("garg", "gargbot") or "garg" in raw_name.lower()
-    is_platform = (not is_garg) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
+    is_uprize = (
+        not is_garg
+        and (
+            slug in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in raw_tid.lower()
+            or raw_name.lower() in ("uprize", "uprizeos", "rizeros")
+            or "uprize" in raw_name.lower()
+        )
+    )
+    is_platform = (not is_garg) and (not is_uprize) and slug in ("aitherium", "aither", "aitheros", "platform") and raw_name.lower() in ("aitherium", "aither", "aitheros", "")
 
     def _valid_hex(val: Any, fallback: str) -> str:
         s = str(val or "").strip()
@@ -590,6 +661,17 @@ def save_workspace_record(
         accent = _valid_hex(tdict.get("accent"), "#f4b740")
         theme_name = str(tdict.get("theme") or "gargbot")
         tier = str(tdict.get("tier") or "tenant")
+    elif is_uprize:
+        slug = "uprize"
+        name = "UprizeOS"
+        brand = "UprizeOS"
+        tenant_id = raw_tid or "tnt_uprize"
+        subtitle = str(tdict.get("brand_subtitle") or "Human-First Sovereign OS")
+        portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com/uprize")
+        api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
+        accent = _valid_hex(tdict.get("accent"), "#10b981")
+        theme_name = str(tdict.get("theme") or "uprizeos")
+        tier = str(tdict.get("tier") or "upstream")
     else:
         name = raw_name or slug.replace("-", " ").title() or "Aitherium"
         brand = str(tdict.get("brand") or name)
@@ -716,6 +798,16 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         brand = "GargBot"
         if not tenant:
             tenant = "tnt_garg"
+    elif not brand and (slug in ("uprize", "uprizeos") or "uprize" in tenant.lower()):
+        brand = "UprizeOS"
+        slug = "uprize"
+        if not tenant:
+            tenant = "tnt_uprize"
+    elif brand.lower() in ("uprize", "uprizeos", "rizeros"):
+        brand = "UprizeOS"
+        slug = "uprize"
+        if not tenant:
+            tenant = "tnt_uprize"
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium"))
 
     if is_branded and slug == "garg":
@@ -727,6 +819,15 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
             api_base_url = "https://garg-api.aitherium.com"
         if not accent:
             accent = "#f4b740"
+    elif is_branded and slug == "uprize":
+        if not subtitle:
+            subtitle = "Human-First Sovereign OS"
+        if not portal_url:
+            portal_url = "https://app.aitherium.com/uprize"
+        if not api_base_url:
+            api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
+        if not accent:
+            accent = "#10b981"
     elif not is_branded:
         if not portal_url:
             portal_url = DEFAULT_PLATFORM_WORKSPACE["portal_url"]
@@ -788,7 +889,7 @@ def render_waybar_css(theme: Dict[str, Any]) -> str:
     border_hairline = _rgba(muted, 0.24 if is_light else 0.18)
     pill_bg = _rgba(bg_elevated, 0.55 if is_light else 0.45)
     hover_bg = _rgba(accent, 0.14)
-    menu_color = accent if str(theme.get("preset") or "").strip().lower() == "gargbot" else "#F472B6"
+    menu_color = accent if str(theme.get("preset") or "").strip().lower() in ("gargbot", "uprizeos") else "#F472B6"
     return f"""/* GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")}) */
 * {{
     font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", "Font Awesome 6 Free", sans-serif;
@@ -1285,8 +1386,14 @@ def _brand_waybar_config_text(raw_text: str, brand_info: Optional[Dict[str, Any]
             return raw_text
         menu = parsed.get("custom/menu")
         if isinstance(menu, dict):
-            menu["format"] = f"◈ {brand_name}"
-            menu["tooltip-format"] = f"{brand_name} Launcher (Super+Space) · Right-click: Radial"
+            is_uprize_brand = str(brand_info.get("slug") or "").lower() == "uprize" or brand_name.lower() == "uprizeos"
+            glyph = "▲" if is_uprize_brand else "◈"
+            menu["format"] = f"{glyph} {brand_name}"
+            menu["tooltip-format"] = (
+                f"{brand_name} Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
+                if is_uprize_brand
+                else f"{brand_name} Launcher (Super+Space) · Right-click: Radial"
+            )
         files = parsed.get("custom/files")
         if isinstance(files, dict):
             files["tooltip-format"] = "Files (Super+E)"
@@ -1404,7 +1511,7 @@ def apply_theme(
     tdir = theme_dir or THEME_DIR
     tdir.mkdir(parents=True, exist_ok=True)
     preset = str(theme.get("preset") or "aitherium-obsidian")
-    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset.lower() == "gargbot")
+    is_custom_brand = bool((brand_info and brand_info.get("is_branded")) or preset.lower() in ("gargbot", "uprizeos"))
     dg_css = render_darkglass_css(theme)
     wb_css = render_waybar_css(theme)
     _atomic_write(tdir / "darkglass-themes.css", dg_css)
