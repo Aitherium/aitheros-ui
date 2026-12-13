@@ -263,6 +263,18 @@ case "$CMD" in
         ;;
     esac
     ;;
+  start)
+    if [[ -s "${MODEL_DIR}/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf" ]]; then
+      apply_systemd enable --now "awzeal-v2-5070.service"
+      apply_systemd start "awzeal-v2-5070.service"
+      echo "awzeal-model-posture: started awzeal-v2-5070.service"
+    else
+      apply_systemd unmask "$MODEL_UNIT"
+      apply_systemd enable --now "$MODEL_UNIT"
+      apply_systemd start "$MODEL_UNIT"
+      echo "awzeal-model-posture: started ${MODEL_UNIT}"
+    fi
+    ;;
   status)
     if [[ -f "$POSTURE_FILE" ]]; then
       cat "$POSTURE_FILE"

@@ -352,12 +352,81 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
     return out_msgs, fitted_tools, capped_max_tokens
 
 
+_WAKE_LOCK = threading.Lock()
+_LAST_WAKE_ATTEMPT_TS = 0.0
+
+
+def _ensure_local_model_awake(base_url: str, max_wait_s: float = 24.0) -> bool:
+    """Auto-wake the local AitherZeal systemd unit if loopback :10000 is in STANDBY."""
+    global _LAST_WAKE_ATTEMPT_TS
+    root = (base_url or "http://127.0.0.1:10000").rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    if not (root.startswith("http://127.0.0.1:") or root.startswith("http://localhost:")):
+        return True
+    try:
+        with urllib.request.urlopen(f"{root}/health", timeout=0.8) as r:
+            if 200 <= getattr(r, "status", 200) < 300:
+                return True
+    except Exception:
+        pass
+    with _WAKE_LOCK:
+        # Re-check inside lock in case a concurrent turn just woke it
+        try:
+            with urllib.request.urlopen(f"{root}/health", timeout=0.8) as r:
+                if 200 <= getattr(r, "status", 200) < 300:
+                    return True
+        except Exception:
+            pass
+        now = time.monotonic()
+        if now - _LAST_WAKE_ATTEMPT_TS < 15.0:
+            return False
+        _LAST_WAKE_ATTEMPT_TS = now
+        import shutil
+        import subprocess
+        from pathlib import Path
+        posture_p = Path.home() / ".config/aither/active-posture.json"
+        if posture_p.is_file():
+            try:
+                pdoc = json.loads(posture_p.read_text(encoding="utf-8", errors="replace"))
+                if str(pdoc.get("posture") or "").lower() == "quiet":
+                    return False
+            except Exception:
+                pass
+        if not shutil.which("systemctl"):
+            return False
+        gguf = Path.home() / ".local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+        units = ("awzeal-v2-5070.service", "awnix-model.service") if gguf.is_file() else ("awnix-model.service", "awzeal-v2-5070.service")
+        started_unit = None
+        for u in units:
+            chk = subprocess.run(["systemctl", "--user", "cat", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if chk.returncode == 0:
+                logger.info("[awsh-fastpath] local model STANDBY — auto-starting %s", u)
+                subprocess.run(["systemctl", "--user", "start", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                started_unit = u
+                break
+        if not started_unit:
+            return False
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            try:
+                with urllib.request.urlopen(f"{root}/health", timeout=1.0) as r:
+                    if 200 <= getattr(r, "status", 200) < 300:
+                        logger.info("[awsh-fastpath] local model %s is UP", started_unit)
+                        return True
+            except Exception:
+                continue
+        return False
+
+
 def _warm_fast_prefix_bg() -> None:
     llm_base = (
         os.environ.get("AITHER_LOCAL_LLM_URL")
         or os.environ.get("AITHER_LLM_BASE_URL")
         or "http://127.0.0.1:10000"
     ).rstrip("/")
+    _ensure_local_model_awake(llm_base, max_wait_s=24.0)
     if llm_base.endswith("/v1"):
         llm_base = llm_base[:-3]
     url = f"{llm_base}/v1/prefix/warm"
@@ -448,6 +517,7 @@ def _install_patches() -> None:
         cache=False,
         **kwargs,
     ):
+        _ensure_local_model_awake(getattr(self, "base_url", ""))
         m_fit, t_fit, mt_fit = _fit_messages_and_tools(
             messages, tools, max_tokens, getattr(self, "base_url", "")
         )
@@ -484,6 +554,7 @@ def _install_patches() -> None:
         repetition_penalty=None,
         **kwargs,
     ):
+        _ensure_local_model_awake(getattr(self, "base_url", ""))
         m_fit, t_fit, mt_fit = _fit_messages_and_tools(
             messages, tools, max_tokens, getattr(self, "base_url", "")
         )
