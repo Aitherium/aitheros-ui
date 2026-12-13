@@ -393,6 +393,12 @@ def test_tenant_taskbar_url_and_hypr_rules():
     assert sm._is_taskbar_class("chrome-127.0.0.1__-Default") is False
     assert sm._is_taskbar_class("chrome-127.0.0.1__copilot_sidepanel.html-Default") is False
 
+    # awnix-layout-mode must NEVER cascade/tile/stack local awcopilot or /embed/taskbar windows
+    lm = _load("awnix_layout_mode_ignore_test", LINUX_DIR / "awnix-layout-mode")
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "mapped": True}, 1) is False
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "chrome-127.0.0.1__embed_taskbar-Default", "mapped": True}, 1) is False
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "foot", "mapped": True}, 1) is True
+
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
     assert m is not None

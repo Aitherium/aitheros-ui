@@ -48,6 +48,8 @@ _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
 )
 
 IGNORED_CLASSES = {
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
     "Desk",
@@ -194,13 +196,24 @@ def _is_portal_or_modal(c: Dict[str, Any]) -> bool:
     return bool(c.get("modal"))
 
 
+def _is_shell_ignored_class(cls: str) -> bool:
+    cl = str(cls or "").strip().lower()
+    return (
+        cls in IGNORED_CLASSES
+        or cl.startswith("com.aitherium.awnix.osd")
+        or "__embed_taskbar" in cl
+        or "__copilot_sidepanel" in cl
+        or "__sidepanel.html" in cl
+    )
+
+
 def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
         return False
     if _is_portal_or_modal(c):
         return False
     cls = str(c.get("class") or "")
-    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd") or "__embed_taskbar" in cls.lower():
+    if _is_shell_ignored_class(cls):
         return False
     return bool(c.get("mapped", True))
 
@@ -632,7 +645,7 @@ def plan_fullscreen_isolate(
         return {"action": "noop", "cmds": [], "moved": [], "target_ws": None}
     addr = str(active_win["address"])
     cls = str(active_win.get("class") or "")
-    if cls in IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+    if _is_shell_ignored_class(cls):
         return {"action": "noop", "cmds": [], "moved": [], "target_ws": None}
 
     if int(active_win.get("fullscreen") or 0) > 0:
@@ -657,7 +670,7 @@ def plan_fullscreen_isolate(
         wid = int((c.get("workspace") or {}).get("id") or 0)
         if wid > 0:
             c_cls = str(c.get("class") or "")
-            if c_cls not in IGNORED_CLASSES and not c_cls.startswith("com.aitherium.awnix.osd"):
+            if not _is_shell_ignored_class(c_cls):
                 occupied_ws.add(wid)
     for ws in (workspaces or []):
         wid = int(ws.get("id") or 0)

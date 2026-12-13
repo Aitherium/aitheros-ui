@@ -1995,6 +1995,8 @@ def _place_awconnect(
                 batch_cmds.append(f"dispatch movetoworkspacesilent {_active_workspace_id()},address:{addr}")
             if not info.get("floating"):
                 batch_cmds.append(f"dispatch setfloating address:{addr}")
+            # Move first, then resize, then move again so Hyprland never shifts downward around center.
+            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
             batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
             batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
             if not info.get("pinned") or was_hidden:
@@ -2008,7 +2010,7 @@ def _place_awconnect(
                     actual_w = aw
                     if actual_w != w:
                         final_rx = mx + max(0, mw - actual_w)
-                        _hyprctl("dispatch", "movewindowpixel", f"exact {final_rx} {ry},address:{addr}")
+                        _hyprctl("--batch", f"dispatch movewindowpixel exact {final_rx} {ry},address:{addr}")
             if was_hidden:
                 _fire_window_fx(final_rx, ry, actual_w, rh, "in")
         _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
@@ -3801,10 +3803,24 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                                 continue
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
+                            obs = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
                             eff_w = max(int(st["width"]), int(sz[0] or st["width"]))
                             eff_x = mx + max(0, mw - eff_w)
-                            if abs(int(at[0]) - eff_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
-                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                            target_sig = (eff_x, ry, eff_w, rh, bool(st["pinned"]))
+                            drifted_right = (
+                                abs(obs[0] - eff_x) > 16
+                                or abs(obs[1] - ry) > 16
+                                or abs(obs[3] - rh) > 24
+                            )
+                            if drifted_right and st.get("guard_settled") != (obs, target_sig):
+                                _place_awconnect(eff_w, visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                                post_c = _awconnect_client_info()
+                                if post_c:
+                                    pat = post_c.get("at") or [obs[0], obs[1]]
+                                    psz = post_c.get("size") or [obs[2], obs[3]]
+                                    st["guard_settled"] = ((int(pat[0]), int(pat[1]), int(psz[0]), int(psz[1])), target_sig)
+                                else:
+                                    st["guard_settled"] = (obs, target_sig)
                         elif cls == "Desk" and "nudge" in title.lower():
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
@@ -4010,6 +4026,7 @@ def _run_bottom_dock() -> int:
 
         last_open: Optional[bool] = None
         last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        last_settled: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
         last_wb_sweep = 0.0
         last_nudge_snap = 0.0
         open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -4126,16 +4143,18 @@ def _run_bottom_dock() -> int:
 
             at = info.get("at") or [0, 0]
             sz = info.get("size") or [0, 0]
+            obs_dock = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
             drifted = (
-                abs(int(at[0]) - wx) > 2
-                or abs(int(at[1]) - wy) > 2
-                or abs(int(sz[0]) - ww) > 4
-                or abs(int(sz[1]) - wh) > 4
+                abs(obs_dock[0] - wx) > 6
+                or abs(obs_dock[1] - wy) > 6
+                or abs(obs_dock[2] - ww) > 12
+                or abs(obs_dock[3] - wh) > 12
             )
             need_pin = not info.get("pinned")
             need_float = not info.get("floating")
 
-            if is_open != last_open or want_geom != last_geom or drifted or need_pin or need_float:
+            settled_already = (last_settled == (obs_dock, want_geom))
+            if is_open != last_open or want_geom != last_geom or (drifted and not settled_already) or need_pin or need_float:
                 cmds = []
                 if need_float:
                     cmds.append(f"dispatch setfloating address:{addr}")
@@ -4150,6 +4169,13 @@ def _run_bottom_dock() -> int:
                 _hyprctl("--batch", ";".join(cmds))
                 last_open = is_open
                 last_geom = want_geom
+                post_tb = _taskbar_client_info()
+                if post_tb:
+                    pat = post_tb.get("at") or [obs_dock[0], obs_dock[1]]
+                    psz = post_tb.get("size") or [obs_dock[2], obs_dock[3]]
+                    last_settled = ((int(pat[0]), int(pat[1]), int(psz[0]), int(psz[1])), want_geom)
+                else:
+                    last_settled = (obs_dock, want_geom)
 
             # Always enforce bottom reserve even after hyprctl reload clears runtime addreserved.
             want_bot = 0 if _hotbar_reserves_bottom() else BOTTOM_DOCK_H
