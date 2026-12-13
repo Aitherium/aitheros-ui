@@ -4509,8 +4509,20 @@ def _cmd_on() -> int:
     STATE_FILE.write_text("shell")
     _kill_pidfile(RIGHT_PID_FILE)
     _toggle_plain_bottom_waybar(False)
-    if _pid_alive(DOCK_PID_FILE) is None:
-        _spawn_self("--bottom-dock")
+    want_dock = False
+    try:
+        dcfg_p = CFG_DIR / "desktop.json"
+        if dcfg_p.is_file():
+            dcfg = json.loads(dcfg_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(dcfg, dict):
+                want_dock = bool(dcfg.get("bottom_dock_user_enabled")) and bool((dcfg.get("modules") or {}).get("bottom_dock"))
+    except Exception:
+        want_dock = False
+    if want_dock:
+        if _pid_alive(DOCK_PID_FILE) is None:
+            _spawn_self("--bottom-dock")
+    else:
+        _kill_pidfile(DOCK_PID_FILE)
     if _pid_alive(LEFT_PID_FILE) is None:
         _spawn_self("--left-rail")
     if _pid_alive(RIGHT_HANDLE_PID_FILE) is None:

@@ -100,22 +100,130 @@ def save_voice_sense_config(updates: Dict[str, Any], path: Optional[Path] = None
     return cfg
 
 
-def _extract_local_voiceprint(raw_pcm: bytes) -> Optional[List[float]]:
-    """Lightweight 24-dim L2-normalized log-spectral voiceprint (zero external ML deps, <5ms)."""
+def _strip_wav_header(raw: bytes) -> bytes:
+    """Strip RIFF/WAVE header if pw-record emitted a WAV container on stdout."""
+    if len(raw) >= 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        idx = raw.find(b"data", 12, min(len(raw), 512))
+        if idx != -1 and idx + 8 <= len(raw):
+            return raw[idx + 8:]
+        return raw[44:]
+    return raw
+
+
+def _pcm_stats(raw_pcm: bytes) -> Tuple[float, int]:
+    """Return (peak_rms, voiced_frames) over 512-sample frames (works with or without numpy)."""
+    pcm = _strip_wav_header(raw_pcm)
+    n_even = len(pcm) - (len(pcm) % 2)
+    if n_even < 1024:
+        return (0.0, 0)
     try:
         import numpy as np
-        n_even = len(raw_pcm) - (len(raw_pcm) % 2)
+        sig = np.frombuffer(pcm[:n_even], dtype="<i2").astype(np.float64) / 32768.0
+        sig = sig - float(np.mean(sig))
+        peak_rms = 0.0
+        voiced = 0
+        for i in range(0, max(0, sig.size - 512), 256):
+            seg = sig[i:i + 512]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms > peak_rms:
+                peak_rms = rms
+            if rms >= 0.005:
+                voiced += 1
+        return (round(peak_rms, 5), voiced)
+    except Exception:
+        arr = array.array("h")
+        arr.frombytes(pcm[:n_even])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        n = len(arr)
+        if n < 512:
+            return (0.0, 0)
+        mean = sum(arr) / n
+        peak_rms = 0.0
+        voiced = 0
+        inv = 1.0 / 32768.0
+        for i in range(0, n - 512, 256):
+            sq = 0.0
+            for j in range(i, i + 512):
+                v = (arr[j] - mean) * inv
+                sq += v * v
+            rms = math.sqrt(sq / 512.0)
+            if rms > peak_rms:
+                peak_rms = rms
+            if rms >= 0.005:
+                voiced += 1
+        return (round(peak_rms, 5), voiced)
+
+
+def _extract_local_voiceprint_pure(pcm: bytes) -> Optional[List[float]]:
+    """Zero-dependency stdlib fallback: 24-band Goertzel log-spectral voiceprint."""
+    n_even = len(pcm) - (len(pcm) % 2)
+    if n_even < SAMPLE_RATE // 2:
+        return None
+    arr = array.array("h")
+    arr.frombytes(pcm[:n_even])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    n = len(arr)
+    mean = sum(arr) / max(1, n)
+    inv = 1.0 / 32768.0
+    win = 512
+    hop = 256
+    voiced_starts: List[int] = []
+    for i in range(0, max(0, n - win), hop):
+        sq = 0.0
+        for j in range(i, i + win):
+            v = (arr[j] - mean) * inv
+            sq += v * v
+        if math.sqrt(sq / win) >= 0.005:
+            voiced_starts.append(i)
+            if len(voiced_starts) >= 64:
+                break
+    if len(voiced_starts) < 4:
+        return None
+    hann = [0.5 - 0.5 * math.cos(2.0 * math.pi * k / (win - 1)) for k in range(win)]
+    # 24 log-spaced center frequencies from 90Hz to 6200Hz
+    ratio = (6200.0 / 90.0) ** (1.0 / 23.0)
+    freqs = [90.0 * (ratio ** b) for b in range(24)]
+    coeffs = [2.0 * math.cos(2.0 * math.pi * f / SAMPLE_RATE) for f in freqs]
+    energies = [0.0] * 24
+    for st in voiced_starts:
+        seg = [(arr[st + k] - mean) * inv * hann[k] for k in range(win)]
+        for bi, coeff in enumerate(coeffs):
+            s_prev = 0.0
+            s_prev2 = 0.0
+            for x in seg:
+                s = x + coeff * s_prev - s_prev2
+                s_prev2 = s_prev
+                s_prev = s
+            p = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2
+            energies[bi] += max(p, 1e-12)
+    vec = [math.log10(max(e / len(voiced_starts), 1e-12)) for e in energies]
+    vm = sum(vec) / len(vec)
+    centered = [x - vm for x in vec]
+    norm = math.sqrt(sum(x * x for x in centered))
+    if norm < 1e-9:
+        return None
+    return [round(x / norm, 6) for x in centered]
+
+
+def _extract_local_voiceprint(raw_pcm: bytes) -> Optional[List[float]]:
+    """Lightweight 24-dim L2-normalized log-spectral voiceprint (numpy fastpath + stdlib fallback)."""
+    pcm = _strip_wav_header(raw_pcm)
+    try:
+        import numpy as np
+        n_even = len(pcm) - (len(pcm) % 2)
         if n_even < SAMPLE_RATE // 2:
             return None
-        sig = np.frombuffer(raw_pcm[:n_even], dtype="<i2").astype(np.float64) / 32768.0
+        sig = np.frombuffer(pcm[:n_even], dtype="<i2").astype(np.float64) / 32768.0
         sig = sig - float(np.mean(sig))
-        # Trim silence frames
+        # Trim silence frames (laptop MEMS mics sit around 0.006-0.020 RMS at desk distance)
         win = 512
         hop = 256
         frames = []
         for i in range(0, max(0, sig.size - win), hop):
             seg = sig[i:i + win]
-            if float(np.sqrt(np.mean(seg * seg))) >= 0.012:
+            if float(np.sqrt(np.mean(seg * seg))) >= 0.005:
                 frames.append(seg)
         if len(frames) < 4:
             return None
@@ -139,6 +247,8 @@ def _extract_local_voiceprint(raw_pcm: bytes) -> Optional[List[float]]:
         if norm < 1e-9:
             return None
         return [round(float(x / norm), 6) for x in arr]
+    except ImportError:
+        return _extract_local_voiceprint_pure(pcm)
     except Exception:
         return None
 
@@ -177,39 +287,134 @@ def _verify_local_voiceprint(raw_pcm: bytes, threshold: float = 0.78) -> Optiona
         return None
 
 
-def _enroll_voice_profile(duration_s: float = 6.0) -> Dict[str, Any]:
-    """Record a short voice sample via pw-record and update ~/.config/awnix/voice-profile.json."""
-    dur = max(3.0, min(15.0, float(duration_s)))
-    _osd(
-        f"🎙 Recording Voice Profile ({int(dur)}s)",
-        "Speak naturally now — e.g. 'Hey Aither, check my system status and tell me what's running.'",
-    )
-    proc = subprocess.Popen(
-        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    chunks: List[bytes] = []
-    target_bytes = int(SAMPLE_RATE * 2 * dur)
-    got = 0
+VOICE_SAMPLE_LAST_WAV = Path.home() / ".config/awnix/voice-sample-last.wav"
+
+
+def _is_default_mic_muted() -> bool:
+    if not shutil.which("wpctl"):
+        return False
     try:
+        out = subprocess.check_output(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        return "[MUTED]" in out.upper()
+    except Exception:
+        return False
+
+
+def _record_raw_pcm(duration_s: float) -> Tuple[Optional[bytes], Optional[str]]:
+    """Capture mono 16kHz s16le PCM via pw-record / parec / arecord with fairy-daemon mic lock."""
+    cmd: Optional[List[str]] = None
+    if shutil.which("pw-record"):
+        cmd = ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"]
+    elif shutil.which("parec"):
+        cmd = ["parec", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16le", "--raw"]
+    elif shutil.which("arecord"):
+        cmd = ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "1", "-"]
+    if not cmd:
+        return (None, "no_recorder")
+
+    # Hold voice-room lock while capturing so background fairy-voice daemon yields the mic
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    lock_file = rt_dir / "awnix-voice-room-active.ts"
+    try:
+        lock_file.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except Exception:
+        pass
+
+    target_bytes = int(SAMPLE_RATE * 2 * duration_s) + 64
+    chunks: List[bytes] = []
+    got = 0
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert proc.stdout is not None
-        while got < target_bytes:
+        deadline = time.monotonic() + duration_s + 3.0
+        while got < target_bytes and time.monotonic() < deadline:
             buf = proc.stdout.read(min(4096, target_bytes - got))
             if not buf:
                 break
             chunks.append(buf)
             got += len(buf)
+            try:
+                lock_file.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            except Exception:
+                pass
+    except Exception as exc:
+        return (None, f"record_failed:{exc}")
     finally:
-        proc.terminate()
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         try:
-            proc.wait(timeout=1.0)
+            lock_file.unlink(missing_ok=True)
         except Exception:
-            proc.kill()
-    raw = b"".join(chunks)
+            pass
+    raw = _strip_wav_header(b"".join(chunks))
+    if not raw:
+        return (None, "empty_capture")
+    return (raw, None)
+
+
+def _save_last_sample_wav(raw_pcm: bytes) -> Optional[str]:
+    try:
+        VOICE_SAMPLE_LAST_WAV.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VOICE_SAMPLE_LAST_WAV.parent / f".{VOICE_SAMPLE_LAST_WAV.name}.{os.getpid()}.tmp"
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(raw_pcm)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, VOICE_SAMPLE_LAST_WAV)
+        return str(VOICE_SAMPLE_LAST_WAV)
+    except Exception:
+        return None
+
+
+def _enroll_voice_profile(duration_s: float = 6.0, unmute: bool = False) -> Dict[str, Any]:
+    """Record a short voice sample via pw-record and update ~/.config/awnix/voice-profile.json."""
+    dur = max(3.0, min(15.0, float(duration_s)))
+    if _is_default_mic_muted():
+        if unmute and shutil.which("wpctl"):
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            msg = "Microphone is muted — unmute your mic and try again."
+            _osd("Voice Profile — Mic Muted", msg)
+            return {"ok": False, "error": "mic_muted", "mic_muted": True, "message": msg}
+
+    _osd(
+        f"Recording Voice Profile ({int(dur)}s)",
+        "Speak naturally now — e.g. 'Hey Aither, check my system status and open Mission Control.'",
+    )
+    raw, rec_err = _record_raw_pcm(dur)
+    if rec_err or not raw:
+        msg = "Audio recorder unavailable or returned no audio." if rec_err == "no_recorder" else f"Could not capture microphone audio ({rec_err})."
+        _osd("Voice Profile Failed", msg)
+        return {"ok": False, "error": rec_err or "empty_capture", "message": msg}
+
+    sample_path = _save_last_sample_wav(raw)
+    peak_rms, voiced_frames = _pcm_stats(raw)
     vec = _extract_local_voiceprint(raw)
     if vec is None:
-        _osd("⚠ Voice Profile Failed", "Too quiet or mic muted — unmute mic and speak clearly.")
-        return {"ok": False, "error": "too_quiet_or_empty"}
+        msg = f"Too quiet (peak RMS {peak_rms:.3f}, {voiced_frames} voiced frames) — check input volume and speak clearly."
+        _osd("Voice Profile Failed", msg)
+        return {
+            "ok": False,
+            "error": "too_quiet_or_empty",
+            "peak_rms": peak_rms,
+            "voiced_frames": voiced_frames,
+            "sample_path": sample_path,
+            "message": msg,
+        }
 
     samples: List[List[float]] = []
     try:
@@ -272,6 +477,7 @@ def _enroll_voice_profile(duration_s: float = 6.0) -> Dict[str, Any]:
         cloud_synced = False
 
     sync_note = " (synced to cloud)" if cloud_synced else ""
+    ok_msg = f"Voice sample #{len(samples)} saved{sync_note} (peak RMS {peak_rms:.3f})."
     _osd(
         "✓ Voice Profile Saved",
         f"Learned sample #{len(samples)}{sync_note} — Aither will now match your voice and reject room chatter.",
@@ -280,11 +486,15 @@ def _enroll_voice_profile(duration_s: float = 6.0) -> Dict[str, Any]:
         "ok": True,
         "samples_count": len(samples),
         "path": str(VOICE_PROFILE_FILE),
+        "sample_path": sample_path,
+        "peak_rms": peak_rms,
+        "voiced_frames": voiced_frames,
         "cloud_synced": cloud_synced,
+        "message": ok_msg,
     }
 
 
-def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
+def _test_voice_profile(duration_s: float = 3.0, unmute: bool = False) -> Dict[str, Any]:
     """Record a short voice sample via pw-record and score cosine similarity against ~/.config/awnix/voice-profile.json."""
     vs_cfg = load_voice_sense_config()
     threshold = float(vs_cfg.get("voice_profile_threshold", 0.78))
@@ -299,7 +509,8 @@ def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
         centroid = None
 
     if centroid is None:
-        _osd("⚠ Voice Test — Not Enrolled", "No voice profile found. Run --enroll-voice first.")
+        msg = "No voice profile enrolled yet — click Record Voice Sample (6s) first."
+        _osd("Voice Test — Not Enrolled", msg)
         return {
             "ok": False,
             "enrolled": False,
@@ -307,46 +518,63 @@ def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
             "threshold": round(threshold, 4),
             "passed": False,
             "error": "not_enrolled",
+            "message": msg,
         }
+
+    if _is_default_mic_muted():
+        if unmute and shutil.which("wpctl"):
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            msg = "Microphone is muted — unmute your mic and try again."
+            _osd("Voice Test — Mic Muted", msg)
+            return {
+                "ok": False,
+                "enrolled": True,
+                "similarity": 0.0,
+                "threshold": round(threshold, 4),
+                "passed": False,
+                "error": "mic_muted",
+                "mic_muted": True,
+                "message": msg,
+            }
 
     dur = max(1.5, min(15.0, float(duration_s)))
     _osd(
-        f"🎙 Testing Voice Match ({int(round(dur))}s)",
+        f"Testing Voice Match ({int(round(dur))}s)",
         "Speak naturally now to verify your voice profile...",
     )
-    proc = subprocess.Popen(
-        ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    chunks: List[bytes] = []
-    target_bytes = int(SAMPLE_RATE * 2 * dur)
-    got = 0
-    try:
-        assert proc.stdout is not None
-        while got < target_bytes:
-            buf = proc.stdout.read(min(4096, target_bytes - got))
-            if not buf:
-                break
-            chunks.append(buf)
-            got += len(buf)
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            proc.kill()
-
-    raw = b"".join(chunks)
-    vec = _extract_local_voiceprint(raw)
-    if vec is None or len(vec) != len(centroid):
-        _osd("⚠ Voice Test: FAIL", "Too quiet or mic muted — unmute mic and speak clearly.")
+    raw, rec_err = _record_raw_pcm(dur)
+    if rec_err or not raw:
+        msg = f"Could not capture microphone audio ({rec_err})."
+        _osd("Voice Test Failed", msg)
         return {
             "ok": False,
             "enrolled": True,
             "similarity": 0.0,
             "threshold": round(threshold, 4),
             "passed": False,
+            "error": rec_err or "empty_capture",
+            "message": msg,
+        }
+
+    sample_path = _save_last_sample_wav(raw)
+    peak_rms, voiced_frames = _pcm_stats(raw)
+    vec = _extract_local_voiceprint(raw)
+    if vec is None or len(vec) != len(centroid):
+        msg = f"Too quiet (peak RMS {peak_rms:.3f}) — unmute mic and speak clearly."
+        _osd("Voice Test: FAIL", msg)
+        return {
+            "ok": False,
+            "enrolled": True,
+            "similarity": 0.0,
+            "threshold": round(threshold, 4),
+            "passed": False,
+            "peak_rms": peak_rms,
+            "voiced_frames": voiced_frames,
+            "sample_path": sample_path,
             "error": "too_quiet_or_empty",
+            "message": msg,
         }
 
     dot = sum(float(a) * float(b) for a, b in zip(vec, centroid))
@@ -356,6 +584,11 @@ def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
     passed = sim >= threshold
     verdict = "PASS" if passed else "FAIL"
     icon = "✓" if passed else "✕"
+    msg = (
+        f"Voice matched! Similarity {sim:.2f} (threshold {threshold:.2f})."
+        if passed
+        else f"Did not match ({sim:.2f} < {threshold:.2f}) — try adding another sample in a quiet spot."
+    )
     _osd(
         f"{icon} Voice Test: {verdict} ({sim:.2f} / {threshold:.2f})",
         f"Cosine similarity {sim:.3f} vs threshold {threshold:.2f} — "
@@ -367,6 +600,10 @@ def _test_voice_profile(duration_s: float = 3.0) -> Dict[str, Any]:
         "similarity": round(sim, 4),
         "threshold": round(threshold, 4),
         "passed": bool(passed),
+        "peak_rms": peak_rms,
+        "voiced_frames": voiced_frames,
+        "sample_path": sample_path,
+        "message": msg,
     }
 FAIRY_PLAY_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-fairy-play.pid"
 _EXT_CALL_CACHE: Dict[str, Any] = {"ts": 0.0, "busy": False, "app": ""}
@@ -6285,12 +6522,12 @@ def main(argv: List[str]) -> int:
     if "--enroll-voice" in argv:
         idx = argv.index("--enroll-voice")
         dur = 6.0
-        if idx + 1 < len(argv):
+        if idx + 1 < len(argv) and not argv[idx + 1].startswith("-"):
             try:
                 dur = float(argv[idx + 1])
             except ValueError:
                 dur = 6.0
-        res = _enroll_voice_profile(duration_s=dur)
+        res = _enroll_voice_profile(duration_s=dur, unmute=("--unmute" in argv))
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
 
@@ -6302,7 +6539,7 @@ def main(argv: List[str]) -> int:
                 dur = float(argv[idx + 1])
             except ValueError:
                 dur = 3.0
-        res = _test_voice_profile(duration_s=dur)
+        res = _test_voice_profile(duration_s=dur, unmute=("--unmute" in argv))
         print(json.dumps(res))
         return 0 if (res.get("ok") and res.get("passed")) else 1
 

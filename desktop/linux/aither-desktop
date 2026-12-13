@@ -197,7 +197,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "mmo_hotbar": True,
         "left_rail": True,
         "right_rail": True,
-        "bottom_dock": True,
+        "bottom_dock": False,
         "gestures": True,
         "port9001": True,
         "fairy_pin": True,
@@ -341,10 +341,11 @@ def load_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
                     for mk, mv in raw["modules"].items():
                         merged_mods[mk] = bool(mv)
                     cfg["modules"] = merged_mods
-                # Auto-heal legacy Zen Mode configs written by older builds that disabled bottom_dock:
-                # Zen Mode always keeps the real bottom AitherOS/GargBot <Taskbar/> unless user explicitly disabled it.
-                if is_zen_mode(cfg) and not cfg["modules"].get("bottom_dock", True) and not cfg.get("bottom_dock_user_disabled"):
-                    cfg["modules"]["bottom_dock"] = True
+                # Never force the redundant /embed/taskbar bottom_dock unless the user explicitly opted in:
+                # Top unified Waybar owns windows/launcher/Wi-Fi/clock in Zen Mode (Clean Fullscreen),
+                # and awnix-mmo-hotbar owns the bottom strip in Command Cockpit Mode.
+                if cfg["modules"].get("bottom_dock", False) and not cfg.get("bottom_dock_user_enabled"):
+                    cfg["modules"]["bottom_dock"] = False
                 if isinstance(raw.get("theme"), str):
                     # Preserve legacy string theme (e.g. "gargbot") verbatim!
                     cfg["theme"] = raw["theme"]
@@ -908,9 +909,17 @@ window#waybar.unified {{
 }}
 tooltip {{
     background: {bg_surface};
-    border: 1px solid {accent};
-    border-radius: {rad}px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
     color: {fg};
+    padding: 0;
+    margin: 0;
+}}
+tooltip label {{
+    color: {fg};
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 8.5pt;
+    padding: 3px 8px;
 }}
 #workspaces button {{
     color: {muted};
@@ -946,14 +955,14 @@ tooltip {{
     color: {fg_dim};
 }}
 #custom-trio, #custom-sysops, #custom-device {{
-    padding: 0 9px;
-    margin: 3px 2px;
+    padding: 0 7px;
+    margin: 2px 2px;
     border-radius: 6px;
     background: rgba(255, 255, 255, 0.035);
     border: 1px solid rgba(255, 255, 255, 0.08);
     color: {fg_dim};
     font-family: "JetBrains Mono", "Inter", monospace;
-    font-size: 8.8pt;
+    font-size: 8.6pt;
     font-weight: 500;
 }}
 #custom-trio:hover, #custom-sysops:hover, #custom-device:hover {{
@@ -1006,8 +1015,9 @@ tooltip {{
     background: {_rgba(accent, 0.16)};
     border: 1px solid {_rgba(accent, 0.55)};
     border-radius: 6px;
-    padding: 0 9px;
-    margin: 3px 4px;
+    padding: 0 7px;
+    margin: 2px 3px;
+    font-size: 8.8pt;
     font-weight: 600;
 }}
 #custom-vision.ready {{ color: {fg_dim}; }}
@@ -1207,12 +1217,12 @@ def apply_monitor_reserved(
 
 
 def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
-    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock addreserved)."""
+    """Apply monitor bottom reserve matching active bottom bar (hotbar native vs opt-in bottom_dock)."""
     zen = is_zen_mode(cfg)
     mods = cfg.get("modules") or {}
     has_hotbar_bin = (HOME / ".local/bin/awnix-mmo-hotbar").exists()
     hotbar_on = bool(mods.get("mmo_hotbar", not zen)) and has_hotbar_bin
-    dock_on = bool(mods.get("bottom_dock", True))
+    dock_on = bool(mods.get("bottom_dock", False))
     apply_monitor_reserved(
         zen,
         monitor_name=monitor_name,
@@ -1222,26 +1232,27 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
 
 
 def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
-    """Close pinned floating AitherVeil/tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
+    """Close pinned floating local (:9446) or tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
     if shutil.which("hyprctl"):
-        subprocess.run(
-            [
-                "hyprctl",
-                "dispatch",
-                "closewindow",
-                r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
-            ],
-            env=env or _hypr_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    pid = _proc_running(r"\.aitherium\.com/embed/taskbar")
-    if pid:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
+        h_env = env or _hypr_env()
+        for pat in (
+            r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+        ):
+            subprocess.run(
+                ["hyprctl", "dispatch", "closewindow", pat],
+                env=h_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    for proc_pat in (r"awnix-shell-mode --bottom-dock", r"/embed/taskbar"):
+        pid = _proc_running(proc_pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -1323,6 +1334,17 @@ separator-color=00000000
 
 def render_foot_ini(theme: Dict[str, Any]) -> str:
     return f"""# GENERATED by aither-desktop (preset: {theme.get("preset", "aitherium-obsidian")})
+[main]
+selection-target=both
+
+[key-bindings]
+clipboard-copy=Control+Shift+c XF86Copy Control+Insert
+clipboard-paste=Control+Shift+v XF86Paste Shift+Insert
+primary-paste=none
+
+[mouse-bindings]
+primary-paste=none
+
 [colors]
 alpha=0.94
 background={theme["bg_deep"].lstrip("#").lower()}
@@ -1838,7 +1860,8 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
             ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
         ]:
             pid = _proc_running(f"awnix-shell-mode {flag}")
-            if mods.get(key, True):
+            default_on = False if key == "bottom_dock" else True
+            if mods.get(key, default_on):
                 if not pid:
                     _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
                     pid = _proc_running(f"awnix-shell-mode {flag}")
@@ -2120,10 +2143,13 @@ def run_daemon() -> int:
                         for k, v in data["modules"].items():
                             state["config"]["modules"][k] = bool(v)
                             if k == "bottom_dock":
-                                if bool(v):
+                                if bool(v) and "layout_mode" not in data:
+                                    state["config"]["bottom_dock_user_enabled"] = True
                                     state["config"].pop("bottom_dock_user_disabled", None)
-                                elif "layout_mode" not in data:
-                                    state["config"]["bottom_dock_user_disabled"] = True
+                                elif not bool(v):
+                                    state["config"].pop("bottom_dock_user_enabled", None)
+                                    if "layout_mode" not in data:
+                                        state["config"]["bottom_dock_user_disabled"] = True
                     theme_changed = isinstance(data.get("theme"), dict)
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
@@ -2246,13 +2272,13 @@ def apply_layout_command(
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = True
+            cfg["modules"]["bottom_dock"] = False
             cfg["modules"]["canvas"] = False
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = True
-            cfg["modules"]["bottom_dock"] = True
+            cfg["modules"]["bottom_dock"] = False
             cfg["modules"]["canvas"] = True
 
         save_config(cfg, cfg_path)
@@ -2286,7 +2312,7 @@ def apply_layout_command(
                 out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
                 for ln in out_ps.splitlines():
                     if (
-                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-mmo-hotbar"))
+                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-shell-mode --bottom-dock", "awnix-mmo-hotbar"))
                         and "awk" not in ln
                     ):
                         try:
@@ -2295,13 +2321,11 @@ def apply_layout_command(
                             pass
             except Exception:
                 pass
-            lbin = HOME / ".local/bin"
-            # Keep the real AitherOS / GargBot bottom Taskbar alive in Zen Mode with 56px bottom reserve.
-            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=True)
-            if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --bottom-dock"):
-                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
+            _close_embed_taskbar_windows()
+            # Zen Mode is truly Clean Fullscreen — unified 32px top bar owns windows, launcher, Wi-Fi & clock.
+            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
             if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "AitherOS Taskbar + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean fullscreen + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             if shutil.which("systemctl"):
                 if top_bar_mode == "single":
@@ -2310,14 +2334,13 @@ def apply_layout_command(
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lbin = HOME / ".local/bin"
+            _close_embed_taskbar_windows()
             has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
-            apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar)
+            apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar, bottom_dock_active=False)
             if has_hotbar:
                 _ensure_spawn([str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
             if (lbin / "awnix-shell-mode").exists() and not _proc_running("awnix-shell-mode --left-rail"):
                 _ensure_spawn([str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log")
-            if (lbin / "awnix-shell-mode").exists() and cfg.get("modules", {}).get("bottom_dock", True) and not _proc_running("awnix-shell-mode --bottom-dock"):
-                _ensure_spawn([str(lbin / "awnix-shell-mode"), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
             if shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

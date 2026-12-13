@@ -63,7 +63,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert loaded["theme"] == "gargbot"
         assert loaded["left_rail_width"] == 248
 
-        # Toggling to Zen MUST preserve string "gargbot" theme and unknown keys!
+        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and disable redundant bottom_dock!
         res_zen = ad.apply_layout_command(
             "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -74,10 +74,10 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is True
+        assert saved_zen["modules"]["bottom_dock"] is False
         assert saved_zen["modules"]["canvas"] is False
 
-        # Toggling back to Command restores rail/hotbar/canvas & preserves theme!
+        # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
         res_cmd = ad.apply_layout_command(
             "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -87,6 +87,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_cmd["theme"] == "gargbot"
         assert saved_cmd["modules"]["left_rail"] is True
         assert saved_cmd["modules"]["mmo_hotbar"] is True
+        assert saved_cmd["modules"]["bottom_dock"] is False
         assert saved_cmd["modules"]["canvas"] is True
 
 
@@ -215,7 +216,7 @@ def test_m1_all_files_portability_brand_and_lf_endings():
         assert "Aether" not in txt, f"Misspelled Aether found in {p}"
 
 
-def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_taskbar():
+def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
     from unittest import mock
 
     ad = _load("aither_desktop_zen_stop_test", AITHER_DESKTOP_BIN)
@@ -250,12 +251,12 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_ta
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        # Zen Mode keeps the real 56px AitherOS/GargBot bottom Taskbar alive with 56px reserved (no overlap).
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
-        assert not any(
-            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "embed_taskbar" in c[3]
+        # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes both local (:9446) and tenant embed_taskbar windows.
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        assert any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "127\\.0\\.0\\.1__embed_taskbar" in c[3]
             for c in calls
-        ), f"Zen Mode must keep embed_taskbar bottom AitherOS Taskbar alive, got {calls}"
+        ), f"Zen Mode must close redundant local 127.0.0.1 embed_taskbar window, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():

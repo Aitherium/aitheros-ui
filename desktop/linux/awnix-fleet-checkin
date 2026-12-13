@@ -1167,6 +1167,26 @@ def run_checkin(
         if killed_detached:
             run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
             if run_cmd is _default_run_cmd:
+                # Close any legacy redundant /embed/taskbar bottom dock unless user explicitly enabled it.
+                if ("aither-desktop" in changed_names or "awnix-shell-mode" in changed_names) and shutil.which("hyprctl"):
+                    try:
+                        dcfg_p = h / ".config" / "awnix" / "desktop.json"
+                        dcfg = json.loads(dcfg_p.read_text(encoding="utf-8")) if dcfg_p.is_file() else {}
+                        if not bool(dcfg.get("bottom_dock_user_enabled")):
+                            h_env2 = dict(s_env)
+                            rt_dir2 = Path(h_env2.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+                            if not h_env2.get("HYPRLAND_INSTANCE_SIGNATURE") and (rt_dir2 / "hypr").is_dir():
+                                sigs2 = sorted((p for p in (rt_dir2 / "hypr").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+                                if sigs2:
+                                    h_env2["HYPRLAND_INSTANCE_SIGNATURE"] = sigs2[0].name
+                            if h_env2.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                                for pat in (
+                                    r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+                                    r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+                                ):
+                                    run_cmd(["hyprctl", "dispatch", "closewindow", pat], timeout=5, env=h_env2)
+                    except Exception:
+                        pass
                 if "awnix-layout-mode" in changed_names and (h / ".local" / "bin" / "awnix-layout-mode").is_file():
                     subprocess.Popen(
                         [str(h / ".local" / "bin" / "awnix-layout-mode"), "watch"],
