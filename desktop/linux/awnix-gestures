@@ -3,7 +3,7 @@
 
   === STANDARD GESTURES (NO MODIFIER) ===
   2F Pinch In/Out        -> Native in-app zoom (never resizes windows)
-  2F Left / Right Swipe  -> Switch between open apps on current desktop/screen
+  2F Left / Right Swipe  -> Native in-app horizontal scroll & browser back/forward (never switches desktops)
   3F Pinch In/Out        -> Live 1:1 Window Resize (+ cascades other windows around desktop)
   3F Left / Right        -> Native smooth Hyprland workspace swipe
   3F Up                  -> Full Screen (or hover MMO Bar to summon app)
@@ -918,15 +918,7 @@ def _cycle_workspace_app(direction: int) -> None:
                 continue
             apps.append(c)
         if len(apps) < 2:
-            # If only 1 app on this workspace, step across all mapped apps on normal workspaces
-            apps = [
-                c for c in clients
-                if int((c.get("workspace") or {}).get("id") or 0) > 0
-                and c.get("mapped", True)
-                and str(c.get("class") or "") not in skip_cls
-                and not str(c.get("title") or "").strip().startswith("Aither taskbar")
-            ]
-        if len(apps) < 2:
+            # Never jump across workspaces — desktop switching belongs strictly to 3-finger swipe.
             return
         # Deterministic left-to-right / stable address order so Left/Right feels predictable
         apps.sort(key=lambda c: (int((c.get("workspace") or {}).get("id") or 0), str(c.get("address") or "")))
@@ -1147,46 +1139,11 @@ def _super_touchpad_watcher(dev: str) -> None:
 
                         # === NO-MODIFIER 2F HORIZONTAL SWIPE -> SWITCH OPEN APPS ON SCREEN ===
                         if not super_held and not btn_down and not (armed_2f and mode_2f):
-                            if n_pts == 2:
-                                (k0, p0), (k1, p1) = active_items[0], active_items[1]
-                                mx = 0.5 * (p0[0] + p1[0])
-                                my = 0.5 * (p0[1] + p1[1])
-                                dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-                                now_p = time.monotonic()
-                                if not plain2_armed or plain2_keys != (k0, k1):
-                                    plain2_armed = True
-                                    plain2_done = False
-                                    plain2_keys = (k0, k1)
-                                    plain2_sx = mx
-                                    plain2_sy = my
-                                    plain2_sdist = dist
-                                    plain2_t0 = now_p
-                                elif not plain2_done:
-                                    dx_p = mx - plain2_sx
-                                    dy_p = my - plain2_sy
-                                    d_sep_p = abs(dist - plain2_sdist)
-                                    # Cancel immediately if vertical scroll or pinch-zoom intent
-                                    if abs(dy_p) >= 95.0 and abs(dy_p) > abs(dx_p) * 0.7:
-                                        plain2_done = True
-                                    elif d_sep_p >= 170.0:
-                                        plain2_done = True
-                                    elif (
-                                        abs(dx_p) >= 340.0
-                                        and abs(dx_p) >= abs(dy_p) * 2.2
-                                        and d_sep_p < abs(dx_p) * 0.45
-                                        and (now_p - plain2_t0) <= 0.55
-                                        and (now_p - plain2_last_fire) >= 0.38
-                                    ):
-                                        _cx, _cy = _cursor_pos()
-                                        if _cy < 1130:  # Don't steal bottom MMO hotbar scrolling
-                                            plain2_done = True
-                                            plain2_last_fire = now_p
-                                            direction = 1 if dx_p < 0 else -1
-                                            print(f"[gesture] 2F_APP_SWITCH dir={'NEXT' if direction > 0 else 'PREV'} dx={dx_p:.0f} dy={dy_p:.0f}", flush=True)
-                                            _cycle_workspace_app(direction)
-                            else:
-                                plain2_armed = False
-                                plain2_done = False
+                            # Plain 2-finger swipe (without Super) belongs strictly to native in-app
+                            # horizontal scroll / browser navigation — never steal focus or switch desktops
+                            # (desktop switching is strictly a 3-finger swipe action).
+                            plain2_armed = False
+                            plain2_done = False
                             if armed_2f:
                                 _end_2f()
                             continue
