@@ -159,8 +159,8 @@ AWCONNECT_EXT_DIR = (
     else Path("/usr/share/awnix/awconnect")
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
-TASKBAR_CLASS = "chrome-127.0.0.1__-Default"
-TASKBAR_URL = "http://127.0.0.1:9446/?embed=1&host=awnix"
+TASKBAR_CLASS = "chrome-127.0.0.1__embed_taskbar-Default"
+TASKBAR_URL = "http://127.0.0.1:9446/embed/taskbar?host=awnix"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
@@ -1799,7 +1799,7 @@ def _is_taskbar_class(cls_name: str) -> bool:
         return False
     return (
         cl == TASKBAR_CLASS.lower()
-        or "chrome-127.0.0.1__" in cl
+        or ("127.0.0.1" in cl and "embed_taskbar" in cl)
         or ("aitherium.com" in cl and "embed_taskbar" in cl)
     )
 
@@ -5456,7 +5456,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         "vision": 350,
         "trio": 360,
         "sysops": 360,
-        "device": 360,
+        "device": 380,
     }
 
     app = Gtk.Application(
@@ -5776,37 +5776,241 @@ def _run_topbar_pulldown(kind: str) -> int:
                 wifi_on_d = "enabled" in subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).lower()
             except Exception:
                 pass
-            wtog_d = Gtk.Button(label="Wi-Fi Radio: ON" if wifi_on_d else "Wi-Fi Radio: OFF")
+            w_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            wtog_d = Gtk.Button(label="Wi-Fi: ON" if wifi_on_d else "Wi-Fi: OFF")
             wtog_d.add_css_class("primary-pill" if wifi_on_d else "user-action-btn")
+            wtog_d.set_hexpand(True)
             wtog_d.connect("clicked", lambda *_: (_launch(f"nmcli radio wifi {'off' if wifi_on_d else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
-            p_wifi.append(wtog_d)
-            try:
-                saved_cons = set(subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).splitlines())
-                wlist = subprocess.check_output(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"], text=True, stderr=subprocess.DEVNULL, timeout=1.8)
-                seen_w = set()
-                for ln in wlist.splitlines():
-                    parts = ln.split(":")
-                    if len(parts) >= 3 and parts[1] and parts[1] not in seen_w:
-                        seen_w.add(parts[1])
+            wrescan_d = Gtk.Button(label="Rescan")
+            wrescan_d.add_css_class("user-action-btn")
+            w_hdr_row.append(wtog_d)
+            w_hdr_row.append(wrescan_d)
+            p_wifi.append(w_hdr_row)
+
+            w_filter_entry = Gtk.Entry()
+            w_filter_entry.set_placeholder_text("Filter Wi-Fi SSID…")
+            w_filter_entry.set_visible(False)
+            p_wifi.append(w_filter_entry)
+
+            w_status_lbl = Gtk.Label(label="")
+            w_status_lbl.set_xalign(0.0)
+            w_status_lbl.set_wrap(True)
+            w_status_lbl.set_visible(False)
+            p_wifi.append(w_status_lbl)
+
+            w_scroll = Gtk.ScrolledWindow()
+            w_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            w_scroll.set_propagate_natural_height(True)
+            w_scroll.set_max_content_height(260)
+            w_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            w_scroll.set_child(w_list_box)
+            p_wifi.append(w_scroll)
+
+            w_state: Dict[str, Any] = {"nets": [], "pw_ssid": None, "filter": ""}
+
+            def _split_nmcli_t(line: str) -> List[str]:
+                fields: List[str] = []
+                cur_f: List[str] = []
+                esc_f = False
+                for ch in line:
+                    if esc_f:
+                        cur_f.append(ch)
+                        esc_f = False
+                    elif ch == "\\":
+                        esc_f = True
+                    elif ch == ":":
+                        fields.append("".join(cur_f))
+                        cur_f = []
+                    else:
+                        cur_f.append(ch)
+                fields.append("".join(cur_f))
+                return fields
+
+            def _scan_wifi_rows(rescan: bool = False) -> List[Dict[str, Any]]:
+                try:
+                    if rescan:
+                        subprocess.run(["nmcli", "dev", "wifi", "rescan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6.0, check=False)
+                    saved_raw = subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                    saved_cons = {_split_nmcli_t(ln)[0].strip() for ln in saved_raw.splitlines() if ln.strip()}
+                    wlist = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+                    )
+                    by_ssid: Dict[str, Dict[str, Any]] = {}
+                    for ln in wlist.splitlines():
+                        parts = _split_nmcli_t(ln)
+                        if len(parts) < 3 or not parts[1].strip():
+                            continue
+                        ssid_w = parts[1].strip()
                         in_use = parts[0].strip() == "*"
-                        ssid_w = parts[1]
+                        try:
+                            sig = max(0, min(100, int(parts[2].strip() or "0")))
+                        except ValueError:
+                            sig = 0
                         sec_w = parts[3].strip() if len(parts) >= 4 else ""
+                        secured = bool(sec_w and sec_w != "--")
                         is_saved = ssid_w in saved_cons
-                        wb = _omni_row_btn(
-                            ssid_w[:28],
-                            active=in_use,
-                            hint=f"{parts[2]}%" + (" · Lock" if (sec_w and sec_w != "--" and not is_saved) else ""),
-                        )
-                        if is_saved or not sec_w or sec_w == "--":
-                            wb.connect("clicked", lambda *_, _s=ssid_w: (_launch(f"nmcli dev wifi connect '{_s}' && pkill -RTMIN+14 waybar"), a.quit()))
+                        prev = by_ssid.get(ssid_w)
+                        if prev is None or (in_use and not prev["in_use"]) or (not prev["in_use"] and sig > prev["signal"]):
+                            by_ssid[ssid_w] = {
+                                "ssid": ssid_w,
+                                "signal": sig,
+                                "secured": secured,
+                                "saved": is_saved,
+                                "in_use": in_use,
+                            }
+                    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], not x["saved"], -x["signal"], x["ssid"].lower()))
+                except Exception:
+                    return []
+
+            def _set_w_status(msg: str, color: str = "#94A3B8") -> None:
+                if msg:
+                    w_status_lbl.set_markup(f"<span foreground='{color}' size='x-small'>{GLib.markup_escape_text(msg)}</span>")
+                    w_status_lbl.set_visible(True)
+                else:
+                    w_status_lbl.set_visible(False)
+
+            def _connect_wifi_inline(ssid_t: str, password_t: Optional[str] = None, is_saved: bool = False) -> None:
+                _set_w_status(f"Connecting to {ssid_t}…", "#38BDF8")
+
+                def _bg() -> None:
+                    ok_c = False
+                    detail = ""
+                    needs_pw = False
+                    try:
+                        if is_saved and password_t is None:
+                            r1 = subprocess.run(["nmcli", "con", "up", "id", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
+                            if r1.returncode == 0:
+                                ok_c = True
+                            else:
+                                r2 = subprocess.run(["nmcli", "dev", "wifi", "connect", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
+                                ok_c = r2.returncode == 0
+                                out_s = (r2.stdout or r1.stdout or "").strip()
+                                detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
+                                needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
                         else:
-                            wb.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
-                        p_wifi.append(wb)
-                        if len(seen_w) >= 5:
-                            break
-            except Exception:
-                pass
-            wcc = _omni_row_btn("Network Settings…", active=False, hint="›", show_dot=False)
+                            if is_saved and password_t is not None:
+                                subprocess.run(["nmcli", "con", "delete", "id", ssid_t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0, check=False)
+                            cmd = ["nmcli", "dev", "wifi", "connect", ssid_t]
+                            if password_t:
+                                cmd.extend(["password", password_t])
+                            r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=18.0, check=False)
+                            ok_c = r.returncode == 0
+                            out_s = (r.stdout or "").strip()
+                            detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
+                            needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
+                    except Exception as exc:
+                        detail = str(exc)[:100]
+
+                    fresh = _scan_wifi_rows(rescan=False)
+                    if ok_c:
+                        subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                    def _finish() -> bool:
+                        w_state["nets"] = fresh
+                        if ok_c:
+                            w_state["pw_ssid"] = None
+                            _set_w_status(f"Connected to {ssid_t}", "#34D399")
+                        else:
+                            if needs_pw:
+                                w_state["pw_ssid"] = ssid_t
+                            _set_w_status(detail or f"Failed to connect to {ssid_t}", "#FB7185")
+                        _render_wifi_list()
+                        return False
+
+                    GLib.idle_add(_finish)
+
+                threading.Thread(target=_bg, daemon=True).start()
+
+            def _render_wifi_list() -> None:
+                ch = w_list_box.get_first_child()
+                while ch is not None:
+                    nxt = ch.get_next_sibling()
+                    w_list_box.remove(ch)
+                    ch = nxt
+                nets_all = w_state["nets"]
+                w_filter_entry.set_visible(len(nets_all) > 6 or bool(w_state["filter"]))
+                q = w_state["filter"].strip().lower()
+                shown = [n for n in nets_all if (not q or q in n["ssid"].lower())]
+                if not wifi_on_d:
+                    lbl_off = Gtk.Label()
+                    lbl_off.set_xalign(0.0)
+                    lbl_off.set_markup("<span foreground='#64748B' size='x-small'>Wi-Fi radio is off</span>")
+                    w_list_box.append(lbl_off)
+                    return
+                if not shown:
+                    lbl_e = Gtk.Label()
+                    lbl_e.set_xalign(0.0)
+                    lbl_e.set_markup("<span foreground='#64748B' size='x-small'>No matching networks — click Rescan</span>")
+                    w_list_box.append(lbl_e)
+                    return
+                for item in shown[:30]:
+                    ssid_w = item["ssid"]
+                    hint_parts = []
+                    if item["saved"] and not item["in_use"]:
+                        hint_parts.append("Saved")
+                    hint_parts.append(f"{item['signal']}%")
+                    if item["secured"] and not item["saved"]:
+                        hint_parts.append("Lock")
+                    wb = _omni_row_btn(
+                        ssid_w[:32],
+                        active=item["in_use"],
+                        hint=" · ".join(hint_parts),
+                    )
+                    if item["in_use"]:
+                        wb.connect("clicked", lambda *_, _s=ssid_w: _set_w_status(f"Connected to {_s}", "#34D399"))
+                    elif item["saved"] or not item["secured"]:
+                        wb.connect("clicked", lambda *_, _s=ssid_w, _sv=item["saved"]: _connect_wifi_inline(_s, None, is_saved=_sv))
+                    else:
+                        def _toggle_pw(_b, _s=ssid_w):
+                            w_state["pw_ssid"] = None if w_state["pw_ssid"] == _s else _s
+                            _render_wifi_list()
+                        wb.connect("clicked", _toggle_pw)
+                    w_list_box.append(wb)
+                    if w_state["pw_ssid"] == ssid_w:
+                        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                        pe = Gtk.PasswordEntry()
+                        pe.set_placeholder_text(f"Password for {ssid_w}")
+                        pe.set_show_peek_icon(True)
+                        pe.set_hexpand(True)
+                        cbtn = Gtk.Button(label="Join")
+                        cbtn.add_css_class("primary-pill")
+                        def _do_join(*_, _s=ssid_w, _e=pe, _sv=item["saved"]):
+                            _connect_wifi_inline(_s, _e.get_text(), is_saved=_sv)
+                        pe.connect("activate", _do_join)
+                        cbtn.connect("clicked", _do_join)
+                        pw_row.append(pe)
+                        pw_row.append(cbtn)
+                        w_list_box.append(pw_row)
+                        GLib.idle_add(lambda _e=pe: (_e.grab_focus(), False)[1])
+
+            def _on_w_filter(ent):
+                w_state["filter"] = ent.get_text()
+                _render_wifi_list()
+
+            w_filter_entry.connect("changed", _on_w_filter)
+
+            def _on_rescan_click(_b):
+                wrescan_d.set_sensitive(False)
+                wrescan_d.set_label("Scanning…")
+                _set_w_status("Scanning nearby Wi-Fi…", "#38BDF8")
+                def _bg_r():
+                    fresh = _scan_wifi_rows(rescan=True)
+                    def _done_r():
+                        w_state["nets"] = fresh
+                        wrescan_d.set_sensitive(True)
+                        wrescan_d.set_label("Rescan")
+                        _set_w_status(f"Found {len(fresh)} network(s)" if fresh else "No networks found", "#94A3B8")
+                        _render_wifi_list()
+                        return False
+                    GLib.idle_add(_done_r)
+                threading.Thread(target=_bg_r, daemon=True).start()
+
+            wrescan_d.connect("clicked", _on_rescan_click)
+            w_state["nets"] = _scan_wifi_rows(rescan=False) if wifi_on_d else []
+            _render_wifi_list()
+
+            wcc = _omni_row_btn("Network & Mesh Settings…", active=False, hint="›", show_dot=False)
             wcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
             p_wifi.append(wcc)
             dstack.add_named(p_wifi, "wifi")
@@ -7029,11 +7233,18 @@ def _run_topbar_pulldown(kind: str) -> int:
         top_r = max(32, _get_top_reserved(mon_name))
         pop_w, max_h = compute_popup_bounds(width_map.get(base_kind, 310), mh, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
 
+        card.set_hexpand(False)
+        card.set_halign(Gtk.Align.END)
+
         card_scroll = Gtk.ScrolledWindow()
         card_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         card_scroll.set_propagate_natural_height(True)
+        card_scroll.set_propagate_natural_width(False)
+        card_scroll.set_min_content_width(pop_w)
+        card_scroll.set_max_content_width(pop_w)
         card_scroll.set_max_content_height(max_h)
         card_scroll.set_size_request(pop_w, -1)
+        card_scroll.set_hexpand(False)
         card_scroll.set_halign(Gtk.Align.END)
         card_scroll.set_valign(Gtk.Align.START)
         card_scroll.set_margin_top(4)

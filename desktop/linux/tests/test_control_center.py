@@ -434,5 +434,66 @@ def test_fairy_alerts_dnd_toggle_roundtrip(tmp_path):
     assert "Aither Voice Alerts:" in src
 
 
+def test_wifi_priority_order_defer_rerender_and_connect_helpers():
+    cc = _load_cc()
+    # Saved wireless profiles sorted above unsaved strong networks, active always first
+    saved = cc.parse_nmcli_saved_wifi(
+        "David's iPhone:802-11-wireless\n"
+        "HomeEthernet:802-3-ethernet\n"
+        "Office\\:5G:wifi\n"
+    )
+    assert saved == ["David's iPhone", "Office:5G"]
+
+    nets = cc.parse_nmcli_wifi_list(
+        " :AirportFree:95:--\n"
+        " :David's iPhone:62:WPA2\n"
+        " :Office\\:5G:50:WPA3\n"
+        "*:ActiveNet:40:WPA2\n",
+        saved_names=saved,
+    )
+    assert [n["ssid"] for n in nets] == ["ActiveNet", "David's iPhone", "Office:5G", "AirportFree"]
+    assert nets[1]["saved"] is True and nets[3]["saved"] is False
+    assert [n["ssid"] for n in cc.filter_wifi_networks(nets, "iphone")] == ["David's iPhone"]
+
+    # Background TelemetryCache must never wipe password/search/hidden inputs
+    assert cc.should_defer_telemetry_rerender() is False
+    assert cc.should_defer_telemetry_rerender(pw_ssid="David's iPhone") is True
+    assert cc.should_defer_telemetry_rerender(hidden_open=True) is True
+    assert cc.should_defer_telemetry_rerender(wifi_filter="ord") is True
+    assert cc.should_defer_telemetry_rerender(input_focused=True) is True
+
+    # Connect uses safe list-args (handles apostrophes) and deletes stale saved profile when new password given
+    calls = []
+
+    def fake_runner(cmd, timeout=15.0):
+        calls.append(list(cmd))
+        return 0, "Device 'wlan0' successfully activated"
+
+    res = cc.connect_wifi_network("David's iPhone", "pass'word!", saved=True, runner=fake_runner)
+    assert res["ok"] is True
+    assert calls[0] == ["nmcli", "con", "delete", "id", "David's iPhone"]
+    assert calls[1] == ["nmcli", "dev", "wifi", "connect", "David's iPhone", "password", "pass'word!"]
+
+    # Hidden SSID passes hidden yes
+    calls.clear()
+    res_h = cc.connect_wifi_network("HiddenCorp", "s3cr3t", hidden=True, runner=fake_runner)
+    assert res_h["ok"] is True
+    assert calls[0] == ["nmcli", "dev", "wifi", "connect", "HiddenCorp", "password", "s3cr3t", "hidden", "yes"]
+
+    # Secrets failure signals needs_password=True
+    res_fail = cc.connect_wifi_network(
+        "CorpWiFi",
+        saved=True,
+        runner=lambda cmd, timeout=15.0: (4, "Error: Secrets were required, but not provided."),
+    )
+    assert res_fail["ok"] is False and res_fail["needs_password"] is True
+
+    # WI-FI NETWORKS must appear BEFORE AITHERMESH / TAILSCALE in Control Center UI (never buried below fold)
+    src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")
+    assert src.index("WI-FI NETWORKS") < src.index("AITHERMESH / TAILSCALE")
+    assert "input" in cc.DOMAIN_TAB_MAP
+
+
+
 
 

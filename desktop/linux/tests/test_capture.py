@@ -178,3 +178,13 @@ def test_awnix_record_help_and_unknown_flags():
     bad = subprocess.run([sys.executable, str(RECORD_BIN), "--definitely-unknown-flag"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2
     assert "unknown option" in bad.stderr.lower()
+
+
+def test_capture_overlay_ignores_exclusive_zones_edge_to_edge():
+    """awnix-capture must set exclusive_zone=-1 and 0 margins on Layer.OVERLAY so Waybar/docks never box it in."""
+    src_txt = CAPTURE_BIN.read_text(encoding="utf-8")
+    assert "layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)" in src_txt
+    assert "layer_shell.set_exclusive_zone(win, -1)" in src_txt
+    assert "layer_shell.set_margin(win, edge, 0)" in src_txt
+    assert 'state["canvas_size"] = (w, h)' in src_txt
+

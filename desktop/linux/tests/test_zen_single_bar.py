@@ -372,7 +372,7 @@ def test_workspace_pill_tooltip_escapes_pango_ampersand():
 
 
 def test_tenant_taskbar_url_and_hypr_rules():
-    """GargBot resolves garg.aitherium.com/embed/taskbar/?host=awnix and Hyprland rules match both tenants."""
+    """AitherOS uses dedicated local /embed/taskbar (no collision with :9446 MC); GargBot uses portal embed."""
     import re
 
     sm = _load("awnix_shell_mode_tb_url_test", LINUX_DIR / "awnix-shell-mode")
@@ -381,20 +381,52 @@ def test_tenant_taskbar_url_and_hypr_rules():
         cfg = home / ".config" / "awnix" / "desktop.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/?embed=1&host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/embed/taskbar?host=awnix"
 
         cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
         assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
 
+    assert sm._is_taskbar_class("chrome-127.0.0.1__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-garg.aitherium.com__embed_taskbar_-Default") is True
+    # Must NEVER hijack Mission Control (:9446) or AitherOne (:8224) as taskbar windows
+    assert sm._is_taskbar_class("chrome-127.0.0.1__-Default") is False
 
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
     assert m is not None
     pat = re.compile(f"^{m.group(1)}$")
+    assert pat.match("chrome-127.0.0.1__embed_taskbar-Default")
     assert pat.match("chrome-app.aitherium.com__embed_taskbar-Default")
     assert pat.match("chrome-garg.aitherium.com__embed_taskbar_-Default")
+
+    # Local Mission Control /embed/taskbar renders real offline-ready Aither taskbar + title handshake
+    mc = _load("awnix_mc_taskbar_embed_test", LINUX_DIR / "awnix-mission-control-server")
+    tb_html = mc.render_taskbar_embed_html()
+    assert "<title>Aither taskbar</title>" in tb_html
+    assert "Aither taskbar · open" in tb_html
+    assert "127.0.0.1:47935/windows" in tb_html
+    assert "/api/action" in tb_html
+
+    # Canvas/Bead Space toolbar is anchored UP TOP (below top Waybar), never cluttering the bottom edge
+    canvas_src = (LINUX_DIR / "awnix-desktop-canvas").read_text(encoding="utf-8")
+    assert "dock.set_valign(Gtk.Align.START)" in canvas_src
+    assert "dock.set_margin_top(40)" in canvas_src
+    assert "dock.set_margin_bottom(72)" not in canvas_src
+
+    # Device & Power pulldown locks horizontal width (no full-screen stretch) & supports inline Wi-Fi rescan/join
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "card_scroll.set_hexpand(False)" in sm_src
+    assert "card_scroll.set_max_content_width(pop_w)" in sm_src
+    assert "nmcli dev wifi connect '{_s}'" not in sm_src
+    assert "if len(seen_w) >= 5:" not in sm_src
+
+    # Top bar mode pill is compact ('TP') so nothing clips off the right edge
+    for wb_path in (WAYBAR_JSONC, WAYBAR_UNIFIED_JSONC):
+        wb = json.loads(wb_path.read_text(encoding="utf-8"))
+        assert wb["custom/mode"]["format"] == "TP"
+        assert "--tab display" in wb["custom/mode"]["on-click"]
+
 
 
 
