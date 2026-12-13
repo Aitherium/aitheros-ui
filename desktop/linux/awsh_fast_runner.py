@@ -648,6 +648,21 @@ def _install_patches() -> None:
     threading.Thread(target=_warm_fast_prefix_bg, daemon=True, name="awsh-prefix-warm").start()
 
     try:
+        import adk.extension_id as _ext_id
+        _orig_allowed_ext_origins = _ext_id.allowed_extension_origins
+        _LOCAL_AWCOPILOT_ORIGINS = frozenset({
+            "http://127.0.0.1:9446",
+            "http://localhost:9446",
+        })
+
+        def _awnix_allowed_extension_origins(*args, **kwargs):
+            return frozenset(_orig_allowed_ext_origins(*args, **kwargs)) | _LOCAL_AWCOPILOT_ORIGINS
+
+        _ext_id.allowed_extension_origins = _awnix_allowed_extension_origins
+    except Exception as exc:
+        logger.debug("[awsh-fastpath] local awcopilot pair-origin allowlist skipped: %s", exc)
+
+    try:
         import uvicorn
         _orig_uvicorn_run = uvicorn.run
         _first_party_re = re.compile(
