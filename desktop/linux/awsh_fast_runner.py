@@ -650,7 +650,9 @@ def _install_patches() -> None:
     try:
         import uvicorn
         _orig_uvicorn_run = uvicorn.run
-        _first_party_re = re.compile(r"^https://(?:[a-z0-9-]+\.)?aitherium\.com$")
+        _first_party_re = re.compile(
+            r"^(?:https://(?:[a-z0-9-]+\.)?aitherium\.com|http://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?)$"
+        )
 
         class _FirstPartyCorsOn401:
             def __init__(self, inner):
@@ -665,6 +667,26 @@ def _install_patches() -> None:
                 if not _first_party_re.match(origin):
                     return await self.inner(scope, receive, send)
                 want_pna = hdrs.get(b"access-control-request-private-network") == b"true"
+                req_hdrs = hdrs.get(
+                    b"access-control-request-headers",
+                    b"Authorization, Content-Type, X-Aither-Local-Token, X-Aither-Workspace-Id, X-Request-Id",
+                )
+
+                # Answer CORS preflight cleanly for local awcopilot (:9446) and *.aitherium.com
+                if (scope.get("method") or "").upper() == "OPTIONS":
+                    pre_hdrs = [
+                        (b"access-control-allow-origin", origin_b),
+                        (b"access-control-allow-methods", b"GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+                        (b"access-control-allow-headers", req_hdrs),
+                        (b"access-control-allow-credentials", b"true"),
+                        (b"access-control-max-age", b"600"),
+                        (b"vary", b"Origin"),
+                    ]
+                    if want_pna:
+                        pre_hdrs.append((b"access-control-allow-private-network", b"true"))
+                    await send({"type": "http.response.start", "status": 204, "headers": pre_hdrs})
+                    await send({"type": "http.response.body", "body": b""})
+                    return
 
                 async def _send(message):
                     if message.get("type") == "http.response.start":
@@ -672,6 +694,7 @@ def _install_patches() -> None:
                         names = {k.lower() for k, _ in rh}
                         if b"access-control-allow-origin" not in names:
                             rh.append((b"access-control-allow-origin", origin_b))
+                            rh.append((b"access-control-allow-credentials", b"true"))
                             if b"vary" not in names:
                                 rh.append((b"vary", b"Origin"))
                         if want_pna and b"access-control-allow-private-network" not in names:

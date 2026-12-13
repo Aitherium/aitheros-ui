@@ -206,6 +206,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
+    ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
     (
         "awnix-waybar-top.service",
         frozenset(
@@ -748,6 +749,16 @@ def _collect_artifact_plan(
         src = source_linux_dir / name
         if src.is_file():
             plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
+
+    fastpath_src = source_linux_dir / "awsh_fast_runner.py"
+    if fastpath_src.is_file():
+        plan.append((
+            fastpath_src,
+            home / ".local" / "lib" / "awnix-awsh-fastpath" / "awsh_fast_runner.py",
+            0o644,
+            "lib",
+            "lib/awnix-awsh-fastpath/awsh_fast_runner.py",
+        ))
 
     for name in SYSTEMD_USER_FILES:
         src = source_linux_dir / name
