@@ -3801,7 +3801,9 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                                 continue
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
-                            if abs(int(at[0]) - want_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
+                            eff_w = max(int(st["width"]), int(sz[0] or st["width"]))
+                            eff_x = mx + max(0, mw - eff_w)
+                            if abs(int(at[0]) - eff_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
                                 _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
                         elif cls == "Desk" and "nudge" in title.lower():
                             at = c.get("at") or [0, 0]

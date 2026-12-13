@@ -389,8 +389,9 @@ def test_tenant_taskbar_url_and_hypr_rules():
     assert sm._is_taskbar_class("chrome-127.0.0.1__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-garg.aitherium.com__embed_taskbar_-Default") is True
-    # Must NEVER hijack Mission Control (:9446) or AitherOne (:8224) as taskbar windows
+    # Must NEVER hijack Mission Control (:9446), AitherOne (:8224), or awcopilot sidepanel as taskbar windows
     assert sm._is_taskbar_class("chrome-127.0.0.1__-Default") is False
+    assert sm._is_taskbar_class("chrome-127.0.0.1__copilot_sidepanel.html-Default") is False
 
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
