@@ -186,6 +186,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
                 "aither-desktop.service",
                 "awnix-bars-sync",
                 "awnix-layout-mode",
+                "awnix-shell-mode",
                 "awnix_sso.py",
                 "themes_12.json",
             }
@@ -846,21 +847,28 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         return False
     has_omni = all(k in m_right for k in ("custom/trio", "custom/sysops", "custom/device"))
     has_legacy = any(k in _LEGACY_OMNI_MODULES for k in m_right)
-    if has_omni or not has_legacy:
+    mode_cfg = cur.get("custom/mode")
+    needs_mode_compact = isinstance(mode_cfg, dict) and (
+        mode_cfg.get("format") == "TOUCHPAD" or "--tab input" in str(mode_cfg.get("on-click") or "")
+    )
+    if (has_omni or not has_legacy) and not needs_mode_compact:
         return False
-    new_right: List[str] = []
-    inserted = False
-    for mod in m_right:
-        if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
-            if not inserted:
-                new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
-                inserted = True
-            continue
-        new_right.append(mod)
-    cur["modules-right"] = new_right
-    for key in ("custom/trio", "custom/sysops", "custom/device"):
-        if key in uni:
-            cur[key] = uni[key]
+    if has_legacy and not has_omni:
+        new_right: List[str] = []
+        inserted = False
+        for mod in m_right:
+            if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
+                if not inserted:
+                    new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
+                    inserted = True
+                continue
+            new_right.append(mod)
+        cur["modules-right"] = new_right
+        for key in ("custom/trio", "custom/sysops", "custom/device"):
+            if key in uni:
+                cur[key] = uni[key]
+    if needs_mode_compact and "custom/mode" in uni:
+        cur["custom/mode"] = uni["custom/mode"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
 
