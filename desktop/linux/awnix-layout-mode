@@ -12,6 +12,8 @@ Modes (cycled via 4-Finger Swipe Down or `Super+Shift+M`):
                  windows; nothing collapses when unfocused).
   3. `zen`     — Clean Desktop + Cascade (toggles Shell rails off & cascades windows
                  so your Living Desktop Canvas is wide open!).
+  4. `activity`— Human-First Activity Mode (3rd UI: single-screen calm focus + 11-verb
+                 telescoping Activity Radial + context-locked F1–F10 MMO Action Deck).
 
 Commands:
   cycle          : Cycle mode (tile -> cascade -> zen -> tile) with bold OSD banner
@@ -34,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
 STAMP_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-layout-self.ts"
 MODES = ["tile", "cascade"]
-VALID_MODES = ("tile", "cascade", "zen")
+VALID_MODES = ("tile", "cascade", "zen", "activity")
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
     (4, 3),
     (5, 3),
@@ -453,6 +455,16 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
     prev = _load_mode()
     _save_mode(mode)
 
+    if prev == "activity" and mode != "activity":
+        # Leaving Activity Mode cleanly clears the MMO hotbar context override
+        try:
+            subprocess.Popen(
+                [str(Path.home() / ".local/bin/awnix-mmo-hotbar"), "activity_exit"],
+                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except Exception:
+            pass
+
     if mode == "tile":
         # If leaving zen, restore shell frame cleanly if it was toggled off
         if prev == "zen":
@@ -495,6 +507,20 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
         if announce:
             _osd("✦ Mode: PURE CANVAS", "Shell hidden & windows collapsed into stack")
         return {"mode": mode, "windows": n, "work_area": list(post_zen_wa)}
+
+    if mode == "activity":
+        # 3rd UI Mode: calm single-screen cascade + 11-verb telescoping Activity Radial + Context Deck
+        n = apply_cascade()
+        try:
+            subprocess.Popen(
+                [str(Path.home() / ".local/bin/awnix-radial"), "--mode", "activity"],
+                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except Exception:
+            pass
+        if announce:
+            _osd("✦ Mode: ACTIVITY", "11-verb telescoping radial · F1–F10 context deck · keyboard + voice")
+        return {"mode": mode, "windows": n, "ui_tier": "activity"}
 
     return {"mode": mode}
 

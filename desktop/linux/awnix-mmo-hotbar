@@ -52,6 +52,76 @@ PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
 
 
+def _load_activity_rings_mod():
+    """Load sibling awnix_activity_rings.py even when hotbar is imported via SourceFileLoader."""
+    here = Path(__file__).resolve().parent
+    p = here / "awnix_activity_rings.py"
+    if not p.is_file():
+        p = Path.home() / ".local/bin/awnix_activity_rings.py"
+    if not p.is_file():
+        return None
+    if str(p.parent) not in sys.path:
+        sys.path.insert(0, str(p.parent))
+    try:
+        import awnix_activity_rings as _arm  # type: ignore
+        return _arm
+    except Exception:
+        return None
+
+
+ACTIVITY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-activity.state.json"
+
+
+def _read_activity_state() -> Dict[str, Any]:
+    try:
+        if ACTIVITY_STATE_FILE.is_file():
+            d = json.loads(ACTIVITY_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"active": False}
+
+
+def build_activity_deck_slots(act_state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build the 10 adaptive middle-deck slots (F1..F10) when Activity Mode is active."""
+    raw_slots = act_state.get("slots")
+    if isinstance(raw_slots, list) and len(raw_slots) >= 10:
+        out: List[Dict[str, Any]] = []
+        for s in raw_slots[:10]:
+            if isinstance(s, dict):
+                out.append(
+                    {
+                        "action": str(s.get("action") or "exec"),
+                        "node_id": str(s.get("node_id") or ""),
+                        "icon": str(s.get("icon") or "✦"),
+                        "label": str(s.get("label") or "—")[:11],
+                        "active": bool(s.get("active", False)),
+                        "color": str(s.get("color") or act_state.get("accent") or "#00E5FF"),
+                        "desc": str(s.get("desc") or s.get("label") or ""),
+                        "cmd": str(s.get("cmd") or ""),
+                        "verb": str(s.get("verb") or act_state.get("verb") or "watch"),
+                    }
+                )
+        if len(out) == 10:
+            return out
+    arm = _load_activity_rings_mod()
+    if arm is not None:
+        nav = arm.ActivityRingNavigator()
+        verb = str(act_state.get("verb") or "").strip()
+        if verb:
+            nav.focus_verb(verb)
+        path = act_state.get("path")
+        if isinstance(path, list) and path:
+            nav.path = [str(seg) for seg in path]
+        deck_mode = str(act_state.get("deck_mode") or "suggestions").lower()
+        return nav.build_deck_slots(deck_mode)
+    return [
+        {"action": "noop", "node_id": "", "icon": "·", "label": "—", "active": False, "color": "#475569", "desc": "Activity slot", "cmd": "", "verb": "watch"}
+        for _ in range(10)
+    ]
+
+
 def build_magnify_deck_slots(mag_state: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Build the 10 adaptive middle-deck slots (F1..F10) when Magnify is active."""
     zoom = float(mag_state.get("zoom") or 2.0)
@@ -2348,7 +2418,49 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         #   - Vertical 2-finger swipe / wheel (dy): switch PAGE within the active Category (e.g. 1/2 ↔ 2/2)
         scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
 
+        def _activity_nav_from_state() -> Any:
+            arm = _load_activity_rings_mod()
+            if arm is None:
+                return None
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            nav = arm.ActivityRingNavigator()
+            verb = str(act_st.get("verb") or "").strip()
+            if verb:
+                nav.focus_verb(verb)
+            path = act_st.get("path")
+            if isinstance(path, list) and path:
+                nav.path = [str(seg) for seg in path]
+            try:
+                nav.focused_index = int(act_st.get("focused_index") or 0)
+            except Exception:
+                pass
+            try:
+                nav.deck_mode_index = int(act_st.get("deck_index") or 0)
+            except Exception:
+                pass
+            return nav
+
+        def _commit_activity_nav(nav: Any, *, active: bool = True) -> None:
+            arm = _load_activity_rings_mod()
+            if arm is None or nav is None:
+                return
+            exported = nav.export_state(active=active)
+            state["activity_state"] = exported
+            state["activity_deck_bypass"] = False
+            try:
+                arm.write_activity_state(exported)
+            except Exception:
+                pass
+            _render()
+
         def _switch_category(step: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.rotate(step)
+                    _commit_activity_nav(nav, active=True)
+                    return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             state["cat_last_page"][c_idx] = state["layer"]
@@ -2359,6 +2471,13 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             _set_layer(target_layer)
 
         def _switch_page_in_category(step: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.flip_deck(step)
+                    _commit_activity_nav(nav, active=True)
+                    return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             pages = CATEGORY_LAYERS[c_idx]
@@ -2645,8 +2764,15 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             mag_zoom = float(mag_st.get("zoom") or 1.0)
             mag_mode = str(mag_st.get("mode") or "zoom")
             mag_deck_active = mag_active and not bool(state.get("magnify_deck_bypass"))
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            act_deck_active = (not mag_deck_active) and bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass"))
             if mag_deck_active:
                 layer_lbl.set_text("🔍 MAGNIFY")
+            elif act_deck_active:
+                v_lbl = str(act_st.get("verb_label") or act_st.get("verb") or "ACTIVITY").upper()
+                d_idx = int(act_st.get("deck_index") or 0) + 1
+                d_cnt = max(1, int(act_st.get("deck_count") or 3))
+                layer_lbl.set_text(f"✦ {v_lbl} {d_idx}/{d_cnt}")
             _ra_watch = False
             try:
                 _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
@@ -2736,6 +2862,27 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
                     sw["lbl"].set_text(ms["label"])
                     b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif act_deck_active:
+                act_slots = build_activity_deck_slots(act_st)
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = act_slots[i]
+                    if asl.get("action") == "noop":
+                        b.add_css_class("empty-slot")
+                    elif asl.get("active"):
+                        b.add_css_class("running")
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"])
+                    b.set_tooltip_text(f"F{i + 1} · {asl['label']} — {asl['desc']}\n←→ Switch Activity · ⇅ Flip Ring/Tasks/Apps")
             elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
@@ -2902,6 +3049,33 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
+                return
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                act_slots = build_activity_deck_slots(act_st)
+                asl = act_slots[idx]
+                a_kind = asl.get("action")
+                if a_kind == "dive":
+                    nav = _activity_nav_from_state()
+                    if nav is not None:
+                        outcome, node = nav.dive(str(asl.get("node_id") or ""))
+                        if outcome == "dived":
+                            _commit_activity_nav(nav, active=True)
+                        elif outcome == "execute" and node is not None:
+                            arm = _load_activity_rings_mod()
+                            if arm is not None:
+                                _launch(arm.resolve_node_command(node, str(asl.get("verb") or "watch")))
+                elif a_kind == "pop":
+                    nav = _activity_nav_from_state()
+                    if nav is not None and nav.pop():
+                        _commit_activity_nav(nav, active=True)
+                elif a_kind == "flip_deck":
+                    nav = _activity_nav_from_state()
+                    if nav is not None:
+                        nav.flip_deck(1)
+                        _commit_activity_nav(nav, active=True)
+                elif asl.get("cmd"):
+                    _launch(str(asl["cmd"]))
                 return
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
@@ -3494,13 +3668,54 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 if not m_active:
                     state["magnify_deck_bypass"] = False
                 _render()
+            elif act == "activity_update":
+                a_active = bool(cmd.get("active", False))
+                state["activity_state"] = dict(cmd)
+                state["activity_state"]["active"] = a_active
+                if not a_active:
+                    state["activity_deck_bypass"] = False
+                _render()
+            elif act in ("activity_deck_next", "activity_deck_prev"):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    nav.flip_deck(1 if act == "activity_deck_next" else -1)
+                    _commit_activity_nav(nav, active=True)
+            elif act == "activity_verb":
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    val = str(cmd.get("value") or "").strip()
+                    if val:
+                        nav.focus_verb(val)
+                    _commit_activity_nav(nav, active=True)
+            elif act == "activity_exit":
+                state["activity_state"] = {"active": False}
+                state["activity_deck_bypass"] = False
+                arm = _load_activity_rings_mod()
+                if arm is not None:
+                    try:
+                        arm.write_activity_state({"active": False})
+                    except Exception:
+                        pass
+                _render()
             mag_cur = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
             mag_deck_on = bool(mag_cur.get("active")) and not bool(state.get("magnify_deck_bypass"))
+            act_cur = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            act_deck_on = (not mag_deck_on) and bool(act_cur.get("active")) and not bool(state.get("activity_deck_bypass"))
             return {
                 "ok": True,
                 "layer": state["layer"],
-                "level_code": "🔍 MAGNIFY" if mag_deck_on else ("SMART 1/2" if (state["layer"] == SMART_APPS_LAYER and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"]),
+                "level_code": (
+                    "🔍 MAGNIFY"
+                    if mag_deck_on
+                    else (
+                        f"✦ {str(act_cur.get('verb_label') or act_cur.get('verb') or 'ACTIVITY').upper()} {int(act_cur.get('deck_index') or 0) + 1}/{max(1, int(act_cur.get('deck_count') or 3))}"
+                        if act_deck_on
+                        else ("SMART 1/2" if (state["layer"] == SMART_APPS_LAYER and state.get("adaptive_mode", True)) else LEVEL_META[state["layer"] - 1]["code"])
+                    )
+                ),
                 "magnify_deck_active": mag_deck_on,
+                "activity_deck_active": act_deck_on,
+                "activity_verb": str(act_cur.get("verb") or "") if act_deck_on else "",
                 "levels": NUM_LEVELS,
                 "selected": state["selected"] + 1,
                 "docked_count": len(state["docked"]),

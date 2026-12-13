@@ -36,6 +36,26 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+def _load_activity_rings_mod():
+    """Load sibling awnix_activity_rings.py even when loaded via SourceFileLoader."""
+    here = Path(__file__).resolve().parent
+    mod_path = here / "awnix_activity_rings.py"
+    if not mod_path.is_file():
+        mod_path = Path.home() / ".local/bin/awnix_activity_rings.py"
+    if not mod_path.is_file():
+        return None
+    if str(mod_path.parent) not in sys.path:
+        sys.path.insert(0, str(mod_path.parent))
+    try:
+        import awnix_activity_rings as _arm  # type: ignore
+        return _arm
+    except Exception:
+        return None
+
+
+_ACTIVITY_RING_KEYS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-")
+
+
 _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
 _PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
 
@@ -369,13 +389,13 @@ class TelemetryCache:
 
 
 def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
-    """Parse Unix socket command: 'toggle', 'show [tier]', 'hide', or 'ping'."""
+    """Parse Unix socket command: 'toggle', 'show [tier]', 'activity [verb]', 'hide', or 'ping'."""
     parts = raw.strip().split(None, 1)
     if not parts:
         return ("toggle", None)
     action = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-    if action not in ("toggle", "show", "hide", "ping"):
+    if action not in ("toggle", "show", "activity", "hide", "ping"):
         return ("toggle", None)
     return (action, arg)
 
@@ -611,7 +631,12 @@ def _resolve_tier_index(tier_name: Optional[str]) -> int:
     return -1
 
 
-def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int:
+def _run_radial(
+    initial_tier: Optional[str] = None,
+    daemon: bool = False,
+    initial_mode: str = "power",
+    initial_verb: Optional[str] = None,
+) -> int:
     _ensure_wayland_hypr_env()
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -654,23 +679,47 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
 
     cursor_origin = None if daemon else _read_cursor_local_pos()
     init_idx = _resolve_tier_index(initial_tier)
+    arm = _load_activity_rings_mod()
+    act_nav = arm.ActivityRingNavigator() if arm is not None else None
+    if act_nav is not None and initial_verb:
+        act_nav.focus_verb(initial_verb)
+    norm_mode = "activity" if (initial_mode == "activity" and act_nav is not None) else "power"
 
     state: Dict[str, Any] = {
         "t0": time.monotonic(),
+        "mode": norm_mode,  # "power" (6 wedges + 8 fairies) | "activity" (11-verb telescoping N-ring)
         "active_tier": init_idx,  # -1 = none expanded, 0..5 = bloomed Tier-2
         "hover_tier": -1,
         "hover_child": -1,
         "hover_fairy": -1,
         "hover_center": False,
-        "bloom": 1.0 if init_idx >= 0 else 0.0,
+        "bloom": 1.0 if (init_idx >= 0 or norm_mode == "activity") else 0.0,
         "open_anim": 1.0,
         "mx": -1.0,
         "my": -1.0,
         "cursor_origin": cursor_origin,
         "fairy_pos": [],  # list of (idx, x, y, r)
         "child_arcs": [],  # list of (child_idx, a0, a1, r_in, r_out, cmd, label, hint)
+        "act_nav": act_nav,
+        "act_r1_arcs": [],  # list of (idx, a0, a1, r_in, r_out, node)
+        "act_r2_arcs": [],  # list of (idx, a0, a1, r_in, r_out, node)
+        "act_hover_r1": -1,
+        "act_hover_r2": -1,
         "tick_id": 0,
     }
+
+    def _sync_activity_hotbar(active: bool) -> None:
+        if arm is None or state["act_nav"] is None:
+            return
+        try:
+            payload = state["act_nav"].export_state(active=active)
+            arm.write_activity_state(payload)
+            arm.notify_hotbar_activity(payload)
+        except Exception:
+            pass
+
+    if norm_mode == "activity":
+        _sync_activity_hotbar(True)
 
     # Radii for our multi-ring constellation
     R_CENTER = 62.0
@@ -788,6 +837,209 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
             cr.set_source(aura)
             cr.arc(cx, cy, R_T2_OUT + 45.0, 0, math.tau)
             cr.fill()
+
+            # ── ACTIVITY MODE (3rd UI: Telescoping N-Ring Human Activity Wheel) ──
+            if state["mode"] == "activity" and state["act_nav"] is not None:
+                nav = state["act_nav"]
+                r1_nodes = nav.ring1_nodes()
+                r2_nodes = nav.ring2_nodes()
+                verb = nav.active_verb() or {}
+                v_col = tuple(verb.get("color") or (0.0, 0.90, 1.0))
+
+                # Hairline Obsidian orbital guides
+                for rr, alpha in ((R_CENTER + 14.0, 0.22), (R_T1_IN - 8.0, 0.14), (R_T1_OUT + 6.0, 0.12)):
+                    cr.arc(cx, cy, rr, 0, math.tau)
+                    cr.set_source_rgba(v_col[0], v_col[1], v_col[2], alpha * oa)
+                    cr.set_line_width(1.0)
+                    cr.stroke()
+
+                # Ring 1: Current telescoped ring (11 verbs at root, or children of focused branch)
+                state["act_r1_arcs"] = []
+                n_r1 = max(1, len(r1_nodes))
+                step1 = math.tau / n_r1
+                gap1 = 0.028 if n_r1 > 8 else 0.045
+                act_r1_in = 92.0
+                act_r1_out = 186.0
+
+                for idx, node in enumerate(r1_nodes):
+                    mid = -math.pi / 2.0 + idx * step1
+                    a0 = mid - step1 / 2.0 + gap1 / 2.0
+                    a1 = mid + step1 / 2.0 - gap1 / 2.0
+                    ncol = tuple(node.get("color") or v_col)
+                    is_foc = nav.focused_index == idx
+                    is_hov = state["act_hover_r1"] == idx
+                    r_out_eff = act_r1_out + (8.0 if (is_foc or is_hov) else 0.0)
+
+                    _arc_wedge_path(cr, cx, cy, act_r1_in, r_out_eff, a0, a1)
+                    if is_foc or is_hov:
+                        grad = cairo.RadialGradient(cx, cy, act_r1_in, cx, cy, r_out_eff)
+                        grad.add_color_stop_rgba(0.0, ncol[0] * 0.28 + 0.06, ncol[1] * 0.28 + 0.07, ncol[2] * 0.28 + 0.10, 0.96)
+                        grad.add_color_stop_rgba(1.0, ncol[0] * 0.14 + 0.05, ncol[1] * 0.14 + 0.06, ncol[2] * 0.14 + 0.09, 0.93)
+                        cr.set_source(grad)
+                    else:
+                        cr.set_source_rgba(0.047, 0.055, 0.078, 0.90)
+                    cr.fill_preserve()
+
+                    cr.set_source_rgba(ncol[0], ncol[1], ncol[2], 0.94 if (is_foc or is_hov) else 0.24)
+                    cr.set_line_width(2.0 if (is_foc or is_hov) else 1.0)
+                    cr.stroke()
+
+                    # Outer accent rim
+                    cr.new_sub_path()
+                    cr.arc(cx, cy, r_out_eff - 2.0, a0 + 0.025, a1 - 0.025)
+                    cr.set_source_rgba(ncol[0], ncol[1], ncol[2], 0.95 if (is_foc or is_hov) else 0.42)
+                    cr.set_line_width(2.4)
+                    cr.stroke()
+
+                    rm = (act_r1_in + r_out_eff) / 2.0
+                    lx = cx + rm * math.cos(mid)
+                    ly = cy + rm * math.sin(mid)
+                    key_lbl = _ACTIVITY_RING_KEYS[idx] if idx < len(_ACTIVITY_RING_KEYS) else ""
+                    suffix = " ›" if node.get("children") else (" ↗" if node.get("kind") == "app" else "")
+                    _draw_text_centered(
+                        cr,
+                        str(node.get("icon") or "✦"),
+                        lx,
+                        ly - 13.0,
+                        "Symbols Nerd Font Mono, Sans 11",
+                        (ncol[0], ncol[1], ncol[2], 1.0) if (is_foc or is_hov) else (0.86, 0.92, 0.98, 0.90),
+                    )
+                    _draw_text_centered(
+                        cr,
+                        f"{node.get('label', '')}{suffix}",
+                        lx,
+                        ly + 4.0,
+                        "Inter, Sans Bold 8.5" if n_r1 <= 8 else "Inter, Sans Bold 7.5",
+                        (0.95, 0.97, 1.0, 1.0),
+                        max_w=86 if n_r1 > 8 else 108,
+                    )
+                    if key_lbl:
+                        _draw_text_centered(
+                            cr,
+                            f"{key_lbl} · {str(node.get('sub') or node.get('hint') or '')[:14]}",
+                            lx,
+                            ly + 16.0,
+                            "JetBrains Mono, Monospace 6.5",
+                            (0.58, 0.65, 0.78, 0.88),
+                            max_w=84,
+                        )
+                    state["act_r1_arcs"].append((idx, a0, a1, act_r1_in, r_out_eff, node))
+
+                # Ring 2: Outer bloom cloud around focused Ring-1 node
+                state["act_r2_arcs"] = []
+                if r2_nodes and state["bloom"] > 0.02:
+                    nc2 = len(r2_nodes)
+                    t_mid = -math.pi / 2.0 + nav.focused_index * step1
+                    span2 = min(math.radians(210.0), max(math.radians(120.0), nc2 * math.radians(28.0)))
+                    c_step2 = span2 / max(1, nc2)
+                    c_gap2 = 0.024
+                    b = state["bloom"]
+                    r2_in = 198.0
+                    r2_out = r2_in + (288.0 - r2_in) * b
+
+                    for ci, ch in enumerate(r2_nodes):
+                        cmid = t_mid - span2 / 2.0 + (ci + 0.5) * c_step2
+                        ca0 = cmid - c_step2 / 2.0 + c_gap2 / 2.0
+                        ca1 = cmid + c_step2 / 2.0 - c_gap2 / 2.0
+                        ccol = tuple(ch.get("color") or v_col)
+                        ch_hov = state["act_hover_r2"] == ci
+                        is_branch = bool(ch.get("children"))
+                        is_app = ch.get("kind") == "app"
+                        r2_eff = r2_out + (6.0 if ch_hov else 0.0)
+
+                        _arc_wedge_path(cr, cx, cy, r2_in, r2_eff, ca0, ca1)
+                        if ch_hov:
+                            cr.set_source_rgba(ccol[0] * 0.30 + 0.07, ccol[1] * 0.30 + 0.08, ccol[2] * 0.30 + 0.12, 0.96 * b)
+                        else:
+                            cr.set_source_rgba(0.055, 0.065, 0.095, 0.93 * b)
+                        cr.fill_preserve()
+
+                        border_col = (0.98, 0.80, 0.25) if is_app else ccol
+                        cr.set_source_rgba(border_col[0], border_col[1], border_col[2], (0.98 if ch_hov else 0.56) * b)
+                        cr.set_line_width(1.8 if ch_hov else 1.0)
+                        cr.stroke()
+
+                        if b > 0.25:
+                            rm2 = (r2_in + r2_eff) / 2.0
+                            tx = cx + rm2 * math.cos(cmid)
+                            ty = cy + rm2 * math.sin(cmid)
+                            badge = " ›" if is_branch else (" ↗" if is_app else "")
+                            _draw_text_centered(
+                                cr,
+                                str(ch.get("icon") or "✦"),
+                                tx,
+                                ty - 12.0,
+                                "Symbols Nerd Font Mono, Sans 10",
+                                (border_col[0], border_col[1], border_col[2], b),
+                            )
+                            _draw_text_centered(
+                                cr,
+                                f"{ch.get('label', '')}{badge}",
+                                tx,
+                                ty + 3.0,
+                                "Inter, Sans Bold 7.8",
+                                (0.95, 0.97, 1.0, b),
+                                max_w=92,
+                            )
+                            _draw_text_centered(
+                                cr,
+                                f"F{ci + 1} · {str(ch.get('hint') or '')[:14]}",
+                                tx,
+                                ty + 15.0,
+                                "JetBrains Mono, Monospace 6.2",
+                                (0.58, 0.66, 0.78, 0.88 * b),
+                                max_w=90,
+                            )
+                        state["act_r2_arcs"].append((ci, ca0, ca1, r2_in, r2_eff, ch))
+
+                # Center Telescoped Activity Orb
+                pulse = 0.5 + 0.5 * math.sin(now * 2.8)
+                r_orb = 74.0
+                cg = cairo.RadialGradient(cx, cy, 4.0, cx, cy, r_orb + 14.0)
+                cg.add_color_stop_rgba(0.0, v_col[0] * 0.20 + 0.05, v_col[1] * 0.20 + 0.06, v_col[2] * 0.20 + 0.10, 0.98)
+                cg.add_color_stop_rgba(0.74, 0.035, 0.045, 0.075, 0.97)
+                cg.add_color_stop_rgba(1.0, v_col[0], v_col[1], v_col[2], (0.24 + 0.16 * pulse) if state["hover_center"] else 0.10)
+                cr.set_source(cg)
+                cr.arc(cx, cy, r_orb + (4.0 if state["hover_center"] else 0.0), 0, math.tau)
+                cr.fill()
+
+                cr.arc(cx, cy, r_orb, 0, math.tau)
+                cr.set_source_rgba(v_col[0], v_col[1], v_col[2], 0.92 if state["hover_center"] else (0.55 + 0.22 * pulse))
+                cr.set_line_width(2.2 if state["hover_center"] else 1.5)
+                cr.stroke()
+
+                foc_node = nav.focused_node() or {}
+                c_title = nav.breadcrumb_text()
+                c_sub = str(foc_node.get("label") or "Pick Ring")
+                c_sub2 = f"RING {nav.depth() + 1} · {nav.deck_mode().upper()} · V Voice"
+                if state["act_hover_r2"] >= 0 and state["act_hover_r2"] < len(r2_nodes):
+                    h2 = r2_nodes[state["act_hover_r2"]]
+                    c_title = str(h2.get("label") or c_title)
+                    c_sub = str(h2.get("hint") or "")
+                    c_sub2 = "Click to dive ›" if h2.get("children") else ("Open real app ↗" if h2.get("kind") == "app" else "Click to run")
+                elif state["hover_center"]:
+                    c_title = "↩ Back Ring" if nav.depth() > 0 else "◉ Speak to Aither"
+                    c_sub = "Pop up one level" if nav.depth() > 0 else f"Verb: {verb.get('label', 'Activity')}"
+                    c_sub2 = "Backspace / Click" if nav.depth() > 0 else "V Voice · M Power"
+
+                _draw_text_centered(cr, c_title, cx, cy - 17.0, "Inter, Sans Bold 9.5", (v_col[0], v_col[1], v_col[2], 1.0), max_w=132)
+                _draw_text_centered(cr, c_sub, cx, cy + 3.0, "Inter, Sans 8", (0.92, 0.96, 1.0, 0.95), max_w=130)
+                _draw_text_centered(cr, c_sub2, cx, cy + 19.0, "JetBrains Mono, Monospace 6.5", (0.60, 0.68, 0.80, 0.92), max_w=132)
+
+                hint_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), R_T2_OUT)
+                if hint_layout is not None:
+                    hint_x, hint_y, hint_max_w = hint_layout
+                    _draw_text_centered(
+                        cr,
+                        "1–0/- Select  ·  ←→ Rotate  ·  Enter Dive/Run  ·  ⌫ Back Ring  ·  F1–F10 Deck  ·  PgUp/Dn Flip  ·  V Voice  ·  M Power  ·  Esc Close",
+                        hint_x,
+                        hint_y,
+                        "JetBrains Mono, Monospace 8",
+                        (0.68, 0.75, 0.86, 0.88 * oa),
+                        max_w=hint_max_w,
+                    )
+                cr.restore()
+                return
 
             # Hairline orbital guide rings
             for rr, alpha in ((R_FAIRY_ORBIT, 0.18), (R_T1_IN - 4, 0.14), (R_T1_OUT + 4, 0.12)):
@@ -1075,12 +1327,36 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
             dist = math.hypot(dx, dy)
             ang = math.atan2(dy, dx)
 
-            state["hover_center"] = dist <= R_CENTER
+            state["hover_center"] = dist <= (74.0 if state["mode"] == "activity" else R_CENTER)
             state["hover_fairy"] = -1
             state["hover_tier"] = -1
             state["hover_child"] = -1
+            state["act_hover_r1"] = -1
+            state["act_hover_r2"] = -1
 
             if state["hover_center"]:
+                return
+
+            if state["mode"] == "activity" and state["act_nav"] is not None:
+                nav = state["act_nav"]
+                for idx, a0, a1, r_in, r_out, _node in state["act_r1_arcs"]:
+                    if r_in <= dist <= r_out + 8.0:
+                        mid = (a0 + a1) / 2.0
+                        half = (a1 - a0) / 2.0
+                        if abs(_angle_diff(ang, mid)) <= half:
+                            state["act_hover_r1"] = idx
+                            if nav.focused_index != idx:
+                                nav.select_index(idx)
+                                state["bloom"] = 0.52
+                                _sync_activity_hotbar(True)
+                            return
+                for ci, a0, a1, r_in, r_out, _node in state["act_r2_arcs"]:
+                    if r_in <= dist <= r_out + 10.0:
+                        mid = (a0 + a1) / 2.0
+                        half = (a1 - a0) / 2.0
+                        if abs(_angle_diff(ang, mid)) <= half:
+                            state["act_hover_r2"] = ci
+                            return
                 return
 
             # Check fairies first (within orbital band)
@@ -1132,6 +1408,12 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
 
         def _on_scroll(_ctrl: Gtk.EventControllerScroll, _dx: float, dy: float) -> bool:
+            if state["mode"] == "activity" and state["act_nav"] is not None:
+                state["act_nav"].rotate(1 if dy > 0 else -1)
+                state["bloom"] = 0.52
+                _sync_activity_hotbar(True)
+                area.queue_draw()
+                return True
             n = len(RADIAL_TIERS)
             cur = state["active_tier"] if state["active_tier"] >= 0 else 0
             state["active_tier"] = (cur + (1 if dy > 0 else -1)) % n
@@ -1158,7 +1440,9 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
                 return False
             if state["open_anim"] < 1.0:
                 state["open_anim"] = min(1.0, state["open_anim"] + 0.28)
-            if state["active_tier"] >= 0 and state["bloom"] < 1.0:
+            if state["mode"] == "activity" and state["bloom"] < 1.0:
+                state["bloom"] = min(1.0, state["bloom"] + 0.28)
+            elif state["active_tier"] >= 0 and state["bloom"] < 1.0:
                 state["bloom"] = min(1.0, state["bloom"] + 0.28)
             elif state["active_tier"] < 0 and state["bloom"] > 0.0:
                 state["bloom"] = max(0.0, state["bloom"] - 0.24)
@@ -1175,16 +1459,26 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             win.set_visible(False)
 
-        def _show_window(tier_arg: Optional[str] = None) -> None:
+        def _show_window(tier_arg: Optional[str] = None, mode_override: Optional[str] = None) -> None:
             state["cursor_origin"] = _read_cursor_local_pos()
-            idx = _resolve_tier_index(tier_arg)
+            if mode_override == "activity" and arm is not None:
+                state["mode"] = "activity"
+                state["act_nav"] = arm.ActivityRingNavigator()
+                if tier_arg:
+                    state["act_nav"].focus_verb(tier_arg)
+                state["act_hover_r1"] = -1
+                state["act_hover_r2"] = -1
+                _sync_activity_hotbar(True)
+            elif mode_override == "power":
+                state["mode"] = "power"
+            idx = _resolve_tier_index(tier_arg) if state["mode"] == "power" else -1
             state["t0"] = time.monotonic()
             state["active_tier"] = idx
             state["hover_tier"] = -1
             state["hover_child"] = -1
             state["hover_fairy"] = -1
             state["hover_center"] = False
-            state["bloom"] = 1.0 if idx >= 0 else 0.0
+            state["bloom"] = 1.0 if (idx >= 0 or state["mode"] == "activity") else 0.0
             state["open_anim"] = 1.0
             if layer_shell is not None and layer_shell.is_supported():
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
@@ -1204,8 +1498,68 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
         click = Gtk.GestureClick.new()
         click.set_button(0)
 
+        def _execute_activity_node(node: Dict[str, Any]) -> None:
+            if arm is None or state["act_nav"] is None:
+                return
+            nav = state["act_nav"]
+            verb = nav.active_verb() or {}
+            verb_id = str(verb.get("id") or "aither")
+            cmd = arm.resolve_node_command(node, verb_id)
+            arm.record_activity_use(str(node.get("id") or ""), str(node.get("label") or ""), verb_id)
+            _record_radial_habit(str(node.get("id") or ""), str(node.get("label") or ""))
+            _sync_activity_hotbar(True)
+            _launch(cmd)
+            _dismiss()
+
         def _on_press(_gest: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
             btn = _gest.get_current_button()
+            if state["mode"] == "activity" and state["act_nav"] is not None:
+                nav = state["act_nav"]
+                if btn == 3:
+                    if nav.pop():
+                        state["bloom"] = 0.52
+                        _sync_activity_hotbar(True)
+                        area.queue_draw()
+                    else:
+                        _dismiss()
+                    return
+                if btn != 1:
+                    return
+                _hit_test(x, y)
+                if state["hover_center"]:
+                    if nav.pop():
+                        state["bloom"] = 0.52
+                        _sync_activity_hotbar(True)
+                        area.queue_draw()
+                    else:
+                        _launch("~/.local/bin/awnix-dictate toggle")
+                        _dismiss()
+                    return
+                if state["act_hover_r2"] >= 0:
+                    r2 = nav.ring2_nodes()
+                    if state["act_hover_r2"] < len(r2):
+                        target = r2[state["act_hover_r2"]]
+                        outcome, node = nav.dive(str(target.get("id") or ""))
+                        if outcome == "dived":
+                            state["bloom"] = 0.45
+                            _sync_activity_hotbar(True)
+                            area.queue_draw()
+                        elif outcome == "execute" and node is not None:
+                            _execute_activity_node(node)
+                    return
+                if state["act_hover_r1"] >= 0:
+                    nav.select_index(state["act_hover_r1"])
+                    outcome, node = nav.dive()
+                    if outcome == "dived":
+                        state["bloom"] = 0.45
+                        _sync_activity_hotbar(True)
+                        area.queue_draw()
+                    elif outcome == "execute" and node is not None:
+                        _execute_activity_node(node)
+                    return
+                _dismiss()
+                return
+
             if btn == 3:
                 # Right-click collapses Tier-2 or closes
                 if state["active_tier"] >= 0:
@@ -1252,6 +1606,116 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
             if keyval == Gdk.KEY_Escape:
                 _dismiss()
                 return True
+
+            # M toggles seamlessly between Power Radial (6-wedge) and Activity Radial (11-verb telescoping)
+            if keyval in (Gdk.KEY_m, Gdk.KEY_M) and arm is not None:
+                if state["mode"] == "activity":
+                    state["mode"] = "power"
+                    _sync_activity_hotbar(False)
+                else:
+                    state["mode"] = "activity"
+                    if state["act_nav"] is None:
+                        state["act_nav"] = arm.ActivityRingNavigator()
+                    state["bloom"] = 0.55
+                    _sync_activity_hotbar(True)
+                area.queue_draw()
+                return True
+
+            if state["mode"] == "activity" and state["act_nav"] is not None:
+                nav = state["act_nav"]
+                if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
+                    nav.rotate(1)
+                    state["bloom"] = 0.52
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Left):
+                    nav.rotate(-1)
+                    state["bloom"] = 0.52
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_BackSpace, Gdk.KEY_Up):
+                    if nav.pop():
+                        state["bloom"] = 0.52
+                        _sync_activity_hotbar(True)
+                        area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_Down, Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                    outcome, node = nav.dive()
+                    if outcome == "dived":
+                        state["bloom"] = 0.45
+                        _sync_activity_hotbar(True)
+                        area.queue_draw()
+                    elif outcome == "execute" and node is not None:
+                        _execute_activity_node(node)
+                    return True
+                if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+                    nav.flip_deck(1 if keyval == Gdk.KEY_Page_Down else -1)
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                    _launch("~/.local/bin/awnix-dictate toggle")
+                    _dismiss()
+                    return True
+                # Direct 1–9, 0, - selection on current Activity Ring 1
+                if Gdk.KEY_1 <= keyval <= Gdk.KEY_9:
+                    nav.select_index(keyval - Gdk.KEY_1)
+                    state["bloom"] = 0.52
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                if keyval == Gdk.KEY_0:
+                    nav.select_index(9)
+                    state["bloom"] = 0.52
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                if keyval == Gdk.KEY_minus:
+                    nav.select_index(10)
+                    state["bloom"] = 0.52
+                    _sync_activity_hotbar(True)
+                    area.queue_draw()
+                    return True
+                # F1–F10 activates current Activity deck slot directly
+                if Gdk.KEY_F1 <= keyval <= Gdk.KEY_F10:
+                    s_idx = keyval - Gdk.KEY_F1
+                    slots = nav.build_deck_slots()
+                    if s_idx < len(slots):
+                        sl = slots[s_idx]
+                        act = sl.get("action")
+                        if act == "dive":
+                            outcome, node = nav.dive(str(sl.get("node_id") or ""))
+                            if outcome == "dived":
+                                state["bloom"] = 0.45
+                                _sync_activity_hotbar(True)
+                                area.queue_draw()
+                            elif outcome == "execute" and node is not None:
+                                _execute_activity_node(node)
+                        elif act == "pop":
+                            if nav.pop():
+                                state["bloom"] = 0.52
+                                _sync_activity_hotbar(True)
+                                area.queue_draw()
+                        elif act == "flip_deck":
+                            nav.flip_deck(1)
+                            _sync_activity_hotbar(True)
+                            area.queue_draw()
+                        elif sl.get("cmd"):
+                            _launch(str(sl["cmd"]))
+                            _dismiss()
+                    return True
+                # Printable letter opens Aither palette search cleanly
+                uni = Gdk.keyval_to_unicode(keyval)
+                if uni and 33 <= uni <= 126:
+                    ch = chr(uni)
+                    if ch.isalpha() or ch in (">", "?", "@"):
+                        _launch("awnix-palette")
+                        _dismiss()
+                        return True
+                return False
+
             if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
                 n = len(RADIAL_TIERS)
                 cur = state["active_tier"] if state["active_tier"] >= 0 else -1
@@ -1304,13 +1768,15 @@ def _run_radial(initial_tier: Optional[str] = None, daemon: bool = False) -> int
                 def _apply() -> bool:
                     if action == "hide":
                         _hide_window()
+                    elif action == "activity":
+                        _show_window(arg, mode_override="activity")
                     elif action == "show":
-                        _show_window(arg)
+                        _show_window(arg, mode_override="power")
                     else:  # toggle
                         if win.get_visible():
                             _hide_window()
                         else:
-                            _show_window(arg)
+                            _show_window(arg, mode_override="power")
                     return False
 
                 GLib.idle_add(_apply)
@@ -1374,8 +1840,17 @@ def _self_test() -> int:
     cr.arc(320, 320, 62, 0, math.tau)
     cr.fill()
     assert Gtk4LayerShell is not None
+    arm = _load_activity_rings_mod()
+    if arm is not None:
+        nav = arm.ActivityRingNavigator()
+        assert len(nav.ring1_nodes()) == 11, f"expected 11 activity verbs, got {len(nav.ring1_nodes())}"
+        assert nav.focus_verb("watch") is True
+        outcome, _ = nav.dive()
+        assert outcome == "dived" and nav.depth() == 1
+        assert len(nav.build_deck_slots()) == 10
+        assert nav.pop() is True and nav.depth() == 0
     total_sub = sum(len(t["children"]) for t in RADIAL_TIERS)
-    print(f"awnix-radial --self-test: PASS (6 cursor-centered wedges: {', '.join(actual_labels)}; 8 fairies; {total_sub} sub-petals; Gtk4LayerShell + Cairo verified)")
+    print(f"awnix-radial --self-test: PASS (6 cursor-centered wedges: {', '.join(actual_labels)}; 8 fairies; {total_sub} sub-petals; 11-verb telescoping Activity mode; Gtk4LayerShell + Cairo verified)")
     return 0
 
 
@@ -1384,15 +1859,27 @@ def main(argv: List[str]) -> int:
         return _self_test()
     daemon = "--daemon" in argv
     tier = None
+    mode = "power"
+    verb = None
     for i, a in enumerate(argv[1:], start=1):
         if a == "--tier" and i + 1 < len(argv):
             tier = argv[i + 1]
+        elif a == "--mode" and i + 1 < len(argv):
+            mode = argv[i + 1].strip().lower()
+        elif a == "--verb" and i + 1 < len(argv):
+            verb = argv[i + 1].strip().lower()
+        elif a == "--activity":
+            mode = "activity"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                verb = argv[i + 1].strip().lower()
     if daemon:
-        return _run_radial(initial_tier=tier, daemon=True)
+        return _run_radial(initial_tier=tier, daemon=True, initial_mode=mode, initial_verb=verb)
 
     # Fast <2ms client path when pre-warmed daemon is listening on Unix socket
     if "--hide" in argv:
         cmd = "hide"
+    elif mode == "activity":
+        cmd = f"activity {verb}" if verb else "activity"
     elif "--show" in argv:
         cmd = f"show {tier}" if tier else "show"
     elif tier:
@@ -1404,7 +1891,7 @@ def main(argv: List[str]) -> int:
         return 0
     if "--hide" in argv:
         return 0
-    return _run_radial(initial_tier=tier, daemon=False)
+    return _run_radial(initial_tier=tier, daemon=False, initial_mode=mode, initial_verb=verb)
 
 
 if __name__ == "__main__":
