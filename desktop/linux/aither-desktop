@@ -2492,6 +2492,9 @@ def apply_ui_shell(
         save_config(cfg, cfg_path)
 
     if live:
+        _api("POST", "/config", {"ui_shell": target, "ui_mode": ui_mode, "layout_mode": layout})
+        if preset in PRESETS:
+            _api("POST", "/theme", {"preset": preset, **copy.deepcopy(PRESETS[preset])})
         apply_theme(resolve_theme_dict(cfg), sync_live_file=True, brand_info=resolve_brand_info(cfg))
         apply_layout_command(
             layout,
@@ -2507,7 +2510,14 @@ def apply_ui_shell(
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
         lbin = HOME / ".local" / "bin"
-        if open_surface and target == "uprizeos" and (lbin / "awnix-open-app").exists():
+        if target == "aitheros" and shutil.which("hyprctl"):
+            # Close the standalone UprizeOS app window when returning to Classic AitherOS
+            for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
+                subprocess.run(
+                    ["hyprctl", "dispatch", "closewindow", cls_re],
+                    env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+        elif open_surface and target == "uprizeos" and (lbin / "awnix-open-app").exists():
             subprocess.Popen(
                 [str(lbin / "awnix-open-app"), "https://uprize.aitherium.com/", "uprizeos"],
                 env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
