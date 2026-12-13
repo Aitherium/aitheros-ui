@@ -1546,6 +1546,18 @@ def apply_theme(
         _atomic_write(tdir / "current", f"{preset}\n")
         _atomic_write(tdir / "hyprland.conf", render_hyprland_conf(theme))
         _atomic_write(tdir / "foot.ini", render_foot_ini(theme))
+        # Ensure GNU Readline (bash) handles bracketed paste (\e[200~..\e[201~) natively so foot pastes never leak ^[[200~
+        try:
+            inputrc = HOME / ".inputrc"
+            cur_rc = inputrc.read_text(encoding="utf-8", errors="replace") if inputrc.is_file() else ""
+            if "enable-bracketed-paste" not in cur_rc:
+                if not cur_rc.strip():
+                    new_rc = "$include /etc/inputrc\nset enable-bracketed-paste on\n"
+                else:
+                    new_rc = cur_rc.rstrip("\n") + "\nset enable-bracketed-paste on\n"
+                _atomic_write(inputrc, new_rc)
+        except Exception:
+            pass
         _atomic_write(tdir / "mako.conf", render_mako_conf(theme))
         _atomic_write(tdir / "gtk.css", render_gtk_css(theme))
         _atomic_write(
