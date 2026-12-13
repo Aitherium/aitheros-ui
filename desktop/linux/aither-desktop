@@ -2459,6 +2459,69 @@ def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path]
     return result
 
 
+def apply_ui_shell(
+    shell: str,
+    *,
+    open_surface: bool = False,
+    cfg_path: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Switch desktop UI shell between Classic AitherOS ('aitheros') and the new UprizeOS ('uprizeos')."""
+    norm = (shell or "").strip().lower()
+    if norm in ("uprize", "uprizeos", "new", "activity"):
+        target = "uprizeos"
+        ui_mode = "activity"
+        preset = "uprizeos"
+        layout = "command"
+    else:
+        target = "aitheros"
+        ui_mode = "power"
+        preset = "aitherium-obsidian"
+        layout = "command"
+
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["ui_shell"] = target
+        cfg["ui_mode"] = ui_mode
+        cfg["layout_mode"] = layout
+        if preset in PRESETS:
+            cfg["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
+        save_config(cfg, cfg_path)
+
+    if live:
+        apply_theme(resolve_theme_dict(cfg), sync_live_file=True, brand_info=resolve_brand_info(cfg))
+        apply_layout_command(
+            layout,
+            cfg_path=cfg_path,
+            waybar_dir=waybar_dir,
+            theme_dir=theme_dir,
+            src_dir=src_dir,
+            live=True,
+        )
+        if shutil.which("systemctl"):
+            subprocess.run(
+                ["systemctl", "--user", "restart", "awnix-radial.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        lbin = HOME / ".local" / "bin"
+        if open_surface and target == "uprizeos" and (lbin / "awnix-open-app").exists():
+            subprocess.Popen(
+                [str(lbin / "awnix-open-app"), "https://uprize.aitherium.com/", "uprizeos"],
+                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        if shutil.which("notify-send"):
+            title = "✦ UprizeOS (New UI)" if target == "uprizeos" else "◈ AitherOS (Classic)"
+            body = "Activity radial + emerald Obsidian theme active" if target == "uprizeos" else "Classic AitherOS Command Cockpit restored"
+            subprocess.Popen(
+                ["notify-send", "-a", "AitherLayout", "-t", "2200", "-h", "string:x-canonical-private-synchronous:layout-theme", title, body],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    return {"ok": True, "ui_shell": target, "ui_mode": ui_mode, "theme_preset": preset, "layout_mode": layout}
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="aither-desktop", description="Consolidated AitherDesktop Supervisor & DarkGlass Theme Sync")
     sub = ap.add_subparsers(dest="cmd")
@@ -2469,6 +2532,10 @@ def main(argv: List[str]) -> int:
     p_lo = sub.add_parser("set-layout")
     p_lo.add_argument("layout", choices=["command", "desktop", "zen", "minimal"])
     sub.add_parser("toggle-layout")
+    p_ui = sub.add_parser("set-ui")
+    p_ui.add_argument("shell", choices=["aitheros", "uprizeos", "uprize", "classic", "new", "activity"])
+    p_ui.add_argument("--open", action="store_true", help="Also open the UprizeOS Living Desktop window")
+    sub.add_parser("toggle-ui")
     p_tb = sub.add_parser("set-topbar")
     p_tb.add_argument("mode", choices=["single", "dual"])
     sub.add_parser("toggle-topbar")
@@ -2504,6 +2571,14 @@ def main(argv: List[str]) -> int:
         cfg = load_config()
         target = args.layout if args.cmd == "set-layout" else ("command" if is_zen_mode(cfg) else "zen")
         out = apply_layout_command(target, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd in ("set-ui", "toggle-ui"):
+        cfg = load_config()
+        cur_ui = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+        target_ui = args.shell if args.cmd == "set-ui" else ("aitheros" if cur_ui == "uprizeos" else "uprizeos")
+        open_surf = bool(getattr(args, "open", False))
+        out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
         print(json.dumps(out, indent=2))
         return 0
     if args.cmd in ("set-topbar", "toggle-topbar"):
