@@ -1139,6 +1139,40 @@ def run_checkin(
                 if rc_hy == 0:
                     reloaded_units.append("hyprctl-reload")
 
+        # Restart detached long-running daemons (spawned via start_new_session or Hyprland exec-once)
+        # so updated code on disk actually replaces old processes in RAM.
+        detached_restarts = (
+            ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
+            ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
+            ("awnix-layout-mode", r"awnix-layout-mode watch"),
+            ("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"),
+        )
+        killed_detached = False
+        for bin_name, pat in detached_restarts:
+            if bin_name in changed_names:
+                run_cmd(["pkill", "-TERM", "-f", pat], timeout=5, env=s_env)
+                reloaded_units.append(f"pkill:{bin_name}")
+                killed_detached = True
+        if killed_detached:
+            run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
+            if run_cmd is _default_run_cmd:
+                if "awnix-layout-mode" in changed_names and (h / ".local" / "bin" / "awnix-layout-mode").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-layout-mode"), "watch"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                if "awnix-desktop-scrubber" in changed_names and (h / ".local" / "bin" / "awnix-desktop-scrubber").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-desktop-scrubber"), "daemon"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+
     lora_sync = sync_awzeal_loras(h, dry_run=dry_run)
     for lname in lora_sync.get("synced") or []:
         changed_files.append(f"loras/{lname}")
