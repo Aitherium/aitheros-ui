@@ -321,3 +321,26 @@ test("main wires the toast action through answerDeckCard, the ONE answer path", 
   assert.match(body, /action === "open" && cardToast\.isCardId\(cardId\)[\s\S]*?openInbox\(cardId\)/);
   assert.match(body, /reason: "unknown ticket"/, "an answer with no live ticket is still refused");
 });
+
+test("isCardToastDisabled & cardToastAllowed suppress duplicate toasts in headless bridge mode (awnix)", () => {
+  assert.equal(ct.isCardToastDisabled({}), false);
+  assert.equal(ct.isCardToastDisabled({ AWDESK_DISABLE_ORB: "0" }), false);
+  assert.equal(ct.isCardToastDisabled({ AWDESK_DISABLE_ORB: "1" }), true);
+  assert.equal(ct.isCardToastDisabled({ AWDESK_DISABLE_CARD_TOASTS: "1" }), true);
+  assert.equal(ct.isCardToastDisabled({ AWDESK_DISABLE_CARD_TOASTS: "true" }), true);
+  const held = ct.cardToastAllowed({ disabled: true });
+  assert.equal(held.allow, false);
+  assert.match(held.reason, /headless bridge/);
+
+  const src = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const showAt = src.indexOf("function showCardToast(");
+  assert.ok(showAt > 0);
+  assert.match(src.slice(showAt, showAt + 320), /cardToast\.isCardToastDisabled\(\)/);
+  const p0At = src.indexOf("function p0ToastAvailable(");
+  assert.ok(p0At > 0);
+  assert.match(src.slice(p0At, p0At + 240), /cardToast\.isCardToastDisabled\(\)/);
+  const inboxAt = src.indexOf("function openInbox(");
+  assert.ok(inboxAt > 0);
+  assert.match(src.slice(inboxAt, inboxAt + 260), /openAwnixNativeDecisions\(/);
+  assert.match(src, /http:\/\/127\.0\.0\.1:9446\/decisions/);
+});

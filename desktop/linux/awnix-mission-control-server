@@ -2446,9 +2446,14 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   .sess-empty { font-size:12px; color:var(--muted); opacity:.8; }
   .sess-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; padding:6px 9px; border-radius:8px; background:#0B0E17; border:1px solid var(--line); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
+  .card.focused { border-color:var(--cyan); box-shadow:0 0 0 1px rgba(0,229,255,.35), 0 8px 28px rgba(0,229,255,.08); }
   .card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
   .pill { padding:2px 7px; border-radius:6px; border:1px solid var(--line); background:#0B0E17; }
   .pill.high { border-color:rgba(248,113,113,.45); color:var(--red); }
+  .pill.focus { border-color:rgba(0,229,255,.55); color:var(--cyan); background:rgba(0,229,255,.10); }
+  .filter-row { display:flex; gap:8px; align-items:center; }
+  .filter-in { flex:1; background:#0A0D14; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:7px 11px; font-size:12.5px; outline:none; }
+  .filter-in:focus { border-color:var(--cyan); }
   .human { font-size:15px; line-height:1.45; font-weight:600; color:#F8FAFC; }
   .opts { display:flex; flex-wrap:wrap; gap:8px; }
   .opt { padding:8px 13px; border-radius:9px; border:1px solid #2A3348; background:#0B0F19; color:var(--ink); font-size:12.5px; font-weight:600; cursor:pointer; }
@@ -2474,6 +2479,10 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   <div class="wrap">
     <section id="pending-decisions-section" class="sec-stack" aria-label="Pending Decision Cards">
       <div class="sec-bar mono"><span>Pending Decision Cards</span><span id="pending-sub">prioritized above running sessions</span></div>
+      <div class="filter-row">
+        <input id="filterInput" class="filter-in" type="search" placeholder="Filter decisions by title, agent, or ID…" oninput="render()" />
+        <button id="showAllBtn" class="btn" style="display:none" onclick="clearFocus()">Show All</button>
+      </div>
       <div id="list" class="sec-stack"><div class="empty">Loading open decisions from local + cloud…</div></div>
     </section>
     <section id="running-sessions-section" class="sess-box" aria-label="Running Sessions">
@@ -2484,6 +2493,18 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   <div id="toast" class="toast"></div>
 <script>
 let cards = [];
+const _qs = new URLSearchParams(location.search || "");
+let focusCardId = (_qs.get("card") || "").trim();
+let nowOnlyMode = (_qs.get("mode") || "").trim().toLowerCase() === "now";
+let scrolledFocus = false;
+function clearFocus() {
+  focusCardId = "";
+  nowOnlyMode = false;
+  const f = document.getElementById("filterInput");
+  if (f) f.value = "";
+  try { history.replaceState(null, "", "/decisions"); } catch (_) {}
+  render();
+}
 function toast(m) {
   const t = document.getElementById("toast");
   t.textContent = m; t.style.display = "block";
@@ -2535,25 +2556,49 @@ async function parkStale() {
 function render() {
   const el = document.getElementById("list");
   document.getElementById("cnt").textContent = `${cards.length} open`;
+  const showAllBtn = document.getElementById("showAllBtn");
+  if (showAllBtn) showAllBtn.style.display = (focusCardId || nowOnlyMode) ? "inline-block" : "none";
   if (!cards.length) {
     el.innerHTML = `<div class="empty">✦ All clear — zero decisions waiting on you right now.</div>`;
     return;
   }
+  const q = ((document.getElementById("filterInput") || {}).value || "").trim().toLowerCase();
+  let list = cards.slice();
+  if (focusCardId) {
+    const idx = list.findIndex(c => String(c.id || "") === focusCardId);
+    if (idx > 0) {
+      const [hit] = list.splice(idx, 1);
+      list.unshift(hit);
+    }
+  }
+  if (q) {
+    list = list.filter(c => {
+      const hay = [c.id, c.title, c.summary, c.human_summary, (c.source && c.source.agent) || c.agent].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  if (nowOnlyMode && list.length > 1) list = [list[0]];
+  if (!list.length) {
+    el.innerHTML = `<div class="empty">No matching decision cards.</div>`;
+    return;
+  }
   el.innerHTML = "";
-  cards.forEach(c => {
+  list.forEach(c => {
+    const isFocused = Boolean(focusCardId && String(c.id || "") === focusCardId);
     const d = document.createElement("div");
-    d.className = "card";
+    d.className = "card" + (isFocused ? " focused" : "");
+    d.dataset.cardId = c.id || "";
     const ag = (c.source && c.source.agent) || c.agent || "agent";
     const urg = String(c.urgency || "normal").toLowerCase();
     const human = c.human_summary || c.title || c.summary || "Decision waiting";
     d.innerHTML = `
       <div class="card-top mono">
-        <div><span class="pill ${urg === 'high' ? 'high' : ''}">${urg.toUpperCase()}</span> <span class="pill">${ag}</span> <span style="opacity:.6">${c.id || ""}</span></div>
+        <div>${isFocused ? '<span class="pill focus">FOCUSED</span> ' : ''}<span class="pill ${urg === 'high' ? 'high' : ''}">${urg.toUpperCase()}</span> <span class="pill">${ag}</span> <span style="opacity:.6">${c.id || ""}</span></div>
         <button class="btn" style="padding:3px 9px;font-size:11px" data-read="${c.id}">🔊 Read</button>
       </div>
       <div class="human"></div>
       <div class="opts"></div>
-      <details><summary class="mono">Raw technical card details</summary><div class="raw mono"></div></details>
+      <details${isFocused ? " open" : ""}><summary class="mono">Raw technical card details</summary><div class="raw mono"></div></details>
     `;
     d.querySelector(".human").textContent = human;
     d.querySelector(".raw").textContent = [c.title, c.summary && c.summary !== c.title ? c.summary : "", ...(c.facts || [])].filter(Boolean).join("\n\n");
@@ -2571,6 +2616,10 @@ function render() {
       optsEl.appendChild(b);
     });
     el.appendChild(d);
+    if (isFocused && !scrolledFocus) {
+      scrolledFocus = true;
+      setTimeout(() => { try { d.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {} }, 50);
+    }
   });
 }
 async function loadCards() {

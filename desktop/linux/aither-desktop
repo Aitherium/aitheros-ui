@@ -1432,6 +1432,12 @@ border-color={theme["accent"]}
 border-size=1
 border-radius={int(theme.get("radius", 10))}
 default-timeout=5000
+on-button-left=invoke-default-action
+on-button-right=dismiss
+on-button-middle=dismiss-all
+
+[mode=fairy-active]
+invisible=1
 """
 
 
@@ -1868,9 +1874,144 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
         )
 
 
+_LAST_AWDESK_MIGRATED_PID: Optional[int] = None
+
+
+def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
+    """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
+
+    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows and
+    disables the redundant Electron Windows-style inner taskbar so awnix never gets
+    double-taskbar inception or stray Desk popups.
+    """
+    h = home or HOME
+    desk_dir = h / ".config" / "Desk"
+    changed = {"orb_json": False, "browser_layout_json": False}
+    if not desk_dir.is_dir():
+        return changed
+
+    orb_path = desk_dir / "orb.json"
+    if orb_path.is_file():
+        try:
+            raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                dirty = False
+                for k, v in (
+                    ("visible", False),
+                    ("swarm", False),
+                    ("cluster", False),
+                    ("desktopRing", False),
+                    ("autoSpeak", False),
+                    ("muteUntil", 4102444800000),
+                ):
+                    if raw.get(k) != v:
+                        raw[k] = v
+                        dirty = True
+                card = raw.get("card")
+                if not isinstance(card, dict):
+                    raw["card"] = {"mode": "off"}
+                    dirty = True
+                elif card.get("mode") != "off":
+                    card["mode"] = "off"
+                    dirty = True
+                if dirty:
+                    _atomic_write(orb_path, json.dumps(raw, separators=(",", ":")))
+                    changed["orb_json"] = True
+        except Exception:
+            pass
+
+    layout_path = desk_dir / "browser-layout.json"
+    if layout_path.is_file():
+        try:
+            raw = json.loads(layout_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict) and raw.get("taskbar") is not False:
+                raw["taskbar"] = False
+                _atomic_write(layout_path, json.dumps(raw, indent=2) + "\n")
+                changed["browser_layout_json"] = True
+        except Exception:
+            pass
+
+    return changed
+
+
+def _ensure_headless_awdesk_bridge() -> bool:
+    """Replace an ancient ostree /opt/awdesk/desk process (missing AWDESK_DISABLE_ORB)
+    with the updated local headless bridge runtime when installed."""
+    global _LAST_AWDESK_MIGRATED_PID
+    converge_desk_headless_config()
+    runtime_desk = HOME / ".local" / "share" / "awdesk" / "runtime" / "desk"
+    runtime_app = HOME / ".local" / "share" / "awdesk" / "runtime" / "resources" / "app"
+    if not (runtime_desk.is_file() and os.access(runtime_desk, os.X_OK) and runtime_app.is_dir()):
+        return False
+
+    # Locate the main awdesk Electron process (has --background or no --type= flag)
+    desk_pid: Optional[int] = None
+    desk_needs_migrate = False
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().split(b"\x00")
+            except OSError:
+                continue
+            if not cmd or not cmd[0]:
+                continue
+            exe = cmd[0].decode("utf-8", "ignore")
+            args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
+            if any(a.startswith("--type=") for a in args):
+                continue
+            if exe in ("/opt/awdesk/desk", str(runtime_desk)):
+                pid = int(entry.name)
+                desk_pid = pid
+                if exe == "/opt/awdesk/desk":
+                    desk_needs_migrate = True
+                else:
+                    try:
+                        env_raw = (entry / "environ").read_bytes().decode("utf-8", "ignore")
+                        env_lines = set(env_raw.split("\x00"))
+                        if "AWDESK_DISABLE_ORB=1" not in env_lines or "AWDESK_DISABLE_CARD_TOASTS=1" not in env_lines:
+                            desk_needs_migrate = True
+                    except OSError:
+                        pass
+                break
+    except Exception:
+        return False
+
+    if not desk_needs_migrate or desk_pid is None or desk_pid == _LAST_AWDESK_MIGRATED_PID:
+        return False
+
+    _LAST_AWDESK_MIGRATED_PID = desk_pid
+    try:
+        os.kill(desk_pid, signal.SIGTERM)
+    except OSError:
+        pass
+    time.sleep(0.8)
+    env = _hypr_env()
+    env["AWDESK_NO_UPDATE"] = "1"
+    env["AWDESK_DISABLE_ORB"] = "1"
+    env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
+    env["AWKIT_UNIFIED_SHELL"] = "0"
+    node_path = env.get("NODE_PATH") or ""
+    opt_mods = "/opt/awdesk/resources/app.asar/node_modules"
+    env["NODE_PATH"] = f"{opt_mods}:{node_path}" if node_path else opt_mods
+    try:
+        with open("/tmp/awdesk-headless.log", "ab") as lf:
+            subprocess.Popen(
+                [str(runtime_desk), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"],
+                env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
+            )
+        return True
+    except Exception:
+        return False
+
+
 def _enforce_fairy_pins() -> int:
     env = _hypr_env()
     pinned = 0
+    muted_titles = {"Aither swarm", "Aither nudge"}
+    if not is_unified_shell_enabled():
+        muted_titles.add("Aither spirit")
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):
@@ -1881,7 +2022,7 @@ def _enforce_fairy_pins() -> int:
                 subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 pinned += 1
-            elif cls == "desk" and title == "Aither swarm" and addr:
+            elif cls == "desk" and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 if ws_name != "special:desk-nudge-muted":
                     if c.get("pinned"):
@@ -2168,7 +2309,9 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                     pass
         st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
-    # 6. Keep Desk fairies pinned on top
+    # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge on native awnix
+    if not unified and cfg_dir is None:
+        _ensure_headless_awdesk_bridge()
     if mods.get("fairy_pin", True):
         _enforce_fairy_pins()
         st["fairy_pin"] = True

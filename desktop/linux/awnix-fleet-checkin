@@ -2138,10 +2138,11 @@ def run_checkin(
                 if line.startswith("CHROMIUM_USER_FLAGS="):
                     val = line.split("=", 1)[1].replace("$HOME", str(h))
                     run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
-                elif line.startswith("GDK_DISABLE="):
-                    val = line.split("=", 1)[1].strip()
-                    if val:
-                        run_cmd(["systemctl", "--user", "set-environment", f"GDK_DISABLE={val}"], timeout=10, env=s_env)
+                elif line.startswith(("GDK_DISABLE=", "AWDESK_DISABLE_ORB=", "AWDESK_DISABLE_CARD_TOASTS=")):
+                    k, v = line.split("=", 1)
+                    v = v.strip()
+                    if v:
+                        run_cmd(["systemctl", "--user", "set-environment", f"{k}={v}"], timeout=10, env=s_env)
         if systemd_changed:
             rc_dr, _, _ = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
             if rc_dr == 0:

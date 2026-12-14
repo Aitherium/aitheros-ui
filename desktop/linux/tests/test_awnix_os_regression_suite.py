@@ -535,6 +535,58 @@ def test_p11_environment_conf_nvidia_wayland_guards():
     txt = raw.decode("utf-8")
     assert LEGACY_HOME not in txt
     assert "GDK_DISABLE=vulkan" in txt
+    assert "AWDESK_DISABLE_ORB=1" in txt
+    assert "AWDESK_DISABLE_CARD_TOASTS=1" in txt
+
+
+# ── Pillar 13: Notification & Headless awdesk Bridge Hygiene ──────────────────
+
+
+def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
+    ad = _load("aither_desktop_p13_mod", "aither-desktop")
+
+    # 1. Every rendered mako.conf (Obsidian, UprizeOS, GargBot) must preserve [mode=fairy-active]
+    for preset_name in ("aitherium-obsidian", "uprizeos", "gargbot"):
+        theme = dict(ad.PRESETS[preset_name])
+        theme["preset"] = preset_name
+        mako_txt = ad.render_mako_conf(theme)
+        assert "[mode=fairy-active]" in mako_txt, f"mako.conf for {preset_name} dropped [mode=fairy-active]"
+        assert "invisible=1" in mako_txt, f"mako.conf for {preset_name} dropped invisible=1"
+
+    # 2. converge_desk_headless_config suppresses legacy orb/swarm/card popups and inner taskbar
+    desk_dir = tmp_path / ".config" / "Desk"
+    desk_dir.mkdir(parents=True)
+    (desk_dir / "orb.json").write_text(
+        json.dumps({"visible": True, "swarm": True, "cluster": True, "desktopRing": True, "card": {"mode": "open"}}),
+        encoding="utf-8",
+    )
+    (desk_dir / "browser-layout.json").write_text(
+        json.dumps({"taskbar": True, "railWidth": 248, "panelWidth": 340}),
+        encoding="utf-8",
+    )
+    changed = ad.converge_desk_headless_config(home=tmp_path)
+    assert changed["orb_json"] is True
+    assert changed["browser_layout_json"] is True
+    orb_after = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
+    assert orb_after["visible"] is False
+    assert orb_after["swarm"] is False
+    assert orb_after["cluster"] is False
+    assert orb_after["desktopRing"] is False
+    assert orb_after["card"]["mode"] == "off"
+    layout_after = json.loads((desk_dir / "browser-layout.json").read_text(encoding="utf-8"))
+    assert layout_after["taskbar"] is False
+
+    # 3. awnix-user.conf enforces readable Aither Browser bounds and mutes Desk nudge/swarm
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "size 1280 820, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
+    assert "minsize 960 620, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
+    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither nudge|Aither swarm)$" in uconf
+
+    # 4. Native Decision Center (:9446/decisions) supports ?card=<id> deep-link focusing
+    mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    assert 'URLSearchParams(location.search' in mc_src
+    assert '_qs.get("card")' in mc_src
+    assert 'FOCUSED' in mc_src
 
 
 # ── Pillar 12: awnix-doctor Live Regression Gate Contracts ────────────────────
