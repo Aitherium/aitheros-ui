@@ -875,99 +875,144 @@ def pop_out_active_tab() -> int:
     return 0
 
 
-OBSIDIAN_CSS = b"""
-window.awnix-appify {
+def _resolve_appify_darkglass() -> Dict[str, Any]:
+    acc = "#00E5FF"
+    try:
+        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict) and "garg" in f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')}".lower():
+                    acc = "#F4B740"
+                    break
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    acc = raw_a.upper()
+    except Exception:
+        pass
+    h = acc.lstrip("#")
+    r, g, b = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)) if len(h) == 6 else (0, 229, 255)
+    return {"accent": acc, "r": r, "g": g, "b": b}
+
+
+def _build_appify_css() -> bytes:
+    t = _resolve_appify_darkglass()
+    return f"""
+window.awnix-appify {{
     background-color: transparent;
-}
-.ap-shell {
+}}
+.ap-shell {{
     background-color: rgba(7, 8, 11, 0.96);
-    border: 1px solid #1E2433;
-    border-radius: 12px;
-    padding: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {t['accent']};
+    border-radius: 14px;
+    padding: 16px 18px;
     color: #F1F5F9;
-}
-.ap-card {
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.ap-card {{
     background-color: #0C0E13;
-    border: 1px solid #1E2433;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 12px;
-}
-.ap-title {
+}}
+.ap-title {{
     font-family: "Inter", sans-serif;
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 700;
-    color: #F1F5F9;
-}
-.ap-sub {
-    font-family: "Inter", sans-serif;
-    font-size: 11px;
-    color: #94A3B8;
-}
-.ap-label {
+    color: #F8FAFC;
+}}
+.ap-sub {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #64748B;
+}}
+.ap-label {{
     font-family: "Inter", sans-serif;
     font-size: 12px;
     font-weight: 600;
     color: #CBD5E1;
-}
-entry.ap-entry {
+}}
+entry.ap-entry {{
     background-color: #07080B;
-    color: #F1F5F9;
-    border: 1px solid #1E2433;
-    border-radius: 7px;
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
     padding: 6px 10px;
     font-family: "Inter", sans-serif;
     font-size: 13px;
-}
-entry.ap-entry:focus-within {
-    border-color: #00E5FF;
-}
-button.ap-btn {
-    background-color: #141824;
+}}
+entry.ap-entry:focus-within {{
+    border-color: {t['accent']};
+}}
+button.ap-btn {{
+    background-color: #0C0E13;
+    background-image: none;
     color: #E2E8F0;
-    border: 1px solid #263147;
-    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 600;
-}
-button.ap-primary {
-    background-color: rgba(0, 229, 255, 0.16);
-    color: #00E5FF;
-    border: 1px solid rgba(0, 229, 255, 0.55);
-    border-radius: 7px;
+}}
+button.ap-btn:hover {{
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.45);
+    color: #FFFFFF;
+}}
+button.ap-primary {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.16);
+    background-image: none;
+    color: {t['accent']};
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
+    border-radius: 8px;
     padding: 7px 14px;
     font-size: 12px;
     font-weight: 700;
-}
-button.ap-danger {
-    background-color: rgba(248, 113, 113, 0.14);
-    color: #F87171;
-    border: 1px solid rgba(248, 113, 113, 0.45);
+}}
+button.ap-primary:hover {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.25);
+    border-color: {t['accent']};
+    color: #FFFFFF;
+}}
+button.ap-danger {{
+    background-color: rgba(248, 113, 113, 0.12);
+    background-image: none;
+    color: #FCA5A5;
+    border: 1px solid rgba(248, 113, 113, 0.42);
     border-radius: 7px;
     padding: 4px 10px;
     font-size: 11px;
     font-weight: 600;
-}
-.ap-badge {
+}}
+.ap-badge {{
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
-    color: #00E5FF;
-    background-color: rgba(0, 229, 255, 0.10);
-    border: 1px solid rgba(0, 229, 255, 0.30);
-    border-radius: 5px;
-    padding: 2px 6px;
-}
-row.ap-row {
+    color: {t['accent']};
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.10);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.34);
+    border-radius: 999px;
+    padding: 2px 8px;
+}}
+row.ap-row {{
     background-color: #0C0E13;
-    border: 1px solid #171C28;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 8px;
     margin-bottom: 4px;
     padding: 8px 10px;
-}
-"""
+}}
+""".encode("utf-8")
+
+
+OBSIDIAN_CSS = _build_appify_css()
 
 
 def _run_gui() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:

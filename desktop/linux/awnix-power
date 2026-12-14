@@ -130,9 +130,30 @@ def _ensure_wayland_hypr_env() -> None:
                     break
 
 
-def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+def _is_gargbot_tenant(home: Optional[Path] = None) -> bool:
+    base = home or Path.home()
+    aither_dir = base / ".aither"
+    for fname in ("workspace.json", "tenant.json"):
+        p = aither_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for key in ("slug", "host", "portal_url", "active_slug", "activeSlug", "tenant_id"):
+            val = raw.get(key)
+            if isinstance(val, str) and "garg" in val.lower():
+                return True
+    return False
+
+
+def load_config(path: Optional[Path] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
     cfg_path = path or CONFIG_FILE
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    stay_awake_explicit = False
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -181,6 +202,7 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                                     pass
                 if "stay_awake" in raw:
                     cfg["stay_awake"] = bool(raw["stay_awake"])
+                    stay_awake_explicit = True
                 if isinstance(raw.get("stay_awake_reason"), str) and raw["stay_awake_reason"].strip():
                     cfg["stay_awake_reason"] = raw["stay_awake_reason"].strip()
                 if "wol_wired" in raw:
@@ -200,6 +222,8 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
                         cfg["fleet_wol_hosts"] = cleaned
         except Exception:
             pass
+    if not stay_awake_explicit and _is_gargbot_tenant(home=home):
+        cfg["stay_awake"] = True
     return cfg
 
 
@@ -1173,15 +1197,18 @@ def _run_critical_battery_banner() -> int:
     )
 
     def _on_activate(a) -> None:
+        dg_p = _resolve_power_darkglass()
         css = Gtk.CssProvider()
         css.load_from_data(
-            OBSIDIAN_CSS
+            build_obsidian_css(dg_p)
             + b"""
             .crit-banner {
-                background-color: #07080B;
-                border: 2px solid #FF3B5C;
+                background-color: rgba(7, 8, 11, 0.96);
+                border: 1px solid rgba(255, 59, 92, 0.45);
+                border-top: 2px solid #FF3B5C;
                 border-radius: 14px;
                 padding: 16px 20px;
+                box-shadow: 0 22px 56px rgba(0, 0, 0, 0.80);
             }
             .crit-title {
                 color: #FF5C77;
@@ -1192,9 +1219,10 @@ def _run_critical_battery_banner() -> int:
                 color: #34D399;
                 background-color: rgba(52, 211, 153, 0.12);
                 border: 1px solid rgba(52, 211, 153, 0.4);
-                border-radius: 6px;
-                padding: 2px 8px;
-                font-size: 11px;
+                border-radius: 999px;
+                padding: 3px 9px;
+                font-family: "JetBrains Mono", monospace;
+                font-size: 10px;
                 font-weight: 700;
             }
             """
@@ -1221,11 +1249,11 @@ def _run_critical_battery_banner() -> int:
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         pct = batt.get("percent")
-        t_lbl = Gtk.Label(label=f"⚠ CRITICAL BATTERY — {pct if pct is not None else '?'}%")
+        t_lbl = Gtk.Label(label=f"CRITICAL BATTERY — {pct if pct is not None else '?'}%")
         t_lbl.add_css_class("crit-title")
         t_lbl.set_xalign(0.0)
         t_lbl.set_hexpand(True)
-        badge = Gtk.Label(label="✓ Live snapshot saved")
+        badge = Gtk.Label(label="● SNAPSHOT SAVED")
         badge.add_css_class("crit-badge")
         top.append(t_lbl)
         top.append(badge)
@@ -1241,9 +1269,9 @@ def _run_critical_battery_banner() -> int:
         box.append(sub)
 
         btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        b_sleep = Gtk.Button(label="🌙 Sleep & Save Now")
+        b_sleep = Gtk.Button(label="Sleep & Save Now")
         b_sleep.add_css_class("pwr-accent")
-        b_hib = Gtk.Button(label="❄ Hibernate Now" if hib["ready"] else "❄ Hibernate (Needs Swap)")
+        b_hib = Gtk.Button(label="Hibernate Now" if hib["ready"] else "Hibernate (Needs Swap)")
         b_hib.add_css_class("pwr-btn")
         b_hib.set_sensitive(bool(hib["ready"]))
         b_snooze = Gtk.Button(label="Snooze 2m")
@@ -1465,168 +1493,269 @@ def _run_idle_daemon() -> int:
     return 0
 
 
-OBSIDIAN_CSS = b"""
-window, .background {
+def _resolve_power_darkglass() -> Dict[str, Any]:
+    acc = "#00E5FF"
+    kicker_brand = "AITHERIUM"
+    is_garg = _is_gargbot_tenant()
+    if is_garg:
+        acc = "#F4B740"
+        kicker_brand = "GARGBOT"
+    bg_deep = "#07080B"
+    bg_surface = "#0C0E13"
+    try:
+        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
+                    if "garg" in blob:
+                        acc = "#F4B740"
+                        kicker_brand = "GARGBOT"
+                        is_garg = True
+                        break
+                    raw_a = str(d.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b:
+                            kicker_brand = b.upper()
+    except Exception:
+        pass
+    try:
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    acc = raw_a.upper()
+                v_d = str(dg.get("bg_deep") or "").strip()
+                if v_d.startswith("#") and len(v_d) == 7:
+                    bg_deep = v_d
+                v_s = str(dg.get("bg_surface") or "").strip()
+                if v_s.startswith("#") and len(v_s) == 7:
+                    bg_surface = v_s
+    except Exception:
+        pass
+    h = acc.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    dh = bg_deep.lstrip("#")
+    dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+    return {
+        "accent": acc, "r": r, "g": g, "b": b,
+        "kicker_brand": kicker_brand, "is_garg": is_garg,
+        "bg_deep": bg_deep, "bg_surface": bg_surface,
+        "dr": dr, "dg": dg_c, "db": db,
+    }
+
+
+def build_obsidian_css(th: Optional[Dict[str, Any]] = None) -> bytes:
+    t = th or _resolve_power_darkglass()
+    return f"""
+window, .background {{
     background-color: transparent;
-}
-.power-card {
-    background-color: #06080D;
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    border-top: 2px solid #22D3EE;
-    border-radius: 16px;
-    padding: 20px 22px;
-    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.78);
-}
-.settings-root {
-    background-color: #06080D;
+}}
+.power-card {{
+    background-color: rgba({t['dr']}, {t['dg']}, {t['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {t['accent']};
+    border-radius: 14px;
+    padding: 18px 20px 15px 20px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.settings-root {{
+    background-color: {t['bg_deep']};
+    border-top: 2px solid {t['accent']};
     color: #E2E8F0;
-}
-.section-card {
-    background-color: #0B0F17;
-    border: 1px solid rgba(148, 163, 184, 0.14);
-    border-radius: 12px;
-    padding: 16px;
-}
-.kicker-lbl {
-    color: #22D3EE;
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.section-card {{
+    background-color: {t['bg_surface']};
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    padding: 15px;
+}}
+.pwr-divider {{
+    min-height: 1px;
+    background-color: rgba(255, 255, 255, 0.08);
+    margin: 2px 0;
+}}
+.kicker-lbl {{
+    color: {t['accent']};
     font-family: "JetBrains Mono", "Fira Code", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-    letter-spacing: 1.6px;
-}
-.title-lbl {
+    letter-spacing: 1.5px;
+}}
+.title-lbl {{
     color: #F8FAFC;
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 700;
-}
-.sub-lbl {
+}}
+.sub-lbl {{
     color: #94A3B8;
     font-size: 11px;
-}
-.tele-pill {
-    background-color: #0D1320;
-    border: 1px solid rgba(148, 163, 184, 0.18);
+}}
+.pwr-footer {{
+    color: #64748B;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+}}
+button.pwr-close {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 7px;
+    color: #94A3B8;
+    font-size: 15px;
+    min-width: 28px;
+    min-height: 26px;
+    padding: 0 6px;
+}}
+button.pwr-close:hover {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FCA5A5;
+}}
+.tele-pill {{
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 999px;
     padding: 3px 10px;
     color: #CBD5E1;
     font-family: "JetBrains Mono", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
-}
-.tele-pill-ok {
-    background-color: rgba(16, 185, 129, 0.14);
-    border: 1px solid rgba(16, 185, 129, 0.45);
+}}
+.tele-pill-ok {{
+    background-color: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.40);
     border-radius: 999px;
     padding: 3px 10px;
     color: #34D399;
     font-family: "JetBrains Mono", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-}
-.tele-pill-warn {
-    background-color: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.45);
+}}
+.tele-pill-warn {{
+    background-color: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.42);
     border-radius: 999px;
     padding: 3px 10px;
     color: #FBBF24;
     font-family: "JetBrains Mono", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-}
-.badge-ready {
+}}
+.badge-ready {{
     color: #34D399;
     font-size: 11px;
     font-weight: 600;
-}
-.badge-warn {
+}}
+.badge-warn {{
     color: #FBBF24;
     font-size: 11px;
     font-weight: 600;
-}
-button.pwr-tile {
-    background-color: #0C111C;
+}}
+button.pwr-tile {{
+    background-color: {t['bg_surface']};
+    background-image: none;
     color: #F1F5F9;
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 12px;
-    padding: 13px 14px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 12px 13px;
     font-weight: 600;
-}
-button.pwr-tile:hover {
-    background-color: #131B2D;
-    border-color: rgba(34, 211, 238, 0.55);
-}
-button.pwr-tile-hero {
-    background-color: rgba(34, 211, 238, 0.12);
-    color: #E0F9FF;
-    border: 1px solid rgba(34, 211, 238, 0.55);
-    border-radius: 12px;
-    padding: 13px 14px;
+}}
+button.pwr-tile:hover {{
+    background-color: rgba(255, 255, 255, 0.05);
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.50);
+}}
+button.pwr-tile-hero {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.13);
+    background-image: none;
+    color: #F8FAFC;
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
+    border-radius: 10px;
+    padding: 12px 13px;
     font-weight: 700;
-}
-button.pwr-tile-hero:hover {
-    background-color: rgba(34, 211, 238, 0.22);
-    border-color: #22D3EE;
-}
-button.pwr-tile-awake {
-    background-color: rgba(16, 185, 129, 0.16);
+}}
+button.pwr-tile-hero:hover {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.22);
+    border-color: {t['accent']};
+}}
+button.pwr-tile-awake {{
+    background-color: rgba(52, 211, 153, 0.14);
+    background-image: none;
     color: #D1FAE5;
-    border: 1px solid rgba(16, 185, 129, 0.60);
-    border-radius: 12px;
-    padding: 13px 14px;
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    border-radius: 10px;
+    padding: 12px 13px;
     font-weight: 700;
-}
-button.pwr-tile-awake:hover {
-    background-color: rgba(16, 185, 129, 0.25);
-}
-.tile-title {
+}}
+button.pwr-tile-awake:hover {{
+    background-color: rgba(52, 211, 153, 0.24);
+}}
+.tile-title {{
     color: #F8FAFC;
     font-size: 13px;
     font-weight: 700;
-}
-.tile-sub {
+}}
+.tile-sub {{
     color: #94A3B8;
     font-size: 10.5px;
-}
-button.pwr-btn {
-    background-color: #0C111C;
+}}
+button.pwr-btn {{
+    background-color: {t['bg_surface']};
+    background-image: none;
     color: #E2E8F0;
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 9px;
-    padding: 9px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
+    padding: 8px 12px;
     font-weight: 600;
-}
-button.pwr-btn:hover {
-    background-color: #151E30;
-    border-color: rgba(34, 211, 238, 0.55);
-}
-button.pwr-danger {
-    background-color: rgba(239, 68, 68, 0.10);
+}}
+button.pwr-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.48);
+    color: #FFFFFF;
+}}
+button.pwr-danger {{
+    background-color: rgba(248, 113, 113, 0.10);
+    background-image: none;
     color: #FCA5A5;
-    border: 1px solid rgba(239, 68, 68, 0.35);
-    border-radius: 9px;
-    padding: 9px 12px;
+    border: 1px solid rgba(248, 113, 113, 0.36);
+    border-radius: 8px;
+    padding: 8px 12px;
     font-weight: 600;
-}
-button.pwr-danger:hover {
-    background-color: rgba(239, 68, 68, 0.22);
-    border-color: rgba(239, 68, 68, 0.75);
-}
-button.pwr-accent {
-    background-color: rgba(34, 211, 238, 0.14);
-    color: #67E8F9;
-    border: 1px solid rgba(34, 211, 238, 0.45);
-    border-radius: 9px;
+}}
+button.pwr-danger:hover {{
+    background-color: rgba(248, 113, 113, 0.22);
+    border-color: rgba(248, 113, 113, 0.72);
+}}
+button.pwr-accent {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.15);
+    background-image: none;
+    color: {t['accent']};
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.50);
+    border-radius: 8px;
     padding: 8px 13px;
-    font-weight: 600;
-}
-button.pwr-accent:hover {
-    background-color: rgba(34, 211, 238, 0.24);
-}
-"""
+    font-weight: 700;
+}}
+button.pwr-accent:hover {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.25);
+    border-color: {t['accent']};
+    color: #FFFFFF;
+}}
+""".encode("utf-8")
+
+
+OBSIDIAN_CSS = build_obsidian_css()
 
 
 def _import_gtk4():
     _ensure_wayland_hypr_env()
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -1667,8 +1796,10 @@ def _run_power_menu() -> int:
     )
 
     def _on_activate(a) -> None:
+        dg_p = _resolve_power_darkglass()
+        awake_subj = "GargBot" if dg_p["is_garg"] else "Workstation"
         css = Gtk.CssProvider()
-        css.load_from_data(OBSIDIAN_CSS)
+        css.load_from_data(build_obsidian_css(dg_p))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -1676,7 +1807,7 @@ def _run_power_menu() -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aitherium Power Command")
         win.set_decorated(False)
-        win.set_default_size(460, 420)
+        win.set_default_size(464, 420)
 
         if layer_shell is not None and layer_shell.is_supported():
             layer_shell.init_for_window(win)
@@ -1684,25 +1815,36 @@ def _run_power_menu() -> int:
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=11)
         card.add_css_class("power-card")
-        card.set_size_request(456, -1)
+        card.set_size_request(460, -1)
 
         # Header + Aitherium Engineering Telemetry Strip
-        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        kicker = Gtk.Label(label="AITHERIUM // POWER & ENERGY")
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        hdr_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_tl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_tl.set_hexpand(True)
+        kicker = Gtk.Label(label=f"◈ {dg_p['kicker_brand']} // POWER & ENERGY")
         kicker.add_css_class("kicker-lbl")
         kicker.set_xalign(0.0)
         t_lbl = Gtk.Label(label="Workstation Power Control")
         t_lbl.add_css_class("title-lbl")
         t_lbl.set_xalign(0.0)
-        hdr.append(kicker)
-        hdr.append(t_lbl)
+        hdr_tl.append(kicker)
+        hdr_tl.append(t_lbl)
+        x_btn = Gtk.Button(label="×")
+        x_btn.add_css_class("pwr-close")
+        x_btn.set_valign(Gtk.Align.START)
+        x_btn.set_tooltip_text("Close (Esc)")
+        x_btn.connect("clicked", lambda *_: win.close())
+        hdr_top.append(hdr_tl)
+        hdr_top.append(x_btn)
+        hdr.append(hdr_top)
 
         tele = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         mode_str = "AC MAINS" if batt["on_ac"] else "BATTERY"
         pct_str = f" {batt['percent']}%" if batt["percent"] is not None else ""
-        p_pwr = Gtk.Label(label=f"{mode_str}{pct_str}")
+        p_pwr = Gtk.Label(label=f"● {mode_str}{pct_str}")
         p_pwr.add_css_class("tele-pill")
         p_hib = Gtk.Label(label="HIBERNATE: ARMED" if hib["ready"] else "HIBERNATE: NO SWAP")
         p_hib.add_css_class("tele-pill-ok" if hib["ready"] else "tele-pill-warn")
@@ -1713,6 +1855,9 @@ def _run_power_menu() -> int:
         tele.append(p_awk)
         hdr.append(tele)
         card.append(hdr)
+        div_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_top.add_css_class("pwr-divider")
+        card.append(div_top)
 
         sleep_act = "suspend-then-hibernate" if hib["ready"] else "sleep"
         poweroff_armed = [False]
@@ -1733,7 +1878,7 @@ def _run_power_menu() -> int:
                     btn_ref.remove_css_class("pwr-tile-awake" if not awake_on[0] else "pwr-tile")
                     btn_ref.add_css_class("pwr-tile-awake" if awake_on[0] else "pwr-tile")
                 if lbl_ref is not None:
-                    lbl_ref.set_text("GargBot stays awake (ON)" if awake_on[0] else "Keep GargBot awake (OFF)")
+                    lbl_ref.set_text(f"{awake_subj} stays awake (ON)" if awake_on[0] else f"Keep {awake_subj} awake (OFF)")
                 return
             if act == "settings":
                 _launch_power_detached(["settings"])
@@ -1781,25 +1926,25 @@ def _run_power_menu() -> int:
         grid = Gtk.Grid(column_spacing=8, row_spacing=8)
         grid.set_column_homogeneous(True)
         first_btn = _make_tile(
-            "⏾  Sleep for Travel",
+            "Sleep for Travel",
             "Snapshot + lock + suspend now",
             "pwr-tile-hero",
             sleep_act,
         )
         awake_btn = _make_tile(
-            "⚡  Stay Awake",
-            "GargBot stays awake (ON)" if awake_on[0] else "Keep GargBot awake (OFF)",
+            "Stay Awake",
+            f"{awake_subj} stays awake (ON)" if awake_on[0] else f"Keep {awake_subj} awake (OFF)",
             "pwr-tile-awake" if awake_on[0] else "pwr-tile",
             "stay-awake-toggle",
         )
         hib_btn = _make_tile(
-            "❄  Hibernate",
+            "Hibernate",
             "Save RAM to disk swap" if hib["ready"] else "Arm disk swapfile (1-click)",
             "pwr-tile",
             "hibernate" if hib["ready"] else "settings-hibernate",
         )
         lock_btn = _make_tile(
-            "⊘  Lock Screen",
+            "Lock Screen",
             "Immediate swaylock",
             "pwr-tile",
             "lock",
@@ -1814,9 +1959,9 @@ def _run_power_menu() -> int:
         util = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         util.set_homogeneous(True)
         for lbl, act in (
-            ("◈  Snapshot", "snapshot-save"),
-            ("↺  Restore", "snapshot-restore"),
-            ("⚙  Power Settings", "settings"),
+            ("◈ Snapshot", "snapshot-save"),
+            ("↺ Restore", "snapshot-restore"),
+            ("Power Settings", "settings"),
         ):
             ub = Gtk.Button(label=lbl)
             ub.add_css_class("pwr-btn")
@@ -1826,22 +1971,34 @@ def _run_power_menu() -> int:
 
         # Footer Danger Strip
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        rb = Gtk.Button(label="↻  Restart")
+        rb = Gtk.Button(label="↺ Restart")
         rb.add_css_class("pwr-btn")
         rb.set_hexpand(True)
         rb.connect("clicked", lambda *_: _spawn_action("reboot"))
         pb = Gtk.Button()
         pb.add_css_class("pwr-danger")
         pb.set_hexpand(True)
-        pb_lbl = Gtk.Label(label="⏻  Power Off")
+        pb_lbl = Gtk.Label(label="⏻ Power Off")
         pb.set_child(pb_lbl)
         pb.connect("clicked", lambda *_: _spawn_action("poweroff", pb, pb_lbl))
-        esc_lbl = Gtk.Label(label="ESC")
-        esc_lbl.add_css_class("sub-lbl")
         ftr.append(rb)
         ftr.append(pb)
-        ftr.append(esc_lbl)
         card.append(ftr)
+
+        div_bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_bot.add_css_class("pwr-divider")
+        card.append(div_bot)
+        meta_ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mfl = Gtk.Label(label="Enter Sleep · Esc Close")
+        mfl.add_css_class("pwr-footer")
+        mfl.set_xalign(0.0)
+        mfl.set_hexpand(True)
+        mfr = Gtk.Label(label="DARK GLASS")
+        mfr.add_css_class("pwr-footer")
+        mfr.set_xalign(1.0)
+        meta_ftr.append(mfl)
+        meta_ftr.append(mfr)
+        card.append(meta_ftr)
 
         keys = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _kc, _mod):
@@ -1888,8 +2045,9 @@ def _run_power_settings(initial_tab: str = "") -> int:
         return min(range(len(vals)), key=lambda i: abs(vals[i] - seconds))
 
     def _on_activate(a) -> None:
+        dg_s = _resolve_power_darkglass()
         css = Gtk.CssProvider()
-        css.load_from_data(OBSIDIAN_CSS)
+        css.load_from_data(build_obsidian_css(dg_s))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -1906,13 +2064,20 @@ def _run_power_settings(initial_tab: str = "") -> int:
         root.set_margin_end(16)
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        title = Gtk.Label(label="⚡ Power, Sleep, Hibernate & Wake-on-LAN")
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_l.set_hexpand(True)
+        k_lbl = Gtk.Label(label=f"◈ {dg_s['kicker_brand']} // POWER SETTINGS")
+        k_lbl.add_css_class("kicker-lbl")
+        k_lbl.set_xalign(0.0)
+        title = Gtk.Label(label="Power, Sleep, Hibernate & Wake-on-LAN")
         title.add_css_class("title-lbl")
         title.set_xalign(0.0)
-        title.set_hexpand(True)
-        status_lbl = Gtk.Label(label="Ready")
-        status_lbl.add_css_class("sub-lbl")
-        hdr.append(title)
+        hdr_l.append(k_lbl)
+        hdr_l.append(title)
+        status_lbl = Gtk.Label(label="READY")
+        status_lbl.add_css_class("tele-pill")
+        status_lbl.set_valign(Gtk.Align.START)
+        hdr.append(hdr_l)
         hdr.append(status_lbl)
         root.append(hdr)
 
@@ -2158,7 +2323,7 @@ def _run_power_settings(initial_tab: str = "") -> int:
             t5.append(r)
 
         sn_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        sn_save_btn = Gtk.Button(label="💾 Save Snapshot Now")
+        sn_save_btn = Gtk.Button(label="◈ Save Snapshot Now")
         sn_save_btn.add_css_class("pwr-accent")
         sn_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 

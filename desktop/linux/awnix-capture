@@ -599,6 +599,8 @@ def _capture_region_png(mon: Dict[str, Any], out_png: Path) -> Optional[Path]:
 
 
 def _load_gtk4():
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -621,64 +623,224 @@ def _load_gtk4():
     return Gdk, Gio, GLib, Gtk, layer_shell
 
 
-POPOVER_CSS = b"""
-window.awnix-vision-pop {
+def _resolve_capture_darkglass() -> Dict[str, Any]:
+    acc = "#00E5FF"
+    kicker_brand = "AITHERIUM"
+    bg_deep = "#07080B"
+    bg_surface = "#0C0E13"
+    try:
+        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
+                    if "garg" in blob:
+                        acc = "#F4B740"
+                        kicker_brand = "GARGBOT"
+                        break
+                    raw_a = str(d.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b:
+                            kicker_brand = b.upper()
+    except Exception:
+        pass
+    try:
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    acc = raw_a.upper()
+                v_d = str(dg.get("bg_deep") or "").strip()
+                if v_d.startswith("#") and len(v_d) == 7:
+                    bg_deep = v_d
+                v_s = str(dg.get("bg_surface") or "").strip()
+                if v_s.startswith("#") and len(v_s) == 7:
+                    bg_surface = v_s
+    except Exception:
+        pass
+    h = acc.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    dh = bg_deep.lstrip("#")
+    dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+    return {
+        "accent": acc, "r": r, "g": g, "b": b,
+        "kicker_brand": kicker_brand, "bg_deep": bg_deep, "bg_surface": bg_surface,
+        "dr": dr, "dg": dg_c, "db": db,
+    }
+
+
+def _build_popover_css(th: Dict[str, Any]) -> bytes:
+    return f"""
+window.awnix-vision-pop {{
     background-color: transparent;
-}
-.vp-shell {
-    background-color: rgba(7, 8, 11, 0.96);
-    border: 1px solid #1E2433;
-    border-radius: 12px;
-    padding: 14px;
+}}
+.vp-shell {{
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {th['accent']};
+    border-radius: 14px;
+    padding: 15px 16px;
     color: #F1F5F9;
-}
-.vp-title {
-    font-family: "Inter", sans-serif;
-    font-size: 14px;
+    box-shadow: 0 22px 56px rgba(0, 0, 0, 0.80);
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.vp-kicker {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
     font-weight: 700;
-    color: #F1F5F9;
-}
-.vp-badge {
+    letter-spacing: 1.5px;
+    color: {th['accent']};
+}}
+.vp-title {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 15px;
+    font-weight: 700;
+    color: #F8FAFC;
+}}
+.vp-divider {{
+    min-height: 1px;
+    background-color: rgba(255, 255, 255, 0.08);
+    margin: 2px 0;
+}}
+.vp-badge {{
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
-    color: #00E5FF;
-    background-color: rgba(0, 229, 255, 0.12);
-    border: 1px solid rgba(0, 229, 255, 0.35);
-    border-radius: 6px;
-    padding: 2px 7px;
-}
-textview.vp-text, textview.vp-text text {
-    background-color: #0C0E13;
+    font-weight: 700;
+    color: {th['accent']};
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.12);
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.40);
+    border-radius: 999px;
+    padding: 3px 9px;
+}}
+textview.vp-text, textview.vp-text text {{
+    background-color: {th['bg_surface']};
     color: #F1F5F9;
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
-}
-entry.vp-entry {
-    background-color: #0C0E13;
+    padding: 8px;
+}}
+entry.vp-entry {{
+    background-color: {th['bg_surface']};
     color: #F1F5F9;
-    border: 1px solid #1E2433;
-    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
     padding: 6px 10px;
-}
-button.vp-btn {
-    background-color: #141824;
+}}
+entry.vp-entry:focus-within {{
+    border-color: {th['accent']};
+}}
+button.vp-btn {{
+    background-color: {th['bg_surface']};
+    background-image: none;
     color: #E2E8F0;
-    border: 1px solid #263147;
-    border-radius: 7px;
-    padding: 5px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    padding: 6px 12px;
     font-size: 12px;
     font-weight: 600;
-}
-button.vp-primary {
-    background-color: rgba(0, 229, 255, 0.16);
-    color: #00E5FF;
-    border: 1px solid rgba(0, 229, 255, 0.55);
+}}
+button.vp-btn:hover {{
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.45);
+    color: #FFFFFF;
+}}
+button.vp-close {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    color: #94A3B8;
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 7px;
-    padding: 5px 12px;
+    font-size: 15px;
+    min-width: 28px;
+    min-height: 26px;
+    padding: 0 6px;
+}}
+button.vp-close:hover {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FCA5A5;
+}}
+button.vp-primary {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
+    background-image: none;
+    color: {th['accent']};
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.55);
+    border-radius: 8px;
+    padding: 6px 12px;
     font-size: 12px;
     font-weight: 700;
-}
-"""
+}}
+button.vp-primary:hover {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.25);
+    border-color: {th['accent']};
+    color: #FFFFFF;
+}}
+""".encode("utf-8")
+
+
+def _build_capture_bar_css(th: Dict[str, Any]) -> bytes:
+    return f"""
+window.awnix-capture-hud {{
+    background-color: transparent;
+}}
+.cap-pillbar {{
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {th['accent']};
+    border-radius: 13px;
+    padding: 7px 10px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78);
+}}
+.cap-brand {{
+    color: {th['accent']};
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    padding: 0 6px 0 4px;
+}}
+button.cap-pill {{
+    background-color: {th['bg_surface']};
+    background-image: none;
+    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+}}
+button.cap-pill:hover {{
+    color: #F8FAFC;
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.50);
+}}
+button.cap-pill-active {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
+    color: {th['accent']};
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.65);
+}}
+button.cap-cancel {{
+    background-color: rgba(248, 113, 113, 0.12);
+    background-image: none;
+    color: #FCA5A5;
+    border: 1px solid rgba(248, 113, 113, 0.40);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+}}
+button.cap-cancel:hover {{
+    background-color: rgba(248, 113, 113, 0.22);
+    border-color: rgba(248, 113, 113, 0.72);
+}}
+""".encode("utf-8")
+
+
+POPOVER_CSS = _build_popover_css(_resolve_capture_darkglass())
 
 
 def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = None) -> int:
@@ -686,8 +848,9 @@ def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = 
     app = Gtk.Application(application_id="com.aitherium.awnix.capture.vision", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     def on_activate(a: Any) -> None:
+        dg_th = _resolve_capture_darkglass()
         prov = Gtk.CssProvider()
-        prov.load_from_data(POPOVER_CSS)
+        prov.load_from_data(_build_popover_css(dg_th))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -706,18 +869,29 @@ def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = 
         win.set_child(root)
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_l.set_hexpand(True)
+        kl = Gtk.Label(label=f"◈ {dg_th['kicker_brand']} // VISION", xalign=0.0)
+        kl.add_css_class("vp-kicker")
         tl = Gtk.Label(label="Aither Vision Analysis", xalign=0.0)
         tl.add_css_class("vp-title")
-        tl.set_hexpand(True)
+        hdr_l.append(kl)
+        hdr_l.append(tl)
         backend_lbl = Gtk.Label(label=(initial_res or {}).get("backend", "querying..."))
         backend_lbl.add_css_class("vp-badge")
-        close_b = Gtk.Button(label="Esc")
-        close_b.add_css_class("vp-btn")
+        backend_lbl.set_valign(Gtk.Align.START)
+        close_b = Gtk.Button(label="×")
+        close_b.add_css_class("vp-close")
+        close_b.set_valign(Gtk.Align.START)
+        close_b.set_tooltip_text("Close (Esc)")
         close_b.connect("clicked", lambda _b: win.close())
-        hdr.append(tl)
+        hdr.append(hdr_l)
         hdr.append(backend_lbl)
         hdr.append(close_b)
         root.append(hdr)
+        div_v = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_v.add_css_class("vp-divider")
+        root.append(div_v)
 
         tv = Gtk.TextView()
         tv.add_css_class("vp-text")
@@ -782,45 +956,7 @@ def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = 
     return int(app.run([]))
 
 
-CAPTURE_BAR_CSS = b"""
-window.awnix-capture-hud {
-    background-color: transparent;
-}
-.cap-pillbar {
-    background-color: rgba(7, 8, 11, 0.95);
-    border: 1px solid #1E2433;
-    border-radius: 12px;
-    padding: 6px 10px;
-}
-button.cap-pill {
-    background-color: #0C0E13;
-    color: #CBD5E1;
-    border: 1px solid #1E2433;
-    border-radius: 8px;
-    padding: 5px 11px;
-    font-family: "Inter", sans-serif;
-    font-size: 12px;
-    font-weight: 600;
-}
-button.cap-pill:hover {
-    color: #F1F5F9;
-    border-color: #00E5FF;
-}
-button.cap-pill-active {
-    background-color: rgba(0, 229, 255, 0.16);
-    color: #00E5FF;
-    border-color: rgba(0, 229, 255, 0.65);
-}
-button.cap-cancel {
-    background-color: rgba(248, 113, 113, 0.14);
-    color: #F87171;
-    border: 1px solid rgba(248, 113, 113, 0.45);
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
-}
-"""
+CAPTURE_BAR_CSS = _build_capture_bar_css(_resolve_capture_darkglass())
 
 
 def _sample_surface_hex(data: Any, stride: int, w: int, h: int, px: int, py: int, is_bgra: bool = True) -> str:
@@ -917,8 +1053,9 @@ def _run_bar_overlay() -> int:
         )
 
     def on_activate(a: Any) -> None:
+        dg_bar = _resolve_capture_darkglass()
         prov = Gtk.CssProvider()
-        prov.load_from_data(CAPTURE_BAR_CSS)
+        prov.load_from_data(_build_capture_bar_css(dg_bar))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -963,6 +1100,9 @@ def _run_bar_overlay() -> int:
         pill_bar.set_valign(Gtk.Align.START)
         pill_bar.set_margin_top(18)
         overlay.add_overlay(pill_bar)
+        brand_lbl = Gtk.Label(label=f"◈ {dg_bar['kicker_brand']} // CAPTURE")
+        brand_lbl.add_css_class("cap-brand")
+        pill_bar.append(brand_lbl)
 
         def _set_tool(t: str) -> None:
             state["tool"] = t

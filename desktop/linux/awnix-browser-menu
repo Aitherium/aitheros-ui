@@ -36,7 +36,7 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
             {"id": "reload", "icon": "↻", "label": "Reload", "hint": "Ctrl+R", "kind": "shortcut", "arg": "CTRL, R"},
             {"id": "open_full", "icon": "⬔", "label": "Open in Full Browser Window", "hint": "URL + Tabs", "kind": "open_full", "arg": ""},
             {"id": "new_tab", "icon": "+", "label": "New Tab", "hint": "Normal Window", "kind": "browser_url", "arg": "chrome://newtab"},
-            {"id": "new_win", "icon": "❐", "label": "New Window", "hint": "Full Chrome", "kind": "new_window", "arg": "chrome://newtab"},
+            {"id": "new_win", "icon": "□", "label": "New Window", "hint": "Full Chrome", "kind": "new_window", "arg": "chrome://newtab"},
             {"id": "incognito", "icon": "◈", "label": "New Incognito Window", "hint": "Private", "kind": "incognito", "arg": "chrome://newtab"},
         ],
     ),
@@ -49,7 +49,7 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
             {"id": "bookmarks", "icon": "★", "label": "Bookmarks", "hint": "chrome://bookmarks", "kind": "browser_url", "arg": "chrome://bookmarks"},
             {"id": "extensions", "icon": "❖", "label": "Extensions", "hint": "chrome://extensions", "kind": "browser_url", "arg": "chrome://extensions"},
             {"id": "settings", "icon": "⚙", "label": "Settings", "hint": "chrome://settings", "kind": "browser_url", "arg": "chrome://settings"},
-            {"id": "passwords", "icon": "⚿", "label": "Passwords & Autofill", "hint": "Password Mgr", "kind": "browser_url", "arg": "chrome://password-manager/passwords"},
+            {"id": "passwords", "icon": "◆", "label": "Passwords & Autofill", "hint": "Password Mgr", "kind": "browser_url", "arg": "chrome://password-manager/passwords"},
         ],
     ),
     (
@@ -61,7 +61,7 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
             {"id": "zoom_reset", "icon": "○", "label": "Zoom Reset", "hint": "Ctrl+0", "kind": "shortcut", "arg": "CTRL, 0"},
             {"id": "zoom_in", "icon": "+", "label": "Zoom In", "hint": "Ctrl++", "kind": "shortcut", "arg": "CTRL, equal"},
             {"id": "devtools", "icon": "⌘", "label": "DevTools", "hint": "Ctrl+Shift+I", "kind": "shortcut", "arg": "CTRL SHIFT, I"},
-            {"id": "copy_url", "icon": "⎘", "label": "Copy Page URL", "hint": "Clipboard", "kind": "copy_url", "arg": ""},
+            {"id": "copy_url", "icon": "≡", "label": "Copy Page URL", "hint": "Clipboard", "kind": "copy_url", "arg": ""},
         ],
     ),
 ]
@@ -344,6 +344,8 @@ def _run_menu() -> int:
 
     active_win = hypr_json(["activewindow"]) or {}
 
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -362,58 +364,149 @@ def _run_menu() -> int:
     except Exception:
         layer_shell = None
 
-    CSS = b"""
-    window, .background { background: transparent; }
-    .bm-panel {
-      background: #07080B;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 12px;
-      padding: 10px;
-      min-width: 288px;
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
-    }
-    .bm-hdr {
-      color: #E2E8F0;
+    def _resolve_bm_theme() -> Dict[str, Any]:
+        acc = "#00E5FF"
+        kicker_brand = "AITHERIUM"
+        bg_deep = "#07080B"
+        bg_surface = "#0C0E13"
+        try:
+            for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+                if p.is_file():
+                    d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict):
+                        blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
+                        if "garg" in blob:
+                            acc = "#F4B740"
+                            kicker_brand = "GARGBOT"
+                            break
+                        raw_a = str(d.get("accent") or "").strip()
+                        if raw_a.startswith("#") and len(raw_a) == 7:
+                            acc = raw_a.upper()
+                            b = str(d.get("brand") or d.get("name") or "").strip()
+                            if b:
+                                kicker_brand = b.upper()
+        except Exception:
+            pass
+        try:
+            dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+                    for k, var in (("bg_deep", "bg_deep"), ("bg_surface", "bg_surface")):
+                        v = str(dg.get(k) or "").strip()
+                        if v.startswith("#") and len(v) == 7:
+                            if var == "bg_deep":
+                                bg_deep = v
+                            else:
+                                bg_surface = v
+        except Exception:
+            pass
+        h = acc.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        dh = bg_deep.lstrip("#")
+        dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+        return {
+            "accent": acc, "r": r, "g": g, "b": b,
+            "kicker_brand": kicker_brand, "bg_deep": bg_deep, "bg_surface": bg_surface,
+            "dr": dr, "dg": dg_c, "db": db,
+        }
+
+    bm_th = _resolve_bm_theme()
+    CSS = f"""
+    window, .background {{ background: transparent; }}
+    .bm-panel {{
+      background: rgba({bm_th['dr']}, {bm_th['dg']}, {bm_th['db']}, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      border-top: 2px solid {bm_th['accent']};
+      border-radius: 14px;
+      padding: 13px 14px 11px 14px;
+      min-width: 304px;
+      box-shadow: 0 20px 52px rgba(0, 0, 0, 0.80);
+      font-family: "Inter", "Noto Sans", sans-serif;
+    }}
+    .bm-kicker {{
+      color: {bm_th['accent']};
       font-family: "JetBrains Mono", monospace;
-      font-size: 11px;
+      font-size: 9.5px;
       font-weight: 700;
-      letter-spacing: 0.06em;
-      padding: 2px 4px 6px 4px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    .bm-sec {
+      letter-spacing: 1.5px;
+    }}
+    .bm-title {{
+      color: #F8FAFC;
+      font-family: "Inter", "Noto Sans", sans-serif;
+      font-size: 14px;
+      font-weight: 700;
+    }}
+    .bm-url {{
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+    }}
+    .bm-divider {{
+      min-height: 1px;
+      background-color: rgba(255, 255, 255, 0.08);
+      margin: 4px 0 2px 0;
+    }}
+    button.bm-close {{
+      background: rgba(255, 255, 255, 0.04);
+      background-image: none;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      border-radius: 7px;
+      color: #94A3B8;
+      font-size: 15px;
+      min-width: 26px;
+      min-height: 24px;
+      padding: 0 6px;
+    }}
+    button.bm-close:hover {{
+      background: rgba(248, 113, 113, 0.16);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #FCA5A5;
+    }}
+    .bm-sec {{
       color: #64748B;
       font-family: "JetBrains Mono", monospace;
       font-size: 9.5px;
       font-weight: 700;
-      letter-spacing: 0.10em;
+      letter-spacing: 1.2px;
       padding: 6px 4px 2px 4px;
-    }
-    button.bm-item {
-      background: transparent;
-      border: 1px solid transparent;
-      border-radius: 7px;
-      padding: 5px 8px;
+    }}
+    button.bm-item {{
+      background: rgba(12, 14, 19, 0.72);
+      background-image: none;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 8px;
+      padding: 6px 9px;
       color: #E2E8F0;
       font-size: 12px;
-    }
-    button.bm-item:hover {
-      background: rgba(0, 229, 255, 0.10);
-      border-color: rgba(0, 229, 255, 0.35);
+      font-weight: 500;
+    }}
+    button.bm-item:hover {{
+      background: rgba({bm_th['r']}, {bm_th['g']}, {bm_th['b']}, 0.12);
+      border-color: rgba({bm_th['r']}, {bm_th['g']}, {bm_th['b']}, 0.42);
       color: #FFFFFF;
-    }
-    .bm-ico {
-      color: #00E5FF;
+    }}
+    .bm-ico {{
+      color: {bm_th['accent']};
       font-family: "JetBrains Mono", monospace;
       font-size: 12px;
       min-width: 18px;
-    }
-    .bm-hint {
+    }}
+    .bm-hint {{
       color: #64748B;
       font-family: "JetBrains Mono", monospace;
       font-size: 10px;
-    }
-    """
+    }}
+    .bm-footer {{
+      color: #64748B;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      padding-top: 4px;
+    }}
+    """.encode("utf-8")
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.browsermenu.p{os.getpid()}",
@@ -460,14 +553,35 @@ def _run_menu() -> int:
         right_col.set_margin_top(60)
         right_col.set_margin_end(10)
 
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         panel.add_css_class("bm-panel")
 
         url_preview = resolve_active_page_url(active_win)
-        hdr_txt = f"⋮ BROWSER MENU  ·  {url_preview[:28]}" if url_preview else "⋮ BROWSER MENU"
-        hdr = Gtk.Label(label=hdr_txt, xalign=0.0)
-        hdr.add_css_class("bm-hdr")
-        panel.append(hdr)
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        hdr_l.set_hexpand(True)
+        k_lbl = Gtk.Label(label=f"◈ {bm_th['kicker_brand']} // BROWSER", xalign=0.0)
+        k_lbl.add_css_class("bm-kicker")
+        t_lbl = Gtk.Label(label="Browser Menu", xalign=0.0)
+        t_lbl.add_css_class("bm-title")
+        hdr_l.append(k_lbl)
+        hdr_l.append(t_lbl)
+        if url_preview:
+            u_lbl = Gtk.Label(label=url_preview[:38], xalign=0.0)
+            u_lbl.add_css_class("bm-url")
+            hdr_l.append(u_lbl)
+        x_btn = Gtk.Button(label="×")
+        x_btn.add_css_class("bm-close")
+        x_btn.set_valign(Gtk.Align.START)
+        x_btn.set_tooltip_text("Close (Esc)")
+        x_btn.connect("clicked", lambda *_: win.close())
+        hdr_row.append(hdr_l)
+        hdr_row.append(x_btn)
+        panel.append(hdr_row)
+
+        div_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_top.add_css_class("bm-divider")
+        panel.append(div_top)
 
         for sec_name, items in MENU_SECTIONS:
             sl = Gtk.Label(label=sec_name, xalign=0.0)
@@ -494,6 +608,19 @@ def _run_menu() -> int:
 
                 btn.connect("clicked", _on_click)
                 panel.append(btn)
+
+        div_bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_bot.add_css_class("bm-divider")
+        panel.append(div_bot)
+        ftr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        fl = Gtk.Label(label="Esc Close · Click outside", xalign=0.0)
+        fl.add_css_class("bm-footer")
+        fl.set_hexpand(True)
+        fr = Gtk.Label(label="DARK GLASS", xalign=1.0)
+        fr.add_css_class("bm-footer")
+        ftr_row.append(fl)
+        ftr_row.append(fr)
+        panel.append(ftr_row)
 
         bottom_spacer = Gtk.Box()
         bottom_spacer.set_vexpand(True)

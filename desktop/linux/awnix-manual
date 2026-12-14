@@ -313,6 +313,8 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
         print(f"awnix-manual: GTK4 unavailable: {exc}", file=sys.stderr)
         return 1
 
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     layer_shell = None
     try:
         gi.require_version("Gtk4LayerShell", "1.0")
@@ -323,20 +325,45 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
     app = Gtk.Application(application_id="com.aitherium.awnix.manual", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     def on_activate(gtk_app: Gtk.Application) -> None:
-        css = b"""
-        window.awnix-manual-win { background-color: transparent; }
-        .obs-shell { background-color: #07080B; border: 1px solid #1E2433; border-radius: 12px; color: #F1F5F9; font-family: "Inter", sans-serif; }
-        .obs-head { background-color: #0C0E13; border-bottom: 1px solid #1E2433; border-top-left-radius: 12px; border-top-right-radius: 12px; padding: 10px 14px; }
-        .obs-title { font-family: "JetBrains Mono", monospace; font-size: 12px; font-weight: 700; letter-spacing: 1px; color: #00E5FF; }
-        .obs-entry { background-color: #0C0E13; border: 1px solid #1E2433; border-radius: 7px; padding: 5px 10px; color: #F1F5F9; caret-color: #00E5FF; }
-        .obs-btn { background-color: rgba(0,229,255,0.12); color: #00E5FF; border: 1px solid rgba(0,229,255,0.38); border-radius: 6px; padding: 4px 10px; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }
-        .obs-sec-btn { background-color: #141824; color: #CBD5E1; border: 1px solid #1E2433; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; }
-        .obs-sidebar { background-color: #090B10; border-right: 1px solid #1E2433; min-width: 220px; }
-        row.obs-topic { padding: 8px 12px; margin: 2px 6px; border-radius: 6px; border: 1px solid transparent; }
-        row.obs-topic:selected { background-color: #141824; border-color: rgba(0,229,255,0.4); color: #00E5FF; }
-        textview.obs-body, textview.obs-body > text { background-color: #07080B; color: #E2E8F0; font-family: "Inter", sans-serif; font-size: 13px; padding: 14px; }
-        .obs-foot { background-color: #0C0E13; border-top: 1px solid #1E2433; padding: 7px 14px; font-family: "JetBrains Mono", monospace; font-size: 10.5px; color: #94A3B8; }
-        """
+        acc = "#00E5FF"
+        brand_k = "AITHERIUM"
+        try:
+            for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+                if p.is_file():
+                    d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(d, dict) and "garg" in f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')}".lower():
+                        acc = "#F4B740"
+                        brand_k = "GARGBOT"
+                        break
+            dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+        except Exception:
+            pass
+        h = acc.lstrip("#")
+        ar, ag, ab = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)) if len(h) == 6 else (0, 229, 255)
+        css = f"""
+        window.awnix-manual-win {{ background-color: transparent; }}
+        .obs-shell {{ background-color: rgba(7, 8, 11, 0.96); border: 1px solid rgba(255, 255, 255, 0.11); border-top: 2px solid {acc}; border-radius: 14px; color: #F1F5F9; font-family: "Inter", "Noto Sans", sans-serif; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82); }}
+        .obs-head {{ background-color: rgba(12, 14, 19, 0.94); border-bottom: 1px solid rgba(255, 255, 255, 0.08); border-top-left-radius: 14px; border-top-right-radius: 14px; padding: 11px 15px; }}
+        .obs-title {{ font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; letter-spacing: 1.4px; color: {acc}; }}
+        .obs-entry {{ background-color: #07080B; border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 8px; padding: 5px 10px; color: #F8FAFC; caret-color: {acc}; }}
+        .obs-entry:focus-within {{ border-color: {acc}; }}
+        .obs-btn {{ background-color: rgba({ar},{ag},{ab},0.14); background-image: none; color: {acc}; border: 1px solid rgba({ar},{ag},{ab},0.48); border-radius: 7px; padding: 5px 11px; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; }}
+        .obs-btn:hover {{ background-color: rgba({ar},{ag},{ab},0.24); border-color: {acc}; color: #FFFFFF; }}
+        .obs-sec-btn {{ background-color: #0C0E13; background-image: none; color: #CBD5E1; border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 600; }}
+        .obs-sec-btn:hover {{ border-color: rgba({ar},{ag},{ab},0.45); color: #FFFFFF; }}
+        .obs-sidebar {{ background-color: rgba(9, 11, 16, 0.94); border-right: 1px solid rgba(255, 255, 255, 0.08); min-width: 224px; }}
+        row.obs-topic {{ padding: 8px 12px; margin: 2px 6px; border-radius: 7px; border: 1px solid transparent; }}
+        row.obs-topic:hover {{ background-color: rgba(255, 255, 255, 0.04); }}
+        row.obs-topic:selected {{ background-color: rgba({ar},{ag},{ab},0.12); border-color: rgba({ar},{ag},{ab},0.48); color: {acc}; }}
+        textview.obs-body, textview.obs-body > text {{ background-color: #07080B; color: #E2E8F0; font-family: "Inter", sans-serif; font-size: 13px; padding: 14px; }}
+        .obs-foot {{ background-color: rgba(12, 14, 19, 0.94); border-top: 1px solid rgba(255, 255, 255, 0.08); border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; padding: 7px 15px; font-family: "JetBrains Mono", monospace; font-size: 10px; color: #64748B; }}
+        """.encode("utf-8")
         prov = Gtk.CssProvider()
         prov.load_from_data(css)
         disp = Gdk.Display.get_default()
@@ -359,7 +386,7 @@ def _run_gui(initial_topic: Optional[str] = None, initial_query: str = "") -> in
 
         head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         head.add_css_class("obs-head")
-        tlbl = Gtk.Label(label="LIVING MANUAL · AITHEROS / AWNIX", xalign=0.0)
+        tlbl = Gtk.Label(label=f"◈ {brand_k} // LIVING MANUAL", xalign=0.0)
         tlbl.add_css_class("obs-title")
         search_e = Gtk.Entry()
         search_e.add_css_class("obs-entry")
