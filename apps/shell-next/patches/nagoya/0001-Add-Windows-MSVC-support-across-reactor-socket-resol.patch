@@ -1,0 +1,1573 @@
+From ba9c69cc480de2010505e089016dffe44e7b0825 Mon Sep 17 00:00:00 2001
+From: aither-wzns <david@aitherium.com>
+Date: Mon, 14 Dec 2026 07:16:55 -0800
+Subject: [PATCH 1/2] Add Windows MSVC support across reactor, socket, resolve,
+ and signal
+
+---
+ src/io.rs                     |  10 +-
+ src/net.rs                    |  11 +-
+ src/reactor/driver.rs         |  49 ++--
+ src/reactor/poller.rs         | 335 +++++++++++++++++++++++++-
+ src/reactor/socket.rs         | 429 ++++++++++++++++++++++++++++++----
+ src/reactor/testing.rs        |  82 +++++--
+ src/resolve.rs                |  74 +++++-
+ src/signal.rs                 |  96 ++++++++
+ tests/process.rs              |   2 +
+ tests/reactor_driver.rs       |  10 +-
+ tests/reactor_net.rs          |   1 +
+ tests/reactor_unix.rs         |   2 +
+ tests/reactor_write_counts.rs |   2 +-
+ tests/support/mod.rs          |  92 ++++++--
+ 14 files changed, 1070 insertions(+), 125 deletions(-)
+
+diff --git a/src/io.rs b/src/io.rs
+index a07c4b1..835974f 100644
+--- a/src/io.rs
++++ b/src/io.rs
+@@ -314,7 +314,13 @@ impl StreamError {
+     /// the number differs: 11 on Linux, 35 on the BSDs and macOS. A consumer
+     /// that does have libc should build the value from its own constant; this
+     /// exists for one that does not.
+-    pub const WOULD_BLOCK: Self = Self(if cfg!(target_os = "linux") { 11 } else { 35 });
++    pub const WOULD_BLOCK: Self = Self(if cfg!(target_os = "linux") {
++        11
++    } else if cfg!(target_os = "windows") {
++        140
++    } else {
++        35
++    });
+ 
+     /// `EINTR`, which is 4 on every target this supports.
+     pub const INTERRUPTED: Self = Self(4);
+@@ -336,7 +342,7 @@ impl StreamError {
+     /// call returns.
+     #[must_use]
+     pub const fn would_block(self) -> bool {
+-        self.0 == 11 || self.0 == 35
++        self.0 == 11 || self.0 == 35 || self.0 == 140 || self.0 == 10035
+     }
+ 
+     /// Whether a signal cut the call short and it can be retried as-is.
+diff --git a/src/net.rs b/src/net.rs
+index b820eb8..cae48fd 100644
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -1216,15 +1216,14 @@ mod accept_recovery_tests {
+     }
+ 
+     fn wait_for_peer(listener: &TcpListener) {
+-        let mut readiness = libc::pollfd {
++        let mut readiness = [eko::poll::PollFd {
+             fd: listener.inner.raw(),
+-            events: libc::POLLIN,
++            events: eko::poll::POLLIN,
+             revents: 0,
+-        };
+-        // SAFETY: readiness is one live pollfd and the listener owns its fd.
+-        let ready = unsafe { libc::poll(&mut readiness, 1, 1000) };
++        }];
++        let ready = eko::poll::poll(&mut readiness, 1000).expect("poll");
+         assert_eq!(ready, 1, "peer did not reach the accept queue");
+-        assert_ne!(readiness.revents & libc::POLLIN, 0);
++        assert_ne!(readiness[0].revents & eko::poll::POLLIN, 0);
+     }
+ 
+     fn accepted_port(result: Poll<Result<(TcpStream, Addr)>>) -> u16 {
+diff --git a/src/reactor/driver.rs b/src/reactor/driver.rs
+index ec20b51..629a845 100644
+--- a/src/reactor/driver.rs
++++ b/src/reactor/driver.rs
+@@ -354,19 +354,18 @@ impl Registration {
+     /// speculative call skippable: measured at 1.24 wasted reads per message
+     /// across eight connections, 38 percent of all reads.
+     pub fn take_readable_or_park(&self, waker: &Waker) -> bool {
+-        let mut wakers = self.slot.wakers.lock();
+-        // A hung-up descriptor is permanently worth reading: `recv` answers 0
+-        // rather than `EWOULDBLOCK`, so this neither spins nor costs a wasted
+-        // syscall. It is checked because the hang-up may have arrived on the
+-        // same edge as the last of the data, and that read cleared `readable`.
+-        if wakers.readable || wakers.hangup {
+-            wakers.readable = false;
+-            return true;
+-        }
+-        match &wakers.reader {
+-            Some(existing) if existing.will_wake(waker) => {}
+-            _ => wakers.reader = Some(waker.clone()),
++        {
++            let mut wakers = self.slot.wakers.lock();
++            if wakers.readable || wakers.hangup {
++                wakers.readable = false;
++                return true;
++            }
++            match &wakers.reader {
++                Some(existing) if existing.will_wake(waker) => {}
++                _ => wakers.reader = Some(waker.clone()),
++            }
+         }
++        self.shared.poller.rearm_readable(self.fd);
+         false
+     }
+ 
+@@ -403,6 +402,8 @@ impl Registration {
+         // A waker can execute arbitrary code; invoke it outside the lock.
+         if ready {
+             waker.wake_by_ref();
++        } else {
++            self.shared.poller.rearm_readable(self.fd);
+         }
+     }
+ 
+@@ -454,11 +455,14 @@ impl Registration {
+                 Some(_) => parked,
+                 None => {
+                     accept.waiting.push((id, parked));
++                    drop(wakers);
++                    self.shared.poller.rearm_readable(self.fd);
+                     return None;
+                 }
+             };
+             drop(wakers);
+             drop(previous);
++            self.shared.poller.rearm_readable(self.fd);
+             return None;
+         }
+     }
+@@ -482,15 +486,18 @@ impl Registration {
+     /// The write side's twin of [`Self::take_readable_or_park`], and the thing
+     /// that lets a write skip the syscall whose only job was to be rejected.
+     pub fn take_writable_or_park(&self, waker: &Waker) -> bool {
+-        let mut wakers = self.slot.wakers.lock();
+-        if wakers.writable {
+-            wakers.writable = false;
+-            return true;
+-        }
+-        match &wakers.writer {
+-            Some(existing) if existing.will_wake(waker) => {}
+-            _ => wakers.writer = Some(waker.clone()),
++        {
++            let mut wakers = self.slot.wakers.lock();
++            if wakers.writable {
++                wakers.writable = false;
++                return true;
++            }
++            match &wakers.writer {
++                Some(existing) if existing.will_wake(waker) => {}
++                _ => wakers.writer = Some(waker.clone()),
++            }
+         }
++        self.shared.poller.rearm_writable(self.fd);
+         false
+     }
+ 
+@@ -517,6 +524,8 @@ impl Registration {
+         };
+         if ready {
+             waker.wake_by_ref();
++        } else {
++            self.shared.poller.rearm_writable(self.fd);
+         }
+     }
+ 
+diff --git a/src/reactor/poller.rs b/src/reactor/poller.rs
+index 3fa497f..d72dca9 100644
+--- a/src/reactor/poller.rs
++++ b/src/reactor/poller.rs
+@@ -134,6 +134,18 @@ impl Poller {
+     pub fn wake(&self) -> Result<()> {
+         self.0.wake()
+     }
++
++    #[inline]
++    pub(crate) fn rearm_readable(&self, _fd: i32) {
++        #[cfg(target_os = "windows")]
++        self.0.rearm(_fd, true, false);
++    }
++
++    #[inline]
++    pub(crate) fn rearm_writable(&self, _fd: i32) {
++        #[cfg(target_os = "windows")]
++        self.0.rearm(_fd, false, true);
++    }
+ }
+ 
+ // --- eko ------------------------------------------------------------------
+@@ -227,7 +239,7 @@ mod sys {
+     }
+ }
+ 
+-#[cfg(not(target_os = "none"))]
++#[cfg(not(any(target_os = "none", target_os = "windows")))]
+ mod sys {
+     use alloc::vec::Vec;
+ 
+@@ -329,10 +341,331 @@ mod sys {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++mod sys {
++    use alloc::vec::Vec;
++    use core::mem;
++    use core::sync::atomic::{AtomicBool, Ordering};
++
++    use eko::libc_lite as libc;
++    use eko::libc_lite::win32::{
++        INVALID_SOCKET, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll, bind,
++        closesocket, connect, getsockname, ioctlsocket, recv, send, socket,
++    };
++
++    use super::super::error::{Errno, Result};
++    use super::{Event, Interest};
++
++    #[derive(Debug, Clone, Copy)]
++    struct Entry {
++        fd: i32,
++        token: u64,
++        interest: Interest,
++        armed_read: bool,
++        armed_write: bool,
++    }
++
++    #[derive(Debug)]
++    struct WakeSocket {
++        tx: SOCKET,
++        rx: SOCKET,
++        pending: AtomicBool,
++    }
++
++    impl WakeSocket {
++        fn new() -> Result<Self> {
++            libc::ensure_winsock();
++            let last_wsa = || Errno(libc::wsa_err_to_errno(unsafe { WSAGetLastError() }));
++
++            let rx = unsafe { socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
++            if rx == INVALID_SOCKET {
++                return Err(last_wsa());
++            }
++            let tx = unsafe { socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
++            if tx == INVALID_SOCKET {
++                let err = last_wsa();
++                unsafe { closesocket(rx) };
++                return Err(err);
++            }
++
++            let set_nonblock = |s: SOCKET| -> Result<()> {
++                let mut one: u32 = 1;
++                if unsafe { ioctlsocket(s, libc::FIONBIO, &mut one) } != 0 {
++                    Err(last_wsa())
++                } else {
++                    Ok(())
++                }
++            };
++            if let Err(err) = set_nonblock(rx).and_then(|()| set_nonblock(tx)) {
++                unsafe {
++                    closesocket(tx);
++                    closesocket(rx);
++                }
++                return Err(err);
++            }
++
++            let mut addr: libc::sockaddr_in = unsafe { mem::zeroed() };
++            addr.sin_family = libc::AF_INET as libc::sa_family_t;
++            addr.sin_port = 0;
++            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
++            let addr_len = mem::size_of::<libc::sockaddr_in>() as i32;
++            if unsafe { bind(rx, core::ptr::addr_of!(addr).cast(), addr_len) } != 0 {
++                let err = last_wsa();
++                unsafe {
++                    closesocket(tx);
++                    closesocket(rx);
++                }
++                return Err(err);
++            }
++
++            let mut bound: libc::sockaddr_in = unsafe { mem::zeroed() };
++            let mut bound_len = addr_len;
++            if unsafe { getsockname(rx, core::ptr::addr_of_mut!(bound).cast(), &mut bound_len) } != 0
++            {
++                let err = last_wsa();
++                unsafe {
++                    closesocket(tx);
++                    closesocket(rx);
++                }
++                return Err(err);
++            }
++            if unsafe { connect(tx, core::ptr::addr_of!(bound).cast(), bound_len) } != 0 {
++                let err = last_wsa();
++                unsafe {
++                    closesocket(tx);
++                    closesocket(rx);
++                }
++                return Err(err);
++            }
++
++            Ok(Self {
++                tx,
++                rx,
++                pending: AtomicBool::new(false),
++            })
++        }
++
++        fn wake(&self) -> Result<()> {
++            if !self.pending.swap(true, Ordering::AcqRel) {
++                let byte = [1u8; 1];
++                let sent = unsafe { send(self.tx, byte.as_ptr().cast(), 1, 0) };
++                if sent == SOCKET_ERROR {
++                    let wsa = unsafe { WSAGetLastError() };
++                    let errno = libc::wsa_err_to_errno(wsa);
++                    if errno != libc::EWOULDBLOCK {
++                        self.pending.store(false, Ordering::Release);
++                        return Err(Errno(errno));
++                    }
++                }
++            }
++            Ok(())
++        }
++
++        fn drain(&self) {
++            let mut buf = [0u8; 64];
++            loop {
++                let n = unsafe { recv(self.rx, buf.as_mut_ptr().cast(), buf.len() as i32, 0) };
++                if n <= 0 {
++                    break;
++                }
++            }
++            self.pending.store(false, Ordering::Release);
++        }
++    }
++
++    impl Drop for WakeSocket {
++        fn drop(&mut self) {
++            unsafe {
++                let _ = closesocket(self.tx);
++                let _ = closesocket(self.rx);
++            }
++        }
++    }
++
++    #[derive(Debug)]
++    pub(super) struct Poller {
++        entries: eko::thread::Mutex<Vec<Entry>>,
++        wake: WakeSocket,
++        waiting: AtomicBool,
++    }
++
++    impl Poller {
++        pub(super) fn new() -> Result<Self> {
++            Ok(Self {
++                entries: eko::thread::Mutex::new(Vec::new()),
++                wake: WakeSocket::new()?,
++                waiting: AtomicBool::new(false),
++            })
++        }
++
++        pub(super) fn add(&self, fd: i32, token: u64, interest: Interest) -> Result<()> {
++            let mut entries = self.entries.lock();
++            if entries.iter().any(|e| e.fd == fd) {
++                return Err(Errno(libc::EINVAL));
++            }
++            entries.push(Entry {
++                fd,
++                token,
++                interest,
++                armed_read: interest.readable,
++                armed_write: interest.writable,
++            });
++            drop(entries);
++            if self.waiting.load(Ordering::Acquire) {
++                let _ = self.wake.wake();
++            }
++            Ok(())
++        }
++
++        pub(super) fn modify(&self, fd: i32, token: u64, interest: Interest) -> Result<()> {
++            let mut entries = self.entries.lock();
++            let Some(entry) = entries.iter_mut().find(|e| e.fd == fd) else {
++                return Err(Errno(libc::EBADF));
++            };
++            entry.token = token;
++            entry.interest = interest;
++            entry.armed_read = interest.readable;
++            entry.armed_write = interest.writable;
++            drop(entries);
++            if self.waiting.load(Ordering::Acquire) {
++                let _ = self.wake.wake();
++            }
++            Ok(())
++        }
++
++        pub(super) fn remove(&self, fd: i32) -> Result<()> {
++            let mut entries = self.entries.lock();
++            if let Some(pos) = entries.iter().position(|e| e.fd == fd) {
++                entries.swap_remove(pos);
++            }
++            Ok(())
++        }
++
++        pub(super) fn rearm(&self, fd: i32, read: bool, write: bool) {
++            let mut changed = false;
++            {
++                let mut entries = self.entries.lock();
++                if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd) {
++                    if read && entry.interest.readable && !entry.armed_read {
++                        entry.armed_read = true;
++                        changed = true;
++                    }
++                    if write && entry.interest.writable && !entry.armed_write {
++                        entry.armed_write = true;
++                        changed = true;
++                    }
++                }
++            }
++            if changed && self.waiting.load(Ordering::Acquire) {
++                let _ = self.wake.wake();
++            }
++        }
++
++        pub(super) fn wait(&self, out: &mut Vec<Event>, timeout_ns: Option<u64>) -> Result<()> {
++            let timeout_ms = match timeout_ns {
++                None => -1,
++                Some(0) => 0,
++                Some(ns) => {
++                    let ms = ns.div_ceil(1_000_000);
++                    ms.min(i32::MAX as u64) as i32
++                }
++            };
++
++            let mut wsa_fds: Vec<WSAPOLLFD> = Vec::new();
++            let mut tokens: Vec<(i32, u64)> = Vec::new();
++            wsa_fds.push(WSAPOLLFD {
++                fd: self.wake.rx,
++                events: libc::POLLIN,
++                revents: 0,
++            });
++            struct WaitGuard<'a>(&'a AtomicBool);
++            impl Drop for WaitGuard<'_> {
++                fn drop(&mut self) {
++                    self.0.store(false, Ordering::Release);
++                }
++            }
++
++            self.waiting.store(true, Ordering::SeqCst);
++            let _guard = WaitGuard(&self.waiting);
++
++            {
++                let entries = self.entries.lock();
++                for entry in entries.iter() {
++                    let mut mask = 0i16;
++                    if entry.armed_read && entry.interest.readable {
++                        mask |= libc::POLLIN;
++                    }
++                    if entry.armed_write && entry.interest.writable {
++                        mask |= libc::POLLOUT;
++                    }
++                    if mask != 0 {
++                        wsa_fds.push(WSAPOLLFD {
++                            fd: (entry.fd as u32) as SOCKET,
++                            events: mask,
++                            revents: 0,
++                        });
++                        tokens.push((entry.fd, entry.token));
++                    }
++                }
++            }
++
++            let rc = unsafe { WSAPoll(wsa_fds.as_mut_ptr(), wsa_fds.len() as u32, timeout_ms) };
++            drop(_guard);
++
++            if rc == SOCKET_ERROR {
++                let errno = libc::wsa_err_to_errno(unsafe { WSAGetLastError() });
++                let err = Errno(errno);
++                if err.interrupted() {
++                    return Ok(());
++                }
++                return Err(err);
++            }
++
++            if (wsa_fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
++                self.wake.drain();
++            }
++
++            if rc > 0 {
++                let mut entries = self.entries.lock();
++                for (pfd, &(fd, token)) in wsa_fds[1..].iter().zip(tokens.iter()) {
++                    let flags = pfd.revents;
++                    if flags == 0 {
++                        continue;
++                    }
++                    let failed = (flags & (libc::POLLHUP | libc::POLLERR)) != 0;
++                    let readable = failed || (flags & libc::POLLIN) != 0;
++                    let writable = failed || (flags & libc::POLLOUT) != 0;
++                    if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token)
++                    {
++                        if readable {
++                            entry.armed_read = false;
++                        }
++                        if writable {
++                            entry.armed_write = false;
++                        }
++                    }
++                    out.push(Event {
++                        token,
++                        readable,
++                        writable,
++                        hangup: failed,
++                    });
++                }
++            }
++            Ok(())
++        }
++
++        pub(super) fn wake(&self) -> Result<()> {
++            self.wake.wake()
++        }
++    }
++}
++
+ #[cfg(all(test, feature = "std"))]
+ mod tests {
+     use super::*;
+     use crate::reactor::testing::{socket_pair, write_byte};
++    #[cfg(unix)]
+     use std::os::fd::AsRawFd;
+     use std::time::{Duration, Instant};
+ 
+diff --git a/src/reactor/socket.rs b/src/reactor/socket.rs
+index c8ba078..86bc048 100644
+--- a/src/reactor/socket.rs
++++ b/src/reactor/socket.rs
+@@ -37,17 +37,19 @@ use core::mem;
+ 
+ use super::error::{Errno, Result};
+ 
+-#[cfg(not(target_os = "none"))]
++#[cfg(not(any(target_os = "none", target_os = "windows")))]
+ mod libc {
+     pub use core::ffi::{c_int, c_void};
+     pub use eko::libc_lite::{
+         AF_INET, AF_INET6, AF_UNIX, EAFNOSUPPORT, EINPROGRESS, EINVAL, EMSGSIZE, ENAMETOOLONG,
+-        FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP,
+-        IPV6_V6ONLY, O_NONBLOCK, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_RCVBUF,
+-        SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, TCP_NODELAY, bind, close, connect, getpeername,
+-        getsockname, getsockopt, listen, recv, recvfrom, sa_family_t, send, sendto, setsockopt,
+-        sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, sockaddr_un, socket, socklen_t,
++        IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_ERROR, SO_RCVBUF, SO_REUSEADDR,
++        SO_REUSEPORT, SO_SNDBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, bind, close,
++        connect, getpeername, getsockname, getsockopt, listen, recv, sa_family_t, sendto,
++        setsockopt, sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, sockaddr_un, socket,
++        socklen_t,
+     };
++    #[cfg(not(target_os = "linux"))]
++    pub use eko::libc_lite::{FD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
+     #[cfg(target_os = "linux")]
+     pub use eko::libc_lite::{MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK, accept4};
+     #[cfg(target_os = "macos")]
+@@ -60,6 +62,7 @@ mod libc {
+ 
+     #[cfg(target_os = "linux")]
+     pub const MSG_TRUNC: c_int = 0x20;
++    pub const SO_EXCLUSIVEADDRUSE: c_int = !SO_REUSEADDR;
+     #[cfg(target_os = "macos")]
+     pub const MSG_TRUNC: c_int = 0x10;
+ 
+@@ -92,17 +95,20 @@ mod libc {
+         pub msg_flags: c_int,
+     }
+ 
++    #[cfg(not(target_os = "linux"))]
+     #[inline]
+     pub unsafe fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
+         unsafe { eko::libc_lite::fcntl3(fd, cmd, arg) }
+     }
+ 
++    #[cfg(not(target_os = "linux"))]
+     #[inline]
+     pub unsafe fn fcntl_get(fd: c_int, cmd: c_int) -> c_int {
+         unsafe { eko::libc_lite::fcntl2(fd, cmd) }
+     }
+ 
+     unsafe extern "C" {
++        #[cfg(not(target_os = "linux"))]
+         pub fn accept(socket: c_int, address: *mut sockaddr, address_len: *mut socklen_t) -> c_int;
+         pub fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> isize;
+         pub fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> isize;
+@@ -110,6 +116,322 @@ mod libc {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++mod libc {
++    pub use core::ffi::{c_int, c_void};
++    pub use eko::libc_lite::{
++        AF_INET, AF_INET6, AF_UNIX, EAFNOSUPPORT, EINPROGRESS, EINVAL, EMSGSIZE, ENAMETOOLONG,
++        FIONBIO, FIONREAD, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_ERROR,
++        SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY,
++        ensure_winsock, sa_family_t, set_errno, sockaddr, sockaddr_in, sockaddr_in6,
++        sockaddr_storage, socklen_t, win32, wsa_err_to_errno,
++    };
++
++    pub const MSG_TRUNC: c_int = 0x20;
++    pub const SO_EXCLUSIVEADDRUSE: c_int = !SO_REUSEADDR;
++
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    pub struct sockaddr_un {
++        pub sun_family: sa_family_t,
++        pub sun_path: [u8; 108],
++    }
++
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    pub struct iovec {
++        pub iov_base: *mut c_void,
++        pub iov_len: usize,
++    }
++
++    pub type MsgIovLen = usize;
++    pub type MsgControlLen = usize;
++
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    pub struct msghdr {
++        pub msg_name: *mut c_void,
++        pub msg_namelen: socklen_t,
++        pub msg_iov: *mut iovec,
++        pub msg_iovlen: MsgIovLen,
++        pub msg_control: *mut c_void,
++        pub msg_controllen: MsgControlLen,
++        pub msg_flags: c_int,
++    }
++
++    #[inline]
++    fn to_sock(fd: c_int) -> win32::SOCKET {
++        (fd as u32) as win32::SOCKET
++    }
++
++    #[inline]
++    fn record_wsa() {
++        let wsa = unsafe { win32::WSAGetLastError() };
++        set_errno(wsa_err_to_errno(wsa));
++    }
++
++    pub unsafe fn set_nonblocking(fd: c_int) -> c_int {
++        let mut one: u32 = 1;
++        let rc = unsafe { win32::ioctlsocket(to_sock(fd), FIONBIO, &mut one) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
++        ensure_winsock();
++        let s = unsafe { win32::socket(domain, ty, protocol) };
++        if s == win32::INVALID_SOCKET {
++            record_wsa();
++            -1
++        } else {
++            s as c_int
++        }
++    }
++
++    pub unsafe fn close(fd: c_int) -> c_int {
++        let rc = unsafe { win32::closesocket(to_sock(fd)) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
++        let rc = unsafe { win32::bind(to_sock(fd), addr.cast(), len) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn listen(fd: c_int, backlog: c_int) -> c_int {
++        let rc = unsafe { win32::listen(to_sock(fd), backlog) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
++        let s = unsafe { win32::accept(to_sock(fd), addr.cast(), len) };
++        if s == win32::INVALID_SOCKET {
++            record_wsa();
++            -1
++        } else {
++            s as c_int
++        }
++    }
++
++    pub unsafe fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
++        let rc = unsafe { win32::connect(to_sock(fd), addr.cast(), len) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn getsockname(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
++        let rc = unsafe { win32::getsockname(to_sock(fd), addr.cast(), len) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn getpeername(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
++        let rc = unsafe { win32::getpeername(to_sock(fd), addr.cast(), len) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn getsockopt(
++        fd: c_int,
++        level: c_int,
++        optname: c_int,
++        optval: *mut c_void,
++        optlen: *mut socklen_t,
++    ) -> c_int {
++        let rc = unsafe { win32::getsockopt(to_sock(fd), level, optname, optval, optlen) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn setsockopt(
++        fd: c_int,
++        level: c_int,
++        optname: c_int,
++        optval: *const c_void,
++        optlen: socklen_t,
++    ) -> c_int {
++        let rc = unsafe { win32::setsockopt(to_sock(fd), level, optname, optval, optlen) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            0
++        }
++    }
++
++    pub unsafe fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
++        let capped = len.min(i32::MAX as usize) as i32;
++        let rc = unsafe { win32::recv(to_sock(fd), buf, capped, flags) };
++        if rc == win32::SOCKET_ERROR {
++            record_wsa();
++            -1
++        } else {
++            rc as isize
++        }
++    }
++
++    pub unsafe fn sendto(
++        fd: c_int,
++        buf: *const c_void,
++        len: usize,
++        flags: c_int,
++        addr: *const sockaddr,
++        addrlen: socklen_t,
++    ) -> isize {
++        let capped = len.min(i32::MAX as usize) as i32;
++        let rc = unsafe { win32::sendto(to_sock(fd), buf, capped, flags, addr.cast(), addrlen) };
++        if rc == win32::SOCKET_ERROR {
++            record_wsa();
++            -1
++        } else {
++            rc as isize
++        }
++    }
++
++    pub unsafe fn sendmsg(fd: c_int, msg: *const msghdr, _flags: c_int) -> isize {
++        if msg.is_null() {
++            set_errno(EINVAL);
++            return -1;
++        }
++        let hdr = unsafe { &*msg };
++        if hdr.msg_iov.is_null() || hdr.msg_iovlen == 0 {
++            let mut sent: u32 = 0;
++            let rc = unsafe {
++                win32::WSASend(
++                    to_sock(fd),
++                    core::ptr::null(),
++                    0,
++                    &mut sent,
++                    0,
++                    core::ptr::null_mut(),
++                    core::ptr::null(),
++                )
++            };
++            if rc != 0 {
++                record_wsa();
++                return -1;
++            }
++            return sent as isize;
++        }
++        let iovs = unsafe { core::slice::from_raw_parts(hdr.msg_iov, hdr.msg_iovlen) };
++        let mut wsabufs = [win32::WSABUF {
++            len: 0,
++            buf: core::ptr::null_mut(),
++        }; 2];
++        let count = iovs.len().min(2);
++        for i in 0..count {
++            wsabufs[i] = win32::WSABUF {
++                len: iovs[i].iov_len.min(u32::MAX as usize) as u32,
++                buf: iovs[i].iov_base.cast(),
++            };
++        }
++        let mut sent: u32 = 0;
++        let rc = unsafe {
++            win32::WSASend(
++                to_sock(fd),
++                wsabufs.as_ptr(),
++                count as u32,
++                &mut sent,
++                0,
++                core::ptr::null_mut(),
++                core::ptr::null(),
++            )
++        };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            sent as isize
++        }
++    }
++
++    pub unsafe fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> isize {
++        if msg.is_null() {
++            set_errno(EINVAL);
++            return -1;
++        }
++        let hdr = unsafe { &mut *msg };
++        hdr.msg_flags = 0;
++        let (ptr, len) = if hdr.msg_iov.is_null() || hdr.msg_iovlen == 0 {
++            (core::ptr::null_mut(), 0usize)
++        } else {
++            let iov = unsafe { &*hdr.msg_iov };
++            (iov.iov_base, iov.iov_len)
++        };
++        let capped = len.min(i32::MAX as usize) as i32;
++        let rc = unsafe {
++            win32::recvfrom(
++                to_sock(fd),
++                ptr,
++                capped,
++                flags,
++                hdr.msg_name,
++                core::ptr::addr_of_mut!(hdr.msg_namelen),
++            )
++        };
++        if rc == win32::SOCKET_ERROR {
++            let wsa = unsafe { win32::WSAGetLastError() };
++            if wsa == 10040 && len > 0 {
++                hdr.msg_flags |= MSG_TRUNC;
++                return capped as isize;
++            }
++            set_errno(wsa_err_to_errno(wsa));
++            -1
++        } else {
++            rc as isize
++        }
++    }
++
++    pub unsafe fn ioctl(fd: c_int, request: c_int, out: *mut c_int) -> c_int {
++        let mut val: u32 = 0;
++        let rc = unsafe { win32::ioctlsocket(to_sock(fd), request, &mut val) };
++        if rc != 0 {
++            record_wsa();
++            -1
++        } else {
++            if !out.is_null() {
++                unsafe { *out = val.min(i32::MAX as u32) as c_int };
++            }
++            0
++        }
++    }
++}
++
+ #[cfg(target_os = "none")]
+ mod libc {
+     pub use core::ffi::{c_int, c_void};
+@@ -124,6 +446,7 @@ mod libc {
+ 
+     pub const FIONREAD: u64 = 0x541B;
+     pub const MSG_TRUNC: c_int = 0x20;
++    pub const SO_EXCLUSIVEADDRUSE: c_int = !SO_REUSEADDR;
+     pub const SO_NOSIGPIPE: c_int = 0x1022;
+ 
+     #[repr(C)]
+@@ -761,24 +1084,32 @@ impl StreamSetup {
+ 
+ #[cfg(not(any(target_os = "linux", target_os = "none")))]
+ fn set_stream_flags(fd: Fd) -> Result<Fd> {
+-    // SAFETY: `fd` owns the fresh descriptor, including on error.
+-    unsafe {
+-        let flags = check(libc::fcntl_get(fd.raw(), libc::F_GETFL))?;
+-        check(libc::fcntl(
+-            fd.raw(),
+-            libc::F_SETFL,
+-            flags | libc::O_NONBLOCK,
+-        ))?;
+-        let flags = check(libc::fcntl_get(fd.raw(), libc::F_GETFD))?;
+-        check(libc::fcntl(
+-            fd.raw(),
+-            libc::F_SETFD,
+-            flags | libc::FD_CLOEXEC,
+-        ))?;
+-    }
+-    // Linux uses MSG_NOSIGNAL when sending; other targets set this option.
+-    let _ = set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, true);
+-    Ok(fd)
++    #[cfg(target_os = "windows")]
++    {
++        check(unsafe { libc::set_nonblocking(fd.raw()) })?;
++        Ok(fd)
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        // SAFETY: `fd` owns the fresh descriptor, including on error.
++        unsafe {
++            let flags = check(libc::fcntl_get(fd.raw(), libc::F_GETFL))?;
++            check(libc::fcntl(
++                fd.raw(),
++                libc::F_SETFL,
++                flags | libc::O_NONBLOCK,
++            ))?;
++            let flags = check(libc::fcntl_get(fd.raw(), libc::F_GETFD))?;
++            check(libc::fcntl(
++                fd.raw(),
++                libc::F_SETFD,
++                flags | libc::FD_CLOEXEC,
++            ))?;
++        }
++        // Linux uses MSG_NOSIGNAL when sending; other targets set this option.
++        let _ = set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, true);
++        Ok(fd)
++    }
+ }
+ 
+ /// Create a non-blocking stream socket for `addr`'s family.
+@@ -843,12 +1174,7 @@ fn datagram_socket(addr: &Addr) -> Result<Fd> {
+         // Take ownership before setting flags so every failure closes it.
+         // SAFETY: this is a fresh descriptor owned exclusively here.
+         let fd = unsafe { Fd::from_raw(raw) };
+-        let flags = check(unsafe { libc::fcntl_get(fd.raw(), libc::F_GETFL) })?;
+-        check(unsafe { libc::fcntl(fd.raw(), libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+-        let flags = check(unsafe { libc::fcntl_get(fd.raw(), libc::F_GETFD) })?;
+-        check(unsafe { libc::fcntl(fd.raw(), libc::F_SETFD, flags | libc::FD_CLOEXEC) })?;
+-        set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, true)?;
+-        fd
++        set_stream_flags(fd)?
+     };
+ 
+     // An explicit IPv6 socket stays IPv6. Callers that need both families
+@@ -939,28 +1265,28 @@ impl TcpSocket {
+ 
+     pub(crate) fn connect_with_setup(addr: Addr, setup: StreamSetup) -> Result<Self> {
+         let fd = stream_socket(&addr, setup)?;
++        let socket = Self(fd);
++        // Set TCP_NODELAY before starting a non-blocking connect (Winsock can
++        // reject TCP_NODELAY with WSAEINVAL while a connect is still in flight).
++        if addr.family() != libc::AF_UNIX {
++            socket.set_nodelay(true)?;
++        }
+         // SAFETY: zeroed storage, then written by `write_to` for this family.
+         let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+         let len = addr.write_to(&mut storage);
+ 
+         // SAFETY: `storage` holds a valid address of `len` bytes.
+-        let result = unsafe { libc::connect(fd.raw(), core::ptr::addr_of!(storage).cast(), len) };
++        let result =
++            unsafe { libc::connect(socket.raw(), core::ptr::addr_of!(storage).cast(), len) };
+         if result < 0 {
+             let error = crate::reactor::error::last();
+             // Expected: the handshake is in flight.
+-            if error.0 != libc::EINPROGRESS {
++            if error.0 != libc::EINPROGRESS
++                && !(cfg!(target_os = "windows") && error.would_block())
++            {
+                 return Err(error);
+             }
+         }
+-
+-        let socket = Self(fd);
+-        // `TCP_NODELAY` lives at `IPPROTO_TCP`, and asking for it on an
+-        // `AF_UNIX` descriptor fails `ENOPROTOOPT`. Unconditionally, the `?`
+-        // would turn a connect that actually worked into an error naming a
+-        // socket option, which points nowhere near the cause.
+-        if addr.family() != libc::AF_UNIX {
+-            socket.set_nodelay(true)?;
+-        }
+         Ok(socket)
+     }
+ 
+@@ -985,6 +1311,8 @@ impl TcpSocket {
+         if value == 0 {
+             Ok(())
+         } else {
++            #[cfg(target_os = "windows")]
++            let value = libc::wsa_err_to_errno(value);
+             Err(Errno(value))
+         }
+     }
+@@ -1283,6 +1611,8 @@ impl UdpSocket {
+         if value == 0 {
+             Ok(())
+         } else {
++            #[cfg(target_os = "windows")]
++            let value = libc::wsa_err_to_errno(value);
+             Err(Errno(value))
+         }
+     }
+@@ -1463,10 +1793,19 @@ impl TcpListener {
+         // connections drain through TIME_WAIT. There is no TIME_WAIT on a Unix
+         // socket and no option to ask about, so it is not asked for.
+         if family != libc::AF_UNIX {
+-            set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEADDR, true)?;
+-        }
+-        if reuse_port {
+-            set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEPORT, true)?;
++            #[cfg(target_os = "windows")]
++            if reuse_port {
++                set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEADDR, true)?;
++            } else {
++                set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_EXCLUSIVEADDRUSE, true)?;
++            }
++            #[cfg(not(target_os = "windows"))]
++            {
++                set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEADDR, true)?;
++                if reuse_port {
++                    set_flag(fd.raw(), libc::SOL_SOCKET, libc::SO_REUSEPORT, true)?;
++                }
++            }
+         }
+ 
+         // SAFETY: zeroed storage, then written by `write_to`.
+diff --git a/src/reactor/testing.rs b/src/reactor/testing.rs
+index f566e76..fe11b82 100644
+--- a/src/reactor/testing.rs
++++ b/src/reactor/testing.rs
+@@ -8,30 +8,68 @@
+ // crate-wide deny is lifted here for the same reason as in `poller`.
+ #![allow(unsafe_code)]
+ 
+-use eko::libc_lite as libc;
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+-
+-/// A connected pair of non-blocking Unix sockets.
+-pub(super) fn socket_pair() -> (OwnedFd, OwnedFd) {
+-    let mut fds = [0i32; 2];
+-    // SAFETY: `fds` is a live array of two ints, which is what socketpair fills.
+-    let result = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+-    assert_eq!(result, 0, "socketpair failed");
+-    for fd in fds {
+-        // SAFETY: `fd` is a descriptor socketpair just returned.
+-        unsafe {
+-            let flags = libc::fcntl2(fd, libc::F_GETFL);
+-            libc::fcntl3(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++#[cfg(unix)]
++mod imp {
++    use eko::libc_lite as libc;
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++
++    /// A connected pair of non-blocking Unix sockets.
++    pub(in crate::reactor) fn socket_pair() -> (OwnedFd, OwnedFd) {
++        let mut fds = [0i32; 2];
++        // SAFETY: `fds` is a live array of two ints, which is what socketpair fills.
++        let result =
++            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
++        assert_eq!(result, 0, "socketpair failed");
++        for fd in fds {
++            // SAFETY: `fd` is a descriptor socketpair just returned.
++            unsafe {
++                let flags = libc::fcntl2(fd, libc::F_GETFL);
++                libc::fcntl3(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++            }
+         }
++        // SAFETY: both descriptors are fresh and owned exclusively here.
++        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
++    }
++
++    /// Write a single byte, to make the other end readable.
++    pub(in crate::reactor) fn write_byte(fd: &OwnedFd) {
++        let byte = b"x";
++        // SAFETY: writing one byte from a live buffer to a valid descriptor.
++        let written =
++            unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast::<libc::c_void>(), 1) };
++        assert_eq!(written, 1, "write failed");
+     }
+-    // SAFETY: both descriptors are fresh and owned exclusively here.
+-    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+ }
+ 
+-/// Write a single byte, to make the other end readable.
+-pub(super) fn write_byte(fd: &OwnedFd) {
+-    let byte = b"x";
+-    // SAFETY: writing one byte from a live buffer to a valid descriptor.
+-    let written = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast::<libc::c_void>(), 1) };
+-    assert_eq!(written, 1, "write failed");
++#[cfg(windows)]
++mod imp {
++    use std::io::Write as _;
++    use std::net::{TcpListener, TcpStream};
++    use std::os::windows::io::AsRawSocket;
++
++    pub(in crate::reactor) struct TestSocket(TcpStream);
++
++    impl TestSocket {
++        pub(in crate::reactor) fn as_raw_fd(&self) -> i32 {
++            self.0.as_raw_socket() as i32
++        }
++    }
++
++    pub(in crate::reactor) fn socket_pair() -> (TestSocket, TestSocket) {
++        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
++        let addr = listener.local_addr().expect("local_addr");
++        let a = TcpStream::connect(addr).expect("connect loopback");
++        let (b, _) = listener.accept().expect("accept loopback");
++        a.set_nonblocking(true).expect("nonblocking a");
++        b.set_nonblocking(true).expect("nonblocking b");
++        (TestSocket(a), TestSocket(b))
++    }
++
++    pub(in crate::reactor) fn write_byte(fd: &TestSocket) {
++        let mut s = &fd.0;
++        let written = s.write(b"x").expect("write");
++        assert_eq!(written, 1, "write failed");
++    }
+ }
++
++pub(super) use imp::{socket_pair, write_byte};
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 97e40d5..7e9e0ed 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -76,7 +76,17 @@ pub fn resolve(host: &str, port: u16) -> core::result::Result<alloc::vec::Vec<Ad
+         ]);
+     }
+ 
+-    if let Ok(contents) = eko::file::read_to_string("/etc/hosts") {
++    #[cfg(not(target_os = "windows"))]
++    let hosts_path: alloc::string::String = alloc::string::String::from("/etc/hosts");
++    #[cfg(target_os = "windows")]
++    let hosts_path: alloc::string::String = {
++        let root = eko::env::var_os("SystemRoot")
++            .and_then(|v| core::str::from_utf8(&v).ok().map(alloc::string::String::from))
++            .unwrap_or_else(|| alloc::string::String::from("C:/Windows"));
++        alloc::format!("{root}\\System32\\drivers\\etc\\hosts")
++    };
++
++    if let Ok(contents) = eko::file::read_to_string(&hosts_path) {
+         let mut found = Vec::new();
+         for line in contents.lines() {
+             let line = line.split('#').next().unwrap_or("").trim();
+@@ -139,6 +149,7 @@ fn ip_to_addr(ip: core::net::IpAddr, port: u16) -> Addr {
+ 
+ fn load_nameservers() -> Vec<core::net::SocketAddr> {
+     let mut servers = Vec::new();
++    #[cfg(not(target_os = "windows"))]
+     if let Ok(contents) = eko::file::read_to_string("/etc/resolv.conf") {
+         for line in contents.lines() {
+             let line = line.split('#').next().unwrap_or("").trim();
+@@ -160,6 +171,8 @@ fn load_nameservers() -> Vec<core::net::SocketAddr> {
+             }
+         }
+     }
++    #[cfg(target_os = "windows")]
++    load_windows_nameservers(&mut servers);
+     let fb1 = core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
+         core::net::Ipv4Addr::new(169, 254, 169, 253),
+         53,
+@@ -177,6 +190,65 @@ fn load_nameservers() -> Vec<core::net::SocketAddr> {
+     servers
+ }
+ 
++#[cfg(target_os = "windows")]
++fn load_windows_nameservers(servers: &mut Vec<core::net::SocketAddr>) {
++    #[repr(C)]
++    struct IpAddrString {
++        next: *const IpAddrString,
++        ip_address: [u8; 16],
++        ip_mask: [u8; 16],
++        context: u32,
++    }
++    #[repr(C)]
++    struct FixedInfo {
++        host_name: [u8; 132],
++        domain_name: [u8; 132],
++        current_dns_server: *const IpAddrString,
++        dns_server_list: IpAddrString,
++        node_type: u32,
++        scope_id: [u8; 260],
++        enable_routing: u32,
++        enable_proxy: u32,
++        enable_dns: u32,
++    }
++    #[link(name = "iphlpapi")]
++    unsafe extern "system" {
++        fn GetNetworkParams(fixed_info: *mut core::ffi::c_void, out_buf_len: *mut u32) -> u32;
++    }
++
++    const ERROR_BUFFER_OVERFLOW: u32 = 111;
++    let mut len: u32 = 0;
++    let rc = unsafe { GetNetworkParams(core::ptr::null_mut(), &mut len) };
++    if rc != ERROR_BUFFER_OVERFLOW && rc != 0 {
++        return;
++    }
++    let alloc_len = (len as usize).max(core::mem::size_of::<FixedInfo>());
++    let mut buf = alloc::vec![0u64; alloc_len.div_ceil(8)];
++    let mut cap = (buf.len() * 8) as u32;
++    if unsafe { GetNetworkParams(buf.as_mut_ptr().cast(), &mut cap) } != 0 {
++        return;
++    }
++    let info = unsafe { &*(buf.as_ptr().cast::<FixedInfo>()) };
++    let mut cur: *const IpAddrString = &info.dns_server_list;
++    while !cur.is_null() {
++        let entry = unsafe { &*cur };
++        let raw = &entry.ip_address;
++        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
++        if let Ok(s) = core::str::from_utf8(&raw[..end]) {
++            let s = s.trim();
++            if !s.is_empty() {
++                if let Ok(ip) = s.parse::<core::net::IpAddr>() {
++                    let addr = core::net::SocketAddr::new(ip, 53);
++                    if !servers.contains(&addr) {
++                        servers.push(addr);
++                    }
++                }
++            }
++        }
++        cur = entry.next;
++    }
++}
++
+ fn next_dns_txid(salt: u16) -> u16 {
+     static SEQ: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0x4123);
+     let seq = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+diff --git a/src/signal.rs b/src/signal.rs
+index 81c6236..203e8a6 100644
+--- a/src/signal.rs
++++ b/src/signal.rs
+@@ -829,6 +829,7 @@ mod std_signal {
+     }
+ }
+ 
++#[cfg(not(target_os = "windows"))]
+ mod eko_signal {
+     use core::future::Future;
+     use core::pin::Pin;
+@@ -1130,4 +1131,99 @@ mod eko_signal {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++mod eko_signal {
++    use core::future::Future;
++    use core::pin::Pin;
++    use core::task::{Context, Poll};
++
++    use crate::reactor::driver::Handle;
++    use crate::reactor::error::{Errno, Result};
++
++    /// Which signal a [`Signal`] waits for.
++    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
++    pub struct SignalKind(i32);
++
++    impl SignalKind {
++        /// `SIGHUP`.
++        #[must_use]
++        pub const fn hangup() -> Self {
++            Self(eko::libc_lite::SIGHUP)
++        }
++
++        /// `SIGINT`.
++        #[must_use]
++        pub const fn interrupt() -> Self {
++            Self(eko::libc_lite::SIGINT)
++        }
++
++        /// `SIGTERM`.
++        #[must_use]
++        pub const fn terminate() -> Self {
++            Self(eko::libc_lite::SIGTERM)
++        }
++
++        /// An arbitrary signal number.
++        #[must_use]
++        pub const fn from_raw(signo: i32) -> Self {
++            Self(signo)
++        }
++
++        /// The signal number.
++        #[must_use]
++        pub const fn as_raw(self) -> i32 {
++            self.0
++        }
++    }
++
++    /// A waiter for one signal (unsupported on Windows; `Signal::new` returns `ENOSYS`).
++    #[derive(Debug)]
++    pub struct Signal {
++        kind: SignalKind,
++    }
++
++    impl Signal {
++        /// Wait for `kind` on `handle`'s reactor. Returns `ENOSYS` on Windows.
++        pub fn new(_kind: SignalKind, _handle: &Handle) -> Result<Self> {
++            Err(Errno(eko::libc_lite::ENOSYS))
++        }
++
++        /// The signal this waiter was created for.
++        #[must_use]
++        pub fn kind(&self) -> SignalKind {
++            self.kind
++        }
++
++        /// Complete the next time this signal is delivered.
++        pub fn recv(&mut self) -> Recv<'_> {
++            Recv { signal: self }
++        }
++    }
++
++    /// A poll of [`Signal::recv`].
++    #[must_use = "a signal is not waited for until the future is polled"]
++    pub struct Recv<'a> {
++        signal: &'a mut Signal,
++    }
++
++    impl Future for Recv<'_> {
++        type Output = Result<SignalKind>;
++
++        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
++            let _ = self.signal.kind;
++            Poll::Ready(Err(Errno(eko::libc_lite::ENOSYS)))
++        }
++    }
++
++    /// tokio-compatible unix signal helpers.
++    pub mod unix {
++        pub use super::{Signal, SignalKind};
++
++        /// Wait for `kind` on the reactor behind `handle`.
++        pub fn signal(kind: SignalKind, handle: &crate::reactor::Handle) -> super::Result<Signal> {
++            Signal::new(kind, handle)
++        }
++    }
++}
++
+ pub use self::eko_signal::*;
+diff --git a/tests/process.rs b/tests/process.rs
+index a9733b1..8c52d51 100644
+--- a/tests/process.rs
++++ b/tests/process.rs
+@@ -1,3 +1,5 @@
++#![cfg(unix)]
++
+ //! Child processes, through the public API, under three executors.
+ //!
+ //! The executor is the variable that matters here. A child's pipes and its
+diff --git a/tests/reactor_driver.rs b/tests/reactor_driver.rs
+index 42070e2..6e0dd56 100644
+--- a/tests/reactor_driver.rs
++++ b/tests/reactor_driver.rs
+@@ -10,10 +10,11 @@ mod support;
+ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use core::task::Waker;
+ use nagoya::reactor::{Interest, Reactor};
++#[cfg(unix)]
+ use std::os::fd::AsRawFd;
+ use std::sync::Arc;
+ use std::time::Duration;
+-use support::{socket_pair, write_byte};
++use support::{drain_nonblocking, socket_pair, write_byte};
+ 
+ /// A waker that runs a closure. Local to this file: the crate does not export
+ /// one, and a test that needs to observe a wake needs exactly this much.
+@@ -175,12 +176,7 @@ fn socket_events_do_not_disturb_the_timer_deadline() {
+         let waker = waker_fn(|| {});
+         registration.poll_readable(&waker);
+         write_byte(&b);
+-        let mut drain = [0u8; 8];
+-        // SAFETY: reading into a live local buffer from a valid descriptor.
+-        #[allow(unsafe_code)]
+-        unsafe {
+-            libc::read(a.as_raw_fd(), drain.as_mut_ptr().cast::<libc::c_void>(), 8);
+-        }
++        drain_nonblocking(&a);
+     }
+     std::thread::sleep(Duration::from_millis(100));
+ 
+diff --git a/tests/reactor_net.rs b/tests/reactor_net.rs
+index ae4bfa8..97e5054 100644
+--- a/tests/reactor_net.rs
++++ b/tests/reactor_net.rs
+@@ -366,6 +366,7 @@ fn tcp_sees_eof_after_a_short_read() {
+ /// overhead against it, which would make the reported capacity larger than the
+ /// usable one and the assumption wrong in the dangerous direction. CI is Linux,
+ /// so this is where that gets answered rather than reasoned about.
++#[cfg(unix)]
+ #[test]
+ fn a_write_of_the_whole_send_buffer_fills_it() {
+     use nagoya::reactor::Addr;
+diff --git a/tests/reactor_unix.rs b/tests/reactor_unix.rs
+index a9bb8ae..962d43e 100644
+--- a/tests/reactor_unix.rs
++++ b/tests/reactor_unix.rs
+@@ -11,6 +11,8 @@
+ //! Both directions are here. Serving is the obvious half; connecting to a path
+ //! is the other one, and the half that gets skipped because it looks free.
+ 
++#![cfg(unix)]
++
+ use std::io::Write as _;
+ use std::os::unix::ffi::OsStrExt;
+ use std::path::{Path, PathBuf};
+diff --git a/tests/reactor_write_counts.rs b/tests/reactor_write_counts.rs
+index 227315f..c900515 100644
+--- a/tests/reactor_write_counts.rs
++++ b/tests/reactor_write_counts.rs
+@@ -6,7 +6,7 @@
+ //! silently, which is worse than a flake. Cargo runs each test binary in its
+ //! own process, so a file with one test in it is the isolation this needs.
+ 
+-#![cfg(feature = "syscall-counters")]
++#![cfg(all(unix, feature = "syscall-counters"))]
+ 
+ use nagoya::reactor::{Addr, Reactor, TcpStream, block_on_with, counters};
+ use std::io::Read as _;
+diff --git a/tests/support/mod.rs b/tests/support/mod.rs
+index 3cffc24..3fc0677 100644
+--- a/tests/support/mod.rs
++++ b/tests/support/mod.rs
+@@ -8,29 +8,81 @@
+ // crate-wide deny is lifted here for the same reason as in `poller`.
+ #![allow(unsafe_code, dead_code)]
+ 
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+-
+-/// A connected pair of non-blocking Unix sockets.
+-pub fn socket_pair() -> (OwnedFd, OwnedFd) {
+-    let mut fds = [0i32; 2];
+-    // SAFETY: `fds` is a live array of two ints, which is what socketpair fills.
+-    let result = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+-    assert_eq!(result, 0, "socketpair failed");
+-    for fd in fds {
+-        // SAFETY: `fd` is a descriptor socketpair just returned.
++#[cfg(unix)]
++mod imp {
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++
++    /// A connected pair of non-blocking Unix sockets.
++    pub fn socket_pair() -> (OwnedFd, OwnedFd) {
++        let mut fds = [0i32; 2];
++        // SAFETY: `fds` is a live array of two ints, which is what socketpair fills.
++        let result =
++            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
++        assert_eq!(result, 0, "socketpair failed");
++        for fd in fds {
++            // SAFETY: `fd` is a descriptor socketpair just returned.
++            unsafe {
++                let flags = libc::fcntl(fd, libc::F_GETFL);
++                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++            }
++        }
++        // SAFETY: both descriptors are fresh and owned exclusively here.
++        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
++    }
++
++    /// Write a single byte, to make the other end readable.
++    pub fn write_byte(fd: &OwnedFd) {
++        let byte = b"x";
++        // SAFETY: writing one byte from a live buffer to a valid descriptor.
++        let written =
++            unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast::<libc::c_void>(), 1) };
++        assert_eq!(written, 1, "write failed");
++    }
++
++    pub fn drain_nonblocking(fd: &OwnedFd) {
++        let mut drain = [0u8; 8];
+         unsafe {
+-            let flags = libc::fcntl(fd, libc::F_GETFL);
+-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++            libc::read(fd.as_raw_fd(), drain.as_mut_ptr().cast::<libc::c_void>(), 8);
+         }
+     }
+-    // SAFETY: both descriptors are fresh and owned exclusively here.
+-    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+ }
+ 
+-/// Write a single byte, to make the other end readable.
+-pub fn write_byte(fd: &OwnedFd) {
+-    let byte = b"x";
+-    // SAFETY: writing one byte from a live buffer to a valid descriptor.
+-    let written = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast::<libc::c_void>(), 1) };
+-    assert_eq!(written, 1, "write failed");
++#[cfg(windows)]
++mod imp {
++    use std::io::Write as _;
++    use std::net::{TcpListener, TcpStream};
++    use std::os::windows::io::AsRawSocket;
++
++    pub struct TestSocket(TcpStream);
++
++    impl TestSocket {
++        pub fn as_raw_fd(&self) -> i32 {
++            self.0.as_raw_socket() as i32
++        }
++    }
++
++    pub fn socket_pair() -> (TestSocket, TestSocket) {
++        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
++        let addr = listener.local_addr().expect("local_addr");
++        let a = TcpStream::connect(addr).expect("connect loopback");
++        let (b, _) = listener.accept().expect("accept loopback");
++        a.set_nonblocking(true).expect("nonblocking a");
++        b.set_nonblocking(true).expect("nonblocking b");
++        (TestSocket(a), TestSocket(b))
++    }
++
++    pub fn write_byte(fd: &TestSocket) {
++        let mut s = &fd.0;
++        let written = s.write(b"x").expect("write");
++        assert_eq!(written, 1, "write failed");
++    }
++
++    pub fn drain_nonblocking(fd: &TestSocket) {
++        use std::io::Read as _;
++        let mut drain = [0u8; 8];
++        let mut s = &fd.0;
++        let _ = s.read(&mut drain);
++    }
+ }
++
++pub use imp::{drain_nonblocking, socket_pair, write_byte};
+-- 
+2.52.0
+

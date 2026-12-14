@@ -1,0 +1,76 @@
+[package]
+name = "aitheros-shell"
+description = "Dual-runtime Tauri 2 companion shell for AitherOS (webview-runtime + blitz-runtime)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["blitz-inspector"]
+webview-runtime = ["dep:tauri", "tauri/wry"]
+tauri-shell = ["dep:tauri", "izumo?/tauri-compat"]
+blitz-runtime = [
+    "dep:blitz-control-protocol",
+    "dep:blitz-dom",
+    "dep:blitz-html",
+    "dep:blitz-script",
+    "dep:blitz-traits",
+    "dep:ps-boa-engine",
+    "dep:ps-stylo-taffy",
+    "dep:ps-taffy",
+    "dep:ps-vello",
+    "dep:brotli",
+    "dep:getrandom",
+    "dep:izumo",
+    "dep:url",
+]
+blitz-inspector = [
+    "blitz-runtime",
+    "blitz-dom/log-phase-times",
+    "izumo/diagnostics",
+    "blitz-script/debug-control",
+]
+system-fonts = ["blitz-dom?/system-fonts", "blitz-script?/system-fonts"]
+
+[build-dependencies]
+brotli = { version = "8.0.4", default-features = false, features = ["std"] }
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aitheros-shell-core = { path = "../../crates/shell-core" }
+dirs = "6"
+getrandom = { version = "0.4", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "^2.13", default-features = false, features = ["compression"], optional = true }
+
+# Blitz + public ps-boa-engine stack (active only under blitz-runtime).
+blitz-control-protocol = { version = "^0.8.0", default-features = false, features = ["engine"], optional = true }
+blitz-dom = { package = "ps-blitz-dom", version = "^0.7.0", features = ["parallel-construct"], optional = true }
+blitz-html = { package = "ps-blitz-html", version = "^0.7.0", default-features = false, optional = true }
+blitz-script = { package = "ps-blitz-script", version = "^0.7.0", default-features = false, features = ["shadow-dom"], optional = true }
+blitz-traits = { package = "ps-blitz-traits", version = "^0.7.0", optional = true }
+brotli = { version = "8.0.4", default-features = false, features = ["std"], optional = true }
+izumo = { version = "^0.7.1", default-features = false, features = ["runtime"], optional = true }
+ps-boa-engine = { version = "^1.1.4", optional = true }
+ps-stylo-taffy = { version = "^0.7.0", default-features = false, optional = true }
+ps-taffy = { version = "^0.13.0", default-features = false, features = ["std"], optional = true }
+ps-vello = { version = "^0.10.1", default-features = false, optional = true }
+url = { version = "2.5.8", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri = { version = "^2.13", default-features = false, features = ["compression", "custom-protocol"] }
+izumo = { version = "^0.7.1", default-features = false, features = ["tauri-compat"], optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+blitz-control-protocol = { version = "^0.8.0", default-features = false, features = ["engine", "server", "client"] }
+nagoya = { version = "^0.1", features = ["std"] }
+tempfile = "3"
+
+[target.'cfg(not(unix))'.dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "aitheros-shell"
+path = "src/main.rs"

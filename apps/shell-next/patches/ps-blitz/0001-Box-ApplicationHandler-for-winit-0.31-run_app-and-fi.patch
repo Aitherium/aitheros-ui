@@ -1,0 +1,49 @@
+From 62df0149b8284b8302c1fafe35ceb5385c02981e Mon Sep 17 00:00:00 2001
+From: aither-wzns <david@aitherium.com>
+Date: Mon, 14 Dec 2026 07:16:55 -0800
+Subject: [PATCH 1/3] Box ApplicationHandler for winit 0.31 run_app and fix
+ non-net proxy binding
+
+---
+ packages/blitz/src/lib.rs         | 6 +++---
+ packages/dioxus-native/src/lib.rs | 2 +-
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/packages/blitz/src/lib.rs b/packages/blitz/src/lib.rs
+index fbd9eec..38f9849 100644
+--- a/packages/blitz/src/lib.rs
++++ b/packages/blitz/src/lib.rs
+@@ -134,7 +134,7 @@ fn launch_internal(
+     application.add_window(window);
+ 
+     // Run event loop
+-    event_loop.run_app(application).unwrap()
++    event_loop.run_app(Box::new(application)).unwrap()
+ }
+ 
+ #[cfg(feature = "net")]
+@@ -150,8 +150,8 @@ fn create_net_provider(proxy: BlitzShellProxy) -> Arc<EnabledNetProvider> {
+         use blitz_traits::net::DummyNetProvider;
+ 
+         // This isn't used without the net feature, so ignore it here to not
+-        // get unnused warnings.
+-        let _ = event_loop;
++        // get unused warnings.
++        let _ = proxy;
+         Arc::new(DummyNetProvider::default())
+     };
+ 
+diff --git a/packages/dioxus-native/src/lib.rs b/packages/dioxus-native/src/lib.rs
+index eb8d0b7..b9c12f4 100644
+--- a/packages/dioxus-native/src/lib.rs
++++ b/packages/dioxus-native/src/lib.rs
+@@ -240,5 +240,5 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
+     let application = DioxusNativeApplication::new(proxy, event_queue, config);
+ 
+     // Run event loop
+-    event_loop.run_app(application).unwrap();
++    event_loop.run_app(Box::new(application)).unwrap();
+ }
+-- 
+2.52.0
+
