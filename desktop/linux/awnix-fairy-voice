@@ -1633,11 +1633,232 @@ def _ask_aither_agent(
                 tools = list(res.get("tool_calls") or [])
         if tools and reply:
             _awm_crystallize_async(f"Voice Q: {user_text[:120]} -> Tools({','.join(tools[:4])}): {reply[:280]}")
+        _mirror_fairy_turn_to_mesh_thread(user_text, reply, tools, str(res.get("model") or ""))
         print(f"[awnix-fairy-voice] :10001/chat ok tools={tools} len={len(reply)}", flush=True)
         return {"reply": reply, "tool_calls": tools, "model": str(res.get("model") or "")}
     except Exception as exc:
         print(f"[awnix-fairy-voice] :10001/chat error: {exc}", flush=True)
         return None
+
+
+def _mesh_genesis_urls() -> List[str]:
+    env_u = os.environ.get("GENESIS_URL", "").strip().rstrip("/")
+    mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if not mesh_host:
+        try:
+            mp = Path.home() / ".config/awnix/mesh.env"
+            if mp.is_file():
+                for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("AWNIX_5090_HOST="):
+                        mesh_host = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except Exception:
+            pass
+    cands = [env_u, "https://127.0.0.1:8001"]
+    if mesh_host:
+        cands.append(f"https://{mesh_host}:8001")
+    cands.append("https://100.64.0.2:8001")
+    return list(dict.fromkeys([u for u in cands if u]))
+
+
+def _mesh_ssl_ctx():
+    import ssl
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _mesh_auth_headers() -> Dict[str, str]:
+    hdrs: Dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+    try:
+        if SESSION_BEARER_FILE.is_file():
+            tok = SESSION_BEARER_FILE.read_text(encoding="utf-8").strip()
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+                return hdrs
+    except Exception:
+        pass
+    try:
+        auth_json = Path.home() / ".aither" / "auth.json"
+        if auth_json.is_file():
+            j = json.loads(auth_json.read_text(encoding="utf-8", errors="replace"))
+            tok = str((j or {}).get("access_token") or (j or {}).get("token") or "").strip()
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+                return hdrs
+    except Exception:
+        pass
+    sec = os.environ.get("AITHER_INTERNAL_SECRET", "").strip()
+    if sec:
+        hdrs["X-Internal-Key"] = sec
+        hdrs["X-Caller-Type"] = "platform"
+        hdrs["X-Aither-Caller"] = "platform"
+    return hdrs
+
+
+def _mesh_api_json(method: str, path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+    hdrs = _mesh_auth_headers()
+    if "Authorization" not in hdrs and "X-Internal-Key" not in hdrs:
+        return None
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    ctx = _mesh_ssl_ctx()
+    for base in _mesh_genesis_urls():
+        try:
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+            with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
+                if r.status == 200:
+                    return json.loads(r.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+    return None
+
+
+def _mirror_fairy_turn_to_mesh_thread(user_text: str, reply: str, tools: List[str], model: str = "") -> None:
+    """Non-blocking mirror of every desktop/Onyx Zero fairy voice turn into Genesis's primary continuous thread."""
+    if not (user_text or "").strip() and not (reply or "").strip():
+        return
+
+    def _run() -> None:
+        try:
+            prim = _mesh_api_json("GET", "/conversation/primary?limit=1&include_errands=false", timeout=5.0)
+            sid = str((prim or {}).get("session_id") or "").strip()
+            if not sid:
+                return
+            host = socket.gethostname()
+            kind = "laptop" if "5070" in host.lower() or "awnix0" in host.lower() else "desktop"
+            origin = {"kind": kind, "label": host, "node_id": host, "device_id": f"fairy-{host}"}
+            msgs: List[Dict[str, Any]] = []
+            if (user_text or "").strip():
+                msgs.append({
+                    "role": "user",
+                    "content": user_text.strip(),
+                    "modality": "voice",
+                    "origin_device": origin,
+                    "source": "awnix-fairy-voice",
+                })
+            if (reply or "").strip():
+                pills = [{"kind": "mesh_node", "label": f"Ran {t}", "state": "done", "tool": str(t)[:64]} for t in (tools or [])[:4]]
+                msgs.append({
+                    "role": "assistant",
+                    "content": reply.strip(),
+                    "agent_id": "aither",
+                    "model": model or None,
+                    "modality": "voice",
+                    "origin_device": origin,
+                    "source": "awnix-fairy-voice",
+                    "pills": pills or None,
+                })
+            if msgs:
+                _mesh_api_json("POST", "/conversation/append", {"session_id": sid, "messages": msgs}, timeout=6.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="fairy-mesh-mirror").start()
+
+
+def _mesh_continuous_thread_worker(speech_q: "queue.Queue[Tuple[Any, ...]]", stop: Dict[str, bool]) -> None:
+    """Presence heartbeat + live SSE subscriber on Genesis primary continuous thread.
+
+    Arbitrates voice across AitherMesh: speaks briefings, nudges, and completed
+    background errands ONLY when Genesis selects THIS device (`fairy-<host>`) as
+    `active_speaker`, preventing multi-room double-speaking.
+    """
+    host = socket.gethostname()
+    dev_id = f"fairy-{host}"
+    kind = "laptop" if "5070" in host.lower() or "awnix0" in host.lower() else "desktop"
+    last_seq = 0
+    seen_keys: Set[str] = set()
+
+    def _heartbeat_loop() -> None:
+        while not (stop.get("flag") or stop.get("stop")):
+            try:
+                _mesh_api_json(
+                    "POST",
+                    "/conversation/presence",
+                    {
+                        "device_id": dev_id,
+                        "node_id": host,
+                        "kind": kind,
+                        "label": host,
+                        "focused": True,
+                        "mic_live": not _is_mic_muted(),
+                        "audio_capable": True,
+                    },
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+            for _ in range(30):
+                if (stop.get("flag") or stop.get("stop")):
+                    return
+                time.sleep(1.0)
+
+    threading.Thread(target=_heartbeat_loop, daemon=True, name="fairy-mesh-presence").start()
+
+    while not (stop.get("flag") or stop.get("stop")):
+        prim = _mesh_api_json("GET", "/conversation/primary?limit=1&include_errands=false", timeout=6.0)
+        sid = str((prim or {}).get("session_id") or "").strip()
+        if not sid:
+            time.sleep(15.0)
+            continue
+        if last_seq == 0:
+            last_seq = int((prim or {}).get("latest_seq") or 0)
+        hdrs = _mesh_auth_headers()
+        hdrs["Accept"] = "text/event-stream"
+        qstr = urllib.parse.urlencode({"session_id": sid, "device_id": dev_id, "after_seq": str(last_seq)})
+        ctx = _mesh_ssl_ctx()
+        for base in _mesh_genesis_urls():
+            if (stop.get("flag") or stop.get("stop")):
+                return
+            try:
+                req = urllib.request.Request(f"{base}/chat/session-events?{qstr}", headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, context=ctx, timeout=65.0) as resp:
+                    ev_name = ""
+                    while not (stop.get("flag") or stop.get("stop")):
+                        raw = resp.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if line.startswith("id:"):
+                            val = line[3:].strip()
+                            if val.isdigit():
+                                last_seq = max(last_seq, int(val))
+                        elif line.startswith("event:"):
+                            ev_name = line[6:].strip()
+                        elif line.startswith("data:") and ev_name in ("thread_briefing", "thread_nudge", "errand_done"):
+                            try:
+                                data = json.loads(line[5:].strip())
+                            except Exception:
+                                continue
+                            spk = data.get("active_speaker") or {}
+                            # Only speak on THIS machine if active_speaker chose us
+                            if spk.get("mode") != "speak" or spk.get("device_id") != dev_id:
+                                continue
+                            dedupe = f"{ev_name}:{data.get('message_id') or data.get('errand_id') or last_seq}"
+                            if dedupe in seen_keys:
+                                continue
+                            seen_keys.add(dedupe)
+                            if len(seen_keys) > 200:
+                                seen_keys.clear()
+                            spoken = ""
+                            if ev_name == "errand_done":
+                                summary = str(data.get("summary") or "").strip()
+                                spoken = clean_for_speech(f"Done — {summary}" if summary else "Your background task is done.", max_chars=240)
+                            elif ev_name == "thread_nudge":
+                                card = data.get("card") or {}
+                                spoken = clean_for_speech(f"{card.get('title') or 'Quick heads up'}. {card.get('body') or ''}", max_chars=220)
+                            elif ev_name == "thread_briefing":
+                                spoken = clean_for_speech(str(data.get("markdown") or "Your morning briefing is ready."), max_chars=260)
+                            if spoken:
+                                try:
+                                    speech_q.put_nowait(("aither", spoken, {"kind": ev_name, "source": "mesh-continuous-thread", "host": host}))
+                                except queue.Full:
+                                    pass
+                break
+            except Exception:
+                continue
+        time.sleep(5.0)
 
 
 def _read_token() -> str:
@@ -6661,6 +6882,7 @@ def main(argv: List[str]) -> int:
 
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
+    threading.Thread(target=_mesh_continuous_thread_worker, args=(speech_q, stop), daemon=True, name="fairy-mesh-thread").start()
     _ROOM_EAR.start()
     threading.Thread(target=_ambient_sentinel_worker, args=(stop,), daemon=True, name="fairy-ambient").start()
 
