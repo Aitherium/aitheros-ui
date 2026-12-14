@@ -1714,6 +1714,44 @@ def render_unified_hypr_conf() -> str:
     return UNIFIED_HYPR_RULES_FALLBACK
 
 
+def _hotbar_ipc_healthy(sock_path: Optional[Path] = None, timeout: float = 1.8) -> bool:
+    """Return False if awnix-mmo-hotbar.sock exists but the GTK main loop is wedged/unresponsive."""
+    sp = sock_path or (Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-mmo-hotbar.sock")
+    if not sp.exists():
+        return True
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sp))
+            s.sendall(b'{"action":"status"}\n')
+            raw = s.recv(4096).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        data = json.loads(raw)
+        return isinstance(data, dict) and bool(data.get("ok")) and not data.get("hung") and ("layer" in data)
+    except Exception:
+        return False
+
+
+def _ensure_hotbar_running_healthy(hb_pid: Optional[int]) -> Optional[int]:
+    if hb_pid and not _hotbar_ipc_healthy():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(hb_pid, sig)
+            except OSError:
+                break
+            time.sleep(0.15)
+        try:
+            (Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-mmo-hotbar.sock").unlink(missing_ok=True)
+        except OSError:
+            pass
+        hb_pid = None
+    if not hb_pid:
+        _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
+        hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+    return hb_pid
+
+
 def _stop_legacy_shell_duplicates() -> List[str]:
     """Stop duplicate legacy Waybar/GTK4 bars when @aitherium/awkit-shell owns the shell."""
     stopped: List[str] = []
@@ -1852,9 +1890,7 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         # 4. MMO Hotbar
         hb_pid = _proc_running(r"awnix-mmo-hotbar$")
         if mods.get("mmo_hotbar", True):
-            if not hb_pid:
-                _ensure_spawn([str(HOME / ".local/bin/awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log")
-                hb_pid = _proc_running(r"awnix-mmo-hotbar$")
+            hb_pid = _ensure_hotbar_running_healthy(hb_pid)
             st["mmo_hotbar"] = bool(hb_pid)
         else:
             if _unit_active("awnix-mmo-hotbar.service"):

@@ -2604,6 +2604,8 @@ class PaletteSocketServer:
 def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: bool = False) -> int:
     initial_page = "radial" if start_radial else (start_mode if start_mode in ("search", "radial", "rolodex", "clipboard", "notes", "voice") else "search")
     _ensure_wayland_hypr_env()
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
