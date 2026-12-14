@@ -1888,7 +1888,18 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     """
     h = home or HOME
     desk_dir = h / ".config" / "Desk"
-    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False}
+    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False, "companion_json": False}
+    comp_path = h / ".aither" / "desk-companion.json"
+    if comp_path.is_file():
+        try:
+            raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict) and (raw.get("avatarHidden") is not True or raw.get("companion") != "fairy"):
+                raw["avatarHidden"] = True
+                raw["companion"] = "fairy"
+                _atomic_write(comp_path, json.dumps(raw, separators=(",", ":")))
+                changed["companion_json"] = True
+        except Exception:
+            pass
     if not desk_dir.is_dir():
         return changed
 
@@ -1995,7 +2006,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
     desk_pid = _find_awdesk_main_pid()
-    need_restart = bool(changed.get("orb_json") or changed.get("cast_json"))
+    need_restart = bool(changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
     if desk_pid is not None and not need_restart:
         return False
     if desk_pid is not None and desk_pid == _LAST_AWDESK_CONVERGED_PID:
@@ -2032,7 +2043,7 @@ def _enforce_fairy_pins() -> int:
     pinned = 0
     muted_titles = {"Aither swarm", "Aither nudge"}
     if not is_unified_shell_enabled():
-        muted_titles.add("Aither spirit")
+        muted_titles.update({"Aither spirit", "Aither"})
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):

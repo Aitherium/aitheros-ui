@@ -568,10 +568,20 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
         json.dumps({"taskbar": True, "railWidth": 248, "panelWidth": 340}),
         encoding="utf-8",
     )
+    aither_dir = tmp_path / ".aither"
+    aither_dir.mkdir(parents=True)
+    (aither_dir / "desk-companion.json").write_text(
+        json.dumps({"avatarHidden": False, "companion": "avatar"}),
+        encoding="utf-8",
+    )
     changed = ad.converge_desk_headless_config(home=tmp_path)
     assert changed["orb_json"] is True
     assert changed["cast_json"] is True
     assert changed["browser_layout_json"] is True
+    assert changed["companion_json"] is True
+    comp_after = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
+    assert comp_after["avatarHidden"] is True
+    assert comp_after["companion"] == "fairy"
     orb_after = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
     assert orb_after["visible"] is False
     assert orb_after["swarm"] is False
@@ -589,7 +599,7 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "size 1280 820, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
     assert "minsize 960 620, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
-    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither nudge|Aither swarm)$" in uconf
+    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither nudge|Aither swarm|Aither spirit)$" in uconf
 
     # 4. Native Decision Center (:9446/decisions) supports ?card=<id> deep-link focusing
     mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
