@@ -560,12 +560,17 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
         json.dumps({"visible": True, "swarm": True, "cluster": True, "desktopRing": True, "card": {"mode": "open"}}),
         encoding="utf-8",
     )
+    (desk_dir / "cast.json").write_text(
+        json.dumps({"version": 1, "voice": {"muted": True}}),
+        encoding="utf-8",
+    )
     (desk_dir / "browser-layout.json").write_text(
         json.dumps({"taskbar": True, "railWidth": 248, "panelWidth": 340}),
         encoding="utf-8",
     )
     changed = ad.converge_desk_headless_config(home=tmp_path)
     assert changed["orb_json"] is True
+    assert changed["cast_json"] is True
     assert changed["browser_layout_json"] is True
     orb_after = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
     assert orb_after["visible"] is False
@@ -573,6 +578,10 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     assert orb_after["cluster"] is False
     assert orb_after["desktopRing"] is False
     assert orb_after["card"]["mode"] == "off"
+    cast_after = json.loads((desk_dir / "cast.json").read_text(encoding="utf-8"))
+    assert cast_after["overlay"]["doNotDisturb"] is True
+    assert cast_after["overlay"]["autoOpenOnStart"] is False
+    assert cast_after["overlay"]["edgeReveal"] is False
     layout_after = json.loads((desk_dir / "browser-layout.json").read_text(encoding="utf-8"))
     assert layout_after["taskbar"] is False
 

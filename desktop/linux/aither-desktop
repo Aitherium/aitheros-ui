@@ -1874,19 +1874,21 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
         )
 
 
-_LAST_AWDESK_MIGRATED_PID: Optional[int] = None
+_LAST_AWDESK_CONVERGED_PID: Optional[int] = None
 
 
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
-    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows and
-    disables the redundant Electron Windows-style inner taskbar so awnix never gets
-    double-taskbar inception or stray Desk popups.
+    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows,
+    sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
+    card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
+    predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
+    Windows-style inner taskbar so awnix never gets double-taskbar inception.
     """
     h = home or HOME
     desk_dir = h / ".config" / "Desk"
-    changed = {"orb_json": False, "browser_layout_json": False}
+    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False}
     if not desk_dir.is_dir():
         return changed
 
@@ -1920,6 +1922,26 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
         except Exception:
             pass
 
+    cast_path = desk_dir / "cast.json"
+    if cast_path.is_file():
+        try:
+            raw = json.loads(cast_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                ov = raw.get("overlay")
+                if not isinstance(ov, dict):
+                    ov = {}
+                    raw["overlay"] = ov
+                dirty = False
+                for k, v in (("doNotDisturb", True), ("autoOpenOnStart", False), ("edgeReveal", False)):
+                    if ov.get(k) is not v:
+                        ov[k] = v
+                        dirty = True
+                if dirty:
+                    _atomic_write(cast_path, json.dumps(raw, indent=2) + "\n")
+                    changed["cast_json"] = True
+        except Exception:
+            pass
+
     layout_path = desk_dir / "browser-layout.json"
     if layout_path.is_file():
         try:
@@ -1934,19 +1956,8 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     return changed
 
 
-def _ensure_headless_awdesk_bridge() -> bool:
-    """Replace an ancient ostree /opt/awdesk/desk process (missing AWDESK_DISABLE_ORB)
-    with the updated local headless bridge runtime when installed."""
-    global _LAST_AWDESK_MIGRATED_PID
-    converge_desk_headless_config()
-    runtime_desk = HOME / ".local" / "share" / "awdesk" / "runtime" / "desk"
-    runtime_app = HOME / ".local" / "share" / "awdesk" / "runtime" / "resources" / "app"
-    if not (runtime_desk.is_file() and os.access(runtime_desk, os.X_OK) and runtime_app.is_dir()):
-        return False
-
-    # Locate the main awdesk Electron process (has --background or no --type= flag)
-    desk_pid: Optional[int] = None
-    desk_needs_migrate = False
+def _find_awdesk_main_pid() -> Optional[int]:
+    """Return the PID of the main Electron awdesk process, if running."""
     try:
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
@@ -1961,46 +1972,56 @@ def _ensure_headless_awdesk_bridge() -> bool:
             args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
             if any(a.startswith("--type=") for a in args):
                 continue
-            if exe in ("/opt/awdesk/desk", str(runtime_desk)):
-                pid = int(entry.name)
-                desk_pid = pid
-                if exe == "/opt/awdesk/desk":
-                    desk_needs_migrate = True
-                else:
-                    try:
-                        env_raw = (entry / "environ").read_bytes().decode("utf-8", "ignore")
-                        env_lines = set(env_raw.split("\x00"))
-                        if "AWDESK_DISABLE_ORB=1" not in env_lines or "AWDESK_DISABLE_CARD_TOASTS=1" not in env_lines:
-                            desk_needs_migrate = True
-                    except OSError:
-                        pass
-                break
+            if exe == "/opt/awdesk/desk":
+                return int(entry.name)
     except Exception:
+        return None
+    return None
+
+
+def _ensure_headless_awdesk_bridge() -> bool:
+    """Keep `/opt/awdesk/desk` running in clean headless `:47931` bridge mode on native awnix.
+
+    Note: `/opt/awdesk/desk` is built with Electron fuses `OnlyLoadAppFromAsar=1`
+    and `EnableEmbeddedAsarIntegrityValidation=1`, so unpacked `resources/app`
+    overlays cannot boot it — instead we converge `orb.json`, `cast.json`
+    (`overlay.doNotDisturb=true`), and `browser-layout.json` (`taskbar=false`)
+    and export `AWDESK_DISABLE_ORB=1` + `AWDESK_DISABLE_CARD_TOASTS=1`.
+    """
+    global _LAST_AWDESK_CONVERGED_PID
+    changed = converge_desk_headless_config()
+    desk_bin = Path("/opt/awdesk/desk")
+    if not (desk_bin.is_file() and os.access(desk_bin, os.X_OK)):
         return False
 
-    if not desk_needs_migrate or desk_pid is None or desk_pid == _LAST_AWDESK_MIGRATED_PID:
+    desk_pid = _find_awdesk_main_pid()
+    need_restart = bool(changed.get("orb_json") or changed.get("cast_json"))
+    if desk_pid is not None and not need_restart:
+        return False
+    if desk_pid is not None and desk_pid == _LAST_AWDESK_CONVERGED_PID:
         return False
 
-    _LAST_AWDESK_MIGRATED_PID = desk_pid
-    try:
-        os.kill(desk_pid, signal.SIGTERM)
-    except OSError:
-        pass
-    time.sleep(0.8)
+    if desk_pid is not None:
+        _LAST_AWDESK_CONVERGED_PID = desk_pid
+        try:
+            os.kill(desk_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(0.8)
+
     env = _hypr_env()
+    env.setdefault("DISPLAY", ":0")
     env["AWDESK_NO_UPDATE"] = "1"
     env["AWDESK_DISABLE_ORB"] = "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
-    node_path = env.get("NODE_PATH") or ""
-    opt_mods = "/opt/awdesk/resources/app.asar/node_modules"
-    env["NODE_PATH"] = f"{opt_mods}:{node_path}" if node_path else opt_mods
     try:
         with open("/tmp/awdesk-headless.log", "ab") as lf:
-            subprocess.Popen(
-                [str(runtime_desk), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"],
+            proc = subprocess.Popen(
+                [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"],
                 env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
             )
+            _LAST_AWDESK_CONVERGED_PID = proc.pid
         return True
     except Exception:
         return False
