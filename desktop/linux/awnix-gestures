@@ -96,6 +96,9 @@ _RATIONAL_SCALES: tuple[tuple[int, int], ...] = (
 
 _WINDOW_OPACITY: dict[str, float] = {}
 _LAST_MIN_TS: float = 0.0
+_MT_PINCH_LOCK = threading.Lock()
+_MT_PINCH_ACTIVE: bool = False
+_MT_PINCH_SUPPRESS_UNTIL: float = 0.0
 SWIPE_NATIVE_SETTLE_S: float = 0.06
 SWIPE_FALLBACK_MIN_DIST: float = 115.0
 
@@ -105,8 +108,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_3f_up": "overview",          # "overview" | "fullscreen-isolate" | "maximize"
     "allow_diagonals": False,           # False eliminates accidental diagonal fires during 3F/4F swipes
     "pinch_3f_resize": True,
-    "pinch_3f_snap_max_scale": 1.48,
-    "pinch_3f_park_min_scale": 0.58,
+    "pinch_3f_snap_max_scale": 1.55,
+    "pinch_3f_min_delta_r": 55.0,
     "hold_min_duration_s": 0.42,
     "rune_double_tap_enabled": False,   # Disabled by default to prevent false Rune arming on Super+<key>
     "osd_enabled": True,
@@ -875,7 +878,7 @@ class PinchResizer:
             else:
                 return
 
-        eff_scale = 1.0 + (scale - 1.0) * 1.35 if scale > 1.0 else scale
+        eff_scale = (scale ** 1.25) if scale > 0.05 else 0.25
         new_w = max(420, min(ww, int(round(self.orig_w * eff_scale))))
         new_h = max(280, min(wh, int(round(self.orig_h * eff_scale))))
         new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
@@ -890,21 +893,172 @@ class PinchResizer:
 
     def end(self, scale: float, angle: float) -> bool:
         was_resized = self.resized
-        addr = self.addr
         if self.active and self.resized:
             cfg = load_config()
-            max_detent = float(cfg.get("pinch_3f_snap_max_scale", 1.48))
-            park_detent = float(cfg.get("pinch_3f_park_min_scale", 0.58))
-            if scale >= max_detent:
+            max_detent = float(cfg.get("pinch_3f_snap_max_scale", 1.55))
+            _, _, ww, wh = self.work
+            near_full = (self.last_w >= int(ww * 0.94) and self.last_h >= int(wh * 0.94))
+            if scale >= max_detent or (scale > 1.15 and near_full):
                 if not _stage_ipc({"cmd": "snap", "pos": "max"}):
                     hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
-            elif scale <= park_detent and _load_layout_mode() == "cascade":
-                if not _stage_ipc({"cmd": "park", "addr": addr}):
-                    hypr_dispatch("exec", f"{_bin('awnix-stage')} park {addr}")
             else:
                 _osd(f"⤢ {self.last_w}×{self.last_h}")
         self.reset()
         return was_resized
+
+
+def _mt_centroid_and_radius(pts: list[tuple[float, float]]) -> tuple[float, float, float]:
+    """Compute centroid (cx, cy) and mean spread radius R for N multi-touch points."""
+    n = len(pts)
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    cx = sum(p[0] for p in pts) / n
+    cy = sum(p[1] for p in pts) / n
+    r = sum(math.hypot(p[0] - cx, p[1] - cy) for p in pts) / n
+    return (cx, cy, r)
+
+
+def _is_mt_pinch_suppressed() -> bool:
+    with _MT_PINCH_LOCK:
+        return _MT_PINCH_ACTIVE or (time.monotonic() < _MT_PINCH_SUPPRESS_UNTIL)
+
+
+class MultiTouchPinchTracker:
+    """Raw evdev 5-slot Multi-Touch 3F & 4F pinch tracker.
+
+    Why this exists: `libinput` routinely misclassifies thumb-anchored 3F pinches
+    as `GESTURE_SWIPE 3F D/U` (because centroid translates toward/away from the
+    stationary thumb) and almost never emits 4F pinches on compact laptop touchpads.
+    Measuring true finger spread radius `R` directly from hardware `ABS_MT_SLOT`
+    coordinates separates pinches (`ΔR / ΔC >= 0.34`) from parallel swipes
+    (`ΔR / ΔC < 0.15`) cleanly and drives `PinchResizer` at 60Hz over `.socket.sock`.
+    """
+
+    def __init__(self, resizer: PinchResizer | None = None) -> None:
+        self.resizer = resizer if resizer is not None else PinchResizer()
+        self.reset()
+
+    def reset(self) -> None:
+        self.fingers = 0
+        self.t0 = 0.0
+        self.base_cx = 0.0
+        self.base_cy = 0.0
+        self.base_r = 0.0
+        self.settled = False
+        self.latched = False
+        self.last_scale = 1.0
+        self.last_seen_t = 0.0
+
+    def _set_global_latch(self, active: bool, suppress_s: float = 0.0) -> None:
+        global _MT_PINCH_ACTIVE, _MT_PINCH_SUPPRESS_UNTIL
+        with _MT_PINCH_LOCK:
+            _MT_PINCH_ACTIVE = active
+            if suppress_s > 0.0:
+                _MT_PINCH_SUPPRESS_UNTIL = max(_MT_PINCH_SUPPRESS_UNTIL, time.monotonic() + suppress_s)
+
+    def feed(self, pts: list[tuple[float, float]], now: float | None = None) -> str | None:
+        """Feed active finger coordinates (only when Super is NOT held and button is NOT pressed).
+        Returns event tag ('3f_update', '3f_end', '4f_in', '4f_out') when an action occurs.
+        """
+        t = time.monotonic() if now is None else now
+        n = len(pts)
+
+        # Fingers lifted or dropped below 3
+        if n < 3:
+            if self.latched:
+                # Allow brief <65ms finger bounce during an active pinch without aborting mid-resize
+                if n >= 2 and (t - self.last_seen_t) < 0.065:
+                    return None
+                return self.finish(t)
+            self.reset()
+            return None
+
+        cx, cy, r = _mt_centroid_and_radius(pts)
+        self.last_seen_t = t
+
+        # Start tracking when finger count enters 3 or 4 (don't clobber an active 3F pinch on brief 4th finger brush)
+        if self.fingers == 0 or (not self.latched and n != self.fingers):
+            self.fingers = 4 if n >= 4 else 3
+            self.t0 = t
+            self.base_cx = cx
+            self.base_cy = cy
+            self.base_r = r
+            self.settled = False
+            self.latched = False
+            self.last_scale = 1.0
+            return None
+
+        # Settle baseline for 28ms so staggered touchdown of finger #3/#4 doesn't fake a pinch
+        if not self.settled:
+            if (t - self.t0) < 0.028:
+                self.base_cx = cx
+                self.base_cy = cy
+                self.base_r = r
+                return None
+            self.settled = True
+            if self.base_r < 110.0:
+                self.base_r = max(r, 110.0)
+
+        scale = r / max(1.0, self.base_r)
+        dr = abs(r - self.base_r)
+        dx_c = cx - self.base_cx
+        dy_c = cy - self.base_cy
+        dc = math.hypot(dx_c, dy_c)
+
+        if not self.latched:
+            min_dr = float(load_config().get("pinch_3f_min_delta_r", 55.0))
+            # Never steal a clear 3F horizontal workspace swipe!
+            if self.fingers == 3 and abs(dx_c) > abs(dy_c) * 1.65 and abs(dx_c) > dr * 1.45:
+                return None
+            # True pinch signature: noticeable spread change AND spread dominates or rivals centroid shift
+            if abs(scale - 1.0) >= 0.13 and dr >= min_dr and dr >= (dc * 0.34):
+                if self.fingers == 3 and not _should_pinch_resize(3):
+                    return None
+                self.latched = True
+                self.last_scale = scale
+                self._set_global_latch(True, suppress_s=0.80)
+                print(
+                    f"[gesture] mt_pinch_latch {self.fingers}F scale={scale:.2f} dr={dr:.0f} dc={dc:.0f} r0={self.base_r:.0f}",
+                    flush=True,
+                )
+                if self.fingers == 3:
+                    self.resizer.begin()
+                    self.resizer.update(scale, 0.0)
+                    return "3f_update"
+            return None
+
+        # Already latched!
+        self.last_scale = scale
+        self._set_global_latch(True, suppress_s=0.65)
+        if self.fingers == 3:
+            self.resizer.update(scale, 0.0)
+            return "3f_update"
+        return None
+
+    def finish(self, now: float | None = None) -> str | None:
+        if not self.latched:
+            self.reset()
+            return None
+        f = self.fingers
+        sc = self.last_scale
+        self._set_global_latch(False, suppress_s=0.55)
+        result: str | None = None
+        if f == 3:
+            print(f"[gesture] mt_pinch_end 3F scale={sc:.2f}", flush=True)
+            self.resizer.end(sc, 0.0)
+            result = "3f_end"
+        elif f >= 4:
+            print(f"[gesture] mt_pinch_end 4F scale={sc:.2f}", flush=True)
+            if sc <= 0.78:
+                if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
+                    hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
+                result = "4f_in"
+            elif sc >= 1.22:
+                _osd("✦ Toggle Clean Desktop")
+                hypr_dispatch("exec", f"{_bin('aither-desktop')} toggle-layout")
+                result = "4f_out"
+        self.reset()
+        return result
 
 
 def _scrubber_ipc(payload: dict[str, Any], *, auto_start: bool = False) -> dict[str, Any] | None:
@@ -1185,12 +1339,12 @@ def trigger_pinch(fingers: int, scale: float, angle: float) -> None:
                 _osd("◫ Toggle Floating")
                 hypr_dispatch("togglefloating")
     elif fingers >= 4:
-        if scale >= 1.24:
+        if scale >= 1.22:
             _osd("✦ Toggle Clean Desktop")
             hypr_dispatch("exec", f"{_bin('aither-desktop')} toggle-layout")
-        elif scale <= 0.76:
-            _osd("◫ Capture HUD")
-            hypr_dispatch("exec", f"{_bin('awnix-capture')} bar")
+        elif scale <= 0.78:
+            if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
+                hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
 
 
 def trigger_hold(fingers: int, duration_s: float) -> None:
@@ -1234,6 +1388,8 @@ def _super_touchpad_watcher(dev: str) -> None:
 
             slot = 0
             slots: dict[int, list[int]] = {}
+            slot_last_xy: dict[int, tuple[int, int]] = {}
+            mt_pinch = MultiTouchPinchTracker()
             btn_down = False
             had_click = False
             had_multi = False
@@ -1272,8 +1428,10 @@ def _super_touchpad_watcher(dev: str) -> None:
                 mode_2f = ""
 
             while True:
-                r, _, _ = select.select([fd], [], [], 0.25)
+                r, _, _ = select.select([fd], [], [], 0.08)
                 if not r:
+                    if mt_pinch.latched and (time.monotonic() - mt_pinch.last_seen_t) >= 0.08:
+                        mt_pinch.finish()
                     continue
                 buf = os.read(fd, ev_sz * 64)
                 if not buf:
@@ -1286,6 +1444,7 @@ def _super_touchpad_watcher(dev: str) -> None:
                             had_click = True
                             stroke_1f.clear()
                             stroke_armed = False
+                            mt_pinch.finish()
                             if armed_2f:
                                 _end_2f()
                     elif et == EV_ABS:
@@ -1295,21 +1454,32 @@ def _super_touchpad_watcher(dev: str) -> None:
                             if val == -1:
                                 slots.pop(slot, None)
                             else:
-                                slots[slot] = [0, 0, val]
+                                lx, ly = slot_last_xy.get(slot, (-1, -1))
+                                slots[slot] = [lx, ly, val]
                         elif code == ABS_MT_POS_X:
                             if slot not in slots:
-                                slots[slot] = [val, 0, 1]
+                                _, ly = slot_last_xy.get(slot, (val, -1))
+                                slots[slot] = [val, ly, 1]
                             else:
                                 slots[slot][0] = val
+                            slot_last_xy[slot] = (val, slots[slot][1])
                         elif code == ABS_MT_POS_Y:
                             if slot not in slots:
-                                slots[slot] = [0, val, 1]
+                                lx, _ = slot_last_xy.get(slot, (-1, val))
+                                slots[slot] = [lx, val, 1]
                             else:
                                 slots[slot][1] = val
+                            slot_last_xy[slot] = (slots[slot][0], val)
                     elif et == EV_SYN and code == 0:
-                        active_items = sorted((k, (v[0], v[1])) for k, v in slots.items() if v[0] > 0 and v[1] > 0)
+                        active_items = sorted((k, (v[0], v[1])) for k, v in slots.items() if v[0] >= 0 and v[1] >= 0)
                         n_pts = len(active_items)
                         super_held = _is_super_held()
+
+                        # Feed raw 5-slot Multi-Touch 3F/4F pinch tracker whenever Super is NOT held and no click is down
+                        if not btn_down and not super_held:
+                            mt_pinch.feed([(float(p[0]), float(p[1])) for _, p in active_items])
+                        elif mt_pinch.latched:
+                            mt_pinch.finish()
 
                         if n_pts == 0:
                             if armed_2f:
@@ -1642,9 +1812,10 @@ def main() -> int:
                 hold_3f_ts = 0.0
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
-                f_snap, dx_snap, dy_snap, ws_snap = fingers, dx, dy, swipe_ws_begin
-                _enqueue(lambda: trigger_swipe(f_snap, dx_snap, dy_snap, ws_before=ws_snap))
-                last_fire = now
+                if not _is_mt_pinch_suppressed():
+                    f_snap, dx_snap, dy_snap, ws_snap = fingers, dx, dy, swipe_ws_begin
+                    _enqueue(lambda: trigger_swipe(f_snap, dx_snap, dy_snap, ws_before=ws_snap))
+                    last_fire = now
             fingers = 0
             dx = dy = 0.0
             swipe_ws_begin = 0
@@ -1655,7 +1826,7 @@ def main() -> int:
             pinch_fingers = int(m.group(1))
             pinch_scale = 1.0
             pinch_angle = 0.0
-            pinch_resizing = _should_pinch_resize(pinch_fingers)
+            pinch_resizing = _should_pinch_resize(pinch_fingers) and not _is_mt_pinch_suppressed()
             print(f"[gesture] pinch_begin {pinch_fingers}F resizing={pinch_resizing}", flush=True)
             if pinch_resizing:
                 pinch_resizer.begin()
@@ -1666,7 +1837,7 @@ def main() -> int:
             pinch_fingers = int(m.group(1))
             pinch_scale = float(m.group(2))
             pinch_angle += float(m.group(3))
-            if pinch_resizing:
+            if pinch_resizing and not _is_mt_pinch_suppressed():
                 pinch_resizer.update(pinch_scale, pinch_angle)
             continue
 
@@ -1674,7 +1845,7 @@ def main() -> int:
         if m:
             pinch_fingers = int(m.group(1))
             pinch_scale = float(m.group(2))
-            if pinch_resizing:
+            if pinch_resizing and not _is_mt_pinch_suppressed():
                 pinch_resizer.update(pinch_scale, pinch_angle)
             continue
 
@@ -1683,13 +1854,16 @@ def main() -> int:
             cancelled = bool(m.group(2))
             now = time.monotonic()
             print(f"[gesture] pinch_end {pinch_fingers}F scale={pinch_scale:.2f} angle={pinch_angle:.1f} cancelled={cancelled}", flush=True)
-            live_handled = False
-            if pinch_resizing:
-                live_handled = pinch_resizer.end(pinch_scale, pinch_angle)
-            if not cancelled and not live_handled and pinch_fingers >= 3 and (now - last_fire) > 0.30:
-                pf, ps, pa = pinch_fingers, pinch_scale, pinch_angle
-                _enqueue(lambda: trigger_pinch(pf, ps, pa))
-                last_fire = now
+            if _is_mt_pinch_suppressed():
+                pinch_resizer.reset()
+            else:
+                live_handled = False
+                if pinch_resizing:
+                    live_handled = pinch_resizer.end(pinch_scale, pinch_angle)
+                if not cancelled and not live_handled and pinch_fingers >= 3 and (now - last_fire) > 0.30:
+                    pf, ps, pa = pinch_fingers, pinch_scale, pinch_angle
+                    _enqueue(lambda: trigger_pinch(pf, ps, pa))
+                    last_fire = now
             pinch_fingers = 0
             pinch_scale = 1.0
             pinch_angle = 0.0

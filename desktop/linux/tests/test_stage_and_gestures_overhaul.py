@@ -279,6 +279,87 @@ def test_scrubber_folds_per_workspace_staged_windows_into_home_desktop():
     assert shelved["count"] == 1 and shelved["windows"][0]["address"] == "0x3"
 
 
+def test_mt_3f_pinch_handles_thumb_anchored_pinch_and_suppresses_swipe(monkeypatch):
+    g = _load("awnix_gestures_mt_pinch_mod", "awnix-gestures")
+    batches: list[list[str]] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["activewindow"]:
+            return {
+                "address": "0xapp",
+                "class": "chromium-browser",
+                "mapped": True,
+                "floating": False,
+                "fullscreen": 0,
+                "pinned": False,
+                "at": [19, 43],
+                "size": [1890, 1090],
+                "workspace": {"id": 1, "name": "1"},
+            }
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        return []
+
+    monkeypatch.setattr(g, "_hypr_json", fake_hypr_json)
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(g, "_osd", lambda *_a: None)
+    monkeypatch.setattr(g, "_stage_ipc", lambda *_a, **_k: {"ok": True})
+
+    tracker = g.MultiTouchPinchTracker()
+    # 1. Thumb-anchored 3F pinch IN (thumb fixed at bottom, index+middle pull DOWN toward thumb):
+    #    libinput misclassifies this as 3F Swipe Down, but raw MT spread radius shrinks cleanly!
+    p0 = [(1400.0, 1450.0), (1050.0, 520.0), (1750.0, 520.0)]
+    p1 = [(1400.0, 1450.0), (1220.0, 920.0), (1580.0, 920.0)]
+    p2 = [(1400.0, 1450.0), (1300.0, 1140.0), (1500.0, 1140.0)]
+    tracker.feed(p0, now=10.00)
+    tracker.feed(p0, now=10.04)  # settled
+    ev = tracker.feed(p1, now=10.08)
+    assert ev == "3f_update"
+    assert tracker.latched is True
+    assert g._is_mt_pinch_suppressed() is True
+    ev2 = tracker.feed(p2, now=10.12)
+    assert ev2 == "3f_update"
+    end_ev = tracker.feed([], now=10.16)
+    assert end_ev == "3f_end"
+    flat = [c for b in batches for c in b]
+    assert "dispatch setfloating address:0xapp" in flat
+    # Final resized width MUST be noticeably smaller than original 1890
+    resizes = [c for c in flat if c.startswith("dispatch resizewindowpixel exact ")]
+    assert resizes
+    final_w = int(resizes[-1].split()[3])
+    assert final_w < 1350, f"expected window shrunk cleanly, got final_w={final_w}"
+
+    # 2. True parallel 3F swipe DOWN (fingers move together, spread unchanged) MUST NOT latch pinch!
+    batches.clear()
+    g._MT_PINCH_SUPPRESS_UNTIL = 0.0
+    s0 = [(1200.0, 400.0), (1400.0, 380.0), (1600.0, 400.0)]
+    s1 = [(1205.0, 820.0), (1402.0, 800.0), (1598.0, 822.0)]
+    tracker.feed(s0, now=20.00)
+    tracker.feed(s0, now=20.04)
+    assert tracker.feed(s1, now=20.08) is None
+    assert tracker.latched is False
+    assert not batches
+
+    # 3. 2F pinch MUST NEVER trigger window resize
+    tracker.feed([(1000.0, 800.0), (1800.0, 800.0)], now=30.00)
+    assert tracker.feed([(1300.0, 800.0), (1500.0, 800.0)], now=30.06) is None
+    assert not batches
+
+    # 4. 4F pinch IN triggers Overview toggle; 4F pinch OUT triggers Clean Desktop toggle
+    scrubber_calls: list[dict] = []
+    dispatches: list[tuple[str, str]] = []
+    monkeypatch.setattr(g, "_scrubber_ipc", lambda p, **_k: (scrubber_calls.append(p), {"ok": True})[1])
+    monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    f0 = [(900.0, 400.0), (1300.0, 350.0), (1700.0, 400.0), (1350.0, 1400.0)]
+    f1 = [(1180.0, 750.0), (1300.0, 720.0), (1420.0, 750.0), (1330.0, 1080.0)]
+    tracker.feed(f0, now=40.00)
+    tracker.feed(f0, now=40.04)
+    tracker.feed(f1, now=40.08)
+    assert tracker.latched is True
+    assert tracker.feed([], now=40.12) == "4f_in"
+    assert {"cmd": "toggle"} in scrubber_calls
+
+
 def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
     files = [
         LINUX_DIR / "awnix-stage",
