@@ -1,0 +1,175 @@
+From ed769a0b66c9601c12bd44e231b019050ca80193 Mon Sep 17 00:00:00 2001
+From: aither-wzns <david@aitherium.com>
+Date: Mon, 14 Dec 2026 09:54:20 -0800
+Subject: [PATCH 3/3] windows: back ThreadLocal with FLS destructors and test
+ thread exit drop
+
+---
+ src/libc_lite/windows.rs |  9 +++++++++
+ src/thread.rs            | 29 ++++++++++++++++++++++-------
+ tests/platform_smoke.rs  | 39 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 70 insertions(+), 7 deletions(-)
+
+diff --git a/src/libc_lite/windows.rs b/src/libc_lite/windows.rs
+index e51227c..8acf8c1 100644
+--- a/src/libc_lite/windows.rs
++++ b/src/libc_lite/windows.rs
+@@ -147,6 +147,7 @@ pub const POLLIN: c_short = 0x0300;
+ pub const POLLOUT: c_short = 0x0010;
+ pub const POLLERR: c_short = 0x0001;
+ pub const POLLHUP: c_short = 0x0002;
++pub const POLLNVAL: c_short = 0x0004;
+ 
+ // Sockets (Winsock2)
+ pub const AF_UNIX: c_int = 1;
+@@ -373,6 +374,7 @@ pub mod win32 {
+     pub const ERROR_NO_MORE_FILES: DWORD = 18;
+ 
+     pub const TLS_OUT_OF_INDEXES: DWORD = 0xFFFF_FFFF;
++    pub const FLS_OUT_OF_INDEXES: DWORD = 0xFFFF_FFFF;
+     pub const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
+     pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
+     pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
+@@ -530,6 +532,13 @@ pub mod win32 {
+         pub fn WakeConditionVariable(ConditionVariable: *mut CONDITION_VARIABLE);
+         pub fn WakeAllConditionVariable(ConditionVariable: *mut CONDITION_VARIABLE);
+ 
++        pub fn FlsAlloc(
++            lpCallback: Option<unsafe extern "system" fn(*mut c_void)>,
++        ) -> DWORD;
++        pub fn FlsFree(dwFlsIndex: DWORD) -> BOOL;
++        pub fn FlsGetValue(dwFlsIndex: DWORD) -> *mut c_void;
++        pub fn FlsSetValue(dwFlsIndex: DWORD, lpFlsData: *mut c_void) -> BOOL;
++
+         pub fn TlsAlloc() -> DWORD;
+         pub fn TlsFree(dwTlsIndex: DWORD) -> BOOL;
+         pub fn TlsGetValue(dwTlsIndex: DWORD) -> *mut c_void;
+diff --git a/src/thread.rs b/src/thread.rs
+index 439598f..7765a45 100644
+--- a/src/thread.rs
++++ b/src/thread.rs
+@@ -671,12 +671,26 @@ impl<T: 'static> ThreadLocal<T> {
+     #[cfg(target_os = "windows")]
+     fn key(&self) -> Option<u32> {
+         use core::sync::atomic::Ordering;
++        unsafe extern "system" fn drop_box_win<T>(raw: *mut libc::c_void) {
++            if !raw.is_null() {
++                unsafe {
++                    let ptr = raw.cast::<T>();
++                    if core::mem::needs_drop::<T>() {
++                        core::ptr::drop_in_place(ptr);
++                    }
++                    let layout = core::alloc::Layout::new::<T>();
++                    if layout.size() != 0 {
++                        alloc::alloc::dealloc(ptr.cast::<u8>(), layout);
++                    }
++                }
++            }
++        }
+         let existing = self.key.fetch_add(0, Ordering::Acquire);
+         if existing != 0 {
+             return Some((existing - 1) as u32);
+         }
+-        let created = unsafe { libc::win32::TlsAlloc() };
+-        if created == libc::win32::TLS_OUT_OF_INDEXES {
++        let created = unsafe { libc::win32::FlsAlloc(Some(drop_box_win::<T>)) };
++        if created == libc::win32::FLS_OUT_OF_INDEXES {
+             return None;
+         }
+         match self.key.compare_exchange(
+@@ -687,7 +701,7 @@ impl<T: 'static> ThreadLocal<T> {
+         ) {
+             Ok(_) => Some(created),
+             Err(theirs) => {
+-                unsafe { libc::win32::TlsFree(created) };
++                unsafe { libc::win32::FlsFree(created) };
+                 Some((theirs - 1) as u32)
+             }
+         }
+@@ -737,6 +751,7 @@ impl<T: 'static> ThreadLocal<T> {
+     unsafe fn alloc_tls_box(value: T) -> *mut T {
+         let layout = core::alloc::Layout::new::<T>();
+         if layout.size() == 0 {
++            core::mem::forget(value);
+             return core::ptr::NonNull::<T>::dangling().as_ptr();
+         }
+         let raw = unsafe { alloc::alloc::alloc(layout).cast::<T>() };
+@@ -780,10 +795,10 @@ impl<T: 'static> ThreadLocal<T> {
+             };
+             #[cfg(target_os = "windows")]
+             let ptr = {
+-                let existing = libc::win32::TlsGetValue(key);
++                let existing = libc::win32::FlsGetValue(key);
+                 if existing.is_null() {
+                     let boxed = Self::alloc_tls_box(init());
+-                    libc::win32::TlsSetValue(key, boxed.cast());
++                    libc::win32::FlsSetValue(key, boxed.cast());
+                     boxed
+                 } else {
+                     existing.cast::<T>()
+@@ -839,10 +854,10 @@ impl<T: 'static> ThreadLocal<T> {
+             };
+             #[cfg(target_os = "windows")]
+             let ptr = {
+-                let existing = libc::win32::TlsGetValue(key);
++                let existing = libc::win32::FlsGetValue(key);
+                 if existing.is_null() {
+                     let boxed = Self::alloc_tls_box(init());
+-                    libc::win32::TlsSetValue(key, boxed.cast());
++                    libc::win32::FlsSetValue(key, boxed.cast());
+                     boxed
+                 } else {
+                     existing.cast::<T>()
+diff --git a/tests/platform_smoke.rs b/tests/platform_smoke.rs
+index c1f9c63..1589b9c 100644
+--- a/tests/platform_smoke.rs
++++ b/tests/platform_smoke.rs
+@@ -62,6 +62,45 @@ fn thread_sync_and_tls() {
+         *v
+     });
+     assert_eq!(got, Some(10));
++
++    static DROPS: AtomicUsize = AtomicUsize::new(0);
++    struct DropCounter(u64);
++    impl Drop for DropCounter {
++        fn drop(&mut self) {
++            assert_eq!(self.0, 0xCAFE_BABE);
++            DROPS.fetch_add(1, Ordering::AcqRel);
++        }
++    }
++    static TLS_DROP: eko::thread::ThreadLocal<DropCounter> = eko::thread::ThreadLocal::new();
++    let h = eko::thread::spawn(|| {
++        assert!(TLS_DROP.with(|| DropCounter(0xCAFE_BABE), |_| ()).is_some());
++    })
++    .expect("spawn tls drop thread");
++    h.join().expect("join tls drop thread");
++    assert_eq!(
++        DROPS.load(Ordering::Acquire),
++        1,
++        "ThreadLocal destructor must run once when spawned thread exits"
++    );
++
++    static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
++    struct ZstDrop;
++    impl Drop for ZstDrop {
++        fn drop(&mut self) {
++            ZST_DROPS.fetch_add(1, Ordering::AcqRel);
++        }
++    }
++    static TLS_ZST: eko::thread::ThreadLocal<ZstDrop> = eko::thread::ThreadLocal::new();
++    let hz = eko::thread::spawn(|| {
++        assert!(TLS_ZST.with(|| ZstDrop, |_| ()).is_some());
++    })
++    .expect("spawn zst tls thread");
++    hz.join().expect("join zst tls thread");
++    assert_eq!(
++        ZST_DROPS.load(Ordering::Acquire),
++        1,
++        "ZST ThreadLocal destructor must run once without double-drop"
++    );
+ }
+ 
+ #[test]
+-- 
+2.52.0
+

@@ -126,3 +126,85 @@ jobs:
 
       - name: Build renderer
         run: npm run build
+
+  shell-next:
+    name: Shell Next (Frontend + Core + Bundle Gate)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: apps/shell-next/frontend/package-lock.json
+
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and shell-next target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            apps/shell-next/target
+          key: ${{ runner.os }}-shell-next-core-${{ hashFiles('apps/shell-next/Cargo.toml', 'apps/shell-next/crates/shell-core/Cargo.toml', 'apps/shell-next/apps/shell/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-shell-next-core-
+
+      - name: Install, typecheck, test, and build shell-next frontend
+        working-directory: apps/shell-next/frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test:run
+          npm run build
+
+      - name: Run standalone aitheros-shell-core tests (crates.io)
+        working-directory: apps/shell-next
+        run: cargo test -p aitheros-shell-core
+
+      - name: Verify single-bundle dist and clean Cargo manifests
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          dist = Path("apps/shell-next/apps/shell/dist")
+          assert (dist / "index.html").is_file(), f"Missing {dist / 'index.html'}"
+
+          js_files = sorted((dist / "static/js").glob("*.js"))
+          css_files = sorted((dist / "static/css").glob("*.css"))
+          assert len(js_files) == 1, f"Expected single JS bundle in {dist / 'static/js'}, found {js_files}"
+          assert len(css_files) == 1, f"Expected single CSS bundle in {dist / 'static/css'}, found {css_files}"
+
+          js_text = js_files[0].read_text(encoding="utf-8", errors="ignore")
+          for forbidden in ("WebGLRenderer", "THREE.Scene", "three/build"):
+              assert forbidden not in js_text, f"Forbidden 3D token {forbidden!r} found in {js_files[0]}"
+
+          for asset in dist.rglob("*"):
+              if asset.is_file():
+                  name = asset.name.lower()
+                  assert "three" not in name, f"Unexpected three chunk in dist/: {asset}"
+                  assert "webglrenderer" not in name, f"Unexpected WebGLRenderer chunk in dist/: {asset}"
+
+          cargo_tomls = sorted(Path("apps/shell-next").rglob("Cargo.toml"))
+          assert cargo_tomls, "No Cargo.toml files found under apps/shell-next"
+          for cargo_toml in cargo_tomls:
+              text = cargo_toml.read_text(encoding="utf-8").lower()
+              for forbidden in ("crates.vip", "ekojit"):
+                  assert forbidden not in text, f"Forbidden dependency reference {forbidden!r} in {cargo_toml}"
+
+          print(
+              f"shell-next bundle gate OK: {js_files[0].name} ({js_files[0].stat().st_size} B), "
+              f"{css_files[0].name} ({css_files[0].stat().st_size} B), "
+              f"{len(cargo_tomls)} Cargo.toml file(s) clean"
+          )
+          PY
