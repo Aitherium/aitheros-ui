@@ -1,54 +1,69 @@
 #!/usr/bin/env python3
 """
-awnix-record — Headless Wayland Screen Recorder & Top-Bar Indicator Controller for awnix.
+awnix-record — Native Aitherium Obsidian Screen Recorder & Instant Replay Controller for awnix.
 
-Replaces Kooha's centered floating timer window (which records itself!) with:
-  1. Headless `wf-recorder` / `gpu-screen-recorder` / `wl-screenrec` whenever available
-     (zero foreground window; writes MP4 to ~/Videos/Recordings/).
-  2. Automatic off-screen hiding fallback when only Flatpak Kooha (`io.github.seadve.Kooha`)
-     is present: watches for recording start (window shrinks to timer pill or PipeWire
-     screencast stream starts) and immediately moves Kooha to `special:record` so it
-     never sits in the middle of the canvas.
-  3. Live Waybar top-bar indicator (`custom/record`, RTMIN+12): invisible when idle,
-     shows `● REC MM:SS · Stop` while recording; clicking stops & finalizes cleanly.
+Replaces Kooha completely with:
+  1. Hardware NVENC `gpu-screen-recorder` (native binary or Flatpak `com.dec05eba.gpu_screen_recorder`)
+     with 60fps MP4, system + mic audio, full screen / focused window / `slurp` region, and
+     ShadowPlay-style Instant Replay (`SIGUSR1` saves the last 30s/60s buffer).
+  2. Universal Wayland fallbacks: `wf-recorder` and `wl-screenrec` (for non-NVIDIA / integrated GPU boxes).
+  3. Compact Aitherium Obsidian GTK4 LayerShell HUD (`awnix-record hud`) that dismisses before
+     recording starts so the recorder never records itself.
+  4. Live Waybar top-bar indicator (`custom/recording`, RTMIN+12): invisible when idle,
+     shows `● REC MM:SS · Stop` while recording or `↺ REPLAY · Save` while replay buffer is armed.
 
 CLI:
-  awnix-record                 # toggle start/stop (or launch Kooha + auto-hide watcher)
-  awnix-record start [--region] [--audio]
-  awnix-record stop
+  awnix-record                       # stop if active, else open Obsidian Capture HUD (or start headless)
+  awnix-record hud                   # open Obsidian GTK4 LayerShell recording HUD
+  awnix-record start [--region|--window|--screen] [--audio] [--mic] [--fps 30|60] [--gif] [--no-cursor]
+  awnix-record region [--audio] [--mic]
+  awnix-record stop                  # stop active recording/replay, finalize MP4/GIF, copy path
+  awnix-record replay-start [--seconds 30|60] [--audio] [--mic] [--fps 30|60]
+  awnix-record replay-save           # save current Instant Replay buffer to ~/Videos/Recordings/
   awnix-record status [--waybar]
-  awnix-record --watch-kooha
   awnix-record --self-test
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 STATE_FILE = RT_DIR / "awnix-record.json"
+PREFS_FILE = Path.home() / ".config" / "awnix" / "record.json"
 OUT_DIR = Path.home() / "Videos" / "Recordings"
 WAYBAR_SIGNAL = 12  # pkill -RTMIN+12 waybar
+GSR_FLATPAK_ID = "com.dec05eba.gpu_screen_recorder"
 
 
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", str(RT_DIR))
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in sorted(RT_DIR.glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = cand.name
+                break
     if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
         hypr_dir = RT_DIR / "hypr"
         if hypr_dir.is_dir():
-            for child in sorted(hypr_dir.iterdir()):
+            for child in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
                 if child.is_dir():
                     env["HYPRLAND_INSTANCE_SIGNATURE"] = child.name
                     break
+    lb = str(Path.home() / ".local" / "bin")
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
     return env
 
 
@@ -66,16 +81,44 @@ def _hyprctl(*args: str) -> str:
 
 
 def _signal_waybar() -> None:
-    subprocess.run(["pkill", f"-RTMIN+{WAYBAR_SIGNAL}", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-
-def _notify(title: str, body: str) -> None:
     subprocess.run(
-        ["notify-send", "-a", "awnix-record", "-t", "3500", title, body],
+        ["pkill", f"-RTMIN+{WAYBAR_SIGNAL}", "waybar"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     )
+
+
+def _notify(title: str, body: str) -> None:
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "awnix-record", "-t", "4000", title, body],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _wl_copy_text(text: str) -> bool:
+    if not shutil.which("wl-copy"):
+        return False
+    try:
+        res = subprocess.run(
+            ["wl-copy"],
+            input=text,
+            text=True,
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def _pid_alive(pid: int) -> bool:
@@ -88,6 +131,37 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _load_prefs() -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "target": "screen",  # screen | window | region
+        "mode": "mp4",       # mp4 | replay | gif
+        "fps": 60,
+        "audio": True,
+        "mic": False,
+        "cursor": True,
+        "replay_seconds": 30,
+    }
+    if not PREFS_FILE.is_file():
+        return defaults
+    try:
+        raw = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update({k: raw[k] for k in defaults if k in raw})
+    except Exception:
+        pass
+    return defaults
+
+
+def _save_prefs(prefs: Dict[str, Any]) -> None:
+    try:
+        PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PREFS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(PREFS_FILE)
+    except Exception:
+        pass
+
+
 def _read_state() -> Optional[Dict[str, Any]]:
     if not STATE_FILE.is_file():
         return None
@@ -95,13 +169,7 @@ def _read_state() -> Optional[Dict[str, Any]]:
         st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         if not isinstance(st, dict):
             return None
-        backend = str(st.get("backend") or "")
         pid = int(st.get("pid") or 0)
-        if backend == "kooha":
-            if _find_kooha_client() is None and not _pid_alive(pid):
-                STATE_FILE.unlink(missing_ok=True)
-                return None
-            return st
         if not _pid_alive(pid):
             STATE_FILE.unlink(missing_ok=True)
             return None
@@ -122,30 +190,56 @@ def _clear_state() -> None:
     _signal_waybar()
 
 
-def _find_kooha_client() -> Optional[Dict[str, Any]]:
+def slurp_to_gsr_region(geom: str) -> str:
+    """Convert slurp geometry 'X,Y WxH' into gpu-screen-recorder 'WxH+X+Y'."""
+    m = re.match(r"^\s*(\d+)\s*,\s*(\d+)\s+(\d+)\s*x\s*(\d+)\s*$", geom or "")
+    if not m:
+        return ""
+    x, y, w, h = m.groups()
+    return f"{w}x{h}+{x}+{y}"
+
+
+def _active_window_geom() -> str:
+    """Return active Hyprland window geometry in slurp format 'X,Y WxH'."""
     try:
-        for c in json.loads(_hyprctl("clients", "-j") or "[]"):
-            cls = str(c.get("class") or "").lower()
-            title = str(c.get("title") or "").lower()
-            if "kooha" in cls or title == "kooha" or "kooha" in title:
-                return c
+        aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+        at = aw.get("at") or []
+        sz = aw.get("size") or []
+        if len(at) == 2 and len(sz) == 2 and int(sz[0]) > 0 and int(sz[1]) > 0:
+            return f"{int(at[0])},{int(at[1])} {int(sz[0])}x{int(sz[1])}"
     except Exception:
         pass
-    return None
+    return ""
 
 
-def _has_screencast_stream() -> bool:
-    """Detect an active PipeWire/portal screen-capture stream (Kooha recording started)."""
+def _has_gsr_flatpak() -> bool:
+    if not shutil.which("flatpak"):
+        return False
     try:
-        out = subprocess.check_output(
-            ["pw-cli", "ls", "Node"],
-            text=True,
+        r = subprocess.run(
+            ["flatpak", "info", GSR_FLATPAK_ID],
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
-        ).lower()
-        return "xdg-desktop-portal" in out and ("screencast" in out or "kooha" in out)
+            timeout=2.0,
+            check=False,
+        )
+        return r.returncode == 0
     except Exception:
         return False
+
+
+def detect_backends() -> List[str]:
+    """Return installed native Wayland recording backends in priority order."""
+    found: List[str] = []
+    if shutil.which("gpu-screen-recorder"):
+        found.append("gpu-screen-recorder")
+    elif _has_gsr_flatpak():
+        found.append("gpu-screen-recorder-flatpak")
+    if shutil.which("wf-recorder"):
+        found.append("wf-recorder")
+    if shutil.which("wl-screenrec"):
+        found.append("wl-screenrec")
+    return found
 
 
 def build_headless_cmd(
@@ -153,188 +247,206 @@ def build_headless_cmd(
     outfile: str,
     geom: str = "",
     audio: bool = False,
+    *,
+    mic: bool = False,
+    fps: int = 60,
+    cursor: bool = True,
+    target: str = "screen",
+    replay_seconds: int = 0,
 ) -> List[str]:
+    fps_val = max(15, min(120, int(fps or 60)))
+
+    if backend in ("gpu-screen-recorder", "gpu-screen-recorder-flatpak"):
+        prefix = (
+            ["gpu-screen-recorder"]
+            if backend == "gpu-screen-recorder"
+            else ["flatpak", "run", "--command=gpu-screen-recorder", GSR_FLATPAK_ID]
+        )
+        gsr_reg = slurp_to_gsr_region(geom) if geom else ""
+        if gsr_reg:
+            win_args = ["-w", "region", "-region", gsr_reg]
+        elif target == "window":
+            win_args = ["-w", "focused"]
+        else:
+            win_args = ["-w", "screen"]
+
+        cmd: List[str] = [*prefix, *win_args, "-f", str(fps_val), "-c", "mp4", "-q", "very_high"]
+        cmd.extend(["-cursor", "yes" if cursor else "no"])
+        if audio and mic:
+            cmd.extend(["-a", "default_output|default_input"])
+        elif audio:
+            cmd.extend(["-a", "default_output"])
+        elif mic:
+            cmd.extend(["-a", "default_input"])
+        if replay_seconds > 0:
+            cmd.extend(["-r", str(int(replay_seconds)), "-o", str(Path(outfile).parent)])
+        else:
+            cmd.extend(["-o", outfile])
+        return cmd
+
     if backend == "wf-recorder":
-        cmd: List[str] = ["wf-recorder", "-f", outfile]
-        if audio:
+        cmd = ["wf-recorder", "-f", outfile, "-r", str(fps_val)]
+        if audio or mic:
             cmd.append("-a")
         if geom:
             cmd.extend(["-g", geom])
         return cmd
-    if backend == "gpu-screen-recorder":
-        cmd = ["gpu-screen-recorder", "-w", "screen", "-f", "60", "-o", outfile]
-        if audio:
-            cmd.extend(["-a", "default_output"])
-        return cmd
+
     if backend == "wl-screenrec":
         cmd = ["wl-screenrec", "-f", outfile]
-        if audio:
+        if audio or mic:
             cmd.append("--audio")
         if geom:
             cmd.extend(["-g", geom])
         return cmd
+
     raise ValueError(f"Unsupported headless backend: {backend}")
 
 
-def _start_headless(region: bool = False, audio: bool = False) -> Optional[Dict[str, Any]]:
+def _convert_mp4_to_gif(mp4_path: str) -> str:
+    """Convert recorded MP4 to a crisp palette-optimized GIF when ffmpeg is available."""
+    if not shutil.which("ffmpeg") or not Path(mp4_path).is_file():
+        return mp4_path
+    gif_path = str(Path(mp4_path).with_suffix(".gif"))
+    vf = "fps=15,scale=1280:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-i", mp4_path, "-vf", vf, gif_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=90,
+        check=False,
+    )
+    if r.returncode == 0 and Path(gif_path).is_file():
+        return gif_path
+    return mp4_path
+
+
+def _start_headless(
+    *,
+    target: str = "screen",
+    audio: bool = False,
+    mic: bool = False,
+    fps: int = 60,
+    cursor: bool = True,
+    gif: bool = False,
+    replay_seconds: int = 0,
+) -> Optional[Dict[str, Any]]:
+    backends = detect_backends()
+    if not backends:
+        return None
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     outfile = str(OUT_DIR / f"awnix-{ts}.mp4")
+
     geom = ""
-    if region and shutil.which("slurp"):
+    if target == "region":
+        if not shutil.which("slurp"):
+            _notify("Region select unavailable", "Install slurp for region recording.")
+            return None
         try:
             geom = subprocess.check_output(["slurp"], env=_hypr_env(), text=True, timeout=60).strip()
             if not geom:
                 return None
         except Exception:
             return None
+    elif target == "window":
+        geom = _active_window_geom()
 
-    for backend in ("wf-recorder", "gpu-screen-recorder", "wl-screenrec"):
-        if shutil.which(backend):
-            cmd = build_headless_cmd(backend, outfile, geom=geom, audio=audio)
-            proc = subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            return {
-                "backend": backend,
-                "pid": proc.pid,
-                "started_at": time.time(),
-                "output": outfile,
-                "audio": bool(audio),
-            }
+    backend = backends[0]
+    if replay_seconds > 0 and backend not in ("gpu-screen-recorder", "gpu-screen-recorder-flatpak"):
+        _notify("Instant Replay requires gpu-screen-recorder", f"Installed backend ({backend}) supports normal recording only.")
+        return None
 
-    return None
-
-
-def _watch_kooha(initial_pid: int = 0) -> int:
-    """Watch Kooha and auto-hide its floating timer window to special:record as soon as recording starts."""
-    deadline = time.monotonic() + 300.0
-    saw_window = False
-    max_h = 0
-    hidden = False
-
-    while time.monotonic() < deadline:
-        client = _find_kooha_client()
-        if client is None:
-            if saw_window:
-                _clear_state()
-                return 0
-            time.sleep(0.3)
-            continue
-
-        saw_window = True
-        addr = str(client.get("address") or "")
-        sz = client.get("size") or [0, 0]
-        w, h = int(sz[0]), int(sz[1])
-        if h > max_h:
-            max_h = h
-        ws_name = str((client.get("workspace") or {}).get("name") or "")
-
-        # Kooha shrinks dramatically when switching from its pre-record setup UI (~350-460px tall)
-        # into its compact recording timer pill (~120-210px tall), AND opens a PipeWire screencast node.
-        shrunk_to_timer = (max_h >= 280 and 0 < h <= max_h - 60) or (0 < h <= 210 and w <= 340)
-        recording_active = shrunk_to_timer or _has_screencast_stream()
-
-        if recording_active and not hidden:
-            hidden = True
-            if addr and ws_name != "special:record":
-                _hyprctl("dispatch", "movetoworkspacesilent", f"special:record,address:{addr}")
-            _write_state({
-                "backend": "kooha",
-                "pid": int(client.get("pid") or initial_pid or 0),
-                "address": addr,
-                "started_at": time.time(),
-                "output": str(Path.home() / "Videos"),
-            })
-            _notify("Screen recording active", "Kooha hidden off-canvas — click ● REC Stop in top bar to finish.")
-            # Continue monitoring until Kooha closes or recording stops.
-            deadline = time.monotonic() + 7200.0
-        elif hidden and addr and ws_name != "special:record":
-            # If user manually stopped or Kooha reopened its save/done dialog, clear recording state.
-            if not _has_screencast_stream() and h >= 260:
-                _clear_state()
-                return 0
-
-        time.sleep(0.45)
-
-    return 0
-
-
-def _start_kooha(extra_args: List[str]) -> int:
-    existing = _find_kooha_client()
-    if existing:
-        addr = str(existing.get("address") or "")
-        if addr:
-            _hyprctl("dispatch", "focuswindow", f"address:{addr}")
-        return 0
+    cmd = build_headless_cmd(
+        backend,
+        outfile,
+        geom=geom,
+        audio=audio,
+        mic=mic,
+        fps=fps,
+        cursor=cursor,
+        target=target,
+        replay_seconds=replay_seconds,
+    )
     proc = subprocess.Popen(
-        ["flatpak", "run", "io.github.seadve.Kooha", *extra_args],
+        cmd,
         env=_hypr_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--watch-kooha", str(proc.pid)],
-        env=_hypr_env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    return 0
+    return {
+        "backend": backend,
+        "pid": proc.pid,
+        "started_at": time.time(),
+        "output": str(OUT_DIR) if replay_seconds > 0 else outfile,
+        "target": target,
+        "audio": bool(audio),
+        "mic": bool(mic),
+        "fps": int(fps),
+        "gif": bool(gif),
+        "replay_seconds": int(replay_seconds),
+    }
+
+
+def _cmd_replay_save() -> int:
+    st = _read_state()
+    if not st or int(st.get("replay_seconds") or 0) <= 0:
+        _notify("Instant Replay not armed", "Start Instant Replay from awnix-record first.")
+        return 1
+    pid = int(st.get("pid") or 0)
+    if not _pid_alive(pid):
+        _clear_state()
+        return 1
+    try:
+        os.kill(pid, signal.SIGUSR1)
+        _notify("Instant Replay saved", f"Saved last {st['replay_seconds']}s clip to {OUT_DIR}")
+        return 0
+    except OSError as exc:
+        _notify("Replay save failed", str(exc))
+        return 1
 
 
 def _cmd_stop() -> int:
     st = _read_state()
     if not st:
-        # Also rescue any hidden Kooha window if state file was already gone.
-        c = _find_kooha_client()
-        if c and str((c.get("workspace") or {}).get("name") or "") == "special:record":
-            ws = _hyprctl("activeworkspace", "-j")
-            wid = 1
-            try:
-                wid = int(json.loads(ws or "{}").get("id") or 1)
-            except Exception:
-                pass
-            _hyprctl("dispatch", "movetoworkspace", f"{wid},address:{c.get('address')}")
         _clear_state()
         return 0
 
-    backend = str(st.get("backend") or "")
     pid = int(st.get("pid") or 0)
     outfile = str(st.get("output") or "")
+    is_gif = bool(st.get("gif"))
+    is_replay = int(st.get("replay_seconds") or 0) > 0
 
-    if backend in ("wf-recorder", "gpu-screen-recorder", "wl-screenrec"):
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGINT)
+        except OSError:
+            pass
+        for _ in range(40):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.15)
         if _pid_alive(pid):
             try:
-                os.kill(pid, signal.SIGINT)
+                os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-            for _ in range(30):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.15)
-        _clear_state()
-        _notify("Recording saved", outfile or str(OUT_DIR))
-        return 0
-
-    if backend == "kooha":
-        c = _find_kooha_client()
-        addr = str((c or {}).get("address") or st.get("address") or "")
-        if addr:
-            # Trigger Kooha's built-in Ctrl+R stop shortcut cleanly while still off-canvas,
-            # then restore its window to the active workspace so the user sees the saved clip notification.
-            _hyprctl("dispatch", "sendshortcut", f"CTRL,R,address:{addr}")
-            time.sleep(0.6)
-            ws_id = 1
-            try:
-                ws_id = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
-            except Exception:
-                pass
-            _hyprctl("dispatch", "movetoworkspacesilent", f"{ws_id},address:{addr}")
-        _clear_state()
-        _notify("Recording stopped", "Saved via Kooha to ~/Videos")
-        return 0
 
     _clear_state()
+    if is_replay:
+        _notify("Instant Replay stopped", f"Clips saved in {OUT_DIR}")
+        return 0
+
+    final_path = outfile
+    if is_gif and outfile:
+        _notify("Encoding GIF…", Path(outfile).name)
+        final_path = _convert_mp4_to_gif(outfile)
+
+    if final_path:
+        _wl_copy_text(final_path)
+    _notify("Recording saved (path copied)", final_path or str(OUT_DIR))
     return 0
 
 
@@ -344,18 +456,434 @@ def _cmd_status(waybar: bool = False) -> int:
         if waybar:
             print(json.dumps({"text": "", "class": "idle"}))
         else:
-            print(json.dumps({"recording": False}))
+            print(json.dumps({"recording": False, "backends": detect_backends()}))
         return 0
     elapsed = max(0, int(time.time() - float(st.get("started_at") or time.time())))
     mm, ss = divmod(elapsed, 60)
+    replay_s = int(st.get("replay_seconds") or 0)
     if waybar:
-        print(json.dumps({
-            "text": f"● REC {mm:02d}:{ss:02d} · Stop",
-            "tooltip": f"Recording via {st.get('backend')} — click to stop and save",
-            "class": "recording",
-        }))
+        if replay_s > 0:
+            print(json.dumps({
+                "text": f"↺ REPLAY {replay_s}s",
+                "tooltip": f"Instant Replay armed ({st.get('backend')}) · Left-click: Stop · Right-click: Save last {replay_s}s",
+                "class": "replay",
+            }))
+        else:
+            print(json.dumps({
+                "text": f"● REC {mm:02d}:{ss:02d} · Stop",
+                "tooltip": f"Recording via {st.get('backend')} ({st.get('fps', 60)}fps) — click to stop and save",
+                "class": "recording",
+            }))
     else:
         print(json.dumps({"recording": True, "elapsed_s": elapsed, **st}))
+    return 0
+
+
+HUD_CSS = """
+window.awnix-rec-hud {
+    background-color: transparent;
+}
+.rec-card {
+    background-color: rgba(7, 8, 11, 0.96);
+    border: 1px solid rgba(34, 211, 238, 0.28);
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+    color: #E2E8F0;
+}
+.rec-title {
+    font-family: "Inter", sans-serif;
+    font-weight: 700;
+    font-size: 13px;
+    color: #F8FAFC;
+    letter-spacing: 0.4px;
+}
+.rec-sub {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: #64748B;
+}
+.rec-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background-color: rgba(34, 211, 238, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.32);
+    color: #22D3EE;
+}
+.rec-badge-warn {
+    background-color: rgba(251, 113, 133, 0.14);
+    border: 1px solid rgba(251, 113, 133, 0.38);
+    color: #FB7185;
+}
+.rec-seg-btn {
+    background-color: #0C0E13;
+    border: 1px solid #1E2532;
+    border-radius: 8px;
+    color: #94A3B8;
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    min-height: 28px;
+}
+.rec-seg-btn:hover {
+    border-color: rgba(34, 211, 238, 0.45);
+    color: #F8FAFC;
+}
+.rec-seg-btn.active {
+    background-color: rgba(34, 211, 238, 0.16);
+    border-color: #22D3EE;
+    color: #22D3EE;
+}
+.rec-go-btn {
+    background-color: #E11D48;
+    border: 1px solid #FB7185;
+    border-radius: 9px;
+    color: #FFFFFF;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 8px 18px;
+    min-height: 34px;
+}
+.rec-go-btn:hover {
+    background-color: #F43F5E;
+}
+.rec-go-btn.replay-mode {
+    background-color: #0E7490;
+    border-color: #22D3EE;
+}
+.rec-util-btn {
+    background-color: #0C0E13;
+    border: 1px solid #1E2532;
+    border-radius: 8px;
+    color: #CBD5E1;
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+}
+.rec-util-btn:hover {
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+"""
+
+
+def _launch_hud() -> int:
+    """Open the Aitherium Obsidian GTK4 LayerShell recording pill HUD."""
+    try:
+        import ctypes
+        for lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+            try:
+                ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+                break
+            except OSError:
+                pass
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gdk, GLib, Gtk
+        try:
+            gi.require_version("Gtk4LayerShell", "1.0")
+            from gi.repository import Gtk4LayerShell as LayerShell
+        except Exception:
+            LayerShell = None
+    except Exception:
+        # Headless fallback when GTK4 is unavailable
+        st = _start_headless(target="screen", audio=True, fps=60)
+        if st:
+            _write_state(st)
+            _notify("Screen recording started", f"Headless ({st['backend']}) — click ● REC Stop in top bar")
+            return 0
+        _notify("No native recorder installed", f"Run: flatpak install -y flathub {GSR_FLATPAK_ID}")
+        return 1
+
+    prefs = _load_prefs()
+    backends = detect_backends()
+    launch_action: Dict[str, Any] = {"go": False}
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.record")
+
+    def on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(HUD_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="Aither Capture")
+        win.add_css_class("awnix-rec-hud")
+        win.set_decorated(False)
+        win.set_resizable(False)
+
+        if LayerShell is not None and LayerShell.is_supported():
+            LayerShell.init_for_window(win)
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_namespace(win, "awnix-record-hud")
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, True)
+            LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 44)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("rec-card")
+        win.set_child(card)
+
+        # Header row
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title_box.set_hexpand(True)
+        lbl_t = Gtk.Label(label="◈ AITHER CAPTURE")
+        lbl_t.set_xalign(0.0)
+        lbl_t.add_css_class("rec-title")
+        backend_lbl = backends[0] if backends else "no recorder installed"
+        lbl_s = Gtk.Label(label=f"NVENC · {backend_lbl}")
+        lbl_s.set_xalign(0.0)
+        lbl_s.add_css_class("rec-sub")
+        title_box.append(lbl_t)
+        title_box.append(lbl_s)
+        hdr.append(title_box)
+
+        badge = Gtk.Label(label="NVENC READY" if backends else "INSTALL NEEDED")
+        badge.add_css_class("rec-badge")
+        if not backends:
+            badge.add_css_class("rec-badge-warn")
+        hdr.append(badge)
+
+        close_btn = Gtk.Button(label="✕")
+        close_btn.add_css_class("rec-util-btn")
+        close_btn.connect("clicked", lambda *_: win.close())
+        hdr.append(close_btn)
+        card.append(hdr)
+
+        # Target row: Screen | Window | Region
+        target_btns: Dict[str, Gtk.Button] = {}
+        row_target = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row_target.set_homogeneous(True)
+
+        def set_target(val: str) -> None:
+            prefs["target"] = val
+            for k, b in target_btns.items():
+                if k == val:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+
+        for key, label in (("screen", "🖥 Screen"), ("window", "▢ Window"), ("region", "⬚ Region")):
+            b = Gtk.Button(label=label)
+            b.add_css_class("rec-seg-btn")
+            b.connect("clicked", lambda _b, v=key: set_target(v))
+            target_btns[key] = b
+            row_target.append(b)
+        set_target(str(prefs.get("target") or "screen"))
+        card.append(row_target)
+
+        # Mode row: MP4 | Replay 30s | GIF
+        mode_btns: Dict[str, Gtk.Button] = {}
+        row_mode = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row_mode.set_homogeneous(True)
+        go_btn = Gtk.Button(label="● Record")
+        go_btn.add_css_class("rec-go-btn")
+
+        def refresh_go_label() -> None:
+            if not backends:
+                go_btn.set_label("⬇ Install NVENC Recorder (Flatpak)")
+                go_btn.add_css_class("replay-mode")
+                return
+            if prefs["mode"] == "replay":
+                go_btn.set_label(f"↺ Arm Replay ({prefs['replay_seconds']}s)")
+                go_btn.add_css_class("replay-mode")
+            elif prefs["mode"] == "gif":
+                go_btn.set_label("● Record GIF")
+                go_btn.remove_css_class("replay-mode")
+            else:
+                go_btn.set_label(f"● Record MP4 · {prefs['fps']}fps")
+                go_btn.remove_css_class("replay-mode")
+
+        def set_mode(val: str) -> None:
+            prefs["mode"] = val
+            for k, b in mode_btns.items():
+                if k == val:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+            refresh_go_label()
+
+        for key, label in (("mp4", "MP4"), ("replay", "↺ Replay 30s"), ("gif", "GIF")):
+            b = Gtk.Button(label=label)
+            b.add_css_class("rec-seg-btn")
+            b.connect("clicked", lambda _b, v=key: set_mode(v))
+            mode_btns[key] = b
+            row_mode.append(b)
+        set_mode(str(prefs.get("mode") or "mp4"))
+        card.append(row_mode)
+
+        # Toggle row: FPS | Sys Audio | Mic | Cursor
+        row_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        fps_btn = Gtk.Button(label=f"{prefs['fps']} FPS")
+        fps_btn.add_css_class("rec-seg-btn")
+        fps_btn.add_css_class("active")
+
+        def toggle_fps(*_: Any) -> None:
+            prefs["fps"] = 30 if int(prefs["fps"]) == 60 else 60
+            fps_btn.set_label(f"{prefs['fps']} FPS")
+            refresh_go_label()
+
+        fps_btn.connect("clicked", toggle_fps)
+        row_opts.append(fps_btn)
+
+        def _make_toggle(pref_key: str, on_lbl: str, off_lbl: str) -> Gtk.Button:
+            b = Gtk.Button(label=on_lbl if prefs[pref_key] else off_lbl)
+            b.add_css_class("rec-seg-btn")
+            if prefs[pref_key]:
+                b.add_css_class("active")
+
+            def _flip(*_: Any) -> None:
+                prefs[pref_key] = not bool(prefs[pref_key])
+                b.set_label(on_lbl if prefs[pref_key] else off_lbl)
+                if prefs[pref_key]:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+
+            b.connect("clicked", _flip)
+            return b
+
+        row_opts.append(_make_toggle("audio", "🔊 System", "🔇 Muted"))
+        row_opts.append(_make_toggle("mic", "🎙 Mic On", "🎙 Mic Off"))
+        row_opts.append(_make_toggle("cursor", "🖱 Cursor", "🖱 Hidden"))
+        card.append(row_opts)
+
+        # Primary action + utility footer
+        def on_go(*_: Any) -> None:
+            if not backends:
+                go_btn.set_sensitive(False)
+                go_btn.set_label("Installing gpu-screen-recorder…")
+
+                def _install_worker() -> None:
+                    r = subprocess.run(
+                        ["flatpak", "install", "-y", "flathub", GSR_FLATPAK_ID],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        check=False,
+                    )
+
+                    def _done() -> bool:
+                        nonlocal backends
+                        backends = detect_backends()
+                        go_btn.set_sensitive(True)
+                        if backends:
+                            lbl_s.set_text(f"NVENC · {backends[0]}")
+                            badge.set_text("NVENC READY")
+                            badge.remove_css_class("rec-badge-warn")
+                            refresh_go_label()
+                        else:
+                            err = (r.stderr or "flatpak install failed").strip().splitlines()[-1]
+                            lbl_s.set_text(err[:60])
+                            refresh_go_label()
+                        return False
+
+                    GLib.idle_add(_done)
+
+                threading.Thread(target=_install_worker, daemon=True).start()
+                return
+
+            _save_prefs(prefs)
+            launch_action["go"] = True
+            win.close()
+
+        go_btn.connect("clicked", on_go)
+        card.append(go_btn)
+
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        shot_btn = Gtk.Button(label="📷 Screenshot / OCR")
+        shot_btn.add_css_class("rec-util-btn")
+        shot_btn.set_hexpand(True)
+
+        def on_shot(*_: Any) -> None:
+            win.close()
+            cap = shutil.which("awnix-capture") or str(Path.home() / ".local" / "bin" / "awnix-capture")
+            subprocess.Popen([cap, "bar"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+        shot_btn.connect("clicked", on_shot)
+        foot.append(shot_btn)
+
+        dir_btn = Gtk.Button(label="📁 Recordings")
+        dir_btn.add_css_class("rec-util-btn")
+
+        def on_dir(*_: Any) -> None:
+            OUT_DIR.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(["xdg-open", str(OUT_DIR)], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            win.close()
+
+        dir_btn.connect("clicked", on_dir)
+        foot.append(dir_btn)
+        card.append(foot)
+
+        # Esc closes HUD cleanly
+        kctrl = Gtk.EventControllerKey()
+
+        def on_key(_c: Any, keyval: int, _kc: int, _st: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+
+        kctrl.connect("key-pressed", on_key)
+        win.add_controller(kctrl)
+        win.present()
+
+    app.connect("activate", on_activate)
+    app.run([])
+
+    if not launch_action.get("go"):
+        return 0
+
+    # Brief yield so the compositor unmaps the HUD completely before first frame
+    time.sleep(0.18)
+    replay_s = int(prefs.get("replay_seconds") or 30) if prefs.get("mode") == "replay" else 0
+    st = _start_headless(
+        target=str(prefs.get("target") or "screen"),
+        audio=bool(prefs.get("audio")),
+        mic=bool(prefs.get("mic")),
+        fps=int(prefs.get("fps") or 60),
+        cursor=bool(prefs.get("cursor", True)),
+        gif=(prefs.get("mode") == "gif"),
+        replay_seconds=replay_s,
+    )
+    if st is None:
+        return 1
+    _write_state(st)
+    if replay_s > 0:
+        _notify("Instant Replay armed", f"Buffering last {replay_s}s ({st['backend']}) — right-click top bar pill to save")
+    else:
+        _notify("Recording started", f"{st['target']} · {st['fps']}fps ({st['backend']}) — click ● REC Stop in top bar")
+    return 0
+
+
+def _self_test() -> int:
+    assert slurp_to_gsr_region("100,200 1280x720") == "1280x720+100+200"
+    assert slurp_to_gsr_region("bad") == ""
+    wf = build_headless_cmd("wf-recorder", "/tmp/a.mp4", audio=True, fps=60)
+    assert "-a" in wf and "-r" in wf
+    wl = build_headless_cmd("wl-screenrec", "/tmp/a.mp4", audio=True)
+    assert "--audio" in wl
+    gsr = build_headless_cmd(
+        "gpu-screen-recorder", "/tmp/a.mp4", geom="10,20 800x600", audio=True, mic=True, fps=60
+    )
+    assert "-region" in gsr and "800x600+10+20" in gsr and "default_output|default_input" in gsr
+    gsr_fp = build_headless_cmd("gpu-screen-recorder-flatpak", "/tmp/a.mp4", replay_seconds=30, audio=True)
+    assert GSR_FLATPAK_ID in gsr_fp and "-r" in gsr_fp and "30" in gsr_fp
+    print(json.dumps({
+        "ok": True,
+        "backends_detected": detect_backends(),
+        "audio_backends": ["gpu-screen-recorder", "gpu-screen-recorder-flatpak", "wf-recorder", "wl-screenrec"],
+        "kooha_retired": True,
+    }))
     return 0
 
 
@@ -365,39 +893,78 @@ def main(argv: List[str]) -> int:
         return 0
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
-        assert "-a" in build_headless_cmd("wf-recorder", "/tmp/a.mp4", audio=True)
-        assert "--audio" in build_headless_cmd("wl-screenrec", "/tmp/a.mp4", audio=True)
-        print(json.dumps({"ok": True, "audio_backends": ["wf-recorder", "wl-screenrec", "gpu-screen-recorder"]}))
-        return 0
-    if cmd == "--watch-kooha":
-        pid = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 0
-        return _watch_kooha(pid)
+        return _self_test()
     if cmd == "status":
         return _cmd_status(waybar="--waybar" in argv)
     if cmd == "stop":
         return _cmd_stop()
-    if cmd in ("toggle", "start", "region") or cmd.startswith("-"):
-        allowed_flags = {"--region", "--audio"}
-        bad_flags = [a for a in argv[1:] if a.startswith("-") and a not in allowed_flags]
-        if bad_flags:
-            print(f"awnix-record: unknown option(s): {' '.join(bad_flags)}", file=sys.stderr)
-            print("Usage: awnix-record [start|stop|status|toggle|region] [--region] [--audio] [--waybar] [--self-test]", file=sys.stderr)
-            return 2
-        if cmd == "toggle" and _read_state() is not None:
+    if cmd == "replay-save":
+        return _cmd_replay_save()
+    if cmd == "hud":
+        if _read_state() is not None:
             return _cmd_stop()
-        region = cmd == "region" or "--region" in argv
+        return _launch_hud()
+    if cmd in ("toggle", "start", "region", "replay-start") or cmd.startswith("-"):
+        allowed_value_flags = {"--fps", "--seconds"}
+        allowed_bool_flags = {"--region", "--window", "--screen", "--audio", "--mic", "--gif", "--no-cursor"}
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a in allowed_value_flags:
+                i += 2
+                continue
+            if a.startswith("-") and a not in allowed_bool_flags:
+                print(f"awnix-record: unknown option(s): {a}", file=sys.stderr)
+                print(
+                    "Usage: awnix-record [hud|start|stop|status|toggle|region|replay-start|replay-save] "
+                    "[--region|--window|--screen] [--audio] [--mic] [--fps 30|60] [--gif] [--no-cursor] [--waybar] [--self-test]",
+                    file=sys.stderr,
+                )
+                return 2
+            i += 1
+
+        if cmd == "toggle":
+            if _read_state() is not None:
+                return _cmd_stop()
+            # Bare `awnix-record` opens the Obsidian HUD so user can pick Screen/Window/Region/Replay/Audio
+            if len(argv) == 1:
+                return _launch_hud()
+
+        target = "region" if (cmd == "region" or "--region" in argv) else ("window" if "--window" in argv else "screen")
         audio = "--audio" in argv
-        st = _start_headless(region=region, audio=audio)
+        mic = "--mic" in argv
+        gif = "--gif" in argv
+        cursor = "--no-cursor" not in argv
+        fps = 60
+        if "--fps" in argv:
+            idx = argv.index("--fps")
+            if idx + 1 < len(argv) and argv[idx + 1].isdigit():
+                fps = int(argv[idx + 1])
+        replay_s = 0
+        if cmd == "replay-start":
+            replay_s = 30
+            if "--seconds" in argv:
+                idx = argv.index("--seconds")
+                if idx + 1 < len(argv) and argv[idx + 1].isdigit():
+                    replay_s = int(argv[idx + 1])
+
+        st = _start_headless(
+            target=target, audio=audio, mic=mic, fps=fps, cursor=cursor, gif=gif, replay_seconds=replay_s
+        )
         if st is not None:
             _write_state(st)
-            mode_lbl = "region " if region else ""
-            aud_lbl = " + audio" if audio else ""
-            _notify("Screen recording started", f"Headless {mode_lbl}({st['backend']}{aud_lbl}) — click ● REC Stop in top bar")
+            if replay_s > 0:
+                _notify("Instant Replay armed", f"Buffering last {replay_s}s ({st['backend']})")
+            else:
+                _notify("Screen recording started", f"{target} · {fps}fps ({st['backend']}) — click ● REC Stop in top bar")
             return 0
-        return _start_kooha([])
-    # Unknown subcommand
+        return _launch_hud()
+
     print(f"awnix-record: unknown command: {cmd}", file=sys.stderr)
-    print("Usage: awnix-record [start|stop|status|toggle|region] [--region] [--audio] [--waybar] [--self-test]", file=sys.stderr)
+    print(
+        "Usage: awnix-record [hud|start|stop|status|toggle|region|replay-start|replay-save] [--waybar] [--self-test]",
+        file=sys.stderr,
+    )
     return 2
 
 
