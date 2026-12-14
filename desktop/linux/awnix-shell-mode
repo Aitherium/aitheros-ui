@@ -30,6 +30,7 @@ import contextlib
 import ctypes
 import socket
 import fcntl
+import html
 import json
 import os
 import re
@@ -771,6 +772,11 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
     return [by_slug[s] for s in order]
 
 
+def _pango_escape(text: str) -> str:
+    """Escape plain text for Waybar's Pango markup parser (&, <, >) so tooltips never render blank."""
+    return html.escape(str(text or ""), quote=False)
+
+
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
     """Return Waybar JSON payload for custom/workspace ('◫ Aitherium ▾' default, '◫ GargBot ▾' for tnt_garg)."""
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
@@ -786,7 +792,10 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     return {
         "text": f"◫ {display} ▾",
         "class": cls,
-        "tooltip": f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\nLeft-click: Switch Workspace &amp; Layout · Right-click: Control Center",
+        "tooltip": _pango_escape(
+            f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
+            "Left-click: Switch Workspace & Layout · Right-click: Control Center"
+        ),
         "workspace": display,
         "slug": slug,
         "tenant_id": tid,
@@ -3728,7 +3737,7 @@ def _run_left_rail() -> int:
                         hw_tip = f"Host RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
                     (st_dir / "top-hw.json").write_text(json.dumps({
                         "text": hw_text,
-                        "tooltip": hw_tip,
+                        "tooltip": _pango_escape(hw_tip),
                         "class": "ok",
                     }))
                     hosts = [h for h in (pulse.get("hosts") or []) if isinstance(h, dict)]
@@ -3744,7 +3753,7 @@ def _run_left_rail() -> int:
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
-                        "tooltip": fl_tip,
+                        "tooltip": _pango_escape(fl_tip),
                         "class": fl_cls,
                     }))
                 except Exception:
@@ -5700,7 +5709,7 @@ def trio_pill_payload() -> Dict[str, str]:
     return {
         "text": f"{eye_icon}  {mic_icon}  {spk_txt}",
         "class": cls,
-        "tooltip": (
+        "tooltip": _pango_escape(
             f"Senses & Audio Trio · Vision: {vis_lbl} · Mic: {mic_lbl} · Volume: {spk_lbl}\n"
             "Left: Omni Trio Menu | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%"
         ),
@@ -5819,7 +5828,7 @@ def sysops_pill_payload() -> Dict[str, str]:
     return {
         "text": f"󰚩 {hw_s} · {heart}",
         "class": cls,
-        "tooltip": tip,
+        "tooltip": _pango_escape(tip),
     }
 
 
@@ -5899,7 +5908,7 @@ def device_pill_payload() -> Dict[str, str]:
     return {
         "text": "  ".join(segs),
         "class": cls,
-        "tooltip": (
+        "tooltip": _pango_escape(
             f"Device & Power · Network: {net_lbl} · Bluetooth: {bt_tip} · Battery: {bat_tip}\n"
             "Left: Device & Power Menu | Right: Control Center | Middle: User Hub"
         ),
