@@ -117,6 +117,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awzeal-model-posture",
     "awzeal_local_lane.py",
     "dreams_sense_viewer.py",
+    "hyprland-share-picker",
     "media-hub-gpu-lease",
     "voice_room/a2a_mesh.py",
     "voice_room/cognitive_console.py",
@@ -156,6 +157,7 @@ WAYBAR_FILES: Tuple[str, ...] = (
 HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
 HYPR_CONF_D_SUBDIR = "hypr-conf.d"
 ENV_D_SUBDIR = "environment.d"
+SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
 DESKTOP_GLOB = "*.desktop"
@@ -207,6 +209,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
+    ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
     (
         "awnix-waybar-top.service",
@@ -765,6 +768,15 @@ def _collect_artifact_plan(
         src = source_linux_dir / name
         if src.is_file():
             plan.append((src, unit_dir / name, 0o644, "systemd", f"systemd/{name}"))
+
+    dropins_src = source_linux_dir / SYSTEMD_DROPINS_SUBDIR
+    if dropins_src.is_dir():
+        for d_dir in sorted(dropins_src.iterdir()):
+            if not d_dir.is_dir() or d_dir.name.startswith("."):
+                continue
+            for src in sorted(d_dir.iterdir()):
+                if src.is_file() and not src.name.startswith("."):
+                    plan.append((src, unit_dir / d_dir.name / src.name, 0o644, "systemd", f"systemd/{d_dir.name}/{src.name}"))
 
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
         if src.is_file():
