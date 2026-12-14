@@ -378,7 +378,7 @@ def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
         assert "Aether" not in txt, f"Misspelled Aether in {p}"
 
     assert "KillMode=control-group" in (LINUX_DIR / "awnix-gestures.service").read_text(encoding="utf-8")
-    assert "KillMode=control-group" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
+    assert "KillMode=process" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
     stage_src = (LINUX_DIR / "awnix-stage").read_text(encoding="utf-8")
     assert 'setdefault("GDK_DISABLE", "vulkan")' in stage_src
     assert 'setdefault("GSK_RENDERER", "cairo")' in stage_src
