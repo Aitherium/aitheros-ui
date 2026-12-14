@@ -60,6 +60,27 @@ _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium"
 _PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
 
 
+def _load_live_theme_brand(home: Optional[Path] = None) -> Tuple[str, Tuple[float, float, float]]:
+    """Read live OS accent RGB + brand label from darkglass-live.json (UprizeOS/GargBot/Aither)."""
+    h = home or Path.home()
+    brand = "AITHER"
+    rgb = (0.0, 0.90, 1.0)
+    try:
+        p = h / ".config/awnix/theme/darkglass-live.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict):
+                kb = str(d.get("kicker_brand") or "").strip().upper()
+                if kb and kb != "AITHERIUM":
+                    brand = kb
+                hx = str(d.get("accent") or d.get("accent_primary") or "").strip().lstrip("#")
+                if len(hx) == 6:
+                    rgb = (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
+    except Exception:
+        pass
+    return brand, rgb
+
+
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
     """True when this host is configured for a non-platform customer tenant (e.g. tnt_garg / GargBot)."""
     h = home or Path.home()
@@ -1252,27 +1273,28 @@ def _run_radial(
 
                 state["fairy_pos"].append((fi, fx, fy, fr + 6.0))
 
-            # 4. Draw Center Aither Prime Orb
+            # 4. Draw Center Prime Orb (dynamically themed from darkglass-live.json)
+            orb_brand, (orb_r, orb_g, orb_b) = _load_live_theme_brand()
             pulse = 0.5 + 0.5 * math.sin(now * 2.8)
             cg = cairo.RadialGradient(cx, cy, 4.0, cx, cy, R_CENTER + 14.0)
-            cg.add_color_stop_rgba(0.0, 0.06, 0.14, 0.22, 0.98)
+            cg.add_color_stop_rgba(0.0, 0.04 + orb_r * 0.10, 0.05 + orb_g * 0.10, 0.07 + orb_b * 0.14, 0.98)
             cg.add_color_stop_rgba(0.72, 0.035, 0.045, 0.075, 0.97)
-            cg.add_color_stop_rgba(1.0, 0.0, 0.88, 1.0, (0.22 + 0.16 * pulse) if state["hover_center"] else 0.08)
+            cg.add_color_stop_rgba(1.0, orb_r, orb_g, orb_b, (0.22 + 0.16 * pulse) if state["hover_center"] else 0.08)
             cr.set_source(cg)
             cr.arc(cx, cy, R_CENTER + (4.0 if state["hover_center"] else 0.0), 0, math.tau)
             cr.fill()
 
             cr.arc(cx, cy, R_CENTER, 0, math.tau)
-            cr.set_source_rgba(0.0, 0.90, 1.0, 0.92 if state["hover_center"] else (0.50 + 0.25 * pulse))
+            cr.set_source_rgba(orb_r, orb_g, orb_b, 0.92 if state["hover_center"] else (0.50 + 0.25 * pulse))
             cr.set_line_width(2.2 if state["hover_center"] else 1.5)
             cr.stroke()
 
             # Dynamic Center Readout (shows whatever fairy / tier / child you're hovering!)
             telemetry = telemetry_cache.get()
-            title = "AITHER"
+            title = orb_brand
             sub = f"Shell: {telemetry['shell']}"
             sub2 = telemetry["gpu"] or "Type to search"
-            accent = (0.0, 0.90, 1.0, 1.0)
+            accent = (orb_r, orb_g, orb_b, 1.0)
 
             if state["hover_fairy"] >= 0:
                 sp = SPIRIT_FAIRIES[state["hover_fairy"]]

@@ -74,9 +74,14 @@ def is_uprize_host(home: Optional[Path] = None) -> bool:
             data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 continue
+            theme_raw = data.get("theme")
+            theme_preset = str(theme_raw.get("preset") if isinstance(theme_raw, dict) else (theme_raw or "")).strip().lower()
             vals = [
-                str(data.get(k) or "").strip().lower()
-                for k in ("theme", "brand", "name", "slug", "tenant", "tenant_id")
+                theme_preset,
+                *[
+                    str(data.get(k) or "").strip().lower()
+                    for k in ("ui_shell", "brand", "name", "slug", "tenant", "tenant_id")
+                ],
             ]
             if any(v in ("uprize", "uprizeos", "tnt_uprize", "rizeros") or "uprize" in v for v in vals):
                 return True
