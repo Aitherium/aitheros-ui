@@ -408,13 +408,13 @@ class DesktopCanvasApp(Gtk.Application):
             if p.get("kind") in ("link", "text") or Path(p.get("path", "")).is_file():
                 self._mount_pin(p)
 
-        # 3. Bottom-right Obsidian Canvas Dock (above MMO hotbar)
+        # 3. Top-right Obsidian Canvas Dock (below top Waybar, clear of bottom taskbar)
         dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         dock.add_css_class("canvas-dock")
         dock.set_halign(Gtk.Align.END)
-        dock.set_valign(Gtk.Align.END)
+        dock.set_valign(Gtk.Align.START)
         dock.set_margin_end(20)
-        dock.set_margin_bottom(72)
+        dock.set_margin_top(40)
 
         def mk_btn(label: str, cb, extra_cls: str = "") -> Gtk.Button:
             b = Gtk.Button(label=label)
@@ -853,7 +853,7 @@ class DesktopCanvasApp(Gtk.Application):
         cr.set_source_rgba(0.85, 0.90, 0.96, 0.22 if self.draw_mode else 0.14)
         label = "AITHERIUM CANVAS  ·  INK MODE ACTIVE" if self.draw_mode else "AITHERIUM CANVAS  ·  DOUBLE-CLICK FOR NOTE  ·  FLING CARDS WITH PHYSICS"
         ext = cr.text_extents(label)
-        cr.move_to(w - ext.width - 26, 80)
+        cr.move_to(w - ext.width - 26, 94)
         cr.show_text(label)
 
         # 5. Freehand ink strokes

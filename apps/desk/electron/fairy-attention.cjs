@@ -876,6 +876,13 @@ function inferSecretName(card) {
 }
 
 /** What the whisper shows: the card's own options (max 3), never invented ones. */
+function stripInlineMarkdown(text) {
+  return String(text || "")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1");
+}
+
 function whisperView(decision, nowMs = Date.now()) {
   if (!decision || !decision.card) return null;
   const card = decision.card;
@@ -912,7 +919,7 @@ function whisperView(decision, nowMs = Date.now()) {
     fairy: fairySummary(card),
     // Owner 2026-11-08: "I need this to give me more info". The whisper carries
     // what the card actually says -- its summary, its facts -- not just a title.
-    summary: kind === "credential" ? "" : clip(String(card.summary || card.detail || ""), 420),
+    summary: kind === "credential" ? "" : clip(stripInlineMarkdown(card.summary || card.detail || ""), 420),
     // The question's own answers when the card can only open the session: shown in
     // the whisper's face (not behind "more"), and not repeated as facts.
     sessionChoices: choices.map((c) => ({ ...c, label: c.label.slice(0, 120), consequence: clip(c.consequence, 160) })),
@@ -920,15 +927,15 @@ function whisperView(decision, nowMs = Date.now()) {
       .filter((f) => typeof f === "string" && f.trim())
       .filter((f) => !(choices.length && CHOICE_FACT_RE.test(f.trim())))
       .slice(0, 4)
-      .map((f) => clip(f.trim(), 220)),
+      .map((f) => clip(stripInlineMarkdown(f.trim()), 220)),
     // Full card details for inline "Show details" expansion directly inside the
     // whisper card (so clicking Show details never forces a web window / login).
     details: kind === "credential" ? null : {
-      summary: clip(String(card.detail || card.summary || ""), 4000),
+      summary: clip(stripInlineMarkdown(card.detail || card.summary || ""), 4000),
       facts: (Array.isArray(card.facts) ? card.facts : [])
         .filter((f) => typeof f === "string" && f.trim())
         .slice(0, 24)
-        .map((f) => clip(f.trim(), 600)),
+        .map((f) => clip(stripInlineMarkdown(f.trim()), 600)),
       options: (Array.isArray(card.options) ? card.options : [])
         .slice(0, 12)
         .map((o) => ({

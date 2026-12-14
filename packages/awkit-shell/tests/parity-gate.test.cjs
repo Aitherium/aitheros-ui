@@ -175,3 +175,99 @@ test("zero-drift gate: sync-awkit-shell --check passes with 0 drifted files", ()
   assert.equal(res.drifted.length, 0);
   assert.ok(res.total >= 40);
 });
+
+test("cross-OS parity gate: Linux Waybar Omni pills, wake-word manifest, and Fairy Card match Windows awkit-shell", () => {
+  // 1. Canonical voice-wake-manifest.json exists and is loaded by BOTH Linux & Windows
+  const wakeManifestPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "voice-wake-manifest.json");
+  assert.ok(fs.existsSync(wakeManifestPath), "Missing canonical voice-wake-manifest.json in packages/awkit-shell/shared/");
+  const wakeManifest = JSON.parse(fs.readFileSync(wakeManifestPath, "utf8"));
+  for (const required of ["aither", "aether", "ether", "ayther", "eather"]) {
+    assert.ok(wakeManifest.aliases.includes(required), `voice-wake-manifest.json missing alias: ${required}`);
+  }
+
+  const linuxVoice = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "awnix-fairy-voice"), "utf8");
+  assert.match(linuxVoice, /voice-wake-manifest\.json/, "Linux awnix-fairy-voice must load canonical voice-wake-manifest.json");
+
+  const deskRoot = syncTool.resolveDeskRoot();
+  if (fs.existsSync(path.join(deskRoot, "electron", "voice-gate.cjs"))) {
+    for (const f of ["voice-gate.cjs", "toolkit-core.cjs", "win-input-bridge.cjs"]) {
+      const src = fs.readFileSync(path.join(deskRoot, "electron", f), "utf8");
+      assert.match(src, /awkit-shell\/shared\/voice-wake\.cjs/, `Windows ${f} must load canonical awkit-shell voice-wake.cjs`);
+    }
+    const mainSrc = fs.readFileSync(path.join(deskRoot, "electron", "main.cjs"), "utf8");
+    assert.match(mainSrc, /function sendBubble[\s\S]{0,900}encasingShell\.showBubble\(/, "Windows sendBubble must use unified awnix0 Fairy Card");
+  }
+
+  // 2. Linux Waybar right-side Omni pills match Windows encasing-shell-topbar.html
+  const waybarJsonc = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "waybar.jsonc"), "utf8");
+  const topbarHtml = fs.readFileSync(awkit.resolveSurfacePath("topbar"), "utf8");
+  const omniPairs = [
+    ["custom/layout", 'id="layoutBtn"'],
+    ["custom/recording", 'id="recBtn"'],
+    ["custom/trio", 'id="trioPill"'],
+    ["custom/sysops", 'id="sysopsPill"'],
+    ["custom/device", 'id="devicePill"'],
+    ["custom/inbox", 'id="inboxBtn"'],
+    ["custom/mode", 'id="modePill"'],
+  ];
+  for (const [linuxMod, winId] of omniPairs) {
+    assert.ok(waybarJsonc.includes(`"${linuxMod}"`), `Linux waybar.jsonc missing ${linuxMod}`);
+    assert.ok(topbarHtml.includes(winId), `Windows encasing-shell-topbar.html drifted from Linux ${linuxMod} (missing ${winId})`);
+  }
+
+  // 3. Canonical aw* Bot Stack Contract (vertical + horizontal) wired into GargBot & Desk
+  const botStackPath = path.join(syncTool.UI_ROOT, "packages", "awkit-shell", "shared", "aw-bot-stack-manifest.json");
+  assert.ok(fs.existsSync(botStackPath), "Missing canonical aw-bot-stack-manifest.json");
+  const botStack = JSON.parse(fs.readFileSync(botStackPath, "utf8"));
+  for (const cap of ["awsettings", "awshare", "awrecover", "awm", "awkit-shell", "awtunnel", "awnode", "awdk", "awsh", "awrepl", "awpredict", "awrelay"]) {
+    assert.ok(botStack.capabilities && botStack.capabilities[cap], `aw-bot-stack-manifest.json missing capability: ${cap}`);
+  }
+  const gargHtml = fs.readFileSync(awkit.resolveSurfacePath("gargbot"), "utf8");
+  assert.match(gargHtml, /data-cmd="aw\.settings\.sync"/, "gargbot-shell.html must expose awsettings sync");
+  assert.match(gargHtml, /data-cmd="aw\.recover\.list"/, "gargbot-shell.html must expose awrecover snapshots");
+  assert.match(gargHtml, /data-cmd="aw\.share\.status"/, "gargbot-shell.html must expose awshare bundles");
+
+  const rightHtml = fs.readFileSync(awkit.resolveSurfacePath("right"), "utf8");
+  assert.match(rightHtml, /data-tab="harness"/, 'encasing-shell-right.html must expose data-tab="harness"');
+  assert.match(rightHtml, /id="awStackGrid"/, "encasing-shell-right.html must expose #awStackGrid");
+  assert.match(rightHtml, /data-cmd="aw\.quiet\.status"/, "encasing-shell-right.html must expose Quiet Mode status");
+  assert.match(rightHtml, /data-cmd="aw\.quiet\.scream"/, "encasing-shell-right.html must expose Scream Check");
+
+  const leftHtml = fs.readFileSync(awkit.resolveSurfacePath("left"), "utf8");
+  assert.match(leftHtml, /shell\.harness/, "encasing-shell-left.html must wire shell.harness");
+
+  assert.match(topbarHtml, /id="harnessPill"/, 'encasing-shell-topbar.html must expose id="harnessPill"');
+  assert.match(topbarHtml, /data-cmd="shell\.harness"/, 'encasing-shell-topbar.html must wire data-cmd="shell.harness"');
+
+  for (const [label, html] of [["right", rightHtml], ["left", leftHtml], ["topbar", topbarHtml]]) {
+    const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scripts.length > 0, `encasing-shell-${label}.html must contain a <script> block`);
+    for (const [, code] of scripts) {
+      assert.doesNotThrow(() => new Function(code), `encasing-shell-${label}.html inline script has syntax error`);
+    }
+  }
+
+  const harnessBridgePath = path.join(syncTool.UI_ROOT, "apps", "desk", "electron", "harness-bridge.cjs");
+  assert.ok(fs.existsSync(harnessBridgePath), "Missing apps/desk/electron/harness-bridge.cjs");
+  const harnessBridge = require(harnessBridgePath);
+  assert.equal(typeof harnessBridge.pollSessionEvents, "function", "harness-bridge.cjs must export pollSessionEvents");
+  const harnessBridgeSrc = fs.readFileSync(harnessBridgePath, "utf8");
+  assert.match(harnessBridgeSrc, /8362/, "harness-bridge.cjs must support primary :8362 daemon");
+  assert.match(harnessBridgeSrc, /8363/, "harness-bridge.cjs must support fallback :8363 daemon");
+  assert.ok(
+    Array.isArray(harnessBridge.FALLBACK_DAEMONS) && harnessBridge.FALLBACK_DAEMONS.some((u) => String(u).includes(":8363")),
+    "harness-bridge.cjs FALLBACK_DAEMONS must include :8363",
+  );
+
+  const linuxShellMode = fs.readFileSync(path.join(syncTool.UI_ROOT, "desktop", "linux", "awnix-shell-mode"), "utf8");
+  assert.match(linuxShellMode, /cmd in \([^)]*"harness"/, "desktop/linux/awnix-shell-mode must handle harness mode");
+  assert.match(linuxShellMode, /8362/, "desktop/linux/awnix-shell-mode must probe local harness :8362");
+  assert.match(linuxShellMode, /10002/, "desktop/linux/awnix-shell-mode must probe local harness :10002");
+
+  if (fs.existsSync(path.join(deskRoot, "electron", "aw-cli.cjs"))) {
+    const awCliSrc = fs.readFileSync(path.join(deskRoot, "electron", "aw-cli.cjs"), "utf8");
+    for (const verb of ['"aw-settings"', '"aw-recover"', '"aw-share"', '"aw-recall"', '"aw-doctor"', '"aw-tunnel"', '"aw-node"']) {
+      assert.ok(awCliSrc.includes(verb), `aw-cli.cjs missing ${verb}`);
+    }
+  }
+});

@@ -112,6 +112,21 @@
   }
   .d-dot { color: #F59E0B; font-size: 9px; margin-top: 2px; flex: none; }
   .d-dot.exp { color: #22C55E; }
+  .d-dot.cyan { color: #00E5FF; }
+  .d-dot.amber { color: #F59E0B; }
+  .h-badge {
+    display: inline-block; font-size: 9px; font-weight: 700;
+    font-family: var(--font-mono, "JetBrains Mono", monospace);
+    padding: 0 4px; border-radius: 4px; margin-right: 4px;
+    color: #38BDF8; background: rgba(0,229,255,0.12); border: 1px solid rgba(0,229,255,0.32);
+    vertical-align: 1px;
+  }
+  .h-badge.wait {
+    color: #FBBF24; background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.38);
+  }
+  .pill-dim.has-live {
+    border-color: rgba(0,229,255,0.45); color: #E0F9FF; background: rgba(0,229,255,0.1);
+  }
   .d-sum {
     font-size: 10px; color: #8B98B0; line-height: 1.32;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
@@ -141,6 +156,8 @@
   .tile.minimal { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.14); }
   .tile.active .t,
   .tile.minimal .t { color: #4ADE80; }
+  .tile.live { border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.08); }
+  .tile.live .s { color: #4ADE80; }
   body.minimized .rail { display: none; }
   body.minimized #miniHandle { display: flex; }
   #miniHandle {
@@ -165,7 +182,7 @@
     </div>
     <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div></div>
     <div class="btn-row">
-      <button class="pill-dim" data-cmd="shell.sidecar" title="Toggle awcopilot sidecar">✦ awcopilot</button>
+      <button class="pill-dim" id="awcopilotBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awcopilot sidecar · Right-click: Open Harness cockpit">✦ awcopilot</button>
       <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Singular Fairy · Right-click: cycle 3D / Fairy / Both">✦ 3D+Fairy</button>
       <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
     </div>
@@ -197,7 +214,7 @@
   </div>
 
   <div class="tiles-2">
-    <button class="tile" data-cmd="terminal.open">
+    <button class="tile" id="awshTileBtn" data-cmd="shell.harness" title="Left-click: Open awcopilot Harness cockpit · Right-click: Open awsh terminal">
       <div class="t">● awsh</div>
       <div class="s" id="tAwsh">Ready</div>
     </button>
@@ -220,6 +237,14 @@
   document.getElementById("settingsBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("app.awsettings");
+  });
+  document.getElementById("awcopilotBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("shell.harness");
+  });
+  document.getElementById("awshTileBtn")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    api.run?.("terminal.open", { title: "awsh", harness: "awsh" });
   });
   document.getElementById("quickTodo")?.addEventListener("keydown", async (e) => {
     if (e.key !== "Enter") return;
@@ -289,12 +314,64 @@
     mountPortraitBase(wrap);
   })();
 
+  function normalizeSessionState(s) {
+    return String((s && (s.state || s.status)) || "").toLowerCase().trim();
+  }
+  function isWaitingState(st) {
+    return st === "waiting-input" || st === "waiting_input" || st === "waiting" || st === "needs_input" || st === "needs-input" || st === "paused";
+  }
+  function isWorkingState(st) {
+    return st === "working" || st === "running" || st === "busy" || st === "streaming" || st === "in_progress";
+  }
+  function isLiveState(st) {
+    if (!st) return true;
+    if (isWorkingState(st) || isWaitingState(st) || st === "active" || st === "idle" || st === "ready" || st === "alive" || st === "open") return true;
+    return !["ended", "stopped", "exited", "completed", "done", "closed", "dead", "failed", "error", "cancelled", "canceled"].includes(st);
+  }
+  function sessionPriority(st) {
+    if (isWaitingState(st)) return 0;
+    if (isWorkingState(st)) return 1;
+    return 2;
+  }
+
   async function refresh() {
     try {
-      const t = await api.getTelemetry?.();
-      if (t) {
-        document.getElementById("tAwsh").textContent = t.awshOk ? "Ready" : "Standby";
+      const [t, harnessHealth, harnessSessRes] = await Promise.all([
+        Promise.resolve().then(() => api.getTelemetry?.()).catch(() => null),
+        Promise.resolve().then(() => api.getHarnessHealth?.()).catch(() => null),
+        Promise.resolve().then(() => api.listHarnessSessions?.()).catch(() => null),
+      ]);
+
+      const rawSessions = Array.isArray(harnessSessRes)
+        ? harnessSessRes
+        : (Array.isArray(harnessSessRes?.sessions) ? harnessSessRes.sessions : []);
+      const liveSessions = rawSessions
+        .filter((s) => s && isLiveState(normalizeSessionState(s)))
+        .sort((a, b) => sessionPriority(normalizeSessionState(a)) - sessionPriority(normalizeSessionState(b)));
+      const workingCount = liveSessions.filter((s) => {
+        const st = normalizeSessionState(s);
+        return isWorkingState(st) || isWaitingState(st);
+      }).length;
+      const healthSessCount = typeof harnessHealth?.sessions === "number"
+        ? harnessHealth.sessions
+        : Number(harnessHealth?.sessions?.live ?? harnessHealth?.sessions?.active ?? 0);
+      const liveCount = liveSessions.length > 0 ? liveSessions.length : (Number.isFinite(healthSessCount) && healthSessCount > 0 ? healthSessCount : 0);
+      const daemonUp = Boolean(harnessHealth?.ok || t?.awshOk);
+
+      const tAwshEl = document.getElementById("tAwsh");
+      const awshTileBtn = document.getElementById("awshTileBtn");
+      if (tAwshEl && (t || harnessHealth || harnessSessRes)) {
+        tAwshEl.textContent = daemonUp ? `Ready · ${liveCount} live` : "Standby";
       }
+      if (awshTileBtn) {
+        awshTileBtn.classList.toggle("live", daemonUp && liveCount > 0);
+      }
+      const awcopilotBtn = document.getElementById("awcopilotBtn");
+      if (awcopilotBtn) {
+        awcopilotBtn.textContent = workingCount > 0 ? `✦ awcopilot · ${workingCount}` : "✦ awcopilot";
+        awcopilotBtn.classList.toggle("has-live", workingCount > 0);
+      }
+
       const inb = await api.getInbox?.();
       const stEl = document.getElementById("todayState");
       const list = document.getElementById("todayList");
@@ -360,13 +437,61 @@
         return s || String(fallbackId || raw || "Run").trim();
       }
 
-      const exps = await api.getExpeditions?.();
+      const exps = await Promise.resolve().then(() => api.getExpeditions?.()).catch(() => []);
+      const expArr = Array.isArray(exps) ? exps : [];
       const expEl = document.getElementById("expList");
       const expCt = document.getElementById("expCount");
-      if (expEl && Array.isArray(exps) && exps.length > 0) {
-        if (expCt) { expCt.className = "ok"; expCt.textContent = `${exps.length} tracked`; }
+      const hasWaiting = liveSessions.some((s) => isWaitingState(normalizeSessionState(s)));
+
+      if (expEl && (liveSessions.length > 0 || expArr.length > 0)) {
+        if (expCt) {
+          expCt.className = hasWaiting ? "warn" : "ok";
+          if (liveSessions.length > 0 && expArr.length > 0) expCt.textContent = `${liveSessions.length} live · ${expArr.length} exp`;
+          else if (liveSessions.length > 0) expCt.textContent = `${liveSessions.length} live`;
+          else expCt.textContent = `${expArr.length} tracked`;
+        }
         expEl.innerHTML = "";
-        for (const item of exps.slice(0, 6)) {
+
+        const topHarness = liveSessions.slice(0, 4);
+        for (const sess of topHarness) {
+          const st = normalizeSessionState(sess);
+          const waiting = isWaitingState(st);
+          const working = isWorkingState(st);
+          const rawHarness = String(sess.harness || sess.kind || sess.source || "").toLowerCase();
+          const badgeKind = rawHarness.includes("awsh") ? "awsh" : "awdk";
+          const sid = String(sess.session_id || sess.harness_session_id || sess.id || "");
+          const rawTitle = String(
+            sess.focus?.latest || sess.focus?.goal || sess.title || sess.name || sess.task || sess.prompt || sess.project || sess.cwd || sid || "Session"
+          );
+          const cleanTitle = formatExpeditionTitle(rawTitle, sid || badgeKind);
+
+          const card = document.createElement("div");
+          card.className = "d-card";
+          card.style.cursor = "pointer";
+          card.title = `[${badgeKind}] ${cleanTitle}${sid ? ` (${sid})` : ""} — Click to open Harness cockpit`;
+          const title = document.createElement("div");
+          title.className = "d-title";
+          const dot = document.createElement("span");
+          dot.className = "d-dot " + (waiting ? "amber" : (working ? "cyan" : "exp"));
+          dot.textContent = "●";
+          const tt = document.createElement("span");
+          const badge = document.createElement("span");
+          badge.className = "h-badge" + (waiting ? " wait" : "");
+          badge.textContent = `[${badgeKind}]`;
+          tt.append(badge, document.createTextNode(cleanTitle));
+          title.append(dot, tt);
+          const sub = document.createElement("div");
+          sub.className = "d-sum";
+          sub.textContent = `${st || "live"}${sid ? " · " + sid.slice(0, 12) : ""}`;
+          card.append(title, sub);
+          card.addEventListener("click", () => {
+            api.run?.("shell.harness");
+          });
+          expEl.appendChild(card);
+        }
+
+        const remainingSlots = Math.max(2, 6 - topHarness.length);
+        for (const item of expArr.slice(0, remainingSlots)) {
           const card = document.createElement("div");
           card.className = "d-card";
           card.style.cursor = "pointer";

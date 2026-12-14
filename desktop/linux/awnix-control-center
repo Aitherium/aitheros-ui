@@ -37,11 +37,13 @@ VALID_TABS = ("wifi", "bluetooth", "audio", "display")
 ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system")
 DOMAIN_TAB_MAP = {
     "fleet": "wifi",
+    "network": "wifi",
     "fairies": "bluetooth",
     "local_ai": "audio",
     "local-ai": "audio",
     "ai": "audio",
     "system": "display",
+    "input": "display",
 }
 TAB_DOMAIN_MAP = {
     "wifi": "fleet",
@@ -231,7 +233,26 @@ def _split_nmcli_escaped(line: str) -> List[str]:
     return fields
 
 
-def parse_nmcli_wifi_list(raw: str) -> List[Dict[str, Any]]:
+def parse_nmcli_saved_wifi(raw: str) -> List[str]:
+    """Parse `nmcli -t -f NAME,TYPE con show` into saved wireless connection names."""
+    saved: List[str] = []
+    seen: set[str] = set()
+    for ln in (raw or "").splitlines():
+        if not ln.strip():
+            continue
+        parts = _split_nmcli_escaped(ln)
+        if not parts:
+            continue
+        name = parts[0].strip()
+        ctype = parts[1].strip().lower() if len(parts) > 1 else ""
+        if name and name not in seen and (not ctype or "wireless" in ctype or "wifi" in ctype):
+            seen.add(name)
+            saved.append(name)
+    return saved
+
+
+def parse_nmcli_wifi_list(raw: str, saved_names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    saved_set = set(saved_names or [])
     by_ssid: Dict[str, Dict[str, Any]] = {}
     for ln in (raw or "").splitlines():
         if not ln.strip():
@@ -247,8 +268,9 @@ def parse_nmcli_wifi_list(raw: str) -> List[Dict[str, Any]]:
             sig = max(0, min(100, int(parts[2].strip() or "0")))
         except ValueError:
             sig = 0
-        sec = parts[3].strip() if len(parts) > 3 else ""
+        sec = parts[3].strip() if len(parts) >= 4 else ""
         secured = bool(sec and sec != "--")
+        is_saved = ssid in saved_set
         prev = by_ssid.get(ssid)
         if prev is None or (in_use and not prev["in_use"]) or (not prev["in_use"] and sig > prev["signal"]):
             by_ssid[ssid] = {
@@ -257,8 +279,87 @@ def parse_nmcli_wifi_list(raw: str) -> List[Dict[str, Any]]:
                 "security": sec if secured else "Open",
                 "secured": secured,
                 "in_use": in_use,
+                "saved": is_saved,
             }
-    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], -x["signal"], x["ssid"].lower()))
+    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], not x["saved"], -x["signal"], x["ssid"].lower()))
+
+
+def filter_wifi_networks(networks: List[Dict[str, Any]], query: str = "") -> List[Dict[str, Any]]:
+    q = str(query or "").strip().lower()
+    if not q:
+        return list(networks)
+    return [n for n in networks if q in str(n.get("ssid") or "").lower()]
+
+
+def should_defer_telemetry_rerender(
+    *,
+    pw_ssid: Optional[str] = None,
+    hidden_open: bool = False,
+    wifi_filter: str = "",
+    input_focused: bool = False,
+) -> bool:
+    """Never wipe the Control Center form while the user is typing a Wi-Fi password, SSID, or pair code."""
+    return bool(pw_ssid or hidden_open or str(wifi_filter or "").strip() or input_focused)
+
+
+def connect_wifi_network(
+    ssid: str,
+    password: Optional[str] = None,
+    *,
+    saved: bool = False,
+    hidden: bool = False,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Connect to a Wi-Fi SSID via list-arg nmcli (safe with apostrophes/spaces) and return structured status."""
+    clean_ssid = str(ssid or "").strip()
+    if not clean_ssid:
+        return {"ok": False, "needs_password": False, "detail": "Enter a network name (SSID)."}
+    pw = None if password is None else str(password)
+    if saved and pw is None and not hidden:
+        rc, out = runner(["nmcli", "con", "up", "id", clean_ssid], 15.0)
+        if rc == 0:
+            return {"ok": True, "needs_password": False, "detail": f"Connected to {clean_ssid}."}
+        # Fall through to dev wifi connect if profile name differs from SSID
+        rc2, out2 = runner(["nmcli", "dev", "wifi", "connect", clean_ssid], 15.0)
+        if rc2 == 0:
+            return {"ok": True, "needs_password": False, "detail": f"Connected to {clean_ssid}."}
+        msg = (out2 or out or "Connection failed").strip().splitlines()[-1][:120]
+        needs_pw = any(k in (out + "\n" + out2).lower() for k in ("secret", "password", "psk", "802-11-wireless-security", "no secrets"))
+        return {"ok": False, "needs_password": needs_pw, "detail": msg}
+
+    # If a stale saved profile exists and the user supplied a new password, delete the stale profile first
+    # so nmcli does not reject the new credentials with 'Secrets were required' / key-mgmt mismatch.
+    if saved and pw is not None:
+        runner(["nmcli", "con", "delete", "id", clean_ssid], 5.0)
+
+    cmd = ["nmcli", "dev", "wifi", "connect", clean_ssid]
+    if pw:
+        cmd.extend(["password", pw])
+    if hidden:
+        cmd.extend(["hidden", "yes"])
+    rc, out = runner(cmd, 18.0)
+    if rc == 0:
+        return {"ok": True, "needs_password": False, "detail": f"Connected to {clean_ssid}."}
+    msg = (out or "Connection failed").strip().splitlines()[-1][:120]
+    needs_pw = any(k in (out or "").lower() for k in ("secret", "password", "psk", "802-11-wireless-security", "no secrets"))
+    return {"ok": False, "needs_password": needs_pw, "detail": msg}
+
+
+def disconnect_or_forget_wifi(
+    ssid: str,
+    *,
+    forget: bool = False,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    clean_ssid = str(ssid or "").strip()
+    if not clean_ssid:
+        return {"ok": False, "detail": "Missing SSID."}
+    cmd = ["nmcli", "con", "delete", "id", clean_ssid] if forget else ["nmcli", "con", "down", "id", clean_ssid]
+    rc, out = runner(cmd, 8.0)
+    if rc == 0:
+        return {"ok": True, "detail": f"{'Forgot' if forget else 'Disconnected'} {clean_ssid}."}
+    msg = (out or "Action failed").strip().splitlines()[-1][:120]
+    return {"ok": False, "detail": msg}
 
 
 def parse_tailscale_status(raw: str) -> Dict[str, Any]:
@@ -1278,12 +1379,14 @@ def collect_live_telemetry() -> Dict[str, Any]:
         rc, r_out = _run_cmd(["nmcli", "radio", "wifi"], timeout=1.5)
         wifi_on = rc == 0 and r_out.strip().lower() == "enabled"
         if wifi_on:
+            _, c_out = _run_cmd(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show"], timeout=1.5)
+            saved_wifi = parse_nmcli_saved_wifi(c_out)
             rc2, l_out = _run_cmd(
                 ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
                 timeout=2.5,
             )
             if rc2 == 0:
-                wifi_nets = parse_nmcli_wifi_list(l_out)
+                wifi_nets = parse_nmcli_wifi_list(l_out, saved_names=saved_wifi)
 
     ts_raw = ""
     if shutil.which("tailscale"):
@@ -1774,6 +1877,10 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "sock_srv": None,
         "cache": None,
         "pw_ssid": None,
+        "wifi_filter": "",
+        "wifi_status": "",
+        "wifi_scanning": False,
+        "hidden_open": False,
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -1982,7 +2089,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         tab_btns: Dict[str, Gtk.Button] = {}
         tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System"}
         tab_tips = {
-            "wifi": "Fleet · Wi-Fi, AitherMesh & Device Link",
+            "wifi": "Wi-Fi Networks, AitherMesh & Device Link",
             "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth",
             "audio": "Local AI · Worker Lending, KVHolder & Audio",
             "display": "System · Hearth Consent, Wear Palette & Display",
@@ -1991,8 +2098,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         # Body ScrolledWindow
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_min_content_height(380)
-        scroll.set_max_content_height(540)
+        scroll.set_min_content_height(420)
+        scroll.set_max_content_height(620)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         scroll.set_child(body_box)
 
@@ -2015,6 +2122,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         last_render: List[Any] = [None, -1]
 
         def _render_tab() -> None:
+            vadj = scroll.get_vadjustment()
+            prev_scroll_y = float(vadj.get_value()) if vadj is not None else 0.0
             _clear_body()
             cur = state["active_tab"]
             last_render[0] = cur
@@ -2048,15 +2157,223 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                 def _tog_wifi(_b: Any) -> None:
                     _launch_detached(["nmcli", "radio", "wifi", "off" if w["enabled"] else "on"])
-                    GLib.timeout_add(500, lambda: (cache.refresh_async(), False)[1])
+                    GLib.timeout_add(600, lambda: (cache.refresh_async(), False)[1])
 
                 tbtn.connect("clicked", _tog_wifi)
-                rbtn = Gtk.Button(label="Rescan")
+                rbtn = Gtk.Button(label="Scanning…" if state["wifi_scanning"] else "Rescan")
                 rbtn.add_css_class("cc-pill")
-                rbtn.connect("clicked", lambda *_: (_launch_detached(["nmcli", "dev", "wifi", "rescan"]), GLib.timeout_add(1200, lambda: (cache.refresh_async(), False)[1])))
+                rbtn.set_sensitive(not state["wifi_scanning"])
+
+                def _do_rescan(_b: Any) -> None:
+                    state["wifi_scanning"] = True
+                    state["wifi_status"] = "Scanning for nearby Wi-Fi networks…"
+                    _render_tab()
+
+                    def _bg_scan() -> None:
+                        _run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=6.0)
+                        cache.refresh_once()
+                        def _done() -> bool:
+                            state["wifi_scanning"] = False
+                            if state["wifi_status"].startswith("Scanning"):
+                                state["wifi_status"] = ""
+                            _render_tab()
+                            return False
+                        GLib.idle_add(_done)
+
+                    threading.Thread(target=_bg_scan, daemon=True).start()
+
+                rbtn.connect("clicked", _do_rescan)
+                hbtn = Gtk.Button(label="Hidden…" if not state["hidden_open"] else "Cancel")
+                hbtn.add_css_class("cc-pill")
+                hbtn.connect("clicked", lambda *_: (state.update({"hidden_open": not state["hidden_open"], "pw_ssid": None}), _render_tab()))
                 top.append(tbtn)
                 top.append(rbtn)
+                top.append(hbtn)
                 body_box.append(top)
+
+                # WI-FI NETWORKS FIRST (always immediately visible above the fold — never buried under MDM!)
+                all_nets = w["networks"]
+                filt_nets = filter_wifi_networks(all_nets, state["wifi_filter"])
+                _section_lbl(f"WI-FI NETWORKS ({len(filt_nets)}/{len(all_nets)})")
+
+                if len(all_nets) > 5 or state["wifi_filter"]:
+                    frow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    fentry = Gtk.Entry()
+                    fentry.set_placeholder_text("Filter Wi-Fi SSID…")
+                    fentry.set_text(state["wifi_filter"])
+                    fentry.set_hexpand(True)
+                    fentry.add_css_class("cc-entry")
+
+                    def _on_filter_changed(ent: Gtk.Entry) -> None:
+                        state["wifi_filter"] = ent.get_text()
+                        _render_tab()
+
+                    fentry.connect("activate", _on_filter_changed)
+                    fgo = Gtk.Button(label="Filter")
+                    fgo.add_css_class("cc-pill")
+                    fgo.connect("clicked", lambda *_, _e=fentry: _on_filter_changed(_e))
+                    frow.append(fentry)
+                    frow.append(fgo)
+                    if state["wifi_filter"]:
+                        fclr = Gtk.Button(label="✕")
+                        fclr.add_css_class("cc-pill")
+                        fclr.connect("clicked", lambda *_: (state.update({"wifi_filter": ""}), _render_tab()))
+                        frow.append(fclr)
+                    body_box.append(frow)
+
+                if state["wifi_status"]:
+                    st_lbl = Gtk.Label(label=state["wifi_status"])
+                    st_lbl.add_css_class("cc-sub")
+                    st_lbl.set_xalign(0.0)
+                    st_lbl.set_wrap(True)
+                    body_box.append(st_lbl)
+
+                def _run_wifi_connect(ssid_t: str, password_t: Optional[str] = None, *, is_saved: bool = False, is_hidden: bool = False) -> None:
+                    state["wifi_status"] = f"Connecting to {ssid_t}…"
+                    state["pw_ssid"] = None
+                    state["hidden_open"] = False
+                    _render_tab()
+
+                    def _bg() -> None:
+                        res = connect_wifi_network(ssid_t, password_t, saved=is_saved, hidden=is_hidden)
+                        if res.get("ok"):
+                            _launch_detached(["pkill", "-RTMIN+14", "waybar"])
+                        cache.refresh_once()
+
+                        def _finish() -> bool:
+                            state["wifi_status"] = str(res.get("detail") or "")
+                            if not res.get("ok") and res.get("needs_password"):
+                                state["pw_ssid"] = ssid_t
+                            _render_tab()
+                            return False
+
+                        GLib.idle_add(_finish)
+
+                    threading.Thread(target=_bg, daemon=True).start()
+
+                if state["hidden_open"]:
+                    hbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                    hbox.add_css_class("cc-row")
+                    hs_e = Gtk.Entry()
+                    hs_e.set_placeholder_text("Hidden network SSID")
+                    hs_e.add_css_class("cc-entry")
+                    hp_e = Gtk.PasswordEntry()
+                    hp_e.set_placeholder_text("Password (leave blank if open)")
+                    hp_e.set_show_peek_icon(True)
+                    hp_e.add_css_class("cc-entry")
+                    hc_btn = Gtk.Button(label="Connect Hidden Network")
+                    hc_btn.add_css_class("cc-pill")
+                    hc_btn.add_css_class("accent")
+
+                    def _do_hidden(*_a: Any, _se: Gtk.Entry = hs_e, _pe: Gtk.PasswordEntry = hp_e) -> None:
+                        s_val = _se.get_text().strip()
+                        p_val = _pe.get_text()
+                        if s_val:
+                            _run_wifi_connect(s_val, p_val or None, is_saved=False, is_hidden=True)
+
+                    hp_e.connect("activate", _do_hidden)
+                    hc_btn.connect("clicked", _do_hidden)
+                    hbox.append(hs_e)
+                    hbox.append(hp_e)
+                    hbox.append(hc_btn)
+                    body_box.append(hbox)
+
+                if not w["enabled"]:
+                    el = Gtk.Label(label="Wi-Fi radio is OFF — click Wi-Fi: OFF above to enable.")
+                    el.add_css_class("cc-sub")
+                    el.set_xalign(0.0)
+                    body_box.append(el)
+                elif not filt_nets:
+                    el = Gtk.Label(label="No matching networks — click Rescan or clear filter.")
+                    el.add_css_class("cc-sub")
+                    el.set_xalign(0.0)
+                    body_box.append(el)
+                else:
+                    net_scroll = Gtk.ScrolledWindow()
+                    net_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+                    net_scroll.set_min_content_height(min(260, max(90, len(filt_nets) * 42)))
+                    net_scroll.set_max_content_height(280)
+                    net_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                    net_scroll.set_child(net_box)
+                    for net in filt_nets[:40]:
+                        ssid = net["ssid"]
+                        is_saved = bool(net.get("saved"))
+                        row_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        nb = Gtk.Button()
+                        nb.add_css_class("cc-row")
+                        nb.set_hexpand(True)
+                        if net["in_use"]:
+                            nb.add_css_class("active")
+                        r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                        nl = Gtk.Label(label=f"{'● ' if net['in_use'] else ''}{ssid}")
+                        nl.set_xalign(0.0)
+                        nl.set_hexpand(True)
+                        badge_parts = []
+                        if is_saved and not net["in_use"]:
+                            badge_parts.append("Saved")
+                        if net["secured"]:
+                            badge_parts.append("🔒")
+                        badge_parts.append(f"{net['signal']}%")
+                        rl = Gtk.Label(label=" ".join(badge_parts))
+                        rl.add_css_class("cc-sub")
+                        r.append(nl)
+                        r.append(rl)
+                        nb.set_child(r)
+
+                        def _on_net(_b: Any, _n: Dict[str, Any] = net) -> None:
+                            if _n["in_use"]:
+                                return
+                            if _n["secured"] and not _n.get("saved"):
+                                state["pw_ssid"] = None if state["pw_ssid"] == _n["ssid"] else _n["ssid"]
+                                state["hidden_open"] = False
+                                _render_tab()
+                            else:
+                                _run_wifi_connect(_n["ssid"], None, is_saved=bool(_n.get("saved")))
+
+                        nb.connect("clicked", _on_net)
+                        row_wrap.append(nb)
+
+                        if net["in_use"] or is_saved:
+                            act_lbl = "Off" if net["in_use"] else "Forget"
+                            fbtn = Gtk.Button(label=act_lbl)
+                            fbtn.add_css_class("cc-pill")
+                            fbtn.set_tooltip_text(f"{'Disconnect' if net['in_use'] else 'Forget saved profile'} {ssid}")
+
+                            def _on_disc(_b: Any, _s: str = ssid, _fg: bool = (not net["in_use"])) -> None:
+                                def _bg_d() -> None:
+                                    res = disconnect_or_forget_wifi(_s, forget=_fg)
+                                    _launch_detached(["pkill", "-RTMIN+14", "waybar"])
+                                    cache.refresh_once()
+                                    GLib.idle_add(lambda: (state.update({"wifi_status": str(res.get("detail") or "")}), _render_tab(), False)[2])
+                                threading.Thread(target=_bg_d, daemon=True).start()
+
+                            fbtn.connect("clicked", _on_disc)
+                            row_wrap.append(fbtn)
+
+                        net_box.append(row_wrap)
+
+                        if state["pw_ssid"] == ssid:
+                            pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                            pe = Gtk.PasswordEntry()
+                            pe.set_placeholder_text(f"Password for {ssid}")
+                            pe.set_show_peek_icon(True)
+                            pe.set_hexpand(True)
+                            pe.add_css_class("cc-entry")
+                            cbtn = Gtk.Button(label="Connect")
+                            cbtn.add_css_class("cc-pill")
+                            cbtn.add_css_class("accent")
+
+                            def _do_conn(*_a: Any, _s: str = ssid, _e: Gtk.PasswordEntry = pe, _sv: bool = is_saved) -> None:
+                                pw = _e.get_text()
+                                _run_wifi_connect(_s, pw, is_saved=_sv)
+
+                            pe.connect("activate", _do_conn)
+                            cbtn.connect("clicked", _do_conn)
+                            pw_box.append(pe)
+                            pw_box.append(cbtn)
+                            net_box.append(pw_box)
+                            GLib.idle_add(lambda _e=pe: (_e.grab_focus(), False)[1])
+                    body_box.append(net_scroll)
 
                 ts = w["tailscale"]
                 _section_lbl("AITHERMESH / TAILSCALE")
@@ -2144,64 +2461,6 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 pair_row.append(pc_btn)
                 body_box.append(pair_row)
                 body_box.append(pair_status)
-
-                _section_lbl("WI-FI NETWORKS")
-                if not w["networks"]:
-                    el = Gtk.Label(label="No networks cached — click Rescan")
-                    el.add_css_class("cc-sub")
-                    el.set_xalign(0.0)
-                    body_box.append(el)
-                for net in w["networks"][:10]:
-                    ssid = net["ssid"]
-                    nb = Gtk.Button()
-                    nb.add_css_class("cc-row")
-                    if net["in_use"]:
-                        nb.add_css_class("active")
-                    r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                    nl = Gtk.Label(label=f"{'● ' if net['in_use'] else ''}{ssid}")
-                    nl.set_xalign(0.0)
-                    nl.set_hexpand(True)
-                    rl = Gtk.Label(label=f"{'🔒 ' if net['secured'] else ''}{net['signal']}%")
-                    rl.add_css_class("cc-sub")
-                    r.append(nl)
-                    r.append(rl)
-                    nb.set_child(r)
-
-                    def _on_net(_b: Any, _n: Dict[str, Any] = net) -> None:
-                        if _n["in_use"]:
-                            return
-                        if _n["secured"]:
-                            state["pw_ssid"] = None if state["pw_ssid"] == _n["ssid"] else _n["ssid"]
-                            _render_tab()
-                        else:
-                            _launch_detached(["nmcli", "dev", "wifi", "connect", _n["ssid"]])
-                            GLib.timeout_add(1200, lambda: (cache.refresh_async(), False)[1])
-
-                    nb.connect("clicked", _on_net)
-                    body_box.append(nb)
-
-                    if state["pw_ssid"] == ssid:
-                        pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                        pe = Gtk.PasswordEntry()
-                        pe.set_show_peek_icon(True)
-                        pe.set_hexpand(True)
-                        pe.add_css_class("cc-entry")
-                        cbtn = Gtk.Button(label="Connect")
-                        cbtn.add_css_class("cc-pill")
-                        cbtn.add_css_class("accent")
-
-                        def _do_conn(*_a: Any, _s: str = ssid, _e: Gtk.PasswordEntry = pe) -> None:
-                            pw = _e.get_text()
-                            state["pw_ssid"] = None
-                            _launch_detached(["nmcli", "dev", "wifi", "connect", _s, "password", pw])
-                            GLib.timeout_add(1500, lambda: (cache.refresh_async(), False)[1])
-                            _render_tab()
-
-                        pe.connect("activate", _do_conn)
-                        cbtn.connect("clicked", _do_conn)
-                        pw_box.append(pe)
-                        pw_box.append(cbtn)
-                        body_box.append(pw_box)
 
             elif cur == "bluetooth":
                 bt = snap["bluetooth"]
@@ -2570,6 +2829,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     qgrid.attach(qb, i % 2, i // 2, 1, 1)
                 body_box.append(qgrid)
 
+            if vadj is not None and prev_scroll_y > 0:
+                GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
+
         for tk in VALID_TABS:
             tb = Gtk.Button(label=tab_titles[tk])
             tb.set_tooltip_text(tab_tips[tk])
@@ -2604,8 +2866,28 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         win.add_controller(keys)
         win.set_child(backdrop)
 
+        def _input_widget_focused() -> bool:
+            try:
+                fw = win.get_focus()
+                return isinstance(fw, (Gtk.Entry, Gtk.PasswordEntry, Gtk.Text))
+            except Exception:
+                return False
+
         def _on_cache_update(_snap: Dict[str, Any]) -> None:
-            GLib.idle_add(lambda: (_render_tab() if win.get_visible() else None, False)[1])
+            def _maybe_render() -> bool:
+                if not win.get_visible():
+                    return False
+                if should_defer_telemetry_rerender(
+                    pw_ssid=state.get("pw_ssid"),
+                    hidden_open=bool(state.get("hidden_open")),
+                    wifi_filter=str(state.get("wifi_filter") or ""),
+                    input_focused=_input_widget_focused(),
+                ):
+                    return False
+                _render_tab()
+                return False
+
+            GLib.idle_add(_maybe_render)
 
         cache = TelemetryCache(interval_s=5.0, on_update=_on_cache_update)
         state["cache"] = cache

@@ -221,3 +221,51 @@ def test_self_test_and_portable_dropins():
     assert "HandlePowerKey=ignore" in LOGIND_CONF.read_text(encoding="utf-8")
     assert "HibernateDelaySec=60min" in SLEEP_CONF.read_text(encoding="utf-8")
     assert "WakeOnLanPolicy=magic" in WOL_LINK.read_text(encoding="utf-8")
+
+
+def test_stay_awake_suppresses_auto_sleep_and_roundtrips(monkeypatch):
+    mod = _load_power_module()
+    monkeypatch.setattr(mod, "_notify_power", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mod.shutil, "which", lambda _n: None)
+    with tempfile.TemporaryDirectory(prefix="awnix-awake-") as td:
+        p = Path(td) / "power.json"
+        r1 = mod.set_stay_awake("on", path=p)
+        assert r1["ok"] is True and r1["stay_awake"] is True
+        cfg = mod.load_config(p)
+        batt_argv = mod.build_swayidle_argv(cfg, on_ac=False)
+        assert "systemctl suspend" not in batt_argv
+
+        r2 = mod.set_stay_awake("off", path=p)
+        assert r2["ok"] is True and r2["stay_awake"] is False
+        cfg2 = mod.load_config(p)
+        batt_argv2 = mod.build_swayidle_argv(cfg2, on_ac=False)
+        assert "systemctl suspend" in batt_argv2
+
+
+def test_privileged_script_falls_back_to_pkexec_and_menu_uses_detached_exec(monkeypatch):
+    mod = _load_power_module()
+    calls = []
+
+    class _Res:
+        def __init__(self, rc, out="", err=""):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = err
+
+    def _fake_run(cmd, **_kw):
+        calls.append(cmd)
+        if cmd[0] == "sudo":
+            return _Res(1, "", "sudo: a terminal is required to read the password")
+        return _Res(0, "UUID=1111 OFFSET=2222", "")
+
+    monkeypatch.setattr(mod.shutil, "which", lambda n: f"/usr/bin/{n}" if n in ("sudo", "pkexec") else None)
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    ok, out, err = mod._run_privileged_script("echo hi")
+    assert ok is True and "UUID=1111" in out and err == ""
+    assert [c[0] for c in calls] == ["sudo", "pkexec"]
+
+    src = POWER_BIN.read_text(encoding="utf-8")
+    assert "AITHERIUM // POWER & ENERGY" in src
+    assert "Sleep for Travel" in src
+    assert "_launch_power_detached" in src
+    assert "threading.Thread(target=run_power_action" not in src

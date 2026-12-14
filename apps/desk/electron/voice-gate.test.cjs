@@ -225,3 +225,21 @@ test("direct short card answers pass when a card is active without needing wake 
     assert.equal(rej.pass, false, `cardActive should still reject unrelated chatter: ${chatter}`);
   }
 });
+
+test("phonetic STT variants of Aither (Aether, Ether, Ayther, Hey Either) pass open-mic wake gate", () => {
+  for (const sample of [
+    "Aether, what is running right now?",
+    "Hey Aether, check fleet status.",
+    "Ether, open notes.",
+    "Ok Ayther, pause the build.",
+    "Hey Either, check the logs.",
+    "Either, what happened?",
+  ]) {
+    const v = gate.assessVoice({ text: sample, provenance: "open-mic", wakeWord: "aither" });
+    assert.equal(v.pass, true, `should accept phonetic wake "${sample}": ${v.reasons.join("; ")}`);
+    assert.ok(v.text.length > 0 && !/^(hey|ok|aether|ether|ayther|either)\b/i.test(v.text), `wake word should be stripped from "${v.text}"`);
+  }
+  // Normal English "Either way..." must NOT falsely trigger the wake word
+  const normal = gate.assessVoice({ text: "Either way we can check tomorrow.", provenance: "open-mic", wakeWord: "aither" });
+  assert.equal(normal.pass, false, "normal English 'Either way...' must not trigger wake word");
+});

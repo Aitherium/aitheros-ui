@@ -3335,6 +3335,21 @@ function syncPageTaskbars() {
   for (const view of views.values()) if (alive(view)) syncPageTaskbar(view.webContents);
 }
 
+/** Reserve clearance above Windows' auto-hide taskbar when maximized to full screen height. */
+function winAutoHideBottomInset() {
+  if (process.platform !== "win32" || !win || win.isDestroyed() || !win.isMaximized()) return 0;
+  try {
+    const { screen } = electron();
+    const disp = screen.getDisplayMatching(win.getBounds());
+    if (!disp || !disp.bounds || !disp.workArea) return 0;
+    const dispBottom = disp.bounds.y + disp.bounds.height;
+    const waBottom = disp.workArea.y + disp.workArea.height;
+    // Only when Windows auto-hide taskbar leaves workArea flush with the physical bottom edge
+    if (waBottom >= dispBottom - 2) return 40;
+  } catch { /* display metrics optional in headless tests */ }
+  return 0;
+}
+
 function currentRectsFor(bounds, docked) {
   const p = getPrefs();
   const panes = p.desk.panes;
@@ -3344,6 +3359,7 @@ function currentRectsFor(bounds, docked) {
     panelWidth: p.panelWidth, panelCollapsed: p.panelCollapsed || paneDetached("panel"),
     taskbarHeight: stripShown() && !paneDetached("taskbar") ? rail.TASKBAR_HEIGHT : 0,
     dockHeight: dockShown() && !paneDetached("dock") ? rail.dockHeightFor(p) : 0,
+    bottomInset: winAutoHideBottomInset(),
     railSide: panes.rail.side, panelSide: panes.panel.side, dockSide: panes.dock.side,
     avatarSide: panes.avatar.side, layersSide: panes.layers.side, layersVisible: panes.layers.visible,
     avatarOrder: panes.avatar.order, layersOrder: panes.layers.order,

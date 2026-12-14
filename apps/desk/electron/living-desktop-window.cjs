@@ -528,6 +528,38 @@ async function hasSessionCookie() {
   return Boolean(await partitionCookieToken());
 }
 
+let localGpuCorsWired = false;
+function ensureLocalGpuCors() {
+  if (localGpuCorsWired) return;
+  localGpuCorsWired = true;
+  try {
+    const ses = session.fromPartition(PARTITION);
+    const urls = [
+      "http://127.0.0.1:8126/*", "http://localhost:8126/*",
+      "http://127.0.0.1:8000/*", "http://localhost:8000/*",
+      "http://127.0.0.1:8098/*", "http://localhost:8098/*",
+      "http://127.0.0.1:10000/*", "http://localhost:10000/*",
+    ];
+    ses.webRequest.onHeadersReceived({ urls }, (details, callback) => {
+      const headers = { ...(details.responseHeaders || {}) };
+      let origin = "*";
+      try {
+        if (details.initiator && details.initiator.startsWith("https://")) origin = details.initiator;
+        else if (details.referrer) origin = new URL(details.referrer).origin;
+      } catch { /* fallback '*' */ }
+      headers["Access-Control-Allow-Origin"] = [origin];
+      headers["Access-Control-Allow-Methods"] = ["GET, POST, OPTIONS"];
+      headers["Access-Control-Allow-Headers"] = ["Content-Type, Authorization"];
+      headers["Access-Control-Allow-Private-Network"] = ["true"];
+      if (details.method === "OPTIONS" && details.statusCode === 404) {
+        callback({ statusLine: "HTTP/1.1 204 No Content", responseHeaders: headers });
+        return;
+      }
+      callback({ responseHeaders: headers });
+    });
+  } catch { /* session optional in unit tests */ }
+}
+
 async function setPartitionToken(token, expiresAt = null) {
   const ses = session.fromPartition(PARTITION);
   // Evict stale host-only shadows and signed-out markers so the canonical
@@ -1159,6 +1191,7 @@ function showDesktopApp({ app = "" } = {}) {
     appWin.focus();
     return appWin;
   }
+  ensureLocalGpuCors();
   const { workArea } = screen.getPrimaryDisplay();
   appWin = new BrowserWindow({
     width: Math.min(1440, workArea.width - 80),
@@ -1220,11 +1253,42 @@ function showDesktopApp({ app = "" } = {}) {
     appWin.show();
     appWin.focus();
   });
+  // On Windows 11 with auto-hide taskbar, a maximized window extends flush to the
+  // physical bottom edge so the popped-up Windows taskbar clips the bottom ~32px of
+  // the Living OS dock. Reserve --sab so dock.tsx's pb-[var(--sab)] lifts the bar above it.
+  let winAutoHideCssKey = null;
+  const syncWinAutoHideDockInset = () => {
+    if (process.platform !== "win32" || !appWin || appWin.isDestroyed()) return;
+    let need = false;
+    try {
+      if (appWin.isMaximized()) {
+        const disp = screen.getDisplayMatching(appWin.getBounds());
+        if (disp && disp.bounds && disp.workArea) {
+          need = disp.workArea.y + disp.workArea.height >= disp.bounds.y + disp.bounds.height - 2;
+        }
+      }
+    } catch { /* display metrics optional */ }
+    const wc = appWin.webContents;
+    if (need && !winAutoHideCssKey) {
+      wc.insertCSS(":root{--sab:40px !important;--os-dock-h:calc(3.5rem + 40px) !important;}")
+        .then((k) => { winAutoHideCssKey = k; })
+        .catch(() => {});
+    } else if (!need && winAutoHideCssKey) {
+      const k = winAutoHideCssKey;
+      winAutoHideCssKey = null;
+      wc.removeInsertedCSS(k).catch(() => {});
+    }
+  };
   appWin.webContents.on("did-finish-load", () => {
+    winAutoHideCssKey = null;
     forgetPageFairy(appWin);
     hidePageFairy(appWin);
     reapplyTenantCompanion(appWin);
+    syncWinAutoHideDockInset();
   });
+  for (const event of ["maximize", "unmaximize", "restore", "moved"]) {
+    appWin.on(event, syncWinAutoHideDockInset);
+  }
   for (const event of ["show", "hide", "minimize", "restore"]) appWin.on(event, () => syncFairyDock());
   appWin.on("closed", () => {
     appWin = null;

@@ -21,7 +21,7 @@ Encases your REAL native Linux desktop windows inside the AitherOS Living Deskto
   4. Instant 1-hotkey switch (Super+Shift+A) cleanly restores Standard Hyprland Desktop + plain waybar-taskbar!
 
 Usage:
-  awnix-shell-mode [toggle|on|off|copilot|awconnect|system|spirits|notes|pin-left|pin-right|status|--self-test]
+  awnix-shell-mode [toggle|on|off|copilot|awconnect|harness|awstack|system|spirits|notes|pin-left|pin-right|status|--self-test]
 """
 
 from __future__ import annotations
@@ -76,6 +76,8 @@ AWCONNECT_CLASSES = (
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
 )
 AWCONNECT_URL = "http://127.0.0.1:9446/copilot/sidepanel.html"
+HARNESS_PORTS = (8362, 10002)
+HARNESS_COCKPIT_URL = "http://127.0.0.1:9446/aeon"
 
 
 def _is_awconnect_class(cls_name: Any) -> bool:
@@ -157,8 +159,8 @@ AWCONNECT_EXT_DIR = (
     else Path("/usr/share/awnix/awconnect")
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
-TASKBAR_CLASS = "chrome-127.0.0.1__-Default"
-TASKBAR_URL = "http://127.0.0.1:9446/?embed=1&host=awnix"
+TASKBAR_CLASS = "chrome-127.0.0.1__embed_taskbar-Default"
+TASKBAR_URL = "http://127.0.0.1:9446/embed/taskbar?host=awnix"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
@@ -851,26 +853,33 @@ def compute_bottom_dock_rect(
     top_h: int = 0,
     cursor_x: Optional[int] = None,
 ) -> Tuple[int, int, int, int]:
-    """Compute (x, y, w, h) for the bottom dock bar or open popover relative to monitor (mon_x, mon_y)."""
+    """Compute (x, y, w, h) for the bottom dock bar or open popover relative to monitor (mon_x, mon_y).
+
+    When a popover is open, keep the window anchored flush to the bottom edge (never floating
+    above a gap) and at least 680px wide (above Tailwind's 640px `sm:` breakpoint so <Taskbar/>
+    never collapses into mobile phone layout).
+    """
     mx, my, mw, mh = int(mon_x), int(mon_y), int(mon_w), int(mon_h)
     if not is_open:
         return (mx, my + mh - BOTTOM_DOCK_H, mw, BOTTOM_DOCK_H)
-    usable_h = max(320, mh - max(0, int(top_h)) - BOTTOM_DOCK_H - 18)
+    usable_h = max(360, mh - max(0, int(top_h)) - 12)
     min_local_x = max(0, int(left_r)) + 8 if int(left_r) > 0 else 8
+    max_w = max(360, mw - min_local_x - 8)
+    desktop_min_w = min(680, max_w)
     local_cx = (int(cursor_x) - mx) if cursor_x is not None else (mw - 80)
     if local_cx >= int(mw * 0.62):
-        pw = min(380, max(280, mw - min_local_x - 16))
-        ph = min(520, usable_h)
+        pw = min(720, max(desktop_min_w, min(680, max_w)))
+        ph = min(560, usable_h)
         local_px = max(min_local_x, mw - pw - 8)
     elif local_cx <= int(mw * 0.42):
-        pw = min(560, max(360, mw - min_local_x - 24))
+        pw = min(720, max(desktop_min_w, min(720, max_w)))
         ph = min(680, usable_h)
         local_px = min_local_x
     else:
-        pw = min(560, max(360, mw - min_local_x - 24))
-        ph = min(560, usable_h)
+        pw = min(720, max(desktop_min_w, min(720, max_w)))
+        ph = min(600, usable_h)
         local_px = max(min_local_x, min(mw - pw - 8, local_cx - pw // 2))
-    py = my + max(int(top_h) + 8, mh - BOTTOM_DOCK_H - ph - 8)
+    py = my + max(int(top_h) + 8, mh - ph)
     return (mx + local_px, py, pw, ph)
 
 
@@ -1790,7 +1799,7 @@ def _is_taskbar_class(cls_name: str) -> bool:
         return False
     return (
         cl == TASKBAR_CLASS.lower()
-        or "chrome-127.0.0.1__" in cl
+        or ("127.0.0.1" in cl and "embed_taskbar" in cl)
         or ("aitherium.com" in cl and "embed_taskbar" in cl)
     )
 
@@ -1881,7 +1890,11 @@ def _needs_isolated_awconnect_profile(url: str = AWCONNECT_URL) -> bool:
 
 
 def _chromium_base_cmd(for_awconnect: bool = False) -> List[str]:
-    cmd = ["chromium-browser", "--ozone-platform=wayland"]
+    cmd = [
+        "chromium-browser",
+        "--ozone-platform=wayland",
+        "--disable-features=WaylandLinuxDrmSyncobj,LocalNetworkAccessChecks",
+    ]
     if AWCONNECT_EXT_DIR.joinpath("manifest.json").is_file():
         cmd.append(f"--load-extension={AWCONNECT_EXT_DIR}")
     if for_awconnect:
@@ -1982,6 +1995,8 @@ def _place_awconnect(
                 batch_cmds.append(f"dispatch movetoworkspacesilent {_active_workspace_id()},address:{addr}")
             if not info.get("floating"):
                 batch_cmds.append(f"dispatch setfloating address:{addr}")
+            # Move first, then resize, then move again so Hyprland never shifts downward around center.
+            batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
             batch_cmds.append(f"dispatch resizewindowpixel exact {w} {rh},address:{addr}")
             batch_cmds.append(f"dispatch movewindowpixel exact {rx} {ry},address:{addr}")
             if not info.get("pinned") or was_hidden:
@@ -1995,7 +2010,7 @@ def _place_awconnect(
                     actual_w = aw
                     if actual_w != w:
                         final_rx = mx + max(0, mw - actual_w)
-                        _hyprctl("dispatch", "movewindowpixel", f"exact {final_rx} {ry},address:{addr}")
+                        _hyprctl("--batch", f"dispatch movewindowpixel exact {final_rx} {ry},address:{addr}")
             if was_hidden:
                 _fire_window_fx(final_rx, ry, actual_w, rh, "in")
         _set_right_reserve(actual_w if pinned else 0, monitor_name=mon)
@@ -2052,6 +2067,8 @@ def _read_linux_system_snapshot() -> Dict[str, Any]:
         "gpu_temp": 0,
         "bat_pct": "",
         "awsh_ok": False,
+        "harness_ok": False,
+        "harness_port": None,
         "node_ok": False,
         "model_ok": False,
         "voice_ok": False,
@@ -2107,6 +2124,11 @@ def _read_linux_system_snapshot() -> Dict[str, Any]:
             snap["awsh_ok"] = r.status == 200
     except Exception:
         snap["awsh_ok"] = False
+    h_ok, h_port = _probe_local_harness(timeout=0.25)
+    snap["harness_ok"] = h_ok
+    snap["harness_port"] = h_port
+    if h_ok:
+        snap["awsh_ok"] = True
     try:
         with urllib.request.urlopen("http://127.0.0.1:9001/health", timeout=0.4) as r:
             snap["node_ok"] = r.status == 200
@@ -3781,8 +3803,24 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
                                 continue
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
-                            if abs(int(at[0]) - want_x) > 2 or abs(int(at[1]) - ry) > 2 or abs(int(sz[1]) - rh) > 4:
-                                _place_awconnect(st["width"], visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                            obs = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+                            eff_w = max(int(st["width"]), int(sz[0] or st["width"]))
+                            eff_x = mx + max(0, mw - eff_w)
+                            target_sig = (eff_x, ry, eff_w, rh, bool(st["pinned"]))
+                            drifted_right = (
+                                abs(obs[0] - eff_x) > 16
+                                or abs(obs[1] - ry) > 16
+                                or abs(obs[3] - rh) > 24
+                            )
+                            if drifted_right and st.get("guard_settled") != (obs, target_sig):
+                                _place_awconnect(eff_w, visible=True, pinned=st["pinned"], monitor_name=mon_name)
+                                post_c = _awconnect_client_info()
+                                if post_c:
+                                    pat = post_c.get("at") or [obs[0], obs[1]]
+                                    psz = post_c.get("size") or [obs[2], obs[3]]
+                                    st["guard_settled"] = ((int(pat[0]), int(pat[1]), int(psz[0]), int(psz[1])), target_sig)
+                                else:
+                                    st["guard_settled"] = (obs, target_sig)
                         elif cls == "Desk" and "nudge" in title.lower():
                             at = c.get("at") or [0, 0]
                             sz = c.get("size") or [0, 0]
@@ -3988,6 +4026,7 @@ def _run_bottom_dock() -> int:
 
         last_open: Optional[bool] = None
         last_geom: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        last_settled: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
         last_wb_sweep = 0.0
         last_nudge_snap = 0.0
         open_box: Tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -4104,16 +4143,18 @@ def _run_bottom_dock() -> int:
 
             at = info.get("at") or [0, 0]
             sz = info.get("size") or [0, 0]
+            obs_dock = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
             drifted = (
-                abs(int(at[0]) - wx) > 2
-                or abs(int(at[1]) - wy) > 2
-                or abs(int(sz[0]) - ww) > 4
-                or abs(int(sz[1]) - wh) > 4
+                abs(obs_dock[0] - wx) > 6
+                or abs(obs_dock[1] - wy) > 6
+                or abs(obs_dock[2] - ww) > 12
+                or abs(obs_dock[3] - wh) > 12
             )
             need_pin = not info.get("pinned")
             need_float = not info.get("floating")
 
-            if is_open != last_open or want_geom != last_geom or drifted or need_pin or need_float:
+            settled_already = (last_settled == (obs_dock, want_geom))
+            if is_open != last_open or want_geom != last_geom or (drifted and not settled_already) or need_pin or need_float:
                 cmds = []
                 if need_float:
                     cmds.append(f"dispatch setfloating address:{addr}")
@@ -4128,6 +4169,13 @@ def _run_bottom_dock() -> int:
                 _hyprctl("--batch", ";".join(cmds))
                 last_open = is_open
                 last_geom = want_geom
+                post_tb = _taskbar_client_info()
+                if post_tb:
+                    pat = post_tb.get("at") or [obs_dock[0], obs_dock[1]]
+                    psz = post_tb.get("size") or [obs_dock[2], obs_dock[3]]
+                    last_settled = ((int(pat[0]), int(pat[1]), int(psz[0]), int(psz[1])), want_geom)
+                else:
+                    last_settled = (obs_dock, want_geom)
 
             # Always enforce bottom reserve even after hyprctl reload clears runtime addreserved.
             want_bot = 0 if _hotbar_reserves_bottom() else BOTTOM_DOCK_H
@@ -4461,8 +4509,20 @@ def _cmd_on() -> int:
     STATE_FILE.write_text("shell")
     _kill_pidfile(RIGHT_PID_FILE)
     _toggle_plain_bottom_waybar(False)
-    if _pid_alive(DOCK_PID_FILE) is None:
-        _spawn_self("--bottom-dock")
+    want_dock = False
+    try:
+        dcfg_p = CFG_DIR / "desktop.json"
+        if dcfg_p.is_file():
+            dcfg = json.loads(dcfg_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(dcfg, dict):
+                want_dock = bool(dcfg.get("bottom_dock_user_enabled")) and bool((dcfg.get("modules") or {}).get("bottom_dock"))
+    except Exception:
+        want_dock = False
+    if want_dock:
+        if _pid_alive(DOCK_PID_FILE) is None:
+            _spawn_self("--bottom-dock")
+    else:
+        _kill_pidfile(DOCK_PID_FILE)
     if _pid_alive(LEFT_PID_FILE) is None:
         _spawn_self("--left-rail")
     if _pid_alive(RIGHT_HANDLE_PID_FILE) is None:
@@ -4568,7 +4628,15 @@ def _run_user_hub_popup() -> int:
                 saved = save_workspace_record(target)
                 _launch(f"{_lbin('aither-desktop')} apply-brand")
                 subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if saved.get("portal_url"):
+                slug_l = str(saved.get("slug") or "").strip().lower()
+                brand_l = str(saved.get("brand") or saved.get("name") or "").strip().lower()
+                if slug_l == "garg" or "garg" in brand_l:
+                    garg_html = Path(__file__).resolve().parent.parent / "windows" / "gargbot-shell.html"
+                    if garg_html.is_file():
+                        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(garg_html.as_uri())}")
+                    elif saved.get("portal_url"):
+                        _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
+                elif saved.get("portal_url"):
                     _launch(f"{_lbin('awnix-open-app')} {saved['portal_url']}")
             except Exception:
                 pass
@@ -5199,6 +5267,24 @@ def _probe_tcp_port(port: int, timeout: float = 0.18) -> bool:
         return False
 
 
+def _probe_local_harness(timeout: float = 0.18) -> Tuple[bool, Optional[int]]:
+    """Probe local awsh/awdk harness daemon on both :8362 (primary) and :10002 (awnix0)."""
+    for port in HARNESS_PORTS:
+        if _probe_tcp_port(port, timeout=timeout):
+            return (True, port)
+    return (False, None)
+
+
+def _open_harness_cockpit(mode: str = "harness") -> int:
+    """Open the Harness/Sessions cockpit on Linux awnix0 (parity with Windows shell.harness)."""
+    url = HARNESS_COCKPIT_URL
+    if _probe_tcp_port(9446, timeout=0.25):
+        _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")
+        return 0
+    _launch("foot --app-id=awnix-awsh --title='awsh Harness' -e awsh")
+    return 0
+
+
 def _read_hw_telemetry() -> Tuple[float, float, int, int]:
     """Return (used_gib, total_gib, ram_pct, max_temp_c)."""
     used, tot, pct, temp_c = 0.0, 0.0, 0, 0
@@ -5261,7 +5347,7 @@ def sysops_pill_payload() -> Dict[str, str]:
     posture = _read_active_posture()
     m_up = _probe_tcp_port(10000)
     a_up = _probe_tcp_port(10001)
-    h_up = _probe_tcp_port(10002)
+    h_up, h_port = _probe_local_harness()
     mcp_up = _probe_tcp_port(10003)
     pulse_ok, pulse_lbl = _probe_pulse_health()
 
@@ -5273,11 +5359,12 @@ def sysops_pill_payload() -> Dict[str, str]:
         cls = "warn"
     else:
         cls = "ok"
+    h_lbl = f":{h_port}" if h_port else ":8362/:10002"
     tip = (
         f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
         f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
-        f"Harness (:10002): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
+        f"Harness ({h_lbl}): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
         "Left: Fleet & System Menu | Right: Open Mission Control"
     )
     return {
@@ -5409,7 +5496,7 @@ def _run_topbar_pulldown(kind: str) -> int:
         "vision": 350,
         "trio": 360,
         "sysops": 360,
-        "device": 360,
+        "device": 380,
     }
 
     app = Gtk.Application(
@@ -5729,37 +5816,241 @@ def _run_topbar_pulldown(kind: str) -> int:
                 wifi_on_d = "enabled" in subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).lower()
             except Exception:
                 pass
-            wtog_d = Gtk.Button(label="Wi-Fi Radio: ON" if wifi_on_d else "Wi-Fi Radio: OFF")
+            w_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            wtog_d = Gtk.Button(label="Wi-Fi: ON" if wifi_on_d else "Wi-Fi: OFF")
             wtog_d.add_css_class("primary-pill" if wifi_on_d else "user-action-btn")
+            wtog_d.set_hexpand(True)
             wtog_d.connect("clicked", lambda *_: (_launch(f"nmcli radio wifi {'off' if wifi_on_d else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
-            p_wifi.append(wtog_d)
-            try:
-                saved_cons = set(subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).splitlines())
-                wlist = subprocess.check_output(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"], text=True, stderr=subprocess.DEVNULL, timeout=1.8)
-                seen_w = set()
-                for ln in wlist.splitlines():
-                    parts = ln.split(":")
-                    if len(parts) >= 3 and parts[1] and parts[1] not in seen_w:
-                        seen_w.add(parts[1])
+            wrescan_d = Gtk.Button(label="Rescan")
+            wrescan_d.add_css_class("user-action-btn")
+            w_hdr_row.append(wtog_d)
+            w_hdr_row.append(wrescan_d)
+            p_wifi.append(w_hdr_row)
+
+            w_filter_entry = Gtk.Entry()
+            w_filter_entry.set_placeholder_text("Filter Wi-Fi SSID…")
+            w_filter_entry.set_visible(False)
+            p_wifi.append(w_filter_entry)
+
+            w_status_lbl = Gtk.Label(label="")
+            w_status_lbl.set_xalign(0.0)
+            w_status_lbl.set_wrap(True)
+            w_status_lbl.set_visible(False)
+            p_wifi.append(w_status_lbl)
+
+            w_scroll = Gtk.ScrolledWindow()
+            w_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            w_scroll.set_propagate_natural_height(True)
+            w_scroll.set_max_content_height(260)
+            w_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            w_scroll.set_child(w_list_box)
+            p_wifi.append(w_scroll)
+
+            w_state: Dict[str, Any] = {"nets": [], "pw_ssid": None, "filter": ""}
+
+            def _split_nmcli_t(line: str) -> List[str]:
+                fields: List[str] = []
+                cur_f: List[str] = []
+                esc_f = False
+                for ch in line:
+                    if esc_f:
+                        cur_f.append(ch)
+                        esc_f = False
+                    elif ch == "\\":
+                        esc_f = True
+                    elif ch == ":":
+                        fields.append("".join(cur_f))
+                        cur_f = []
+                    else:
+                        cur_f.append(ch)
+                fields.append("".join(cur_f))
+                return fields
+
+            def _scan_wifi_rows(rescan: bool = False) -> List[Dict[str, Any]]:
+                try:
+                    if rescan:
+                        subprocess.run(["nmcli", "dev", "wifi", "rescan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6.0, check=False)
+                    saved_raw = subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                    saved_cons = {_split_nmcli_t(ln)[0].strip() for ln in saved_raw.splitlines() if ln.strip()}
+                    wlist = subprocess.check_output(
+                        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+                    )
+                    by_ssid: Dict[str, Dict[str, Any]] = {}
+                    for ln in wlist.splitlines():
+                        parts = _split_nmcli_t(ln)
+                        if len(parts) < 3 or not parts[1].strip():
+                            continue
+                        ssid_w = parts[1].strip()
                         in_use = parts[0].strip() == "*"
-                        ssid_w = parts[1]
+                        try:
+                            sig = max(0, min(100, int(parts[2].strip() or "0")))
+                        except ValueError:
+                            sig = 0
                         sec_w = parts[3].strip() if len(parts) >= 4 else ""
+                        secured = bool(sec_w and sec_w != "--")
                         is_saved = ssid_w in saved_cons
-                        wb = _omni_row_btn(
-                            ssid_w[:28],
-                            active=in_use,
-                            hint=f"{parts[2]}%" + (" · Lock" if (sec_w and sec_w != "--" and not is_saved) else ""),
-                        )
-                        if is_saved or not sec_w or sec_w == "--":
-                            wb.connect("clicked", lambda *_, _s=ssid_w: (_launch(f"nmcli dev wifi connect '{_s}' && pkill -RTMIN+14 waybar"), a.quit()))
+                        prev = by_ssid.get(ssid_w)
+                        if prev is None or (in_use and not prev["in_use"]) or (not prev["in_use"] and sig > prev["signal"]):
+                            by_ssid[ssid_w] = {
+                                "ssid": ssid_w,
+                                "signal": sig,
+                                "secured": secured,
+                                "saved": is_saved,
+                                "in_use": in_use,
+                            }
+                    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], not x["saved"], -x["signal"], x["ssid"].lower()))
+                except Exception:
+                    return []
+
+            def _set_w_status(msg: str, color: str = "#94A3B8") -> None:
+                if msg:
+                    w_status_lbl.set_markup(f"<span foreground='{color}' size='x-small'>{GLib.markup_escape_text(msg)}</span>")
+                    w_status_lbl.set_visible(True)
+                else:
+                    w_status_lbl.set_visible(False)
+
+            def _connect_wifi_inline(ssid_t: str, password_t: Optional[str] = None, is_saved: bool = False) -> None:
+                _set_w_status(f"Connecting to {ssid_t}…", "#38BDF8")
+
+                def _bg() -> None:
+                    ok_c = False
+                    detail = ""
+                    needs_pw = False
+                    try:
+                        if is_saved and password_t is None:
+                            r1 = subprocess.run(["nmcli", "con", "up", "id", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
+                            if r1.returncode == 0:
+                                ok_c = True
+                            else:
+                                r2 = subprocess.run(["nmcli", "dev", "wifi", "connect", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
+                                ok_c = r2.returncode == 0
+                                out_s = (r2.stdout or r1.stdout or "").strip()
+                                detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
+                                needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
                         else:
-                            wb.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
-                        p_wifi.append(wb)
-                        if len(seen_w) >= 5:
-                            break
-            except Exception:
-                pass
-            wcc = _omni_row_btn("Network Settings…", active=False, hint="›", show_dot=False)
+                            if is_saved and password_t is not None:
+                                subprocess.run(["nmcli", "con", "delete", "id", ssid_t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0, check=False)
+                            cmd = ["nmcli", "dev", "wifi", "connect", ssid_t]
+                            if password_t:
+                                cmd.extend(["password", password_t])
+                            r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=18.0, check=False)
+                            ok_c = r.returncode == 0
+                            out_s = (r.stdout or "").strip()
+                            detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
+                            needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
+                    except Exception as exc:
+                        detail = str(exc)[:100]
+
+                    fresh = _scan_wifi_rows(rescan=False)
+                    if ok_c:
+                        subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                    def _finish() -> bool:
+                        w_state["nets"] = fresh
+                        if ok_c:
+                            w_state["pw_ssid"] = None
+                            _set_w_status(f"Connected to {ssid_t}", "#34D399")
+                        else:
+                            if needs_pw:
+                                w_state["pw_ssid"] = ssid_t
+                            _set_w_status(detail or f"Failed to connect to {ssid_t}", "#FB7185")
+                        _render_wifi_list()
+                        return False
+
+                    GLib.idle_add(_finish)
+
+                threading.Thread(target=_bg, daemon=True).start()
+
+            def _render_wifi_list() -> None:
+                ch = w_list_box.get_first_child()
+                while ch is not None:
+                    nxt = ch.get_next_sibling()
+                    w_list_box.remove(ch)
+                    ch = nxt
+                nets_all = w_state["nets"]
+                w_filter_entry.set_visible(len(nets_all) > 6 or bool(w_state["filter"]))
+                q = w_state["filter"].strip().lower()
+                shown = [n for n in nets_all if (not q or q in n["ssid"].lower())]
+                if not wifi_on_d:
+                    lbl_off = Gtk.Label()
+                    lbl_off.set_xalign(0.0)
+                    lbl_off.set_markup("<span foreground='#64748B' size='x-small'>Wi-Fi radio is off</span>")
+                    w_list_box.append(lbl_off)
+                    return
+                if not shown:
+                    lbl_e = Gtk.Label()
+                    lbl_e.set_xalign(0.0)
+                    lbl_e.set_markup("<span foreground='#64748B' size='x-small'>No matching networks — click Rescan</span>")
+                    w_list_box.append(lbl_e)
+                    return
+                for item in shown[:30]:
+                    ssid_w = item["ssid"]
+                    hint_parts = []
+                    if item["saved"] and not item["in_use"]:
+                        hint_parts.append("Saved")
+                    hint_parts.append(f"{item['signal']}%")
+                    if item["secured"] and not item["saved"]:
+                        hint_parts.append("Lock")
+                    wb = _omni_row_btn(
+                        ssid_w[:32],
+                        active=item["in_use"],
+                        hint=" · ".join(hint_parts),
+                    )
+                    if item["in_use"]:
+                        wb.connect("clicked", lambda *_, _s=ssid_w: _set_w_status(f"Connected to {_s}", "#34D399"))
+                    elif item["saved"] or not item["secured"]:
+                        wb.connect("clicked", lambda *_, _s=ssid_w, _sv=item["saved"]: _connect_wifi_inline(_s, None, is_saved=_sv))
+                    else:
+                        def _toggle_pw(_b, _s=ssid_w):
+                            w_state["pw_ssid"] = None if w_state["pw_ssid"] == _s else _s
+                            _render_wifi_list()
+                        wb.connect("clicked", _toggle_pw)
+                    w_list_box.append(wb)
+                    if w_state["pw_ssid"] == ssid_w:
+                        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                        pe = Gtk.PasswordEntry()
+                        pe.set_placeholder_text(f"Password for {ssid_w}")
+                        pe.set_show_peek_icon(True)
+                        pe.set_hexpand(True)
+                        cbtn = Gtk.Button(label="Join")
+                        cbtn.add_css_class("primary-pill")
+                        def _do_join(*_, _s=ssid_w, _e=pe, _sv=item["saved"]):
+                            _connect_wifi_inline(_s, _e.get_text(), is_saved=_sv)
+                        pe.connect("activate", _do_join)
+                        cbtn.connect("clicked", _do_join)
+                        pw_row.append(pe)
+                        pw_row.append(cbtn)
+                        w_list_box.append(pw_row)
+                        GLib.idle_add(lambda _e=pe: (_e.grab_focus(), False)[1])
+
+            def _on_w_filter(ent):
+                w_state["filter"] = ent.get_text()
+                _render_wifi_list()
+
+            w_filter_entry.connect("changed", _on_w_filter)
+
+            def _on_rescan_click(_b):
+                wrescan_d.set_sensitive(False)
+                wrescan_d.set_label("Scanning…")
+                _set_w_status("Scanning nearby Wi-Fi…", "#38BDF8")
+                def _bg_r():
+                    fresh = _scan_wifi_rows(rescan=True)
+                    def _done_r():
+                        w_state["nets"] = fresh
+                        wrescan_d.set_sensitive(True)
+                        wrescan_d.set_label("Rescan")
+                        _set_w_status(f"Found {len(fresh)} network(s)" if fresh else "No networks found", "#94A3B8")
+                        _render_wifi_list()
+                        return False
+                    GLib.idle_add(_done_r)
+                threading.Thread(target=_bg_r, daemon=True).start()
+
+            wrescan_d.connect("clicked", _on_rescan_click)
+            w_state["nets"] = _scan_wifi_rows(rescan=False) if wifi_on_d else []
+            _render_wifi_list()
+
+            wcc = _omni_row_btn("Network & Mesh Settings…", active=False, hint="›", show_dot=False)
             wcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
             p_wifi.append(wcc)
             dstack.add_named(p_wifi, "wifi")
@@ -5824,7 +6115,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             cur_posture = _read_active_posture()
             m_up = _probe_tcp_port(10000)
             a_up = _probe_tcp_port(10001)
-            h_up = _probe_tcp_port(10002)
+            h_up, h_port = _probe_local_harness()
             mcp_up = _probe_tcp_port(10003)
             pulse_ok, pulse_lbl = _probe_pulse_health()
 
@@ -5883,7 +6174,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             for svc_lbl, port, is_up in (
                 ("Local Model (:10000)", 10000, m_up),
                 ("Agent Daemon (:10001)", 10001, a_up),
-                ("Harness Daemon (:10002)", 10002, h_up),
+                (f"Harness Daemon (:{h_port})" if h_port else "Harness Daemon (:8362/:10002)", h_port or 8362, h_up),
                 ("MCP Hub (:10003)", 10003, mcp_up),
             ):
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -6771,7 +7062,8 @@ def _run_topbar_pulldown(kind: str) -> int:
             checks = [
                 ("Local LLM", 10000),
                 ("Agent Daemon", 10001),
-                ("Harness Daemon", 10002),
+                ("Harness Daemon (:8362)", 8362),
+                ("Harness Daemon (:10002)", 10002),
                 ("MCP Hub", 10003),
                 ("Voice STT", 10004),
                 ("awdesk Fairies", 47931),
@@ -6981,11 +7273,18 @@ def _run_topbar_pulldown(kind: str) -> int:
         top_r = max(32, _get_top_reserved(mon_name))
         pop_w, max_h = compute_popup_bounds(width_map.get(base_kind, 310), mh, mon_w=mw, mon_h=mh, top_reserved=top_r, margin=24)
 
+        card.set_hexpand(False)
+        card.set_halign(Gtk.Align.END)
+
         card_scroll = Gtk.ScrolledWindow()
         card_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         card_scroll.set_propagate_natural_height(True)
+        card_scroll.set_propagate_natural_width(False)
+        card_scroll.set_min_content_width(pop_w)
+        card_scroll.set_max_content_width(pop_w)
         card_scroll.set_max_content_height(max_h)
         card_scroll.set_size_request(pop_w, -1)
+        card_scroll.set_hexpand(False)
         card_scroll.set_halign(Gtk.Align.END)
         card_scroll.set_valign(Gtk.Align.START)
         card_scroll.set_margin_top(4)
@@ -7122,7 +7421,27 @@ def _run_workspace_menu_popup() -> int:
             wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
             card.append(wb)
 
-        # 3. Layout Mode toggle (Zen Mode vs Command Cockpit)
+        # 3. Switchable Desktop UI Shell (Classic AitherOS vs New UprizeOS UI)
+        cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
+        is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "activity")
+        ui_hdr = Gtk.Label()
+        ui_hdr.set_xalign(0.0)
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP UI SHELL</span>")
+        card.append(ui_hdr)
+
+        ui_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ui_row.set_homogeneous(True)
+        btn_ui_aith = Gtk.Button(label=("✓ " if not is_uprize_ui else "") + "◈ AitherOS")
+        btn_ui_aith.add_css_class("primary-pill" if not is_uprize_ui else "user-action-btn")
+        btn_ui_aith.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui aitheros"), a.quit()))
+        btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_ui else "") + "✦ UprizeOS (New)")
+        btn_ui_up.add_css_class("primary-pill" if is_uprize_ui else "user-action-btn")
+        btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
+        ui_row.append(btn_ui_aith)
+        ui_row.append(btn_ui_up)
+        card.append(ui_row)
+
+        # 3b. Layout Mode toggle (Zen Mode vs Command Cockpit)
         lm_hdr = Gtk.Label()
         lm_hdr.set_xalign(0.0)
         lm_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>LAYOUT MODE · Super+Shift+A</span>")
@@ -7330,6 +7649,8 @@ def main(argv: List[str]) -> int:
             else:
                 _spawn_self("--right-handle-open")
         return 0
+    if cmd in ("harness", "awstack", "sessions"):
+        return _open_harness_cockpit(cmd)
     if cmd in ("system", "spirits", "notes"):
         if _pid_alive(RIGHT_PID_FILE):
             _kill_pidfile(RIGHT_PID_FILE)
@@ -7360,15 +7681,18 @@ def main(argv: List[str]) -> int:
         print(json.dumps({"ok": True, "left_rail_mode": new_mode, "left_rail_pinned": True, "pid": pid}))
         return 0
     if cmd == "status":
+        h_up, h_port = _probe_local_harness()
         print(json.dumps({
             "mode": "shell" if (_pid_alive(LEFT_PID_FILE) or _pid_alive(DOCK_PID_FILE)) else "desktop",
             "left_pid": _pid_alive(LEFT_PID_FILE),
             "right_handle_pid": _pid_alive(RIGHT_HANDLE_PID_FILE),
             "dock_pid": _pid_alive(DOCK_PID_FILE),
             "hud_pid": _pid_alive(RIGHT_PID_FILE),
+            "harness_up": h_up,
+            "harness_port": h_port,
         }))
         return 0
-    print("usage: awnix-shell-mode [toggle|on|off|copilot|system|spirits|notes|status|--self-test]", file=sys.stderr)
+    print("usage: awnix-shell-mode [toggle|on|off|copilot|harness|awstack|system|spirits|notes|status|--self-test]", file=sys.stderr)
     return 2
 
 

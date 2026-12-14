@@ -68,6 +68,8 @@ test("wake word: open mic acts only on the word; push-to-talk never needs it", (
   assert.deepEqual(core.wakeGate("record this", { wakeWord: "aither", openMic: false }), { pass: true, text: "record this" });
   assert.deepEqual(core.wakeGate("record this", { openMic: true }), { pass: true, text: "record this" });
   assert.deepEqual(core.wakeGate("aither draw", { wakeWord: "aither", openMic: true }), { pass: true, text: "draw" });
+  assert.deepEqual(core.wakeGate("Hey Aether, record this", { wakeWord: "aither", openMic: true }), { pass: true, text: "record this" });
+  assert.deepEqual(core.wakeGate("Ether, draw", { wakeWord: "aither", openMic: true }), { pass: true, text: "draw" });
 });
 
 test("frame budget: idle work falls off and hidden draws nothing", () => {

@@ -562,10 +562,12 @@ function railWidth(collapsed, width = RAIL_WIDTH) {
  */
 function railLayout(content, { collapsed = false, docked = false, chromeHeight, panelWidth = 340,
   railWidth: wantRail = RAIL_WIDTH, panelCollapsed = false, taskbarHeight = 0, dockHeight = 0,
+  bottomInset = 0,
   railSide = "left", panelSide = "right", dockSide = "bottom", avatarSide = "top", layersSide = "bottom",
   layersVisible = true, avatarOrder = 0, layersOrder = 1 }) {
   const width = Math.max(0, Math.floor(content.width || 0));
-  const height = Math.max(0, Math.floor(content.height || 0));
+  const insetB = Math.max(0, Math.floor(Number(bottomInset) || 0));
+  const height = Math.max(0, Math.floor(content.height || 0) - insetB);
   const railRight = railSide === "right";
   const railW = Math.min(railWidth(collapsed, wantRail), width);
   const railX = railRight ? width - railW : 0;

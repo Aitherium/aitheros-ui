@@ -904,13 +904,16 @@ def _run_bar_overlay() -> int:
             out_png.write_bytes(freeze_png.read_bytes())
             return out_png
         rx, ry, rw, rh = rect_logical
+        cw, ch = state.get("canvas_size") or (mon["logical_width"], mon["logical_height"])
+        sx_inv = img_w / float(max(1, cw))
+        sy_inv = img_h / float(max(1, ch))
         return crop_png_rect(
             freeze_png,
             out_png,
-            int(round(rx * scale)),
-            int(round(ry * scale)),
-            max(1, int(round(rw * scale))),
-            max(1, int(round(rh * scale))),
+            int(round(rx * sx_inv)),
+            int(round(ry * sy_inv)),
+            max(1, int(round(rw * sx_inv))),
+            max(1, int(round(rh * sy_inv))),
         )
 
     def on_activate(a: Any) -> None:
@@ -923,14 +926,19 @@ def _run_bar_overlay() -> int:
         win = Gtk.ApplicationWindow(application=a, title="awnix-capture")
         win.add_css_class("awnix-capture-hud")
         win.set_decorated(False)
+        win.set_default_size(int(mon["logical_width"]), int(mon["logical_height"]))
 
         if layer_shell is not None and layer_shell.is_supported():
             layer_shell.init_for_window(win)
             layer_shell.set_namespace(win, "awnix-capture")
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            # Ignore all bar/dock/rail exclusive zones (-1) so capture covers 100% of the monitor
+            # edge-to-edge (including top Waybar & bottom taskbar) and never leaks clicks to bars.
+            layer_shell.set_exclusive_zone(win, -1)
             layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
             for edge in (layer_shell.Edge.TOP, layer_shell.Edge.BOTTOM, layer_shell.Edge.LEFT, layer_shell.Edge.RIGHT):
                 layer_shell.set_anchor(win, edge, True)
+                layer_shell.set_margin(win, edge, 0)
             # Target focused Gdk.Monitor
             disp = Gdk.Display.get_default()
             if disp is not None:
@@ -1023,7 +1031,8 @@ def _run_bar_overlay() -> int:
         _set_tool("region")
 
         def on_draw(_area: Any, ctx: cairo.Context, w: int, h: int) -> None:
-            # Draw frozen monitor frame scaled to logical area
+            state["canvas_size"] = (w, h)
+            # Draw frozen monitor frame scaled to full logical monitor area
             ctx.save()
             sx = w / float(img_w)
             sy = h / float(img_h)
@@ -1111,8 +1120,9 @@ def _run_bar_overlay() -> int:
 
         def on_drag_begin(_g: Any, x: float, y: float) -> None:
             if state["tool"] == "color":
-                px_x = int(round(x * scale))
-                px_y = int(round(y * scale))
+                cw, ch = state.get("canvas_size") or (mon["logical_width"], mon["logical_height"])
+                px_x = int(round(x * (img_w / float(max(1, cw)))))
+                px_y = int(round(y * (img_h / float(max(1, ch)))))
                 hx = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
                 _wl_copy_text(hx)
                 _notify("Color Picked", hx)

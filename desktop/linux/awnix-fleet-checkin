@@ -79,10 +79,12 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-install",
     "awnix-keyhud",
     "awnix-kids-draw",
+    "awnix_activity_rings.py",
     "awnix_studio_native.py",
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
+    "awnix-mesh-pill",
     "awnix-mission-control",
     "awnix-mission-control-server",
     "awnix-mmo-hotbar",
@@ -108,6 +110,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-theme-studio",
     "awnix-touch-keys",
     "awnix-voice",
+    "awnix-voice-remote",
     "awnix-window-fx",
     "awnix-window-strip",
     "awnix_habit_graph.py",
@@ -116,6 +119,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awzeal-model-posture",
     "awzeal_local_lane.py",
     "dreams_sense_viewer.py",
+    "hyprland-share-picker",
     "media-hub-gpu-lease",
     "voice_room/a2a_mesh.py",
     "voice_room/cognitive_console.py",
@@ -142,6 +146,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-taskbar-top.service",
     "awnix-waybar-top.service",
     "awnix-window-fx.service",
+    "awzeal-v2-5070.service",
 )
 WAYBAR_FILES: Tuple[str, ...] = (
     "waybar.jsonc",
@@ -154,6 +159,7 @@ WAYBAR_FILES: Tuple[str, ...] = (
 HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
 HYPR_CONF_D_SUBDIR = "hypr-conf.d"
 ENV_D_SUBDIR = "environment.d"
+SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
 DESKTOP_GLOB = "*.desktop"
@@ -178,6 +184,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-strata-files.service", frozenset({"awnix-strata-server"})),
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
+    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -186,6 +193,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
                 "aither-desktop.service",
                 "awnix-bars-sync",
                 "awnix-layout-mode",
+                "awnix-shell-mode",
                 "awnix_sso.py",
                 "themes_12.json",
             }
@@ -204,10 +212,13 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
+    ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
+    ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
     (
         "awnix-waybar-top.service",
         frozenset(
             {
+                "awnix-mesh-pill",
                 "waybar.jsonc",
                 "config.jsonc",
                 "waybar.css",
@@ -747,10 +758,29 @@ def _collect_artifact_plan(
         if src.is_file():
             plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
 
+    fastpath_src = source_linux_dir / "awsh_fast_runner.py"
+    if fastpath_src.is_file():
+        plan.append((
+            fastpath_src,
+            home / ".local" / "lib" / "awnix-awsh-fastpath" / "awsh_fast_runner.py",
+            0o644,
+            "lib",
+            "lib/awnix-awsh-fastpath/awsh_fast_runner.py",
+        ))
+
     for name in SYSTEMD_USER_FILES:
         src = source_linux_dir / name
         if src.is_file():
             plan.append((src, unit_dir / name, 0o644, "systemd", f"systemd/{name}"))
+
+    dropins_src = source_linux_dir / SYSTEMD_DROPINS_SUBDIR
+    if dropins_src.is_dir():
+        for d_dir in sorted(dropins_src.iterdir()):
+            if not d_dir.is_dir() or d_dir.name.startswith("."):
+                continue
+            for src in sorted(d_dir.iterdir()):
+                if src.is_file() and not src.name.startswith("."):
+                    plan.append((src, unit_dir / d_dir.name / src.name, 0o644, "systemd", f"systemd/{d_dir.name}/{src.name}"))
 
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
         if src.is_file():
@@ -846,21 +876,44 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         return False
     has_omni = all(k in m_right for k in ("custom/trio", "custom/sysops", "custom/device"))
     has_legacy = any(k in _LEGACY_OMNI_MODULES for k in m_right)
-    if has_omni or not has_legacy:
+    mode_cfg = cur.get("custom/mode")
+    needs_mode_compact = isinstance(mode_cfg, dict) and (
+        mode_cfg.get("format") == "TOUCHPAD" or "--tab input" in str(mode_cfg.get("on-click") or "")
+    )
+    needs_mesh_pill = (
+        isinstance(uni.get("custom/mesh-pill"), dict)
+        and "custom/mesh-pill" not in m_right
+    )
+    if (has_omni or not has_legacy) and not needs_mode_compact and not needs_mesh_pill:
         return False
-    new_right: List[str] = []
-    inserted = False
-    for mod in m_right:
-        if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
-            if not inserted:
-                new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
-                inserted = True
-            continue
-        new_right.append(mod)
-    cur["modules-right"] = new_right
-    for key in ("custom/trio", "custom/sysops", "custom/device"):
-        if key in uni:
-            cur[key] = uni[key]
+    if has_legacy and not has_omni:
+        new_right: List[str] = []
+        inserted = False
+        for mod in m_right:
+            if mod in _LEGACY_OMNI_MODULES or mod in ("custom/trio", "custom/sysops", "custom/device"):
+                if not inserted:
+                    new_right.extend(["custom/trio", "custom/sysops", "custom/device"])
+                    inserted = True
+                continue
+            new_right.append(mod)
+        cur["modules-right"] = new_right
+        for key in ("custom/trio", "custom/sysops", "custom/device"):
+            if key in uni:
+                cur[key] = uni[key]
+    if needs_mesh_pill:
+        cur_right = list(cur.get("modules-right") or [])
+        if "custom/mesh-pill" not in cur_right:
+            if "custom/recording" in cur_right:
+                idx = cur_right.index("custom/recording") + 1
+            elif "custom/layout" in cur_right:
+                idx = cur_right.index("custom/layout") + 1
+            else:
+                idx = 0
+            cur_right.insert(idx, "custom/mesh-pill")
+            cur["modules-right"] = cur_right
+        cur["custom/mesh-pill"] = uni["custom/mesh-pill"]
+    if needs_mode_compact and "custom/mode" in uni:
+        cur["custom/mode"] = uni["custom/mode"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
 
@@ -966,8 +1019,27 @@ def run_checkin(
             _atomic_write_json(rc_path, receipt)
         return 1, receipt
 
+    if not dry_run:
+        # Best-effort portable Desk settings sync via awsettings (matches Windows fleet-checkin)
+        aw_bin = shutil.which("awsettings")
+        awsettings_pull = "unavailable"
+        if aw_bin:
+            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=12)
+            awsettings_pull = "ok" if rc_aw == 0 else f"error:{rc_aw}"
+    else:
+        awsettings_pull = "skipped"
+
     top_bar_mode, layout_mode = _read_desktop_modes(h)
     plan = _collect_artifact_plan(source_linux, h, top_bar_mode=top_bar_mode)
+    awkit_wake_manifest = source_linux.parent.parent / "packages" / "awkit-shell" / "shared" / "voice-wake-manifest.json"
+    if awkit_wake_manifest.is_file():
+        plan.append((
+            awkit_wake_manifest,
+            h / ".config" / "awnix" / "voice-wake-manifest.json",
+            0o644,
+            "awnix-config",
+            "awnix/voice-wake-manifest.json",
+        ))
     changed_files: List[str] = []
     changed_names: set[str] = set()
     unchanged_count = 0
@@ -1069,6 +1141,24 @@ def run_checkin(
         else:
             aither_one_active = was_active
 
+        # Auto-enable & start local AitherZeal GPU model on boot/checkin whenever weights exist (unless posture=quiet)
+        awzeal_gguf = h / ".local" / "share" / "awnix" / "models" / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+        if awzeal_gguf.is_file() and (h / ".config" / "systemd" / "user" / "awzeal-v2-5070.service").is_file():
+            posture_quiet = False
+            try:
+                pp = h / ".config" / "aither" / "active-posture.json"
+                if pp.is_file():
+                    pdoc = json.loads(pp.read_text(encoding="utf-8", errors="replace"))
+                    posture_quiet = str(pdoc.get("posture") or "").lower() == "quiet"
+            except Exception:
+                posture_quiet = False
+            if not posture_quiet:
+                rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", "awzeal-v2-5070.service"], timeout=10, env=s_env)
+                if rc_az != 0 or out_az.strip() != "active":
+                    rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-v2-5070.service"], timeout=15, env=s_env)
+                    if rc_az_en == 0:
+                        reloaded_units.append("awzeal-v2-5070.service(started)")
+
         if wake_changed and trigger != "wake":
             rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
             if rc_wa == 0 and out_wa.strip() == "active":
@@ -1111,6 +1201,73 @@ def run_checkin(
                 if rc_hy == 0:
                     reloaded_units.append("hyprctl-reload")
 
+        # Restart detached long-running daemons (spawned via start_new_session or Hyprland exec-once)
+        # so updated code on disk actually replaces old processes in RAM.
+        detached_restarts = (
+            ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
+            ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
+            ("awnix-layout-mode", r"awnix-layout-mode watch"),
+            ("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"),
+        )
+        killed_detached = False
+        for bin_name, pat in detached_restarts:
+            if bin_name in changed_names:
+                run_cmd(["pkill", "-TERM", "-f", pat], timeout=5, env=s_env)
+                reloaded_units.append(f"pkill:{bin_name}")
+                killed_detached = True
+        if killed_detached:
+            run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
+            if run_cmd is _default_run_cmd:
+                # Ensure bash readline handles bracketed paste (\e[200~) cleanly so foot pastes never leak escape codes.
+                try:
+                    irc = h / ".inputrc"
+                    cur_irc = irc.read_text(encoding="utf-8", errors="replace") if irc.is_file() else ""
+                    if "enable-bracketed-paste" not in cur_irc:
+                        new_irc = (
+                            "$include /etc/inputrc\nset enable-bracketed-paste on\n"
+                            if not cur_irc.strip()
+                            else cur_irc.rstrip("\n") + "\nset enable-bracketed-paste on\n"
+                        )
+                        irc.write_text(new_irc, encoding="utf-8")
+                except Exception:
+                    pass
+                # Close any legacy redundant /embed/taskbar bottom dock unless user explicitly enabled it.
+                if ("aither-desktop" in changed_names or "awnix-shell-mode" in changed_names) and shutil.which("hyprctl"):
+                    try:
+                        dcfg_p = h / ".config" / "awnix" / "desktop.json"
+                        dcfg = json.loads(dcfg_p.read_text(encoding="utf-8")) if dcfg_p.is_file() else {}
+                        if not bool(dcfg.get("bottom_dock_user_enabled")):
+                            h_env2 = dict(s_env)
+                            rt_dir2 = Path(h_env2.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+                            if not h_env2.get("HYPRLAND_INSTANCE_SIGNATURE") and (rt_dir2 / "hypr").is_dir():
+                                sigs2 = sorted((p for p in (rt_dir2 / "hypr").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+                                if sigs2:
+                                    h_env2["HYPRLAND_INSTANCE_SIGNATURE"] = sigs2[0].name
+                            if h_env2.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                                for pat in (
+                                    r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
+                                    r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
+                                ):
+                                    run_cmd(["hyprctl", "dispatch", "closewindow", pat], timeout=5, env=h_env2)
+                    except Exception:
+                        pass
+                if "awnix-layout-mode" in changed_names and (h / ".local" / "bin" / "awnix-layout-mode").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-layout-mode"), "watch"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                if "awnix-desktop-scrubber" in changed_names and (h / ".local" / "bin" / "awnix-desktop-scrubber").is_file():
+                    subprocess.Popen(
+                        [str(h / ".local" / "bin" / "awnix-desktop-scrubber"), "daemon"],
+                        env=s_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+
     lora_sync = sync_awzeal_loras(h, dry_run=dry_run)
     for lname in lora_sync.get("synced") or []:
         changed_files.append(f"loras/{lname}")
@@ -1138,6 +1295,7 @@ def run_checkin(
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
         "awzeal_loras": lora_sync,
+        "awsettings_pull": awsettings_pull,
     }
 
     hb_url = str(cfg.get("heartbeat_url") or "").strip()

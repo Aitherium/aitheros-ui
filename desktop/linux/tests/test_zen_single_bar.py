@@ -63,7 +63,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert loaded["theme"] == "gargbot"
         assert loaded["left_rail_width"] == 248
 
-        # Toggling to Zen MUST preserve string "gargbot" theme and unknown keys!
+        # Toggling to Zen MUST preserve string "gargbot" theme, unknown keys, and disable redundant bottom_dock!
         res_zen = ad.apply_layout_command(
             "zen", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -74,10 +74,10 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_zen["brand"] == "GargBot"
         assert saved_zen["modules"]["left_rail"] is False
         assert saved_zen["modules"]["mmo_hotbar"] is False
-        assert saved_zen["modules"]["bottom_dock"] is True
+        assert saved_zen["modules"]["bottom_dock"] is False
         assert saved_zen["modules"]["canvas"] is False
 
-        # Toggling back to Command restores rail/hotbar/canvas & preserves theme!
+        # Toggling back to Command restores rail/hotbar/canvas without spawning redundant bottom_dock!
         res_cmd = ad.apply_layout_command(
             "command", cfg_path=cfg_path, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False,
         )
@@ -87,6 +87,7 @@ def test_aither_desktop_preserves_unknown_keys_and_string_theme():
         assert saved_cmd["theme"] == "gargbot"
         assert saved_cmd["modules"]["left_rail"] is True
         assert saved_cmd["modules"]["mmo_hotbar"] is True
+        assert saved_cmd["modules"]["bottom_dock"] is False
         assert saved_cmd["modules"]["canvas"] is True
 
 
@@ -215,7 +216,7 @@ def test_m1_all_files_portability_brand_and_lf_endings():
         assert "Aether" not in txt, f"Misspelled Aether found in {p}"
 
 
-def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_taskbar():
+def test_zen_mode_stops_mmo_hotbar_and_closes_redundant_embed_taskbar():
     from unittest import mock
 
     ad = _load("aither_desktop_zen_stop_test", AITHER_DESKTOP_BIN)
@@ -250,12 +251,12 @@ def test_zen_mode_stops_mmo_hotbar_and_right_handle_and_keeps_aitheros_bottom_ta
         assert "awnix-mmo-hotbar.service" in flat_stopped
         assert "awnix-right-handle.service" in flat_stopped
         assert "awnix-taskbar-top.service" in flat_stopped
-        # Zen Mode keeps the real 56px AitherOS/GargBot bottom Taskbar alive with 56px reserved (no overlap).
-        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,56,0,0"] in calls
-        assert not any(
-            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "embed_taskbar" in c[3]
+        # Zen Mode is truly Clean Fullscreen: 0 bottom reserve + closes both local (:9446) and tenant embed_taskbar windows.
+        assert ["hyprctl", "keyword", "monitor", "eDP-1,addreserved,0,0,0,0"] in calls
+        assert any(
+            c[:3] == ["hyprctl", "dispatch", "closewindow"] and "127\\.0\\.0\\.1__embed_taskbar" in c[3]
             for c in calls
-        ), f"Zen Mode must keep embed_taskbar bottom AitherOS Taskbar alive, got {calls}"
+        ), f"Zen Mode must close redundant local 127.0.0.1 embed_taskbar window, got {calls}"
 
 
 def test_waybar_unified_right_bar_matches_dual_bar_and_windows_parity():
@@ -372,7 +373,7 @@ def test_workspace_pill_tooltip_escapes_pango_ampersand():
 
 
 def test_tenant_taskbar_url_and_hypr_rules():
-    """GargBot resolves garg.aitherium.com/embed/taskbar/?host=awnix and Hyprland rules match both tenants."""
+    """AitherOS uses dedicated local /embed/taskbar (no collision with :9446 MC); GargBot uses portal embed."""
     import re
 
     sm = _load("awnix_shell_mode_tb_url_test", LINUX_DIR / "awnix-shell-mode")
@@ -381,20 +382,59 @@ def test_tenant_taskbar_url_and_hypr_rules():
         cfg = home / ".config" / "awnix" / "desktop.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(json.dumps({"brand": "Aitherium", "tenant": "tnt_aitherium"}), encoding="utf-8")
-        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/?embed=1&host=awnix"
+        assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "http://127.0.0.1:9446/embed/taskbar?host=awnix"
 
         cfg.write_text(json.dumps({"brand": "GargBot", "tenant": "tnt_garg", "portal_url": "https://garg.aitherium.com"}), encoding="utf-8")
         assert sm.resolve_taskbar_url(cfg_path=cfg, home=home) == "https://garg.aitherium.com/embed/taskbar/?host=awnix"
 
+    assert sm._is_taskbar_class("chrome-127.0.0.1__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-app.aitherium.com__embed_taskbar-Default") is True
     assert sm._is_taskbar_class("chrome-garg.aitherium.com__embed_taskbar_-Default") is True
+    # Must NEVER hijack Mission Control (:9446), AitherOne (:8224), or awcopilot sidepanel as taskbar windows
+    assert sm._is_taskbar_class("chrome-127.0.0.1__-Default") is False
+    assert sm._is_taskbar_class("chrome-127.0.0.1__copilot_sidepanel.html-Default") is False
+
+    # awnix-layout-mode must NEVER cascade/tile/stack local awcopilot or /embed/taskbar windows
+    lm = _load("awnix_layout_mode_ignore_test", LINUX_DIR / "awnix-layout-mode")
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "mapped": True}, 1) is False
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "chrome-127.0.0.1__embed_taskbar-Default", "mapped": True}, 1) is False
+    assert lm._is_user_win({"workspace": {"id": 1}, "class": "foot", "mapped": True}, 1) is True
 
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     m = re.search(r"windowrulev2 = pin, class:\^\(([^)]*embed_taskbar[^)]*)\)\$", uconf)
     assert m is not None
     pat = re.compile(f"^{m.group(1)}$")
+    assert pat.match("chrome-127.0.0.1__embed_taskbar-Default")
     assert pat.match("chrome-app.aitherium.com__embed_taskbar-Default")
     assert pat.match("chrome-garg.aitherium.com__embed_taskbar_-Default")
+
+    # Local Mission Control /embed/taskbar renders real offline-ready Aither taskbar + title handshake
+    mc = _load("awnix_mc_taskbar_embed_test", LINUX_DIR / "awnix-mission-control-server")
+    tb_html = mc.render_taskbar_embed_html()
+    assert "<title>Aither taskbar</title>" in tb_html
+    assert "Aither taskbar · open" in tb_html
+    assert "127.0.0.1:47935/windows" in tb_html
+    assert "/api/action" in tb_html
+
+    # Canvas/Bead Space toolbar is anchored UP TOP (below top Waybar), never cluttering the bottom edge
+    canvas_src = (LINUX_DIR / "awnix-desktop-canvas").read_text(encoding="utf-8")
+    assert "dock.set_valign(Gtk.Align.START)" in canvas_src
+    assert "dock.set_margin_top(40)" in canvas_src
+    assert "dock.set_margin_bottom(72)" not in canvas_src
+
+    # Device & Power pulldown locks horizontal width (no full-screen stretch) & supports inline Wi-Fi rescan/join
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "card_scroll.set_hexpand(False)" in sm_src
+    assert "card_scroll.set_max_content_width(pop_w)" in sm_src
+    assert "nmcli dev wifi connect '{_s}'" not in sm_src
+    assert "if len(seen_w) >= 5:" not in sm_src
+
+    # Top bar mode pill is compact ('TP') so nothing clips off the right edge
+    for wb_path in (WAYBAR_JSONC, WAYBAR_UNIFIED_JSONC):
+        wb = json.loads(wb_path.read_text(encoding="utf-8"))
+        assert wb["custom/mode"]["format"] == "TP"
+        assert "--tab display" in wb["custom/mode"]["on-click"]
+
 
 
 

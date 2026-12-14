@@ -3,12 +3,11 @@
     "position": "top",
     "name": "unified",
     "height": 32,
-    "spacing": 2,
+    "spacing": 0,
     "modules-left": [
         "custom/menu",
         "custom/files",
         "custom/terminal",
-        "custom/awsh",
         "hyprland/workspaces",
         "custom/ws-add",
         "custom/workspace",
@@ -26,6 +25,7 @@
     "modules-right": [
         "custom/layout",
         "custom/recording",
+        "custom/mesh-pill",
         "custom/trio",
         "custom/sysops",
         "custom/device",
@@ -49,11 +49,6 @@
         "tooltip-format": "Terminal — Left: bash | Right: pwsh",
         "on-click": "foot",
         "on-click-right": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"
-    },
-    "custom/awsh": {
-        "format": "",
-        "tooltip-format": "Ask the agent (Super+A)",
-        "on-click": "awnix-keys run awsh"
     },
     "custom/trio": {
         "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
@@ -164,10 +159,20 @@
         "on-click": "$HOME/.local/bin/aither-desktop toggle-layout"
     },
     "custom/recording": {
-        "exec": "pgrep -x wf-recorder >/dev/null && echo '{\"text\":\"● REC\",\"class\":\"rec\",\"tooltip\":\"Recording active — click to stop\"}' || echo '{\"text\":\"\",\"class\":\"idle\"}'",
+        "exec": "$HOME/.local/bin/awnix-record status --waybar",
         "return-type": "json",
         "interval": 2,
-        "on-click": "pkill -INT wf-recorder || true"
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-record stop",
+        "on-click-right": "$HOME/.local/bin/awnix-record replay-save"
+    },
+    "custom/mesh-pill": {
+        "exec": "$HOME/.local/bin/awnix-mesh-pill",
+        "return-type": "json",
+        "interval": 3,
+        "signal": 9,
+        "on-click": "$HOME/.local/bin/awnix-mesh-pill --open",
+        "on-click-right": "$HOME/.local/bin/awnix-mission-control"
     },
     "custom/sysops": {
         "exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill",
@@ -266,9 +271,9 @@
         "on-click-right": "$HOME/.local/bin/awnix-shell-mode user-hub"
     },
     "custom/mode": {
-        "format": "TOUCHPAD",
+        "format": "TP",
         "tooltip-format": "Touchpad Gestures Active (3F: Workspaces/Dock · 4F: Mission Control/Layout) — Click: Gesture Settings",
-        "on-click": "$HOME/.local/bin/awnix-control-center --tab input"
+        "on-click": "$HOME/.local/bin/awnix-control-center --tab display"
     },
     "tray": {
         "spacing": 6

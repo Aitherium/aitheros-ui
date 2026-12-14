@@ -23,6 +23,7 @@ import concurrent.futures
 import contextlib
 import fcntl
 import hmac
+import html
 import http.server
 import io
 import json
@@ -300,6 +301,8 @@ ROUNDTABLE_RE = re.compile(
 )
 
 IGNORED_CLASSES = {
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-127.0.0.1__embed_taskbar-Default",
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
     "Desk",
@@ -330,7 +333,12 @@ def hypr_json(cmd: List[str]) -> Any:
 
 
 def _spawn(cmd: List[str]) -> None:
-    subprocess.Popen(cmd, env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    launch_cmd = (
+        ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
+        if shutil.which("systemd-run")
+        else list(cmd)
+    )
+    subprocess.Popen(launch_cmd, env=_hypr_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def _pcm16_rms(chunk: bytes) -> float:
@@ -7005,6 +7013,279 @@ def _copilot_session_response(
     return {"authenticated": bool(auth["authenticated"]), "token": None}
 
 
+def render_taskbar_embed_html() -> str:
+    """Render the 100% local-first 56px AitherOS / GargBot Living OS bottom Taskbar (/embed/taskbar).
+
+    Honors the exact `Aither taskbar` / `Aither taskbar · open` title handshake expected by
+    `awnix-shell-mode --bottom-dock` so upward popovers expand cleanly and never clip, while
+    working completely offline (airport / local-first) with live Hyprland window switching via
+    127.0.0.1:47935/windows and local native app launches via POST /api/action.
+    """
+    ws = _load_workspace_record()
+    brand = str(ws.get("brand") or ws.get("name") or "AitherOS").strip() or "AitherOS"
+    tenant = str(ws.get("tenant_id") or "").strip().lower()
+    is_garg = tenant.startswith("tnt_garg") or "garg" in brand.lower()
+    accent = "#F4B740" if is_garg else "#00E5FF"
+    accent_rgb = "244, 183, 64" if is_garg else "0, 229, 255"
+    portal = str(ws.get("portal_url") or ("https://garg.aitherium.com" if is_garg else "https://app.aitherium.com")).rstrip("/")
+    brand_esc = html.escape(brand)
+    portal_esc = html.escape(portal)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aither taskbar</title>
+<style>
+  :root {{
+    --bg: #07080B;
+    --surface: #0C0E13;
+    --surface2: #121622;
+    --border: rgba(255,255,255,0.09);
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+    --dim: #64748B;
+    --accent: {accent};
+    --accent-rgb: {accent_rgb};
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; user-select: none; }}
+  html, body {{
+    width: 100%; height: 100vh; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: "Inter", "Noto Sans", system-ui, -apple-system, sans-serif;
+    font-size: 12px;
+  }}
+  .shell {{
+    position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end;
+    background: var(--bg);
+  }}
+  .popover-backdrop {{
+    display: none; flex: 1; background: rgba(7, 8, 11, 0.96);
+    padding: 14px 16px 10px; overflow-y: auto;
+    border-top: 1px solid rgba(var(--accent-rgb), 0.25);
+  }}
+  body.pop-open .popover-backdrop {{ display: flex; flex-direction: column; gap: 12px; }}
+  .pop-hdr {{ display: flex; align-items: center; justify-content: space-between; }}
+  .pop-title {{ font-size: 13px; font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }}
+  .pop-dot {{ width: 7px; height: 7px; border-radius: 99px; background: var(--accent); }}
+  .pop-sec {{ font-family: "JetBrains Mono", monospace; font-size: 10px; color: var(--dim); letter-spacing: 0.7px; text-transform: uppercase; margin-bottom: 6px; }}
+  .app-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }}
+  .app-tile {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 10px; text-align: left; cursor: pointer; color: var(--text);
+    display: flex; flex-direction: column; gap: 2px; transition: border-color .12s, background .12s;
+  }}
+  .app-tile:hover {{ background: var(--surface2); border-color: rgba(var(--accent-rgb), 0.35); }}
+  .app-tile b {{ font-size: 12px; font-weight: 600; }}
+  .app-tile span {{ font-size: 10px; color: var(--muted); }}
+  .spirit-row {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+  .chip {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; color: var(--text); cursor: pointer; font-size: 11px; font-weight: 500;
+  }}
+  .chip:hover {{ border-color: rgba(var(--accent-rgb), 0.35); background: var(--surface2); }}
+  .bar {{
+    height: 56px; min-height: 56px; width: 100%;
+    background: var(--bg); border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+  }}
+  .start-btn {{
+    height: 36px; padding: 0 12px; border-radius: 8px; cursor: pointer;
+    background: rgba(var(--accent-rgb), 0.12); color: var(--accent);
+    border: 1px solid rgba(var(--accent-rgb), 0.30);
+    font-weight: 700; font-size: 12px; display: flex; align-items: center; gap: 6px;
+    white-space: nowrap; flex-shrink: 0;
+  }}
+  .start-btn:hover, body.pop-open .start-btn {{ background: rgba(var(--accent-rgb), 0.20); }}
+  .ask-form {{ display: flex; align-items: center; flex-shrink: 0; width: 210px; }}
+  .ask-input {{
+    width: 100%; height: 34px; border-radius: 8px; padding: 0 10px;
+    background: var(--surface); border: 1px solid var(--border);
+    color: var(--text); font-size: 12px; outline: none;
+  }}
+  .ask-input:focus {{ border-color: rgba(var(--accent-rgb), 0.45); }}
+  .ask-input::placeholder {{ color: var(--dim); }}
+  .sep {{ width: 1px; height: 22px; background: var(--border); flex-shrink: 0; }}
+  .pinned {{ display: flex; align-items: center; gap: 4px; flex-shrink: 0; }}
+  .pin-btn {{
+    height: 34px; padding: 0 10px; border-radius: 7px; cursor: pointer;
+    background: var(--surface); border: 1px solid var(--border); color: #CBD5E1;
+    font-size: 11.5px; font-weight: 500; white-space: nowrap;
+  }}
+  .pin-btn:hover {{ background: var(--surface2); color: var(--text); border-color: rgba(var(--accent-rgb), 0.28); }}
+  .wins {{
+    display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0;
+    overflow-x: auto; scrollbar-width: none;
+  }}
+  .wins::-webkit-scrollbar {{ display: none; }}
+  .win-pill {{
+    height: 32px; max-width: 170px; padding: 0 8px; border-radius: 7px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px; cursor: pointer; flex-shrink: 0;
+    font-size: 11px;
+  }}
+  .win-pill.focused {{
+    background: rgba(var(--accent-rgb), 0.12); border-color: rgba(var(--accent-rgb), 0.35);
+    color: var(--text);
+  }}
+  .win-pill .wt {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 126px; }}
+  .win-pill .wx {{ color: var(--dim); font-size: 11px; padding: 0 2px; border-radius: 4px; }}
+  .win-pill .wx:hover {{ color: #FB7185; background: rgba(251, 113, 133, 0.14); }}
+  .right {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
+  .clk {{
+    font-family: "JetBrains Mono", monospace; font-size: 11.5px; color: var(--muted);
+    padding: 0 6px; white-space: nowrap;
+  }}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="popover-backdrop" id="pop">
+    <div class="pop-hdr">
+      <div class="pop-title"><span class="pop-dot"></span><span>{brand_esc} Start &amp; Apps</span></div>
+      <button class="chip" onclick="setOpen(false)">Close (Esc)</button>
+    </div>
+    <div>
+      <div class="pop-sec">Native AitherOS Apps</div>
+      <div class="app-grid">
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-mission-control')"><b>Mission Control</b><span>Local ops, chat &amp; telemetry</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')"><b>AitherOne</b><span>Docs, notes, sheets &amp; mail</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')"><b>Files (Strata)</b><span>Local &amp; mesh storage</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')"><b>Aither Browser</b><span>Wayland Chromium</span></button>
+        <button class="app-tile" onclick="runCmd('foot')"><b>Terminal</b><span>Local shell &amp; awdk</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-control-center --tab wifi')"><b>Wi-Fi &amp; Mesh</b><span>Networks &amp; AitherMesh</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-palette')"><b>Rolodex Launcher</b><span>All apps &amp; commands</span></button>
+        <button class="app-tile" onclick="runCmd('$HOME/.local/bin/awnix-theme-studio')"><b>Theme Studio</b><span>Obsidian &amp; display themes</span></button>
+        <button class="app-tile" onclick="launchUrl('{portal_esc}/os')"><b>Living Desktop Web</b><span>Open {portal_esc}</span></button>
+      </div>
+    </div>
+    <div>
+      <div class="pop-sec">Spirits &amp; Quick Controls</div>
+      <div class="spirit-row">
+        <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=aither')">Aither</button>
+        <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=atlas')">Atlas</button>
+        <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=demiurge')">Demiurge</button>
+        <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=lyra')">Lyra</button>
+        <button class="chip" onclick="launchUrl('http://127.0.0.1:9446/chat?peer=iris')">Iris</button>
+        <button class="chip" onclick="runCmd('$HOME/.local/bin/aither-desktop toggle-layout')">Toggle Zen / Command</button>
+        <button class="chip" onclick="runCmd('$HOME/.local/bin/awnix-power menu')">Power Menu</button>
+      </div>
+    </div>
+  </div>
+  <div class="bar">
+    <button class="start-btn" id="startBtn" onclick="toggleOpen()" title="Start &amp; Apps (Right-click: Launcher)">◈ {brand_esc}</button>
+    <form class="ask-form" onsubmit="askAither(event)">
+      <input class="ask-input" id="askInput" type="text" placeholder="Ask Aither…" autocomplete="off" />
+    </form>
+    <div class="sep"></div>
+    <div class="pinned">
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-mission-control')" title="Mission Control">Mission</button>
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-aitherone')" title="AitherOne">AitherOne</button>
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-strata-files')" title="Files">Files</button>
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-open-browser')" title="Browser">Browser</button>
+      <button class="pin-btn" onclick="runCmd('foot')" title="Terminal">Term</button>
+    </div>
+    <div class="sep"></div>
+    <div class="wins" id="wins"></div>
+    <div class="right">
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/awnix-control-center --tab wifi')" title="Wi-Fi &amp; Network Settings">Wi-Fi</button>
+      <button class="pin-btn" onclick="runCmd('$HOME/.local/bin/aither-desktop toggle-layout')" title="Switch Zen / Command Cockpit">Layout</button>
+      <span class="clk" id="clk">--:--</span>
+    </div>
+  </div>
+</div>
+<script>
+const CLOSED_TITLE = 'Aither taskbar';
+const OPEN_TITLE = 'Aither taskbar · open';
+let isOpen = false;
+function setOpen(next) {{
+  isOpen = !!next;
+  document.body.classList.toggle('pop-open', isOpen);
+  document.title = isOpen ? OPEN_TITLE : CLOSED_TITLE;
+}}
+function toggleOpen() {{ setOpen(!isOpen); }}
+document.getElementById('startBtn').addEventListener('contextmenu', (e) => {{
+  e.preventDefault();
+  runCmd('$HOME/.local/bin/awnix-palette');
+}});
+document.addEventListener('keydown', (e) => {{
+  if (e.key === 'Escape' && isOpen) setOpen(false);
+}});
+function runCmd(cmd) {{
+  setOpen(false);
+  fetch('/api/action', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{action: 'cmd', cmd}})
+  }}).catch(() => {{}});
+}}
+function launchUrl(url) {{
+  setOpen(false);
+  fetch('/api/action', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{action: 'launch', url}})
+  }}).catch(() => {{}});
+}}
+function askAither(ev) {{
+  ev.preventDefault();
+  const inp = document.getElementById('askInput');
+  const q = (inp.value || '').trim();
+  inp.value = '';
+  const url = q ? ('http://127.0.0.1:9446/chat?peer=aither&q=' + encodeURIComponent(q)) : 'http://127.0.0.1:9446/chat?peer=aither';
+  launchUrl(url);
+}}
+function focusWin(address) {{
+  fetch('http://127.0.0.1:47935/focus', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{address}})
+  }}).catch(() => {{}});
+}}
+function closeWin(ev, address) {{
+  ev.stopPropagation();
+  fetch('http://127.0.0.1:47935/close', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{address}})
+  }}).catch(() => {{}});
+}}
+async function pollWindows() {{
+  try {{
+    const r = await fetch('http://127.0.0.1:47935/windows', {{cache: 'no-store'}});
+    if (!r.ok) return;
+    const d = await r.json();
+    const list = Array.isArray(d.windows) ? d.windows : [];
+    const el = document.getElementById('wins');
+    el.innerHTML = '';
+    for (const w of list) {{
+      const btn = document.createElement('button');
+      btn.className = 'win-pill' + (w.focused ? ' focused' : '');
+      btn.title = w.title || w.class || 'Window';
+      btn.onclick = () => focusWin(w.address);
+      const t = document.createElement('span');
+      t.className = 'wt';
+      t.textContent = (w.title || w.class || 'Window').slice(0, 26);
+      const x = document.createElement('span');
+      x.className = 'wx';
+      x.textContent = '×';
+      x.onclick = (ev) => closeWin(ev, w.address);
+      btn.appendChild(t);
+      btn.appendChild(x);
+      el.appendChild(btn);
+    }}
+  }} catch (_) {{}}
+}}
+function tickClock() {{
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  document.getElementById('clk').textContent = hh + ':' + mm;
+}}
+tickClock();
+pollWindows();
+setInterval(tickClock, 15000);
+setInterval(pollWindows, 1500);
+</script>
+</body>
+</html>"""
+
+
 class MCHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
@@ -7042,6 +7323,9 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path).path
         if p in ("/", "/index.html"):
             self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p in ("/embed/taskbar", "/embed/taskbar/"):
+            self._send(200, render_taskbar_embed_html().encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/brain", "/tasks"):
             self._send(200, _cog.BRAIN_HTML.encode("utf-8"), "text/html; charset=utf-8")

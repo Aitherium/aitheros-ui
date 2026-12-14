@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""awnix-mesh-pill -- Native Waybar live AitherMesh continuous-thread activity pill.
+
+Reads the cached live state written by ``awnix-fairy-voice``'s SSE worker at
+``~/.local/state/aitheros/mesh-thread-pill.json`` (with a fast fail-soft direct
+fallback to Genesis ``GET /conversation/primary?limit=3&include_errands=true``
+if absent or stale) and emits Pango-safe Waybar JSON (``text``, ``tooltip``,
+``class`` in ``idle`` | ``running`` | ``done`` | ``nudge``).
+
+Usage:
+  awnix-mesh-pill              # emit Waybar JSON
+  awnix-mesh-pill --open       # focus Aither or open https://app.aitherium.com
+  awnix-mesh-pill --self-test  # run built-in unit checks
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ACTIVE_ERRAND_STATES = frozenset({"queued", "running", "in_progress", "pending"})
+STALE_STATE_S = 90.0
+APP_URL = os.environ.get("AWNIX_MESH_APP_URL", "https://app.aitherium.com").strip() or "https://app.aitherium.com"
+
+
+def state_path() -> Path:
+    override = os.environ.get("AWNIX_MESH_PILL_STATE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "state" / "aitheros" / "mesh-thread-pill.json"
+
+
+def _pango_escape(text: str) -> str:
+    return html.escape(str(text or ""), quote=False)
+
+
+def _short(text: str, limit: int = 22) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(4, limit - 1)].rstrip() + "…"
+
+
+def _genesis_urls() -> List[str]:
+    env_u = os.environ.get("GENESIS_URL", "").strip().rstrip("/")
+    mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if not mesh_host:
+        try:
+            mp = Path.home() / ".config" / "awnix" / "mesh.env"
+            if mp.is_file():
+                for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("AWNIX_5090_HOST="):
+                        mesh_host = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except OSError:
+            pass
+    cands = [env_u, "https://127.0.0.1:8001"]
+    if mesh_host:
+        cands.append(f"https://{mesh_host}:8001")
+    cands.append("https://100.64.0.2:8001")
+    return list(dict.fromkeys([u for u in cands if u]))
+
+
+def _auth_headers() -> Dict[str, str]:
+    hdrs: Dict[str, str] = {"Accept": "application/json"}
+    sb = Path.home() / ".aither" / "session-bearer"
+    try:
+        if sb.is_file():
+            tok = sb.read_text(encoding="utf-8").strip()
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+                return hdrs
+    except OSError:
+        pass
+    aj = Path.home() / ".aither" / "auth.json"
+    try:
+        if aj.is_file():
+            j = json.loads(aj.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(j, dict):
+                tok = str(j.get("access_token") or j.get("token") or "").strip()
+                if not tok and isinstance(j.get("profiles"), dict):
+                    profs = j["profiles"]
+                    active = str(j.get("active_profile") or "").strip()
+                    order = ([active] if active else []) + [k for k in profs.keys() if k != active]
+                    for pname in order:
+                        if pname == "local":
+                            continue
+                        prof = profs.get(pname)
+                        if isinstance(prof, dict):
+                            cand = str(prof.get("access_token") or prof.get("token") or "").strip()
+                            if len(cand) >= 24:
+                                tok = cand
+                                break
+                if tok:
+                    hdrs["Authorization"] = f"Bearer {tok}"
+                    return hdrs
+    except Exception:
+        pass
+    sec = os.environ.get("AITHER_INTERNAL_SECRET", "").strip()
+    if sec:
+        hdrs["X-Internal-Key"] = sec
+        hdrs["X-Caller-Type"] = "platform"
+        hdrs["X-Aither-Caller"] = "platform"
+    return hdrs
+
+
+def _fetch_primary_fallback(timeout: float = 1.2) -> Optional[Dict[str, Any]]:
+    hdrs = _auth_headers()
+    if "Authorization" not in hdrs and "X-Internal-Key" not in hdrs:
+        return None
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    for base in _genesis_urls():
+        try:
+            req = urllib.request.Request(
+                f"{base}/conversation/primary?limit=3&include_errands=true",
+                headers=hdrs,
+                method="GET",
+            )
+            with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(data, dict):
+                        return data
+        except Exception:
+            continue
+    return None
+
+
+def state_from_primary_snapshot(payload: Optional[Dict[str, Any]], *, now: Optional[float] = None) -> Dict[str, Any]:
+    ts = float(now) if now is not None else time.time()
+    d = payload if isinstance(payload, dict) else {}
+    running: Dict[str, Dict[str, Any]] = {}
+    for er in (d.get("errands") or []):
+        if not isinstance(er, dict):
+            continue
+        estatus = str(er.get("status") or er.get("state") or "").strip().lower()
+        if estatus not in ACTIVE_ERRAND_STATES:
+            continue
+        eid = str(er.get("errand_id") or er.get("id") or f"e-{len(running)}").strip()
+        elbl = " ".join(str(er.get("label") or er.get("title") or er.get("prompt") or "Working…").split()).strip()[:64]
+        enode = str(er.get("target_node") or er.get("node_id") or "").strip()
+        running[eid] = {"errand_id": eid, "label": elbl, "node_id": enode, "state": estatus, "updated_at": ts}
+    if running:
+        first = next(iter(running.values()))
+        st_name = "running"
+        lbl = first["label"]
+        detail = first["label"]
+        node_id = first["node_id"]
+        exp = ts + 180.0
+    else:
+        st_name = "idle"
+        lbl = ""
+        detail = ""
+        node_id = ""
+        exp = 0.0
+    return {
+        "session_id": str(d.get("session_id") or "").strip(),
+        "state": st_name,
+        "label": lbl,
+        "detail": detail,
+        "node_id": node_id,
+        "running_errands": running,
+        "running_count": len(running),
+        "active_speaker": d.get("active_speaker") if isinstance(d.get("active_speaker"), dict) else {},
+        "active_devices": list(d.get("active_devices") or [])[:8] if isinstance(d.get("active_devices"), list) else [],
+        "last_event": "fallback_poll",
+        "updated_at": ts,
+        "expires_at": exp,
+    }
+
+
+def _save_state_atomic(dst: Path, state: Dict[str, Any]) -> None:
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, dst)
+    except OSError:
+        pass
+
+
+def load_pill_state(
+    *,
+    path: Optional[Path] = None,
+    now: Optional[float] = None,
+    allow_fallback: bool = True,
+    fallback_fn=None,
+) -> Dict[str, Any]:
+    ts = float(now) if now is not None else time.time()
+    p = path or state_path()
+    data: Optional[Dict[str, Any]] = None
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+        except Exception:
+            data = None
+    updated_at = float((data or {}).get("updated_at") or 0.0)
+    is_stale = (data is None) or (updated_at > 0.0 and (ts - updated_at) > STALE_STATE_S)
+    if is_stale and allow_fallback:
+        fn = fallback_fn or _fetch_primary_fallback
+        try:
+            snap = fn()
+        except Exception:
+            snap = None
+        if isinstance(snap, dict):
+            fresh = state_from_primary_snapshot(snap, now=ts)
+            _save_state_atomic(p, fresh)
+            return fresh
+        if data is None:
+            return {"state": "idle", "label": "", "detail": "", "updated_at": ts}
+    return data if isinstance(data, dict) else {"state": "idle", "label": "", "detail": "", "updated_at": ts}
+
+
+def _speaker_label(state: Dict[str, Any]) -> str:
+    spk = state.get("active_speaker")
+    if not isinstance(spk, dict) or not spk:
+        return ""
+    dev = spk.get("device") if isinstance(spk.get("device"), dict) else {}
+    lbl = str(dev.get("label") or spk.get("label") or dev.get("node_id") or spk.get("device_id") or "").strip()
+    mode = str(spk.get("mode") or "").strip()
+    if lbl and mode:
+        return f"{lbl} ({mode})"
+    return lbl or mode
+
+
+def format_waybar_payload(state: Dict[str, Any], *, now: Optional[float] = None) -> Dict[str, str]:
+    ts = float(now) if now is not None else time.time()
+    cls = str(state.get("state") or "idle").strip().lower()
+    if cls not in ("idle", "running", "done", "nudge"):
+        cls = "idle"
+    running_map = state.get("running_errands") if isinstance(state.get("running_errands"), dict) else {}
+    running_cnt = int(state.get("running_count") or len(running_map) or 0)
+    exp = float(state.get("expires_at") or 0.0)
+    if cls == "running" and running_cnt == 0 and exp > 0.0 and ts >= exp:
+        cls = "idle"
+    elif cls in ("done", "nudge") and exp > 0.0 and ts >= exp:
+        cls = "idle"
+
+    label = str(state.get("label") or "").strip()
+    detail = str(state.get("detail") or "").strip()
+    node_id = str(state.get("node_id") or "").strip()
+    sid = str(state.get("session_id") or "").strip()
+    speaker = _speaker_label(state)
+
+    tip_lines: List[str] = []
+    if cls == "running":
+        short_lbl = _short(label or "Aither working", 22)
+        text = f"✦ {short_lbl}" if running_cnt <= 1 else f"✦ {short_lbl} (+{running_cnt - 1})"
+        hdr = f"AitherMesh · Running ({node_id})" if node_id else "AitherMesh · Running"
+        tip_lines.append(hdr)
+        if running_map:
+            for item in list(running_map.values())[:4]:
+                if isinstance(item, dict):
+                    ilbl = str(item.get("label") or "Working…").strip()
+                    inode = str(item.get("node_id") or "").strip()
+                    tip_lines.append(f"• {ilbl}" + (f" [{inode}]" if inode else ""))
+        elif detail:
+            tip_lines.append(detail[:160])
+    elif cls == "nudge":
+        short_lbl = _short(label or "Aither heads-up", 22)
+        text = f"◈ {short_lbl}"
+        tip_lines.append(f"AitherMesh · {label or 'Heads-up'}")
+        if detail and detail != label:
+            tip_lines.append(detail[:180])
+    elif cls == "done":
+        short_lbl = _short(label or "Done", 22)
+        text = f"✓ {short_lbl}"
+        tip_lines.append("AitherMesh · Background task complete")
+        if detail:
+            tip_lines.append(detail[:180])
+    else:
+        text = ""
+        tip_lines.append("AitherMesh · Continuous thread idle")
+
+    meta_bits: List[str] = []
+    if sid:
+        meta_bits.append(f"Thread: {sid}")
+    if speaker:
+        meta_bits.append(f"Speaker: {speaker}")
+    if meta_bits:
+        tip_lines.append(" · ".join(meta_bits))
+    tip_lines.append("Click: Open Aither (app.aitherium.com)")
+
+    return {
+        "text": _pango_escape(text),
+        "tooltip": _pango_escape("\n".join(tip_lines)),
+        "class": cls,
+    }
+
+
+def open_aither_app(url: str = APP_URL) -> int:
+    open_app = Path.home() / ".local" / "bin" / "awnix-open-app"
+    cmd: List[str]
+    if open_app.is_file() and os.access(open_app, os.X_OK):
+        cmd = [str(open_app), url, "aitherium"]
+    elif shutil.which("awnix-open-app"):
+        cmd = ["awnix-open-app", url, "aitherium"]
+    elif shutil.which("xdg-open"):
+        cmd = ["xdg-open", url]
+    else:
+        return 1
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    except OSError:
+        return 1
+
+
+def self_test() -> int:
+    import xml.etree.ElementTree as ET
+
+    now = 1700000000.0
+    # 1. Idle payload hides text cleanly while emitting valid Pango-safe JSON
+    p_idle = format_waybar_payload({"state": "idle", "session_id": "primary-david", "active_speaker": {"mode": "speak", "label": "awnix0"}}, now=now)
+    assert p_idle["text"] == "" and p_idle["class"] == "idle" and "primary-david" in p_idle["tooltip"], p_idle
+    ET.fromstring(f"<markup>{p_idle['tooltip']}</markup>")
+
+    # 2. Running errand with special Pango characters (&, <, >) escapes cleanly
+    p_run = format_waybar_payload({
+        "state": "running",
+        "label": "Checking Mail & <Logs>",
+        "node_id": "5090",
+        "running_count": 2,
+        "running_errands": {
+            "e1": {"label": "Checking Mail & <Logs>", "node_id": "5090"},
+            "e2": {"label": "Syncing Calendar", "node_id": "dgx-spark"},
+        },
+        "active_speaker": {"mode": "speak", "device": {"label": "awnix0"}},
+        "expires_at": now + 120.0,
+    }, now=now)
+    assert p_run["class"] == "running" and "&amp;" in p_run["text"] and "(+1)" in p_run["text"], p_run
+    ET.fromstring(f"<markup>{p_run['text']}</markup>")
+    ET.fromstring(f"<markup>{p_run['tooltip']}</markup>")
+
+    # 3. Done & nudge states expire cleanly back to idle
+    p_done = format_waybar_payload({"state": "done", "label": "Report ready", "detail": "Saved to Strata", "expires_at": now + 15.0}, now=now)
+    assert p_done["class"] == "done" and p_done["text"].startswith("✓ "), p_done
+    p_done_exp = format_waybar_payload({"state": "done", "label": "Report ready", "expires_at": now - 1.0}, now=now)
+    assert p_done_exp["class"] == "idle" and p_done_exp["text"] == "", p_done_exp
+
+    p_nudge = format_waybar_payload({"state": "nudge", "label": "Morning Briefing", "detail": "2 urgent mails", "expires_at": now + 30.0}, now=now)
+    assert p_nudge["class"] == "nudge" and p_nudge["text"].startswith("◈ "), p_nudge
+
+    # 4. Missing state file triggers fail-soft snapshot fallback and caches state atomically
+    with tempfile.TemporaryDirectory(prefix="awnix-mesh-pill-") as td:
+        sf = Path(td) / "mesh-thread-pill.json"
+        st = load_pill_state(
+            path=sf,
+            now=now,
+            allow_fallback=True,
+            fallback_fn=lambda: {
+                "session_id": "primary-david",
+                "errands": [{"id": "e9", "status": "running", "label": "Scanning inbox", "target_node": "pc"}],
+                "active_speaker": {"mode": "speak", "device_id": "fairy-awnix0", "label": "awnix0"},
+            },
+        )
+        assert st["state"] == "running" and st["label"] == "Scanning inbox" and sf.is_file(), st
+        # Subsequent read uses cached file without calling fallback
+        called = {"n": 0}
+        def _boom():
+            called["n"] += 1
+            return None
+        st2 = load_pill_state(path=sf, now=now + 5.0, allow_fallback=True, fallback_fn=_boom)
+        assert called["n"] == 0 and st2["label"] == "Scanning inbox", (called, st2)
+
+    print("awnix-mesh-pill --self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if "--self-test" in args:
+        return self_test()
+    if "--open" in args:
+        return open_aither_app()
+    allow_fb = "--no-fallback" not in args
+    st = load_pill_state(allow_fallback=allow_fb)
+    payload = format_waybar_payload(st)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
