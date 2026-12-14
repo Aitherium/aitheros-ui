@@ -1,40 +1,47 @@
 #!/usr/bin/env python3
 """
-awnix-layout-mode — Native Hyprland Window Mode Engine (ZERO extra popups/overlays!).
+awnix-layout-mode — Native Hyprland Window Mode Engine & Stage Manager Bridge.
 
-Modes (cycled via 4-Finger Swipe Down or `Super+Shift+M`):
-  1. `cascade` — Active window stays big & front-and-center; every unfocused window
-                 on the workspace automatically collapses & stacks diagonally out of
-                 the way on the left edge (with peeking clickable titlebars!).
-                 Clicking ANY peeking window brings it front-and-center and collapses
-                 the previous window cleanly into the stack!
-  2. `tile`    — Standard Hyprland Automatic Tile Arrangement (`settiled` on all
-                 windows; nothing collapses when unfocused).
-  3. `zen`     — Clean Desktop + Cascade (toggles Shell rails off & cascades windows
-                 so your Living Desktop Canvas is wide open!).
-  4. `activity`— Human-First Activity Mode (3rd UI: single-screen calm focus + 11-verb
-                 telescoping Activity Radial + context-locked F1–F10 MMO Action Deck).
+Modes (cycled via 4-Finger Swipe Down or `Super+Shift+O`):
+  1. `tile`    — Standard Hyprland Automatic Tile Arrangement (`settiled` on all
+                 windows; restores any windows parked in `special:stage-<ws>`).
+  2. `cascade` — Stage Manager (alias: `stage`):
+                 - When `awnix-stage` daemon is active: true per-workspace Dark Glass
+                   Stage Manager (`special:stage-<ws>` full-res parking + left thumbnail
+                   strip + 1-window focus or 2-window side-by-side split pair).
+                 - Headless fallback: bounds-clamped diagonal cascade that clears
+                   fullscreen state and respects Waybar/hotbar clearance.
+  3. `zen`     — Clean Desktop + Collapsed Stack (hides shell rails & opens canvas).
+  4. `activity`— Human-First Activity Mode (calm focus + Activity Radial + Context Deck).
 
 Commands:
-  cycle          : Cycle mode (tile -> cascade -> zen -> tile) with bold OSD banner
-  set <mode>     : Set mode explicitly (`tile`, `cascade`, `zen`)
-  apply [addr]   : Re-apply current mode on active workspace (used on click focus!)
-  collapse-all   : Collapse ALL workspace windows (including active) into the neat stack
+  cycle          : Toggle mode (tile <-> cascade/stage)
+  set <mode>     : Set mode explicitly (`tile`, `cascade`, `stage`, `zen`, `activity`)
+  apply [addr]   : Re-apply current mode on active workspace
+  collapse-all   : Park/collapse workspace windows to expose canvas
+  fullscreen-isolate : Move other windows to next free desktop & fullscreen active
   status         : Print current mode JSON
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STATE_FILE = Path.home() / ".config/awnix/layout-mode.json"
-STAMP_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-layout-self.ts"
+STAMP_FILE = RUNTIME_DIR / "awnix-layout-self.ts"
+STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
+WATCH_LOCK = RUNTIME_DIR / "awnix-stage-watch.lock"
+STAGE_WS_PREFIX = "special:stage-"
+
 MODES = ["tile", "cascade"]
 VALID_MODES = ("tile", "cascade", "zen", "activity")
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
@@ -53,6 +60,7 @@ IGNORED_CLASSES = {
     "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
     "chrome-app.aitherium.com__embed_taskbar-Default",
     "Desk",
+    "desk",
     "awnix-radial",
     "awnix-draw-type",
     "awnix-stage",
@@ -67,18 +75,62 @@ IGNORED_CLASSES = {
 }
 
 
+def _hypr_signature() -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if sig and (RUNTIME_DIR / "hypr" / sig / ".socket.sock").exists():
+        return sig
+    rt = RUNTIME_DIR / "hypr"
+    if rt.is_dir():
+        cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for c in cands:
+            if (c / ".socket.sock").exists():
+                return c.name
+    return sig
+
+
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
-    if "HYPRLAND_INSTANCE_SIGNATURE" not in env:
-        rt = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hypr"
-        if rt.is_dir():
-            cands = sorted(rt.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-            if cands:
-                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    sig = _hypr_signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
     return env
 
 
+def _hypr_socket(payload: str, timeout: float = 0.8) -> Optional[str]:
+    sig = _hypr_signature()
+    if not sig:
+        return None
+    sock_p = RUNTIME_DIR / "hypr" / sig / ".socket.sock"
+    if not sock_p.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_p))
+        s.sendall(payload.encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            chunks.append(d)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def hypr_json(cmd: List[str]) -> Any:
+    raw = _hypr_socket("j/" + " ".join(cmd))
+    if raw is not None:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
     try:
         out = subprocess.check_output(
             ["hyprctl", *cmd, "-j"],
@@ -92,22 +144,43 @@ def hypr_json(cmd: List[str]) -> Any:
 def hypr_batch(cmds: List[str]) -> None:
     if not cmds:
         return
+    if _hypr_socket("[[BATCH]]" + " ; ".join(cmds), timeout=1.2) is not None:
+        return
     subprocess.run(
         ["hyprctl", "--batch", " ; ".join(cmds)],
         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.8,
     )
 
 
+def _stage_ipc(payload: Dict[str, Any], timeout: float = 0.6) -> Optional[Dict[str, Any]]:
+    if not STAGE_SOCK.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(STAGE_SOCK))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        raw = s.recv(8192).decode("utf-8", errors="ignore").strip()
+        return json.loads(raw) if raw else {"ok": True}
+    except Exception:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
 def _osd(title: str, body: str = "") -> None:
     try:
         args = [
-            "notify-send", "-t", "1300", "-a", "AitherLayout",
+            "notify-send", "-t", "1200", "-a", "AitherLayout",
             "-h", "string:x-canonical-private-synchronous:layoutmode",
             title,
         ]
         if body:
             args.append(body)
-        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen(args, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
         pass
 
@@ -116,6 +189,8 @@ def _load_mode() -> str:
     try:
         if STATE_FILE.is_file():
             m = str(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("mode") or "tile")
+            if m == "stage":
+                return "cascade"
             if m in VALID_MODES:
                 return m
     except Exception:
@@ -124,8 +199,12 @@ def _load_mode() -> str:
 
 
 def _save_mode(mode: str) -> None:
+    if mode == "stage":
+        mode = "cascade"
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
 
 
 def _snap_scale(scale: float) -> float:
@@ -174,11 +253,14 @@ def _work_area(zen: Optional[bool] = None) -> Tuple[int, int, int, int]:
     if not mon:
         return (8, 76, 1912, 1056)
     _, mx, my, mw, mh = _monitor_logical_rect(mon)
-    res = mon.get("reserved") or [8, 68, 0, 64]
+    res = mon.get("reserved") or [8, 60, 0, 56]
+    top_res = int(res[1])
+    bot_res = int(res[3])
     rx0 = max(8, int(res[0]))
-    ry0 = max(76, int(res[1]) + 8)
+    # Keep >=76px clearance for 2-bar desktops (reserved[1] >= 56) while fitting cleanly under 32px unified bar (40px)
+    ry0 = max(76, top_res + 16) if top_res >= 56 else max(40, top_res + 8)
     rx1 = max(8, int(res[2]))
-    ry1 = max(68, int(res[3]) + 8)
+    ry1 = max(68, bot_res + 12) if bot_res >= 48 else max(8, bot_res + 8)
     ww = max(1, mw - rx0 - rx1)
     wh = max(1, mh - ry0 - ry1)
     return (mx + rx0, my + ry0, ww, wh)
@@ -200,6 +282,7 @@ def _is_shell_ignored_class(cls: str) -> bool:
     cl = str(cls or "").strip().lower()
     return (
         cls in IGNORED_CLASSES
+        or cl in IGNORED_CLASSES
         or cl.startswith("com.aitherium.awnix.osd")
         or "__embed_taskbar" in cl
         or "__copilot_sidepanel" in cl
@@ -212,10 +295,33 @@ def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
         return False
     if _is_portal_or_modal(c):
         return False
+    if c.get("pinned"):
+        return False
     cls = str(c.get("class") or "")
     if _is_shell_ignored_class(cls):
         return False
     return bool(c.get("mapped", True))
+
+
+def _unfullscreen_cmds(c: Dict[str, Any]) -> List[str]:
+    if int(c.get("fullscreen") or 0) > 0:
+        addr = str(c.get("address") or "")
+        if addr:
+            return [
+                f"dispatch focuswindow address:{addr}",
+                "dispatch fullscreenstate 0 0",
+            ]
+    return []
+
+
+def _parse_stage_ws_id(ws_name: str) -> Optional[int]:
+    if not ws_name.startswith(STAGE_WS_PREFIX):
+        return None
+    try:
+        wid = int(ws_name[len(STAGE_WS_PREFIX):].strip())
+        return wid if wid > 0 else None
+    except ValueError:
+        return None
 
 
 def _touch_self() -> None:
@@ -236,11 +342,25 @@ def apply_tile() -> int:
         for c in clients
     ):
         return 0
+    cmds: List[str] = []
+    # Restore any windows parked in per-workspace special:stage-<ws> back to their home workspace
+    restored_count = 0
+    for c in clients:
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        home_ws = _parse_stage_ws_id(ws_name)
+        if home_ws is not None and c.get("address"):
+            addr = str(c["address"])
+            cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
+            cmds.append(f"dispatch settiled address:{addr}")
+            restored_count += 1
     wins = [c for c in clients if _is_user_win(c, ws_id)]
-    cmds = [f"dispatch settiled address:{c['address']}" for c in wins if c.get("floating")]
+    for c in wins:
+        if c.get("floating"):
+            cmds.append(f"dispatch settiled address:{c['address']}")
     hypr_batch(cmds)
+    _stage_ipc({"cmd": "refresh"}, timeout=0.2)
     _touch_self()
-    return len(wins)
+    return len(wins) + restored_count
 
 
 def apply_stack_others(
@@ -249,14 +369,13 @@ def apply_stack_others(
 ) -> int:
     """
     Preserve the resized/focused window at its EXACT current size & position,
-    while collapsing & cascading all OTHER windows on the workspace neatly around
-    the unobstructed desktop edges so any of them can be clicked to swap right in!
+    while cascading/staging all OTHER windows on the workspace out of the way.
+    Never silently forces layout-mode from tile -> cascade!
     """
     _touch_self()
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
     if any(
         _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
         for c in clients
@@ -277,7 +396,6 @@ def apply_stack_others(
     if not stacked:
         return len(wins)
 
-    _save_mode("cascade")
     wx, wy, ww, wh = work_area if work_area is not None else _work_area()
     a_at = active_win.get("at") or [wx + 120, wy + 40]
     a_sz = active_win.get("size") or [960, 680]
@@ -287,7 +405,6 @@ def apply_stack_others(
     card_w = min(430, max(280, min(ww - 24, int(ww * 0.24))))
     card_h = min(270, max(180, min(wh - 16, int(wh * 0.25))))
 
-    # Pick unobstructed side(s) around the resized window so cards always peek cleanly
     left_gap = max(0, ax - wx)
     right_gap = max(0, (wx + ww) - (ax + aw_px))
     use_both_wings = len(stacked) >= 3 and left_gap >= 90 and right_gap >= 90
@@ -315,13 +432,14 @@ def apply_stack_others(
         tx = max(wx + 8, min(tx, wx + ww - card_w - 8))
         ty = max(wy, min(ty, wy + wh - card_h - 8))
         stacked_targets[addr] = (tx, ty)
+        cmds.extend(_unfullscreen_cmds(c))
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {card_w} {card_h},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
         cmds.append(f"dispatch alterzorder bottom,address:{addr}")
 
-    # Keep active window at its EXACT resized geometry, floating on top
     aaddr = str(active_win["address"])
+    cmds.extend(_unfullscreen_cmds(active_win))
     if not active_win.get("floating"):
         cmds.append(f"dispatch setfloating address:{aaddr}")
         cmds.append(f"dispatch resizewindowpixel exact {aw_px} {ah_px},address:{aaddr}")
@@ -386,17 +504,24 @@ def apply_cascade(
     focus_addr: str = "",
     collapse_active: bool = False,
     work_area: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    use_strip: Optional[bool] = None,
 ) -> int:
     """
-    Focused window -> big, crisp, front-and-center on the right/center.
-    All unfocused windows -> collapsed & stacked diagonally on the left edge, completely
-    out of the way, with peeking clickable titlebars (NEVER clipped off-screen left!).
+    When `awnix-stage` daemon is live (and `work_area` is not explicitly pinned), delegates
+    to the true Dark Glass Stage Manager (`special:stage-<ws>` full-resolution parking +
+    left thumbnail strip). Otherwise runs the bounds-clamped pure-Hyprland cascade fallback
+    (always clearing fullscreen first so maximized apps never stick behind floating ones).
     """
+    if use_strip is not False and work_area is None and not collapse_active:
+        resp = _stage_ipc({"cmd": "promote" if focus_addr else "on", "addr": focus_addr, "announce": False})
+        if resp and resp.get("ok"):
+            return len(resp.get("active") or []) + int(resp.get("staged_count") or 0)
+
     _touch_self()
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
     if any(
         _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
         for c in clients
@@ -413,7 +538,6 @@ def apply_cascade(
         focus_addr = str(wins[0]["address"])
 
     wx, wy, ww, wh = work_area if work_area is not None else _work_area()
-    # Collapsed deck geometry (respects Electron/Chromium min-width while staying compact & tucked left!)
     card_w = min(460, max(280, min(ww - 24, int(ww * 0.27))))
     card_h = min(300, max(180, min(wh - 16, int(wh * 0.28))))
 
@@ -424,26 +548,23 @@ def apply_cascade(
         active_win = next((c for c in wins if str(c["address"]) == focus_addr), wins[0])
         stacked = [c for c in wins if str(c["address"]) != str(active_win["address"])]
 
-    # Sort stacked stably so cards don't jump randomly
     stacked.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 99))
 
     cmds: List[str] = []
     stacked_targets: Dict[str, tuple] = {}
-    # 1. Collapse & diagonally cascade unfocused windows on the top-left (always >= wy, never clipped under Waybar or off bottom!)
     for i, c in enumerate(stacked):
         addr = str(c["address"])
         tx = wx + 14 + min(i, 6) * 24
         ty = wy + min(i, 6) * 34
-        # Keep inside work area bounds (never overlap bottom MMO hotbar or bottom screen edge)
         tx = max(wx + 8, min(tx, wx + ww - card_w - 12))
         ty = max(wy, min(ty, wy + wh - card_h - 4))
         stacked_targets[addr] = (tx, ty)
+        cmds.extend(_unfullscreen_cmds(c))
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {card_w} {card_h},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {tx} {ty},address:{addr}")
         cmds.append(f"dispatch alterzorder bottom,address:{addr}")
 
-    # 2. Place focused window big, crisp, unobstructed front-and-center (within [wx, wy, ww, wh])
     if active_win is not None:
         aaddr = str(active_win["address"])
         peek_left = 155 if stacked else 24
@@ -451,6 +572,7 @@ def apply_cascade(
         act_y = wy
         act_h = max(240, min(wh, (wy + wh) - act_y))
         act_x = wx + peek_left
+        cmds.extend(_unfullscreen_cmds(active_win))
         cmds.append(f"dispatch setfloating address:{aaddr}")
         cmds.append(f"dispatch resizewindowpixel exact {act_w} {act_h},address:{aaddr}")
         cmds.append(f"dispatch movewindowpixel exact {act_x} {act_y},address:{aaddr}")
@@ -463,13 +585,14 @@ def apply_cascade(
 
 
 def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
+    if mode == "stage":
+        mode = "cascade"
     if mode not in VALID_MODES:
         mode = "tile"
     prev = _load_mode()
     _save_mode(mode)
 
     if prev == "activity" and mode != "activity":
-        # Leaving Activity Mode cleanly clears the MMO hotbar context override
         try:
             subprocess.Popen(
                 [str(Path.home() / ".local/bin/awnix-mmo-hotbar"), "activity_exit"],
@@ -479,12 +602,15 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
             pass
 
     if mode == "tile":
-        # If leaving zen, restore shell frame cleanly if it was toggled off
         if prev == "zen":
             subprocess.Popen([str(Path.home() / ".local/bin/awnix-shell-mode"), "on"], env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        n = apply_tile()
+        resp = _stage_ipc({"cmd": "off", "announce": False})
+        if resp and resp.get("ok"):
+            n = int(resp.get("restored") or 0)
+        else:
+            n = apply_tile()
         if announce:
-            _osd("◫ Mode: AUTO-TILE", "Windows stay arranged in automatic tiles")
+            _osd("◫ Auto-Tile", "Windows arranged in automatic tiles")
         return {"mode": mode, "windows": n}
 
     if mode == "cascade":
@@ -496,13 +622,18 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
                 )
             except Exception:
                 pass
-        n = apply_cascade()
+        resp = _stage_ipc({"cmd": "on", "announce": False})
+        if resp and resp.get("ok"):
+            n = len(resp.get("active") or []) + int(resp.get("staged_count") or 0)
+            if announce:
+                _osd("◧ Stage Manager", f"{resp.get('staged_count', 0)} staged on left strip · click to swap, + to pair")
+            return {"mode": mode, "windows": n, "staged": int(resp.get("staged_count") or 0)}
+        n = apply_cascade(use_strip=False)
         if announce:
-            _osd("⧉ Mode: CASCADE STACK", "Unfocused windows collapse & stack out of the way · Click any card to pull forward")
+            _osd("◧ Stage Manager", "Active window framed · click any staged window to swap")
         return {"mode": mode, "windows": n}
 
     if mode == "zen":
-        # Synchronously shut down panels and clear reserved margins BEFORE computing post-zen work area
         try:
             subprocess.run(
                 [str(Path.home() / ".local/bin/awnix-shell-mode"), "off"],
@@ -516,13 +647,13 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
         if mon_name:
             hypr_batch([f"keyword monitor {mon_name},addreserved,0,0,0,0"])
         post_zen_wa = _zen_work_area(mons, top_bar_h=32)
-        n = apply_cascade(collapse_active=True, work_area=post_zen_wa)
+        n = apply_cascade(collapse_active=True, work_area=post_zen_wa, use_strip=False)
+        _stage_ipc({"cmd": "refresh"}, timeout=0.2)
         if announce:
-            _osd("✦ Mode: PURE CANVAS", "Shell hidden & windows collapsed into stack")
+            _osd("✦ Pure Canvas", "Shell hidden · workspace cleared")
         return {"mode": mode, "windows": n, "work_area": list(post_zen_wa)}
 
     if mode == "activity":
-        # 3rd UI Mode: calm single-screen cascade + 11-verb telescoping Activity Radial + Context Deck
         n = apply_cascade()
         try:
             subprocess.Popen(
@@ -532,7 +663,7 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
         except Exception:
             pass
         if announce:
-            _osd("✦ Mode: ACTIVITY", "11-verb telescoping radial · F1–F10 context deck · keyboard + voice")
+            _osd("✦ Activity Mode", "11-verb telescoping radial · F1-F10 context deck")
         return {"mode": mode, "windows": n, "ui_tier": "activity"}
 
     return {"mode": mode}
@@ -547,19 +678,16 @@ def cycle_mode() -> Dict[str, Any]:
 
 
 def apply_click_in_cascade(addr: str) -> None:
-    """
-    On click in cascade mode:
-      - If the clicked window is a COLLAPSED card (w <= 540 and h <= 360), smoothly expand it
-        to full active stage size and cascade the other windows neatly out of the way.
-      - If the clicked window is ALREADY expanded/normal size, ONLY bring it to top
-        (`alterzorder top`) — NEVER fight the user's manual drag or resize!
-    """
+    """Fallback cascade click handler when awnix-stage strip daemon is not active."""
     if not addr:
+        return
+    if STAGE_SOCK.exists():
+        # Stage Strip daemon handles activewindowv2 directly; just ensure top z-order
+        hypr_batch([f"dispatch alterzorder top,address:{addr}"])
         return
     aw = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    # Never steal focus or rearrange windows while a portal / Save / Overwrite modal is open
     if any(
         _is_portal_or_modal(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id and c.get("mapped", True)
         for c in clients
@@ -573,61 +701,73 @@ def apply_click_in_cascade(addr: str) -> None:
     _, _, ww, wh = _work_area()
     is_staged_card = (int(sz[0]) <= max(680, int(ww * 0.45)) and int(sz[1]) <= max(560, int(wh * 0.62)))
     if is_staged_card:
-        apply_cascade(focus_addr=addr, collapse_active=False)
+        apply_cascade(focus_addr=addr, collapse_active=False, use_strip=False)
     else:
         hypr_batch([f"dispatch alterzorder top,address:{addr}"])
 
 
 def watch_loop() -> int:
-    """Listen to Hyprland socket2 activewindowv2 events and swap clicked side cards in cascade mode."""
-    import socket as _sock
-    env = _hypr_env()
-    sig = env.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
-    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    sock_path = Path(rt) / "hypr" / sig / ".socket2.sock"
+    """Singleton socket2 watcher — yields immediately if `awnix-stage daemon` already owns the lock."""
+    WATCH_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(WATCH_LOCK, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # awnix-stage daemon (or another watch instance) already owns socket2
+        return 0
+
     last_addr = ""
     last_swap_ts = 0.0
     last_swapped_from = ""
-    while True:
-        try:
-            s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
-            s.connect(str(sock_path))
-            buf = ""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk.decode("utf-8", errors="ignore")
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if not line.startswith("activewindowv2>>"):
-                        continue
-                    raw = line.split(">>", 1)[1].strip()
-                    if not raw or raw == "0":
-                        continue
-                    addr = raw if raw.startswith("0x") else f"0x{raw}"
-                    if addr == last_addr:
-                        continue
-                    now = time.time()
-                    # Ignore our own layout move burst for 1.2s and refuse ping-pong back to
-                    # the window we just shrunk within 2.0s!
-                    try:
-                        if STAMP_FILE.exists() and (now - float(STAMP_FILE.read_text().strip() or 0)) < 1.2:
+    try:
+        while True:
+            sig = _hypr_signature()
+            if not sig:
+                time.sleep(1.5)
+                continue
+            sock_path = RUNTIME_DIR / "hypr" / sig / ".socket2.sock"
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(str(sock_path))
+                buf = ""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if not line.startswith("activewindowv2>>"):
+                            continue
+                        raw = line.split(">>", 1)[1].strip()
+                        if not raw or raw == "0":
+                            continue
+                        addr = raw if raw.startswith("0x") else f"0x{raw}"
+                        if addr == last_addr:
+                            continue
+                        now = time.time()
+                        try:
+                            if STAMP_FILE.exists() and (now - float(STAMP_FILE.read_text().strip() or 0)) < 0.85:
+                                last_addr = addr
+                                continue
+                        except Exception:
+                            pass
+                        if addr == last_swapped_from and (now - last_swap_ts) < 1.5:
                             last_addr = addr
                             continue
-                    except Exception:
-                        pass
-                    if addr == last_swapped_from and (now - last_swap_ts) < 2.0:
+                        prev_addr = last_addr
                         last_addr = addr
-                        continue
-                    prev_addr = last_addr
-                    last_addr = addr
-                    if _load_mode() == "cascade":
-                        last_swapped_from = prev_addr
-                        last_swap_ts = now
-                        apply_click_in_cascade(addr)
-        except Exception:
-            time.sleep(1.5)
+                        if _load_mode() == "cascade":
+                            last_swapped_from = prev_addr
+                            last_swap_ts = now
+                            apply_click_in_cascade(addr)
+            except Exception:
+                time.sleep(1.5)
+    finally:
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
     return 0
 
 
@@ -713,15 +853,15 @@ def apply_fullscreen_isolate() -> Dict[str, Any]:
         hypr_batch(plan["cmds"])
         _touch_self()
     if plan["action"] == "unfullscreen":
-        _osd("◫ Normal Tile", "Exited fullscreen")
+        _osd("◫ Normal Layout", "Exited fullscreen")
     elif plan["action"] == "fullscreen_isolate":
         if plan["moved"] and plan["target_ws"] is not None:
             _osd(
-                "⬆ Full Screen (Isolated)",
-                f"Moved {len(plan['moved'])} app(s) → Desktop {plan['target_ws']} (swipe right)",
+                "⤢ Full Screen (Isolated)",
+                f"Moved {len(plan['moved'])} app(s) -> Desktop {plan['target_ws']}",
             )
         else:
-            _osd("⬆ Full Screen")
+            _osd("⤢ Full Screen")
     return plan
 
 
@@ -753,14 +893,18 @@ def main() -> int:
         return 0
     if cmd == "collapse-all":
         _save_mode("cascade")
-        n = apply_cascade(collapse_active=True)
-        _osd("⧉ Collapsed & Stacked All Windows", "Click any card to bring it forward")
+        resp = _stage_ipc({"cmd": "park", "addr": ""})
+        if resp and resp.get("ok"):
+            print(json.dumps({"mode": "cascade", "parked": resp.get("parked")}))
+            return 0
+        n = apply_cascade(collapse_active=True, use_strip=False)
+        _osd("◧ Stage Collapsed", "Click any window to bring forward")
         print(json.dumps({"mode": "cascade", "collapsed": n}))
         return 0
     if cmd == "status":
         print(json.dumps({"mode": _load_mode()}))
         return 0
-    print("usage: awnix-layout-mode [cycle|set <tile|cascade|zen>|apply [addr]|collapse-all|status]")
+    print("usage: awnix-layout-mode [cycle|set <tile|cascade|stage|zen|activity>|apply [addr]|collapse-all|fullscreen-isolate|status]")
     return 1
 
 

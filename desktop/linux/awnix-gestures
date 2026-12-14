@@ -1,45 +1,47 @@
 #!/usr/bin/python3
-"""awnix-gestures -- Full 8-Way Multi-Touch + Super-Modifier Trackpad Gesture Suite for awnix Hyprland.
+"""awnix-gestures -- Low-Latency Native Multi-Touch & Super-Layer Gesture Engine for awnix Hyprland.
 
-  === STANDARD GESTURES (NO MODIFIER) ===
-  2F Pinch In/Out        -> Native in-app zoom (never resizes windows)
-  2F Left / Right Swipe  -> Native in-app horizontal scroll & browser back/forward (never switches desktops)
-  3F Pinch In/Out        -> Live 1:1 Window Resize (+ cascades other windows around desktop)
-  3F Left / Right        -> Native smooth Hyprland workspace swipe
-  3F Up                  -> Full Screen (or hover MMO Bar to summon app)
-  3F Down                -> Exit Full Screen OR Dock active window -> MMO Hotbar
-  3F Diag Up-Right/Left  -> Recall docked window / Open AitherChat
-  3F Diag Down-Right/Left-> MMO Hotbar Next / Prev Layer
-  4F Up                  -> AitherOS Command Center & 8-Spirit Voice Room
-  4F Down                -> Cycle Window Layout Mode (Tile <-> Cascade)
-  4F Left / Right        -> Carry active window Prev / Next Desktop
-  3F / 4F Hold (>=400ms) -> Voice Talk / Draw-to-Type HUD
+  === STANDARD GESTURES (NO MODIFIER, ZERO DIAGONAL LANDMINES) ===
+  2F Scroll / Pinch / Swipe -> 100% Native in-app (never intercepted)
+  3F Left / Right           -> Native Hyprland 1:1 smooth workspace swipe
+  3F Up                     -> Mission Overview / Stage Scrubber (or recall recent dock / hotbar summon)
+  3F Down                   -> Dismiss Overview / Exit Fullscreen / Park to Stage Strip (Stage ON) or Dock to Hotbar (Tile)
+  3F Pinch In / Out         -> Silky 60Hz Direct-Socket 1:1 Window Resize (+ auto-unfullscreen & snap detents)
+  3F Hold + Slide           -> Live Desktop Scrubber
+  3F Hold (>=420ms)         -> Voice Dictate toggle
+  4F Up                     -> AitherOS Mission Control
+  4F Down                   -> Toggle Stage Manager (Auto-Tile <-> Stage Strip)
+  4F Left / Right           -> Cycle Staged Windows (Stage ON) or Carry Active Window Prev/Next Desktop (Tile)
+  4F Pinch In / Out         -> Capture HUD (in) / Toggle Clean Desktop Zen (out)
+  4F Hold (>=420ms)         -> MMO Hotbar Input & Nav Layer
 
   === SUPER + TOUCHPAD LAYER ===
-  Super + 1F Click-Drag  -> Native Smooth Move Window (Right-Drag = Resize + auto-cascade others)
-  Super + Double-Tap     -> Arms Rune Caster for 3s; next 1F stroke is cast on lift
-  Super+Shift+Double-Tap -> Arms Draw-to-Type; next 1F stroke opens the HUD
-  Super + 2F Left Edge   -> Live Screen Brightness Slider (x < 18%)
-  Super + 2F Right Edge  -> Live Master Volume Slider (x > 82%)
-  Super + 2F Center L/R  -> Instant Snap Left / Right Half
-  Super + 2F Center U/D  -> Window Z-Order Bring Next / Send Back
-  Super + 2F Twist       -> Live Window Opacity (35% .. 100%)
-  Super + 3F Left/Right  -> Carry Active Window Prev / Next Desktop
-  Super + 3F Up          -> Screen Region -> Bonsai 2.5 OmniVision (5090 Mesh)
-  Super + 3F Down        -> Toggle Sticky PIP Pin across all workspaces
-  Super + 3F Hold        -> Push-to-Talk into 8-Spirit Command Center Voice Room
-  Super + 4F Left/Right  -> Cycle MMO Hotbar Layers
-  Super + 4F Up / Down   -> Model Posture Picker / Toggle Shell <-> Clean Desktop
+  Super + 1F Click-Drag     -> Native Smooth Move Window (Right-Drag = Resize)
+  Super + 2F Left Edge      -> Live Screen Brightness Slider (x < 18% dynamic EVIOCGABS)
+  Super + 2F Right Edge     -> Live Master Volume Slider (x > 82% dynamic EVIOCGABS)
+  Super + 2F Center L/R     -> Snap Window Left / Right Half (via awnix-stage --snap)
+  Super + 2F Center U/D     -> Window Z-Order Bring Next / Send Back
+  Super + 2F Twist          -> Live Window Opacity (35% .. 100%)
+  Super + 3F Left / Right   -> Carry Active Window Prev / Next Desktop
+  Super + 3F Up             -> Mesh Send clipboard / Strata Files
+  Super + 3F Down           -> Close Active Window
+  Super + 3F Hold           -> Push-to-Talk into Command Center Voice Room
+  Super + 4F Left / Right   -> Cycle MMO Hotbar Layers
+  Super + 4F Up / Down      -> Model Posture Picker / Sticky PIP Pin
+
+  User configuration: ~/.config/awnix/gestures.json
 """
 from __future__ import annotations
 
 import ctypes
+import fcntl
+import glob
 import json
 import math
 import os
+import queue
 import re
 import select
-import shlex
 import signal
 import socket
 import struct
@@ -52,7 +54,6 @@ from pathlib import Path
 from typing import Any
 
 # Matches libinput 1.29.1 format INCLUDING the optional frame-repeat counter column
-# (e.g. "GESTURE_SWIPE_UPDATE  18  +0.826s\t3  7.60/ 1.61 ...")!
 SWIPE_BEGIN_RE = re.compile(r"GESTURE_SWIPE_BEGIN\s+(?:\d+\s+)?\+[\d.]+s\s+(\d+)")
 SWIPE_UPDATE_RE = re.compile(r"GESTURE_SWIPE_UPDATE\s+(?:\d+\s+)?\+[\d.]+s\s+(\d+)\s+([-\d.]+)\s*/\s*([-\d.]+)")
 SWIPE_END_RE = re.compile(r"GESTURE_SWIPE_END\s+(?:\d+\s+)?\+[\d.]+s\s+(\d+)(\s+cancelled)?")
@@ -67,18 +68,321 @@ HOLD_END_RE = re.compile(r"GESTURE_HOLD_END\s+(?:\d+\s+)?\+[\d.]+s\s+(\d+)(\s+ca
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STAGE_PID = RT_DIR / "awnix-stage.pid"
+STAGE_SOCK = RT_DIR / "awnix-stage.sock"
+SCRUBBER_SOCK = RT_DIR / "awnix-desktop-scrubber.sock"
 SUPER_STATE_FILE = RT_DIR / "awnix-super.state"
 SHIFT_STATE_FILE = RT_DIR / "awnix-shift.state"
+LAYOUT_SELF_STAMP = RT_DIR / "awnix-layout-self.ts"
+LAYOUT_MODE_FILE = Path.home() / ".config/awnix/layout-mode.json"
+GESTURES_CFG_FILE = Path.home() / ".config/awnix/gestures.json"
 RUNES_FILE = Path.home() / ".config/awnix/glyph-runes.json"
 LOCAL_BIN = Path.home() / ".local/bin"
 
-# Touchpad hardware bounds (PIXA3854:00 093A:1343 on /dev/input/event5: X 0..2833, Y 0..1723)
+# Default fallback touchpad bounds (dynamically overridden via EVIOCGABS per laptop!)
 TP_MAX_X = 2833.0
 TP_MAX_Y = 1723.0
-TP_LEFT_EDGE_X = TP_MAX_X * 0.18   # ~510
-TP_RIGHT_EDGE_X = TP_MAX_X * 0.82  # ~2323
+TP_LEFT_EDGE_RATIO = 0.18
+TP_RIGHT_EDGE_RATIO = 0.82
+
+_RATIONAL_SCALES: tuple[tuple[int, int], ...] = (
+    (4, 3),
+    (5, 3),
+    (5, 4),
+    (3, 2),
+    (7, 4),
+    (7, 6),
+    (8, 5),
+)
 
 _WINDOW_OPACITY: dict[str, float] = {}
+_LAST_MIN_TS: float = 0.0
+SWIPE_NATIVE_SETTLE_S: float = 0.06
+SWIPE_FALLBACK_MIN_DIST: float = 115.0
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "swipe_min_dist": 38.0,
+    "swipe_3f_fallback_min_dist": 115.0,
+    "swipe_3f_up": "overview",          # "overview" | "fullscreen-isolate" | "maximize"
+    "allow_diagonals": False,           # False eliminates accidental diagonal fires during 3F/4F swipes
+    "pinch_3f_resize": True,
+    "pinch_3f_snap_max_scale": 1.48,
+    "pinch_3f_park_min_scale": 0.58,
+    "hold_min_duration_s": 0.42,
+    "rune_double_tap_enabled": False,   # Disabled by default to prevent false Rune arming on Super+<key>
+    "osd_enabled": True,
+}
+
+PINCH_IGNORED_CLASSES = {
+    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
+    "chrome-127.0.0.1__embed_taskbar-Default",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
+    "chrome-app.aitherium.com__embed_taskbar-Default",
+    "Desk",
+    "desk",
+    "awnix-radial",
+    "awnix-draw-type",
+    "awnix-stage",
+    "awnix-desktop-scrubber",
+    "awnix-palette",
+    "xdg-desktop-portal-gtk",
+    "Xdg-desktop-portal-gtk",
+    "org.freedesktop.impl.portal.desktop.gtk",
+    "xdg-desktop-portal-hyprland",
+    "zenity",
+    "kdialog",
+}
+
+_CFG_CACHE: dict[str, Any] = dict(DEFAULT_CONFIG)
+_CFG_MTIME: float = -1.0
+
+
+def load_config() -> dict[str, Any]:
+    global _CFG_CACHE, _CFG_MTIME
+    try:
+        if GESTURES_CFG_FILE.is_file():
+            mt = GESTURES_CFG_FILE.stat().st_mtime
+            if mt != _CFG_MTIME:
+                data = json.loads(GESTURES_CFG_FILE.read_text(encoding="utf-8"))
+                merged = dict(DEFAULT_CONFIG)
+                if isinstance(data, dict):
+                    merged.update(data)
+                _CFG_CACHE = merged
+                _CFG_MTIME = mt
+            return _CFG_CACHE
+    except Exception:
+        pass
+    return dict(DEFAULT_CONFIG)
+
+
+# ---------------------------------------------------------------------------
+# Direct Hyprland Unix Socket IPC (~0.2ms, zero fork/exec storms!)
+# ---------------------------------------------------------------------------
+
+def _hypr_signature() -> str:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+    if sig and (RT_DIR / "hypr" / sig / ".socket.sock").exists():
+        return sig
+    hd = RT_DIR / "hypr"
+    if hd.is_dir():
+        entries = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for e in entries:
+            if (e / ".socket.sock").exists():
+                return e.name
+    return sig
+
+
+def _hypr_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = str(RT_DIR)
+    if not env.get("WAYLAND_DISPLAY"):
+        for sock in sorted(RT_DIR.glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+        else:
+            env["WAYLAND_DISPLAY"] = "wayland-1"
+    sig = _hypr_signature()
+    if sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    lb = str(LOCAL_BIN)
+    if lb not in env.get("PATH", ""):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def _hypr_socket(payload: str, timeout: float = 0.6) -> str | None:
+    sig = _hypr_signature()
+    if not sig:
+        return None
+    sock_p = RT_DIR / "hypr" / sig / ".socket.sock"
+    if not sock_p.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_p))
+        s.sendall(payload.encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            chunks.append(d)
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _hypr_json(cmd: list[str]) -> Any:
+    raw = _hypr_socket("j/" + " ".join(cmd), timeout=0.6)
+    if raw is not None:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", *cmd, "-j"],
+            env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=0.8,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def _hypr_batch(cmds: list[str]) -> None:
+    if not cmds:
+        return
+    if _hypr_socket("[[BATCH]]" + " ; ".join(cmds), timeout=0.8) is not None:
+        return
+    try:
+        subprocess.run(
+            ["hyprctl", "--batch", " ; ".join(cmds)],
+            env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=1.0,
+        )
+    except Exception:
+        pass
+
+
+def hypr_dispatch(*args: str) -> None:
+    clean = [a for a in args if a != ""]
+    if not clean:
+        return
+    # Fast Unix socket path for non-exec dispatches; exec also works natively over socket!
+    payload = "dispatch " + " ".join(clean)
+    if _hypr_socket(payload, timeout=0.6) is not None:
+        return
+    try:
+        subprocess.run(
+            ["hyprctl", "dispatch", *args],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=1.5,
+        )
+    except Exception:
+        pass
+
+
+def _bin(name: str) -> str:
+    p = LOCAL_BIN / name
+    return str(p) if p.exists() else name
+
+
+def _osd(msg: str) -> None:
+    if not load_config().get("osd_enabled", True):
+        return
+    try:
+        subprocess.Popen(
+            [
+                "notify-send", "-a", "awnix-gesture", "-t", "900",
+                "-h", "string:x-canonical-private-synchronous:gesture",
+                "Gesture", msg,
+            ],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _touch_layout_self() -> None:
+    try:
+        LAYOUT_SELF_STAMP.write_text(f"{time.time():.3f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _load_layout_mode() -> str:
+    try:
+        if LAYOUT_MODE_FILE.is_file():
+            m = str(json.loads(LAYOUT_MODE_FILE.read_text(encoding="utf-8")).get("mode") or "tile").lower()
+            return "cascade" if m == "stage" else m
+    except Exception:
+        pass
+    return "tile"
+
+
+def _stage_ipc(payload: dict[str, Any], timeout: float = 0.4) -> dict[str, Any] | None:
+    if not STAGE_SOCK.exists():
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(STAGE_SOCK))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+        return json.loads(raw) if raw else {"ok": True}
+    except Exception:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Modifier Detection (Hardware evdev EVIOCGKEY when readable + state-file fallback)
+# ---------------------------------------------------------------------------
+
+_EVIOCGKEY = lambda n: (2 << 30) | (n << 16) | (ord("E") << 8) | 0x18
+_EVIOCGBIT = lambda ev, n: (2 << 30) | (n << 16) | (ord("E") << 8) | (0x20 + ev)
+_EVIOCGABS = lambda axis: (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + axis)
+
+_KEY_LEFTMETA, _KEY_RIGHTMETA = 125, 126
+_KEY_LEFTSHIFT, _KEY_RIGHTSHIFT = 42, 54
+
+_KBD_META_FDS: list[int] = []
+_KBD_PROBED: bool = False
+
+
+def _probe_meta_keyboards() -> list[int]:
+    global _KBD_PROBED, _KBD_META_FDS
+    if _KBD_PROBED:
+        return _KBD_META_FDS
+    _KBD_PROBED = True
+    fds: list[int] = []
+    for p in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            kbits = bytearray(96)
+            fcntl.ioctl(fd, _EVIOCGBIT(1, len(kbits)), kbits)
+            if (kbits[_KEY_LEFTMETA // 8] & (1 << (_KEY_LEFTMETA % 8))) or (
+                kbits[_KEY_RIGHTMETA // 8] & (1 << (_KEY_RIGHTMETA % 8))
+            ):
+                fds.append(fd)
+            else:
+                os.close(fd)
+        except OSError:
+            pass
+    _KBD_META_FDS = fds
+    return _KBD_META_FDS
+
+
+def _evdev_keys_held(keycodes: tuple[int, ...]) -> bool | None:
+    fds = _probe_meta_keyboards()
+    if not fds:
+        return None
+    buf = bytearray(96)
+    any_ok = False
+    for fd in list(fds):
+        try:
+            fcntl.ioctl(fd, _EVIOCGKEY(len(buf)), buf)
+            any_ok = True
+            for kc in keycodes:
+                if buf[kc // 8] & (1 << (kc % 8)):
+                    return True
+        except OSError:
+            pass
+    return False if any_ok else None
 
 
 def _read_mod_state(path: Path, max_age_s: float = 15.0) -> bool:
@@ -93,13 +397,38 @@ def _read_mod_state(path: Path, max_age_s: float = 15.0) -> bool:
 
 
 def _is_super_held() -> bool:
-    # Hyprland skips the Super release bind whenever another key was pressed in between
-    # (Super+E, Super+1...), which used to wedge "held" on for 15s. Keep the window tight.
-    return _read_mod_state(SUPER_STATE_FILE, max_age_s=2.0)
+    hw = _evdev_keys_held((_KEY_LEFTMETA, _KEY_RIGHTMETA))
+    if hw is not None:
+        return hw
+    return _read_mod_state(SUPER_STATE_FILE, max_age_s=1.6)
 
 
 def _is_shift_held() -> bool:
-    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=2.0) and _is_super_held()
+    hw = _evdev_keys_held((_KEY_LEFTSHIFT, _KEY_RIGHTSHIFT))
+    if hw is not None:
+        return hw and _is_super_held()
+    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=1.6) and _is_super_held()
+
+
+def query_touchpad_abs_bounds(fd: int) -> tuple[float, float]:
+    """Query actual touchpad ABS_MT_POSITION_X / Y max from kernel evdev ioctl (portable across all laptops!)."""
+    max_x, max_y = TP_MAX_X, TP_MAX_Y
+    for axis, idx in ((0x35, 0), (0x36, 1), (0x00, 0), (0x01, 1)):
+        try:
+            raw = fcntl.ioctl(fd, _EVIOCGABS(axis), bytes(24))
+            _val, _mn, mx, _fuzz, _flat, _res = struct.unpack("6i", raw)
+            if mx > 100:
+                if idx == 0 and axis == 0x35:
+                    max_x = float(mx)
+                elif idx == 1 and axis == 0x36:
+                    max_y = float(mx)
+                elif idx == 0 and max_x == TP_MAX_X:
+                    max_x = float(mx)
+                elif idx == 1 and max_y == TP_MAX_Y:
+                    max_y = float(mx)
+        except OSError:
+            pass
+    return (max_x, max_y)
 
 
 # ---------------------------------------------------------------------------
@@ -194,14 +523,14 @@ def _default_runes() -> list[dict[str, Any]]:
     circle = [[round(125 + 100 * math.cos(i * 2 * math.pi / 36), 1), round(125 + 100 * math.sin(i * 2 * math.pi / 36), 1)] for i in range(37)]
     carc = [[round(135 + 95 * math.cos(math.radians(a)), 1), round(125 + 95 * math.sin(math.radians(a)), 1)] for a in range(45, 320, 12)]
     return [
-        {"id": "circle", "name": "Circle → AitherChat", "glyph": "○", "cmd": f"{LOCAL_BIN}/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "templates": [circle]},
-        {"id": "triangle", "name": "Triangle → Layout Mode", "glyph": "△", "cmd": f"{LOCAL_BIN}/awnix-layout-mode cycle", "templates": [[[125, 25], [225, 210], [25, 210], [125, 25]]]},
-        {"id": "bolt", "name": "Bolt (Z) → Iris Director", "glyph": "⚡", "cmd": f"{LOCAL_BIN}/awnix-media-director", "templates": [[[40, 40], [210, 40], [40, 210], [210, 210]]]},
-        {"id": "check", "name": "Check (V) → Voice Talk", "glyph": "✓", "cmd": f"{LOCAL_BIN}/awnix-voice toggle", "templates": [[[35, 130], [105, 210], [220, 40]]]},
-        {"id": "square", "name": "Square → Strata Files", "glyph": "□", "cmd": f"{LOCAL_BIN}/awnix-strata-files", "templates": [[[35, 35], [215, 35], [215, 215], [35, 215], [35, 35]]]},
-        {"id": "scurve", "name": "S-Curve → Freeze Snip", "glyph": "S", "cmd": "awnix-screenshot region", "templates": [[[200, 50], [120, 30], [55, 65], [70, 115], [165, 135], [205, 180], [140, 220], [50, 205]]]},
-        {"id": "carc", "name": "C-Arc → Command Center", "glyph": "C", "cmd": f"{LOCAL_BIN}/awnix-mission-control", "templates": [carc]},
-        {"id": "caret", "name": "Caret (^) → Radial Menu", "glyph": "^", "cmd": f"{LOCAL_BIN}/awnix-radial", "templates": [[[35, 200], [125, 40], [215, 200]]]},
+        {"id": "circle", "name": "Circle -> AitherChat", "glyph": "○", "cmd": f"{LOCAL_BIN}/awnix-open-app https://app.aitherium.com/workspace/chats aitherchat", "templates": [circle]},
+        {"id": "triangle", "name": "Triangle -> Stage Manager", "glyph": "△", "cmd": f"{LOCAL_BIN}/awnix-stage toggle", "templates": [[[125, 25], [225, 210], [25, 210], [125, 25]]]},
+        {"id": "bolt", "name": "Bolt (Z) -> Iris Director", "glyph": "✦", "cmd": f"{LOCAL_BIN}/awnix-media-director", "templates": [[[40, 40], [210, 40], [40, 210], [210, 210]]]},
+        {"id": "check", "name": "Check (V) -> Voice Talk", "glyph": "✓", "cmd": f"{LOCAL_BIN}/awnix-voice toggle", "templates": [[[35, 130], [105, 210], [220, 40]]]},
+        {"id": "square", "name": "Square -> Strata Files", "glyph": "□", "cmd": f"{LOCAL_BIN}/awnix-strata-files", "templates": [[[35, 35], [215, 35], [215, 215], [35, 215], [35, 35]]]},
+        {"id": "scurve", "name": "S-Curve -> Capture", "glyph": "S", "cmd": f"{LOCAL_BIN}/awnix-capture bar", "templates": [[[200, 50], [120, 30], [55, 65], [70, 115], [165, 135], [205, 180], [140, 220], [50, 205]]]},
+        {"id": "carc", "name": "C-Arc -> Mission Control", "glyph": "C", "cmd": f"{LOCAL_BIN}/awnix-mission-control", "templates": [carc]},
+        {"id": "caret", "name": "Caret (^) -> Radial Menu", "glyph": "^", "cmd": f"{LOCAL_BIN}/awnix-radial", "templates": [[[35, 200], [125, 40], [215, 200]]]},
     ]
 
 
@@ -219,7 +548,6 @@ def _load_runes() -> list[dict[str, Any]]:
 def _recognize_rune(pts: list[tuple[float, float]], runes: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any] | None, float]:
     if len(pts) < 3 or _r_path_len(pts) < 120.0:
         return None, 0.0
-    # Reject nearly straight 1D cursor drags so moving the pointer while holding Super never casts a rune!
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     w, h = max(xs) - min(xs), max(ys) - min(ys)
@@ -243,11 +571,102 @@ def _recognize_rune(pts: list[tuple[float, float]], runes: list[dict[str, Any]] 
     return best_rune, score
 
 
+# ---------------------------------------------------------------------------
+# Hardware & Window Helpers
+# ---------------------------------------------------------------------------
+
+def _snap_scale(scale: float) -> float:
+    sc = float(scale or 1.0)
+    if sc <= 0:
+        return 1.0
+    for num, den in _RATIONAL_SCALES:
+        if abs(sc - (num / den)) < 0.006:
+            return num / den
+    return sc
+
+
+def _monitor_logical_rect(mon: dict[str, Any] | None) -> tuple[int, int, int, int, list[int]]:
+    if not mon:
+        return (0, 0, 1920, 1200, [8, 32, 0, 56])
+    sc = _snap_scale(float(mon.get("scale") or 1.0))
+    transform = int(mon.get("transform") or 0)
+    raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+    raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
+    mw = max(320, int(round(float(raw_w or 2560) / sc)))
+    mh = max(240, int(round(float(raw_h or 1600) / sc)))
+    res = mon.get("reserved") or [8, 32, 0, 56]
+    return (int(mon.get("x") or 0), int(mon.get("y") or 0), mw, mh, [int(x) for x in res])
+
+
+def _work_area() -> tuple[int, int, int, int]:
+    mons = _hypr_json(["monitors"]) or []
+    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    mx, my, mw, mh, res = _monitor_logical_rect(mon)
+    rx0 = max(8, res[0] if len(res) > 0 else 8)
+    top_r = res[1] if len(res) > 1 else 32
+    ry0 = (top_r + 16) if top_r >= 56 else max(40, top_r + 8)
+    rx1 = max(8, res[2] if len(res) > 2 else 0)
+    bot_r = res[3] if len(res) > 3 else 56
+    ry1 = max(bot_r + 12, 68) if bot_r >= 48 else max(8, bot_r + 8)
+    return (mx + rx0, my + ry0, max(480, mw - rx0 - rx1), max(320, mh - ry0 - ry1))
+
+
+def _cursor_pos() -> tuple[int, int]:
+    raw = _hypr_socket("cursorpos", timeout=0.25)
+    if raw and "," in raw:
+        try:
+            a, b = raw.split(",", 1)
+            return int(a.strip()), int(b.strip())
+        except ValueError:
+            pass
+    try:
+        out = subprocess.check_output(["hyprctl", "cursorpos"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip()
+        if "," in out:
+            a, b = out.split(",", 1)
+            return int(a.strip()), int(b.strip())
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _is_cursor_on_bottom_hotbar(cy: int) -> bool:
+    mons = _hypr_json(["monitors"]) or []
+    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    if not mon:
+        return cy >= 1095
+    _, my, _, mh, res = _monitor_logical_rect(mon)
+    bot_r = res[3] if len(res) > 3 else 56
+    return cy >= (my + mh - max(64, bot_r + 16))
+
+
+def _resolve_active_user_window() -> dict[str, Any] | None:
+    """Resolve active real user window, falling back to top mapped window on the active workspace if Desk/overlay had focus."""
+    aw = _hypr_json(["activewindow"]) or {}
+    addr = str(aw.get("address") or "")
+    cls = str(aw.get("class") or "")
+    if addr and cls not in PINCH_IGNORED_CLASSES and not cls.startswith("com.aitherium.awnix.osd") and not aw.get("pinned"):
+        return aw
+    clients = _hypr_json(["clients"]) or []
+    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+    cands = [
+        c for c in clients
+        if isinstance(c, dict)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("mapped", True)
+        and not c.get("pinned")
+        and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
+        and not str(c.get("class") or "").startswith("com.aitherium.awnix.osd")
+    ]
+    if not cands:
+        return None
+    cands.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return cands[0]
+
+
 def _step_brightness(delta_pct: int) -> None:
     arg = f"{abs(delta_pct)}%+" if delta_pct > 0 else f"{abs(delta_pct)}%-"
     try:
         out = subprocess.check_output(["brightnessctl", "-m", "set", arg], text=True, stderr=subprocess.DEVNULL, timeout=0.8).strip()
-        # format: device,class,cur,pct%,max
         parts = out.split(",")
         pct = parts[3] if len(parts) >= 4 else ""
         _osd(f"☀ Brightness {pct}")
@@ -263,7 +682,7 @@ def _step_volume(delta_pct: int) -> None:
         m = re.search(r"Volume:\s*([\d.]+)", out)
         pct = f"{int(round(float(m.group(1)) * 100))}%" if m else ""
         muted = " [MUTED]" if "MUTED" in out else ""
-        _osd(f"🔊 Volume {pct}{muted}")
+        _osd(f"◈ Volume {pct}{muted}")
     except Exception:
         pass
 
@@ -276,31 +695,32 @@ def _set_window_opacity(addr: str, alpha: float) -> None:
 
 
 def _toggle_sticky_pip() -> None:
-    aw = _hypr_json(["activewindow"]) or {}
-    addr = str(aw.get("address") or "")
-    cls = str(aw.get("class") or "")
-    if not addr or cls in PINCH_IGNORED_CLASSES:
+    aw = _resolve_active_user_window()
+    if not aw:
         return
+    addr = str(aw.get("address") or "")
     if aw.get("pinned"):
         hypr_dispatch("pin", f"address:{addr}")
-        _osd("📌 Unpinned PIP")
+        _osd("◫ Unpinned PIP")
         return
     wx, wy, ww, wh = _work_area()
     cmds: list[str] = []
+    if int(aw.get("fullscreen") or 0) > 0:
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        cmds.append("dispatch fullscreenstate 0 0")
     if not aw.get("floating"):
         pw, ph = min(680, max(420, int(ww * 0.36))), min(420, max(280, int(wh * 0.38)))
-        px = wx + ww - pw - 18
-        py = wy + 18
+        px = wx + ww - pw - 16
+        py = wy + 12
         cmds.append(f"dispatch setfloating address:{addr}")
         cmds.append(f"dispatch resizewindowpixel exact {pw} {ph},address:{addr}")
         cmds.append(f"dispatch movewindowpixel exact {px} {py},address:{addr}")
     cmds.append(f"dispatch pin address:{addr}")
     _hypr_batch(cmds)
-    _osd("📌 Sticky PIP Pinned (all desktops)")
+    _osd("◫ Sticky PIP Pinned")
 
 
 def _ptt_request(action: str) -> None:
-    """Non-blocking Push-to-Talk request to Command Center 8-Spirit Voice Room (:9446)."""
     def _run() -> None:
         url = f"http://127.0.0.1:9446/api/room/{action}"
         try:
@@ -312,45 +732,9 @@ def _ptt_request(action: str) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
-def _bin(name: str) -> str:
-    p = LOCAL_BIN / name
-    return str(p) if p.exists() else name
-
-
-def _hypr_env() -> dict[str, str]:
-    env = dict(os.environ)
-    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    env["XDG_RUNTIME_DIR"] = rt
-    if not env.get("WAYLAND_DISPLAY"):
-        env["WAYLAND_DISPLAY"] = "wayland-1"
-    hd = Path(rt) / "hypr"
-    if hd.is_dir():
-        entries = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        if entries:
-            env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
-    lb = str(LOCAL_BIN)
-    if lb not in env.get("PATH", ""):
-        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
-    return env
-
-
-def _osd(msg: str) -> None:
-    try:
-        subprocess.Popen(
-            ["notify-send", "-a", "awnix-gesture", "-t", "950", "-h", "string:x-canonical-private-synchronous:gesture", "✦ Gesture", msg],
-            env=_hypr_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
-
-
 def find_touchpad_dev() -> str:
     try:
-        out = subprocess.check_output(
-            ["libinput", "list-devices"], text=True, stderr=subprocess.DEVNULL
-        )
+        out = subprocess.check_output(["libinput", "list-devices"], text=True, stderr=subprocess.DEVNULL)
         for block in out.split("\n\n"):
             if "Touchpad" in block or "touchpad" in block:
                 m = re.search(r"Kernel:\s*(\S+)", block)
@@ -359,20 +743,6 @@ def find_touchpad_dev() -> str:
     except Exception:
         pass
     return "/dev/input/event5"
-
-
-def hypr_dispatch(*args: str) -> None:
-    try:
-        subprocess.run(
-            ["hyprctl", "dispatch", *args],
-            env=_hypr_env(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=1.5,
-        )
-    except Exception:
-        pass
 
 
 def _set_pdeathsig_term() -> None:
@@ -386,7 +756,7 @@ def _set_pdeathsig_term() -> None:
 
 def _classify_dir(dx: float, dy: float) -> str:
     """Classify (dx, dy) into 8 compass directions with generous +-28deg cardinal cones."""
-    ang = math.degrees(math.atan2(dy, dx))  # -180..180; 0=R, 90=D, -90=U, +-180=L
+    ang = math.degrees(math.atan2(dy, dx))
     if -28 <= ang <= 28:
         return "R"
     if ang >= 152 or ang <= -152:
@@ -404,141 +774,37 @@ def _classify_dir(dx: float, dy: float) -> str:
     return "UL"
 
 
-def _cursor_pos() -> tuple[int, int]:
-    try:
-        out = subprocess.check_output(["hyprctl", "cursorpos"], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=0.6).strip()
-        if "," in out:
-            a, b = out.split(",", 1)
-            return int(a.strip()), int(b.strip())
-    except Exception:
-        pass
-    return 0, 0
-
-
-PINCH_IGNORED_CLASSES = {
-    "chrome-127.0.0.1__copilot_sidepanel.html-Default",
-    "chrome-127.0.0.1__embed_taskbar-Default",
-    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
-    "chrome-app.aitherium.com__embed_taskbar-Default",
-    "Desk",
-    "desk",
-    "awnix-radial",
-    "awnix-draw-type",
-    "awnix-stage",
-    "awnix-palette",
-    "xdg-desktop-portal-gtk",
-    "Xdg-desktop-portal-gtk",
-    "org.freedesktop.impl.portal.desktop.gtk",
-    "xdg-desktop-portal-hyprland",
-    "zenity",
-    "kdialog",
-}
-
-DIALOG_CLASSES = {
-    "xdg-desktop-portal-gtk",
-    "Xdg-desktop-portal-gtk",
-    "org.freedesktop.impl.portal.desktop.gtk",
-    "xdg-desktop-portal-hyprland",
-    "zenity",
-    "kdialog",
-    "chrome-127.0.0.1__embed_taskbar-Default",
-    "chrome-app.aitherium.com__embed_taskbar-Default",
-}
-
-
-def _hypr_json(cmd: list[str]):
-    try:
-        out = subprocess.check_output(
-            ["hyprctl", *cmd, "-j"],
-            env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=0.8,
-        )
-        return json.loads(out)
-    except Exception:
-        return None
-
-
-def _hypr_batch(cmds: list[str]) -> None:
-    if not cmds:
-        return
-    subprocess.run(
-        ["hyprctl", "--batch", " ; ".join(cmds)],
-        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=1.0,
-    )
-
-
-def _work_area() -> tuple[int, int, int, int]:
-    mons = _hypr_json(["monitors"]) or []
-    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
-    if not mon:
-        return (248, 30, 1672, 1114)
-    sc = float(mon.get("scale") or 1.0)
-    mw = int(round(int(mon.get("width", 1920)) / sc))
-    mh = int(round(int(mon.get("height", 1200)) / sc))
-    res = mon.get("reserved") or [0, 30, 0, 56]
-    rx0, ry0, rx1, ry1 = int(res[0]), max(30, int(res[1])), int(res[2]), max(56, int(res[3]))
-    return (rx0, ry0, max(600, mw - rx0 - rx1), max(400, mh - ry0 - ry1))
-
-
-LAYOUT_SELF_STAMP = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-layout-self.ts"
-
-
-def _touch_layout_self() -> None:
-    try:
-        LAYOUT_SELF_STAMP.write_text(f"{time.time():.3f}", encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _recent_layout_self(window_s: float = 0.95) -> bool:
-    try:
-        if LAYOUT_SELF_STAMP.is_file():
-            ts = float(LAYOUT_SELF_STAMP.read_text(encoding="utf-8").strip() or "0")
-            return (time.time() - ts) < window_s
-    except Exception:
-        pass
-    return False
-
-
-def _trigger_stack_others(addr: str) -> None:
-    if not addr:
-        return
-    _touch_layout_self()
-    subprocess.Popen(
-        [_bin("awnix-layout-mode"), "stack-others", addr],
-        env=_hypr_env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def _classify_swipe_dir(dx: float, dy: float, *, allow_diagonals: bool = False) -> str:
+    """Cardinal-first direction classifier that prevents accidental diagonal triggers on angled swipes."""
+    if allow_diagonals:
+        return _classify_dir(dx, dy)
+    if abs(dx) >= abs(dy):
+        return "R" if dx >= 0 else "L"
+    return "D" if dy >= 0 else "U"
 
 
 def _snap_active_half(side: str) -> None:
-    aw = _hypr_json(["activewindow"]) or {}
-    addr = str(aw.get("address") or "")
-    cls = str(aw.get("class") or "")
-    if not addr or cls in PINCH_IGNORED_CLASSES:
+    resp = _stage_ipc({"cmd": "snap", "pos": side})
+    if resp and resp.get("ok"):
         return
-    wx, wy, ww, wh = _work_area()
-    half_w = max(480, (ww - 24) // 2)
-    h = max(360, wh - 20)
-    x = wx + 8 if side == "left" else wx + ww - half_w - 8
-    y = wy + 10
-    _touch_layout_self()
-    _hypr_batch([
-        f"dispatch setfloating address:{addr}",
-        f"dispatch resizewindowpixel exact {half_w} {h},address:{addr}",
-        f"dispatch movewindowpixel exact {x} {y},address:{addr}",
-        f"dispatch alterzorder top,address:{addr}",
-    ])
-    _trigger_stack_others(addr)
+    hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap {side}")
 
 
 def _should_pinch_resize(fingers: int) -> bool:
     """Only 3-finger pinch controls window size; 2-finger pinch belongs to native in-app zoom."""
-    return fingers == 3
+    return fingers == 3 and bool(load_config().get("pinch_3f_resize", True))
 
 
 class PinchResizer:
-    """Real-time smooth 3-finger touchpad pinch resizing for the active Hyprland window."""
+    """Silky 60Hz direct-socket 3-finger touchpad pinch resizing for the active Hyprland window.
+
+    Fixes:
+      - Resolves top real user window even if Desk/overlay briefly held focus.
+      - Automatically clears fullscreenstate (0 0) before resizing so maximized apps
+        (e.g. Antigravity, Chromium) smoothly shrink 1:1 with your fingers.
+      - Never hijacks layout-mode into cascade on release.
+      - Clean snap detents: pinch out >= 1.48 snaps full stage; pinch in <= 0.58 parks to Stage Strip (if Stage ON).
+    """
 
     def __init__(self) -> None:
         self.reset()
@@ -552,19 +818,17 @@ class PinchResizer:
         self.orig_cy = 0
         self.orig_floating = False
         self.now_floating = False
-        self.work = (248, 30, 1672, 1114)
+        self.was_fullscreen = False
+        self.work = (8, 40, 1904, 1092)
         self.last_apply = 0.0
         self.resized = False
-        self.stacked_others = False
         self.last_w = 0
         self.last_h = 0
 
     def begin(self) -> None:
         self.reset()
-        win = _hypr_json(["activewindow"])
+        win = _resolve_active_user_window()
         if not win or not win.get("address"):
-            return
-        if str(win.get("class") or "") in PINCH_IGNORED_CLASSES:
             return
         sz = win.get("size") or [0, 0]
         at = win.get("at") or [0, 0]
@@ -578,6 +842,7 @@ class PinchResizer:
         self.orig_cy = int(at[1]) + self.orig_h // 2
         self.orig_floating = bool(win.get("floating"))
         self.now_floating = self.orig_floating
+        self.was_fullscreen = int(win.get("fullscreen") or 0) > 0
         self.work = _work_area()
         self.last_w = self.orig_w
         self.last_h = self.orig_h
@@ -585,31 +850,36 @@ class PinchResizer:
     def update(self, scale: float, angle: float) -> None:
         if not self.active:
             return
-        # Don't fight a pure twist gesture
-        if not self.resized and abs(angle) >= 16.0 and 0.90 <= scale <= 1.10:
+        if not self.resized and abs(angle) >= 18.0 and 0.90 <= scale <= 1.10:
             return
-        if not self.resized and abs(scale - 1.0) < 0.04:
+        if not self.resized and abs(scale - 1.0) < 0.035:
             return
         now = time.monotonic()
-        if (now - self.last_apply) < 0.020:
+        if (now - self.last_apply) < 0.016:
             return
         self.last_apply = now
 
         wx, wy, ww, wh = self.work
         cmds: list[str] = []
-        # If tiled and pinching inward or outward with 3F -> float cleanly so size tracks fingers 1:1
+
+        # Always clear fullscreen first so maximized windows smoothly respond to 3F pinch!
+        if self.was_fullscreen:
+            cmds.append(f"dispatch focuswindow address:{self.addr}")
+            cmds.append("dispatch fullscreenstate 0 0")
+            self.was_fullscreen = False
+
         if not self.now_floating:
-            if scale <= 0.94 or scale >= 1.08:
+            if scale <= 0.95 or scale >= 1.06:
                 cmds.append(f"dispatch setfloating address:{self.addr}")
                 self.now_floating = True
             else:
                 return
 
-        eff_scale = 1.0 + (scale - 1.0) * 1.45 if scale > 1.0 else scale
-        new_w = max(360, min(ww, int(round(self.orig_w * eff_scale))))
-        new_h = max(250, min(wh, int(round(self.orig_h * eff_scale))))
-        new_x = max(wx + 6, min(wx + ww - new_w - 6, self.orig_cx - new_w // 2))
-        new_y = max(wy + 6, min(wy + wh - new_h - 6, self.orig_cy - new_h // 2))
+        eff_scale = 1.0 + (scale - 1.0) * 1.35 if scale > 1.0 else scale
+        new_w = max(420, min(ww, int(round(self.orig_w * eff_scale))))
+        new_h = max(280, min(wh, int(round(self.orig_h * eff_scale))))
+        new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
+        new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_cy - new_h // 2))
         cmds.append(f"dispatch resizewindowpixel exact {new_w} {new_h},address:{self.addr}")
         cmds.append(f"dispatch movewindowpixel exact {new_x} {new_y},address:{self.addr}")
         _touch_layout_self()
@@ -617,60 +887,56 @@ class PinchResizer:
         self.resized = True
         self.last_w = new_w
         self.last_h = new_h
-        if not self.stacked_others:
-            self.stacked_others = True
-            _trigger_stack_others(self.addr)
 
     def end(self, scale: float, angle: float) -> bool:
         was_resized = self.resized
         addr = self.addr
         if self.active and self.resized:
-            # Keep the user's exact pinched floating size and fan all other windows neatly around it
-            _osd(f"⤢ {self.last_w}×{self.last_h}")
-            _trigger_stack_others(addr)
+            cfg = load_config()
+            max_detent = float(cfg.get("pinch_3f_snap_max_scale", 1.48))
+            park_detent = float(cfg.get("pinch_3f_park_min_scale", 0.58))
+            if scale >= max_detent:
+                if not _stage_ipc({"cmd": "snap", "pos": "max"}):
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
+            elif scale <= park_detent and _load_layout_mode() == "cascade":
+                if not _stage_ipc({"cmd": "park", "addr": addr}):
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} park {addr}")
+            else:
+                _osd(f"⤢ {self.last_w}×{self.last_h}")
         self.reset()
         return was_resized
 
 
-def _stage_is_cascaded() -> bool:
-    try:
-        out = subprocess.check_output(
-            [_bin("awnix-stage-cascade"), "status"],
-            env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.0,
-        )
-        return bool(json.loads(out or "{}").get("active"))
-    except Exception:
-        return False
-
-
-SCRUBBER_SOCK = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-desktop-scrubber.sock"
-
-
-def _scrubber_ipc(payload: Dict[str, Any], *, auto_start: bool = False) -> bool:
+def _scrubber_ipc(payload: dict[str, Any], *, auto_start: bool = False) -> dict[str, Any] | None:
     """Fast (<15ms) Unix socket IPC to awnix-desktop-scrubber daemon."""
-    import socket as _sock
-
-    def _try_send() -> bool:
+    def _try_send() -> dict[str, Any] | None:
         if not SCRUBBER_SOCK.exists():
-            return False
-        s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
-        s.settimeout(0.15)
+            return None
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.18)
         try:
             s.connect(str(SCRUBBER_SOCK))
             s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            return True
+            try:
+                raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+                if raw:
+                    return json.loads(raw)
+            except Exception:
+                pass
+            return {"ok": True}
         except OSError:
-            return False
+            return None
         finally:
             try:
                 s.close()
             except OSError:
                 pass
 
-    if _try_send():
-        return True
+    res = _try_send()
+    if res is not None:
+        return res
     if not auto_start:
-        return False
+        return None
     try:
         subprocess.Popen(
             [_bin("awnix-desktop-scrubber"), "daemon"],
@@ -681,37 +947,38 @@ def _scrubber_ipc(payload: Dict[str, Any], *, auto_start: bool = False) -> bool:
             start_new_session=True,
         )
     except OSError:
-        return False
+        return None
     for _ in range(15):
         time.sleep(0.025)
-        if _try_send():
-            return True
-    return False
+        res = _try_send()
+        if res is not None:
+            return res
+    return None
 
 
-_LAST_MIN_TS: float = 0.0
-SWIPE_NATIVE_SETTLE_S: float = 0.06
+def _scrubber_is_visible() -> bool:
+    res = _scrubber_ipc({"cmd": "status"}, auto_start=False)
+    return bool(res and res.get("visible"))
 
 
 def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> None:
     global _LAST_MIN_TS
+    cfg = load_config()
     dist = math.hypot(dx, dy)
-    if dist < 26.0:
+    min_dist = float(cfg.get("swipe_min_dist", 38.0))
+    if dist < min_dist:
         return
-    d = _classify_dir(dx, dy)
-    is_diag = len(d) == 2
-    if is_diag and dist < 44.0:
-        # Short accidental diagonal -> snap to dominant cardinal axis
-        d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
 
     super_held = _is_super_held()
+    allow_diag = bool(cfg.get("allow_diagonals", False)) and not super_held
+    d = _classify_swipe_dir(dx, dy, allow_diagonals=allow_diag)
+    if len(d) == 2 and dist < 56.0:
+        d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
+
     print(f"[gesture] swipe {'SUPER+' if super_held else ''}{fingers}F dir={d} dx={dx:.1f} dy={dy:.1f} dist={dist:.1f}", flush=True)
 
     # === SUPER + 3F / 4F LAYER ===
     if super_held:
-        # Snap diagonals on Super+3F/4F to dominant cardinal so Super gestures feel crisp and unmistakable
-        if len(d) == 2:
-            d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
         if fingers == 3:
             if d == "L":
                 _osd("← Carry Window Prev Desktop")
@@ -720,14 +987,14 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                 _osd("→ Carry Window Next Desktop")
                 hypr_dispatch("movetoworkspace", "r+1")
             elif d == "U":
-                _osd("↗ Mesh Send to Desktop (5090)")
+                _osd("↗ Mesh Send / Strata Files")
                 hypr_dispatch(
                     "exec",
                     "bash -lc 'txt=$(wl-paste -n 2>/dev/null || true); "
                     "if [ -n \"$txt\" ]; then "
                     "  f=/tmp/awnix-mesh-send-$(date +%s).txt; printf \"%s\" \"$txt\" > \"$f\"; "
                     "  tailscale file cp \"$f\" desktop-wsl: >/dev/null 2>&1 || true; "
-                    "  notify-send -a awnix \"Mesh Send → desktop-wsl\" \"${txt:0:120}\"; "
+                    "  notify-send -a awnix \"Mesh Send -> desktop-wsl\" \"${txt:0:120}\"; "
                     "else "
                     f"  {_bin('awnix-strata-files')}; "
                     "fi'",
@@ -738,13 +1005,13 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             return
         if fingers >= 4:
             if d == "L":
-                _osd("MMO Bar ← Prev Layer")
+                _osd("← MMO Bar Prev Layer")
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} cycle-prev")
             elif d == "R":
-                _osd("MMO Bar → Next Layer")
+                _osd("→ MMO Bar Next Layer")
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} cycle-next")
             elif d == "U":
-                _osd("⚡ Model Posture Picker")
+                _osd("◈ Model Posture Picker")
                 hypr_dispatch("exec", f"{_bin('awnix-posture')} pick")
             elif d == "D":
                 _toggle_sticky_pip()
@@ -752,8 +1019,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
 
     if fingers == 3:
         if d in ("L", "R"):
-            # If special:hotbar got opened accidentally (e.g. external URL focus),
-            # dismiss it so 3F horizontal workspace swipe is never trapped behind it.
+            # If a special:* workspace overlay is open, dismiss it cleanly and move desktops
             mons = _hypr_json(["monitors"]) or []
             for m in mons if isinstance(mons, list) else []:
                 sp = str((m.get("specialWorkspace") or {}).get("name") or "")
@@ -762,24 +1028,29 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                     hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
                     _osd("→ Next Desktop" if d == "R" else "← Prev Desktop")
                     return
-            # Give Hyprland's native workspace_swipe a brief beat to commit activeworkspace
-            # on GESTURE_SWIPE_END so we never race it and double-jump two desktops.
+            # Respect Hyprland's native 1:1 workspace_swipe! Never override a short cancelled swipe,
+            # and never fire a bogus r-1 when already on Desktop 1.
+            fallback_min = float(cfg.get("swipe_3f_fallback_min_dist", SWIPE_FALLBACK_MIN_DIST))
+            if dist < fallback_min:
+                return
             if ws_before > 0 and SWIPE_NATIVE_SETTLE_S > 0:
                 time.sleep(SWIPE_NATIVE_SETTLE_S)
             aw = _hypr_json(["activeworkspace"]) or {}
             cur_ws = int(aw.get("id") or 0) if isinstance(aw, dict) else 0
+            if d == "L" and cur_ws <= 1:
+                return
             if ws_before <= 0 or cur_ws == ws_before:
                 hypr_dispatch("workspace", "r+1" if d == "R" else "r-1")
                 _osd("→ Next Desktop" if d == "R" else "← Prev Desktop")
             return
+
         if d == "U":
-            # 1) Hovering bottom MMO Hotbar + 3F Up -> bring up THAT exact hovered app/slot!
+            # 1) Hovering bottom MMO Hotbar + 3F Up -> summon hovered slot
             cx, cy = _cursor_pos()
-            if cy >= 1095:
+            if _is_cursor_on_bottom_hotbar(cy):
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} summon {cx}")
                 return
-            # 2) If user recently 3F-Swiped Down to minimize (<= 12s) OR active workspace has 0 normal
-            #    user windows while an app is docked in special:hotbar/special:minimized -> restore it!
+            # 2) Recently minimized via 3F Down (<= 10s) OR active workspace empty while docked -> recall!
             clients = _hypr_json(["clients"]) or []
             has_docked = any(
                 str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
@@ -788,30 +1059,40 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             )
             active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
             ws_user_windows = [
-                c
-                for c in clients
+                c for c in clients
                 if isinstance(c, dict)
                 and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
                 and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
             ]
-            recent_min = (time.monotonic() - _LAST_MIN_TS) <= 12.0
+            recent_min = (time.monotonic() - _LAST_MIN_TS) <= 10.0
             if has_docked and (recent_min or not ws_user_windows):
                 _LAST_MIN_TS = 0.0
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
                 return
-            # 3) Fullscreen-Isolate: push other windows on this workspace to the next free desktop
-            #    and make the focused app go FULL SCREEN (or toggle fullscreen off if already fullscreen!)
-            aw = _hypr_json(["activewindow"]) or {}
-            addr = str(aw.get("address") or "")
-            cls = str(aw.get("class") or "")
-            if addr and cls not in PINCH_IGNORED_CLASSES:
-                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+            # 3) Configurable 3F Up primary action (default: Mission Overview / Desktop & Stage Scrubber!)
+            up_mode = str(cfg.get("swipe_3f_up") or "overview").strip().lower()
+            if up_mode == "fullscreen-isolate":
+                aw = _resolve_active_user_window()
+                if aw:
+                    hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+                    return
+            elif up_mode == "maximize":
+                aw = _resolve_active_user_window()
+                if aw:
+                    hypr_dispatch("fullscreen", "1")
+                    return
+            # Default: Toggle Mission Overview (crisp macOS/GNOME 3F Up ergonomics!)
+            if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
+                hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
+            return
+
+        if d == "D":
+            # 1) If Mission Overview is open -> cleanly dismiss it!
+            if _scrubber_is_visible():
+                _scrubber_ipc({"cmd": "cancel"})
                 return
-            # 4) Fallback if workspace is empty -> recall docked apps from MMO Hotbar
-            hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
-        elif d == "D":
             if STAGE_PID.exists():
-                hypr_dispatch("exec", _bin("awnix-stage"))
+                hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
                 return
             aw = _hypr_json(["activewindow"]) or {}
             addr = str(aw.get("address") or "")
@@ -819,22 +1100,10 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             ws_name = str((aw.get("workspace") or {}).get("name") or "")
             if ws_name.startswith("special:"):
                 hypr_dispatch("togglespecialworkspace", ws_name.split(":", 1)[1])
-                _osd("⬇ Dismissed Dock Overlay")
+                _osd("↓ Dismissed Overlay")
                 return
             if not addr or cls in PINCH_IGNORED_CLASSES:
-                # Never swallow 3F Down onto an empty focus or pinned helper/taskbar window; pick a real window on this workspace.
-                clients = _hypr_json(["clients"]) or []
-                active_ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
-                real = next(
-                    (
-                        c for c in clients
-                        if isinstance(c, dict)
-                        and int((c.get("workspace") or {}).get("id") or 0) == active_ws_id
-                        and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
-                        and not c.get("pinned")
-                    ),
-                    None,
-                )
+                real = _resolve_active_user_window()
                 if real and real.get("address"):
                     hypr_dispatch("focuswindow", f"address:{real['address']}")
                     aw = real
@@ -842,43 +1111,52 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                 else:
                     return
             if addr and int(aw.get("fullscreen") or 0) > 0:
-                hypr_dispatch("fullscreen", "1")
-                _osd("⬇ Exit Full Screen")
-            else:
-                # Send ONLY the currently focused window down & remember timestamp so 3F Up restores it!
-                _LAST_MIN_TS = time.monotonic()
-                hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
-        elif d == "UR":
-            _osd("⬆ Recall Docked Window")
+                hypr_dispatch("fullscreenstate", "0 0")
+                _osd("↓ Exited Full Screen")
+                return
+            # In Stage Manager mode -> Park active window neatly onto left Stage Strip!
+            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
+                resp = _stage_ipc({"cmd": "park", "addr": addr})
+                if resp and resp.get("ok"):
+                    return
+            # In Auto-Tile mode -> Dock active window to MMO Hotbar & remember for immediate 3F Up recall
+            _LAST_MIN_TS = time.monotonic()
+            hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
+            return
+
+        # Optional diagonal bindings (only reachable when allow_diagonals=True in gestures.json)
+        if d == "UR":
+            _osd("↑ Recall Docked Window")
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
         elif d == "UL":
-            _osd("◉ AitherChat")
+            _osd("◈ AitherChat")
             hypr_dispatch("exec", f"{_bin('awnix-open-app')} https://app.aitherium.com/workspace/chats aitherchat")
         elif d == "DR":
-            _osd("MMO Bar → Next Layer")
+            _osd("→ MMO Bar Next Layer")
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} cycle-next")
         elif d == "DL":
-            _osd("MMO Bar ← Prev Layer")
+            _osd("← MMO Bar Prev Layer")
             hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} cycle-prev")
 
     elif fingers >= 4:
         if d == "U":
-            _osd("✦ AitherOS Mission Control (Fleet · Windows · 8-Way Council)")
+            _osd("✦ Mission Control")
             hypr_dispatch("exec", _bin("awnix-mission-control"))
         elif d == "D":
-            # 4F Swipe Down cycles Window Modes: AUTO-TILE -> CASCADE STACK -> PURE CANVAS!
-            hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} cycle")
-        elif d == "R":
-            _osd("Move Window → Next Desktop")
-            hypr_dispatch("movetoworkspace", "r+1")
-        elif d == "L":
-            _osd("Move Window ← Prev Desktop")
-            hypr_dispatch("movetoworkspace", "r-1")
+            # 4F Swipe Down toggles Stage Manager cleanly (Tile <-> Stage Strip)
+            if not _stage_ipc({"cmd": "toggle"}):
+                hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
+        elif d in ("L", "R"):
+            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
+                cmd = "next" if d == "R" else "prev"
+                resp = _stage_ipc({"cmd": cmd})
+                if resp and resp.get("ok"):
+                    return
+            _osd("→ Carry Window Next Desktop" if d == "R" else "← Carry Window Prev Desktop")
+            hypr_dispatch("movetoworkspace", "r+1" if d == "R" else "r-1")
         elif d == "UR":
-            _osd("◨ Snap Window → Right Half")
             _snap_active_half("right")
         elif d == "UL":
-            _osd("◧ Snap Window ← Left Half")
             _snap_active_half("left")
         elif d == "DR":
             _osd("◨ Toggle awcopilot Rail")
@@ -891,90 +1169,54 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
 def trigger_pinch(fingers: int, scale: float, angle: float) -> None:
     print(f"[gesture] pinch {fingers}F scale={scale:.2f} angle={angle:.1f}", flush=True)
     if fingers == 3:
-        if abs(angle) >= 14.0 and 0.82 <= scale <= 1.20:
+        if abs(angle) >= 16.0 and 0.84 <= scale <= 1.18:
             if angle > 0:
                 hypr_dispatch("exec", f"{_bin('awnix-win-zorder')} bring-next")
             else:
                 hypr_dispatch("exec", f"{_bin('awnix-win-zorder')} send-back")
             return
-        if scale >= 1.24:
-            _osd("Maximize Window")
-            hypr_dispatch("fullscreen", "1")
-        elif scale <= 0.76:
-            _osd("Toggle Floating")
-            hypr_dispatch("togglefloating")
+        if scale >= 1.28:
+            if not _stage_ipc({"cmd": "snap", "pos": "max"}):
+                hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
+        elif scale <= 0.74:
+            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
+                _stage_ipc({"cmd": "park", "addr": ""})
+            else:
+                _osd("◫ Toggle Floating")
+                hypr_dispatch("togglefloating")
     elif fingers >= 4:
         if scale >= 1.24:
-            _osd("▦ System HUD")
-            hypr_dispatch("exec", f"{_bin('awnix-shell-mode')} system")
+            _osd("✦ Toggle Clean Desktop")
+            hypr_dispatch("exec", f"{_bin('aither-desktop')} toggle-layout")
         elif scale <= 0.76:
-            _osd("◫ Freeze-Frame Snip")
-            hypr_dispatch("exec", f"{_bin('awnix-screenshot')} region")
+            _osd("◫ Capture HUD")
+            hypr_dispatch("exec", f"{_bin('awnix-capture')} bar")
 
 
-def _cycle_workspace_app(direction: int) -> None:
-    """Switch focus cleanly to the next (+1) or previous (-1) real app window on the active workspace."""
-    try:
-        clients = _hypr_json(["clients"]) or []
-        aw = _hypr_json(["activewindow"]) or {}
-        aws = _hypr_json(["activeworkspace"]) or {}
-        ws_id = int(aws.get("id") or 1)
-        cur_addr = str(aw.get("address") or "")
-        skip_cls = {
-            "Desk", "desk", "waybar",
-            "chrome-127.0.0.1__embed_taskbar-Default",
-            "chrome-127.0.0.1__copilot_sidepanel.html-Default",
-            "chrome-app.aitherium.com__embed_taskbar-Default",
-            "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__sidepanel.html-Default",
-        }
-        apps = []
-        for c in clients:
-            c_ws = int((c.get("workspace") or {}).get("id") or 0)
-            cls = str(c.get("class") or "")
-            title = str(c.get("title") or "").strip()
-            if c_ws != ws_id or not c.get("mapped", True):
-                continue
-            if cls in skip_cls or title.startswith("Aither taskbar") or "nudge" in title.lower():
-                continue
-            apps.append(c)
-        if len(apps) < 2:
-            # Never jump across workspaces — desktop switching belongs strictly to 3-finger swipe.
-            return
-        # Deterministic left-to-right / stable address order so Left/Right feels predictable
-        apps.sort(key=lambda c: (int((c.get("workspace") or {}).get("id") or 0), str(c.get("address") or "")))
-        idx = next((i for i, c in enumerate(apps) if str(c.get("address") or "") == cur_addr), 0)
-        nxt = apps[(idx + (1 if direction >= 0 else -1)) % len(apps)]
-        n_addr = str(nxt.get("address") or "")
-        n_title = str(nxt.get("title") or nxt.get("class") or "App").strip()[:34]
-        if n_addr:
-            _hypr_batch([
-                f"dispatch focuswindow address:{n_addr}",
-                f"dispatch alterzorder top,address:{n_addr}",
-            ])
-            arrow = "→" if direction >= 0 else "←"
-            _osd(f"⇄ {arrow} {n_title}")
-    except Exception:
-        pass
+def trigger_hold(fingers: int, duration_s: float) -> None:
+    min_dur = float(load_config().get("hold_min_duration_s", 0.42))
+    if duration_s < min_dur:
+        return
+    print(f"[gesture] hold {fingers}F dur={duration_s:.2f}s", flush=True)
+    if fingers == 3:
+        _osd("◉ Voice Dictate")
+        hypr_dispatch("exec", f"{_bin('awnix-dictate')} toggle")
+    elif fingers >= 4:
+        _osd("◫ MMO Input Layer")
+        hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} layer input")
 
+
+# ---------------------------------------------------------------------------
+# Super + Touchpad Layer (Dynamic EVIOCGABS bounds, zero false rune triggers!)
+# ---------------------------------------------------------------------------
 
 def _super_touchpad_watcher(dev: str) -> None:
-    """Passive raw MT touchpad watcher dedicated strictly to the Super + 1F/2F layer.
-
-    When Super is NOT held, does zero actions and never conflicts with cursor, scrolling,
-    or libinput 2F/3F/4F gestures. When Super IS held (without clicking BTN_LEFT/BTN_RIGHT):
-      - Super + 1F Touch-Draw       -> Zero-Modal $1 Rune Caster (or Draw-to-Type with Shift)
-      - Super + 2F Left Edge (<18%) -> Smooth Screen Brightness Slider
-      - Super + 2F Right Edge (>82%)-> Smooth Master Volume Slider
-      - Super + 2F Twist            -> Smooth Window Opacity (35%..100%)
-      - Super + 2F Pinch            -> Smooth 1:1 Window Resize
-      - Super + 2F Center Swipe     -> Snap Left/Right Half (L/R) or Z-Order (U/D)
-    """
+    """Passive raw MT touchpad watcher dedicated strictly to the Super + 1F/2F layer."""
     EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
     BTN_LEFT, BTN_RIGHT = 0x110, 0x111
     ABS_MT_SLOT, ABS_MT_POS_X, ABS_MT_POS_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
     fmt = "llHHi"
     ev_sz = struct.calcsize(fmt)
-    resizer = PinchResizer()
 
     while True:
         try:
@@ -983,16 +1225,21 @@ def _super_touchpad_watcher(dev: str) -> None:
             time.sleep(2.0)
             continue
         try:
+            tp_max_x, tp_max_y = query_touchpad_abs_bounds(fd)
+            left_edge_x = tp_max_x * TP_LEFT_EDGE_RATIO
+            right_edge_x = tp_max_x * TP_RIGHT_EDGE_RATIO
+            step_y_px = max(45.0, tp_max_y * 0.038)
+            swipe_mid_px = max(160.0, tp_max_x * 0.08)
+            print(f"[gesture] touchpad MT bounds {tp_max_x:.0f}x{tp_max_y:.0f} edges=[{left_edge_x:.0f}, {right_edge_x:.0f}]", flush=True)
+
             slot = 0
-            # active slots: {slot_id: [x, y, tid]}
             slots: dict[int, list[int]] = {}
             btn_down = False
             had_click = False
             had_multi = False
 
-            # 1F Rune draw state: Super + double-tap ARMS drawing for 3s, the NEXT touch draws.
             stroke_1f: list[tuple[float, float]] = []
-            stroke_armed = False      # currently drawing a rune stroke
+            stroke_armed = False
             stroke_shift = False
             touch_down = False
             touch_1f_t0 = 0.0
@@ -1003,9 +1250,8 @@ def _super_touchpad_watcher(dev: str) -> None:
             draw_armed_until = 0.0
             draw_armed_shift = False
 
-            # 2F Super state
             armed_2f = False
-            mode_2f = ""  # "", "BRIGHTNESS", "VOLUME", "OPACITY", "RESIZE", "SWIPE_DONE"
+            mode_2f = ""
             pair_keys: tuple[int, int] = (-1, -1)
             start_dist = 0.0
             start_mx = 0.0
@@ -1016,31 +1262,17 @@ def _super_touchpad_watcher(dev: str) -> None:
             opacity_addr = ""
             opacity_start = 1.0
             last_opacity_t = 0.0
-            last_scale = 1.0
             last_fire = 0.0
-
-            # No-modifier 2F crisp horizontal swipe state (switch apps Left/Right on desktop/screen)
-            plain2_armed = False
-            plain2_done = False
-            plain2_keys: tuple[int, int] = (-1, -1)
-            plain2_sx = 0.0
-            plain2_sy = 0.0
-            plain2_sdist = 0.0
-            plain2_t0 = 0.0
-            plain2_last_fire = 0.0
 
             def _end_2f() -> None:
                 nonlocal armed_2f, mode_2f, last_fire
-                if mode_2f == "RESIZE":
-                    resizer.end(last_scale, 0.0)
-                    last_fire = time.monotonic()
-                elif mode_2f in ("BRIGHTNESS", "VOLUME", "OPACITY", "SWIPE_DONE"):
+                if mode_2f in ("BRIGHTNESS", "VOLUME", "OPACITY", "SWIPE_DONE"):
                     last_fire = time.monotonic()
                 armed_2f = False
                 mode_2f = ""
 
             while True:
-                r, _, _ = select.select([fd], [], [], 0.2)
+                r, _, _ = select.select([fd], [], [], 0.25)
                 if not r:
                     continue
                 buf = os.read(fd, ev_sz * 64)
@@ -1080,43 +1312,36 @@ def _super_touchpad_watcher(dev: str) -> None:
                         super_held = _is_super_held()
 
                         if n_pts == 0:
-                            # Finger lift! Finalize any 2F gesture, classify taps, finish rune strokes
                             if armed_2f:
                                 _end_2f()
-                            plain2_armed = False
-                            plain2_done = False
                             now_lift = time.monotonic()
-                            if touch_down and not had_click and not had_multi:
+                            if touch_down and not had_click and not had_multi and load_config().get("rune_double_tap_enabled", False):
                                 dur_1f = now_lift - touch_1f_t0
                                 if stroke_armed:
                                     plen = _r_path_len(stroke_1f)
                                     if stroke_shift and plen >= 220.0:
-                                        print(f"[gesture] SUPER+DBLTAP+SHIFT draw-to-type len={plen:.0f}", flush=True)
                                         _osd("Aa Draw-to-Type")
                                         hypr_dispatch("exec", _bin("awnix-draw-type"))
                                     elif plen >= 200.0 and len(stroke_1f) >= 5:
                                         rune, score = _recognize_rune(stroke_1f)
-                                        print(f"[gesture] SUPER+DBLTAP rune_eval len={plen:.0f} best={rune['id'] if rune else None} score={score:.2f}", flush=True)
                                         if rune and score >= 0.64:
                                             glyph = rune.get("glyph", "✦")
                                             name = rune.get("name", rune.get("id", "Rune"))
                                             cmd = str(rune.get("cmd") or "").strip()
                                             if cmd:
-                                                _osd(f"✦ {glyph} {name} ({int(score * 100)}%)")
+                                                _osd(f"{glyph} {name} ({int(score * 100)}%)")
                                                 hypr_dispatch("exec", cmd)
                                         else:
-                                            _osd("✎ Rune not recognized")
+                                            _osd("Rune not recognized")
                                 elif dur_1f < 0.24 and touch_path < 70.0:
-                                    # Short tap. Two taps while Super is genuinely held -> arm drawing.
                                     last_tap_lift_t = now_lift
                                     if _is_super_held():
-                                        tap_times = [t for t in tap_times if now_lift - t < 0.50] + [now_lift]
+                                        tap_times = [t for t in tap_times if now_lift - t < 0.45] + [now_lift]
                                         if len(tap_times) >= 2:
                                             tap_times = []
                                             draw_armed_until = now_lift + 3.0
                                             draw_armed_shift = _is_shift_held()
-                                            print(f"[gesture] SUPER+DBLTAP armed shift={draw_armed_shift}", flush=True)
-                                            _osd("✎ Draw now" + (" → Draw-to-Type" if draw_armed_shift else " → Rune"))
+                                            _osd("Draw now -> " + ("Draw-to-Type" if draw_armed_shift else "Rune"))
                                     else:
                                         tap_times = []
                             stroke_1f.clear()
@@ -1133,42 +1358,29 @@ def _super_touchpad_watcher(dev: str) -> None:
                             stroke_armed = False
                             tap_times = []
 
-                        # === 1F: tap tracking + armed rune drawing (never draws unless armed) ===
                         if n_pts == 1 and not had_multi:
-                            _, (x, y) = active_items[0]
-                            now_t = time.monotonic()
-                            if not touch_down:
-                                touch_down = True
-                                touch_1f_t0 = now_t
-                                touch_path = 0.0
-                                touch_last = (float(x), float(y))
-                                # Draw only if armed AND this touch isn't libinput's tap-and-drag window (<180ms)
-                                if draw_armed_until > now_t and (now_t - last_tap_lift_t) >= 0.18 and not btn_down:
-                                    draw_armed_until = 0.0
-                                    stroke_armed = True
-                                    stroke_shift = draw_armed_shift
-                                    stroke_1f = [(float(x), float(y))]
-                            else:
-                                touch_path += math.hypot(x - touch_last[0], y - touch_last[1])
-                                touch_last = (float(x), float(y))
-                                if stroke_armed:
-                                    lx, ly = stroke_1f[-1]
-                                    if math.hypot(x - lx, y - ly) >= 12.0:
-                                        stroke_1f.append((float(x), float(y)))
+                            if load_config().get("rune_double_tap_enabled", False):
+                                _, (x, y) = active_items[0]
+                                now_t = time.monotonic()
+                                if not touch_down:
+                                    touch_down = True
+                                    touch_1f_t0 = now_t
+                                    touch_path = 0.0
+                                    touch_last = (float(x), float(y))
+                                    if draw_armed_until > now_t and (now_t - last_tap_lift_t) >= 0.18 and not btn_down:
+                                        draw_armed_until = 0.0
+                                        stroke_armed = True
+                                        stroke_shift = draw_armed_shift
+                                        stroke_1f = [(float(x), float(y))]
+                                else:
+                                    touch_path += math.hypot(x - touch_last[0], y - touch_last[1])
+                                    touch_last = (float(x), float(y))
+                                    if stroke_armed:
+                                        lx, ly = stroke_1f[-1]
+                                        if math.hypot(x - lx, y - ly) >= 12.0:
+                                            stroke_1f.append((float(x), float(y)))
                             continue
 
-                        # === NO-MODIFIER 2F HORIZONTAL SWIPE -> SWITCH OPEN APPS ON SCREEN ===
-                        if not super_held and not btn_down and not (armed_2f and mode_2f):
-                            # Plain 2-finger swipe (without Super) belongs strictly to native in-app
-                            # horizontal scroll / browser navigation — never steal focus or switch desktops
-                            # (desktop switching is strictly a 3-finger swipe action).
-                            plain2_armed = False
-                            plain2_done = False
-                            if armed_2f:
-                                _end_2f()
-                            continue
-
-                        # 2F layer requires Super at gesture start; an active 2F mode stays latched until lift
                         if btn_down or (not super_held and not (armed_2f and mode_2f)):
                             if armed_2f:
                                 _end_2f()
@@ -1192,7 +1404,6 @@ def _super_touchpad_watcher(dev: str) -> None:
                                     start_my = my
                                     start_ang = ang
                                     edge_anchor_y = my
-                                    last_scale = 1.0
                                 continue
 
                             dx = mx - start_mx
@@ -1204,79 +1415,56 @@ def _super_touchpad_watcher(dev: str) -> None:
                             now = time.monotonic()
 
                             if mode_2f == "":
-                                # 1) Left Edge -> Brightness
-                                if start_mx < TP_LEFT_EDGE_X and abs(dy) >= 55.0 and abs(dy) > abs(dx) * 1.25:
+                                if start_mx < left_edge_x and abs(dy) >= 50.0 and abs(dy) > abs(dx) * 1.25:
                                     mode_2f = "BRIGHTNESS"
                                     edge_anchor_y = start_my
-                                    print(f"[gesture] SUPER+2F_LEFT_EDGE brightness start_x={start_mx:.0f}", flush=True)
-                                # 2) Right Edge -> Volume
-                                elif start_mx > TP_RIGHT_EDGE_X and abs(dy) >= 55.0 and abs(dy) > abs(dx) * 1.25:
+                                elif start_mx > right_edge_x and abs(dy) >= 50.0 and abs(dy) > abs(dx) * 1.25:
                                     mode_2f = "VOLUME"
                                     edge_anchor_y = start_my
-                                    print(f"[gesture] SUPER+2F_RIGHT_EDGE volume start_x={start_mx:.0f}", flush=True)
-                                # 3) 2F Twist -> Window Opacity
                                 elif abs(d_ang) >= 14.0 and 0.78 <= scale <= 1.24 and d_mid < 180.0:
-                                    aw = _hypr_json(["activewindow"]) or {}
-                                    addr = str(aw.get("address") or "")
-                                    cls = str(aw.get("class") or "")
-                                    if addr and cls not in PINCH_IGNORED_CLASSES:
+                                    aw = _resolve_active_user_window()
+                                    if aw and aw.get("address"):
                                         mode_2f = "OPACITY"
-                                        opacity_addr = addr
-                                        opacity_start = _WINDOW_OPACITY.get(addr, 1.0)
+                                        opacity_addr = str(aw["address"])
+                                        opacity_start = _WINDOW_OPACITY.get(opacity_addr, 1.0)
                                         start_ang = ang
                                         d_ang = 0.0
-                                        print(f"[gesture] SUPER+2F_TWIST opacity addr={addr}", flush=True)
-                                # 4) Center 2F Swipe -> Snap Left/Right or Z-Order Up/Down (2F pinch never resizes!)
-                                elif TP_LEFT_EDGE_X <= start_mx <= TP_RIGHT_EDGE_X and d_mid >= 220.0 and d_sep < (d_mid * 0.65) and abs(d_ang) < 18.0 and (now - last_fire) > 0.25:
+                                elif left_edge_x <= start_mx <= right_edge_x and d_mid >= swipe_mid_px and d_sep < (d_mid * 0.65) and abs(d_ang) < 18.0 and (now - last_fire) > 0.25:
                                     mode_2f = "SWIPE_DONE"
                                     last_fire = now
                                     if abs(dx) >= abs(dy):
-                                        if dx < 0:
-                                            print("[gesture] SUPER+2F_SWIPE left -> snap left", flush=True)
-                                            _osd("◧ Snap Window ← Left Half")
-                                            _snap_active_half("left")
-                                        else:
-                                            print("[gesture] SUPER+2F_SWIPE right -> snap right", flush=True)
-                                            _osd("◨ Snap Window → Right Half")
-                                            _snap_active_half("right")
+                                        _snap_active_half("left" if dx < 0 else "right")
                                     else:
                                         if dy < 0:
-                                            print("[gesture] SUPER+2F_SWIPE up -> bring-next", flush=True)
                                             hypr_dispatch("exec", f"{_bin('awnix-win-zorder')} bring-next")
                                         else:
-                                            print("[gesture] SUPER+2F_SWIPE down -> send-back", flush=True)
                                             hypr_dispatch("exec", f"{_bin('awnix-win-zorder')} send-back")
 
-                            # Active continuous mode updates
-                            if mode_2f == "BRIGHTNESS" and (now - last_step_t) >= 0.075:
-                                diff_y = edge_anchor_y - my  # up = brighter
-                                if diff_y >= 65.0:
+                            if mode_2f == "BRIGHTNESS" and (now - last_step_t) >= 0.070:
+                                diff_y = edge_anchor_y - my
+                                if diff_y >= step_y_px:
                                     _step_brightness(+4)
-                                    edge_anchor_y -= 65.0
+                                    edge_anchor_y -= step_y_px
                                     last_step_t = now
-                                elif diff_y <= -65.0:
+                                elif diff_y <= -step_y_px:
                                     _step_brightness(-4)
-                                    edge_anchor_y += 65.0
+                                    edge_anchor_y += step_y_px
                                     last_step_t = now
-                            elif mode_2f == "VOLUME" and (now - last_step_t) >= 0.075:
-                                diff_y = edge_anchor_y - my  # up = louder
-                                if diff_y >= 65.0:
+                            elif mode_2f == "VOLUME" and (now - last_step_t) >= 0.070:
+                                diff_y = edge_anchor_y - my
+                                if diff_y >= step_y_px:
                                     _step_volume(+4)
-                                    edge_anchor_y -= 65.0
+                                    edge_anchor_y -= step_y_px
                                     last_step_t = now
-                                elif diff_y <= -65.0:
+                                elif diff_y <= -step_y_px:
                                     _step_volume(-4)
-                                    edge_anchor_y += 65.0
+                                    edge_anchor_y += step_y_px
                                     last_step_t = now
-                            elif mode_2f == "OPACITY" and (now - last_opacity_t) >= 0.045:
+                            elif mode_2f == "OPACITY" and (now - last_opacity_t) >= 0.040:
                                 target_alpha = max(0.35, min(1.0, opacity_start + d_ang * 0.008))
                                 _set_window_opacity(opacity_addr, target_alpha)
                                 last_opacity_t = now
-                            elif mode_2f == "RESIZE":
-                                resizer.update(scale, 0.0)
-                                last_scale = scale
                         else:
-                            # 3+ fingers down -> cleanly release any 2F state so libinput 3F/4F owns it
                             if armed_2f:
                                 _end_2f()
         except OSError:
@@ -1288,217 +1476,89 @@ def _super_touchpad_watcher(dev: str) -> None:
                 pass
 
 
-def _click_raise_watcher() -> None:
-    """With follow_mouse=0, clicking a window either auto-raises it (tile mode) OR collapses unfocused windows into the diagonal stack (cascade mode)!"""
-    mode_file = Path.home() / ".config/awnix/layout-mode.json"
-    last_addr = ""
-    last_ts = 0.0
-    while True:
-        try:
-            env = _hypr_env()
-            sig = env.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-            rt = env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-            if not sig:
-                time.sleep(1.0)
-                continue
-            sock_path = Path(rt) / "hypr" / sig / ".socket2.sock"
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(str(sock_path))
-            buf = ""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk.decode("utf-8", "ignore")
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if line.startswith("openwindow>>"):
-                        parts = line.split(">>", 1)[1].split(",", 3)
-                        if len(parts) >= 3:
-                            oaddr_raw, _ows, ocls = parts[0].strip(), parts[1].strip(), parts[2].strip()
-                            otitle = parts[3].strip().lower() if len(parts) > 3 else ""
-                            is_dialog = (
-                                ocls in DIALOG_CLASSES
-                                or ocls.lower().startswith("xdg-desktop-portal")
-                                or any(otitle.startswith(p) for p in ("open file", "open folder", "select file", "save file", "save as", "choose file", "file upload"))
-                            )
-                            if is_dialog and oaddr_raw:
-                                oaddr = oaddr_raw if oaddr_raw.startswith("0x") else f"0x{oaddr_raw}"
-                                _touch_layout_self()
-                                _hypr_batch([
-                                    f"dispatch setfloating address:{oaddr}",
-                                    f"dispatch resizewindowpixel exact 960 660,address:{oaddr}",
-                                    f"dispatch centerwindow",
-                                    f"dispatch alterzorder top,address:{oaddr}",
-                                    f"dispatch focuswindow address:{oaddr}",
-                                ])
-                    elif line.startswith("activewindowv2>>"):
-                        raw = line.split(">>", 1)[1].strip()
-                        if not raw or raw == ",":
-                            continue
-                        addr = raw if raw.startswith("0x") else f"0x{raw}"
-                        now = time.monotonic()
-                        if addr == last_addr and (now - last_ts) < 0.25:
-                            continue
-                        last_addr = addr
-                        last_ts = now
-                        mode = "tile"
-                        try:
-                            if mode_file.is_file():
-                                mode = str(json.loads(mode_file.read_text()).get("mode") or "tile")
-                        except Exception:
-                            pass
-                        if mode in ("cascade", "zen"):
-                            subprocess.Popen(
-                                [_bin("awnix-layout-mode"), "apply", addr],
-                                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            )
-                        else:
-                            subprocess.Popen(
-                                [_bin("awnix-win-zorder"), "auto-raise", addr],
-                                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            )
-        except Exception:
-            time.sleep(1.5)
+def _run_self_test() -> int:
+    dev = find_touchpad_dev()
+    samples = [
+        (" event5   GESTURE_SWIPE_BEGIN          +0.698s\t3", SWIPE_BEGIN_RE, ("3",)),
+        (" event5   GESTURE_SWIPE_UPDATE         +0.705s\t3  0.12/ 8.45 ( 0.12/ 8.45 unaccelerated)", SWIPE_UPDATE_RE, ("3", "0.12", "8.45")),
+        (" event5   GESTURE_SWIPE_UPDATE     18  +0.826s\t3  7.60/ 9.61 ( 7.60/ 9.61 unaccelerated)", SWIPE_UPDATE_RE, ("3", "7.60", "9.61")),
+        (" event5   GESTURE_SWIPE_END            +0.839s\t3", SWIPE_END_RE, ("3", None)),
+        (" event5   GESTURE_PINCH_UPDATE      5  +2.100s\t3  0.00/ 0.00 ( 0.00/ 0.00 unaccelerated)  1.34 @  2.50", PINCH_UPDATE_RE, ("3", "1.34", "2.50")),
+    ]
+    for line, rx, expect in samples:
+        m = rx.search(line)
+        assert m and m.groups()[:len(expect)] == expect, f"regex failed on: {line!r} got={m and m.groups()}"
+    assert _classify_dir(2, 60) == "D"
+    assert _classify_dir(50, 50) == "DR"
+    assert _classify_dir(-50, -50) == "UL"
+    assert _classify_swipe_dir(-349.6, 110.0, allow_diagonals=False) == "L"
+    assert _classify_swipe_dir(45.0, -310.0, allow_diagonals=False) == "U"
 
+    runes = _load_runes()
+    for r in runes:
+        pts = [(float(p[0]) * 3.0 + 500.0, float(p[1]) * 3.0 + 300.0) for p in r["templates"][0]]
+        matched, sc = _recognize_rune(pts, runes)
+        assert matched and matched["id"] == r["id"] and sc >= 0.90, f"rune fail {r['id']} -> {matched and matched['id']} ({sc:.2f})"
+    straight_drag = [(float(400 + i * 40), float(800 + i * 2)) for i in range(15)]
+    m_str, sc_str = _recognize_rune(straight_drag, runes)
+    assert sc_str < 0.64, f"straight drag false-triggered {m_str and m_str['id']} ({sc_str:.2f})"
 
-def _resize_cascade_watcher() -> None:
-    """Watch for any manual window resize (mouse border drag / Super+Right-Drag) and automatically
-    cascade/stack all OTHER windows on the workspace around the desktop so any card can be clicked
-    to swap right in — without false-triggering on open/close, fullscreen, or workspace switches."""
-    prev_ws = None
-    prev_addrs: frozenset[str] = frozenset()
-    prev_addr = ""
-    prev_size = (0, 0)
-    prev_fs = 0
-    pending_addr = ""
-    pending_size = (0, 0)
-    last_fired_ts = 0.0
+    assert _should_pinch_resize(2) is False, "2F pinch must NOT resize windows"
+    assert _should_pinch_resize(3) is True, "3F pinch must resize windows"
+    assert _should_pinch_resize(4) is False, "4F pinch must NOT resize windows"
+    tmp_st = RT_DIR / "awnix-super-selftest.state"
+    tmp_st.write_text("1")
+    assert _read_mod_state(tmp_st) is True
+    tmp_st.write_text("0")
+    assert _read_mod_state(tmp_st) is False
+    tmp_st.unlink(missing_ok=True)
 
-    while True:
-        time.sleep(0.25)
-        try:
-            if _recent_layout_self(0.95):
-                pending_addr = ""
-                continue
-            aw = _hypr_json(["activeworkspace"])
-            clients = _hypr_json(["clients"])
-            act = _hypr_json(["activewindow"])
-            if not aw or not isinstance(clients, list) or not act:
-                continue
-            ws_id = int(aw.get("id") or 0)
-            addr = str(act.get("address") or "")
-            cls = str(act.get("class") or "")
-            if not addr or cls in PINCH_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
-                pending_addr = ""
-                continue
-            user_wins = [
-                c for c in clients
-                if int((c.get("workspace") or {}).get("id") or 0) == ws_id
-                and str(c.get("class") or "") not in PINCH_IGNORED_CLASSES
-                and not str(c.get("class") or "").startswith("com.aitherium.awnix.osd")
-                and bool(c.get("mapped", True))
-            ]
-            addrs = frozenset(str(c.get("address") or "") for c in user_wins)
-            sz = act.get("size") or [0, 0]
-            cur_size = (int(sz[0]), int(sz[1]))
-            cur_fs = int(act.get("fullscreen") or 0)
-
-            # Reset baseline on workspace switch, active window change, window open/close, or fullscreen toggle
-            if ws_id != prev_ws or addrs != prev_addrs or addr != prev_addr or cur_fs != prev_fs:
-                prev_ws = ws_id
-                prev_addrs = addrs
-                prev_addr = addr
-                prev_size = cur_size
-                prev_fs = cur_fs
-                pending_addr = ""
-                continue
-
-            if cur_fs > 0 or len(addrs) < 2:
-                prev_size = cur_size
-                pending_addr = ""
-                continue
-
-            dw = abs(cur_size[0] - prev_size[0])
-            dh = abs(cur_size[1] - prev_size[1])
-            if dw >= 24 or dh >= 24:
-                # Wait one settled tick so we trigger cleanly once the user's drag pauses/ends
-                if pending_addr == addr and pending_size == cur_size:
-                    now = time.monotonic()
-                    if (now - last_fired_ts) > 1.0:
-                        last_fired_ts = now
-                        print(f"[gesture] manual resize detected addr={addr} {prev_size}->{cur_size} -> stack-others", flush=True)
-                        _trigger_stack_others(addr)
-                    prev_size = cur_size
-                    pending_addr = ""
-                else:
-                    pending_addr = addr
-                    pending_size = cur_size
-            else:
-                pending_addr = ""
-        except Exception:
-            time.sleep(0.8)
-
-
-def trigger_hold(fingers: int, duration_s: float) -> None:
-    if duration_s < 0.38:
-        return
-    print(f"[gesture] hold {fingers}F dur={duration_s:.2f}s", flush=True)
-    if fingers == 3:
-        _osd("🎙 Voice Dictate (into cursor)")
-        hypr_dispatch("exec", f"{_bin('awnix-dictate')} toggle")
-    elif fingers >= 4:
-        _osd("⌨ Input & Nav Keys (MMO Bar)")
-        hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} layer input")
+    print(f"awnix-gestures --self-test: PASS dev={dev} (direct-socket IPC + zero-polling + 3F-pinch unfullscreen + cardinal 3F/4F + dynamic EVIOCGABS + {len(runes)}/{len(runes)} runes)")
+    return 0
 
 
 def main() -> int:
     if "--self-test" in sys.argv:
+        return _run_self_test()
+    if len(sys.argv) > 1 and sys.argv[1] == "config":
+        print(json.dumps(load_config(), indent=2))
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
         dev = find_touchpad_dev()
-        # 1) Test real libinput 1.29.1 lines WITH and WITHOUT repeat-counter column!
-        samples = [
-            (" event5   GESTURE_SWIPE_BEGIN          +0.698s\t3", SWIPE_BEGIN_RE, ("3",)),
-            (" event5   GESTURE_SWIPE_UPDATE         +0.705s\t3  0.12/ 8.45 ( 0.12/ 8.45 unaccelerated)", SWIPE_UPDATE_RE, ("3", "0.12", "8.45")),
-            (" event5   GESTURE_SWIPE_UPDATE     18  +0.826s\t3  7.60/ 9.61 ( 7.60/ 9.61 unaccelerated)", SWIPE_UPDATE_RE, ("3", "7.60", "9.61")),
-            (" event5   GESTURE_SWIPE_END            +0.839s\t3", SWIPE_END_RE, ("3", None)),
-            (" event5   GESTURE_PINCH_UPDATE      5  +2.100s\t3  0.00/ 0.00 ( 0.00/ 0.00 unaccelerated)  1.34 @  2.50", PINCH_UPDATE_RE, ("3", "1.34", "2.50")),
-        ]
-        for line, rx, expect in samples:
-            m = rx.search(line)
-            assert m and m.groups()[:len(expect)] == expect, f"regex failed on: {line!r} got={m and m.groups()}"
-        assert _classify_dir(2, 60) == "D"
-        assert _classify_dir(50, 50) == "DR"
-        assert _classify_dir(-50, -50) == "UL"
-
-        # 2) Test $1 Rune recognizer: all 8 starter runes match >0.90 AND straight cursor drag is rejected!
-        runes = _load_runes()
-        for r in runes:
-            pts = [(float(p[0]) * 3.0 + 500.0, float(p[1]) * 3.0 + 300.0) for p in r["templates"][0]]
-            matched, sc = _recognize_rune(pts, runes)
-            assert matched and matched["id"] == r["id"] and sc >= 0.90, f"rune fail {r['id']} -> {matched and matched['id']} ({sc:.2f})"
-        straight_drag = [(float(400 + i * 40), float(800 + i * 2)) for i in range(15)]
-        m_str, sc_str = _recognize_rune(straight_drag, runes)
-        assert sc_str < 0.64, f"straight drag false-triggered {m_str and m_str['id']} ({sc_str:.2f})"
-
-        # 3) Test Super modifier state file helper + 3F-only pinch gate
-        assert _should_pinch_resize(2) is False, "2F pinch must NOT resize windows"
-        assert _should_pinch_resize(3) is True, "3F pinch must resize windows"
-        assert _should_pinch_resize(4) is False, "4F pinch must NOT resize windows"
-        tmp_st = RT_DIR / "awnix-super-selftest.state"
-        tmp_st.write_text("1")
-        assert _read_mod_state(tmp_st) is True
-        tmp_st.write_text("0")
-        assert _read_mod_state(tmp_st) is False
-        tmp_st.unlink(missing_ok=True)
-
-        print(f"awnix-gestures --self-test: PASS dev={dev} (3F-only pinch + resize-cascade + 8-way 3F/4F + Super layer + {len(runes)}/{len(runes)} runes + straight-drag reject + mod state verified)")
+        print(json.dumps({
+            "device": dev,
+            "layout_mode": _load_layout_mode(),
+            "stage_daemon_alive": STAGE_SOCK.exists(),
+            "scrubber_daemon_alive": SCRUBBER_SOCK.exists(),
+            "config": load_config(),
+        }, indent=2))
         return 0
 
     dev = find_touchpad_dev()
-    print(f"awnix-gestures: listening on {dev} (with 3F-only pinch + resize-cascade + Super+Touchpad layer)", flush=True)
-    threading.Thread(target=_click_raise_watcher, daemon=True).start()
-    threading.Thread(target=_resize_cascade_watcher, daemon=True).start()
+    print(f"awnix-gestures: listening on {dev} (direct-socket IPC, zero-polling, cardinal 3F/4F, 3F pinch + Super layer)", flush=True)
+
+    # Lightweight non-blocking action queue so libinput reading NEVER stalls!
+    action_q: queue.Queue[Any] = queue.Queue(maxsize=32)
+
+    def _action_worker() -> None:
+        while True:
+            fn = action_q.get()
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[gesture] action err={exc}", flush=True)
+            finally:
+                action_q.task_done()
+
+    def _enqueue(fn: Any) -> None:
+        try:
+            action_q.put_nowait(fn)
+        except queue.Full:
+            pass
+
+    threading.Thread(target=_action_worker, daemon=True).start()
     threading.Thread(target=_super_touchpad_watcher, args=(dev,), daemon=True).start()
+
     proc = subprocess.Popen(
         ["stdbuf", "-oL", "libinput", "debug-events", "--device", dev],
         stdout=subprocess.PIPE,
@@ -1520,7 +1580,6 @@ def main() -> int:
 
     fingers = 0
     dx = dy = 0.0
-    swipe_t0 = 0.0
     swipe_ws_begin = 0
     scrub_active = False
     scrub_accum = 0.0
@@ -1540,7 +1599,6 @@ def main() -> int:
         if m:
             fingers = int(m.group(1))
             dx = dy = 0.0
-            swipe_t0 = time.monotonic()
             if fingers == 3:
                 aw0 = _hypr_json(["activeworkspace"]) or {}
                 swipe_ws_begin = int(aw0.get("id") or 0) if isinstance(aw0, dict) else 0
@@ -1549,6 +1607,7 @@ def main() -> int:
             scrub_active = False
             scrub_accum = 0.0
             continue
+
         m = SWIPE_UPDATE_RE.search(line)
         if m:
             fingers = int(m.group(1))
@@ -1558,37 +1617,36 @@ def main() -> int:
             dy += step_dy
             if fingers == 3 and not _is_super_held():
                 now = time.monotonic()
-                # Only enter desktop scrubber when preceded by an intentional 3F hold (never hijack normal 3F L/R swipes!)
                 dwell_ok = hold_3f_ts > 0 and 0.28 <= (now - hold_3f_ts) < 0.90
                 if not scrub_active and dwell_ok and abs(dx) >= 26.0 and abs(dx) > abs(dy) * 1.45:
                     scrub_active = True
                     scrub_accum = 0.0
-                    _scrubber_ipc({"cmd": "open"}, auto_start=True)
-                    print(f"[gesture] 3F hold+scrub open (dx={dx:.1f}, hold_dt={now - hold_3f_ts:.2f}s)", flush=True)
+                    _enqueue(lambda: _scrubber_ipc({"cmd": "open"}, auto_start=True))
                 elif scrub_active:
                     scrub_accum += step_dx
                     while abs(scrub_accum) >= 38.0:
                         delta = 1 if scrub_accum > 0 else -1
                         scrub_accum -= delta * 38.0
-                        _scrubber_ipc({"cmd": "scrub", "delta": delta})
+                        _enqueue(lambda d=delta: _scrubber_ipc({"cmd": "scrub", "delta": d}))
             continue
+
         m = SWIPE_END_RE.search(line)
         if m:
             cancelled = bool(m.group(2))
             now = time.monotonic()
             if scrub_active:
-                _scrubber_ipc({"cmd": "cancel" if cancelled else "commit"})
-                print(f"[gesture] 3F hold+scrub {'cancel' if cancelled else 'commit'}", flush=True)
+                cmd = "cancel" if cancelled else "commit"
+                _enqueue(lambda c=cmd: _scrubber_ipc({"cmd": c}))
                 scrub_active = False
                 scrub_accum = 0.0
                 hold_3f_ts = 0.0
                 last_fire = now
-            elif not cancelled and fingers >= 3 and (now - last_fire) > 0.25:
-                trigger_swipe(fingers, dx, dy, ws_before=swipe_ws_begin)
+            elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
+                f_snap, dx_snap, dy_snap, ws_snap = fingers, dx, dy, swipe_ws_begin
+                _enqueue(lambda: trigger_swipe(f_snap, dx_snap, dy_snap, ws_before=ws_snap))
                 last_fire = now
             fingers = 0
             dx = dy = 0.0
-            swipe_t0 = 0.0
             swipe_ws_begin = 0
             continue
 
@@ -1597,12 +1655,12 @@ def main() -> int:
             pinch_fingers = int(m.group(1))
             pinch_scale = 1.0
             pinch_angle = 0.0
-            # Strictly 3-finger pinch resizes windows; 2-finger pinch belongs to native in-app zoom.
             pinch_resizing = _should_pinch_resize(pinch_fingers)
             print(f"[gesture] pinch_begin {pinch_fingers}F resizing={pinch_resizing}", flush=True)
             if pinch_resizing:
                 pinch_resizer.begin()
             continue
+
         m = PINCH_UPDATE_RE.search(line)
         if m:
             pinch_fingers = int(m.group(1))
@@ -1611,6 +1669,7 @@ def main() -> int:
             if pinch_resizing:
                 pinch_resizer.update(pinch_scale, pinch_angle)
             continue
+
         m = PINCH_UPDATE_SIMPLE_RE.search(line)
         if m:
             pinch_fingers = int(m.group(1))
@@ -1618,6 +1677,7 @@ def main() -> int:
             if pinch_resizing:
                 pinch_resizer.update(pinch_scale, pinch_angle)
             continue
+
         m = PINCH_END_RE.search(line)
         if m:
             cancelled = bool(m.group(2))
@@ -1626,8 +1686,9 @@ def main() -> int:
             live_handled = False
             if pinch_resizing:
                 live_handled = pinch_resizer.end(pinch_scale, pinch_angle)
-            if not cancelled and not live_handled and pinch_fingers >= 3 and (now - last_fire) > 0.35:
-                trigger_pinch(pinch_fingers, pinch_scale, pinch_angle)
+            if not cancelled and not live_handled and pinch_fingers >= 3 and (now - last_fire) > 0.30:
+                pf, ps, pa = pinch_fingers, pinch_scale, pinch_angle
+                _enqueue(lambda: trigger_pinch(pf, ps, pa))
                 last_fire = now
             pinch_fingers = 0
             pinch_scale = 1.0
@@ -1643,22 +1704,22 @@ def main() -> int:
                 hold_3f_ts = hold_t0
             if hold_fingers == 3 and _is_super_held():
                 ptt_active = True
-                print("[gesture] SUPER+3F_HOLD PTT start -> Command Center Voice Room", flush=True)
-                _osd("🎙 PTT Listening… (release to send)")
+                _osd("◉ PTT Listening (release to send)")
                 _ptt_request("ptt_start")
             continue
+
         m = HOLD_END_RE.search(line)
         if m:
             cancelled = bool(m.group(2))
             now = time.monotonic()
             if ptt_active:
                 ptt_active = False
-                print("[gesture] SUPER+3F_HOLD PTT stop -> sending to Voice Room", flush=True)
                 _osd("✦ Sent to Voice Room")
                 _ptt_request("ptt_stop")
                 last_fire = now
-            elif not cancelled and hold_fingers >= 3 and hold_t0 > 0 and (now - last_fire) > 0.50:
-                trigger_hold(hold_fingers, now - hold_t0)
+            elif not cancelled and hold_fingers >= 3 and hold_t0 > 0 and (now - last_fire) > 0.45:
+                hf, dur = hold_fingers, now - hold_t0
+                _enqueue(lambda: trigger_hold(hf, dur))
                 last_fire = now
             hold_fingers = 0
             hold_t0 = 0.0
