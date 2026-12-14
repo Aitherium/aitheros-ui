@@ -84,6 +84,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
+    "awnix-mesh-pill",
     "awnix-mission-control",
     "awnix-mission-control-server",
     "awnix-mmo-hotbar",
@@ -109,6 +110,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-theme-studio",
     "awnix-touch-keys",
     "awnix-voice",
+    "awnix-voice-remote",
     "awnix-window-fx",
     "awnix-window-strip",
     "awnix_habit_graph.py",
@@ -182,6 +184,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-strata-files.service", frozenset({"awnix-strata-server"})),
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
+    ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -215,6 +218,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         "awnix-waybar-top.service",
         frozenset(
             {
+                "awnix-mesh-pill",
                 "waybar.jsonc",
                 "config.jsonc",
                 "waybar.css",
@@ -876,7 +880,11 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
     needs_mode_compact = isinstance(mode_cfg, dict) and (
         mode_cfg.get("format") == "TOUCHPAD" or "--tab input" in str(mode_cfg.get("on-click") or "")
     )
-    if (has_omni or not has_legacy) and not needs_mode_compact:
+    needs_mesh_pill = (
+        isinstance(uni.get("custom/mesh-pill"), dict)
+        and "custom/mesh-pill" not in m_right
+    )
+    if (has_omni or not has_legacy) and not needs_mode_compact and not needs_mesh_pill:
         return False
     if has_legacy and not has_omni:
         new_right: List[str] = []
@@ -892,6 +900,18 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         for key in ("custom/trio", "custom/sysops", "custom/device"):
             if key in uni:
                 cur[key] = uni[key]
+    if needs_mesh_pill:
+        cur_right = list(cur.get("modules-right") or [])
+        if "custom/mesh-pill" not in cur_right:
+            if "custom/recording" in cur_right:
+                idx = cur_right.index("custom/recording") + 1
+            elif "custom/layout" in cur_right:
+                idx = cur_right.index("custom/layout") + 1
+            else:
+                idx = 0
+            cur_right.insert(idx, "custom/mesh-pill")
+            cur["modules-right"] = cur_right
+        cur["custom/mesh-pill"] = uni["custom/mesh-pill"]
     if needs_mode_compact and "custom/mode" in uni:
         cur["custom/mode"] = uni["custom/mode"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)

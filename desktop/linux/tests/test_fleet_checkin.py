@@ -756,3 +756,75 @@ def test_single_bar_legacy_config_migrates_to_omni_pills(tmp_path: Path, monkeyp
     assert migrated["custom_user_key"] == "keep_me"
     assert migrated["modules-right"] == ["custom/layout", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "tray"]
     assert "custom/trio" in migrated and "custom/sysops" in migrated and "custom/device" in migrated
+
+
+def test_checkin_converges_voice_remote_and_mesh_pill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_voice_remote_mesh_pill")
+    assert "awnix-voice-remote" in mod.BIN_FILES
+    assert "awnix-mesh-pill" in mod.BIN_FILES
+
+    bare, author = _init_mock_ui_repo(tmp_path)
+    ld = author / "desktop" / "linux"
+    (ld / "awnix-voice-remote").write_text("#!/usr/bin/env python3\nprint('vr')\n", encoding="utf-8")
+    (ld / "awnix-mesh-pill").write_text("#!/usr/bin/env python3\nprint('{\"text\":\"\",\"class\":\"idle\"}')\n", encoding="utf-8")
+    unified_doc = {
+        "height": 32,
+        "modules-right": ["custom/layout", "custom/recording", "custom/mesh-pill", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "tray"],
+        "custom/mesh-pill": {
+            "exec": "$HOME/.local/bin/awnix-mesh-pill",
+            "return-type": "json",
+            "interval": 3,
+            "signal": 9,
+            "on-click": "$HOME/.local/bin/awnix-mesh-pill --open",
+        },
+    }
+    (ld / "waybar-unified.jsonc").write_text(json.dumps(unified_doc, indent=2) + "\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "add awnix-voice-remote and custom/mesh-pill")
+    _git(author, "push", "origin", "main")
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "waybar").mkdir(parents=True)
+    (fake_home / ".config" / "awnix" / "desktop.json").write_text(
+        json.dumps({"top_bar_mode": "single", "layout_mode": "command"}), encoding="utf-8"
+    )
+    live_cfg = fake_home / ".config" / "waybar" / "config.jsonc"
+    live_cfg.write_text(json.dumps({
+        "height": 32,
+        "modules-right": ["custom/layout", "custom/recording", "custom/trio", "custom/sysops", "custom/device", "custom/inbox", "tray"],
+    }), encoding="utf-8")
+
+    restarted: List[str] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                return (0, "active", "")
+            if "restart" in argv:
+                restarted.append(argv[-1])
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "systemctl" else None)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert "bin/awnix-voice-remote" in rec["changed_files"]
+    assert "bin/awnix-mesh-pill" in rec["changed_files"]
+    assert "awnix-voice-remote.service" in restarted
+    assert "awnix-waybar-top.service" in restarted
+    assert (fake_home / ".local" / "bin" / "awnix-voice-remote").is_file()
+    assert (fake_home / ".local" / "bin" / "awnix-mesh-pill").is_file()
+    migrated = json.loads(live_cfg.read_text(encoding="utf-8"))
+    assert "custom/mesh-pill" in migrated["modules-right"]
+    assert "custom/mesh-pill" in migrated
+
