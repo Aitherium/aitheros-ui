@@ -1106,8 +1106,24 @@ def _run_daemon() -> int:
     def _on_activate(a: Gtk.Application) -> None:
         app.hold()
 
+        live_acc = "#00E5FF"
+        try:
+            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        live_acc = raw_a.upper()
+        except Exception:
+            pass
+        h_a = live_acc.lstrip("#")
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        stage_css = DARK_GLASS_STAGE_CSS.decode("utf-8")
+        if live_acc != "#00E5FF":
+            stage_css = stage_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
         css = Gtk.CssProvider()
-        css.load_from_data(DARK_GLASS_STAGE_CSS)
+        css.load_from_data(stage_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )

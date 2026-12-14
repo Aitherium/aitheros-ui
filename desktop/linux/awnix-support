@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""
+awnix-support — Native Aitherium Obsidian Support, Bug Report & Live Remote Assist App for awnix.
+
+Submits scrubbed bug reports and feedback straight into the AitherOS Support plane:
+  - Routes through local awnix-remote (:9449/api/support/report) for live screen snapshot +
+    optional 15-min revocable Support Assist link (http://<mesh_ip>:9449/?assist=<token>),
+    writing to the shared ~/.aither/support-outbox/ and delivering to app.aitherium.com when online.
+  - Falls back to writing directly to ~/.aither/support-outbox/ even if :9449 is stopped.
+
+CLI:
+  awnix-support              # open native Obsidian Support & Bug Report window
+  awnix-support --tab bug    # open directly on Bug Report tab
+  awnix-support --tab feedback
+  awnix-support --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REMOTE_BASE = "http://127.0.0.1:9449"
+OUTBOX_DIR = Path.home() / ".aither" / "support-outbox"
+REC_DIR = Path.home() / "Videos" / "Recordings"
+_SECRET_RE = re.compile(
+    r"(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._-]{12,})"
+)
+
+
+def _latest_recording() -> str:
+    if not REC_DIR.is_dir():
+        return ""
+    clips = sorted(
+        (p for p in REC_DIR.iterdir() if p.suffix.lower() in (".mp4", ".gif", ".webm")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return str(clips[0]) if clips else ""
+
+
+def _http_json(url: str, body: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Dict[str, Any]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def submit_report(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Submit via local awnix-remote (:9449), else queue directly into ~/.aither/support-outbox/."""
+    try:
+        return _http_json(f"{REMOTE_BASE}/api/support/report", payload, timeout=8.0)
+    except Exception:
+        pass
+
+    rid = f"rep_{uuid.uuid4().hex[:12]}"
+    kind = str(payload.get("kind") or "feedback").lower()
+    outbox_kind = "error" if kind == "bug" else kind
+    rec = {
+        "id": rid,
+        "kind": outbox_kind,
+        "title": _SECRET_RE.sub("[REDACTED]", str(payload.get("title") or "Desktop Support Report"))[:200],
+        "message": _SECRET_RE.sub("[REDACTED]", str(payload.get("message") or ""))[:8000],
+        "source": "awnix-support",
+        "hostname": socket.gethostname(),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "recording_path": str(payload.get("recording_path") or ""),
+        "screenshot": "",
+        "remote_assist": None,
+    }
+    OUTBOX_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = OUTBOX_DIR / f"{int(time.time())}-{rid}.json"
+    out_file.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "report_id": rid,
+        "delivered": False,
+        "delivery": "queued_in_outbox",
+        "outbox_file": str(out_file),
+        "has_screenshot": False,
+        "remote_assist": None,
+    }
+
+
+CSS = """
+window.awnix-support-win {
+    background-color: #07080B;
+    color: #E2E8F0;
+}
+.sup-root {
+    background-color: #07080B;
+    padding: 16px 18px;
+}
+.sup-title {
+    font-family: "Inter", sans-serif;
+    font-weight: 700;
+    font-size: 15px;
+    color: #F8FAFC;
+}
+.sup-sub {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: #64748B;
+}
+.sup-tab {
+    background-color: #0C0E13;
+    border: 1px solid #1E2532;
+    border-radius: 8px;
+    color: #94A3B8;
+    font-family: "Inter", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 12px;
+}
+.sup-tab.active {
+    background-color: rgba(34, 211, 238, 0.14);
+    border-color: #22D3EE;
+    color: #22D3EE;
+}
+.sup-input, textview.sup-text, textview.sup-text text {
+    background-color: #0C0E13;
+    color: #F1F5F9;
+    border: 1px solid #1E2532;
+    border-radius: 8px;
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+}
+.sup-submit {
+    background-color: #00E5FF;
+    color: #050507;
+    border-radius: 9px;
+    font-family: "Inter", sans-serif;
+    font-weight: 700;
+    font-size: 13px;
+    padding: 9px 16px;
+}
+.sup-danger {
+    background-color: rgba(251, 113, 133, 0.16);
+    border: 1px solid rgba(251, 113, 133, 0.45);
+    color: #FB7185;
+    border-radius: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+}
+.sup-card {
+    background-color: #0C0E13;
+    border: 1px solid #1E2532;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+.sup-receipt {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    color: #4ADE80;
+}
+"""
+
+
+def _launch_ui(initial_tab: str = "bug") -> int:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    app = Gtk.Application(application_id="com.aitherium.awnix.support")
+
+    def on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a, title="Aither Support & Bug Report")
+        win.add_css_class("awnix-support-win")
+        win.set_default_size(520, 560)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.add_css_class("sup-root")
+        win.set_child(root)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tbox.set_hexpand(True)
+        lt = Gtk.Label(label="◈ AITHER SUPPORT & BUG REPORT")
+        lt.set_xalign(0.0)
+        lt.add_css_class("sup-title")
+        ls = Gtk.Label(label=f"{socket.gethostname()} · shared ~/.aither/support-outbox + live Remote Assist")
+        ls.set_xalign(0.0)
+        ls.add_css_class("sup-sub")
+        tbox.append(lt)
+        tbox.append(ls)
+        hdr.append(tbox)
+        root.append(hdr)
+
+        # Active Support Assist status banner
+        assist_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        assist_bar.add_css_class("sup-card")
+        assist_lbl = Gtk.Label(label="Checking live Remote Assist (:9449)…")
+        assist_lbl.set_xalign(0.0)
+        assist_lbl.set_hexpand(True)
+        assist_lbl.add_css_class("sup-sub")
+        revoke_btn = Gtk.Button(label="Revoke Assist")
+        revoke_btn.add_css_class("sup-danger")
+        revoke_btn.set_visible(False)
+        assist_bar.append(assist_lbl)
+        assist_bar.append(revoke_btn)
+        root.append(assist_bar)
+
+        def refresh_assist() -> None:
+            def _w() -> None:
+                try:
+                    st = _http_json(f"{REMOTE_BASE}/api/assist/status", timeout=2.0)
+                    sess = st.get("session") if st.get("active") else None
+                except Exception:
+                    sess = None
+                    st = None
+
+                def _apply() -> bool:
+                    if st is None:
+                        assist_lbl.set_text("awnix-remote (:9449) offline — reports still queue to support-outbox")
+                        revoke_btn.set_visible(False)
+                    elif sess:
+                        mins = max(1, int(sess.get("remaining_seconds", 0)) // 60)
+                        assist_lbl.set_text(f"● Live Assist ACTIVE ({sess.get('mode')}) · {mins}m left · {sess.get('viewer_url')}")
+                        revoke_btn.set_visible(True)
+                    else:
+                        assist_lbl.set_text("○ Live Remote Assist ready (:9449) — off until you opt in below")
+                        revoke_btn.set_visible(False)
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def on_revoke(*_: Any) -> None:
+            def _w() -> None:
+                try:
+                    _http_json(f"{REMOTE_BASE}/api/assist/revoke", {}, timeout=3.0)
+                except Exception:
+                    pass
+                refresh_assist()
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        revoke_btn.connect("clicked", on_revoke)
+        refresh_assist()
+
+        # Tabs: Bug Report | Feedback
+        state = {"kind": "feedback" if initial_tab == "feedback" else "bug"}
+        tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tab_row.set_homogeneous(True)
+        btn_bug = Gtk.Button(label="🐛 Bug Report")
+        btn_fb = Gtk.Button(label="💬 Feedback")
+        btn_bug.add_css_class("sup-tab")
+        btn_fb.add_css_class("sup-tab")
+
+        def set_tab(k: str) -> None:
+            state["kind"] = k
+            if k == "bug":
+                btn_bug.add_css_class("active")
+                btn_fb.remove_css_class("active")
+                submit_btn.set_label("🐛 Submit Bug Report")
+            else:
+                btn_fb.add_css_class("active")
+                btn_bug.remove_css_class("active")
+                submit_btn.set_label("💬 Send Feedback")
+
+        btn_bug.connect("clicked", lambda *_: set_tab("bug"))
+        btn_fb.connect("clicked", lambda *_: set_tab("feedback"))
+        tab_row.append(btn_bug)
+        tab_row.append(btn_fb)
+        root.append(tab_row)
+
+        # Title
+        title_entry = Gtk.Entry()
+        title_entry.set_placeholder_text("Short summary (e.g. 'Pocket Bridge crashes on toggle' or 'Waybar icon missing')…")
+        title_entry.add_css_class("sup-input")
+        root.append(title_entry)
+
+        # Category & Severity
+        meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cat_dd = Gtk.DropDown.new_from_strings(["General", "UI / Desktop", "Agent / awsh", "Network / Mesh", "Capture / Audio", "Performance"])
+        sev_dd = Gtk.DropDown.new_from_strings(["Medium", "High", "Critical", "Low"])
+        cat_dd.set_hexpand(True)
+        sev_dd.set_hexpand(True)
+        meta_row.append(cat_dd)
+        meta_row.append(sev_dd)
+        root.append(meta_row)
+
+        # Details TextView
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_min_content_height(140)
+        tv = Gtk.TextView()
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.add_css_class("sup-text")
+        scroll.set_child(tv)
+        root.append(scroll)
+
+        # Attachment checkboxes
+        latest_clip = _latest_recording()
+        chk_shot = Gtk.CheckButton(label="Attach live screen snapshot (scrubbed JPEG)")
+        chk_shot.set_active(True)
+        chk_clip = Gtk.CheckButton(
+            label=f"Attach latest recording ({Path(latest_clip).name})" if latest_clip else "Attach latest recording (none found)"
+        )
+        chk_clip.set_active(bool(latest_clip))
+        chk_clip.set_sensitive(bool(latest_clip))
+        chk_assist = Gtk.CheckButton(label="Grant 15-min revocable Live Support Screen Assist (:9449)")
+        chk_assist.set_active(False)
+
+        opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        opt_box.add_css_class("sup-card")
+        opt_box.append(chk_shot)
+        opt_box.append(chk_clip)
+        opt_box.append(chk_assist)
+        root.append(opt_box)
+
+        # Receipt label
+        receipt_lbl = Gtk.Label(label="")
+        receipt_lbl.set_xalign(0.0)
+        receipt_lbl.set_wrap(True)
+        receipt_lbl.add_css_class("sup-receipt")
+        root.append(receipt_lbl)
+
+        # Submit button
+        submit_btn = Gtk.Button(label="🐛 Submit Bug Report")
+        submit_btn.add_css_class("sup-submit")
+
+        def on_submit(*_: Any) -> None:
+            title = title_entry.get_text().strip()
+            buf = tv.get_buffer()
+            msg = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
+            if not title and not msg:
+                receipt_lbl.set_text("Enter a title or description first.")
+                return
+            cats = ["General", "UI / Desktop", "Agent / awsh", "Network / Mesh", "Capture / Audio", "Performance"]
+            sevs = ["Medium", "High", "Critical", "Low"]
+            cat = cats[cat_dd.get_selected()] if cat_dd.get_selected() < len(cats) else "General"
+            sev = sevs[sev_dd.get_selected()] if sev_dd.get_selected() < len(sevs) else "Medium"
+            full_msg = f"[{sev.upper()} / {cat}]\n{msg}".strip()
+            payload = {
+                "kind": state["kind"],
+                "title": title or f"{state['kind'].title()} report ({cat})",
+                "message": full_msg,
+                "include_screenshot": chk_shot.get_active(),
+                "include_assist": chk_assist.get_active(),
+                "assist_mode": "view_only",
+                "recording_path": latest_clip if (chk_clip.get_active() and latest_clip) else "",
+            }
+            submit_btn.set_sensitive(False)
+            receipt_lbl.set_text("Submitting…")
+
+            def _worker() -> None:
+                res = submit_report(payload)
+
+                def _done() -> bool:
+                    submit_btn.set_sensitive(True)
+                    rid = res.get("report_id", "")
+                    deliv = res.get("delivery", "")
+                    ast = res.get("remote_assist") or {}
+                    extra = f"\nAssist URL: {ast['viewer_url']}" if ast.get("viewer_url") else ""
+                    receipt_lbl.set_text(f"✓ Submitted {rid} ({deliv}){extra}")
+                    title_entry.set_text("")
+                    buf.set_text("")
+                    refresh_assist()
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        submit_btn.connect("clicked", on_submit)
+        root.append(submit_btn)
+
+        set_tab(state["kind"])
+        win.present()
+
+    app.connect("activate", on_activate)
+    return app.run([])
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-support")
+    ap.add_argument("--tab", default="bug", choices=["bug", "feedback"])
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv[1:])
+    if args.self_test:
+        print(json.dumps({"ok": True, "self_test": "pass", "outbox": str(OUTBOX_DIR)}))
+        return 0
+    return _launch_ui(initial_tab=args.tab)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

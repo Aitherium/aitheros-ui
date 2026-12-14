@@ -1043,22 +1043,29 @@ def _resolve_darkglass_tokens(brand: Optional[Dict[str, Any]] = None, home: Opti
             "border": _valid_hex_color(b.get("border"), "#262D3D"),
         }
 
+    ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
+    preset_low = str(live.get("preset") or desk_theme.get("preset") or "").strip().lower()
+    is_uprize_shell = ui_shell_low in ("uprizeos", "uprize", "activity") or preset_low == "uprizeos"
+
     tokens: Dict[str, Any] = {
-        "tenant": "aitherium",
-        "kicker_brand": "AITHERIUM",
-        "bg_deep": "#07080B",
-        "bg_surface": "#0C0E13",
-        "bg_elevated": "#141824",
-        "accent": "#00E5FF",
-        "accent_alt": "#8B5CF6",
+        "tenant": "uprizeos" if is_uprize_shell else "aitherium",
+        "kicker_brand": "UPRIZEOS" if is_uprize_shell else "AITHERIUM",
+        "bg_deep": "#080A0C" if is_uprize_shell else "#07080B",
+        "bg_surface": "#141920" if is_uprize_shell else "#0C0E13",
+        "bg_elevated": "#1D2530" if is_uprize_shell else "#141824",
+        "accent": "#10B981" if is_uprize_shell else "#00E5FF",
+        "accent_alt": "#F97316" if is_uprize_shell else "#8B5CF6",
         "good": "#34D399",
         "warn": "#F59E0B",
         "urgent": "#F87171",
         "fg": "#F1F5F9",
         "fg_dim": "#CBD5E1",
         "muted": "#64748B",
-        "border": "#1E2433",
+        "border": "#1F2937" if is_uprize_shell else "#1E2433",
     }
+    raw_kb = str(live.get("kicker_brand") or "").strip()
+    if raw_kb:
+        tokens["kicker_brand"] = raw_kb.upper()
     if not bool(live.get("is_light", False)):
         for k in ("bg_deep", "bg_surface", "bg_elevated", "accent", "accent_alt", "good", "warn", "urgent", "fg", "fg_dim", "muted"):
             v = live.get(k) or desk_theme.get(k)
@@ -8340,9 +8347,9 @@ def _run_workspace_menu_popup() -> int:
         btn_ui_aith = Gtk.Button(label=("✓ " if not is_uprize_ui else "") + "◈ AitherOS")
         btn_ui_aith.add_css_class("primary-pill" if not is_uprize_ui else "user-action-btn")
         btn_ui_aith.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui aitheros"), a.quit()))
-        btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_ui else "") + "✦ UprizeOS (New)")
+        btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_ui else "") + "▲ UprizeOS")
         btn_ui_up.add_css_class("primary-pill" if is_uprize_ui else "user-action-btn")
-        btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
+        btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos"), a.quit()))
         ui_row.append(btn_ui_aith)
         ui_row.append(btn_ui_up)
         card.append(ui_row)

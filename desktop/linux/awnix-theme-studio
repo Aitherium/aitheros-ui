@@ -1501,6 +1501,16 @@ def run_studio_ui() -> int:
                         if initial_id == "aitherium-obsidian":
                             studio_accent = "#F4B740"
                         break
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_kb = str(dg.get("kicker_brand") or "").strip()
+                if raw_kb and kicker_brand != "GARGBOT":
+                    kicker_brand = raw_kb.upper()
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    studio_accent = raw_a.upper()
     except Exception:
         pass
     h_acc = studio_accent.lstrip("#")

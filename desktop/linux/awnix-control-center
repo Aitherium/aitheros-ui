@@ -2222,6 +2222,7 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     raw_brand = str(desk.get("brand") or "").strip()
     if raw_brand.lower() == "gargbot" or str(desk.get("tenant") or "").strip().lower() == "tnt_garg":
         tenant_slug = "gargbot"
+    ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
     preset = str(
         live.get("preset")
         or desk_theme.get("preset")
@@ -2230,6 +2231,8 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     ).strip().lower()
     if preset == "gargbot":
         tenant_slug = "gargbot"
+    elif tenant_slug != "gargbot" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
+        tenant_slug = "uprizeos"
 
     if tenant_slug == "gargbot":
         brand_name = "GargBot"
@@ -2253,18 +2256,18 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         brand_name = "UprizeOS"
         brand_kicker = "UPRIZEOS // CONTROL CENTER"
         defaults = {
-            "bg_deep": "#07080B",
-            "bg_base": "#090B10",
-            "bg_surface": "#0C0E13",
-            "bg_elevated": "#141824",
-            "fg": "#F1F5F9",
+            "bg_deep": "#080A0C",
+            "bg_base": "#0E1115",
+            "bg_surface": "#141920",
+            "bg_elevated": "#1D2530",
+            "fg": "#F3F6F9",
             "fg_dim": "#CBD5E1",
-            "muted": "#64748B",
-            "accent": "#00E5FF",
-            "accent_alt": "#8B5CF6",
+            "muted": "#7B8794",
+            "accent": "#10B981",
+            "accent_alt": "#F97316",
             "good": "#34D399",
             "warn": "#F59E0B",
-            "urgent": "#F87171",
+            "urgent": "#FB7185",
             "radius": 14,
         }
     else:

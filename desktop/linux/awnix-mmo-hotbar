@@ -2179,8 +2179,30 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
 
     def _on_activate(a: Gtk.Application) -> None:
+        live_acc = "#00E5FF"
+        live_bg = "#07080B"
+        try:
+            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        live_acc = raw_a.upper()
+                    raw_b = str(dg.get("bg_deep") or "").strip()
+                    if raw_b.startswith("#") and len(raw_b) == 7:
+                        live_bg = raw_b.upper()
+        except Exception:
+            pass
+        h_a = live_acc.lstrip("#")
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        dyn_css = CSS.decode("utf-8")
+        if live_acc != "#00E5FF":
+            dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+        if live_bg != "#07080B":
+            dyn_css = dyn_css.replace("#07080B", live_bg)
         prov = Gtk.CssProvider()
-        prov.load_from_data(CSS)
+        prov.load_from_data(dyn_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
