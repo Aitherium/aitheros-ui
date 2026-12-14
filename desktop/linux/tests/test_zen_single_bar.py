@@ -422,12 +422,32 @@ def test_tenant_taskbar_url_and_hypr_rules():
     assert "dock.set_margin_top(40)" in canvas_src
     assert "dock.set_margin_bottom(72)" not in canvas_src
 
-    # Device & Power pulldown locks horizontal width (no full-screen stretch) & supports inline Wi-Fi rescan/join
+    # Device & Power pulldown locks horizontal width (no full-screen stretch), uses Dark Glass & clean theme ID parsing
     sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
     assert "card_scroll.set_hexpand(False)" in sm_src
     assert "card_scroll.set_max_content_width(pop_w)" in sm_src
+    assert "dstack.set_hhomogeneous(False)" in sm_src
+    assert "sstack.set_hhomogeneous(False)" in sm_src
+    assert "stack.set_hhomogeneous(False)" in sm_src
+    assert "pe.set_placeholder_text(" not in sm_src
+    assert "hp_e.set_placeholder_text(" not in sm_src
+    assert "border-top: 2px solid rgba(0, 229, 255" in sm_src
     assert "nmcli dev wifi connect '{_s}'" not in sm_src
     assert "if len(seen_w) >= 5:" not in sm_src
+    assert "safe_kind_id = re.sub(" in sm_src, "Pulldown GApplication ID must sanitize colons (e.g. device:wifi)"
+    assert "import socket\n" in sm_src, "awnix-shell-mode must import socket at module level"
+    assert 'if "secured" in item else' in sm_src, "Wi-Fi row rendering must handle dicts without explicit 'secured' key"
+    assert "◫" not in sm_src.split("def _run_workspace_menu_popup")[1], "Workspace menu must not render tofu glyph ◫"
+
+    # Dict-shaped desktop.json['theme'] MUST return preset string, NEVER a 350-char Python dict repr (which blew up popup width to 1357px!)
+    with tempfile.TemporaryDirectory(prefix="awnix-theme-dict-") as td_t:
+        ht = Path(td_t)
+        (ht / ".config" / "awnix").mkdir(parents=True)
+        (ht / ".config" / "awnix" / "desktop.json").write_text(
+            json.dumps({"theme": {"preset": "aitherium-obsidian", "bg_deep": "#07080b", "accent": "#00e5ff"}}),
+            encoding="utf-8",
+        )
+        assert sm.read_active_theme_id(home=ht) == "aitherium-obsidian"
 
     # Top bar mode pill is compact ('TP') so nothing clips off the right edge
     for wb_path in (WAYBAR_JSONC, WAYBAR_UNIFIED_JSONC):

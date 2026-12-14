@@ -1,0 +1,1850 @@
+#!/usr/bin/env python3
+"""hyprland-share-picker — Aitherium Engineering Dark Glass ScreenCast Portal Picker.
+
+Drop-in protocol-compatible replacement for stock Qt `/usr/bin/hyprland-share-picker`
+invoked by `xdg-desktop-portal-hyprland` (1.3.6+).
+
+Wire protocol (`xdg-desktop-portal-hyprland`):
+  Input env:
+    XDPH_WINDOW_SHARING_LIST  `<id>[HC>]<class>[HT>]<title>[HE>]...`
+    WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE / XCURSOR_SIZE
+  Input flags:
+    --allow-token             Pre-enable "Allow restore token" switch
+    --no-fractional           Accepted for forward compatibility with xdph
+  Output (stdout, single line):
+    [SELECTION]<flags>/screen:<monitor_name>
+    [SELECTION]<flags>/window:<window_id>
+    [SELECTION]<flags>/region:<output>@<x>,<y>,<w>,<h>
+    (flags is `r` when restore token is enabled, empty otherwise;
+     nothing printed + exit code 1 when cancelled.)
+
+Standalone / verification modes:
+  hyprland-share-picker --preview [--tab screen|window|region] [--allow-token]
+  hyprland-share-picker --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Environment & Hyprland Helpers
+# ---------------------------------------------------------------------------
+
+
+def _rt_dir() -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = _rt_dir()
+    env["XDG_RUNTIME_DIR"] = str(rt)
+    if not env.get("WAYLAND_DISPLAY"):
+        for cand in sorted(rt.glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = cand.name
+                break
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hdir = rt / "hypr"
+        if hdir.is_dir():
+            for cand in sorted(
+                (p for p in hdir.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            ):
+                if (cand / ".socket.sock").exists():
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = cand.name
+                    break
+    lbin = str(Path.home() / ".local" / "bin")
+    path_parts = [p for p in env.get("PATH", "").split(":") if p]
+    if lbin not in path_parts:
+        env["PATH"] = f"{lbin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    return env
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Wire Protocol: Parse XDPH_WINDOW_SHARING_LIST, Slurp, and Format Selection
+# ---------------------------------------------------------------------------
+
+
+_OVERLAY_CLASS_PREFIXES: Tuple[str, ...] = (
+    "chrome-127.0.0.1__copilot_sidepanel",
+    "chrome-127.0.0.1__calendar",
+    "chrome-127.0.0.1__embed_taskbar",
+    "chrome-hlmfknhcfhjjngckfpacgleffckpmphe__",
+    "awnix-shell-",
+)
+
+_OVERLAY_EXACT_TITLES = frozenset(
+    {
+        "aither spirit",
+        "aither spirit trail",
+        "aither pinned fairy",
+        "aither nudge",
+        "aither swarm",
+        "awcopilot",
+        "aitheros calendar",
+    }
+)
+
+
+def parse_window_sharing_list(raw: str) -> List[Dict[str, Any]]:
+    """Parse `XDPH_WINDOW_SHARING_LIST` (`<id>[HC>]<class>[HT>]<title>[HE>]...`)."""
+    entries: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if not raw:
+        return entries
+
+    for chunk in raw.split("[HE>]"):
+        if not chunk:
+            continue
+        if "[HC>]" not in chunk:
+            continue
+        win_id, rest = chunk.split("[HC>]", 1)
+        win_id = win_id.strip()
+        if not win_id:
+            continue
+        if "[HT>]" in rest:
+            app_class, title = rest.split("[HT>]", 1)
+        else:
+            app_class, title = rest, ""
+        app_class = app_class.strip()
+        title = title.strip()
+        if win_id in seen_ids:
+            continue
+        seen_ids.add(win_id)
+        entries.append(
+            {
+                "id": win_id,
+                "class": app_class,
+                "title": title or app_class or f"Window {win_id}",
+                "workspace": "",
+                "workspace_id": 9999,
+                "width": 0,
+                "height": 0,
+                "focused": False,
+                "is_overlay": _is_overlay_window(app_class, title),
+            }
+        )
+    return entries
+
+
+def _is_overlay_window(app_class: str, title: str) -> bool:
+    cls_l = (app_class or "").strip().lower()
+    tit_l = (title or "").strip().lower()
+    if tit_l in _OVERLAY_EXACT_TITLES:
+        return True
+    if any(cls_l.startswith(pfx) for pfx in _OVERLAY_CLASS_PREFIXES):
+        return True
+    if cls_l == "desk" and tit_l in ("aither spirit", "aither", "aither nudge", "aither swarm"):
+        return True
+    return False
+
+
+def format_selection(kind: str, value: str, *, allow_token: bool = False) -> str:
+    """Emit exact `xdg-desktop-portal-hyprland` selection wire string."""
+    k = kind.strip().lower()
+    if k not in ("screen", "window", "region"):
+        raise ValueError(f"Unsupported selection kind: {kind!r}")
+    v = str(value or "").strip()
+    if not v:
+        raise ValueError(f"Empty selection value for kind {k!r}")
+    flags = "r" if allow_token else ""
+    return f"[SELECTION]{flags}/{k}:{v}"
+
+
+def parse_slurp_output(raw: str) -> Optional[str]:
+    """Parse `slurp -f "%o %x %y %w %h"` into `<output>@<x>,<y>,<w>,<h>`."""
+    line = (raw or "").strip().splitlines()[0].strip() if (raw or "").strip() else ""
+    if not line:
+        return None
+    parts = line.split()
+    if len(parts) < 5:
+        return None
+    output = parts[0].strip()
+    try:
+        x = int(float(parts[1]))
+        y = int(float(parts[2]))
+        w = int(float(parts[3]))
+        h = int(float(parts[4]))
+    except (TypeError, ValueError):
+        return None
+    if not output or w <= 0 or h <= 0:
+        return None
+    return f"{output}@{x},{y},{w},{h}"
+
+
+# ---------------------------------------------------------------------------
+# Hyprland Monitor & Window Enrichment
+# ---------------------------------------------------------------------------
+
+
+def normalize_monitors(raw_monitors: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalize `hyprctl monitors -j` output into display cards."""
+    out: List[Dict[str, Any]] = []
+    for idx, m in enumerate(raw_monitors):
+        if not isinstance(m, dict) or m.get("disabled"):
+            continue
+        name = str(m.get("name") or f"display-{idx}").strip()
+        phys_w = max(1, int(m.get("width") or 1920))
+        phys_h = max(1, int(m.get("height") or 1080))
+        scale = float(m.get("scale") or 1.0)
+        if scale <= 0:
+            scale = 1.0
+        # Hyprland JSON truncates 4/3 (1.333333) to 1.33 and 5/3 (1.666667) to 1.67
+        exact_scale = scale
+        for num, den in ((4, 3), (5, 3), (7, 6), (8, 5), (5, 4), (3, 2)):
+            frac = num / den
+            if abs(scale - frac) < 0.005:
+                exact_scale = frac
+                break
+        transform = int(m.get("transform") or 0)
+        if transform in (1, 3, 5, 7):
+            eff_w, eff_h = phys_h, phys_w
+        else:
+            eff_w, eff_h = phys_w, phys_h
+        logical_w = max(1, int(round(eff_w / exact_scale)))
+        logical_h = max(1, int(round(eff_h / exact_scale)))
+        refresh = float(m.get("refreshRate") or 60.0)
+        x = int(m.get("x") or 0)
+        y = int(m.get("y") or 0)
+        ws = m.get("activeWorkspace") if isinstance(m.get("activeWorkspace"), dict) else {}
+        ws_name = str(ws.get("name") or ws.get("id") or "")
+        make = str(m.get("make") or "").strip()
+        model = str(m.get("model") or "").strip()
+        desc = str(m.get("description") or "").strip()
+        hw_label = " ".join(p for p in (make, model) if p).strip() or desc or "Wayland Output"
+        out.append(
+            {
+                "index": idx,
+                "id": int(m.get("id") if m.get("id") is not None else idx),
+                "name": name,
+                "hw_label": hw_label,
+                "phys_w": phys_w,
+                "phys_h": phys_h,
+                "logical_w": logical_w,
+                "logical_h": logical_h,
+                "scale": scale,
+                "refresh": refresh,
+                "x": x,
+                "y": y,
+                "focused": bool(m.get("focused", False)),
+                "workspace": ws_name,
+            }
+        )
+    out.sort(key=lambda item: (not item["focused"], item["x"], item["y"], item["id"]))
+    return out
+
+
+def fetch_monitors() -> List[Dict[str, Any]]:
+    try:
+        raw = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.2,
+        )
+        parsed = json.loads(raw or "[]")
+        if isinstance(parsed, list):
+            mons = normalize_monitors(parsed)
+            if mons:
+                return mons
+    except Exception:
+        pass
+    return [
+        {
+            "index": 0,
+            "id": 0,
+            "name": "eDP-1",
+            "hw_label": "Primary Wayland Display",
+            "phys_w": 1920,
+            "phys_h": 1200,
+            "logical_w": 1920,
+            "logical_h": 1200,
+            "scale": 1.0,
+            "refresh": 60.0,
+            "x": 0,
+            "y": 0,
+            "focused": True,
+            "workspace": "1",
+        }
+    ]
+
+
+def fetch_hypr_clients() -> Tuple[List[Dict[str, Any]], str]:
+    """Return `(clients, active_address)` from `hyprctl` with short bounded timeouts."""
+    env = _hypr_env()
+    clients: List[Dict[str, Any]] = []
+    active_addr = ""
+    try:
+        raw_c = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        parsed = json.loads(raw_c or "[]")
+        if isinstance(parsed, list):
+            clients = [c for c in parsed if isinstance(c, dict)]
+    except Exception:
+        pass
+    try:
+        raw_a = subprocess.check_output(
+            ["hyprctl", "activewindow", "-j"],
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.6,
+        )
+        act = json.loads(raw_a or "{}")
+        if isinstance(act, dict):
+            active_addr = str(act.get("address") or "")
+    except Exception:
+        pass
+    return clients, active_addr
+
+
+def _human_app_label(app_class: str) -> str:
+    raw = (app_class or "").strip()
+    if not raw:
+        return "Application"
+    low = raw.lower()
+    if low.startswith("chrome-") and low.endswith("-default"):
+        if "copilot_sidepanel" in low:
+            return "Aither Copilot"
+        if "calendar" in low:
+            return "AitherOS Calendar"
+        if "strata" in low:
+            return "AitherStrata"
+        if "brain" in low:
+            return "AitherOS Brain"
+        if "uprize" in low:
+            return "UprizeOS"
+        if "aitherium" in low:
+            return "AitherOS WebApp"
+        return "Chromium App"
+    friendly = {
+        "chromium-browser": "Chromium",
+        "google-chrome": "Chrome",
+        "firefox": "Firefox",
+        "foot": "Foot Terminal",
+        "kitty": "Kitty",
+        "alacritty": "Alacritty",
+        "antigravity": "Antigravity",
+        "awnix-awsh": "AitherShell",
+        "desk": "Aither Desk",
+        "code": "VS Code",
+        "awcode": "Aither Code",
+        "vlc": "VLC Media Player",
+        "obs": "OBS Studio",
+        "discord": "Discord",
+    }
+    if low in friendly:
+        return friendly[low]
+    tail = raw.split(".")[-1]
+    return tail.replace("-", " ").replace("_", " ").strip().title() or raw
+
+
+def _app_monogram(app_class: str, app_label: str) -> str:
+    src = re.sub(r"[^A-Za-z0-9 ]+", " ", app_label or app_class or "WN").strip()
+    words = [w for w in src.split() if w]
+    if len(words) >= 2:
+        return (words[0][0] + words[1][0]).upper()
+    if words and len(words[0]) >= 2:
+        return words[0][:2].upper()
+    return (src[:2] or "WN").upper()
+
+
+def enrich_windows(
+    entries: Sequence[Dict[str, Any]],
+    hypr_clients: Sequence[Dict[str, Any]],
+    active_addr: str = "",
+) -> List[Dict[str, Any]]:
+    """Enrich `XDPH_WINDOW_SHARING_LIST` entries with live Hyprland workspace/size metadata."""
+    # Build lookup pools by (class_lower, title_lower) and class_lower
+    exact_pool: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    class_pool: Dict[str, List[Dict[str, Any]]] = {}
+    for c in hypr_clients:
+        if not isinstance(c, dict):
+            continue
+        cls_l = str(c.get("class") or "").strip().lower()
+        tit_l = str(c.get("title") or "").strip().lower()
+        exact_pool.setdefault((cls_l, tit_l), []).append(c)
+        class_pool.setdefault(cls_l, []).append(c)
+
+    used_addrs: set[str] = set()
+    enriched: List[Dict[str, Any]] = []
+
+    def _claim(cands: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        for c in cands:
+            addr = str(c.get("address") or "")
+            if addr and addr in used_addrs:
+                continue
+            if addr:
+                used_addrs.add(addr)
+            return c
+        return None
+
+    for idx, item in enumerate(entries):
+        rec = dict(item)
+        cls_l = str(rec.get("class") or "").strip().lower()
+        tit_l = str(rec.get("title") or "").strip().lower()
+        match = _claim(exact_pool.get((cls_l, tit_l), []))
+        if match is None:
+            match = _claim(class_pool.get(cls_l, []))
+
+        app_label = _human_app_label(str(rec.get("class") or ""))
+        rec["app_label"] = app_label
+        rec["monogram"] = _app_monogram(str(rec.get("class") or ""), app_label)
+        rec["orig_index"] = idx
+
+        if match is not None:
+            ws = match.get("workspace") if isinstance(match.get("workspace"), dict) else {}
+            ws_id = int(ws.get("id") or 0)
+            ws_name = str(ws.get("name") or (str(ws_id) if ws_id else ""))
+            sz = match.get("size") if isinstance(match.get("size"), list) else [0, 0]
+            rec["workspace"] = ws_name
+            rec["workspace_id"] = ws_id if ws_id > 0 else 9000
+            rec["width"] = int(sz[0]) if len(sz) >= 1 else 0
+            rec["height"] = int(sz[1]) if len(sz) >= 2 else 0
+            addr = str(match.get("address") or "")
+            rec["focused"] = bool(active_addr and addr == active_addr)
+            if ws_name.startswith("special:"):
+                rec["is_overlay"] = True
+        enriched.append(rec)
+
+    # Sort: focused first, then primary app windows by workspace, then overlays/helpers last
+    enriched.sort(
+        key=lambda r: (
+            bool(r.get("is_overlay", False)),
+            not bool(r.get("focused", False)),
+            int(r.get("workspace_id", 9999)),
+            str(r.get("app_label", "")).lower(),
+            int(r.get("orig_index", 0)),
+        )
+    )
+    return enriched
+
+
+def windows_from_hypr_clients(hypr_clients: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Synthesize preview entries from `hyprctl clients -j` when run in `--preview` mode."""
+    out: List[Dict[str, Any]] = []
+    for idx, c in enumerate(hypr_clients):
+        if not isinstance(c, dict) or not c.get("mapped"):
+            continue
+        addr = str(c.get("address") or f"{100000 + idx}")
+        try:
+            dec_id = str(int(addr, 16)) if addr.startswith("0x") else addr
+        except ValueError:
+            dec_id = str(100000 + idx)
+        app_cls = str(c.get("class") or "")
+        title = str(c.get("title") or app_cls or f"Window {dec_id}")
+        out.append(
+            {
+                "id": dec_id,
+                "class": app_cls,
+                "title": title,
+                "workspace": "",
+                "workspace_id": 9999,
+                "width": 0,
+                "height": 0,
+                "focused": False,
+                "is_overlay": _is_overlay_window(app_cls, title),
+            }
+        )
+    return out
+
+
+def filter_windows(windows: Sequence[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q:
+        return list(windows)
+    terms = [t for t in q.split() if t]
+    out: List[Dict[str, Any]] = []
+    for w in windows:
+        hay = " ".join(
+            [
+                str(w.get("title") or ""),
+                str(w.get("class") or ""),
+                str(w.get("app_label") or ""),
+                str(w.get("workspace") or ""),
+                str(w.get("id") or ""),
+            ]
+        ).lower()
+        if all(t in hay for t in terms):
+            out.append(w)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Theme & Tenant Resolution (Aitherium Engineering Dark Glass / GargBot / 12-Theme)
+# ---------------------------------------------------------------------------
+
+
+def _hex_to_rgb(hx: str, default: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
+    cleaned = (hx or "").strip().lstrip("#")
+    if len(cleaned) == 6:
+        try:
+            return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve active Dark Glass tokens & tenant identity from `~/.config/awnix` and `~/.aither`."""
+    h = (home or Path.home()).expanduser()
+    live = _read_json_dict(h / ".config" / "awnix" / "theme" / "darkglass-live.json")
+    desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
+    desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
+
+    # Detect tenant branding (GargBot / UprizeOS / Aitherium)
+    tenant_slug = "aitherium"
+    for fname in ("workspace.json", "tenant.json", "desk-tenant.json"):
+        doc = _read_json_dict(h / ".aither" / fname)
+        for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url"):
+            val = str(doc.get(key) or "").strip().lower()
+            if not val:
+                continue
+            if "garg" in val:
+                tenant_slug = "gargbot"
+                break
+            if "uprize" in val:
+                tenant_slug = "uprizeos"
+                break
+        if tenant_slug != "aitherium":
+            break
+
+    preset = str(live.get("preset") or desk_theme.get("preset") or "aitherium-obsidian").strip().lower()
+    if preset == "gargbot":
+        tenant_slug = "gargbot"
+
+    if tenant_slug == "gargbot":
+        brand_kicker = "GARGBOT // SCREENCAST PORTAL"
+        defaults = {
+            "bg_deep": "#0D1117",
+            "bg_base": "#0F1520",
+            "bg_surface": "#111827",
+            "bg_elevated": "#1A2336",
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": "#F4B740",
+            "accent_alt": "#3B82F6",
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "radius": 12,
+        }
+    elif tenant_slug == "uprizeos":
+        brand_kicker = "UPRIZEOS // SCREENCAST PORTAL"
+        defaults = {
+            "bg_deep": "#07080B",
+            "bg_base": "#090B10",
+            "bg_surface": "#0C0E13",
+            "bg_elevated": "#141824",
+            "fg": "#F1F5F9",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": "#00E5FF",
+            "accent_alt": "#8B5CF6",
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "radius": 12,
+        }
+    else:
+        brand_kicker = "AITHERIUM // SCREENCAST PORTAL"
+        defaults = {
+            "bg_deep": "#07080B",
+            "bg_base": "#090B10",
+            "bg_surface": "#0C0E13",
+            "bg_elevated": "#141824",
+            "fg": "#F1F5F9",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": "#00E5FF",
+            "accent_alt": "#8B5CF6",
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "radius": 12,
+        }
+
+    # Merge live darkglass tokens (unless explicitly light theme — keep Dark Glass obsidian)
+    merged = dict(defaults)
+    if tenant_slug != "gargbot" and not bool(live.get("is_light", False)):
+        for k in ("bg_deep", "bg_base", "bg_surface", "bg_elevated", "fg", "fg_dim", "muted", "accent", "accent_alt", "good", "warn", "urgent"):
+            v = live.get(k) or desk_theme.get(k)
+            if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):
+                merged[k] = v.strip()
+
+    merged["tenant"] = tenant_slug
+    merged["preset"] = preset
+    merged["kicker"] = brand_kicker
+    return merged
+
+
+def build_css(theme: Dict[str, Any]) -> bytes:
+    """Build Aitherium Engineering Dark Glass GTK4 stylesheet."""
+    bg_deep = theme["bg_deep"]
+    bg_surface = theme["bg_surface"]
+    bg_elev = theme["bg_elevated"]
+    fg = theme["fg"]
+    fg_dim = theme["fg_dim"]
+    muted = theme["muted"]
+    accent = theme["accent"]
+    good = theme["good"]
+    urgent = theme["urgent"]
+
+    dr, dg, db = _hex_to_rgb(bg_deep, (7, 8, 11))
+    sr, sg, sb = _hex_to_rgb(bg_surface, (12, 14, 19))
+    er, eg, eb = _hex_to_rgb(bg_elev, (20, 24, 36))
+    ar, ag, ab = _hex_to_rgb(accent, (0, 229, 255))
+    gr, gg, gb = _hex_to_rgb(good, (52, 211, 153))
+    ur, ug, ub = _hex_to_rgb(urgent, (248, 113, 113))
+
+    css = f"""
+    window, window.background {{
+        background: transparent;
+        background-color: transparent;
+    }}
+    window * {{
+        outline: none;
+        outline-width: 0px;
+        box-shadow: none;
+    }}
+    button {{
+        background-image: none;
+        box-shadow: none;
+    }}
+    .sp-scrim {{
+        background-color: rgba(4, 6, 10, 0.56);
+    }}
+    .sp-card {{
+        background-color: rgba({dr}, {dg}, {db}, 0.95);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-top: 2px solid rgba({ar}, {ag}, {ab}, 0.72);
+        border-radius: 14px;
+        padding: 18px 20px 16px 20px;
+        color: {fg};
+        font-family: "Inter", "Noto Sans", sans-serif;
+    }}
+    .sp-kicker {{
+        color: {accent};
+        font-family: "JetBrains Mono", "Fira Code", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 1.5px;
+    }}
+    .sp-title {{
+        color: #F8FAFC;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 16px;
+        font-weight: 700;
+    }}
+    .sp-subtitle {{
+        color: {muted};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+    }}
+    .sp-status-pill {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.10);
+        border: 1px solid rgba({gr}, {gg}, {gb}, 0.34);
+        border-radius: 999px;
+        padding: 3px 9px;
+        color: {good};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+    }}
+    .sp-close-btn {{
+        background-color: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 8px;
+        color: {fg_dim};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11px;
+        font-weight: 700;
+        min-width: 30px;
+        min-height: 28px;
+        padding: 0 8px;
+    }}
+    .sp-close-btn:hover {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.14);
+        border-color: rgba({ur}, {ug}, {ub}, 0.50);
+        color: #FFFFFF;
+    }}
+    .sp-tab-bar {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 4px;
+    }}
+    .sp-tab {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        color: #94A3B8;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 7px 12px;
+        min-height: 32px;
+    }}
+    .sp-tab:hover {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: #F1F5F9;
+    }}
+    .sp-tab.active {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.13);
+        border-color: rgba({ar}, {ag}, {ab}, 0.42);
+        color: {accent};
+    }}
+    .sp-tab-count {{
+        background-color: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 999px;
+        padding: 1px 6px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        color: #94A3B8;
+    }}
+    .sp-tab.active .sp-tab-count {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.18);
+        border-color: rgba({ar}, {ag}, {ab}, 0.36);
+        color: {accent};
+    }}
+    .sp-keycap {{
+        color: {muted};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9px;
+        background-color: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 4px;
+        padding: 1px 5px;
+    }}
+    .sp-mon-card {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 12px;
+        padding: 12px;
+        color: {fg};
+    }}
+    .sp-mon-card:hover, .sp-mon-card:focus {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba({ar}, {ag}, {ab}, 0.62);
+    }}
+    .sp-mon-preview-frame {{
+        background-color: #05070B;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
+    }}
+    .sp-mon-placeholder {{
+        color: {muted};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11px;
+        letter-spacing: 1.0px;
+    }}
+    .sp-mon-name {{
+        color: #F8FAFC;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 14px;
+        font-weight: 700;
+    }}
+    .sp-mon-hw {{
+        color: #94A3B8;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 11px;
+    }}
+    .sp-mon-meta {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+    }}
+    .sp-pill {{
+        background-color: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        padding: 2px 7px;
+        color: {fg_dim};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    .sp-pill-accent {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.12);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.36);
+        border-radius: 6px;
+        padding: 2px 7px;
+        color: {accent};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+    }}
+    .sp-pill-good {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.12);
+        border: 1px solid rgba({gr}, {gg}, {gb}, 0.38);
+        border-radius: 6px;
+        padding: 2px 7px;
+        color: {good};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+    }}
+    .sp-cta-chip {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.42);
+        border-radius: 7px;
+        padding: 4px 10px;
+        color: {accent};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    .sp-search-row {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 9px;
+        padding: 4px 10px;
+    }}
+    .sp-search-row:focus-within {{
+        border-color: rgba({ar}, {ag}, {ab}, 0.52);
+    }}
+    entry.sp-search-entry {{
+        background: transparent;
+        background-color: transparent;
+        border: none;
+        color: #F8FAFC;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11.5px;
+        caret-color: {accent};
+        min-height: 28px;
+    }}
+    .sp-sec-lbl {{
+        color: {muted};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 1.2px;
+        padding: 4px 2px 2px 2px;
+    }}
+    .sp-win-row {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 9px;
+        padding: 8px 11px;
+        color: {fg};
+    }}
+    .sp-win-row:hover, .sp-win-row:focus {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba({ar}, {ag}, {ab}, 0.52);
+    }}
+    .sp-win-row.focused-win {{
+        border-color: rgba({gr}, {gg}, {gb}, 0.34);
+    }}
+    .sp-monogram {{
+        background-color: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 7px;
+        color: {accent};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+        min-width: 32px;
+        min-height: 32px;
+    }}
+    .sp-win-title {{
+        color: #F1F5F9;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 12.5px;
+        font-weight: 600;
+    }}
+    .sp-win-meta {{
+        color: {muted};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+    }}
+    .sp-row-cta {{
+        background-color: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        padding: 3px 9px;
+        color: #94A3B8;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    .sp-win-row:hover .sp-row-cta, .sp-win-row:focus .sp-row-cta {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border-color: rgba({ar}, {ag}, {ab}, 0.45);
+        color: {accent};
+    }}
+    .sp-region-panel {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 34px 28px;
+    }}
+    .sp-region-glyph {{
+        color: {accent};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 28px;
+        font-weight: 400;
+    }}
+    .sp-primary-btn {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.16);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.58);
+        border-radius: 9px;
+        color: #F8FAFC;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 12.5px;
+        font-weight: 700;
+        padding: 10px 18px;
+        min-height: 38px;
+    }}
+    .sp-primary-btn:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.26);
+        border-color: {accent};
+        color: #FFFFFF;
+    }}
+    .sp-ghost-btn {{
+        background-color: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 8px;
+        color: {fg_dim};
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 11.5px;
+        font-weight: 600;
+        padding: 6px 14px;
+        min-height: 30px;
+    }}
+    .sp-ghost-btn:hover {{
+        background-color: rgba(255, 255, 255, 0.09);
+        border-color: rgba(255, 255, 255, 0.20);
+        color: #FFFFFF;
+    }}
+    .sp-divider {{
+        background-color: rgba(255, 255, 255, 0.08);
+        min-height: 1px;
+    }}
+    .sp-footer-lbl {{
+        color: #E2E8F0;
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .sp-footer-hint {{
+        color: #8292A8;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+    }}
+    .sp-warn-lbl {{
+        color: #FBBF24;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+    }}
+    switch {{
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 999px;
+        min-width: 38px;
+        min-height: 20px;
+    }}
+    switch:checked {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.30);
+        border-color: rgba({ar}, {ag}, {ab}, 0.65);
+    }}
+    switch slider {{
+        background-color: #F8FAFC;
+        background-image: none;
+        border-radius: 999px;
+        min-width: 14px;
+        min-height: 14px;
+    }}
+    scrollbar {{
+        background-color: transparent;
+        border: none;
+    }}
+    scrollbar slider {{
+        background-color: rgba(255, 255, 255, 0.18);
+        border-radius: 4px;
+        min-width: 5px;
+        min-height: 28px;
+    }}
+    scrollbar slider:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.45);
+    }}
+    """
+    return css.encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Async Monitor Thumbnail Capture (Zero Startup Block, Zero Recursion)
+# ---------------------------------------------------------------------------
+
+
+def _capture_monitor_thumb_bytes(monitor_name: str, scale: float = 0.28) -> Optional[bytes]:
+    """Capture a lightweight scaled preview of *monitor_name* via `grim`."""
+    grim = shutil.which("grim")
+    if not grim or not monitor_name:
+        return None
+    env = _hypr_env()
+    for fmt_args in (
+        ["-t", "jpeg", "-q", "82"],
+        ["-t", "png"],
+    ):
+        try:
+            res = subprocess.run(
+                [grim, "-o", monitor_name, "-s", f"{scale:.2f}", *fmt_args, "-"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=1.4,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout and len(res.stdout) > 256:
+                return res.stdout
+        except Exception:
+            continue
+    return None
+
+
+def _run_slurp_region(accent_hex: str) -> Optional[str]:
+    """Invoke Dark-Glass-styled `slurp` and return `<output>@<x>,<y>,<w>,<h>` or None."""
+    slurp = shutil.which("slurp")
+    if not slurp:
+        return None
+    acc = (accent_hex or "#00E5FF").strip().lstrip("#")
+    if len(acc) != 6:
+        acc = "00E5FF"
+    cmd = [
+        slurp,
+        "-d",
+        "-F",
+        "JetBrains Mono",
+        "-b",
+        "#07080Baa",
+        "-c",
+        f"#{acc}ee",
+        "-s",
+        f"#{acc}18",
+        "-B",
+        "#0C0E13dd",
+        "-w",
+        "1",
+        "-f",
+        "%o %x %y %w %h",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=_hypr_env(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return parse_slurp_output(res.stdout)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# GTK4 + Gtk4LayerShell Interactive Picker UI
+# ---------------------------------------------------------------------------
+
+
+def _import_gtk4():
+    env = _hypr_env()
+    for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
+        if env.get(k):
+            os.environ[k] = env[k]
+    for lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+        try:
+            ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+            break
+        except OSError:
+            continue
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    return Gtk, Gdk, Gio, GLib, Pango, layer_shell
+
+
+def run_picker_ui(
+    *,
+    allow_token_default: bool = False,
+    initial_tab: str = "screen",
+    preview_mode: bool = False,
+) -> int:
+    """Display the Aitherium Engineering Dark Glass ScreenCast picker."""
+    monitors = fetch_monitors()
+    raw_sharing_list = os.environ.get("XDPH_WINDOW_SHARING_LIST", "")
+    raw_windows = parse_window_sharing_list(raw_sharing_list)
+    hypr_clients, active_addr = fetch_hypr_clients()
+    if preview_mode and not raw_windows:
+        raw_windows = windows_from_hypr_clients(hypr_clients)
+    windows = enrich_windows(raw_windows, hypr_clients, active_addr=active_addr)
+    theme = resolve_theme_and_brand()
+
+    # Kick off clean monitor thumbnail capture BEFORE mapping the picker window
+    # so thumbnails never show a recursive image of the picker itself.
+    thumb_cache: Dict[str, Optional[bytes]] = {}
+    thumb_callbacks: Dict[str, Any] = {}
+    thumb_lock = threading.Lock()
+
+    def _bg_capture_thumbs() -> None:
+        for mon in monitors:
+            mname = str(mon["name"])
+            img = _capture_monitor_thumb_bytes(mname, scale=0.28 if len(monitors) == 1 else 0.22)
+            with thumb_lock:
+                thumb_cache[mname] = img
+                cb = thumb_callbacks.get(mname)
+            if cb is not None and img:
+                cb(img)
+
+    threading.Thread(target=_bg_capture_thumbs, daemon=True).start()
+
+    Gtk, Gdk, Gio, GLib, Pango, LayerShell = _import_gtk4()
+
+    state: Dict[str, Any] = {
+        "selection": None,
+        "allow_token": bool(allow_token_default),
+        "active_tab": initial_tab if initial_tab in ("screen", "window", "region") else "screen",
+        "filter_text": "",
+        "region_note": "",
+        "slurp_running": False,
+    }
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.sharepicker.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Any) -> None:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            css_prov = Gtk.CssProvider()
+            css_prov.load_from_data(build_css(theme))
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                css_prov,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER,
+            )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Aitherium ScreenCast Picker")
+        win.set_decorated(False)
+
+        use_layer = LayerShell is not None and LayerShell.is_supported()
+        if use_layer:
+            win.set_resizable(True)
+            LayerShell.init_for_window(win)
+            LayerShell.set_namespace(win, "awnix-share-picker")
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+            LayerShell.set_exclusive_zone(win, -1)
+            for edge in (
+                LayerShell.Edge.TOP,
+                LayerShell.Edge.BOTTOM,
+                LayerShell.Edge.LEFT,
+                LayerShell.Edge.RIGHT,
+            ):
+                LayerShell.set_anchor(win, edge, True)
+        else:
+            win.set_resizable(False)
+            win.set_default_size(740, 560)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        backdrop.set_halign(Gtk.Align.FILL)
+        backdrop.set_valign(Gtk.Align.FILL)
+        if use_layer:
+            backdrop.add_css_class("sp-scrim")
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("sp-card")
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.CENTER)
+        card.set_hexpand(True)
+        card.set_vexpand(True)
+        card.set_size_request(740, -1)
+
+        def _commit_selection(kind: str, val: str) -> None:
+            state["selection"] = format_selection(kind, val, allow_token=bool(state["allow_token"]))
+            win.close()
+
+        def _cancel() -> None:
+            state["selection"] = None
+            win.close()
+
+        # ── Header ──────────────────────────────────────────────────────────
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_left.set_hexpand(True)
+
+        kicker = Gtk.Label(label=f"◈ {theme['kicker']}")
+        kicker.add_css_class("sp-kicker")
+        kicker.set_xalign(0.0)
+        hdr_left.append(kicker)
+
+        title = Gtk.Label(label="Select Display Capture Source")
+        title.add_css_class("sp-title")
+        title.set_xalign(0.0)
+        hdr_left.append(title)
+
+        mon_word = "Display" if len(monitors) == 1 else "Displays"
+        win_word = "Window" if len(windows) == 1 else "Windows"
+        sub = Gtk.Label(
+            label=f"{len(monitors)} {mon_word}  ·  {len(windows)} {win_word}  ·  Wayland PipeWire"
+        )
+        sub.add_css_class("sp-subtitle")
+        sub.set_xalign(0.0)
+        hdr_left.append(sub)
+        hdr.append(hdr_left)
+
+        hdr_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_right.set_valign(Gtk.Align.START)
+        status_pill = Gtk.Label(label="● PIPEWIRE READY")
+        status_pill.add_css_class("sp-status-pill")
+        hdr_right.append(status_pill)
+
+        close_btn = Gtk.Button(label="✕")
+        close_btn.add_css_class("sp-close-btn")
+        close_btn.set_tooltip_text("Cancel screen share (Esc)")
+        close_btn.connect("clicked", lambda *_: _cancel())
+        hdr_right.append(close_btn)
+        hdr.append(hdr_right)
+        card.append(hdr)
+
+        # ── Segmented Tab Bar (Screen | Window | Region) ────────────────────
+        tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_bar.add_css_class("sp-tab-bar")
+        tab_bar.set_homogeneous(True)
+        tab_btns: Dict[str, Any] = {}
+
+        stack = Gtk.Stack()
+        stack.set_vhomogeneous(False)
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        stack.set_transition_duration(110)
+
+        def _make_tab_btn(key: str, glyph: str, label_txt: str, count_txt: str, _shortcut: str):
+            btn = Gtk.Button()
+            btn.add_css_class("sp-tab")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            row.set_halign(Gtk.Align.CENTER)
+            g_lbl = Gtk.Label(label=glyph)
+            t_lbl = Gtk.Label(label=label_txt)
+            c_lbl = Gtk.Label(label=count_txt)
+            c_lbl.add_css_class("sp-tab-count")
+            row.append(g_lbl)
+            row.append(t_lbl)
+            row.append(c_lbl)
+            btn.set_child(row)
+            return btn
+
+        # ── Tab 1: Screen ───────────────────────────────────────────────────
+        screen_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        screen_grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        screen_grid.set_column_homogeneous(True)
+        first_screen_btn: List[Any] = [None]
+
+        cols = 1 if len(monitors) <= 1 else 2
+        preview_h = 228 if cols == 1 else 146
+
+        for idx, mon in enumerate(monitors):
+            mname = str(mon["name"])
+            btn = Gtk.Button()
+            btn.add_css_class("sp-mon-card")
+            btn.set_hexpand(True)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+            # Live thumbnail frame
+            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            frame.add_css_class("sp-mon-preview-frame")
+            if hasattr(frame, "set_overflow") and hasattr(Gtk, "Overflow"):
+                frame.set_overflow(Gtk.Overflow.HIDDEN)
+            frame.set_size_request(-1, preview_h)
+            frame.set_hexpand(True)
+
+            preview_stack = Gtk.Stack()
+            preview_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            preview_stack.set_transition_duration(140)
+            preview_stack.set_hexpand(True)
+            preview_stack.set_vexpand(True)
+
+            ph_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            ph_box.set_halign(Gtk.Align.CENTER)
+            ph_box.set_valign(Gtk.Align.CENTER)
+            ph_box.set_hexpand(True)
+            ph_box.set_vexpand(True)
+            ph_main = Gtk.Label(label=f"▢  {mname}  ·  {mon['logical_w']}×{mon['logical_h']}")
+            ph_main.add_css_class("sp-mon-placeholder")
+            ph_sub = Gtk.Label(label="CAPTURING LIVE DISPLAY PREVIEW...")
+            ph_sub.add_css_class("sp-footer-hint")
+            ph_box.append(ph_main)
+            ph_box.append(ph_sub)
+            preview_stack.add_named(ph_box, "placeholder")
+
+            pic = Gtk.Picture()
+            pic.set_can_shrink(True)
+            pic.set_hexpand(True)
+            pic.set_vexpand(True)
+            if hasattr(Gtk, "ContentFit"):
+                pic.set_content_fit(Gtk.ContentFit.COVER)
+            preview_stack.add_named(pic, "image")
+            preview_stack.set_visible_child_name("placeholder")
+            frame.append(preview_stack)
+            vbox.append(frame)
+
+            def _apply_thumb_bytes(
+                img_bytes: bytes,
+                _pic: Any = pic,
+                _pstack: Any = preview_stack,
+            ) -> bool:
+                try:
+                    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(img_bytes))
+                    _pic.set_paintable(tex)
+                    _pstack.set_visible_child_name("image")
+                except Exception:
+                    pass
+                return False
+
+            with thumb_lock:
+                existing_img = thumb_cache.get(mname)
+                if existing_img:
+                    GLib.idle_add(_apply_thumb_bytes, existing_img)
+                else:
+                    thumb_callbacks[mname] = lambda b, fn=_apply_thumb_bytes: GLib.idle_add(fn, b)
+
+            # Metadata row
+            meta_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            left_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            left_info.set_hexpand(True)
+
+            name_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            n_lbl = Gtk.Label(label=f"Screen {mon['id']} · {mname}")
+            n_lbl.add_css_class("sp-mon-name")
+            n_lbl.set_xalign(0.0)
+            name_row.append(n_lbl)
+            if mon.get("focused"):
+                f_pill = Gtk.Label(label="FOCUSED")
+                f_pill.add_css_class("sp-pill-good")
+                name_row.append(f_pill)
+            if mon.get("workspace"):
+                w_pill = Gtk.Label(label=f"WS {mon['workspace']}")
+                w_pill.add_css_class("sp-pill")
+                name_row.append(w_pill)
+            left_info.append(name_row)
+
+            hw_lbl = Gtk.Label(label=str(mon["hw_label"]))
+            hw_lbl.add_css_class("sp-mon-hw")
+            hw_lbl.set_xalign(0.0)
+            hw_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            left_info.append(hw_lbl)
+
+            scale_str = f"{mon['scale']:.2f}".rstrip("0").rstrip(".")
+            hz_str = f"{mon['refresh']:.0f}Hz"
+            tele = (
+                f"{mon['logical_w']}×{mon['logical_h']} logical  ·  "
+                f"{mon['phys_w']}×{mon['phys_h']} @ {hz_str}  ·  "
+                f"{scale_str}×  ·  ({mon['x']}, {mon['y']})"
+            )
+            t_lbl = Gtk.Label(label=tele)
+            t_lbl.add_css_class("sp-mon-meta")
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            left_info.append(t_lbl)
+            meta_top.append(left_info)
+
+            cta = Gtk.Label(label="SHARE DISPLAY →")
+            cta.add_css_class("sp-cta-chip")
+            cta.set_valign(Gtk.Align.CENTER)
+            meta_top.append(cta)
+
+            vbox.append(meta_top)
+            btn.set_child(vbox)
+            btn.connect("clicked", lambda _b, name=mname: _commit_selection("screen", name))
+
+            if first_screen_btn[0] is None:
+                first_screen_btn[0] = btn
+            screen_grid.attach(btn, idx % cols, idx // cols, 1, 1)
+
+        screen_box.append(screen_grid)
+        stack.add_named(screen_box, "screen")
+
+        # ── Tab 2: Window ───────────────────────────────────────────────────
+        win_tab_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        win_tab_box.set_vexpand(True)
+
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        search_row.add_css_class("sp-search-row")
+        s_icon = Gtk.Label(label="⌕")
+        s_icon.add_css_class("sp-subtitle")
+        search_entry = Gtk.Entry()
+        search_entry.add_css_class("sp-search-entry")
+        search_entry.set_hexpand(True)
+        search_entry.set_placeholder_text("Filter windows by title, app, or workspace...")
+        match_lbl = Gtk.Label(label=f"{len(windows)} windows")
+        match_lbl.add_css_class("sp-subtitle")
+        search_row.append(s_icon)
+        search_row.append(search_entry)
+        search_row.append(match_lbl)
+        win_tab_box.append(search_row)
+
+        win_scroll = Gtk.ScrolledWindow()
+        win_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        win_scroll.set_vexpand(True)
+        win_scroll.set_min_content_height(340)
+        win_scroll.set_max_content_height(410)
+        win_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        win_scroll.set_child(win_list_box)
+        win_tab_box.append(win_scroll)
+
+        filtered_windows_ref: List[List[Dict[str, Any]]] = [list(windows)]
+
+        def _render_window_list(query: str = "") -> None:
+            child = win_list_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                win_list_box.remove(child)
+                child = nxt
+
+            matches = filter_windows(windows, query)
+            filtered_windows_ref[0] = matches
+            if query.strip():
+                match_lbl.set_text(f"{len(matches)} / {len(windows)}")
+            else:
+                match_lbl.set_text(f"{len(windows)} windows")
+
+            if not matches:
+                empty = Gtk.Label(
+                    label="No matching Wayland windows." if windows else "No shareable windows reported by compositor."
+                )
+                empty.add_css_class("sp-subtitle")
+                empty.set_margin_top(28)
+                win_list_box.append(empty)
+                return
+
+            overlay_header_shown = False
+            primary_header_shown = False
+            has_primary = any(not w.get("is_overlay") for w in matches)
+            has_overlay = any(w.get("is_overlay") for w in matches)
+
+            for w in matches:
+                if has_primary and has_overlay:
+                    if not w.get("is_overlay") and not primary_header_shown:
+                        sec = Gtk.Label(label="APPLICATIONS")
+                        sec.add_css_class("sp-sec-lbl")
+                        sec.set_xalign(0.0)
+                        win_list_box.append(sec)
+                        primary_header_shown = True
+                    elif w.get("is_overlay") and not overlay_header_shown:
+                        sec = Gtk.Label(label="SHELL & OVERLAYS")
+                        sec.add_css_class("sp-sec-lbl")
+                        sec.set_xalign(0.0)
+                        win_list_box.append(sec)
+                        overlay_header_shown = True
+
+                btn = Gtk.Button()
+                btn.add_css_class("sp-win-row")
+                if w.get("focused"):
+                    btn.add_css_class("focused-win")
+
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+
+                mono = Gtk.Label(label=str(w.get("monogram") or "WN"))
+                mono.add_css_class("sp-monogram")
+                mono.set_valign(Gtk.Align.CENTER)
+                row.append(mono)
+
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info.set_hexpand(True)
+                t_lbl = Gtk.Label(label=str(w.get("title") or w.get("app_label") or "Window"))
+                t_lbl.add_css_class("sp-win-title")
+                t_lbl.set_xalign(0.0)
+                t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                t_lbl.set_max_width_chars(54)
+                info.append(t_lbl)
+
+                meta_parts = [str(w.get("app_label") or w.get("class") or "app")]
+                if w.get("workspace"):
+                    meta_parts.append(f"WS {w['workspace']}")
+                if int(w.get("width") or 0) > 0 and int(w.get("height") or 0) > 0:
+                    meta_parts.append(f"{w['width']}×{w['height']}")
+                meta_parts.append(f"#{w['id']}")
+                m_lbl = Gtk.Label(label="  ·  ".join(meta_parts))
+                m_lbl.add_css_class("sp-win-meta")
+                m_lbl.set_xalign(0.0)
+                m_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                info.append(m_lbl)
+                row.append(info)
+
+                right_meta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                right_meta.set_valign(Gtk.Align.CENTER)
+                if w.get("focused"):
+                    ap = Gtk.Label(label="ACTIVE")
+                    ap.add_css_class("sp-pill-good")
+                    right_meta.append(ap)
+                share_cue = Gtk.Label(label="Share →")
+                share_cue.add_css_class("sp-row-cta")
+                right_meta.append(share_cue)
+                row.append(right_meta)
+
+                btn.set_child(row)
+                wid = str(w["id"])
+                btn.connect("clicked", lambda _b, w_id=wid: _commit_selection("window", w_id))
+                win_list_box.append(btn)
+
+        def _on_search_changed(ent: Any) -> None:
+            state["filter_text"] = ent.get_text()
+            _render_window_list(state["filter_text"])
+
+        def _on_search_activate(_ent: Any) -> None:
+            if filtered_windows_ref[0]:
+                _commit_selection("window", str(filtered_windows_ref[0][0]["id"]))
+
+        search_entry.connect("changed", _on_search_changed)
+        search_entry.connect("activate", _on_search_activate)
+        _render_window_list("")
+        stack.add_named(win_tab_box, "window")
+
+        # ── Tab 3: Region ───────────────────────────────────────────────────
+        region_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        region_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        region_panel.add_css_class("sp-region-panel")
+        region_panel.set_halign(Gtk.Align.FILL)
+        region_panel.set_valign(Gtk.Align.CENTER)
+
+        r_glyph = Gtk.Label(label="✛")
+        r_glyph.add_css_class("sp-region-glyph")
+        region_panel.append(r_glyph)
+
+        r_title = Gtk.Label(label="Capture Custom Pixel Region")
+        r_title.add_css_class("sp-title")
+        region_panel.append(r_title)
+
+        r_desc = Gtk.Label(
+            label="Hides this modal and launches the Wayland Dark Glass crosshair selector across any display.\nPress Esc during selection to return without aborting the stream."
+        )
+        r_desc.add_css_class("sp-mon-hw")
+        r_desc.set_justify(Gtk.Justification.CENTER)
+        r_desc.set_wrap(True)
+        region_panel.append(r_desc)
+
+        mon_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mon_pills.set_halign(Gtk.Align.CENTER)
+        for mon in monitors:
+            mp = Gtk.Label(label=f"{mon['name']} · {mon['logical_w']}×{mon['logical_h']}")
+            mp.add_css_class("sp-pill")
+            mon_pills.append(mp)
+        region_panel.append(mon_pills)
+
+        region_status = Gtk.Label(label="")
+        region_status.add_css_class("sp-warn-lbl")
+        region_status.set_visible(False)
+        region_panel.append(region_status)
+
+        region_btn = Gtk.Button(label="⬚   Select Region with Crosshair")
+        region_btn.add_css_class("sp-primary-btn")
+        region_btn.set_halign(Gtk.Align.CENTER)
+
+        def _launch_region_select(*_: Any) -> None:
+            if state["slurp_running"]:
+                return
+            if not shutil.which("slurp"):
+                region_status.set_text("slurp is not installed — select a Screen or Window instead.")
+                region_status.set_visible(True)
+                return
+            state["slurp_running"] = True
+            region_status.set_visible(False)
+            a.hold()
+            win.set_visible(False)
+
+            def _run_bg() -> None:
+                time.sleep(0.14)
+                reg = _run_slurp_region(theme["accent"])
+
+                def _finish() -> bool:
+                    try:
+                        state["slurp_running"] = False
+                        if reg:
+                            _commit_selection("region", reg)
+                        else:
+                            region_status.set_text("Selection cancelled — draw again or switch to Screen / Window.")
+                            region_status.set_visible(True)
+                            win.set_visible(True)
+                            win.present()
+                    finally:
+                        a.release()
+                    return False
+
+                GLib.idle_add(_finish)
+
+            threading.Thread(target=_run_bg, daemon=True).start()
+
+        region_btn.connect("clicked", _launch_region_select)
+        region_panel.append(region_btn)
+        region_box.append(region_panel)
+        stack.add_named(region_box, "region")
+
+        # ── Tab switching wiring ────────────────────────────────────────────
+        def _set_tab(tab_name: str) -> None:
+            if tab_name not in ("screen", "window", "region"):
+                return
+            state["active_tab"] = tab_name
+            stack.set_visible_child_name(tab_name)
+            for k, b in tab_btns.items():
+                if k == tab_name:
+                    b.add_css_class("active")
+                else:
+                    b.remove_css_class("active")
+            if tab_name == "window":
+                search_entry.grab_focus()
+            elif tab_name == "screen" and first_screen_btn[0] is not None:
+                first_screen_btn[0].grab_focus()
+            elif tab_name == "region":
+                region_btn.grab_focus()
+
+        for key, glyph, lbl, cnt, sc in (
+            ("screen", "▢", "Screen", str(len(monitors)), "1"),
+            ("window", "◫", "Window", str(len(windows)), "2"),
+            ("region", "⬚", "Region", "SLURP", "3"),
+        ):
+            tb = _make_tab_btn(key, glyph, lbl, cnt, sc)
+            tb.connect("clicked", lambda _b, k=key: _set_tab(k))
+            tab_btns[key] = tb
+            tab_bar.append(tb)
+
+        card.append(tab_bar)
+        card.append(stack)
+
+        # ── Divider + Footer ────────────────────────────────────────────────
+        div = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div.add_css_class("sp-divider")
+        card.append(div)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.set_valign(Gtk.Align.CENTER)
+
+        tok_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
+        tok_box.set_hexpand(True)
+        tok_switch = Gtk.Switch()
+        tok_switch.set_active(bool(state["allow_token"]))
+        tok_switch.set_valign(Gtk.Align.CENTER)
+
+        def _on_tok_notify(sw: Any, _pspec: Any) -> None:
+            state["allow_token"] = bool(sw.get_active())
+
+        tok_switch.connect("notify::active", _on_tok_notify)
+
+        tok_lbls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        tok_t = Gtk.Label(label="Allow a restore token")
+        tok_t.add_css_class("sp-footer-lbl")
+        tok_t.set_xalign(0.0)
+        tok_s = Gtk.Label(label="Persist screencast permission for this application")
+        tok_s.add_css_class("sp-footer-hint")
+        tok_s.set_xalign(0.0)
+        tok_lbls.append(tok_t)
+        tok_lbls.append(tok_s)
+        tok_box.append(tok_switch)
+        tok_box.append(tok_lbls)
+        footer.append(tok_box)
+
+        ftr_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ftr_right.set_valign(Gtk.Align.CENTER)
+        keys_hint = Gtk.Label(label="1-3 Tabs · / Filter · Esc Cancel")
+        keys_hint.add_css_class("sp-footer-hint")
+        ftr_right.append(keys_hint)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("sp-ghost-btn")
+        cancel_btn.connect("clicked", lambda *_: _cancel())
+        ftr_right.append(cancel_btn)
+        footer.append(ftr_right)
+        card.append(footer)
+
+        # ── Backdrop Click-Outside Dismissal (compute_bounds guarded) ───────
+        backdrop.append(card)
+        if use_layer:
+            click = Gtk.GestureClick.new()
+            click.set_button(1)
+
+            def _on_backdrop_click(_g: Any, _n: int, x: float, y: float) -> None:
+                ok, rect = card.compute_bounds(backdrop)
+                if ok:
+                    rx = float(rect.origin.x)
+                    ry = float(rect.origin.y)
+                    rw = float(rect.size.width)
+                    rh = float(rect.size.height)
+                    if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                        return
+                _cancel()
+
+            click.connect("released", _on_backdrop_click)
+            backdrop.add_controller(click)
+
+        # ── Keyboard Shortcuts ──────────────────────────────────────────────
+        key_ctrl = Gtk.EventControllerKey.new()
+
+        def _search_has_focus() -> bool:
+            if search_entry.has_focus():
+                return True
+            focused_w = win.get_focus()
+            return bool(
+                focused_w is not None
+                and (focused_w is search_entry or focused_w.is_ancestor(search_entry))
+            )
+
+        def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                if state["active_tab"] == "window" and search_entry.get_text():
+                    search_entry.set_text("")
+                    return True
+                _cancel()
+                return True
+            if not _search_has_focus():
+                if keyval == Gdk.KEY_1:
+                    _set_tab("screen")
+                    return True
+                if keyval == Gdk.KEY_2:
+                    _set_tab("window")
+                    return True
+                if keyval == Gdk.KEY_3:
+                    _set_tab("region")
+                    return True
+                if keyval == Gdk.KEY_slash:
+                    _set_tab("window")
+                    search_entry.grab_focus()
+                    return True
+            return False
+
+        key_ctrl.connect("key-pressed", _on_key)
+        win.add_controller(key_ctrl)
+
+        win.set_child(backdrop)
+        _set_tab(state["active_tab"])
+        win.present()
+
+    app.connect("activate", _on_activate)
+    app.run([])
+
+    if state["selection"]:
+        sys.stdout.write(str(state["selection"]) + "\n")
+        sys.stdout.flush()
+        return 0
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Headless Self-Test
+# ---------------------------------------------------------------------------
+
+
+def run_self_test() -> int:
+    sample = (
+        "2988292800[HC>]awnix-awsh[HT>]AitherShell[HE>]"
+        "2989422896[HC>]chromium-browser[HT>]Aitherium · Hugging Face - Chromium[HE>]"
+        "2989331600[HC>]Desk[HT>]Aither spirit[HE>]"
+    )
+    parsed = parse_window_sharing_list(sample)
+    assert len(parsed) == 3, f"expected 3 windows, got {len(parsed)}"
+    assert parsed[0]["id"] == "2988292800"
+    assert parsed[1]["class"] == "chromium-browser"
+    assert parsed[2]["is_overlay"] is True
+
+    assert format_selection("screen", "eDP-1", allow_token=False) == "[SELECTION]/screen:eDP-1"
+    assert format_selection("screen", "eDP-1", allow_token=True) == "[SELECTION]r/screen:eDP-1"
+    assert format_selection("window", "2988292800", allow_token=True) == "[SELECTION]r/window:2988292800"
+    assert format_selection("region", "eDP-1@10,20,800,600", allow_token=False) == "[SELECTION]/region:eDP-1@10,20,800,600"
+    assert parse_slurp_output("eDP-1 10 20 800 600\n") == "eDP-1@10,20,800,600"
+    assert parse_slurp_output("") is None
+
+    theme = resolve_theme_and_brand()
+    css = build_css(theme)
+    assert b".sp-card" in css and b"JetBrains Mono" in css
+    print(json.dumps({"ok": True, "windows_parsed": len(parsed), "tenant": theme["tenant"], "preset": theme["preset"]}))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hyprland-share-picker",
+        description="Aitherium Engineering Dark Glass ScreenCast Portal Picker",
+        add_help=True,
+    )
+    p.add_argument("--allow-token", action="store_true", help="Pre-enable restore token toggle")
+    p.add_argument("--no-fractional", action="store_true", help="Accept xdph --no-fractional flag")
+    p.add_argument("--preview", "--demo", dest="preview", action="store_true", help="Standalone preview mode")
+    p.add_argument(
+        "--tab",
+        choices=("screen", "window", "region"),
+        default="screen",
+        help="Initial active tab",
+    )
+    p.add_argument("--self-test", action="store_true", help="Run headless protocol & CSS self-test")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args, _unknown = parser.parse_known_args(list(argv) if argv is not None else None)
+    if args.self_test:
+        return run_self_test()
+    return run_picker_ui(
+        allow_token_default=bool(args.allow_token),
+        initial_tab=str(args.tab or "screen"),
+        preview_mode=bool(args.preview),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

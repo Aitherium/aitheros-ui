@@ -765,118 +765,205 @@ def execute_binding(entry: Dict[str, Any]) -> bool:
     return res.returncode == 0
 
 
-OBSIDIAN_CSS = b"""
+def _resolve_keyhud_darkglass() -> Dict[str, Any]:
+    acc = "#00E5FF"
+    kicker_brand = "AITHERIUM"
+    bg_deep = "#07080B"
+    bg_surface = "#0C0E13"
+    try:
+        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
+                    if "garg" in blob:
+                        acc = "#F4B740"
+                        kicker_brand = "GARGBOT"
+                        break
+                    raw_a = str(d.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b:
+                            kicker_brand = b.upper()
+    except Exception:
+        pass
+    try:
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    acc = raw_a.upper()
+                raw_kb = str(dg.get("kicker_brand") or "").strip()
+                if raw_kb and kicker_brand != "GARGBOT":
+                    kicker_brand = raw_kb.upper()
+                v_d = str(dg.get("bg_deep") or "").strip()
+                if v_d.startswith("#") and len(v_d) == 7:
+                    bg_deep = v_d
+                v_s = str(dg.get("bg_surface") or "").strip()
+                if v_s.startswith("#") and len(v_s) == 7:
+                    bg_surface = v_s
+    except Exception:
+        pass
+    h = acc.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    dh = bg_deep.lstrip("#")
+    dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+    return {
+        "accent": acc, "r": r, "g": g, "b": b,
+        "kicker_brand": kicker_brand, "bg_deep": bg_deep, "bg_surface": bg_surface,
+        "dr": dr, "dg": dg_c, "db": db,
+    }
+
+
+def build_keyhud_css(th: Optional[Dict[str, Any]] = None) -> bytes:
+    t = th or _resolve_keyhud_darkglass()
+    return f"""
 window.awnix-keyhud,
-window.awnix-keyhud * {
+window.awnix-keyhud * {{
     outline: none;
     outline-width: 0px;
     box-shadow: none;
     background-image: none;
-}
-window.awnix-keyhud {
+}}
+window.awnix-keyhud {{
     background-color: transparent;
-}
-.kh-shell {
-    background-color: rgba(7, 8, 11, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 12px;
-    padding: 14px;
+}}
+.kh-shell {{
+    background-color: rgba({t['dr']}, {t['dg']}, {t['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {t['accent']};
+    border-radius: 14px;
+    padding: 16px 18px 14px 18px;
     color: #F1F5F9;
     font-family: "Inter", "Noto Sans", sans-serif;
-}
-.kh-header {
-    background-color: rgba(12, 14, 19, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 8px;
-    padding: 8px 12px;
-}
-.kh-title {
-    font-family: "Inter", "Noto Sans", sans-serif;
-    font-size: 14px;
-    font-weight: 700;
-    color: #F1F5F9;
-}
-.kh-count {
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+}}
+.kh-kicker {{
     font-family: "JetBrains Mono", monospace;
-    font-size: 11px;
-    color: #E2E8F0;
-    background-color: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 6px;
-    padding: 2px 8px;
-}
-entry.kh-search {
-    background-color: #0C0E13;
-    color: #F1F5F9;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    color: {t['accent']};
+}}
+.kh-title {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 16px;
+    font-weight: 700;
+    color: #F8FAFC;
+}}
+.kh-divider {{
+    min-height: 1px;
+    background-color: rgba(255, 255, 255, 0.08);
+    margin: 2px 0;
+}}
+.kh-count {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    color: {t['accent']};
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.12);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.42);
+    border-radius: 999px;
+    padding: 3px 10px;
+}}
+button.kh-close {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 7px;
+    color: #94A3B8;
+    font-size: 15px;
+    min-width: 28px;
+    min-height: 26px;
+    padding: 0 6px;
+}}
+button.kh-close:hover {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FCA5A5;
+}}
+entry.kh-search,
+searchentry.kh-search {{
+    background-color: {t['bg_surface']};
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
     padding: 7px 12px;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
-    caret-color: #E2E8F0;
-}
-entry.kh-search:focus-within {
-    border-color: rgba(255, 255, 255, 0.28);
-}
-button.kh-tab {
-    background-color: #0C0E13;
+    caret-color: {t['accent']};
+}}
+entry.kh-search:focus-within,
+searchentry.kh-search:focus-within {{
+    border-color: {t['accent']};
+}}
+.kh-tabs-seg {{
+    background-color: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 9px;
+    padding: 3px;
+}}
+button.kh-tab {{
+    background-color: transparent;
     background-image: none;
     box-shadow: none;
     color: #94A3B8;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    border: 1px solid transparent;
     border-radius: 6px;
     padding: 4px 10px;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
-}
-button.kh-tab:hover {
-    background-color: rgba(255, 255, 255, 0.06);
+}}
+button.kh-tab:hover {{
+    background-color: rgba(255, 255, 255, 0.05);
     color: #F1F5F9;
-    border-color: rgba(255, 255, 255, 0.18);
-}
-button.kh-tab-active {
-    background-color: rgba(255, 255, 255, 0.12);
+}}
+button.kh-tab-active {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.15);
     background-image: none;
     box-shadow: none;
-    color: #F8FAFC;
-    border: 1px solid rgba(255, 255, 255, 0.28);
-}
-list.kh-list {
+    color: {t['accent']};
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.52);
+}}
+list.kh-list {{
     background-color: transparent;
-}
-row.kh-row {
+}}
+row.kh-row {{
     background-color: rgba(12, 14, 19, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 8px;
     margin-bottom: 4px;
     padding: 7px 12px;
-}
-row.kh-row:hover {
+}}
+row.kh-row:hover {{
     background-color: rgba(255, 255, 255, 0.04);
-    border-color: rgba(255, 255, 255, 0.14);
-}
-row.kh-row:selected {
-    background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.26);
-}
-.kh-combo {
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.35);
+}}
+row.kh-row:selected {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.12);
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
+}}
+.kh-combo {{
     font-family: "JetBrains Mono", monospace;
     font-size: 11px;
     font-weight: 700;
-    color: #F1F5F9;
-    background-color: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: {t['accent']};
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.10);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.32);
     border-radius: 6px;
     padding: 3px 8px;
-}
-.kh-desc {
+}}
+.kh-desc {{
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
     font-weight: 600;
     color: #F1F5F9;
-}
-.kh-plane {
+}}
+.kh-plane {{
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     color: #94A3B8;
@@ -884,48 +971,63 @@ row.kh-row:selected {
     border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 5px;
     padding: 2px 7px;
-}
-.kh-footer {
+}}
+.kh-footer {{
     font-family: "JetBrains Mono", monospace;
-    font-size: 11px;
+    font-size: 10px;
     color: #64748B;
-}
-scale trough {
+}}
+scale {{
+    padding: 6px 8px;
+}}
+scale trough {{
     background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     border: none;
     border-radius: 4px;
     min-height: 4px;
-}
-scale highlight {
-    background-color: #E2E8F0;
+    margin: 0;
+    padding: 0;
+}}
+scale highlight {{
+    background-color: {t['accent']};
     background-image: none;
     border: none;
     border-radius: 4px;
-}
-scale slider {
-    background-color: #F1F5F9;
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
+}}
+scale slider {{
+    background-color: #F8FAFC;
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
     border-radius: 999px;
     min-width: 14px;
     min-height: 14px;
+    margin: -5px 0;
+    padding: 0;
     box-shadow: none;
-}
-scrollbar {
+}}
+scrollbar {{
     background-color: transparent;
     border: none;
-}
-scrollbar slider {
+}}
+scrollbar slider {{
     background-color: rgba(255, 255, 255, 0.18);
     border-radius: 4px;
     min-width: 5px;
     min-height: 24px;
-}
-"""
+}}
+""".encode("utf-8")
+
+
+OBSIDIAN_CSS = build_keyhud_css()
 
 
 def _run_gui(initial_plane: str = "ALL") -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -956,8 +1058,9 @@ def _run_gui(initial_plane: str = "ALL") -> int:
     app = Gtk.Application(application_id="com.aitherium.awnix.keyhud", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     def on_activate(a: Gtk.Application) -> None:
+        dg_kh = _resolve_keyhud_darkglass()
         prov = Gtk.CssProvider()
-        prov.load_from_data(OBSIDIAN_CSS)
+        prov.load_from_data(build_keyhud_css(dg_kh))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -979,22 +1082,39 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         win.set_child(root)
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        header.add_css_class("kh-header")
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_l.set_hexpand(True)
+        k_lbl = Gtk.Label(label=f"◈ {dg_kh['kicker_brand']} // KEYBINDINGS", xalign=0.0)
+        k_lbl.add_css_class("kh-kicker")
         title_lbl = Gtk.Label(label="AitherOS Live Keybind HUD", xalign=0.0)
         title_lbl.add_css_class("kh-title")
-        title_lbl.set_hexpand(True)
-        count_lbl = Gtk.Label(label=f"{len(items)} active")
+        hdr_l.append(k_lbl)
+        hdr_l.append(title_lbl)
+        hdr_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr_r.set_valign(Gtk.Align.START)
+        count_lbl = Gtk.Label(label=f"● {len(items)} active")
         count_lbl.add_css_class("kh-count")
-        header.append(title_lbl)
-        header.append(count_lbl)
+        x_btn = Gtk.Button(label="×")
+        x_btn.add_css_class("kh-close")
+        x_btn.set_tooltip_text("Close (Esc)")
+        x_btn.connect("clicked", lambda *_: win.close())
+        hdr_r.append(count_lbl)
+        hdr_r.append(x_btn)
+        header.append(hdr_l)
+        header.append(hdr_r)
         root.append(header)
+
+        div_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_top.add_css_class("kh-divider")
+        root.append(div_top)
 
         search = Gtk.SearchEntry()
         search.add_css_class("kh-search")
         search.set_placeholder_text("Fuzzy filter shortcuts, actions, or planes (Enter to execute, Esc to close)...")
         root.append(search)
 
-        tabs_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tabs_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        tabs_flow.add_css_class("kh-tabs-seg")
         tabs_scroll = Gtk.ScrolledWindow()
         tabs_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         tabs_scroll.set_child(tabs_flow)
@@ -1009,12 +1129,21 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         scroller.set_child(listbox)
         root.append(scroller)
 
+        div_bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_bot.add_css_class("kh-divider")
+        root.append(div_bot)
+        ftr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         footer = Gtk.Label(
-            label="Up/Down or j/k: Navigate   Enter: Execute   Tab: Next Plane   Esc: Close",
+            label="↑/↓ Navigate · Enter Execute · Tab Plane · Esc Close",
             xalign=0.0,
         )
         footer.add_css_class("kh-footer")
-        root.append(footer)
+        footer.set_hexpand(True)
+        ftr_r = Gtk.Label(label="DARK GLASS", xalign=1.0)
+        ftr_r.add_css_class("kh-footer")
+        ftr_row.append(footer)
+        ftr_row.append(ftr_r)
+        root.append(ftr_row)
 
         def _refresh_tabs() -> None:
             for p_name, btn in state["tab_buttons"].items():

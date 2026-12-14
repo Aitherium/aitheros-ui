@@ -54,14 +54,32 @@ function isOptionKey(key) {
 }
 
 /**
+ * True when Electron card toasts are disabled — e.g. headless bridge-only mode on
+ * awnix Linux (`AWDESK_DISABLE_CARD_TOASTS=1` or `AWDESK_DISABLE_ORB=1`), where
+ * `awnix-fairy-voice.service` owns visual alerts and native `:9446/decisions` owns
+ * the inbox, so Desk must never emit duplicate D-Bus toasts that launch legacy UI.
+ */
+function isCardToastDisabled(env = process.env) {
+  if (!env || typeof env !== "object") return false;
+  for (const key of ["AWDESK_DISABLE_CARD_TOASTS", "AWDESK_DISABLE_ORB"]) {
+    const raw = env[key];
+    if (raw == null) continue;
+    const s = String(raw).trim().toLowerCase();
+    if (s === "1" || s === "true" || s === "yes" || s === "on") return true;
+  }
+  return false;
+}
+
+/**
  * May a card toast be shown RIGHT NOW? The desk already has doors that quiet every
- * unsolicited surface, and a card toast is one: companion quiet mode (`quietUntil`,
- * set from the fairy's menu or the tray), now-mode, and Do not disturb. A held toast
- * is not lost -- the badge, the tray and the Inbox still carry the card; only the
- * popup waits.
+ * unsolicited surface, and a card toast is one: headless bridge mode (`disabled`),
+ * companion quiet mode (`quietUntil`, set from the fairy's menu or the tray),
+ * now-mode, and Do not disturb. A held toast is not lost -- the badge, the tray
+ * and the Inbox still carry the card; only the popup waits.
  * @returns {{allow: boolean, reason: string}}
  */
-function cardToastAllowed({ quietUntil = 0, now = Date.now(), doNotDisturb = false, nowMode = false } = {}) {
+function cardToastAllowed({ quietUntil = 0, now = Date.now(), doNotDisturb = false, nowMode = false, disabled = false } = {}) {
+  if (disabled) return { allow: false, reason: "card toasts disabled (headless bridge mode)" };
   if (nowMode) return { allow: false, reason: "now mode" };
   if (doNotDisturb) return { allow: false, reason: "do not disturb is on" };
   // Number() so a NaN/garbage deadline can never hold every toast forever.
@@ -329,6 +347,7 @@ module.exports = {
   TICKET_TTL_MS,
   isCardId,
   isOptionKey,
+  isCardToastDisabled,
   cardToastAllowed,
   canCarryActions,
   primaryChoice,

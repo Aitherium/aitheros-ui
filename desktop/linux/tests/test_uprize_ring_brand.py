@@ -115,3 +115,100 @@ def test_uprizeos_defaults_to_activity_radial_and_tui_skin():
         assert prof["brand"] == "UprizeOS"
         assert prof["skin"] == "uprize"
         assert prof["ring"] == "staging"
+
+
+def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_browser_app():
+    mod = _load("aither_desktop_uprize_full_os_test", DESKTOP_BIN)
+    cc_mod = _load("awnix_cc_uprize_test", ROOT / "awnix-control-center")
+    sm_mod = _load("awnix_sm_uprize_test", ROOT / "awnix-shell-mode")
+    pal_mod = _load("awnix_pal_uprize_test", ROOT / "awnix-palette")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-uprize-full-os-") as td:
+        home = Path(td)
+        cfg_p = home / ".config/awnix/desktop.json"
+        tdir = home / ".config/awnix/theme"
+        wdir = home / ".config/waybar"
+        cfg_p.parent.mkdir(parents=True)
+        cfg_p.write_text(json.dumps({"schema": 1, "top_bar_mode": "single", "layout_mode": "command"}), encoding="utf-8")
+
+        # Switch whole OS to UprizeOS
+        res = mod.apply_ui_shell(
+            "uprizeos",
+            open_surface=False,
+            cfg_path=cfg_p,
+            waybar_dir=wdir,
+            theme_dir=tdir,
+            src_dir=ROOT,
+            home=home,
+            live=False,
+        )
+        assert res["ok"] is True
+        assert res["ui_shell"] == "uprizeos"
+        assert res["brand"] == "UprizeOS"
+        assert res["accent"] == "#10b981"
+
+        # Verify ALL OS theme layers transformed to UprizeOS emerald/orange Obsidian
+        assert (tdir / "current").read_text(encoding="utf-8").strip() == "uprizeos"
+        assert "#10b981" in (tdir / "waybar.css").read_text(encoding="utf-8")
+        assert "#10b981" in (home / ".config/gtk-3.0/gtk.css").read_text(encoding="utf-8")
+        assert "#10b981" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
+        assert "10b981" in (tdir / "hyprland.conf").read_text(encoding="utf-8")
+        hypr_dropin = (home / ".config/hypr/conf.d/99-awnix-theme.conf").read_text(encoding="utf-8")
+        assert "rgba(10b981ee) rgba(f97316ee) 45deg" in hypr_dropin
+        assert "border_size = 2" in hypr_dropin
+        assert "rounding = 12" in hypr_dropin
+        assert "10b981" in (tdir / "foot.ini").read_text(encoding="utf-8")
+        assert "#10b981" in (tdir / "mako.conf").read_text(encoding="utf-8")
+        assert "ring-color=10b981" in (tdir / "swaylock.conf").read_text(encoding="utf-8")
+        wp_bytes = (tdir / "wallpaper.png").read_bytes()
+        assert wp_bytes[:8] == b"\x89PNG\r\n\x1a\n" and len(wp_bytes) > 1024
+
+        wb_cfg = json.loads((wdir / "config.jsonc").read_text(encoding="utf-8"))
+        assert wb_cfg["custom/menu"]["format"] == "▲ UprizeOS"
+
+        live_dg = json.loads((tdir / "darkglass-live.json").read_text(encoding="utf-8"))
+        assert live_dg["ui_shell"] == "uprizeos"
+        assert live_dg["kicker_brand"] == "UPRIZEOS"
+        assert live_dg["accent"] == "#10b981"
+
+        # Downstream GTK4 surfaces automatically inherit UprizeOS emerald & brand
+        cc_th = cc_mod.resolve_theme_and_brand(home=home)
+        assert cc_th["accent"].upper() == "#10B981"
+        assert "UPRIZEOS" in cc_th["kicker"]
+
+        sm_th = sm_mod._resolve_darkglass_tokens(home=home)
+        assert sm_th["accent"].upper() == "#10B981"
+        assert sm_th["kicker_brand"] == "UPRIZEOS"
+
+        pal_th = pal_mod.read_theme_palette(home=home)
+        assert pal_th["accent"].upper() == "#10B981"
+        assert pal_th["kicker_brand"] == "UPRIZEOS"
+
+        # Switch back to AitherOS -> restores full cyan OS theme & Waybar
+        res_back = mod.apply_ui_shell(
+            "aitheros",
+            open_surface=False,
+            cfg_path=cfg_p,
+            waybar_dir=wdir,
+            theme_dir=tdir,
+            src_dir=ROOT,
+            home=home,
+            live=False,
+        )
+        assert res_back["ok"] is True
+        assert res_back["ui_shell"] == "aitheros"
+        assert (tdir / "current").read_text(encoding="utf-8").strip() == "aitherium-obsidian"
+        assert "#00e5ff" in (tdir / "waybar.css").read_text(encoding="utf-8")
+        assert "#00e5ff" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
+        hypr_dropin_back = (home / ".config/hypr/conf.d/99-awnix-theme.conf").read_text(encoding="utf-8")
+        assert "rgba(00e5ffee)" in hypr_dropin_back
+        assert "border_size = 1" in hypr_dropin_back
+        live_back = json.loads((tdir / "darkglass-live.json").read_text(encoding="utf-8"))
+        assert live_back["kicker_brand"] == "AITHERIUM"
+        assert (tdir / "wallpaper.png").read_bytes() != wp_bytes
+
+        # All UprizeOS entrypoints BOTH switch the full OS theme AND open the UprizeOS Spatial Desktop UI
+        assert "set-ui uprizeos --open" in (ROOT / "uprizeos.desktop").read_text(encoding="utf-8")
+        assert "set-ui uprizeos --open" in (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
+        assert "set-ui uprizeos --open" in (ROOT / "awnix-palette").read_text(encoding="utf-8")
+

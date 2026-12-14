@@ -1878,20 +1878,226 @@ def _list_hypr_clients() -> List[Dict[str, Any]]:
         return []
 
 
-def _send_ipc(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _configure_gtk_renderer_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Pin non-GLArea GTK4 LayerShell overlays to Cairo/wl_shm so NVIDIA Wayland Vulkan syncobj never deadlocks."""
+    target = os.environ if env is None else env
+    target.setdefault("GDK_DISABLE", "vulkan")
+    target.setdefault("GSK_RENDERER", "cairo")
+    return target
+
+
+def _send_ipc(payload: Dict[str, Any], timeout: float = 1.8) -> Optional[Dict[str, Any]]:
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1.8)
+        s.settimeout(timeout)
         s.connect(str(SOCK_PATH))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         data = s.recv(8192).decode("utf-8", errors="replace").strip()
         s.close()
-        return json.loads(data) if data else {"ok": True}
+        if not data:
+            return None
+        parsed = json.loads(data)
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
 
 
+def _close_special_hotbar_direct() -> bool:
+    try:
+        mons = json.loads(_hyprctl("monitors", "-j") or "[]")
+    except Exception:
+        mons = []
+    for m in mons if isinstance(mons, list) else []:
+        sp = (m.get("specialWorkspace") or {}).get("name") or ""
+        if sp == "special:hotbar":
+            _hyprctl("dispatch", "togglespecialworkspace", "hotbar")
+            return True
+    return False
+
+
+def _fire_window_fx_direct(x: float, y: float, w: float, h: float, kind: str, snap: bool = False) -> None:
+    if w < 16 or h < 16 or kind not in ("in", "out"):
+        return
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sock_path = rt / "awnix-window-fx.sock"
+    if not sock_path.exists():
+        return
+    snap_path = ""
+    if snap and kind == "out":
+        tmp_snap = f"/tmp/awnix-fx-snap-{os.getpid()}.png"
+        try:
+            geom = f"{int(x)},{int(y)} {int(w)}x{int(h)}"
+            res = subprocess.run(
+                ["grim", "-g", geom, tmp_snap],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.35,
+            )
+            if res.returncode == 0 and Path(tmp_snap).is_file():
+                snap_path = tmp_snap
+        except Exception:
+            snap_path = ""
+    payload = f"{int(x)},{int(y)},{int(w)},{int(h)},{kind}"
+    if snap_path:
+        payload += f",{snap_path}"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(sock_path))
+            s.sendall((payload + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _recover_hung_hotbar() -> None:
+    """Force-kill a wedged awnix-mmo-hotbar daemon, clear its stale socket, and respawn cleanly."""
+    old_pid = 0
+    try:
+        if PID_FILE.is_file():
+            old_pid = int(PID_FILE.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        old_pid = 0
+    if old_pid > 1 and old_pid != os.getpid():
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 0.30
+        while time.monotonic() < deadline:
+            try:
+                os.kill(old_pid, 0)
+            except OSError:
+                break
+            time.sleep(0.05)
+        try:
+            os.kill(old_pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        SOCK_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        env = _configure_gtk_renderer_env(_hypr_env())
+        log_fh = open("/tmp/awnix-mmo-hotbar.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_fh.close()
+    except Exception:
+        pass
+
+
+def _direct_dock_action(act: str) -> Dict[str, Any]:
+    """Direct Hyprland fallback for dock/recall gestures when hotbar daemon is offline or recovering."""
+    ignored = {AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"}
+    if act == "send-active":
+        try:
+            aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+        except Exception:
+            aw = {}
+        addr = str(aw.get("address") or "")
+        cls = str(aw.get("class") or "")
+        title = str(aw.get("title") or cls or "window")
+        ws_name = str((aw.get("workspace") or {}).get("name") or "")
+        if not addr or cls in ignored:
+            try:
+                active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+            except Exception:
+                active_ws = 1
+            cand = next(
+                (
+                    c for c in _list_hypr_clients()
+                    if int((c.get("workspace") or {}).get("id") or 0) == active_ws
+                    and str(c.get("class") or "") not in ignored
+                    and not c.get("pinned")
+                ),
+                None,
+            )
+            if cand is None:
+                _close_special_hotbar_direct()
+                return {"ok": True, "fallback": True, "action": act, "docked": None}
+            aw = cand
+            addr = str(cand.get("address") or "")
+            cls = str(cand.get("class") or "")
+            title = str(cand.get("title") or cls or "window")
+            ws_name = str((cand.get("workspace") or {}).get("name") or "")
+        if ws_name != "special:hotbar":
+            at = aw.get("at") or [0, 0]
+            sz = aw.get("size") or [0, 0]
+            if len(at) >= 2 and len(sz) >= 2:
+                _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "out", snap=True)
+            _hyprctl("dispatch", "movetoworkspacesilent", f"special:hotbar,address:{addr}")
+        _close_special_hotbar_direct()
+        _osd("⬇ Minimized to Dock", f"↓{_short_label(cls, title)} → DOCK")
+        return {"ok": True, "fallback": True, "action": act, "address": addr}
+
+    if act == "send-all":
+        try:
+            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+        except Exception:
+            active_ws = 1
+        ws_clients = [c for c in _list_hypr_clients() if int((c.get("workspace") or {}).get("id") or 0) == active_ws]
+        cmds = [f"dispatch movetoworkspacesilent special:hotbar,address:{c['address']}" for c in ws_clients if c.get("address")]
+        if cmds:
+            _hyprctl("--batch", ";".join(cmds))
+            _osd("⬇ Shelved to Dock", f"{len(cmds)} app{'s' if len(cmds) != 1 else ''} → DOCK")
+        return {"ok": True, "fallback": True, "action": act, "shelved": len(cmds)}
+
+    if act in ("recall", "recall-all"):
+        try:
+            active_ws = int(json.loads(_hyprctl("activeworkspace", "-j") or "{}").get("id") or 1)
+        except Exception:
+            active_ws = 1
+        docked_clients = [
+            c for c in _list_hypr_clients()
+            if str((c.get("workspace") or {}).get("name") or "") in ("special:hotbar", "special:minimized")
+        ]
+        if not docked_clients:
+            return {"ok": True, "fallback": True, "action": act, "restored": 0}
+        targets = docked_clients[:1] if act == "recall" else docked_clients
+        cmds: List[str] = []
+        last_addr = ""
+        for t in targets:
+            taddr = str(t.get("address") or "")
+            if not taddr:
+                continue
+            last_addr = taddr
+            cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{taddr}")
+            if t.get("floating"):
+                cmds.append(f"dispatch settiled address:{taddr}")
+        if last_addr:
+            cmds.append(f"dispatch focuswindow address:{last_addr}")
+        if cmds:
+            _hyprctl("--batch", ";".join(cmds))
+        _close_special_hotbar_direct()
+        if act == "recall" and targets:
+            t0 = targets[0]
+            at = t0.get("at") or [0, 0]
+            sz = t0.get("size") or [0, 0]
+            if len(at) >= 2 and len(sz) >= 2:
+                _fire_window_fx_direct(float(at[0]), float(at[1]), float(sz[0]), float(sz[1]), "in")
+            _osd("⬆ Restored Window", str(t0.get("title") or t0.get("class") or "App")[:48])
+        else:
+            _osd("⬆ Restored & Tiled", f"Brought back {len(targets)} app{'s' if len(targets) != 1 else ''}")
+        return {"ok": True, "fallback": True, "action": act, "restored": len(targets)}
+
+    return {"ok": False, "error": f"unsupported direct fallback action: {act}"}
+
+
 def _run_daemon(monitor_name: Optional[str] = None) -> int:
+    _configure_gtk_renderer_env()
     req_mon = (monitor_name or os.environ.get("AWNIX_HOTBAR_MONITOR") or "").strip() or None
     target_mon_name, target_bar_w, target_mon_x = _resolve_target_monitor(req_mon)
     _apply_bar_layout(target_bar_w)
@@ -1973,8 +2179,30 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
 
     def _on_activate(a: Gtk.Application) -> None:
+        live_acc = "#00E5FF"
+        live_bg = "#07080B"
+        try:
+            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+            if dg_p.is_file():
+                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(dg, dict):
+                    raw_a = str(dg.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        live_acc = raw_a.upper()
+                    raw_b = str(dg.get("bg_deep") or "").strip()
+                    if raw_b.startswith("#") and len(raw_b) == 7:
+                        live_bg = raw_b.upper()
+        except Exception:
+            pass
+        h_a = live_acc.lstrip("#")
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        dyn_css = CSS.decode("utf-8")
+        if live_acc != "#00E5FF":
+            dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+        if live_bg != "#07080B":
+            dyn_css = dyn_css.replace("#07080B", live_bg)
         prov = Gtk.CssProvider()
-        prov.load_from_data(CSS)
+        prov.load_from_data(dyn_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
@@ -3734,25 +3962,53 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(SOCK_PATH))
             srv.listen(8)
+            hung_strikes = 0
             while True:
+                conn = None
                 try:
                     conn, _ = srv.accept()
+                    conn.settimeout(1.0)
                     raw = conn.recv(4096).decode("utf-8", errors="replace").strip()
                     cmd = json.loads(raw) if raw else {}
                     done = threading.Event()
                     res_box: Dict[str, Any] = {}
 
                     def _on_main():
-                        res_box["res"] = _handle_ipc_cmd(cmd)
-                        done.set()
+                        try:
+                            res_box["res"] = _handle_ipc_cmd(cmd)
+                        except Exception as exc:
+                            res_box["res"] = {"ok": False, "error": str(exc)}
+                        finally:
+                            done.set()
                         return False
 
                     GLib.idle_add(_on_main)
-                    done.wait(timeout=1.5)
-                    conn.sendall((json.dumps(res_box.get("res", {"ok": True})) + "\n").encode("utf-8"))
+                    completed = done.wait(timeout=1.5)
+                    if not completed:
+                        hung_strikes += 1
+                        reply: Dict[str, Any] = {
+                            "ok": False,
+                            "error": "hotbar main loop unresponsive",
+                            "hung": True,
+                        }
+                    else:
+                        hung_strikes = 0
+                        reply = res_box.get("res") or {"ok": False, "error": "empty ipc result"}
+                    conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
                     conn.close()
+                    conn = None
+                    if hung_strikes >= 2:
+                        try:
+                            SOCK_PATH.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        os._exit(2)
                 except Exception:
-                    pass
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
 
         threading.Thread(target=_ipc_server, daemon=True).start()
 
@@ -3805,11 +4061,24 @@ def main(argv: List[str]) -> int:
     if len(clean_argv) >= 3:
         payload["value"] = clean_argv[2]
     res = _send_ipc(payload)
+    if res is not None and res.get("hung"):
+        _recover_hung_hotbar()
+        if act in ("send-active", "send-all", "recall", "recall-all"):
+            fb = _direct_dock_action(act)
+            fb["recovered_hung_daemon"] = True
+            print(json.dumps(fb))
+            return 0 if fb.get("ok") else 1
+        print(json.dumps(res))
+        return 1
     if res is None:
+        if act in ("send-active", "send-all", "recall", "recall-all"):
+            fb = _direct_dock_action(act)
+            print(json.dumps(fb))
+            return 0 if fb.get("ok") else 1
         print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))
         return 1
     print(json.dumps(res))
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 if __name__ == "__main__":

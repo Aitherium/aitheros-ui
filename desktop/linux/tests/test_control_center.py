@@ -494,6 +494,94 @@ def test_wifi_priority_order_defer_rerender_and_connect_helpers():
     assert "input" in cc.DOMAIN_TAB_MAP
 
 
+def test_dark_glass_theme_wifi_recovery_and_no_gtk4_password_entry_bug(tmp_path):
+    cc = _load_cc()
+
+    # 1. Aitherium Engineering Dark Glass defaults (#00E5FF cyan + 2px top engineering rule) & GargBot Gold (#F4B740)
+    aith_theme = cc.resolve_theme_and_brand(home=tmp_path)
+    assert aith_theme["accent"] == "#00E5FF"
+    assert aith_theme["kicker"] == "AITHERIUM // CONTROL CENTER"
+    css_aith = cc.build_css(aith_theme).decode("utf-8")
+    assert "border-top: 2px solid rgba(0, 229, 255" in css_aith
+
+    garg_home = tmp_path / "garg"
+    (garg_home / ".aither").mkdir(parents=True)
+    (garg_home / ".aither" / "workspace.json").write_text(json.dumps({"slug": "garg", "tenant_id": "tnt_garg"}), encoding="utf-8")
+    garg_theme = cc.resolve_theme_and_brand(home=garg_home)
+    assert garg_theme["accent"] == "#F4B740"
+    assert garg_theme["kicker"] == "GARGBOT // CONTROL CENTER"
+    css_garg = cc.build_css(garg_theme).decode("utf-8")
+    assert "border-top: 2px solid rgba(244, 183, 64" in css_garg
+
+    # 2. Source regression guards: ZERO Gtk.PasswordEntry.set_placeholder_text (crashes GTK4!), ZERO nested net_scroll, ZERO lock emoji
+    src = (LINUX_DIR / "awnix-control-center").read_text(encoding="utf-8")
+    assert ".set_placeholder_text(" in src  # Gtk.Entry uses it
+    assert "pe.set_placeholder_text(" not in src
+    assert "hp_e.set_placeholder_text(" not in src
+    assert 'set_property("placeholder-text"' in src
+    assert "net_scroll = Gtk.ScrolledWindow()" not in src
+    assert "🔒" not in src
+
+    # 3. Extended nmcli wifi parser extracts band, sec_badge, and geometric signal bars
+    nets = cc.parse_nmcli_wifi_list(
+        "*:Aither6E:92:WPA3:6135 MHz:37\n"
+        " :Office5G:68:WPA2:5745 MHz:149\n"
+        " :Cafe24:40:--:2437 MHz:6\n"
+    )
+    assert nets[0]["band"] == "6 GHz" and nets[0]["sec_badge"] == "WPA3" and nets[0]["bars"] == "▂▄▆█"
+    assert nets[1]["band"] == "5 GHz" and nets[1]["sec_badge"] == "WPA2" and nets[1]["bars"] == "▂▄▆·"
+    assert nets[2]["band"] == "2.4 GHz" and nets[2]["sec_badge"] == "OPEN" and nets[2]["bars"] == "▂▄··"
+
+    # 4. Intelligent fallback: stale scan cache ('No network with SSID') -> purges stale UUIDs, rescans, creates psk-flags=0 profile & activates!
+    seen_cmds = []
+
+    def fallback_runner(cmd, timeout=15.0):
+        seen_cmds.append(list(cmd))
+        if cmd[:4] == ["nmcli", "dev", "wifi", "connect"]:
+            return 10, "Error: No network with SSID 'NewHotel' found."
+        if cmd[:4] == ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE"]:
+            return 0, "p2p-dev-wlp192s0:wifi-p2p:disconnected\nwlp192s0:wifi:disconnected\n"
+        if cmd[:4] == ["nmcli", "-t", "-f", "UUID,NAME,TYPE"]:
+            return 0, "u-old:NewHotel 1:802-11-wireless\n"
+        if cmd[:3] == ["nmcli", "con", "add"]:
+            return 0, "Connection 'NewHotel' successfully added."
+        if cmd[:4] == ["nmcli", "--wait", "18", "con"]:
+            return 0, "Connection successfully activated"
+        return 0, ""
+
+    rec = cc.connect_wifi_network("NewHotel", "hotelpass99", security="WPA2 WPA3", runner=fallback_runner)
+    assert rec["ok"] is True
+    assert ["nmcli", "con", "delete", "uuid", "u-old"] in seen_cmds
+    assert any(c[:4] == ["nmcli", "dev", "wifi", "rescan"] and "wlp192s0" in c for c in seen_cmds)
+    add_cmds = [c for c in seen_cmds if c[:3] == ["nmcli", "con", "add"]]
+    assert add_cmds and "wifi-sec.psk-flags" in add_cmds[0] and "0" in add_cmds[0] and "wlp192s0" in add_cmds[0]
+
+    # 5. WPA3-SAE fallback when wpa-psk activation fails on WPA3-only router
+    sae_cmds = []
+
+    def sae_runner(cmd, timeout=15.0):
+        sae_cmds.append(list(cmd))
+        if cmd[:4] == ["nmcli", "dev", "wifi", "connect"]:
+            return 4, "Error: Connection activation failed: key-mgmt mismatch"
+        if cmd[:4] == ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE"]:
+            return 0, "wlp192s0:wifi:disconnected\n"
+        if cmd[:4] == ["nmcli", "-t", "-f", "UUID,NAME,TYPE"]:
+            return 0, ""
+        if cmd[:3] == ["nmcli", "con", "add"]:
+            return 0, "added"
+        if cmd[:4] == ["nmcli", "--wait", "18", "con"]:
+            # Fail first attempt (wpa-psk), succeed second (sae)
+            add_count = sum(1 for c in sae_cmds if c[:3] == ["nmcli", "con", "add"])
+            return (0, "activated") if add_count >= 2 else (4, "Error: Secrets were required")
+        return 0, ""
+
+    rec_sae = cc.connect_wifi_network("ModernWPA3", "secretpass", security="WPA2 WPA3", runner=sae_runner)
+    assert rec_sae["ok"] is True
+    kms = [c[c.index("wifi-sec.key-mgmt") + 1] for c in sae_cmds if c[:3] == ["nmcli", "con", "add"]]
+    assert kms == ["wpa-psk", "sae"]
+
+
+
 
 
 

@@ -1471,6 +1471,8 @@ def run_self_test() -> int:
 
 
 def run_studio_ui() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -1485,6 +1487,34 @@ def run_studio_ui() -> int:
     themes = load_themes()
     initial_raw_theme = read_desktop_theme_raw()
     initial_id = get_current_theme_id()
+    cur_theme_obj = next((t for t in themes if t["id"] == initial_id), themes[0])
+    studio_accent = str(cur_theme_obj.get("accent") or "#00E5FF").upper()
+    kicker_brand = "AITHERIUM"
+    try:
+        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
+                    if "garg" in blob:
+                        kicker_brand = "GARGBOT"
+                        if initial_id == "aitherium-obsidian":
+                            studio_accent = "#F4B740"
+                        break
+        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_kb = str(dg.get("kicker_brand") or "").strip()
+                if raw_kb and kicker_brand != "GARGBOT":
+                    kicker_brand = raw_kb.upper()
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    studio_accent = raw_a.upper()
+    except Exception:
+        pass
+    h_acc = studio_accent.lstrip("#")
+    ar, ag, ab = (int(h_acc[0:2], 16), int(h_acc[2:4], 16), int(h_acc[4:6], 16)) if len(h_acc) == 6 else (0, 229, 255)
     state: Dict[str, Any] = {
         "selected_idx": next((i for i, t in enumerate(themes) if t["id"] == initial_id), 0),
         "committed": False,
@@ -1513,49 +1543,100 @@ def run_studio_ui() -> int:
             LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, True)
 
         css = Gtk.CssProvider()
-        css.load_from_data(b"""
-        window { background: rgba(7, 8, 11, 0.55); }
-        .studio-card {
-            background: #07080B;
-            border: 1px solid rgba(0, 229, 255, 0.32);
+        css.load_from_data(f"""
+        window {{ background: rgba(7, 8, 11, 0.72); font-family: "Inter", "Noto Sans", sans-serif; }}
+        .studio-card {{
+            background: rgba(7, 8, 11, 0.96);
+            border: 1px solid rgba(255, 255, 255, 0.11);
+            border-top: 2px solid {studio_accent};
             border-radius: 14px;
-            padding: 18px;
-        }
-        .studio-title { color: #F1F5F9; font-weight: 700; font-size: 14pt; }
-        .studio-sub { color: #64748B; font-size: 9pt; }
-        .theme-tile {
+            padding: 18px 20px 15px 20px;
+            box-shadow: 0 26px 70px rgba(0, 0, 0, 0.84);
+        }}
+        .studio-kicker {{
+            color: {studio_accent};
+            font-family: "JetBrains Mono", monospace;
+            font-size: 9.5px;
+            font-weight: 700;
+            letter-spacing: 1.5px;
+        }}
+        .studio-title {{ color: #F8FAFC; font-weight: 700; font-size: 16px; }}
+        .studio-sub {{ color: #64748B; font-family: "JetBrains Mono", monospace; font-size: 10px; }}
+        .studio-divider {{ min-height: 1px; background: rgba(255, 255, 255, 0.08); margin: 2px 0; }}
+        .studio-pill {{
+            background: rgba({ar}, {ag}, {ab}, 0.12);
+            border: 1px solid rgba({ar}, {ag}, {ab}, 0.42);
+            border-radius: 999px;
+            padding: 3px 10px;
+            color: {studio_accent};
+            font-family: "JetBrains Mono", monospace;
+            font-size: 10px;
+            font-weight: 700;
+        }}
+        button.studio-close {{
+            background: rgba(255, 255, 255, 0.04);
+            background-image: none;
+            border: 1px solid rgba(255, 255, 255, 0.11);
+            border-radius: 7px;
+            color: #94A3B8;
+            font-size: 15px;
+            min-width: 28px;
+            min-height: 26px;
+            padding: 0 6px;
+        }}
+        button.studio-close:hover {{
+            background: rgba(248, 113, 113, 0.16);
+            border-color: rgba(248, 113, 113, 0.55);
+            color: #FCA5A5;
+        }}
+        button.theme-tile {{
             background: #0C0E13;
+            background-image: none;
             border: 1px solid rgba(255, 255, 255, 0.08);
             border-radius: 10px;
             padding: 10px 12px;
-        }
-        .theme-tile:hover {
-            background: #141824;
-            border-color: rgba(0, 229, 255, 0.45);
-        }
-        .theme-tile.active {
-            background: #141824;
-            border: 1px solid #00E5FF;
-        }
-        .theme-name { color: #F1F5F9; font-weight: 600; font-size: 10pt; }
-        .theme-id { color: #64748B; font-size: 8.5pt; font-family: "JetBrains Mono", monospace; }
-        .swatch { border-radius: 4px; min-width: 16px; min-height: 16px; border: 1px solid rgba(255,255,255,0.16); }
-        .btn-primary {
-            background: rgba(0, 229, 255, 0.16);
-            color: #00E5FF;
-            border: 1px solid rgba(0, 229, 255, 0.55);
+        }}
+        button.theme-tile:hover {{
+            background: rgba(255, 255, 255, 0.05);
+            border-color: rgba({ar}, {ag}, {ab}, 0.45);
+        }}
+        button.theme-tile.active {{
+            background: rgba({ar}, {ag}, {ab}, 0.12);
+            border: 1px solid {studio_accent};
+        }}
+        .theme-name {{ color: #F8FAFC; font-weight: 600; font-size: 12.5px; }}
+        .theme-id {{ color: #64748B; font-size: 10px; font-family: "JetBrains Mono", monospace; }}
+        .swatch {{ border-radius: 4px; min-width: 15px; min-height: 15px; border: 1px solid rgba(255,255,255,0.16); }}
+        button.btn-primary {{
+            background: rgba({ar}, {ag}, {ab}, 0.16);
+            background-image: none;
+            color: {studio_accent};
+            border: 1px solid rgba({ar}, {ag}, {ab}, 0.55);
             border-radius: 8px;
-            padding: 6px 14px;
-            font-weight: 600;
-        }
-        .btn-ghost {
+            padding: 7px 14px;
+            font-weight: 700;
+            font-size: 12px;
+        }}
+        button.btn-primary:hover {{
+            background: rgba({ar}, {ag}, {ab}, 0.25);
+            border-color: {studio_accent};
+            color: #FFFFFF;
+        }}
+        button.btn-ghost {{
             background: #0C0E13;
+            background-image: none;
             color: #CBD5E1;
-            border: 1px solid rgba(255,255,255,0.12);
+            border: 1px solid rgba(255,255,255,0.11);
             border-radius: 8px;
-            padding: 6px 14px;
-        }
-        """)
+            padding: 7px 14px;
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        button.btn-ghost:hover {{
+            border-color: rgba(255, 255, 255, 0.25);
+            color: #FFFFFF;
+        }}
+        """.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1564,7 +1645,7 @@ def run_studio_ui() -> int:
         backdrop.set_halign(Gtk.Align.FILL)
         backdrop.set_valign(Gtk.Align.FILL)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=11)
         card.add_css_class("studio-card")
         card.set_halign(Gtk.Align.CENTER)
         card.set_valign(Gtk.Align.CENTER)
@@ -1573,19 +1654,34 @@ def run_studio_ui() -> int:
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         tbox.set_hexpand(True)
-        tlbl = Gtk.Label(label="AitherOS Theme Studio")
+        klbl = Gtk.Label(label=f"◈ {kicker_brand} // THEME STUDIO")
+        klbl.set_xalign(0.0)
+        klbl.add_css_class("studio-kicker")
+        tlbl = Gtk.Label(label="Dark Glass Theme Studio")
         tlbl.set_xalign(0.0)
         tlbl.add_css_class("studio-title")
-        slbl = Gtk.Label(label="Arrow keys / hover to live-preview · Enter to commit · Esc to restore")
+        slbl = Gtk.Label(label="Arrow keys or hover to live-preview · Enter applies · Esc restores")
         slbl.set_xalign(0.0)
         slbl.add_css_class("studio-sub")
+        tbox.append(klbl)
         tbox.append(tlbl)
         tbox.append(slbl)
-        status_lbl = Gtk.Label(label=f"Active: {initial_id}")
-        status_lbl.add_css_class("theme-id")
+        hdr_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr_r.set_valign(Gtk.Align.START)
+        status_lbl = Gtk.Label(label=f"● {initial_id}")
+        status_lbl.add_css_class("studio-pill")
+        x_btn = Gtk.Button(label="×")
+        x_btn.add_css_class("studio-close")
+        x_btn.set_tooltip_text("Cancel & Restore (Esc)")
+        x_btn.connect("clicked", lambda *_: _cancel_and_close())
+        hdr_r.append(status_lbl)
+        hdr_r.append(x_btn)
         hdr.append(tbox)
-        hdr.append(status_lbl)
+        hdr.append(hdr_r)
         card.append(hdr)
+        div_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_top.add_css_class("studio-divider")
+        card.append(div_top)
 
         grid = Gtk.Grid(column_spacing=10, row_spacing=10)
         grid.set_column_homogeneous(True)
@@ -1673,14 +1769,22 @@ def run_studio_ui() -> int:
         _refresh_active_classes()
         card.append(grid)
 
+        div_bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_bot.add_css_class("studio-divider")
+        card.append(div_bot)
+
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ftr.set_halign(Gtk.Align.END)
-        btn_cancel = Gtk.Button(label="Esc · Cancel")
+        f_hint = Gtk.Label(label="←/→/↑/↓ Preview · Enter Commit · Esc Restore · DARK GLASS")
+        f_hint.add_css_class("studio-sub")
+        f_hint.set_xalign(0.0)
+        f_hint.set_hexpand(True)
+        btn_cancel = Gtk.Button(label="Cancel")
         btn_cancel.add_css_class("btn-ghost")
         btn_cancel.connect("clicked", lambda *_: _cancel_and_close())
-        btn_apply = Gtk.Button(label="Enter · Apply Theme")
+        btn_apply = Gtk.Button(label="Apply Theme →")
         btn_apply.add_css_class("btn-primary")
         btn_apply.connect("clicked", lambda *_: _commit_and_close())
+        ftr.append(f_hint)
         ftr.append(btn_cancel)
         ftr.append(btn_apply)
         card.append(ftr)

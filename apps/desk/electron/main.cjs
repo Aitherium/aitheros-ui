@@ -2628,6 +2628,10 @@ function toastActionsAvailable() {
  *  only thing a card arrival does: it never calls openInbox by itself. */
 function showCardToast(toast) {
   if (!toast || !toast.cardId) return null;
+  if (cardToast.isCardToastDisabled()) {
+    debugLog(`[card-toast] ${toast.cardId} suppressed (headless bridge mode)`);
+    return null;
+  }
   // One desk toast per card id (notify-policy.cjs ledger, shared with every sender):
   // the same words again show nothing, changed words REPLACE the toast already up.
   let verdict = "new";
@@ -2761,8 +2765,40 @@ requestLivingDesktop.check = () => (overlayMayRaise(overlayPolicy.TRIGGERS.REQUE
   ? { ok: true }
   : { ok: false, suppressed: true, error: "Do not disturb is on in Aither; the overlay was not opened (open it from the tray or Ctrl+Shift+D)" });
 
+/** On awnix Linux, hand decision inbox opens directly to the native Dark Glass
+ *  Decision Center (`http://127.0.0.1:9446/decisions`) via `awnix-open-app`
+ *  instead of resurrecting the retired Electron Aither Browser window. */
+function openAwnixNativeDecisions(cardId = null, { nowMode = false } = {}) {
+  if (process.platform !== "linux" || process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER === "1") return false;
+  const home = require("node:os").homedir();
+  const candidates = [
+    path.join(home, ".local", "bin", "awnix-open-app"),
+    "/usr/bin/awnix-open-app",
+  ];
+  const opener = candidates.find((p) => {
+    try { return fs.existsSync(p); } catch { return false; }
+  });
+  if (!opener) return false;
+  const params = new URLSearchParams();
+  if (typeof cardId === "string" && cardId) params.set("card", cardId);
+  if (nowMode) params.set("mode", "now");
+  const qs = params.toString();
+  const url = `http://127.0.0.1:9446/decisions${qs ? `?${qs}` : ""}`;
+  try {
+    const child = require("node:child_process").spawn(opener, [url], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function openInbox(cardId = null) {
   const id = typeof cardId === "string" && cardId ? cardId : null;
+  if (openAwnixNativeDecisions(id)) return true;
   if (encasingShell && typeof encasingShell.openNativeAppWindow === "function" && process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER !== "1") {
     const url = id
       ? `https://app.aitherium.com/decisions?card=${encodeURIComponent(id)}`
@@ -2798,6 +2834,7 @@ function openInbox(cardId = null) {
  * `deck:now-mode`; a new Inbox tab loads with `?mode=now`.
  */
 function openInboxNow() {
+  if (openAwnixNativeDecisions(null, { nowMode: true })) return true;
   if (encasingShell && typeof encasingShell.openNativeAppWindow === "function" && process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER !== "1") {
     try {
       encasingShell.openNativeAppWindow("https://app.aitherium.com/decisions?mode=now", /decisions|inbox/i, { width: 1180, height: 800, title: "AitherOS Decisions", key: "decisions" });
@@ -3645,6 +3682,7 @@ function p0ClaimStore() {
  */
 function p0ToastAvailable() {
   try {
+    if (cardToast.isCardToastDisabled()) return false;
     if (overlaySettings().doNotDisturb || nowModeActive()) return false;
   } catch { /* an unreadable setting is not a reason to go silent */ }
   return typeof toaster.show === "function";
@@ -11182,7 +11220,10 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           let quietUntil = 0;
           try { quietUntil = orbWindow.quietUntil(); } catch { quietUntil = 0; }
           const verdict = cardToast.cardToastAllowed({
-            quietUntil, nowMode: nowModeActive(), doNotDisturb: overlaySettings().doNotDisturb,
+            quietUntil,
+            nowMode: nowModeActive(),
+            doNotDisturb: overlaySettings().doNotDisturb,
+            disabled: cardToast.isCardToastDisabled(),
           });
           if (!verdict.allow) {
             debugLog(`[card-toast] ${list.length} card(s) held: ${verdict.reason}`);

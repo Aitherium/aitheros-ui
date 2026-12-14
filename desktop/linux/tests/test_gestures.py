@@ -58,3 +58,150 @@ def test_no_hardcoded_wzns_or_on_swipe_complete():
     src = GESTURES_PATH.read_text(encoding="utf-8")
     assert "on_swipe_complete" not in src
     assert "/home/wzns/" not in src
+
+
+def test_3f_down_empty_or_ignored_focus_still_minimizes_real_window():
+    mod = _load_gestures()
+    dispatches: list[tuple[str, str]] = []
+    mod._LAST_MIN_TS = 0.0
+
+    def fake_hypr_json(args):
+        if args == ["activewindow"]:
+            return {}
+        if args == ["activeworkspace"]:
+            return {"id": 8, "name": "8", "windows": 2}
+        if args == ["clients"]:
+            return [
+                {"address": "0x111", "class": "Desk", "workspace": {"id": 8, "name": "8"}, "pinned": True},
+                {"address": "0x222", "class": "antigravity", "workspace": {"id": 8, "name": "8"}, "pinned": False, "fullscreen": 0},
+            ]
+        return []
+
+    with (
+        mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+        mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
+    ):
+        mod.trigger_swipe(3, 0.0, 160.0)
+        assert ("focuswindow", "address:0x222") in dispatches
+        assert any("awnix-mmo-hotbar" in arg and "send-active" in arg for _, arg in dispatches)
+
+
+def test_3f_horizontal_respects_native_swipe_without_double_jump():
+    mod = _load_gestures()
+    dispatches: list[tuple[str, str]] = []
+
+    def fake_hypr_json_moved(args):
+        if args == ["monitors"]:
+            return [{"name": "eDP-1", "specialWorkspace": {"id": 0, "name": ""}}]
+        if args == ["activeworkspace"]:
+            return {"id": 9, "name": "9"}
+        return []
+
+    with (
+        mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "SWIPE_NATIVE_SETTLE_S", 0.0),
+        mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json_moved),
+        mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        mod.trigger_swipe(3, 180.0, 0.0, ws_before=8)
+        assert not any(cmd == "workspace" for cmd, _ in dispatches)
+
+    # When Hyprland native swipe did NOT change workspace, fallback MUST dispatch workspace r+1
+    def fake_hypr_json_stuck(args):
+        if args == ["monitors"]:
+            return [{"name": "eDP-1", "specialWorkspace": {"id": 0, "name": ""}}]
+        if args == ["activeworkspace"]:
+            return {"id": 8, "name": "8"}
+        return []
+
+    with (
+        mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "SWIPE_NATIVE_SETTLE_S", 0.0),
+        mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json_stuck),
+        mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        mod.trigger_swipe(3, 180.0, 0.0, ws_before=8)
+        assert ("workspace", "r+1") in dispatches
+
+
+def test_gestures_prevents_orphan_libinput_children():
+    src = GESTURES_PATH.read_text(encoding="utf-8")
+    assert "preexec_fn=_set_pdeathsig_term" in src
+    assert "signal.SIGTERM" in src
+    assert "chrome-127.0.0.1__copilot_sidepanel.html-Default" in src
+
+
+def test_hotbar_gtk_cairo_guard_and_direct_fallback_when_daemon_offline_or_hung():
+    hotbar_path = GESTURES_PATH.parent / "awnix-mmo-hotbar"
+    loader = importlib.machinery.SourceFileLoader("awnix_hotbar_fallback_mod", str(hotbar_path))
+    spec = importlib.util.spec_from_loader("awnix_hotbar_fallback_mod", loader)
+    assert spec is not None
+    hb = importlib.util.module_from_spec(spec)
+    loader.exec_module(hb)
+
+    # 1. Renderer env guard pins Cairo + disables Vulkan (preserving explicit override)
+    env: dict[str, str] = {}
+    hb._configure_gtk_renderer_env(env)
+    assert env["GDK_DISABLE"] == "vulkan"
+    assert env["GSK_RENDERER"] == "cairo"
+    custom = {"GSK_RENDERER": "gl"}
+    hb._configure_gtk_renderer_env(custom)
+    assert custom["GSK_RENDERER"] == "gl"
+
+    # 2. Source never lies with {"ok": True} on IPC main-loop timeout
+    src = hotbar_path.read_text(encoding="utf-8")
+    assert 'res_box.get("res", {"ok": True})' not in src
+    assert '"hung": True' in src
+
+    # 3. Direct fallback works for send-active when daemon is offline (None) or hung
+    hypr_calls: list[tuple[str, ...]] = []
+
+    def fake_hyprctl(*args: str) -> str:
+        hypr_calls.append(args)
+        if args == ("activewindow", "-j"):
+            return '{"address":"0xabc","class":"antigravity","title":"IDE","at":[10,40],"size":[1200,800],"workspace":{"id":8,"name":"8"}}'
+        if args == ("monitors", "-j"):
+            return '[{"name":"eDP-1","specialWorkspace":{"id":0,"name":""}}]'
+        if args == ("activeworkspace", "-j"):
+            return '{"id":8,"name":"8"}'
+        if args == ("clients", "-j"):
+            return '[{"address":"0xabc","class":"antigravity","title":"IDE","at":[10,40],"size":[1200,800],"workspace":{"id":-99,"name":"special:hotbar"},"floating":false,"mapped":true}]'
+        return ""
+
+    with (
+        mock.patch.object(hb, "_send_ipc", return_value={"ok": False, "hung": True, "error": "hotbar main loop unresponsive"}),
+        mock.patch.object(hb, "_recover_hung_hotbar") as rec_mock,
+        mock.patch.object(hb, "_hyprctl", side_effect=fake_hyprctl),
+        mock.patch.object(hb, "_fire_window_fx_direct"),
+        mock.patch.object(hb, "_osd"),
+    ):
+        rc = hb.main(["awnix-mmo-hotbar", "send-active"])
+        assert rc == 0
+        rec_mock.assert_called_once()
+        assert ("dispatch", "movetoworkspacesilent", "special:hotbar,address:0xabc") in hypr_calls
+
+    hypr_calls.clear()
+    with (
+        mock.patch.object(hb, "_send_ipc", return_value=None),
+        mock.patch.object(hb, "_hyprctl", side_effect=fake_hyprctl),
+        mock.patch.object(hb, "_fire_window_fx_direct"),
+        mock.patch.object(hb, "_osd"),
+    ):
+        rc = hb.main(["awnix-mmo-hotbar", "recall"])
+        assert rc == 0
+        assert any(c[0] == "--batch" and "movetoworkspacesilent 8,address:0xabc" in c[1] for c in hypr_calls)
+
+
+def test_gtk4_overlay_daemons_disable_vulkan_syncobj_deadlock():
+    linux_dir = GESTURES_PATH.parent
+    env_conf = (linux_dir / "environment.d" / "60-awnix.conf").read_text(encoding="utf-8")
+    assert "GDK_DISABLE=vulkan" in env_conf
+    for name in ("awnix-mmo-hotbar", "awnix-shell-mode", "awnix-desktop-canvas", "awnix-palette", "awnix-radial", "awnix-desktop-scrubber"):
+        txt = (linux_dir / name).read_text(encoding="utf-8")
+        assert 'setdefault("GDK_DISABLE", "vulkan")' in txt, f"{name} missing GDK_DISABLE=vulkan guard"
+        assert 'setdefault("GSK_RENDERER", "cairo")' in txt, f"{name} missing GSK_RENDERER=cairo guard"
+    wfx = (linux_dir / "awnix-window-fx").read_text(encoding="utf-8")
+    assert 'setdefault("GDK_DISABLE", "vulkan")' in wfx
+    assert 'setdefault("GSK_RENDERER", "gl")' in wfx

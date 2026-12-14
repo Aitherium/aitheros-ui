@@ -1585,6 +1585,9 @@ def _ask_aither_agent(
             parts.append(f"Open desktop windows on {ROOM_NODE_NAME}: {win_summary}")
     if recalled:
         parts.append(f"Recalled memory: {recalled[:260]}")
+    thread_ctx = _fetch_primary_thread_hydration(limit=6, timeout=1.5)
+    if thread_ctx:
+        parts.append(thread_ctx)
     session_ctx = _fetch_active_session_context(timeout=1.2)
     if session_ctx:
         parts.append(session_ctx)
@@ -1633,11 +1636,551 @@ def _ask_aither_agent(
                 tools = list(res.get("tool_calls") or [])
         if tools and reply:
             _awm_crystallize_async(f"Voice Q: {user_text[:120]} -> Tools({','.join(tools[:4])}): {reply[:280]}")
+        _mirror_fairy_turn_to_mesh_thread(user_text, reply, tools, str(res.get("model") or ""))
         print(f"[awnix-fairy-voice] :10001/chat ok tools={tools} len={len(reply)}", flush=True)
         return {"reply": reply, "tool_calls": tools, "model": str(res.get("model") or "")}
     except Exception as exc:
         print(f"[awnix-fairy-voice] :10001/chat error: {exc}", flush=True)
         return None
+
+
+def _mesh_genesis_urls() -> List[str]:
+    env_u = os.environ.get("GENESIS_URL", "").strip().rstrip("/")
+    mesh_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    if not mesh_host:
+        try:
+            mp = Path.home() / ".config/awnix/mesh.env"
+            if mp.is_file():
+                for ln in mp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.startswith("AWNIX_5090_HOST="):
+                        mesh_host = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        except Exception:
+            pass
+    cands = [env_u, "https://127.0.0.1:8001"]
+    if mesh_host:
+        cands.append(f"https://{mesh_host}:8001")
+    cands.append("https://100.64.0.2:8001")
+    return list(dict.fromkeys([u for u in cands if u]))
+
+
+def _mesh_ssl_ctx():
+    import ssl
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _mesh_auth_headers() -> Dict[str, str]:
+    hdrs: Dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+    try:
+        if SESSION_BEARER_FILE.is_file():
+            tok = SESSION_BEARER_FILE.read_text(encoding="utf-8").strip()
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+                return hdrs
+    except Exception:
+        pass
+    try:
+        auth_json = Path.home() / ".aither" / "auth.json"
+        if auth_json.is_file():
+            j = json.loads(auth_json.read_text(encoding="utf-8", errors="replace"))
+            tok = ""
+            if isinstance(j, dict):
+                tok = str(j.get("access_token") or j.get("token") or "").strip()
+                if not tok:
+                    profs = j.get("profiles")
+                    if isinstance(profs, dict):
+                        active = str(j.get("active_profile") or "").strip()
+                        order = ([active] if active else []) + [k for k in profs.keys() if k != active]
+                        for pname in order:
+                            if pname == "local":
+                                continue
+                            prof = profs.get(pname)
+                            if isinstance(prof, dict):
+                                cand = str(prof.get("access_token") or prof.get("token") or "").strip()
+                                if len(cand) >= 24:
+                                    tok = cand
+                                    break
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+                return hdrs
+    except Exception:
+        pass
+    sec = os.environ.get("AITHER_INTERNAL_SECRET", "").strip()
+    if sec:
+        hdrs["X-Internal-Key"] = sec
+        hdrs["X-Caller-Type"] = "platform"
+        hdrs["X-Aither-Caller"] = "platform"
+    return hdrs
+
+
+_MESH_PRIMARY_CTX_LOCK = threading.Lock()
+_MESH_PRIMARY_CTX_CACHE: Dict[str, Any] = {"ts": 0.0, "ttl": 8.0, "text": ""}
+_MESH_ACTIVE_ERRAND_STATES = frozenset({"queued", "running", "in_progress", "pending"})
+
+
+def _invalidate_primary_thread_hydration_cache() -> None:
+    with _MESH_PRIMARY_CTX_LOCK:
+        _MESH_PRIMARY_CTX_CACHE["ts"] = 0.0
+        _MESH_PRIMARY_CTX_CACHE["text"] = ""
+
+
+def _format_primary_thread_hydration(
+    payload: Optional[Dict[str, Any]],
+    *,
+    max_turns: int = 6,
+    max_chars: int = 1200,
+) -> str:
+    """Format recent cross-device primary thread turns & active errands for :10001/chat hydration."""
+    if not isinstance(payload, dict):
+        return ""
+    raw_msgs = payload.get("messages") or []
+    turns: List[str] = []
+    if isinstance(raw_msgs, list):
+        for m in raw_msgs[-max(1, int(max_turns)):]:
+            if not isinstance(m, dict):
+                continue
+            content = " ".join(str(m.get("content") or "").split()).strip()
+            if not content:
+                continue
+            role_raw = str(m.get("role") or "user").strip().lower()
+            if role_raw == "user":
+                who = "User"
+            elif role_raw == "assistant":
+                agent = str(m.get("agent_id") or "aither").strip()
+                who = "Aither" if agent.lower() in ("", "aither") else agent.title()
+            else:
+                who = role_raw.title()
+            orig = m.get("origin_device")
+            dev_lbl = ""
+            if isinstance(orig, dict):
+                dev_lbl = str(orig.get("label") or orig.get("kind") or orig.get("node_id") or "").strip()
+            elif isinstance(orig, str):
+                dev_lbl = orig.strip()
+            if not dev_lbl:
+                dev_lbl = str(m.get("source") or m.get("modality") or "").strip()
+            tag = f"{who} ({dev_lbl})" if dev_lbl else who
+            turns.append(f"- {tag}: {content[:180]}")
+
+    active_errands: List[str] = []
+    raw_errands = payload.get("errands") or []
+    if isinstance(raw_errands, list):
+        for er in raw_errands:
+            if not isinstance(er, dict):
+                continue
+            st = str(er.get("status") or er.get("state") or "").strip().lower()
+            if st not in _MESH_ACTIVE_ERRAND_STATES:
+                continue
+            lbl = " ".join(str(er.get("label") or er.get("title") or er.get("prompt") or er.get("id") or "errand").split()).strip()[:80]
+            node = str(er.get("target_node") or er.get("node_id") or "").strip()
+            meta = f"{st}, {node}" if node else st
+            active_errands.append(f"{lbl} ({meta})")
+
+    if not turns and not active_errands:
+        return ""
+
+    lines = ["[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]"]
+    lines.extend(turns)
+    if active_errands:
+        lines.append("Active background errands: " + " | ".join(active_errands[:4]))
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[: max(64, max_chars - 1)].rstrip() + "…"
+    return out
+
+
+def _fetch_primary_thread_hydration(
+    limit: int = 6,
+    timeout: float = 1.5,
+    *,
+    cache_ttl: float = 8.0,
+    force: bool = False,
+) -> str:
+    """Fast fail-soft fetch of recent cross-device primary thread turns (cached briefly)."""
+    now = time.monotonic()
+    with _MESH_PRIMARY_CTX_LOCK:
+        cached_ts = float(_MESH_PRIMARY_CTX_CACHE.get("ts") or 0.0)
+        cached_ttl = float(_MESH_PRIMARY_CTX_CACHE.get("ttl") or cache_ttl)
+        if not force and cached_ts > 0.0 and (now - cached_ts) < cached_ttl:
+            return str(_MESH_PRIMARY_CTX_CACHE.get("text") or "")
+    try:
+        prim = _mesh_api_json(
+            "GET",
+            f"/conversation/primary?limit={max(1, int(limit))}&include_errands=true",
+            timeout=timeout,
+        )
+        formatted = _format_primary_thread_hydration(prim, max_turns=limit)
+        ttl_use = cache_ttl if prim is not None else min(4.0, cache_ttl)
+    except Exception:
+        formatted = ""
+        ttl_use = min(4.0, cache_ttl)
+    with _MESH_PRIMARY_CTX_LOCK:
+        _MESH_PRIMARY_CTX_CACHE["ts"] = time.monotonic()
+        _MESH_PRIMARY_CTX_CACHE["ttl"] = ttl_use
+        _MESH_PRIMARY_CTX_CACHE["text"] = formatted
+    return formatted
+
+
+def _mesh_pill_state_path() -> Path:
+    override = os.environ.get("AWNIX_MESH_PILL_STATE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "state" / "aitheros" / "mesh-thread-pill.json"
+
+
+def _write_mesh_pill_state(state: Dict[str, Any], *, signal_waybar: bool = True, path: Optional[Path] = None) -> None:
+    """Atomically persist live mesh activity pill state for Waybar `awnix-mesh-pill`."""
+    dst = path or _mesh_pill_state_path()
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n"
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.write_text(payload, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, dst)
+    except Exception:
+        return
+    if signal_waybar:
+        try:
+            subprocess.Popen(
+                ["pkill", "-RTMIN+9", "waybar"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _reduce_mesh_pill_event(
+    cur: Optional[Dict[str, Any]],
+    ev_name: str,
+    data: Optional[Dict[str, Any]],
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Pure state reducer updating cached Waybar pill JSON from Genesis SSE events/snapshots."""
+    ts = float(now) if now is not None else time.time()
+    st: Dict[str, Any] = dict(cur) if isinstance(cur, dict) else {}
+    running: Dict[str, Dict[str, Any]] = {}
+    if isinstance(st.get("running_errands"), dict):
+        for k, v in st["running_errands"].items():
+            if isinstance(v, dict):
+                running[str(k)] = dict(v)
+    d = data if isinstance(data, dict) else {}
+
+    if d.get("session_id"):
+        st["session_id"] = str(d["session_id"]).strip()
+    if isinstance(d.get("active_speaker"), dict) and d["active_speaker"]:
+        st["active_speaker"] = dict(d["active_speaker"])
+    if isinstance(d.get("active_devices"), list):
+        st["active_devices"] = list(d["active_devices"])[:8]
+
+    if ev_name == "snapshot":
+        running.clear()
+        for er in (d.get("errands") or []):
+            if not isinstance(er, dict):
+                continue
+            estatus = str(er.get("status") or er.get("state") or "").strip().lower()
+            if estatus not in _MESH_ACTIVE_ERRAND_STATES:
+                continue
+            eid = str(er.get("errand_id") or er.get("id") or "").strip() or f"e-{len(running)}"
+            elbl = " ".join(str(er.get("label") or er.get("title") or er.get("prompt") or "Working…").split()).strip()[:64]
+            enode = str(er.get("target_node") or er.get("node_id") or "").strip()
+            running[eid] = {"errand_id": eid, "label": elbl, "node_id": enode, "state": estatus, "updated_at": ts}
+        if running:
+            first = next(iter(running.values()))
+            st["state"] = "running"
+            st["label"] = first["label"]
+            st["detail"] = first["label"]
+            st["errand_id"] = first["errand_id"]
+            st["node_id"] = first["node_id"]
+            st["expires_at"] = ts + 180.0
+        else:
+            exp = float(st.get("expires_at") or 0.0)
+            if st.get("state") not in ("done", "nudge") or (exp and ts >= exp):
+                st["state"] = "idle"
+                st["label"] = ""
+                st["detail"] = ""
+                st["errand_id"] = ""
+                st["node_id"] = ""
+                st["expires_at"] = 0.0
+    elif ev_name == "thread_activity":
+        pill = d.get("pill") if isinstance(d.get("pill"), dict) else d
+        eid = str(d.get("errand_id") or pill.get("errand_id") or pill.get("id") or "").strip()
+        pstate = str(pill.get("state") or d.get("state") or "running").strip().lower()
+        plbl = " ".join(str(pill.get("label") or d.get("label") or pill.get("tool") or "Working…").split()).strip()[:64]
+        pnode = str(d.get("target_node") or pill.get("node_id") or pill.get("target_node") or "").strip()
+        key = eid or plbl or "active"
+        if pstate in _MESH_ACTIVE_ERRAND_STATES:
+            running[key] = {"errand_id": eid, "label": plbl, "node_id": pnode, "state": pstate, "updated_at": ts}
+            st["state"] = "running"
+            st["label"] = plbl
+            st["detail"] = plbl
+            st["errand_id"] = eid
+            st["node_id"] = pnode
+            st["expires_at"] = ts + 180.0
+        else:
+            running.pop(key, None)
+            if eid:
+                running.pop(eid, None)
+            if running:
+                nxt = next(iter(running.values()))
+                st["state"] = "running"
+                st["label"] = nxt["label"]
+                st["detail"] = nxt["label"]
+                st["errand_id"] = nxt["errand_id"]
+                st["node_id"] = nxt["node_id"]
+                st["expires_at"] = ts + 180.0
+            elif pstate in ("done", "completed"):
+                st["state"] = "done"
+                st["label"] = plbl or "Done"
+                st["detail"] = plbl or "Background task complete"
+                st["errand_id"] = eid
+                st["node_id"] = pnode
+                st["expires_at"] = ts + 20.0
+            else:
+                st["state"] = "idle"
+                st["label"] = ""
+                st["detail"] = ""
+                st["errand_id"] = ""
+                st["node_id"] = ""
+                st["expires_at"] = 0.0
+    elif ev_name == "errand_done":
+        eid = str(d.get("errand_id") or d.get("id") or "").strip()
+        if eid:
+            running.pop(eid, None)
+        summary = " ".join(str(d.get("summary") or d.get("label") or "").split()).strip()
+        if running:
+            nxt = next(iter(running.values()))
+            st["state"] = "running"
+            st["label"] = nxt["label"]
+            st["detail"] = nxt["label"]
+            st["errand_id"] = nxt["errand_id"]
+            st["node_id"] = nxt["node_id"]
+        else:
+            st["state"] = "done"
+            st["label"] = (summary[:48] if summary else "Task complete")
+            st["detail"] = summary[:240]
+            st["errand_id"] = eid
+            st["node_id"] = str(d.get("target_node") or "").strip()
+            st["expires_at"] = ts + 25.0
+    elif ev_name == "thread_briefing":
+        md = " ".join(str(d.get("markdown") or d.get("summary") or "Morning briefing ready").split()).strip()
+        st["briefing_title"] = "Morning Briefing"
+        if not running:
+            st["state"] = "nudge"
+            st["label"] = "Morning Briefing"
+            st["detail"] = md[:240]
+            st["expires_at"] = ts + 45.0
+    elif ev_name == "thread_nudge":
+        card = d.get("card") if isinstance(d.get("card"), dict) else {}
+        title = " ".join(str(card.get("title") or d.get("title") or "Heads up").split()).strip()
+        body = " ".join(str(card.get("body") or d.get("body") or "").split()).strip()
+        st["nudge_title"] = title[:80]
+        st["nudge_body"] = body[:240]
+        if not running:
+            st["state"] = "nudge"
+            st["label"] = title[:48]
+            st["detail"] = body[:240] or title[:240]
+            st["expires_at"] = ts + 45.0
+    elif ev_name == "device_presence":
+        if isinstance(d.get("devices"), list):
+            st["active_devices"] = list(d["devices"])[:8]
+        exp = float(st.get("expires_at") or 0.0)
+        if not running and st.get("state") in ("done", "nudge") and exp and ts >= exp:
+            st["state"] = "idle"
+            st["label"] = ""
+            st["detail"] = ""
+            st["expires_at"] = 0.0
+        elif not st.get("state"):
+            st["state"] = "idle"
+
+    st["running_errands"] = running
+    st["running_count"] = len(running)
+    st["last_event"] = ev_name
+    st["updated_at"] = ts
+    return st
+
+
+def _mesh_api_json(method: str, path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+    hdrs = _mesh_auth_headers()
+    if "Authorization" not in hdrs and "X-Internal-Key" not in hdrs:
+        return None
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    ctx = _mesh_ssl_ctx()
+    for base in _mesh_genesis_urls():
+        try:
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+            with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
+                if r.status == 200:
+                    return json.loads(r.read().decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+    return None
+
+
+def _mirror_fairy_turn_to_mesh_thread(user_text: str, reply: str, tools: List[str], model: str = "") -> None:
+    """Non-blocking mirror of every desktop/Onyx Zero fairy voice turn into Genesis's primary continuous thread."""
+    if not (user_text or "").strip() and not (reply or "").strip():
+        return
+
+    def _run() -> None:
+        try:
+            prim = _mesh_api_json("GET", "/conversation/primary?limit=1&include_errands=false", timeout=5.0)
+            sid = str((prim or {}).get("session_id") or "").strip()
+            if not sid:
+                return
+            host = socket.gethostname()
+            kind = "laptop" if "5070" in host.lower() or "awnix0" in host.lower() else "desktop"
+            origin = {"kind": kind, "label": host, "node_id": host, "device_id": f"fairy-{host}"}
+            msgs: List[Dict[str, Any]] = []
+            if (user_text or "").strip():
+                msgs.append({
+                    "role": "user",
+                    "content": user_text.strip(),
+                    "modality": "voice",
+                    "origin_device": origin,
+                    "source": "awnix-fairy-voice",
+                })
+            if (reply or "").strip():
+                pills = [{"kind": "mesh_node", "label": f"Ran {t}", "state": "done", "tool": str(t)[:64]} for t in (tools or [])[:4]]
+                msgs.append({
+                    "role": "assistant",
+                    "content": reply.strip(),
+                    "agent_id": "aither",
+                    "model": model or None,
+                    "modality": "voice",
+                    "origin_device": origin,
+                    "source": "awnix-fairy-voice",
+                    "pills": pills or None,
+                })
+            if msgs:
+                _mesh_api_json("POST", "/conversation/append", {"session_id": sid, "messages": msgs}, timeout=6.0)
+                _invalidate_primary_thread_hydration_cache()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="fairy-mesh-mirror").start()
+
+
+def _mesh_continuous_thread_worker(speech_q: "queue.Queue[Tuple[Any, ...]]", stop: Dict[str, bool]) -> None:
+    """Presence heartbeat + live SSE subscriber on Genesis primary continuous thread.
+
+    Arbitrates voice across AitherMesh: speaks briefings, nudges, and completed
+    background errands ONLY when Genesis selects THIS device (`fairy-<host>`) as
+    `active_speaker`, preventing multi-room double-speaking.
+    """
+    host = socket.gethostname()
+    dev_id = f"fairy-{host}"
+    kind = "laptop" if "5070" in host.lower() or "awnix0" in host.lower() else "desktop"
+    last_seq = 0
+    seen_keys: Set[str] = set()
+    pill_state: Dict[str, Any] = {"state": "idle", "label": "", "detail": "", "running_errands": {}}
+
+    def _heartbeat_loop() -> None:
+        while not (stop.get("flag") or stop.get("stop")):
+            try:
+                _mesh_api_json(
+                    "POST",
+                    "/conversation/presence",
+                    {
+                        "device_id": dev_id,
+                        "node_id": host,
+                        "kind": kind,
+                        "label": host,
+                        "focused": True,
+                        "mic_live": not _is_mic_muted(),
+                        "audio_capable": True,
+                    },
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+            for _ in range(30):
+                if (stop.get("flag") or stop.get("stop")):
+                    return
+                time.sleep(1.0)
+
+    threading.Thread(target=_heartbeat_loop, daemon=True, name="fairy-mesh-presence").start()
+
+    _PILL_EVENTS = ("thread_activity", "errand_done", "thread_briefing", "thread_nudge", "device_presence")
+
+    while not (stop.get("flag") or stop.get("stop")):
+        prim = _mesh_api_json("GET", "/conversation/primary?limit=4&include_errands=true", timeout=6.0)
+        sid = str((prim or {}).get("session_id") or "").strip()
+        if not sid:
+            time.sleep(15.0)
+            continue
+        pill_state = _reduce_mesh_pill_event(pill_state, "snapshot", prim or {})
+        _write_mesh_pill_state(pill_state, signal_waybar=True)
+        if last_seq == 0:
+            last_seq = int((prim or {}).get("latest_seq") or 0)
+        hdrs = _mesh_auth_headers()
+        hdrs["Accept"] = "text/event-stream"
+        qstr = urllib.parse.urlencode({"session_id": sid, "device_id": dev_id, "after_seq": str(last_seq)})
+        ctx = _mesh_ssl_ctx()
+        for base in _mesh_genesis_urls():
+            if (stop.get("flag") or stop.get("stop")):
+                return
+            try:
+                req = urllib.request.Request(f"{base}/chat/session-events?{qstr}", headers=hdrs, method="GET")
+                with urllib.request.urlopen(req, context=ctx, timeout=65.0) as resp:
+                    ev_name = ""
+                    while not (stop.get("flag") or stop.get("stop")):
+                        raw = resp.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if line.startswith("id:"):
+                            val = line[3:].strip()
+                            if val.isdigit():
+                                last_seq = max(last_seq, int(val))
+                        elif line.startswith("event:"):
+                            ev_name = line[6:].strip()
+                        elif line.startswith("data:") and ev_name in _PILL_EVENTS:
+                            try:
+                                data = json.loads(line[5:].strip())
+                            except Exception:
+                                continue
+                            pill_state = _reduce_mesh_pill_event(pill_state, ev_name, data)
+                            _write_mesh_pill_state(pill_state, signal_waybar=True)
+                            if ev_name in ("errand_done", "thread_briefing", "thread_nudge"):
+                                _invalidate_primary_thread_hydration_cache()
+                            if ev_name not in ("thread_briefing", "thread_nudge", "errand_done"):
+                                continue
+                            spk = data.get("active_speaker") or {}
+                            # Only speak on THIS machine if active_speaker chose us
+                            if spk.get("mode") != "speak" or spk.get("device_id") != dev_id:
+                                continue
+                            dedupe = f"{ev_name}:{data.get('message_id') or data.get('errand_id') or last_seq}"
+                            if dedupe in seen_keys:
+                                continue
+                            seen_keys.add(dedupe)
+                            if len(seen_keys) > 200:
+                                seen_keys.clear()
+                            spoken = ""
+                            if ev_name == "errand_done":
+                                summary = str(data.get("summary") or "").strip()
+                                spoken = clean_for_speech(f"Done — {summary}" if summary else "Your background task is done.", max_chars=240)
+                            elif ev_name == "thread_nudge":
+                                card = data.get("card") or {}
+                                spoken = clean_for_speech(f"{card.get('title') or 'Quick heads up'}. {card.get('body') or ''}", max_chars=220)
+                            elif ev_name == "thread_briefing":
+                                spoken = clean_for_speech(str(data.get("markdown") or "Your morning briefing is ready."), max_chars=260)
+                            if spoken:
+                                try:
+                                    speech_q.put_nowait(("aither", spoken, {"kind": ev_name, "source": "mesh-continuous-thread", "host": host}))
+                                except queue.Full:
+                                    pass
+                break
+            except Exception:
+                continue
+        time.sleep(5.0)
 
 
 def _read_token() -> str:
@@ -5847,7 +6390,37 @@ def _self_test() -> int:
     assert _PASSIVE_DEFLECTION_RE.search("I don't have a live tool for that in this session.") is not None
     chime_p = _ensure_wake_chime_wav()
     assert chime_p is not None and chime_p.is_file() and chime_p.stat().st_size > 1000
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand verified)")
+    # Continuous mesh thread two-way hydration + Waybar pill state reducer checks
+    sample_prim = {
+        "session_id": "primary-david",
+        "messages": [
+            {"role": "user", "content": "Check my inbox for anything urgent", "origin_device": {"kind": "web", "label": "Veil"}},
+            {"role": "assistant", "content": "You have 2 urgent messages from Atlas.", "agent_id": "aither", "origin_device": {"kind": "web", "label": "Veil"}},
+        ],
+        "errands": [
+            {"id": "err-1", "status": "running", "label": "Checking calendar", "target_node": "5090"},
+        ],
+        "active_speaker": {"mode": "speak", "device_id": "fairy-awnix0", "label": "awnix0"},
+    }
+    hyd = _format_primary_thread_hydration(sample_prim)
+    assert "[Recent continuous Aither thread across your devices (Veil/Phone/Mesh)]" in hyd, hyd
+    assert "User (Veil): Check my inbox" in hyd and "Checking calendar (running, 5090)" in hyd, hyd
+    assert _format_primary_thread_hydration({"messages": [], "errands": []}) == ""
+    ps0 = _reduce_mesh_pill_event({}, "snapshot", sample_prim, now=1000.0)
+    assert ps0["state"] == "running" and ps0["label"] == "Checking calendar" and ps0["running_count"] == 1, ps0
+    ps1 = _reduce_mesh_pill_event(ps0, "thread_activity", {"errand_id": "err-1", "pill": {"state": "running", "label": "Drafting reply"}, "target_node": "5090"}, now=1002.0)
+    assert ps1["state"] == "running" and ps1["label"] == "Drafting reply", ps1
+    ps2 = _reduce_mesh_pill_event(ps1, "errand_done", {"errand_id": "err-1", "summary": "Draft ready"}, now=1005.0)
+    assert ps2["state"] == "done" and ps2["running_count"] == 0 and "Draft ready" in ps2["label"], ps2
+    ps3 = _reduce_mesh_pill_event(ps2, "thread_nudge", {"card": {"title": "Meeting in 10m", "body": "Sync with team"}}, now=1010.0)
+    assert ps3["state"] == "nudge" and ps3["label"] == "Meeting in 10m", ps3
+    ps4 = _reduce_mesh_pill_event(ps3, "device_presence", {"active_speaker": {"mode": "speak", "device_id": "veil-1"}}, now=1060.0)
+    assert ps4["state"] == "idle" and ps4["active_speaker"]["device_id"] == "veil-1", ps4
+    with tempfile.TemporaryDirectory(prefix="awnix-pill-test-") as _ptd:
+        _pf = Path(_ptd) / "mesh-thread-pill.json"
+        _write_mesh_pill_state(ps1, signal_waybar=False, path=_pf)
+        assert _pf.is_file() and json.loads(_pf.read_text(encoding="utf-8"))["label"] == "Drafting reply"
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill verified)")
     return 0
 
 
@@ -6661,6 +7234,7 @@ def main(argv: List[str]) -> int:
 
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
+    threading.Thread(target=_mesh_continuous_thread_worker, args=(speech_q, stop), daemon=True, name="fairy-mesh-thread").start()
     _ROOM_EAR.start()
     threading.Thread(target=_ambient_sentinel_worker, args=(stop,), daemon=True, name="fairy-ambient").start()
 

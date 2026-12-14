@@ -62,6 +62,10 @@ const DOCK_MAX = 1200;
 const DOCK_HEIGHT = 300;
 /** What the page keeps when the dock is dragged tall: the dock gives way, not the page. */
 const PAGE_MIN_HEIGHT = 120;
+/** Minimum readable width for the center page before sidebars step aside responsively. */
+const PAGE_MIN_WIDTH = 380;
+/** Window width below which an expanded left rail auto-collapses to icon width (56 px). */
+const NARROW_RAIL_BREAKPOINT = 960;
 /** The brand row: the Aither button that opens THE menu (the tray's), and the collapse toggle. */
 const BRAND_HEIGHT = 44;
 /** The avatar's slot, portrait like the floating window's default (430 x 680). */
@@ -569,12 +573,16 @@ function railLayout(content, { collapsed = false, docked = false, chromeHeight, 
   const insetB = Math.max(0, Math.floor(Number(bottomInset) || 0));
   const height = Math.max(0, Math.floor(content.height || 0) - insetB);
   const railRight = railSide === "right";
-  const railW = Math.min(railWidth(collapsed, wantRail), width);
+  const effectiveCollapsed = collapsed || (width > 0 && width < NARROW_RAIL_BREAKPOINT);
+  const railW = Math.min(railWidth(effectiveCollapsed, wantRail), width);
   const railX = railRight ? width - railW : 0;
   // The inner area: everything that is not the rail, minus the rail's gutter.
   const innerX = railRight ? 0 : railW + GUTTER;
   const innerW = Math.max(0, width - railW - GUTTER);
-  const panelW = panelCollapsed ? 0 : Math.min(clamp(panelWidth, PANEL_MIN, PANEL_MAX, 340), Math.floor(innerW / 2));
+  const rawPanelW = panelCollapsed ? 0 : Math.min(clamp(panelWidth, PANEL_MIN, PANEL_MAX, 340), Math.floor(innerW / 2));
+  // Never crush the center page below PAGE_MIN_WIDTH (e.g. a 720px floating window):
+  // when both sidebars cannot leave a readable page, fold the assistant panel away.
+  const panelW = (rawPanelW > 0 && innerW - (rawPanelW + GUTTER) < PAGE_MIN_WIDTH) ? 0 : rawPanelW;
   const taskH = Math.min(Math.max(0, taskbarHeight), Math.max(0, height - chromeHeight));
   const room = Math.max(0, height - chromeHeight - taskH);
   const wantDock = Math.max(0, Math.floor(Number(dockHeight) || 0));
@@ -595,7 +603,7 @@ function railLayout(content, { collapsed = false, docked = false, chromeHeight, 
     panel: { x: panelX, y: bodyY, width: panelW, height: bodyH },
     taskbar: { x: 0, y: height - taskH, width, height: taskH },
     dock: { x: innerX, y: dockTop ? chromeHeight : height - taskH - dockH, width: innerW, height: dockH },
-    avatar: avatarSlot({ width, height: height - taskH }, { collapsed, docked, railWidth: railW, railX,
+    avatar: avatarSlot({ width, height: height - taskH }, { collapsed: effectiveCollapsed, docked, railWidth: railW, railX,
       avatarSide, layersSide, layersVisible, avatarOrder, layersOrder }),
     sides: { rail: railRight ? "right" : "left", panel: panelLeft ? "left" : "right", dock: dockTop ? "top" : "bottom" },
   };
@@ -671,6 +679,8 @@ module.exports = {
   DOCK_MAX,
   DOCK_HEIGHT,
   PAGE_MIN_HEIGHT,
+  PAGE_MIN_WIDTH,
+  NARROW_RAIL_BREAKPOINT,
   ROOMS_MAX,
   ROOMS_MIN,
   ROOMS_WIDTH,
