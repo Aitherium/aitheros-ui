@@ -205,3 +205,21 @@ def test_gtk4_overlay_daemons_disable_vulkan_syncobj_deadlock():
     wfx = (linux_dir / "awnix-window-fx").read_text(encoding="utf-8")
     assert 'setdefault("GDK_DISABLE", "vulkan")' in wfx
     assert 'setdefault("GSK_RENDERER", "gl")' in wfx
+
+
+def test_bare_3f_hold_does_not_accidentally_trigger_voice_dictate(monkeypatch):
+    from unittest import mock
+
+    g = _load_gestures()
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_is_mt_pinch_suppressed", lambda: False)
+    with mock.patch.object(g, "hypr_dispatch") as m_disp, mock.patch.object(g, "_osd"):
+        # Bare 3F touchpad rest must NOT trigger awnix-dictate toggle
+        monkeypatch.setattr(g, "_is_super_held", lambda: False)
+        g.trigger_hold(3, 1.19)
+        assert not any("awnix-dictate" in str(c) for c in m_disp.call_args_list)
+
+        # Explicit Super + 3F Hold still works intentionally
+        monkeypatch.setattr(g, "_is_super_held", lambda: True)
+        g.trigger_hold(3, 0.85)
+        assert any("awnix-dictate" in str(c) for c in m_disp.call_args_list)

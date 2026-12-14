@@ -1432,12 +1432,6 @@ border-color={theme["accent"]}
 border-size=1
 border-radius={int(theme.get("radius", 10))}
 default-timeout=5000
-on-button-left=invoke-default-action
-on-button-right=dismiss
-on-button-middle=dismiss-all
-
-[mode=fairy-active]
-invisible=1
 """
 
 
@@ -1874,176 +1868,9 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
         )
 
 
-_LAST_AWDESK_CONVERGED_PID: Optional[int] = None
-
-
-def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
-    """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
-
-    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows,
-    sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
-    card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
-    predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
-    Windows-style inner taskbar so awnix never gets double-taskbar inception.
-    """
-    h = home or HOME
-    desk_dir = h / ".config" / "Desk"
-    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False, "companion_json": False}
-    comp_path = h / ".aither" / "desk-companion.json"
-    if comp_path.is_file():
-        try:
-            raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict) and (raw.get("avatarHidden") is not True or raw.get("companion") != "fairy"):
-                raw["avatarHidden"] = True
-                raw["companion"] = "fairy"
-                _atomic_write(comp_path, json.dumps(raw, separators=(",", ":")))
-                changed["companion_json"] = True
-        except Exception:
-            pass
-    if not desk_dir.is_dir():
-        return changed
-
-    orb_path = desk_dir / "orb.json"
-    if orb_path.is_file():
-        try:
-            raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict):
-                dirty = False
-                for k, v in (
-                    ("visible", False),
-                    ("swarm", False),
-                    ("cluster", False),
-                    ("desktopRing", False),
-                    ("autoSpeak", False),
-                    ("muteUntil", 4102444800000),
-                ):
-                    if raw.get(k) != v:
-                        raw[k] = v
-                        dirty = True
-                card = raw.get("card")
-                if not isinstance(card, dict):
-                    raw["card"] = {"mode": "off"}
-                    dirty = True
-                elif card.get("mode") != "off":
-                    card["mode"] = "off"
-                    dirty = True
-                if dirty:
-                    _atomic_write(orb_path, json.dumps(raw, separators=(",", ":")))
-                    changed["orb_json"] = True
-        except Exception:
-            pass
-
-    cast_path = desk_dir / "cast.json"
-    if cast_path.is_file():
-        try:
-            raw = json.loads(cast_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict):
-                ov = raw.get("overlay")
-                if not isinstance(ov, dict):
-                    ov = {}
-                    raw["overlay"] = ov
-                dirty = False
-                for k, v in (("doNotDisturb", True), ("autoOpenOnStart", False), ("edgeReveal", False)):
-                    if ov.get(k) is not v:
-                        ov[k] = v
-                        dirty = True
-                if dirty:
-                    _atomic_write(cast_path, json.dumps(raw, indent=2) + "\n")
-                    changed["cast_json"] = True
-        except Exception:
-            pass
-
-    layout_path = desk_dir / "browser-layout.json"
-    if layout_path.is_file():
-        try:
-            raw = json.loads(layout_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict) and raw.get("taskbar") is not False:
-                raw["taskbar"] = False
-                _atomic_write(layout_path, json.dumps(raw, indent=2) + "\n")
-                changed["browser_layout_json"] = True
-        except Exception:
-            pass
-
-    return changed
-
-
-def _find_awdesk_main_pid() -> Optional[int]:
-    """Return the PID of the main Electron awdesk process, if running."""
-    try:
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                cmd = (entry / "cmdline").read_bytes().split(b"\x00")
-            except OSError:
-                continue
-            if not cmd or not cmd[0]:
-                continue
-            exe = cmd[0].decode("utf-8", "ignore")
-            args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
-            if any(a.startswith("--type=") for a in args):
-                continue
-            if exe == "/opt/awdesk/desk":
-                return int(entry.name)
-    except Exception:
-        return None
-    return None
-
-
-def _ensure_headless_awdesk_bridge() -> bool:
-    """Keep `/opt/awdesk/desk` running in clean headless `:47931` bridge mode on native awnix.
-
-    Note: `/opt/awdesk/desk` is built with Electron fuses `OnlyLoadAppFromAsar=1`
-    and `EnableEmbeddedAsarIntegrityValidation=1`, so unpacked `resources/app`
-    overlays cannot boot it — instead we converge `orb.json`, `cast.json`
-    (`overlay.doNotDisturb=true`), and `browser-layout.json` (`taskbar=false`)
-    and export `AWDESK_DISABLE_ORB=1` + `AWDESK_DISABLE_CARD_TOASTS=1`.
-    """
-    global _LAST_AWDESK_CONVERGED_PID
-    changed = converge_desk_headless_config()
-    desk_bin = Path("/opt/awdesk/desk")
-    if not (desk_bin.is_file() and os.access(desk_bin, os.X_OK)):
-        return False
-
-    desk_pid = _find_awdesk_main_pid()
-    need_restart = bool(changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
-    if desk_pid is not None and not need_restart:
-        return False
-    if desk_pid is not None and desk_pid == _LAST_AWDESK_CONVERGED_PID:
-        return False
-
-    if desk_pid is not None:
-        _LAST_AWDESK_CONVERGED_PID = desk_pid
-        try:
-            os.kill(desk_pid, signal.SIGTERM)
-        except OSError:
-            pass
-        time.sleep(0.8)
-
-    env = _hypr_env()
-    env.setdefault("DISPLAY", ":0")
-    env["AWDESK_NO_UPDATE"] = "1"
-    env["AWDESK_DISABLE_ORB"] = "1"
-    env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
-    env["AWKIT_UNIFIED_SHELL"] = "0"
-    try:
-        with open("/tmp/awdesk-headless.log", "ab") as lf:
-            proc = subprocess.Popen(
-                [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"],
-                env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
-            )
-            _LAST_AWDESK_CONVERGED_PID = proc.pid
-        return True
-    except Exception:
-        return False
-
-
 def _enforce_fairy_pins() -> int:
     env = _hypr_env()
     pinned = 0
-    muted_titles = {"Aither swarm", "Aither nudge"}
-    if not is_unified_shell_enabled():
-        muted_titles.update({"Aither spirit", "Aither"})
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):
@@ -2054,7 +1881,7 @@ def _enforce_fairy_pins() -> int:
                 subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 pinned += 1
-            elif cls == "desk" and title in muted_titles and addr:
+            elif cls == "desk" and title == "Aither swarm" and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 if ws_name != "special:desk-nudge-muted":
                     if c.get("pinned"):
@@ -2341,9 +2168,7 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                     pass
         st["right_rail"] = bool(mods.get("right_rail", True)) and bool(rh_pid)
 
-    # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge on native awnix
-    if not unified and cfg_dir is None:
-        _ensure_headless_awdesk_bridge()
+    # 6. Keep Desk fairies pinned on top
     if mods.get("fairy_pin", True):
         _enforce_fairy_pins()
         st["fairy_pin"] = True
@@ -3046,6 +2871,32 @@ def apply_ui_shell(
             force_reload=True,
         )
         lbin = h / ".local" / "bin"
+        # Sync Activity Mode hotbar state cleanly with the target OS shell BEFORE restarting hotbar:
+        #   - Classic AitherOS: clear awnix-activity.state.json so the bottom hotbar ALWAYS exits Activity Mode
+        #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3) instead of stale empty slots
+        act_state_p = RT_DIR / "awnix-activity.state.json"
+        if target == "aitheros":
+            try:
+                _atomic_write(act_state_p, json.dumps({"active": False}) + "\n")
+                act_state_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        else:
+            try:
+                import importlib.util as _ilu
+                arm_p = lbin / "awnix_activity_rings.py"
+                if not arm_p.is_file():
+                    arm_p = SCRIPT_DIR / "awnix_activity_rings.py"
+                if arm_p.is_file():
+                    _sp = _ilu.spec_from_file_location("_awnix_activity_rings_sync", str(arm_p))
+                    if _sp and _sp.loader:
+                        _arm = _ilu.module_from_spec(_sp)
+                        _sp.loader.exec_module(_arm)
+                        _nav = _arm.ActivityRingNavigator(home=h)
+                        _nav.focus_verb("watch")
+                        _arm.write_activity_state(_nav.export_state(active=True))
+            except Exception:
+                pass
         restarted_services = _restart_live_theme_surfaces(lbin)
         if target == "aitheros" and shutil.which("hyprctl"):
             for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
@@ -3058,6 +2909,29 @@ def apply_ui_shell(
                 [str(lbin / "awnix-open-app"), "https://uprize.aitherium.com/", "uprizeos"],
                 env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
+            # Maximize UprizeOS Spatial Desktop (fullscreen 1 keeps Waybar + hotbar visible, avoids 50/50 squishing)
+            if shutil.which("hyprctl"):
+                def _maximize_uprize_surface() -> None:
+                    env_h = _hypr_env()
+                    for _ in range(25):
+                        time.sleep(0.2)
+                        try:
+                            out_c = subprocess.check_output(["hyprctl", "clients", "-j"], env=env_h, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+                            for c in json.loads(out_c or "[]"):
+                                cls_c = str(c.get("class") or "").lower()
+                                ttl_c = str(c.get("title") or "").lower()
+                                if "uprize.aitherium.com" in cls_c or "uprizeos" in ttl_c:
+                                    addr_c = str(c.get("address") or "")
+                                    if addr_c:
+                                        if int(c.get("fullscreen") or 0) == 0:
+                                            subprocess.run(
+                                                ["hyprctl", "--batch", f"dispatch focuswindow address:{addr_c}; dispatch fullscreen 1"],
+                                                env=env_h, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                                            )
+                                        return
+                        except Exception:
+                            pass
+                threading.Thread(target=_maximize_uprize_surface, daemon=True).start()
         if shutil.which("notify-send"):
             title = "▲ UprizeOS Desktop Theme Active" if target == "uprizeos" else "◈ AitherOS Classic Theme Restored"
             body = (

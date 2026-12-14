@@ -8333,10 +8333,21 @@ def _run_workspace_menu_popup() -> int:
                 pass
             a.quit()
 
+        active_slug_l = str(active_ws.get("slug") or "").strip().lower()
+        active_name_l = str(active_ws.get("name") or active_ws.get("brand") or "").strip().lower()
+        has_slug_match = any(
+            (str(w.get("slug") or "").strip().lower() == active_slug_l and active_slug_l)
+            or (str(w.get("name") or w.get("brand") or "").strip().lower() == active_name_l and active_name_l)
+            for w in workspaces[:8]
+        )
         for w in workspaces[:8]:
             w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
-            w_slug = str(w.get("slug") or "").lower()
-            is_cur = (w_slug and w_slug == str(active_ws.get("slug") or "").lower()) or (w.get("tenant_id") == ws_tenant)
+            w_slug = str(w.get("slug") or "").strip().lower()
+            w_name = w_label.strip().lower()
+            if has_slug_match:
+                is_cur = (bool(w_slug) and w_slug == active_slug_l) or (bool(active_name_l) and w_name == active_name_l)
+            else:
+                is_cur = bool(ws_tenant) and (w.get("tenant_id") == ws_tenant)
             wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
             wb.set_hexpand(True)
             wb.add_css_class("primary-pill" if is_cur else "user-action-btn")

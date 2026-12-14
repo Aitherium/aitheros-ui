@@ -889,25 +889,97 @@ class ActivityRingNavigator:
                     "icon": "+",
                     "label": "Add Task",
                     "active": False,
-                    "color": "#00E5FF",
+                    "color": "#10B981",
                     "desc": f"Capture a quick task under {verb.get('label', 'Activity')}",
                     "cmd": build_prompt_cmd(verb_id, f"Create a quick task under {verb.get('label', 'Activity')}"),
                     "verb": verb_id,
                 }
             )
-        else:  # apps — real Rolodex human-intervention handoffs
-            apps = list(verb.get("rolodex_apps") or [])
-            for a in apps[:8]:
+            # Backfill remaining task slots with quick verb actions instead of dead dashes
+            seen_ids = {str(x.get("node_id") or "") for x in items}
+            for child in list(verb.get("children") or []):
+                if len(items) >= 8:
+                    break
+                cid = str(child.get("id") or "")
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                is_branch = bool(child.get("children"))
+                items.append(
+                    {
+                        "action": "dive" if is_branch else "exec",
+                        "node_id": cid,
+                        "icon": str(child.get("icon") or "▸"),
+                        "label": str(child.get("label") or "")[:11],
+                        "active": False,
+                        "color": rgb_tuple_to_hex(child["color"]) if child.get("color") else accent,
+                        "desc": f"[{verb.get('label', 'Activity')}] {child.get('label', '')} — {child.get('hint', '')}",
+                        "cmd": "" if is_branch else resolve_node_command(child, verb_id),
+                        "verb": verb_id,
+                    }
+                )
+            for app_it in list(verb.get("rolodex_apps") or []):
+                if len(items) >= 8:
+                    break
+                aid = str(app_it.get("id") or "")
+                if not aid or aid in seen_ids:
+                    continue
+                seen_ids.add(aid)
                 items.append(
                     {
                         "action": "exec",
-                        "node_id": str(a.get("id") or ""),
+                        "node_id": aid,
+                        "icon": str(app_it.get("icon") or "◈"),
+                        "label": str(app_it.get("label") or "")[:11],
+                        "active": False,
+                        "color": "#94A3B8",
+                        "desc": f"[{verb.get('label', 'Activity')}] {app_it.get('label', '')} — {app_it.get('hint', '')}",
+                        "cmd": resolve_node_command(app_it, verb_id),
+                        "verb": verb_id,
+                    }
+                )
+        else:  # apps — real Rolodex human-intervention handoffs
+            apps = list(verb.get("rolodex_apps") or [])
+            seen_app_ids = set()
+            for a in apps[:8]:
+                aid = str(a.get("id") or "")
+                seen_app_ids.add(aid)
+                items.append(
+                    {
+                        "action": "exec",
+                        "node_id": aid,
                         "icon": str(a.get("icon") or "◈"),
                         "label": str(a.get("label") or "")[:11],
                         "active": True,
                         "color": accent,
                         "desc": f"Open real app: {a.get('label', '')} — {a.get('hint', '')}",
                         "cmd": resolve_node_command(a, verb_id),
+                        "verb": verb_id,
+                    }
+                )
+            # Backfill remaining app slots with core OS tools so APPS 3/3 has zero dead dashes
+            core_apps = [
+                ("core_browser", "🌐", "Browser", "Open AitherBrowser", "~/.local/bin/awnix-open-browser"),
+                ("core_files", "📁", "Files", "Open AitherStrata Files", "~/.local/bin/awnix-files"),
+                ("core_term", "⌨", "Terminal", "Open Foot terminal", "foot"),
+                ("core_palette", "◈", "Launcher", "Open Command Palette & Rolodex", "~/.local/bin/awnix-palette --toggle"),
+                ("core_settings", "⚙", "Controls", "Open Control Center", "~/.local/bin/awnix-control-center --toggle"),
+            ]
+            for cid, cico, clbl, cdesc, ccmd in core_apps:
+                if len(items) >= 8:
+                    break
+                if cid in seen_app_ids:
+                    continue
+                items.append(
+                    {
+                        "action": "exec",
+                        "node_id": cid,
+                        "icon": cico,
+                        "label": clbl,
+                        "active": False,
+                        "color": "#94A3B8",
+                        "desc": cdesc,
+                        "cmd": ccmd,
                         "verb": verb_id,
                     }
                 )

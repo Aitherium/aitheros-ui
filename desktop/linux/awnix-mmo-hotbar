@@ -72,6 +72,20 @@ def _load_activity_rings_mod():
 ACTIVITY_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-activity.state.json"
 
 
+def _current_ui_shell() -> str:
+    try:
+        p = Path.home() / ".config/awnix/desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                s = str(d.get("ui_shell") or "aitheros").strip().lower()
+                if s in ("uprizeos", "uprize", "new", "activity"):
+                    return "uprizeos"
+    except Exception:
+        pass
+    return "aitheros"
+
+
 def _read_activity_state() -> Dict[str, Any]:
     try:
         if ACTIVITY_STATE_FILE.is_file():
@@ -81,6 +95,30 @@ def _read_activity_state() -> Dict[str, Any]:
     except Exception:
         pass
     return {"active": False}
+
+
+def _activity_verb_pip_index(act_state: Dict[str, Any], pip_count: int) -> int:
+    """Map the active Activity verb (0..10) to a visible 1-based pip index so the pagination dot always moves."""
+    if pip_count <= 0:
+        return 1
+    verb = str(act_state.get("verb") or "").strip().lower()
+    verbs = ["shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"]
+    arm = _load_activity_rings_mod()
+    if arm is not None:
+        try:
+            tree_ids = [str(v.get("id") or "").strip().lower() for v in getattr(arm, "DEFAULT_ACTIVITY_VERBS", []) if isinstance(v, dict)]
+            if tree_ids:
+                verbs = tree_ids
+        except Exception:
+            pass
+    if verb in verbs:
+        idx = verbs.index(verb)
+    else:
+        try:
+            idx = max(0, int(act_state.get("focused_index") or 0))
+        except Exception:
+            idx = 0
+    return (idx % pip_count) + 1
 
 
 def build_activity_deck_slots(act_state: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2960,11 +2998,6 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             else:
                 layer_lbl.set_text(meta["code"])
             _update_dock_handle()
-            for i_pip, pb in enumerate(pip_btns, start=1):
-                if i_pip == layer:
-                    pb.add_css_class("active")
-                else:
-                    pb.remove_css_class("active")
 
             live_classes = " ".join(
                 (str(c.get("class") or "") + " " + str(c.get("title") or "")).lower()
@@ -3001,6 +3034,12 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 d_idx = int(act_st.get("deck_index") or 0) + 1
                 d_cnt = max(1, int(act_st.get("deck_count") or 3))
                 layer_lbl.set_text(f"✦ {v_lbl} {d_idx}/{d_cnt}")
+            active_pip = _activity_verb_pip_index(act_st, len(pip_btns)) if act_deck_active else layer
+            for i_pip, pb in enumerate(pip_btns, start=1):
+                if i_pip == active_pip:
+                    pb.add_css_class("active")
+                else:
+                    pb.remove_css_class("active")
             _ra_watch = False
             try:
                 _ra_p = Path.home() / ".local/state/awnix/read-aloud-state.json"
@@ -3102,9 +3141,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     asl = act_slots[i]
                     if asl.get("action") == "noop":
                         b.add_css_class("empty-slot")
+                        sw["lbl"].add_css_class("muted")
                     elif asl.get("active"):
                         b.add_css_class("running")
-                    if i == state["selected"]:
+                    if i == state["selected"] and asl.get("action") != "noop":
                         b.add_css_class("selected")
                     ico = GLib.markup_escape_text(asl["icon"])
                     col = asl["color"]
@@ -3259,6 +3299,19 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _render()
 
         def _set_layer(n: int) -> None:
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
+                nav = _activity_nav_from_state()
+                if nav is not None:
+                    verbs = nav.ring1_nodes() if hasattr(nav, "ring1_nodes") else []
+                    if verbs:
+                        target_v = verbs[(max(1, int(n)) - 1) % len(verbs)]
+                        vid = str(target_v.get("id") or "").strip()
+                        if vid:
+                            nav.path = []
+                            nav.focus_verb(vid)
+                            _commit_activity_nav(nav, active=True)
+                            return
             state["layer"] = max(1, min(NUM_LEVELS, int(n)))
             _render()
 
@@ -3649,7 +3702,25 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         lbl_click = Gtk.GestureClick.new()
         lbl_click.connect("pressed", _on_cat_label_click)
         layer_lbl.add_controller(lbl_click)
-        layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Vertical scroll / click: switch Page")
+
+        def _on_cat_label_rclick(*_):
+            act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
+            if bool(act_st.get("active")):
+                state["activity_state"] = {"active": False}
+                state["activity_deck_bypass"] = True
+                arm = _load_activity_rings_mod()
+                if arm is not None:
+                    try:
+                        arm.write_activity_state({"active": False})
+                    except Exception:
+                        pass
+                _render()
+
+        lbl_rclick = Gtk.GestureClick.new()
+        lbl_rclick.set_button(3)
+        lbl_rclick.connect("pressed", _on_cat_label_rclick)
+        layer_lbl.add_controller(lbl_rclick)
+        layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Click: flip Page · Right-click: exit Activity deck")
 
         def _refresh_clients() -> bool:
             state["live_clients"] = _list_hypr_clients()
