@@ -2400,7 +2400,12 @@ def run_daemon() -> int:
                         _merge_theme_patch(state["config"], data)
                         save_config(state["config"])
                         from_studio = data.get("source") == "awnix-theme-studio"
-                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(not from_studio), reload_waybar=(not from_studio))
+                        apply_theme(
+                            resolve_theme_dict(state["config"]),
+                            sync_live_file=(not from_studio),
+                            reload_waybar=(not from_studio),
+                            brand_info=resolve_brand_info(state["config"]),
+                        )
                         watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                         if DARKGLASS_LIVE_JSON.is_file():
                             watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
@@ -2409,6 +2414,16 @@ def run_daemon() -> int:
                 elif path == "/config":
                     topbar_changed = False
                     layout_changed = False
+                    ui_shell_changed = False
+                    if isinstance(data.get("ui_shell"), str):
+                        norm_u = data["ui_shell"].strip().lower()
+                        if norm_u in ("aitheros", "uprizeos", "uprize", "classic", "new", "activity"):
+                            new_shell = "uprizeos" if norm_u in ("uprizeos", "uprize", "new", "activity") else "aitheros"
+                            if state["config"].get("ui_shell") != new_shell:
+                                ui_shell_changed = True
+                            state["config"]["ui_shell"] = new_shell
+                    if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity"):
+                        state["config"]["ui_mode"] = data["ui_mode"].strip().lower()
                     if isinstance(data.get("layout_mode"), str) and data["layout_mode"].lower() in ("desktop", "minimal", "command", "zen"):
                         state["config"]["layout_mode"] = data["layout_mode"].lower()
                         layout_changed = True
@@ -2431,8 +2446,12 @@ def run_daemon() -> int:
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
                     save_config(state["config"])
-                    if theme_changed:
-                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=True)
+                    if theme_changed or ui_shell_changed:
+                        apply_theme(
+                            resolve_theme_dict(state["config"]),
+                            sync_live_file=True,
+                            brand_info=resolve_brand_info(state["config"]),
+                        )
                     if topbar_changed:
                         apply_topbar_mode(state["config"], reload_services=True)
                     if layout_changed or isinstance(data.get("modules"), dict):
@@ -2471,7 +2490,11 @@ def run_daemon() -> int:
                                     if isinstance(patch, dict) and patch.get("source") not in ("aither-desktop", "awnix-theme-studio"):
                                         _merge_theme_patch(state["config"], patch)
                                         save_config(state["config"])
-                                        apply_theme(resolve_theme_dict(state["config"]), sync_live_file=(tp != DARKGLASS_LIVE_JSON))
+                                        apply_theme(
+                                            resolve_theme_dict(state["config"]),
+                                            sync_live_file=(tp != DARKGLASS_LIVE_JSON),
+                                            brand_info=resolve_brand_info(state["config"]),
+                                        )
                                         watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                                         if DARKGLASS_LIVE_JSON.is_file():
                                             watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
@@ -2482,7 +2505,11 @@ def run_daemon() -> int:
                         if mt > watch_mtimes.get(DESKTOP_CFG, 0.0) + 1e-6:
                             watch_mtimes[DESKTOP_CFG] = mt
                             state["config"] = load_config()
-                            apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False)
+                            apply_theme(
+                                resolve_theme_dict(state["config"]),
+                                sync_live_file=False,
+                                brand_info=resolve_brand_info(state["config"]),
+                            )
                             apply_monitor_reserved_for_cfg(state["config"])
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
@@ -2773,7 +2800,7 @@ def _restart_live_theme_surfaces(lbin: Path) -> List[str]:
 def apply_ui_shell(
     shell: str,
     *,
-    open_surface: bool = False,
+    open_surface: bool = True,
     cfg_path: Optional[Path] = None,
     waybar_dir: Optional[Path] = None,
     theme_dir: Optional[Path] = None,
@@ -2891,8 +2918,10 @@ def main(argv: List[str]) -> int:
     sub.add_parser("toggle-layout")
     p_ui = sub.add_parser("set-ui")
     p_ui.add_argument("shell", choices=["aitheros", "uprizeos", "uprize", "classic", "new", "activity"])
-    p_ui.add_argument("--open", action="store_true", help="Also open the UprizeOS Living Desktop window")
-    sub.add_parser("toggle-ui")
+    p_ui.add_argument("--open", action="store_true", help="Open the UprizeOS Spatial Desktop UI (default when switching to uprizeos)")
+    p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the UprizeOS Spatial Desktop window")
+    p_tui = sub.add_parser("toggle-ui")
+    p_tui.add_argument("--no-open", action="store_true", help="Toggle without opening the UprizeOS Spatial Desktop window")
     p_tb = sub.add_parser("set-topbar")
     p_tb.add_argument("mode", choices=["single", "dual"])
     sub.add_parser("toggle-topbar")
@@ -2934,7 +2963,7 @@ def main(argv: List[str]) -> int:
         cfg = load_config()
         cur_ui = str(cfg.get("ui_shell") or "aitheros").strip().lower()
         target_ui = args.shell if args.cmd == "set-ui" else ("aitheros" if cur_ui == "uprizeos" else "uprizeos")
-        open_surf = bool(getattr(args, "open", False))
+        open_surf = not bool(getattr(args, "no_open", False))
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
         print(json.dumps(out, indent=2))
         return 0

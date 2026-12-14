@@ -207,7 +207,8 @@ def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_brow
         assert live_back["kicker_brand"] == "AITHERIUM"
         assert (tdir / "wallpaper.png").read_bytes() != wp_bytes
 
-        # Default menu & .desktop entry switch the OS directly without forcing --open browser popups
-        assert "set-ui uprizeos --open" not in (ROOT / "uprizeos.desktop").read_text(encoding="utf-8")
-        assert "set-ui uprizeos --open" not in (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
+        # All UprizeOS entrypoints BOTH switch the full OS theme AND open the UprizeOS Spatial Desktop UI
+        assert "set-ui uprizeos --open" in (ROOT / "uprizeos.desktop").read_text(encoding="utf-8")
+        assert "set-ui uprizeos --open" in (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
+        assert "set-ui uprizeos --open" in (ROOT / "awnix-palette").read_text(encoding="utf-8")
 
