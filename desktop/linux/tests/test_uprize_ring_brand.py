@@ -153,6 +153,10 @@ def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_brow
         assert "#10b981" in (home / ".config/gtk-3.0/gtk.css").read_text(encoding="utf-8")
         assert "#10b981" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
         assert "10b981" in (tdir / "hyprland.conf").read_text(encoding="utf-8")
+        hypr_dropin = (home / ".config/hypr/conf.d/99-awnix-theme.conf").read_text(encoding="utf-8")
+        assert "rgba(10b981ee) rgba(f97316ee) 45deg" in hypr_dropin
+        assert "border_size = 2" in hypr_dropin
+        assert "rounding = 12" in hypr_dropin
         assert "10b981" in (tdir / "foot.ini").read_text(encoding="utf-8")
         assert "#10b981" in (tdir / "mako.conf").read_text(encoding="utf-8")
         assert "ring-color=10b981" in (tdir / "swaylock.conf").read_text(encoding="utf-8")
@@ -196,6 +200,9 @@ def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_brow
         assert (tdir / "current").read_text(encoding="utf-8").strip() == "aitherium-obsidian"
         assert "#00e5ff" in (tdir / "waybar.css").read_text(encoding="utf-8")
         assert "#00e5ff" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
+        hypr_dropin_back = (home / ".config/hypr/conf.d/99-awnix-theme.conf").read_text(encoding="utf-8")
+        assert "rgba(00e5ffee)" in hypr_dropin_back
+        assert "border_size = 1" in hypr_dropin_back
         live_back = json.loads((tdir / "darkglass-live.json").read_text(encoding="utf-8"))
         assert live_back["kicker_brand"] == "AITHERIUM"
         assert (tdir / "wallpaper.png").read_bytes() != wp_bytes
