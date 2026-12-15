@@ -86,6 +86,23 @@ def _current_ui_shell() -> str:
     return "aitheros"
 
 
+def _activity_verbs_allowed_in_current_shell(home: Optional[Path] = None) -> bool:
+    """UprizeOS uses Activity Verbs by default; Classic AitherOS keeps its classic taskbar unless opted in."""
+    h = home or Path.home()
+    try:
+        p = h / ".config/awnix/desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                s = str(d.get("ui_shell") or "aitheros").strip().lower()
+                if s in ("uprizeos", "uprize", "new", "activity"):
+                    return True
+                return bool(d.get("activity_verbs_in_aitheros", False))
+    except Exception:
+        pass
+    return False
+
+
 def _read_activity_state() -> Dict[str, Any]:
     try:
         if ACTIVITY_STATE_FILE.is_file():
@@ -3026,7 +3043,13 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
             mag_mode = str(mag_st.get("mode") or "zoom")
             mag_deck_active = mag_active and not bool(state.get("magnify_deck_bypass"))
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
-            act_deck_active = (not mag_deck_active) and bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass"))
+            act_allowed = _activity_verbs_allowed_in_current_shell() or bool(state.get("activity_explicit_ipc"))
+            act_deck_active = (
+                (not mag_deck_active)
+                and act_allowed
+                and bool(act_st.get("active"))
+                and not bool(state.get("activity_deck_bypass"))
+            )
             if mag_deck_active:
                 layer_lbl.set_text("🔍 MAGNIFY")
             elif act_deck_active:
@@ -3971,6 +3994,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 a_active = bool(cmd.get("active", False))
                 state["activity_state"] = dict(cmd)
                 state["activity_state"]["active"] = a_active
+                state["activity_explicit_ipc"] = a_active
                 if not a_active:
                     state["activity_deck_bypass"] = False
                 _render()
@@ -3988,6 +4012,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     _commit_activity_nav(nav, active=True)
             elif act == "activity_exit":
                 state["activity_state"] = {"active": False}
+                state["activity_explicit_ipc"] = False
                 state["activity_deck_bypass"] = False
                 arm = _load_activity_rings_mod()
                 if arm is not None:

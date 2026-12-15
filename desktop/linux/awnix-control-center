@@ -3871,6 +3871,46 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             srow.append(sb)
                         body_box.append(srow)
 
+                _section_lbl("DESKTOP UI MODE & HOTBAR")
+                dcfg_cc: Dict[str, Any] = {}
+                try:
+                    dp_cc = Path.home() / ".config/awnix/desktop.json"
+                    if dp_cc.is_file():
+                        dcfg_cc = json.loads(dp_cc.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    dcfg_cc = {}
+                cc_shell = str(dcfg_cc.get("ui_shell") or "aitheros").strip().lower()
+                cc_is_uprize = cc_shell in ("uprizeos", "uprize", "activity")
+                cc_is_zen = str(dcfg_cc.get("layout_mode") or "command").strip().lower() in ("zen", "minimal")
+                cc_av_opt = bool(dcfg_cc.get("activity_verbs_in_aitheros", False))
+                ui_m_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                ui_m_row.set_homogeneous(True)
+                for lbl_m, is_act_m, cmd_m in (
+                    ("◈ AitherOS", (not cc_is_uprize) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
+                    ("✦ Zen Mode", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
+                    ("▲ UprizeOS", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
+                ):
+                    mb = Gtk.Button(label=lbl_m)
+                    mb.add_css_class("cc-pill")
+                    if is_act_m:
+                        mb.add_css_class("accent")
+                    mb.connect("clicked", lambda _b, _c=cmd_m: (_launch_detached(_c), _hide_window()))
+                    ui_m_row.append(mb)
+                body_box.append(ui_m_row)
+                if not cc_is_uprize:
+                    av_cc_btn = Gtk.Button(
+                        label=f"AitherOS Hotbar Activity Verbs: {'ON' if cc_av_opt else 'OFF (Option)'}"
+                    )
+                    av_cc_btn.add_css_class("cc-pill")
+                    if cc_av_opt:
+                        av_cc_btn.add_css_class("accent")
+                    av_cc_btn.set_tooltip_text("Optional: use UprizeOS Activity Verbs on the Classic AitherOS bottom hotbar (OFF by default)")
+                    av_cc_btn.connect(
+                        "clicked",
+                        lambda *_: (_launch_detached([_resolve_bin("aither-desktop"), "set-activity-verbs", "toggle"]), GLib.timeout_add(350, lambda: (_render_tab(), False)[1])),
+                    )
+                    body_box.append(av_cc_btn)
+
                 _section_lbl("HEARTH CONSENT & WEAR PALETTE")
                 hc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 cal_on = bool(hc.get("calendar_read_only"))

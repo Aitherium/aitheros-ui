@@ -194,6 +194,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "schema": 1,
     "layout_mode": "command",
     "top_bar_mode": "single",
+    "activity_verbs_in_aitheros": False,
     "modules": {
         "canvas": True,
         "mmo_hotbar": True,
@@ -2647,6 +2648,8 @@ def run_daemon() -> int:
                             state["config"]["ui_shell"] = new_shell
                     if isinstance(data.get("ui_mode"), str) and data["ui_mode"].strip().lower() in ("power", "activity"):
                         state["config"]["ui_mode"] = data["ui_mode"].strip().lower()
+                    if "activity_verbs_in_aitheros" in data:
+                        state["config"]["activity_verbs_in_aitheros"] = bool(data["activity_verbs_in_aitheros"])
                     if isinstance(data.get("layout_mode"), str) and data["layout_mode"].lower() in ("desktop", "minimal", "command", "zen"):
                         state["config"]["layout_mode"] = data["layout_mode"].lower()
                         layout_changed = True
@@ -2834,6 +2837,7 @@ def apply_layout_command(
                         "awnix-desktop-canvas.service",
                         "awnix-mmo-hotbar.service",
                         "awnix-right-handle.service",
+                        "awnix-stage.service",
                     ],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
@@ -2864,6 +2868,9 @@ def apply_layout_command(
                 subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
+            cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+            want_act = (cur_shell in ("uprizeos", "uprize", "activity")) or bool(cfg.get("activity_verbs_in_aitheros", False))
+            _sync_activity_hotbar_state(want_act, home=HOME, lbin=lbin)
             has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
             apply_monitor_reserved(False, hotbar_reserves_native=has_hotbar, bottom_dock_active=False)
             if has_hotbar:
@@ -3022,6 +3029,83 @@ def _restart_live_theme_surfaces(lbin: Path) -> List[str]:
     return restarted
 
 
+def _sync_activity_hotbar_state(active: bool, *, home: Path, lbin: Path) -> None:
+    """Sync $XDG_RUNTIME_DIR/awnix-activity.state.json and notify live hotbar cleanly."""
+    act_state_p = RT_DIR / "awnix-activity.state.json"
+    if not active:
+        try:
+            _atomic_write(act_state_p, json.dumps({"active": False}) + "\n")
+            act_state_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        hb_sock = RT_DIR / "awnix-mmo-hotbar.sock"
+        if hb_sock.exists():
+            try:
+                import socket as _sock
+                with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                    s.settimeout(0.35)
+                    s.connect(str(hb_sock))
+                    s.sendall(b'{"action":"activity_exit"}\n')
+            except OSError:
+                pass
+        return
+    try:
+        import importlib.util as _ilu
+        arm_p = lbin / "awnix_activity_rings.py"
+        if not arm_p.is_file():
+            arm_p = SCRIPT_DIR / "awnix_activity_rings.py"
+        if arm_p.is_file():
+            _sp = _ilu.spec_from_file_location("_awnix_activity_rings_sync", str(arm_p))
+            if _sp and _sp.loader:
+                _arm = _ilu.module_from_spec(_sp)
+                sys.modules["_awnix_activity_rings_sync"] = _arm
+                _sp.loader.exec_module(_arm)
+                _nav = _arm.ActivityRingNavigator(home=home)
+                _nav.focus_verb("watch")
+                exported = _nav.export_state(active=True)
+                _arm.write_activity_state(exported)
+                if hasattr(_arm, "notify_hotbar_activity"):
+                    _arm.notify_hotbar_activity(exported)
+    except Exception:
+        pass
+
+
+def apply_activity_verbs_option(
+    enabled: bool,
+    *,
+    cfg_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Toggle opt-in UprizeOS Activity Verbs on the Classic AitherOS bottom hotbar (OFF by default)."""
+    h = home or HOME
+    with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+        cfg = load_config(cfg_path)
+        cfg["activity_verbs_in_aitheros"] = bool(enabled)
+        save_config(cfg, cfg_path)
+    cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+    is_uprize = cur_shell in ("uprizeos", "uprize", "activity")
+    if live:
+        _api("POST", "/config", {"activity_verbs_in_aitheros": bool(enabled)})
+        lbin = h / ".local" / "bin"
+        _sync_activity_hotbar_state(bool(enabled) or is_uprize, home=h, lbin=lbin)
+        if shutil.which("notify-send"):
+            subprocess.Popen(
+                [
+                    "notify-send", "-a", "AitherLayout", "-t", "2000",
+                    "-h", "string:x-canonical-private-synchronous:layout-theme",
+                    "✦ Hotbar Activity Verbs",
+                    "Enabled on AitherOS hotbar" if enabled else "Disabled — Classic AitherOS hotbar restored",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    return {
+        "ok": True,
+        "ui_shell": cur_shell,
+        "activity_verbs_in_aitheros": bool(enabled),
+    }
+
+
 def apply_ui_shell(
     shell: str,
     *,
@@ -3097,32 +3181,10 @@ def apply_ui_shell(
         )
         lbin = h / ".local" / "bin"
         # Sync Activity Mode hotbar state cleanly with the target OS shell BEFORE restarting hotbar:
-        #   - Classic AitherOS: clear awnix-activity.state.json so the bottom hotbar ALWAYS exits Activity Mode
-        #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3) instead of stale empty slots
-        act_state_p = RT_DIR / "awnix-activity.state.json"
-        if target == "aitheros":
-            try:
-                _atomic_write(act_state_p, json.dumps({"active": False}) + "\n")
-                act_state_p.unlink(missing_ok=True)
-            except Exception:
-                pass
-        else:
-            try:
-                import importlib.util as _ilu
-                arm_p = lbin / "awnix_activity_rings.py"
-                if not arm_p.is_file():
-                    arm_p = SCRIPT_DIR / "awnix_activity_rings.py"
-                if arm_p.is_file():
-                    _sp = _ilu.spec_from_file_location("_awnix_activity_rings_sync", str(arm_p))
-                    if _sp and _sp.loader:
-                        _arm = _ilu.module_from_spec(_sp)
-                        sys.modules["_awnix_activity_rings_sync"] = _arm
-                        _sp.loader.exec_module(_arm)
-                        _nav = _arm.ActivityRingNavigator(home=h)
-                        _nav.focus_verb("watch")
-                        _arm.write_activity_state(_nav.export_state(active=True))
-            except Exception:
-                pass
+        #   - Classic AitherOS: clear awnix-activity.state.json unless user explicitly opted in (activity_verbs_in_aitheros=True)
+        #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3)
+        want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
+        _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
         restarted_services = _restart_live_theme_surfaces(lbin)
         if target == "aitheros" and shutil.which("hyprctl"):
             for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
@@ -3197,6 +3259,8 @@ def main(argv: List[str]) -> int:
     p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the UprizeOS Spatial Desktop window")
     p_tui = sub.add_parser("toggle-ui")
     p_tui.add_argument("--no-open", action="store_true", help="Toggle without opening the UprizeOS Spatial Desktop window")
+    p_av = sub.add_parser("set-activity-verbs")
+    p_av.add_argument("state", choices=["on", "off", "toggle", "status"])
     p_tb = sub.add_parser("set-topbar")
     p_tb.add_argument("mode", choices=["single", "dual"])
     sub.add_parser("toggle-topbar")
@@ -3240,6 +3304,16 @@ def main(argv: List[str]) -> int:
         target_ui = args.shell if args.cmd == "set-ui" else ("aitheros" if cur_ui == "uprizeos" else "uprizeos")
         open_surf = not bool(getattr(args, "no_open", False))
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "set-activity-verbs":
+        cfg = load_config()
+        cur_av = bool(cfg.get("activity_verbs_in_aitheros", False))
+        if args.state == "status":
+            print(json.dumps({"ok": True, "activity_verbs_in_aitheros": cur_av, "ui_shell": cfg.get("ui_shell", "aitheros")}, indent=2))
+            return 0
+        nxt_av = (not cur_av) if args.state == "toggle" else (args.state == "on")
+        out = apply_activity_verbs_option(nxt_av, live=True)
         print(json.dumps(out, indent=2))
         return 0
     if args.cmd in ("set-topbar", "toggle-topbar"):

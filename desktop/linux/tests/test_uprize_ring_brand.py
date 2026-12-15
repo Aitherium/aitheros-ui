@@ -212,3 +212,45 @@ def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_brow
         assert "set-ui uprizeos --open" in (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
         assert "set-ui uprizeos --open" in (ROOT / "awnix-palette").read_text(encoding="utf-8")
 
+
+def test_aitheros_keeps_classic_hotbar_by_default_and_activity_verbs_are_opt_in():
+    ad = _load("aither_desktop_three_ui_test", DESKTOP_BIN)
+    hb = _load("awnix_hotbar_three_ui_test", ROOT / "awnix-mmo-hotbar")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-three-ui-") as td:
+        home = Path(td)
+        cfg_p = home / ".config/awnix/desktop.json"
+        tdir = home / ".config/awnix/theme"
+        wdir = home / ".config/waybar"
+        cfg_p.parent.mkdir(parents=True)
+        cfg_p.write_text(json.dumps({"schema": 1, "ui_shell": "aitheros", "layout_mode": "command"}), encoding="utf-8")
+
+        # 1. Classic AitherOS defaults to classic hotbar (NOT UprizeOS Activity Verbs!)
+        assert hb._activity_verbs_allowed_in_current_shell(home=home) is False
+
+        # 2. Explicit opt-in enables Activity Verbs on AitherOS hotbar, and toggling off restores classic
+        res_on = ad.apply_activity_verbs_option(True, cfg_path=cfg_p, home=home, live=False)
+        assert res_on["activity_verbs_in_aitheros"] is True
+        assert hb._activity_verbs_allowed_in_current_shell(home=home) is True
+
+        res_off = ad.apply_activity_verbs_option(False, cfg_path=cfg_p, home=home, live=False)
+        assert res_off["activity_verbs_in_aitheros"] is False
+        assert hb._activity_verbs_allowed_in_current_shell(home=home) is False
+
+        # 3. Switching to UprizeOS enables Activity Verbs natively by default
+        ad.apply_ui_shell("uprizeos", open_surface=False, cfg_path=cfg_p, waybar_dir=wdir, theme_dir=tdir, src_dir=ROOT, home=home, live=False)
+        assert hb._activity_verbs_allowed_in_current_shell(home=home) is True
+
+        # 4. Switching back to AitherOS restores Classic AitherOS (Activity Verbs OFF unless opted in)
+        ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wdir, theme_dir=tdir, src_dir=ROOT, home=home, live=False)
+        assert hb._activity_verbs_allowed_in_current_shell(home=home) is False
+
+        # 5. Zen Mode strips all rails/hotbar/canvas cleanly without corrupting ui_shell
+        z = ad.apply_layout_command("zen", cfg_path=cfg_p, waybar_dir=wdir, theme_dir=tdir, src_dir=ROOT, live=False)
+        assert z["zen"] is True
+        saved = json.loads(cfg_p.read_text(encoding="utf-8"))
+        assert saved["ui_shell"] == "aitheros"
+        assert saved["modules"]["mmo_hotbar"] is False
+        assert saved["modules"]["left_rail"] is False
+        assert saved["modules"]["canvas"] is False
+
