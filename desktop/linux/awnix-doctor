@@ -751,7 +751,20 @@ def capture_desktop_visual_audit(
         }
 
     try:
-        b64_img = base64.b64encode(shot_path.read_bytes()).decode("ascii")
+        raw_bytes = shot_path.read_bytes()
+        mime = "image/png"
+        try:
+            import io
+            from PIL import Image  # type: ignore
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            im.thumbnail((960, 960))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=82)
+            raw_bytes = buf.getvalue()
+            mime = "image/jpeg"
+        except Exception:
+            pass
+        b64_img = base64.b64encode(raw_bytes).decode("ascii")
     finally:
         try:
             shot_path.unlink(missing_ok=True)
@@ -764,46 +777,61 @@ def capture_desktop_visual_audit(
         "blank/missing Tailscale/AitherMesh or status icons, clipped text, broken borders, black windows, "
         "rendering artifacts). If the desktop looks clean, respond with 'UI_CLEAN'."
     )
-    payload = {
-        "model": os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b"),
-        "temperature": 0.1,
-        "max_tokens": 512,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
-                ],
-            }
-        ],
-    }
+    bearer = _read_aither_auth_bearer(h)
+    candidates: List[Tuple[str, str, Dict[str, str]]] = [
+        (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-5070"),
+         {"Content-Type": "application/json", "Accept": "application/json"}),
+        ("https://100.64.0.2:8150/v1/chat/completions", "aither-vision",
+         {"Content-Type": "application/json", "Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+        ("https://fusion.a30.services/v1/chat/completions", "aither-vision",
+         {"Content-Type": "application/json", "Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+    ]
 
     def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        ctx = ssl.create_default_context()
+        if any(host in u for host in ("127.0.0.1", "localhost", "100.64.")):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
-        with urllib.request.urlopen(req, timeout=45.0) as resp:
+        with urllib.request.urlopen(req, timeout=45.0, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
-    try:
-        res = (post_fn or _default_post)(
-            f"{v1_url}/chat/completions",
-            payload,
-            {"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        choices = res.get("choices") if isinstance(res, dict) else None
-        msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices else {}
-        content = str(msg.get("content") or res.get("reply") or "").strip()
-        clean = "UI_CLEAN" in content.upper()
-        findings = [] if clean or not content else [ln.strip("- •* ") for ln in content.splitlines() if ln.strip()]
-        return {
-            "ok": True,
-            "endpoint": f"{v1_url}/chat/completions",
-            "clean": clean,
-            "summary": content,
-            "findings": findings[:12],
+    last_err = ""
+    for ep_url, model_name, hdrs in candidates:
+        payload = {
+            "model": model_name,
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_img}"}},
+                    ],
+                }
+            ],
         }
-    except Exception as exc:
-        return {"ok": False, "endpoint": f"{v1_url}/chat/completions", "error": str(exc), "findings": []}
+        try:
+            res = (post_fn or _default_post)(ep_url, payload, hdrs)
+            choices = res.get("choices") if isinstance(res, dict) else None
+            msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices else {}
+            content = str(msg.get("content") or res.get("reply") or "").strip()
+            clean = "UI_CLEAN" in content.upper()
+            findings = [] if clean or not content else [ln.strip("- •* ") for ln in content.splitlines() if ln.strip()]
+            return {
+                "ok": True,
+                "endpoint": ep_url,
+                "model": model_name,
+                "clean": clean,
+                "summary": content,
+                "findings": findings[:12],
+            }
+        except Exception as exc:
+            last_err = f"{ep_url} ({model_name}): {exc}"
+            continue
+    return {"ok": False, "endpoint": candidates[0][0], "error": last_err, "findings": []}
 
 
 def _read_aither_auth_bearer(home: Optional[Path] = None) -> str:
