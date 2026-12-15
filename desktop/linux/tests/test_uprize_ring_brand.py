@@ -354,5 +354,12 @@ def test_gtk3_portal_dark_glass_and_composed_aw_spine():
     for token in ("AW* LIVING OS SPINE", "awdive Screen Agent (:9452)", ">_ aither-tui", "Restart aw* Spine"):
         assert token in sm_src, f"awnix-shell-mode missing {token}"
 
+    # Verify APPS 3/3 core_files points to the real awnix-strata-files binary (never broken awnix-files)
+    arm_src = (ROOT / "awnix_activity_rings.py").read_text(encoding="utf-8")
+    assert "awnix-files" not in arm_src
+    assert "~/.local/bin/awnix-strata-files" in arm_src
+    assert "foot --app-id=aither-tui" in arm_src
+    assert "awdive-toggle" in arm_src
+
 
 

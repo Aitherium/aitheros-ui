@@ -213,7 +213,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
             _node("app_create_artcraft", "ArtCraft", "Edit images directly", "✎", kind="app", app_id="image-studio", cmd="~/.local/bin/artcraft"),
             _node("app_create_iris", "Iris Studio", "Media & video forge", "◈", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media'"),
             _node("app_create_aitherone", "AitherOne", "Docs, slides & canvas", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
-            _node("app_create_awsh", "Code Forge", "Build with agents", ">_", kind="app", app_id="terminal", cmd="~/.local/bin/aither-tui"),
+            _node("app_create_awsh", "Code Forge", "Build with agents", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
         ],
         "children": [
             _node(
@@ -236,7 +236,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
                 kind="branch",
                 children=[
                     _node("create_code_proto", "Quick Prototype", "Single-file MVP", "⚡", prompt="Scaffold a clean runnable prototype from my description"),
-                    _node("create_code_ship", "Open awsh", "Full agent terminal", ">_", kind="app", app_id="terminal", cmd="~/.local/bin/aither-tui"),
+                    _node("create_code_ship", "Open awsh", "Full agent terminal", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
                 ],
             ),
             _node("create_doc", "Write Doc", "Brief, blog or deck", "◫", prompt="Draft a clear structured document in AitherOne"),
@@ -377,7 +377,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "⚙",
         "color": (0.96, 0.62, 0.04),
         "rolodex_apps": [
-            _node("app_fix_awsh", "awsh Terminal", "Agent debugger", ">_", kind="app", app_id="terminal", cmd="~/.local/bin/aither-tui"),
+            _node("app_fix_awsh", "awsh Terminal", "Agent debugger", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
             _node("app_fix_doctor", "System Doctor", "Health & diagnostics", "✓", kind="app", app_id="services", cmd="~/.local/bin/awnix-doctor"),
             _node("app_fix_artcraft", "ArtCraft", "Fix an image", "✎", kind="app", app_id="image-studio", cmd="~/.local/bin/artcraft"),
             _node("app_fix_ctrl", "Control Center", "Wi-Fi · Mesh · GPU", "⚙", kind="app", app_id="control", cmd="~/.local/bin/awnix-control-center"),
@@ -960,8 +960,9 @@ class ActivityRingNavigator:
             # Backfill remaining app slots with core OS tools so APPS 3/3 has zero dead dashes
             core_apps = [
                 ("core_browser", "🌐", "Browser", "Open AitherBrowser", "~/.local/bin/awnix-open-browser"),
-                ("core_files", "📁", "Files", "Open AitherStrata Files", "~/.local/bin/awnix-files"),
+                ("core_files", "📁", "Files", "Open AitherStrata Files", "~/.local/bin/awnix-strata-files"),
                 ("core_term", "⌨", "Terminal", "Open Foot terminal", "foot"),
+                ("core_awdive", "◎", "awdive", "Open awdive Screen Agent (Ctrl+Space)", "~/.local/bin/awnix-shell-mode awdive-toggle"),
                 ("core_palette", "◈", "Launcher", "Open Command Palette & Rolodex", "~/.local/bin/awnix-palette --toggle"),
                 ("core_settings", "⚙", "Controls", "Open Control Center", "~/.local/bin/awnix-control-center --toggle"),
             ]
