@@ -242,7 +242,7 @@ async function probeAwStack({
   const find = resolve || ((b) => resolveBin(b, { execFile, platform }));
   const tools = await Promise.all(
     AW_STACK_TOOLS.map(async (entry) => {
-      let found = null;
+      let found;
       try {
         found = (await find(entry.bin)) || null;
       } catch {

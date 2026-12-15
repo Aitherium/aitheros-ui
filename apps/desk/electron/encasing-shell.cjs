@@ -2575,7 +2575,11 @@ function createEncasingShell({
     }
     if (cmd === "terminal.open") {
       if (process.platform === "win32") {
-        const cleanLabel = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80);
+        const cleanLabel = (v) =>
+          Array.from(String(v == null ? "" : v), (ch) => {
+            const code = ch.charCodeAt(0);
+            return code < 32 || code === 127 ? " " : ch;
+          }).join("").trim().slice(0, 80);
         let wtArgs = ["-w", "0", "nt", "--title", "✦ awsh", "--suppressApplicationTitle"];
         if (typeof arg === "string" && cleanLabel(arg)) {
           const raw = cleanLabel(arg);

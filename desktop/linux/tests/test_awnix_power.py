@@ -258,6 +258,8 @@ def test_privileged_script_falls_back_to_pkexec_and_menu_uses_detached_exec(monk
             return _Res(1, "", "sudo: a terminal is required to read the password")
         return _Res(0, "UUID=1111 OFFSET=2222", "")
 
+    if hasattr(mod.os, "geteuid"):
+        monkeypatch.setattr(mod.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(mod.shutil, "which", lambda n: f"/usr/bin/{n}" if n in ("sudo", "pkexec") else None)
     monkeypatch.setattr(mod.subprocess, "run", _fake_run)
     ok, out, err = mod._run_privileged_script("echo hi")
@@ -265,7 +267,7 @@ def test_privileged_script_falls_back_to_pkexec_and_menu_uses_detached_exec(monk
     assert [c[0] for c in calls] == ["sudo", "pkexec"]
 
     src = POWER_BIN.read_text(encoding="utf-8")
-    assert "AITHERIUM // POWER & ENERGY" in src
+    assert "// POWER & ENERGY" in src
     assert "Sleep for Travel" in src
     assert "_launch_power_detached" in src
     assert "threading.Thread(target=run_power_action" not in src

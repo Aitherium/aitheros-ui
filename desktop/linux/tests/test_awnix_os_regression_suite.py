@@ -581,10 +581,19 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     assert changed["browser_layout_json"] is True
     assert changed["companion_json"] is True
     comp_after = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
-    assert comp_after["avatarHidden"] is True
-    assert comp_after["companion"] == "fairy"
+    # Default avatar-dock displayMode is "both" (keeps 3D avatar + fairy orb visible)
+    assert comp_after["avatarHidden"] is False
+    assert comp_after["companion"] == "both"
+    # Switching avatar-dock displayMode to "fairy" hides the 3D avatar cleanly
+    (desk_dir / "avatar-dock.json").write_text(json.dumps({"displayMode": "fairy"}), encoding="utf-8")
+    changed_fairy = ad.converge_desk_headless_config(home=tmp_path)
+    assert changed_fairy["companion_json"] is True
+    comp_fairy = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
+    assert comp_fairy["avatarHidden"] is True
+    assert comp_fairy["companion"] == "fairy"
     orb_after = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
-    assert orb_after["visible"] is False
+    # Fairy orb stays visible in "both"/"fairy" modes while swarm/cluster/desktopRing/card stay suppressed
+    assert orb_after["visible"] is True
     assert orb_after["swarm"] is False
     assert orb_after["cluster"] is False
     assert orb_after["desktopRing"] is False
