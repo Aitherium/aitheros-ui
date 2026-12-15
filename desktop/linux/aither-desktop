@@ -3239,7 +3239,96 @@ def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path]
     return result
 
 
-def _restart_live_theme_surfaces(lbin: Path) -> List[str]:
+def _resolve_native_bin(name: str, lbin: Path, script_dir: Optional[Path] = None) -> Path:
+    """Prefer ~/.local/bin/<name> when installed, falling back to sibling desktop/linux/<name>."""
+    cand = lbin / name
+    if cand.exists():
+        return cand
+    sdir = script_dir or SCRIPT_DIR
+    sib = sdir / name
+    if sib.exists():
+        return sib
+    return cand
+
+
+def build_native_shell_stack_commands(
+    lbin: Path,
+    *,
+    profile: str = "aitheros",
+    script_dir: Optional[Path] = None,
+) -> List[Tuple[str, List[str], str]]:
+    """Shared AitherOS native desktop shell stack builder parameterized purely by skin/profile (aitheros|uprizeos|gargbot)."""
+    prof = str(profile or "aitheros").strip().lower()
+    if prof not in ("aitheros", "uprizeos", "gargbot"):
+        prof = "aitheros"
+    canvas_bin = _resolve_native_bin("awnix-desktop-canvas", lbin, script_dir)
+    hotbar_bin = _resolve_native_bin("awnix-mmo-hotbar", lbin, script_dir)
+    radial_bin = _resolve_native_bin("awnix-radial", lbin, script_dir)
+    a2ui_bin = _resolve_native_bin("awnix-a2ui-host", lbin, script_dir)
+    return [
+        ("awnix-desktop-canvas", [str(canvas_bin), "--mode", prof], "/tmp/awnix-desktop-canvas.log"),
+        ("awnix-mmo-hotbar", [str(hotbar_bin), "--adaptive"], "/tmp/awnix-mmo-hotbar.log"),
+        ("awnix-radial", [str(radial_bin), "--rings"], "/tmp/awnix-radial.log"),
+        ("awnix-a2ui-host", [str(a2ui_bin)], "/tmp/awnix-a2ui-host.log"),
+    ]
+
+
+def build_uprize_native_stack_commands(
+    lbin: Path,
+    *,
+    script_dir: Optional[Path] = None,
+) -> List[Tuple[str, List[str], str]]:
+    """Build the native local shell stack commands for the UprizeOS skin preset (shared AitherOS core)."""
+    return build_native_shell_stack_commands(lbin, profile="uprizeos", script_dir=script_dir)
+
+
+def launch_uprize_native_stack(
+    lbin: Path,
+    *,
+    script_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    spawner: Optional[Any] = None,
+) -> List[str]:
+    """Launch the real native local UprizeOS desktop shell stack instead of a remote browser tab."""
+    launched: List[str] = []
+    spawn_env = env if env is not None else _hypr_env()
+    for name, argv, log_p in build_uprize_native_stack_commands(lbin, script_dir=script_dir):
+        exe = Path(argv[0])
+        if not exe.exists() and spawner is None:
+            continue
+        if spawner is not None:
+            spawner(argv, log_p, spawn_env)
+            launched.append(name)
+            continue
+        # Ensure canvas & hotbar switch cleanly into UprizeOS native modes without duplicate instances
+        if name in ("awnix-desktop-canvas", "awnix-mmo-hotbar"):
+            old_pid = _proc_running(name)
+            if old_pid:
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(0.10)
+                except OSError:
+                    pass
+        elif name == "awnix-a2ui-host" and _proc_running("awnix-a2ui-host"):
+            launched.append(name)
+            continue
+        try:
+            with open(log_p, "ab") as lf:
+                subprocess.Popen(
+                    argv,
+                    env=spawn_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    start_new_session=True,
+                )
+            launched.append(name)
+        except Exception:
+            pass
+    return launched
+
+
+def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
     """Restart all persistent GTK4/Waybar/FX shell daemons so a full-OS theme switch takes effect immediately."""
     restarted: List[str] = []
     if shutil.which("systemctl"):
@@ -3265,8 +3354,13 @@ def _restart_live_theme_surfaces(lbin: Path) -> List[str]:
                 )
                 restarted.append(unit)
     # Respawn detached GTK4 bars/rails that cache CSS at startup
+    hotbar_argv = (
+        [str(lbin / "awnix-mmo-hotbar"), "--adaptive"]
+        if ui_shell == "uprizeos"
+        else [str(lbin / "awnix-mmo-hotbar")]
+    )
     for pat, argv, log_p in (
-        ("awnix-mmo-hotbar", [str(lbin / "awnix-mmo-hotbar")], "/tmp/awnix-mmo-hotbar.log"),
+        ("awnix-mmo-hotbar", hotbar_argv, "/tmp/awnix-mmo-hotbar.log"),
         ("awnix-shell-mode --left-rail", [str(lbin / "awnix-shell-mode"), "--left-rail"], "/tmp/awnix-shell-left.log"),
         ("awnix-shell-mode --right-handle", [str(lbin / "awnix-shell-mode"), "--right-handle"], "/tmp/awnix-shell-right-handle.log"),
     ):
@@ -3428,6 +3522,11 @@ def apply_ui_shell(
     )
 
     restarted_services: List[str] = []
+    native_stack: List[str] = []
+    lbin = h / ".local" / "bin"
+    native_stack_plan = [
+        argv for _name, argv, _log in build_uprize_native_stack_commands(lbin, script_dir=src_dir)
+    ] if (open_surface and target == "uprizeos") else []
     if live:
         _api("POST", "/config", {"ui_shell": target, "ui_mode": ui_mode, "layout_mode": layout})
         if preset in PRESETS:
@@ -3450,52 +3549,26 @@ def apply_ui_shell(
             home=h,
             force_reload=True,
         )
-        lbin = h / ".local" / "bin"
         # Sync Activity Mode hotbar state cleanly with the target OS shell BEFORE restarting hotbar:
         #   - Classic AitherOS: clear awnix-activity.state.json unless user explicitly opted in (activity_verbs_in_aitheros=True)
         #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3)
         want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
         _sync_awdive_theme()
-        restarted_services = _restart_live_theme_surfaces(lbin)
+        restarted_services = _restart_live_theme_surfaces(lbin, ui_shell=target)
         if target == "aitheros" and shutil.which("hyprctl"):
             for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
                 subprocess.run(
                     ["hyprctl", "dispatch", "closewindow", cls_re],
                     env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
-        elif open_surface and target == "uprizeos" and (lbin / "awnix-open-app").exists():
-            subprocess.Popen(
-                [str(lbin / "awnix-open-app"), "https://uprize.aitherium.com/", "uprizeos"],
-                env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
-            # Maximize UprizeOS Spatial Desktop (fullscreen 1 keeps Waybar + hotbar visible, avoids 50/50 squishing)
-            if shutil.which("hyprctl"):
-                def _maximize_uprize_surface() -> None:
-                    env_h = _hypr_env()
-                    for _ in range(25):
-                        time.sleep(0.2)
-                        try:
-                            out_c = subprocess.check_output(["hyprctl", "clients", "-j"], env=env_h, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-                            for c in json.loads(out_c or "[]"):
-                                cls_c = str(c.get("class") or "").lower()
-                                ttl_c = str(c.get("title") or "").lower()
-                                if "uprize.aitherium.com" in cls_c or "uprizeos" in ttl_c:
-                                    addr_c = str(c.get("address") or "")
-                                    if addr_c:
-                                        if int(c.get("fullscreen") or 0) == 0:
-                                            subprocess.run(
-                                                ["hyprctl", "--batch", f"dispatch focuswindow address:{addr_c}; dispatch fullscreen 1"],
-                                                env=env_h, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                                            )
-                                        return
-                        except Exception:
-                            pass
-                threading.Thread(target=_maximize_uprize_surface, daemon=True).start()
+        elif open_surface and target == "uprizeos":
+            # Launch the REAL native local UprizeOS shell stack (zero Chromium/web tab!)
+            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
         if shutil.which("notify-send"):
-            title = "▲ UprizeOS Desktop Theme Active" if target == "uprizeos" else "◈ AitherOS Classic Theme Restored"
+            title = "▲ UprizeOS Native Shell Active" if target == "uprizeos" else "◈ AitherOS Classic Theme Restored"
             body = (
-                "Full OS switched: emerald Obsidian Dark Glass, wallpaper, Waybar, GTK, terminal, hotbar & Activity radial"
+                "Native local stack active: BeadSpace + 3D Planet Earth canvas, Adaptive F1–F10 Action Bar, Concentric Rings Radial & Dynamic AI Windows"
                 if target == "uprizeos"
                 else "Full OS restored: Aitherium cyan Obsidian Dark Glass, wallpaper, Waybar, GTK, hotbar & Power radial"
             )
@@ -3512,6 +3585,8 @@ def apply_ui_shell(
         "accent": theme_dict.get("accent"),
         "layout_mode": layout,
         "restarted_services": restarted_services,
+        "native_stack": native_stack,
+        "native_stack_plan": native_stack_plan,
     }
 
 

@@ -1,0 +1,446 @@
+"""Comprehensive unit & integration tests for the native UprizeOS Linux desktop shell stack."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest import mock
+
+import pytest
+
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, filename: str):
+    path = LINUX_DIR / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+# ── 1. aither-desktop & uprizeos.desktop: Native stack (zero Chromium tab) ───
+
+def test_aither_desktop_set_ui_uprizeos_launches_native_stack_not_browser():
+    ad = _load("aither_desktop_native_uprize_test", "aither-desktop")
+
+    # Verify apply_ui_shell source never launches a browser tab to uprize.aitherium.com or app.aitherium.com/uprize
+    ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    apply_body = ad_src.split("def apply_ui_shell(")[1].split("def main(")[0]
+    assert "https://uprize.aitherium.com" not in apply_body
+    assert "https://app.aitherium.com/uprize" not in apply_body
+    assert "awnix-open-app" not in apply_body
+    assert "launch_uprize_native_stack" in apply_body
+
+    # Verify build_uprize_native_stack_commands returns exact native stack
+    with tempfile.TemporaryDirectory(prefix="awnix-uprize-stack-") as td:
+        home = Path(td)
+        lbin = home / ".local" / "bin"
+        lbin.mkdir(parents=True)
+        cmds = ad.build_uprize_native_stack_commands(lbin, script_dir=LINUX_DIR)
+        names = [n for n, _argv, _log in cmds]
+        assert names == ["awnix-desktop-canvas", "awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
+        argv_map = {n: argv for n, argv, _log in cmds}
+        assert argv_map["awnix-desktop-canvas"][1:] == ["--mode", "uprizeos"]
+        assert argv_map["awnix-mmo-hotbar"][1:] == ["--adaptive"]
+        assert argv_map["awnix-radial"][1:] == ["--rings"]
+        assert len(argv_map["awnix-a2ui-host"]) == 1
+
+        # Verify launch_uprize_native_stack invokes our spawner for all 4 native binaries
+        spawned: List[List[str]] = []
+        launched = ad.launch_uprize_native_stack(
+            lbin,
+            script_dir=LINUX_DIR,
+            env={"WAYLAND_DISPLAY": "wayland-1"},
+            spawner=lambda argv, _log, _env: spawned.append(argv),
+        )
+        assert launched == ["awnix-desktop-canvas", "awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
+        assert len(spawned) == 4
+        assert not any("uprize.aitherium.com" in " ".join(a) or "app.aitherium.com" in " ".join(a) for a in spawned)
+
+        # Verify apply_ui_shell("uprizeos", open_surface=True, live=False) keeps gargbot/aitheros intact and plans native stack
+        cfg_p = home / ".config/awnix/desktop.json"
+        tdir = home / ".config/awnix/theme"
+        wdir = home / ".config/waybar"
+        cfg_p.parent.mkdir(parents=True)
+        cfg_p.write_text(json.dumps({"schema": 1, "top_bar_mode": "single", "layout_mode": "command"}), encoding="utf-8")
+
+        res = ad.apply_ui_shell(
+            "uprizeos",
+            open_surface=True,
+            cfg_path=cfg_p,
+            waybar_dir=wdir,
+            theme_dir=tdir,
+            src_dir=LINUX_DIR,
+            home=home,
+            live=False,
+        )
+        assert res["ok"] is True
+        assert res["ui_shell"] == "uprizeos"
+        assert len(res["native_stack_plan"]) == 4
+        assert any("--mode" in a and "uprizeos" in a for a in res["native_stack_plan"])
+        assert any("--adaptive" in a for a in res["native_stack_plan"])
+        assert any("--rings" in a for a in res["native_stack_plan"])
+        assert any("awnix-a2ui-host" in a[0] for a in res["native_stack_plan"])
+
+        # Regression: aitheros and gargbot profiles still work cleanly
+        res_ai = ad.apply_ui_shell(
+            "aitheros",
+            open_surface=True,
+            cfg_path=cfg_p,
+            waybar_dir=wdir,
+            theme_dir=tdir,
+            src_dir=LINUX_DIR,
+            home=home,
+            live=False,
+        )
+        assert res_ai["ui_shell"] == "aitheros"
+        assert res_ai["native_stack_plan"] == []
+        garg_binfo = ad.resolve_brand_info({"schema": 1, "brand": "GargBot", "tenant": "tnt_garg", "theme": "gargbot"}, home=home)
+        assert garg_binfo["brand"] == "GargBot"
+        assert garg_binfo["accent"].lower() == "#f4b740"
+
+    # uprizeos.desktop keeps canonical entrypoint and advertises native stack
+    desk_txt = (LINUX_DIR / "uprizeos.desktop").read_text(encoding="utf-8")
+    assert "set-ui uprizeos --open" in desk_txt
+    assert "Native" in desk_txt
+    assert "Aether" not in desk_txt
+
+
+# ── 2. awnix-mmo-hotbar: Context-Aware Adaptive Action Bar (F1-F10) ──────────
+
+def test_hotbar_adaptive_context_decks_and_cycling(tmp_path: Path):
+    hb = _load("awnix_hotbar_uprize_ctx_test", "awnix-mmo-hotbar")
+
+    # All 7 focused app contexts exist with 2 vertical pages x 10 F1-F10 slots each
+    assert hb.CONTEXT_ORDER == ("browser", "code", "terminal", "files", "media", "chat", "desktop")
+    for ctx in hb.CONTEXT_ORDER:
+        for page in (0, 1):
+            deck = hb.get_adaptive_context_deck(ctx, page=page)
+            assert deck["context"] == ctx
+            assert deck["page"] == page
+            assert deck["page_count"] == 2
+            assert len(deck["slots"]) == 10
+            assert [s["key"] for s in deck["slots"]] == [f"F{i}" for i in range(1, 11)]
+            for s in deck["slots"]:
+                assert s["label"] and s["cmd"]
+                assert "Aether" not in s["label"] and "Aether" not in s["desc"]
+
+    # Focused Hyprland window class classification across all 7 categories
+    assert hb.classify_focused_app_context("chromium-browser", "GitHub") == "browser"
+    assert hb.classify_focused_app_context("firefox", "Docs") == "browser"
+    assert hb.classify_focused_app_context("Code", "main.py — VS Code") == "code"
+    assert hb.classify_focused_app_context("antigravity", "workspace") == "code"
+    assert hb.classify_focused_app_context("foot", "bash") == "terminal"
+    assert hb.classify_focused_app_context("kitty", "tmux") == "terminal"
+    assert hb.classify_focused_app_context("awnix-strata-files", "Strata") == "files"
+    assert hb.classify_focused_app_context("org.gnome.Nautilus", "Home") == "files"
+    assert hb.classify_focused_app_context("mpv", "video.mkv") == "media"
+    assert hb.classify_focused_app_context("discord", "#general") == "chat"
+    assert hb.classify_focused_app_context("awnix-desktop-canvas", "") == "desktop"
+    assert hb.classify_focused_app_context("", "") == "desktop"
+
+    # Controller auto-switches on focus change + supports horizontal & vertical deck cycling
+    ctrl = hb.AdaptiveDeckController()
+    assert ctrl.active_context == "desktop"
+    assert ctrl.on_focus_change("Code", "app.py") is True
+    assert ctrl.active_context == "code"
+    assert ctrl.current_deck()["slots"][0]["label"] == "CmdPal"
+
+    # Vertical cycle flips page 1 -> page 2 -> page 1 within code deck
+    d_v1 = ctrl.cycle_vertical(1)
+    assert d_v1["context"] == "code" and d_v1["page"] == 1
+    assert d_v1["slots"][0]["label"] == "Grep All"
+    d_v0 = ctrl.cycle_vertical(1)
+    assert d_v0["page"] == 0
+
+    # Horizontal cycle moves across contexts: code -> terminal -> files
+    assert ctrl.cycle_horizontal(1)["context"] == "terminal"
+    assert ctrl.manual_override is True
+    assert ctrl.cycle_horizontal(1)["context"] == "files"
+    assert ctrl.cycle_horizontal(-1)["context"] == "terminal"
+
+    # Focusing a new app overrides manual cycle back to real focused app
+    assert ctrl.on_focus_change("firefox", "News") is True
+    assert ctrl.active_context == "browser"
+    assert ctrl.manual_override is False
+
+    # read_active_window_context reads awnix-contextd Unix socket first, then falls back to hyprctl
+    sock_path = tmp_path / "awnix-contextd.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(2)
+
+    def _serve_once():
+        conn, _ = srv.accept()
+        conn.recv(256)
+        conn.sendall(json.dumps({"active_app": "Code", "active_title": "editor.py"}).encode("utf-8"))
+        conn.close()
+
+    t = threading.Thread(target=_serve_once, daemon=True)
+    t.start()
+    try:
+        ctx_sock = hb.read_active_window_context(contextd_sock=sock_path, contextd_url="")
+        assert ctx_sock["source"] == "awnix-contextd-sock"
+        assert ctx_sock["context"] == "code"
+    finally:
+        t.join(timeout=1.0)
+        srv.close()
+
+    # Fallback to hyprctl activewindow -j when contextd is offline
+    ctx_hypr = hb.read_active_window_context(
+        contextd_sock=tmp_path / "missing.sock",
+        contextd_url="",
+        hypr_fetcher=lambda: json.dumps({"class": "foot", "title": "zsh"}),
+    )
+    assert ctx_hypr["source"] == "hyprctl"
+    assert ctx_hypr["context"] == "terminal"
+
+    # --adaptive CLI flag parsed cleanly
+    mon, adapt, rest = hb._parse_cli_flags(["awnix-mmo-hotbar", "--monitor", "DP-1", "--adaptive"])
+    assert mon == "DP-1" and adapt is True and rest == ["awnix-mmo-hotbar"]
+
+
+# ── 3. awnix-radial: 3 Concentric Expanding UprizeOS Rings (--rings) ─────────
+
+def test_radial_concentric_uprizeos_rings_and_socket_ipc(tmp_path: Path):
+    rad = _load("awnix_radial_rings_test", "awnix-radial")
+
+    # Verify exact 3 concentric ring specifications
+    rings = rad.UPRIZE_CONCENTRIC_RINGS
+    assert len(rings) == 3
+    assert rings[0]["label"] == "OS Basics"
+    assert [it["label"] for it in rings[0]["items"]] == ["Files", "Terminal", "Browser", "Settings", "Voice", "Desktop"]
+    assert rings[1]["label"] == "Workspaces & Agents"
+    assert [it["label"] for it in rings[1]["items"]] == ["BeadSpace", "Planet Earth", "Copilot", "Rolodex"]
+    assert rings[2]["label"] == "Integrations"
+    assert [it["label"] for it in rings[2]["items"]] == ["ZeroAuthy", "SalesCompel", "AwCode", "Dynamic AI Window"]
+
+    # Zero remote app.aitherium.com wrappers in concentric UprizeOS rings
+    for r in rings:
+        for it in r["items"]:
+            assert "app.aitherium.com" not in it["cmd"]
+            assert "uprize.aitherium.com" not in it["cmd"]
+            assert "Aether" not in it["label"]
+
+    # Expanding-ring controller: expand / collapse / rotate / hit-test
+    ctrl = rad.ConcentricRingController(initial_expanded=1)
+    assert len(ctrl.visible_rings()) == 1
+    # Hovering Ring 1 top item (dx=0, dy=-110) hits Ring 1 Files and auto-expands Ring 2!
+    hit1 = ctrl.hit_test(0.0, -110.0)
+    assert hit1 is not None and hit1[0] == 0 and hit1[2]["label"] == "Files"
+    assert ctrl.expanded_rings == 2
+
+    # Hovering Ring 2 top item (dx=0, dy=-185) hits BeadSpace and auto-expands Ring 3!
+    hit2 = ctrl.hit_test(0.0, -185.0)
+    assert hit2 is not None and hit2[0] == 1 and hit2[2]["label"] == "BeadSpace"
+    assert ctrl.expanded_rings == 3
+
+    # Hovering Ring 3 top item (dx=0, dy=-260) hits ZeroAuthy
+    hit3 = ctrl.hit_test(0.0, -260.0)
+    assert hit3 is not None and hit3[0] == 2 and hit3[2]["label"] == "ZeroAuthy"
+
+    # Keyboard ring stepping & collapse
+    ctrl.select_ring(2)
+    assert ctrl.rotate(1)["label"] == "SalesCompel"
+    assert ctrl.collapse() == 2
+    assert ctrl.active_ring == 1
+
+    # Socket IPC parses and dispatches --rings cleanly
+    assert rad.parse_daemon_command("rings") == ("rings", None)
+    assert rad.parse_daemon_command("rings 2") == ("rings", "2")
+    received = []
+    sock_path = tmp_path / "awnix-radial.sock"
+    srv = rad.RadialSocketServer(lambda a, arg: received.append((a, arg)), sock_path=sock_path)
+    srv.start()
+    try:
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(tmp_path)}):
+            with mock.patch.object(rad, "_run_radial", side_effect=AssertionError("must use daemon socket")):
+                assert rad.main(["awnix-radial", "--rings"]) == 0
+        assert received == [("rings", None)]
+    finally:
+        srv.stop()
+
+
+# ── 4. awnix-desktop-canvas: BeadSpace (:8150/:8126/:8362) + 3D Globe (:8240) ─
+
+def test_desktop_canvas_beadspace_and_3d_planet_earth_globe():
+    cv = _load("awnix_desktop_canvas_uprize_test", "awnix-desktop-canvas")
+
+    # CLI flags parse cleanly
+    args = cv.parse_canvas_args(["--mode", "uprizeos", "--view", "both"])
+    assert args.mode == "uprizeos" and args.view == "both"
+
+    # BeadSpace poller: offline fallback is clean and non-throwing
+    off_bs = cv.poll_beadspace_telemetry(fetcher=lambda _u, _t: None)
+    assert off_bs["source"] == "offline_fallback"
+    assert off_bs["llm_ok"] is False
+    assert len(off_bs["active_agents"]) >= 4
+
+    # BeadSpace poller: live :8150 / :8126 / :8362 responses
+    def fake_bs(url: str, _t: float):
+        if ":8150/" in url:
+            return {"ok": True, "preset": "sovereign"}
+        if ":8126/" in url:
+            return {"ok": True, "gguf": "AitherZeal-35B-Q4", "active_slots": 3}
+        if ":8362/" in url:
+            return {"ok": True, "sessions": ["s1", "s2"]}
+        return None
+
+    live_bs = cv.poll_beadspace_telemetry(fetcher=fake_bs)
+    assert live_bs["source"] == "live"
+    assert live_bs["router_ok"] is True
+    assert live_bs["zeal_ok"] is True
+    assert live_bs["zeal_slots"] == 3
+    assert live_bs["awsh_ok"] is True
+    assert live_bs["awsh_sessions"] == 2
+    assert "AitherZeal-35B" in live_bs["llm_model"]
+
+    # ShadowBroker :8240 poller: offline fallback + live threat markers
+    off_sb = cv.poll_shadowbroker_globe(fetcher=lambda _u, _t: None)
+    assert off_sb["online"] is False
+    assert off_sb["source"] == "offline_fallback"
+    assert len(off_sb["markers"]) >= 5
+
+    def fake_sb(url: str, _t: float):
+        if ":8240/api/threats" in url:
+            return {
+                "threats": [
+                    {"id": "t1", "label": "Zurich Anomaly", "lat": 47.37, "lon": 8.54, "severity": "critical", "summary": "Live OSINT alert"},
+                ]
+            }
+        if ":8240/health" in url:
+            return {"ok": True}
+        return None
+
+    live_sb = cv.poll_shadowbroker_globe(fetcher=fake_sb)
+    assert live_sb["online"] is True
+    assert live_sb["source"] == "shadowbroker:8240"
+    assert live_sb["markers"][0]["label"] == "Zurich Anomaly"
+
+    # 3D Planet Earth projection, rotation & clickable marker hit-testing
+    globe = cv.PlanetEarthGlobe(yaw_deg=-8.54, pitch_deg=0.0)
+    globe.update_feed(live_sb)
+    sx, sy, z, vis = globe.project(47.37, 8.54, 500.0, 400.0, 200.0)
+    assert vis is True and z > 0.5
+    hit = globe.hit_test(sx + 3.0, sy - 2.0, 500.0, 400.0, 200.0, pick_radius=15.0)
+    assert hit is not None and hit["id"] == "t1"
+    assert globe.selected_marker()["label"] == "Zurich Anomaly"
+
+    # Back-hemisphere marker is NOT hit-testable
+    globe.rotate(180.0, 0.0)
+    _bx, _by, bz, bvis = globe.project(47.37, 8.54, 500.0, 400.0, 200.0)
+    assert bvis is False and bz < 0.0
+    assert globe.hit_test(sx, sy, 500.0, 400.0, 200.0, pick_radius=25.0) is None
+
+
+# ── 5. awnix-a2ui-host: Native Dynamic AI Window Spawner Daemon (:9452) ──────
+
+def test_a2ui_host_loopback_daemon_and_backend_fallback_chain(tmp_path: Path):
+    a2 = _load("awnix_a2ui_host_test", "awnix-a2ui-host")
+
+    # Backend fallback chain: :10001/chat -> :8150 -> offline-fallback
+    reply1, be1 = a2.query_local_ai_backend(
+        "Build a checklist",
+        poster=lambda url, _p, **_kw: {"reply": "- Step 1\n- Step 2"} if ":10001" in url else None,
+    )
+    assert be1 == "local:10001" and "Step 1" in reply1
+
+    reply2, be2 = a2.query_local_ai_backend(
+        "Build a checklist",
+        poster=lambda url, _p, **_kw: {"choices": [{"message": {"content": "- Router Step"}}]} if ":8150" in url else None,
+    )
+    assert be2 == "router:8150" and "Router Step" in reply2
+
+    reply3, be3 = a2.query_local_ai_backend("Build a checklist", poster=lambda _u, _p, **_kw: None)
+    assert be3 == "offline-fallback" and "CHECKLIST" in reply3
+
+    # Integration presets spawn cleanly and inherit active OS skin (AitherOS dev vs UprizeOS reskin)
+    aither_home = tmp_path / "home-aither"
+    uprize_home = tmp_path / "home-uprize"
+    dg_up = uprize_home / ".config" / "awnix" / "theme" / "darkglass-live.json"
+    dg_up.parent.mkdir(parents=True)
+    dg_up.write_text(json.dumps({"ui_shell": "uprizeos", "kicker_brand": "UPRIZEOS", "accent": "#10b981"}), encoding="utf-8")
+
+    spec_dev = a2.build_window_spec("Fleet health summary", home=aither_home, poster=lambda _u, _p, **_kw: None)
+    assert spec_dev["skin"] == "aitheros" and spec_dev["brand"] == "AitherOS" and spec_dev["accent"] == "#00E5FF"
+    spec_up = a2.build_window_spec("Fleet health summary", home=uprize_home, poster=lambda _u, _p, **_kw: None)
+    assert spec_up["skin"] == "uprizeos" and spec_up["brand"] == "UprizeOS" and spec_up["accent"] == "#10B981"
+    assert "Aither" not in spec_up["title"] and "Aitherium" not in spec_up["subtitle"]
+
+    zero_spec = a2.build_window_spec("", app="zeroauthy", home=uprize_home, poster=lambda _u, _p, **_kw: None)
+    assert "ZeroAuthy" in zero_spec["title"] and zero_spec["native_window"] is True
+    sales_spec = a2.build_window_spec("", app="salescompel", home=uprize_home, poster=lambda _u, _p, **_kw: None)
+    assert "SalesCompel" in sales_spec["title"]
+
+    # Live loopback HTTP daemon on ephemeral port (testing /health, /spawn, /windows, DELETE /windows/<id>)
+    spawned_specs: List[Path] = []
+    mgr = a2.A2UIWindowManager(
+        state_dir=tmp_path / "a2ui-state",
+        poster=lambda _u, _p, **_kw: None,
+        window_spawner=lambda _spec, spath: (spawned_specs.append(spath), 42424)[1],
+    )
+    srv = a2.create_http_server(mgr, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        # GET /health
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as r:
+            h = json.loads(r.read().decode("utf-8"))
+        assert h["ok"] is True and h["service"] == "awnix-a2ui-host" and h["native_os_windows"] is True
+
+        # POST /spawn
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/spawn",
+            data=json.dumps({"prompt": "Create a deployment checklist for awnix0", "spawn_os_window": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            sp = json.loads(r.read().decode("utf-8"))
+        assert sp["ok"] is True
+        win = sp["window"]
+        assert win["native_window"] is True
+        assert win["kind"] == "checklist"
+        assert win["pid"] == 42424
+        assert len(spawned_specs) == 1 and spawned_specs[0].is_file()
+
+        # GET /windows
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/windows", timeout=2.0) as r:
+            wl = json.loads(r.read().decode("utf-8"))
+        assert len(wl["windows"]) == 1 and wl["windows"][0]["id"] == win["id"]
+
+        # DELETE /windows/<id>
+        del_req = urllib.request.Request(f"http://127.0.0.1:{port}/windows/{win['id']}", method="DELETE")
+        with urllib.request.urlopen(del_req, timeout=2.0) as r:
+            dl = json.loads(r.read().decode("utf-8"))
+        assert dl["ok"] is True
+        assert mgr.list_windows() == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=1.5)
+
+
+def test_desktop_linux_new_and_edited_files_use_lf_and_clean_spelling():
+    for fname in ("aither-desktop", "uprizeos.desktop", "awnix-mmo-hotbar", "awnix-radial", "awnix-desktop-canvas", "awnix-a2ui-host"):
+        p = LINUX_DIR / fname
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {p}"
+        txt = raw.decode("utf-8")
+        assert ("Ae" + "ther") not in txt, f"Forbidden brand spelling found in {p}"

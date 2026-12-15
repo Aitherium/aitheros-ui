@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: file:; connect-src http://127.0.0.1:* http://localhost:*;" />
+<title>UprizeOS — Native Desktop Shell</title>
+<link rel="stylesheet" href="./darkglass-theme.css" />
+<style>
+  :root {
+    --bg-deep: #080A0C;
+    --bg-base: #0C1015;
+    --bg-surface: #111822;
+    --accent-primary: #10B981;
+    --accent-secondary: #F97316;
+    --accent-cyan: #22D3EE;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; max-height: 100vh; overflow: hidden;
+    background: var(--bg-deep); color: var(--text-primary); user-select: none;
+    font: 13px/1.4 var(--font-sans);
+  }
+  .shell {
+    display: flex; flex-direction: column; height: 100%; max-height: 100vh; overflow-y: auto;
+    padding: 12px; gap: 9px;
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: linear-gradient(180deg, var(--bg-base) 0%, var(--bg-deep) 100%);
+  }
+  .shell::-webkit-scrollbar { width: 5px; }
+  .shell::-webkit-scrollbar-thumb { background: #1F2937; border-radius: 4px; }
+  @media (max-height: 600px) {
+    html, body { overflow-y: auto; }
+    .shell {
+      height: auto; min-height: 100%; max-height: 100vh; overflow-y: auto;
+      padding: 10px; gap: 7px;
+    }
+    .grid { gap: 6px; }
+    .card { padding: 8px 10px; }
+    .chat-box { min-height: 130px; flex: 0 0 auto; }
+  }
+  .hdr {
+    display: flex; align-items: center; gap: 10px;
+    -webkit-app-region: drag;
+  }
+  .hdr button { -webkit-app-region: no-drag; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    color: var(--accent-primary); font-weight: 800; font-size: 15px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .title-col { flex: 1; }
+  .title { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .sub { font-size: 11px; color: #7C88A6; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.42);
+    font: 600 10.5px/1 "JetBrains Mono", "Consolas", monospace; color: #34D399;
+  }
+  .pill.warn {
+    background: rgba(249, 115, 22, 0.14);
+    border-color: rgba(249, 115, 22, 0.42);
+    color: #FB923C;
+  }
+  button {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+  }
+  .icon-btn {
+    width: 28px; height: 28px; border-radius: 7px;
+    border: 1px solid #1E293B; background: #0B0F14; color: #8A94B0; font-size: 13px;
+  }
+  .icon-btn:hover { color: #FFF; border-color: rgba(16, 185, 129, 0.55); }
+  .ring-tabs, .ctx-tabs {
+    display: flex; gap: 5px; flex-wrap: wrap;
+  }
+  .tab-btn {
+    flex: 1; min-width: 70px; height: 26px; padding: 0 8px; border-radius: 7px;
+    background: #0B0F14; border: 1px solid #1E293B; color: #94A3B8;
+    font: 600 10.5px/1 "JetBrains Mono", "Consolas", monospace;
+  }
+  .tab-btn.active {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.58);
+    color: #34D399;
+  }
+  .grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
+  }
+  .card {
+    background: #0B0F14; border: 1px solid #1E293B; border-radius: 10px;
+    padding: 8px 10px; flex-direction: column; align-items: flex-start; gap: 2px;
+  }
+  .card:hover { background: #131B24; border-color: rgba(16, 185, 129, 0.55); }
+  .card.primary {
+    grid-column: span 2;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.16) 0%, rgba(12, 16, 21, 0.96) 70%);
+    border-color: rgba(16, 185, 129, 0.48);
+  }
+  .card .ct { font-weight: 700; font-size: 13px; color: #F0F5FC; }
+  .card .cd { font-size: 11px; color: #8A94B0; }
+  .adaptive-bar {
+    background: #0A0D12; border: 1px solid #1B2432; border-radius: 10px;
+    padding: 8px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .sec-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font: 700 10px/1 "JetBrains Mono", "Consolas", monospace;
+    letter-spacing: 0.8px; color: #6B7C93;
+  }
+  .fkeys {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px;
+  }
+  .fkey {
+    height: 30px; padding: 0 6px; border-radius: 7px;
+    background: #0E131B; border: 1px solid #1E293B; color: #CBD5E1;
+    font: 600 10.5px/1 var(--font-sans); flex-direction: column; gap: 1px;
+  }
+  .fkey span { font: 700 9px/1 "JetBrains Mono", "Consolas", monospace; color: var(--accent-primary); }
+  .fkey:hover { background: #16202C; border-color: rgba(16, 185, 129, 0.55); color: #FFF; }
+  .chat-box {
+    flex: 1 0 auto; min-height: 112px; display: flex; flex-direction: column; gap: 7px;
+    background: #0A0D12; border: 1px solid #1B2432; border-radius: 10px; padding: 9px;
+  }
+  .feed {
+    flex: 1; min-height: 44px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    user-select: text; padding-right: 4px;
+  }
+  .msg {
+    padding: 7px 9px; border-radius: 8px; font-size: 12px; white-space: pre-wrap;
+    border: 1px solid #1C2636; background: #0E131C; color: #DCE6F2;
+  }
+  .msg.me {
+    align-self: flex-end;
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.44);
+    color: #FFF;
+  }
+  .composer { display: flex; gap: 6px; }
+  input {
+    flex: 1; min-width: 0; height: 32px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid #243042;
+    background: #07090C; color: #F0F5FC; font: inherit; outline: none;
+  }
+  input:focus { border-color: rgba(16, 185, 129, 0.65); }
+  .send {
+    height: 32px; padding: 0 13px; border-radius: 8px;
+    background: rgba(16, 185, 129, 0.20); border: 1px solid rgba(16, 185, 129, 0.55);
+    color: #34D399; font-weight: 700; font-size: 11.5px;
+  }
+  .send:hover { background: rgba(16, 185, 129, 0.32); }
+  .aw-stack { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .aw-chip {
+    flex: 1; min-width: 88px; height: 26px; padding: 0 8px; border-radius: 7px;
+    background: #0B0F14; border: 1px solid #1E293B; color: #CBD5E1;
+    font: 600 10.5px/1 "JetBrains Mono", "Consolas", monospace;
+  }
+  .aw-chip:hover { background: #131B24; color: var(--accent-primary); border-color: rgba(16, 185, 129, 0.52); }
+  .foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--text-muted);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hdr">
+    <div class="logo">▲</div>
+    <div class="title-col">
+      <div class="title">UprizeOS</div>
+      <div class="sub">Human-First Sovereign Native Shell</div>
+    </div>
+    <div class="pill" id="statusPill">● Local Ready</div>
+    <button class="icon-btn" id="minBtn" title="Hide">—</button>
+  </div>
+
+  <!-- 3-Ring Concentric Launcher (1:1 parity with Linux awnix-radial --rings) -->
+  <div class="ring-tabs" role="tablist" aria-label="UprizeOS Concentric Rings">
+    <button class="tab-btn active" data-ring="1">Ring 1 · OS Basics</button>
+    <button class="tab-btn" data-ring="2">Ring 2 · Agents &amp; Globe</button>
+    <button class="tab-btn" data-ring="3">Ring 3 · Integrations</button>
+  </div>
+  <div class="grid" id="ringGrid"></div>
+
+  <!-- Context-Aware Adaptive Action Bar (F1-F10, 1:1 parity with Linux awnix-mmo-hotbar --adaptive) -->
+  <div class="adaptive-bar">
+    <div class="sec-hdr">
+      <span>ADAPTIVE ACTION BAR (F1–F10)</span>
+      <span id="ctxBadge">DESKTOP · 1/2</span>
+    </div>
+    <div class="ctx-tabs" id="ctxTabs"></div>
+    <div class="fkeys" id="fkeyGrid"></div>
+  </div>
+
+  <!-- Native Dynamic AI Window Spawner (:9452 / :10001 / local ask) -->
+  <div class="chat-box">
+    <div class="sec-hdr">
+      <span>DYNAMIC AI WINDOW SPAWNER</span>
+      <span id="meshTelemetry">:8150 · :8126 · :8362 · :8240</span>
+    </div>
+    <div class="feed" id="feed">
+      <div class="msg">UprizeOS native shell active. Pick a Ring 1–3 surface, cycle the Adaptive F1–F10 bar, or type a prompt below to spawn a native Dynamic AI Window.</div>
+    </div>
+    <div class="composer">
+      <input id="prompt" type="text" placeholder="Spawn a native Dynamic AI Window or ask UprizeOS…" autocomplete="off" />
+      <button class="send" id="sendBtn">Spawn</button>
+    </div>
+  </div>
+
+  <div class="aw-stack" aria-label="aw* Stack">
+    <button class="aw-chip" data-cmd="aw.settings.sync" title="Sync portable preferences via awsettings">⚙ awsettings</button>
+    <button class="aw-chip" data-cmd="aw.recover.list" title="List snapshots via awrecover">↺ awrecover</button>
+    <button class="aw-chip" data-cmd="aw.share.status" title="Publish or fetch verified bundles via awshare">↗ awshare</button>
+  </div>
+
+  <div class="foot">
+    <span>Super / Alt+Space: Concentric Rings</span>
+    <span id="hostHint">Local-First Standby</span>
+  </div>
+</div>
+<script>
+(() => {
+  const api = window.aitherShell || {};
+  const RINGS = {
+    1: [
+      { label: "▤ Files", desc: "Strata local & mesh file manager", cmd: "app.strata", primary: false },
+      { label: ">_ Terminal", desc: "Native terminal & awsh harness", cmd: "terminal.open", primary: false },
+      { label: "◎ Browser", desc: "Local native browser", cmd: "browser.open", primary: false },
+      { label: "⚙ Settings", desc: "UprizeOS system settings", cmd: "settings.open", primary: false },
+      { label: "◉ Voice", desc: "Hands-free local voice control", cmd: "voice.talk", primary: false },
+      { label: "◫ Desktop", desc: "BeadSpace + 3D Planet Earth canvas", cmd: "app.beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: false },
+    ],
+    2: [
+      { label: "✦ BeadSpace & 3D Planet Earth", desc: "Live local agent field (:8150/:8126/:8362) + clickable ShadowBroker (:8240) OSINT globe", cmd: "app.beadspace", surface: "./aither-beadspace.html?skin=uprizeos", primary: true },
+      { label: "⚡ Copilot", desc: "Local AI desktop companion rail", cmd: "shell.copilot", primary: false },
+      { label: "◈ Rolodex", desc: "Synced workspace launcher deck", cmd: "rolodex.open", primary: false },
+      { label: "⚡ Mission Control", desc: "Local :9446 fleet & cognitive spine", cmd: "app.cmdctr", primary: false },
+      { label: "✓ Decisions", desc: "Local pending approvals & triage", cmd: "inbox.open", primary: false },
+    ],
+    3: [
+      { label: "⚿ ZeroAuthy", desc: "Sovereign OIDC IdP & local device tokens", cmd: "a2ui.zeroauthy", app: "zeroauthy", primary: false },
+      { label: "◆ SalesCompel", desc: "Local CRM & proposal workspace", cmd: "a2ui.salescompel", app: "salescompel", primary: false },
+      { label: "⌘ AwCode", desc: "Compiled native AwCode CLI", cmd: "terminal.open", primary: false },
+      { label: "❖ Dynamic AI Window", desc: "Spawn real native OS window (:9452)", cmd: "a2ui.prompt", app: "", primary: false },
+    ],
+  };
+
+  const CONTEXTS = {
+    browser: ["New Tab", "Back", "Reload", "Find", "Bookmark", "Read Page", "Copilot", "Snip AI", "AI Win", "Close"],
+    code: ["CmdPal", "QuickOpen", "Term", "AwCode", "Run Tests", "awGit", "Format", "Agent Do", "AI Win", "Save"],
+    terminal: ["New Term", "awsh", "Copy", "Paste", "Clear", "Stop ^C", "Search ^R", "Dictate", "AI Win", "Sys HUD"],
+    files: ["Strata", "Home", "Downloads", "New Dir", "Rename", "Find", "Term", "Snip", "AI Win", "Clip"],
+    media: ["Play", "Prev", "Next", "Vol -", "Vol +", "Mute", "Record", "Snip", "Iris", "FullScr"],
+    chat: ["Dictate", "Read Msg", "VoiceRoom", "Decisions", "ReadCard", "Clip", "Snip", "Mic Mute", "AI Win", "Rings"],
+    desktop: ["Rings", "BeadSpace", "Earth 3D", "AI Win", "Files", "Terminal", "Browser", "Voice", "Rolodex", "Settings"],
+  };
+
+  let activeRing = 1;
+  let activeCtx = "desktop";
+
+  function dispatchItem(item) {
+    if (item.surface && !api.run) {
+      window.open(item.surface, "_blank", "noopener");
+      return;
+    }
+    if (item.app) {
+      void spawnDynamicWindow(`Launch ${item.label}`, item.app);
+      return;
+    }
+    if (api.run && item.cmd) {
+      api.run(item.cmd);
+    } else if (item.surface) {
+      window.open(item.surface, "_blank", "noopener");
+    } else {
+      pushMsg(`Triggered native action: ${item.label}`, false);
+    }
+  }
+
+  function renderRings() {
+    const grid = document.getElementById("ringGrid");
+    grid.innerHTML = "";
+    document.querySelectorAll(".ring-tabs .tab-btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.ring) === activeRing);
+    });
+    for (const item of RINGS[activeRing] || []) {
+      const btn = document.createElement("button");
+      btn.className = "card" + (item.primary ? " primary" : "");
+      btn.setAttribute("data-cmd", item.cmd || "");
+      const ct = document.createElement("div");
+      ct.className = "ct";
+      ct.textContent = item.label;
+      const cd = document.createElement("div");
+      cd.className = "cd";
+      cd.textContent = item.desc;
+      btn.appendChild(ct);
+      btn.appendChild(cd);
+      btn.addEventListener("click", () => dispatchItem(item));
+      grid.appendChild(btn);
+    }
+  }
+
+  function renderContexts() {
+    const tabs = document.getElementById("ctxTabs");
+    tabs.innerHTML = "";
+    for (const ctx of Object.keys(CONTEXTS)) {
+      const b = document.createElement("button");
+      b.className = "tab-btn" + (ctx === activeCtx ? " active" : "");
+      b.textContent = ctx.toUpperCase();
+      b.addEventListener("click", () => {
+        activeCtx = ctx;
+        renderContexts();
+      });
+      tabs.appendChild(b);
+    }
+    document.getElementById("ctxBadge").textContent = `${activeCtx.toUpperCase()} · F1–F10`;
+    const grid = document.getElementById("fkeyGrid");
+    grid.innerHTML = "";
+    (CONTEXTS[activeCtx] || []).forEach((label, idx) => {
+      const b = document.createElement("button");
+      b.className = "fkey";
+      const k = document.createElement("span");
+      k.textContent = `F${idx + 1}`;
+      const t = document.createTextNode(label);
+      b.appendChild(k);
+      b.appendChild(t);
+      b.addEventListener("click", () => pushMsg(`[${activeCtx.toUpperCase()} F${idx + 1}] ${label}`, false));
+      grid.appendChild(b);
+    });
+  }
+
+  document.querySelectorAll(".ring-tabs .tab-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      activeRing = Number(b.dataset.ring) || 1;
+      renderRings();
+    });
+  });
+
+  document.querySelectorAll(".aw-chip[data-cmd]").forEach((el) => {
+    el.addEventListener("click", () => api.run?.(el.getAttribute("data-cmd")));
+  });
+  document.getElementById("minBtn").addEventListener("click", () => api.run?.("uprizeos.hide"));
+
+  const feed = document.getElementById("feed");
+  const input = document.getElementById("prompt");
+  const sendBtn = document.getElementById("sendBtn");
+
+  function pushMsg(text, me = false) {
+    const d = document.createElement("div");
+    d.className = "msg" + (me ? " me" : "");
+    d.textContent = text;
+    feed.appendChild(d);
+    feed.scrollTop = feed.scrollHeight;
+    return d;
+  }
+
+  async function spawnDynamicWindow(q, app = "") {
+    pushMsg(q, true);
+    const pending = pushMsg("Synthesizing native Dynamic AI Window…", false);
+    try {
+      const resp = await fetch("http://127.0.0.1:9452/spawn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: q, app, spawn_os_window: true }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const w = data.window || {};
+        pending.textContent = `Spawned native window ${w.title || w.id || ""} (${w.backend || "local"})`;
+        return;
+      }
+    } catch {}
+    try {
+      const reply = await api.ask?.(q, false);
+      if (reply) {
+        pending.textContent = reply;
+        return;
+      }
+    } catch {}
+    pending.textContent = `Local A2UI host (:9452) offline — queued native window spec for "${q}".`;
+  }
+
+  async function send() {
+    const q = input.value.trim();
+    if (!q) return;
+    input.value = "";
+    await spawnDynamicWindow(q);
+  }
+  sendBtn.addEventListener("click", send);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+
+  async function probe(url) {
+    const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const t = ctl ? setTimeout(() => ctl.abort(), 900) : null;
+    try {
+      const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+      return r.ok;
+    } catch {
+      return false;
+    } finally {
+      if (t) clearTimeout(t);
+    }
+  }
+
+  async function refreshStatus() {
+    const [r8150, r8126, r8362, r8240] = await Promise.all([
+      probe("http://127.0.0.1:8150/health"),
+      probe("http://127.0.0.1:8126/health"),
+      probe("http://127.0.0.1:8362/health"),
+      probe("http://127.0.0.1:8240/health"),
+    ]);
+    const liveCount = [r8150, r8126, r8362, r8240].filter(Boolean).length;
+    const pill = document.getElementById("statusPill");
+    const hint = document.getElementById("hostHint");
+    const tel = document.getElementById("meshTelemetry");
+    tel.textContent =
+      `:8150=${r8150 ? "UP" : "OFF"} · :8126=${r8126 ? "UP" : "OFF"} · :8362=${r8362 ? "UP" : "OFF"} · :8240=${r8240 ? "UP" : "OFF"}`;
+    if (liveCount > 0) {
+      pill.textContent = `● ${liveCount}/4 Local Live`;
+      pill.className = "pill";
+      hint.textContent = "Native Local Mesh Connected";
+    } else {
+      pill.textContent = "● Offline Standby";
+      pill.className = "pill warn";
+      hint.textContent = "Offline Fallback Active";
+    }
+  }
+
+  renderRings();
+  renderContexts();
+  void refreshStatus();
+  setInterval(refreshStatus, 15000);
+})();
+</script>
+</body>
+</html>
