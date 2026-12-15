@@ -601,7 +601,9 @@ def _run_daemon() -> int:
             layer_shell.set_namespace(win, "awnix-desktop-scrubber")
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_exclusive_zone(win, -1)
-            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+            # Stay KeyboardMode.NONE while hidden so a hidden Overview overlay can NEVER
+            # wedge Hyprland's compositor keyboard grab; elevate to EXCLUSIVE only in _show().
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             for edge in (
                 layer_shell.Edge.TOP,
                 layer_shell.Edge.BOTTOM,
@@ -689,6 +691,11 @@ def _run_daemon() -> int:
         def _hide() -> None:
             state["visible"] = False
             search_entry.set_text("")
+            if layer_shell is not None and layer_shell.is_supported():
+                try:
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+                except Exception:
+                    pass
             win.set_visible(False)
 
         def _fit_shell_width() -> None:
@@ -899,6 +906,11 @@ def _run_daemon() -> int:
             _fit_shell_width()
             _rebuild_cards()
             state["visible"] = True
+            if layer_shell is not None and layer_shell.is_supported():
+                try:
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+                except Exception:
+                    pass
             win.set_visible(True)
             win.present()
             win.set_focus(None)

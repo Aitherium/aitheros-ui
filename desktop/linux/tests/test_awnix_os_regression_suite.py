@@ -609,6 +609,66 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     assert 'FOCUSED' in mc_src
 
 
+# ── Pillar 14: Floating Window Keyboard Focus & Fairy Card Delivery ───────────
+
+
+def test_p14_floating_window_keyboard_focus_and_fairy_card_delivery():
+    # 1. awnix-desktop-canvas must default to KeyboardMode.NONE so exposed canvas around
+    #    floating windows never traps wl_keyboard focus in Hyprland.
+    canvas_src = (LINUX_DIR / "awnix-desktop-canvas").read_text(encoding="utf-8")
+    assert "LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)" in canvas_src
+    assert "def _set_canvas_keyboard_mode(" in canvas_src
+
+    # 2. awnix-desktop-scrubber must stay KeyboardMode.NONE when hidden (no wedged EXCLUSIVE grab)
+    scrub_src = (LINUX_DIR / "awnix-desktop-scrubber").read_text(encoding="utf-8")
+    assert "layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)" in scrub_src
+    assert scrub_src.count("KeyboardMode.NONE") >= 2
+
+    # 3. awnix-user.conf must never pin Desk Aither spirit across normal workspaces
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "windowrulev2 = pin, title:^(Aither spirit|" not in uconf
+    assert "nofocus, class:^(desk|Desk)$, title:^(Aither spirit.*|Aither nudge|Aither swarm)$" in uconf
+
+    # 4. awnix-fairy-voice: _home_presence_state must never raise NameError, and
+    #    _fetch_open_cards_with_status must merge local + cloud cards (never short-circuit on 1 local card).
+    fv = _load("awnix_fairy_voice_p14_mod", "awnix-fairy-voice")
+    fv._HOME_STATE_CACHE["ts"] = 0.0
+    with mock.patch.object(fv, "_read_cloud_token", return_value=""):
+        hp = fv._home_presence_state(force_refresh=True)
+    assert isinstance(hp, dict) and "state" in hp
+
+    class _FakeResp:
+        def __init__(self, obj):
+            self._b = json.dumps(obj).encode("utf-8")
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    with (
+        mock.patch.object(
+            fv.urllib.request,
+            "urlopen",
+            return_value=_FakeResp({"decisions": [{"id": "d-local", "title": "Local Card"}]}),
+        ),
+        mock.patch.object(fv, "_read_token", return_value=""),
+        mock.patch.object(
+            fv,
+            "_fetch_cloud_cards_with_status",
+            return_value=([{"id": "d-cloud-1", "title": "Cloud Card"}], True),
+        ),
+    ):
+        merged, ok = fv._fetch_open_cards_with_status()
+    ids = {c["id"] for c in merged}
+    assert ok is True
+    assert "d-local" in ids and "d-cloud-1" in ids, f"Expected both local & cloud merged, got {ids}"
+
+
 # ── Pillar 12: awnix-doctor Live Regression Gate Contracts ────────────────────
 
 

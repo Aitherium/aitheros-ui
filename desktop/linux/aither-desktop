@@ -2056,10 +2056,12 @@ def _enforce_fairy_pins() -> int:
                 pinned += 1
             elif cls == "desk" and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
-                if ws_name != "special:desk-nudge-muted":
-                    if c.get("pinned"):
+                is_pinned = bool(c.get("pinned"))
+                if ws_name != "special:desk-nudge-muted" or is_pinned:
+                    if is_pinned:
                         subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    if ws_name != "special:desk-nudge-muted":
+                        subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:desk-nudge-muted,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception:
         pass
     return pinned
@@ -2689,6 +2691,8 @@ def run_daemon() -> int:
                             state["modules"] = reconcile_modules(state["config"])
                             if DARKGLASS_LIVE_JSON.is_file():
                                 watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                    if tick % 4 == 0 and not is_unified_shell_enabled():
+                        _enforce_fairy_pins()
                     if tick % 20 == 0:
                         state["modules"] = reconcile_modules(state["config"])
             except Exception:

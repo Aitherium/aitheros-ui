@@ -2619,6 +2619,8 @@ def _waybar_fairy_payload(
 def _wayland_env() -> Dict[str, str]:
     """Build a Wayland+Hyprland child env even when launched by systemd --user before Hyprland sets env vars."""
     env = dict(os.environ)
+    env.setdefault("GDK_DISABLE", "vulkan")
+    env.setdefault("GSK_RENDERER", "cairo")
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = rt
     if not env.get("WAYLAND_DISPLAY"):
@@ -2668,12 +2670,6 @@ def _home_presence_state(force_refresh: bool = False) -> Dict[str, Any]:
     now = time.time()
     if not force_refresh and (now - float(_HOME_STATE_CACHE.get("ts") or 0.0)) < 20.0:
         return dict(_HOME_STATE_CACHE)
-    # Check local enrolled voice profile first (instant offline speaker verification)
-    vs_cfg = load_voice_sense_config()
-    if bool(vs_cfg.get("voice_profile_enforce", True)):
-        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
-        if local_res is not None:
-            return local_res
     tok = _read_cloud_token()
     if not tok:
         return dict(_HOME_STATE_CACHE)
@@ -3247,6 +3243,8 @@ def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
 
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
+    env.setdefault("GDK_DISABLE", "vulkan")
+    env.setdefault("GSK_RENDERER", "cairo")
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = rt
     env.setdefault("WAYLAND_DISPLAY", "wayland-1")
@@ -5181,17 +5179,38 @@ def _fetch_cloud_cards() -> List[Dict[str, Any]]:
 
 
 def _fetch_open_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
-    cards: List[Dict[str, Any]] = []
+    """Merge open decision cards across local awdesk (:47931), local harness (:8362/:10002),
+    cloud app.aitherium.com/api/decisions, and local Mission Control (:9446/api/decisions).
+
+    Never short-circuits on a single local card (e.g. a stale local approval on :47931),
+    which previously blinded awnix-fairy-voice to all cloud decision cards!
+    """
+    by_id: Dict[str, Dict[str, Any]] = {}
+    any_ok = False
+
+    def _add(items: Any) -> None:
+        for c in (items or []):
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "").strip()
+            if not cid:
+                continue
+            if str(c.get("status") or "open").lower() != "open":
+                continue
+            if str(c.get("kind") or "").lower() == "credential":
+                continue
+            by_id.setdefault(cid, c)
+
+    # 1) Local awdesk bridge (:47931)
     try:
         with urllib.request.urlopen(DESK_DECISIONS_URL, timeout=1.5) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
-            for c in (d.get("decisions") or []):
-                if isinstance(c, dict) and str(c.get("kind") or "").lower() != "credential":
-                    cards.append(c)
+            _add(d.get("decisions") if isinstance(d, dict) else d)
+            any_ok = True
     except Exception:
         pass
-    if cards:
-        return cards, True
+
+    # 2) Local harness daemons (:8362 / :10002)
     tok = _read_token()
     if tok:
         for port in HARNESS_PORTS:
@@ -5202,18 +5221,28 @@ def _fetch_open_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
                 )
                 with urllib.request.urlopen(req, timeout=1.5) as r:
                     d = json.loads(r.read().decode("utf-8", errors="replace"))
-                    for c in (d.get("decisions") or []):
-                        if (
-                            isinstance(c, dict)
-                            and c.get("status", "open") == "open"
-                            and str(c.get("kind") or "").lower() != "credential"
-                        ):
-                            cards.append(c)
-                    if cards:
-                        return cards, True
+                    _add(d.get("decisions") if isinstance(d, dict) else d)
+                    any_ok = True
             except Exception:
                 pass
-    return _fetch_cloud_cards_with_status()
+
+    # 3) Cloud API (app.aitherium.com/api/decisions) — ALWAYS merged with local cards!
+    cloud_cards, cloud_ok = _fetch_cloud_cards_with_status()
+    if cloud_ok:
+        _add(cloud_cards)
+        any_ok = True
+
+    # 4) Local Mission Control (:9446/api/decisions) fallback/supplement (e.g. tenant/Garg cards)
+    if not cloud_ok or not by_id:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9446/api/decisions", timeout=2.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                _add(d.get("decisions") if isinstance(d, dict) else d)
+                any_ok = True
+        except Exception:
+            pass
+
+    return list(by_id.values()), any_ok
 
 
 def _fetch_open_cards() -> List[Dict[str, Any]]:
@@ -7469,16 +7498,21 @@ def main(argv: List[str]) -> int:
             for c in to_announce:
                 cid = str(c.get("id") or "")
                 active_card_id = cid
+                ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
+                spoken = _format_card_announcement(c)
+                prov = _extract_card_provenance(c)
                 won_room, room_winner = _ROOM_EAR.try_claim(rms=-25.0, wait_s=0.06, include_presence=True)
                 if not won_room:
-                    print(f"[awnix-fairy-voice] card {cid} announcement yielded to active room device {room_winner}", flush=True)
+                    # Another device in the room owns speaker audio, but STILL surface the
+                    # interactive GTK4 Fairy Action Card silently on this screen!
+                    print(f"[awnix-fairy-voice] card {cid} audio yielded to {room_winner} — showing visual card silently", flush=True)
+                    _surface_visual_fairy_bubble(spoken, agent=ag, card_id=cid, duration_s=12.0, meta=prov)
                     continue
                 convo_mode = "card"
                 consec_ignores = 0
                 convo_until = time.monotonic() + 35.0
-                ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                 try:
-                    speech_q.put_nowait((ag, _format_card_announcement(c), _extract_card_provenance(c)))
+                    speech_q.put_nowait((ag, spoken, prov))
                 except queue.Full:
                     pass
         elif to_announce:

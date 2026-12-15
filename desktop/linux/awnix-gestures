@@ -903,6 +903,13 @@ class PinchResizer:
                 if not _stage_ipc({"cmd": "snap", "pos": "max"}):
                     hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
             else:
+                # Re-assert focus + top z-order on the resized floating window so Wayland
+                # wl_keyboard input stays locked cleanly on it (never stranded on canvas).
+                if self.addr:
+                    _hypr_batch([
+                        f"dispatch alterzorder top,address:{self.addr}",
+                        f"dispatch focuswindow address:{self.addr}",
+                    ])
                 _osd(f"⤢ {self.last_w}×{self.last_h}")
         self.reset()
         return was_resized
