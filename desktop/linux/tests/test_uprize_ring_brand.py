@@ -326,21 +326,29 @@ def test_awdive_shared_across_all_three_uis_and_fleet_checkin():
 
 def test_gtk3_portal_dark_glass_and_composed_aw_spine():
     ad = _load("aither_desktop_gtk_dark_test", DESKTOP_BIN)
-    css = ad.render_gtk_css(ad.PRESETS["uprizeos"])
+    gtk4_css = ad.render_gtk_css(ad.PRESETS["uprizeos"])
+    gtk3_css = ad.render_gtk3_portal_css(ad.PRESETS["uprizeos"])
+    # CRITICAL anti-black-screen guard: GTK4 CSS must NEVER style window.background (breaks transparent LayerShell overlays)
+    assert "window.background" not in gtk4_css
+    assert "filechooser" not in gtk4_css
+    assert "window.background" not in gtk3_css
     for sel in ("filechooser", "placessidebar", "headerbar", "treeview.view", "button.suggested-action", "#10b981"):
-        assert sel in css, f"render_gtk_css missing {sel}"
+        assert sel in gtk3_css, f"render_gtk3_portal_css missing {sel}"
 
     with tempfile.TemporaryDirectory(prefix="awnix-gtk-dark-") as td:
         h = Path(td)
-        ad._sync_system_gtk_css(h, css, is_light=False, live=False)
+        ad._sync_system_gtk_css(h, gtk4_css, gtk3_css_text=gtk3_css, is_light=False, live=False)
         for sub in ("gtk-3.0", "gtk-4.0"):
             ini = (h / ".config" / sub / "settings.ini").read_text(encoding="utf-8")
             assert "gtk-application-prefer-dark-theme=1" in ini
             assert "gtk-theme-name=Adwaita-dark" in ini
-            assert "filechooser" in (h / ".config" / sub / "gtk.css").read_text(encoding="utf-8")
+        assert "filechooser" in (h / ".config/gtk-3.0/gtk.css").read_text(encoding="utf-8")
+        assert "window.background" not in (h / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
+        assert "filechooser" not in (h / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
 
     env_conf = (ROOT / "environment.d" / "60-awnix.conf").read_text(encoding="utf-8")
     assert "GTK_THEME=Adwaita:dark" in env_conf
+    assert "https://uprize.aitherium.com" in env_conf
 
     sm_src = (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
     for token in ("AW* LIVING OS SPINE", "awdive Screen Agent (:9452)", ">_ aither-tui", "Restart aw* Spine"):
