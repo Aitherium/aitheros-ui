@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const VALID_TABS = new Set(["notebooks", "sheets", "slides", "databases", "proposals", "graph"]);
+  const VALID_TABS = new Set(["notebooks", "sheets", "slides", "databases", "proposals", "microsec", "graph"]);
   const urlParams = new URLSearchParams(location.search || "");
   const initialProject = (urlParams.get("project") || "aitherium").toLowerCase().replace(/[^a-z0-9-]/g, "") || "aitherium";
 
@@ -799,6 +799,9 @@
       const nextHash = tab === "notebooks" ? "" : `#${tab}`;
       const qs = STATE.project ? `?project=${encodeURIComponent(STATE.project)}` : "";
       try { history.replaceState(null, "", `${location.pathname}${qs}${nextHash}`); } catch (_) {}
+    }
+    if (tab === "microsec" && typeof loadMicroSec === "function") {
+      loadMicroSec();
     }
   }
 
@@ -2457,6 +2460,140 @@
     showToast("Row added.");
     await openDatabase(STATE.activeDbId);
   });
+
+  // ── Local-First Aither MicroSec Security Panel ──────────────────────────────
+  function fmtMicroSecTime(iso) {
+    if (!iso) return "Never";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+
+  function renderMicroSec(data) {
+    if (!data || typeof data !== "object") return;
+    const setTxt = (id, v) => { const el = $(id); if (el) el.textContent = String(v ?? ""); };
+    setTxt("ms-tenant-pill", data.tenant_id || "tnt_aitherium");
+    const ring = (data.pull_on_wake && data.pull_on_wake.ring) || "local";
+    setTxt("ms-ring-pill", `ring: ${ring}`);
+
+    const sealEl = $("ms-kpi-seal");
+    if (sealEl) {
+      sealEl.classList.remove("is-ok", "is-warn", "is-bad");
+      if (data.awseal_verified) {
+        sealEl.textContent = "awseal Verified";
+        sealEl.classList.add("is-ok");
+      } else if (data.awseal_status === "failed") {
+        sealEl.textContent = "Seal Failed";
+        sealEl.classList.add("is-bad");
+      } else {
+        sealEl.textContent = "Unverified";
+        sealEl.classList.add("is-warn");
+      }
+    }
+    setTxt("ms-kpi-seal-sub", data.awseal_detail || "Local Ed25519 signature check");
+
+    const rulesCount = Number(data.rules_count || 0);
+    setTxt("ms-kpi-rules", `${rulesCount} ${rulesCount === 1 ? "Rule" : "Rules"}`);
+    const shortBundle = data.bundle_id ? (data.bundle_id.length > 26 ? `${data.bundle_id.slice(0, 26)}…` : data.bundle_id) : "No bundle installed";
+    setTxt("ms-kpi-bundle", `Bundle: ${shortBundle}`);
+
+    const modeEl = $("ms-kpi-mode");
+    const modeStr = String(data.mode || "unconfigured").toUpperCase();
+    if (modeEl) {
+      modeEl.textContent = modeStr;
+      modeEl.classList.remove("is-ok", "is-warn", "is-bad");
+      modeEl.classList.add(modeStr === "ENFORCE" ? "is-ok" : "is-warn");
+    }
+    setTxt("ms-kpi-sync", `Last pull-on-wake: ${fmtMicroSecTime(data.last_pull_on_wake_sync || data.updated_utc)}`);
+
+    const rulesList = $("ms-rules-list");
+    if (rulesList) {
+      const rules = Array.isArray(data.rules) ? data.rules : [];
+      if (!rules.length) {
+        rulesList.innerHTML = `<div class="one-muted">No local rules installed in <code>${esc(data.rules_dir || "/etc/aither/microsec-rules")}</code> yet. Click <strong>Check for Signed Patches</strong> to check for verified updates.</div>`;
+      } else {
+        rulesList.innerHTML = rules.map((r) => `
+          <div class="ms-rule-row">
+            <div class="ms-rule-main">
+              <div class="ms-rule-title">${esc(r.title || r.id || "Signed Rule")}</div>
+              <div class="ms-rule-meta">${esc(r.advisory_id || r.id || "")} · action: ${esc(r.action || "enforce")}</div>
+            </div>
+            <span class="one-pill ${String(r.severity || "").toUpperCase() === "CRITICAL" ? "one-pill-warn" : "one-pill-ok"}">${esc(r.severity || "VERIFIED")}</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    const soc = data.remote_soc || {};
+    const socPill = $("ms-soc-pill");
+    if (socPill) {
+      socPill.textContent = soc.reachable ? "SOC :8240 Connected" : "Offline / Local-First";
+      socPill.className = `one-pill ${soc.reachable ? "one-pill-ok" : ""}`;
+    }
+    setTxt("ms-soc-state", soc.reachable ? `Online (${soc.mode || data.mode || "active"})` : "Local-first mode (live :8240 unreachable)");
+    setTxt("ms-soc-fleet", soc.reachable && typeof soc.fleet_count === "number" ? `${soc.fleet_count} node(s) tracked` : "Local host only");
+    setTxt("ms-soc-tier", soc.llm_tier_policy || "sovereign_local ($0)");
+    const gateOn = soc.require_approval_for_prod !== false;
+    setTxt("ms-soc-gate", gateOn ? "Required (Fail-Closed)" : "Auto-Deploy Enabled");
+    setTxt("ms-soc-sweep", soc.last_sweep_at ? fmtMicroSecTime(soc.last_sweep_at) : fmtMicroSecTime(data.updated_utc));
+
+    setTxt("ms-meta-dir", data.rules_dir || "/etc/aither/microsec-rules");
+    setTxt("ms-meta-bundle", data.bundle_id || "—");
+    setTxt("ms-meta-digest", data.awseal_tree_digest || "—");
+    setTxt("ms-meta-key", data.awseal_public_key || "—");
+    setTxt("ms-meta-auth", data.has_auth_token ? `Signed in (${data.auth_profile || "default"})` : "Not signed in (local-only)");
+
+    if (data.console_url && $("lnk-ms-console")) $("lnk-ms-console").href = data.console_url;
+    if (data.os_console_url && $("lnk-ms-os")) $("lnk-ms-os").href = data.os_console_url;
+  }
+
+  async function loadMicroSec() {
+    try {
+      const res = await apiJson("/api/microsec/status");
+      if (res.ok && res.data) renderMicroSec(res.data);
+    } catch (err) {
+      showToast(`MicroSec status error: ${err}`);
+    }
+  }
+
+  const btnMsRefresh = $("btn-ms-refresh");
+  if (btnMsRefresh) btnMsRefresh.addEventListener("click", () => { void loadMicroSec(); });
+
+  const btnMsSync = $("btn-ms-sync");
+  if (btnMsSync) {
+    btnMsSync.addEventListener("click", async () => {
+      btnMsSync.disabled = true;
+      const orig = btnMsSync.textContent;
+      btnMsSync.textContent = "Checking Signed Patches…";
+      const banner = $("ms-sync-banner");
+      const logEl = $("ms-sync-log");
+      try {
+        const res = await apiJson("/api/microsec/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({})
+        });
+        const d = res.data || {};
+        if (d.status) renderMicroSec(d.status);
+        if (banner) {
+          banner.hidden = false;
+          banner.classList.toggle("is-warn", !res.ok || Boolean(d.prod_guarded));
+          const tag = d.prod_guarded ? "Prod Gate Active (Dry-Run): " : "";
+          banner.textContent = `${tag}${d.summary || (res.ok ? "Signed patch check complete." : "Sync check failed.")}`;
+        }
+        if (logEl && d.summary) {
+          logEl.hidden = false;
+          logEl.textContent = `${(d.command || []).join(" ")}\n${d.summary}`.trim();
+        }
+        showToast(res.ok ? "MicroSec signed patch check complete." : "MicroSec sync returned an error.");
+      } catch (err) {
+        showToast(`MicroSec sync error: ${err}`);
+      } finally {
+        btnMsSync.disabled = false;
+        btnMsSync.textContent = orig;
+      }
+    });
+  }
 
   function syncDesktopDetails(selector, query = "(min-width: 761px)") {
     const el = document.querySelector(selector);
