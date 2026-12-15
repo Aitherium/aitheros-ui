@@ -303,8 +303,15 @@ def _is_user_win(c: Dict[str, Any], ws_id: int) -> bool:
     return bool(c.get("mapped", True))
 
 
+def _is_fullscreen_win(c: Optional[Dict[str, Any]]) -> bool:
+    """True if Hyprland internal fullscreen OR Wayland client fullscreenClient is active."""
+    if not isinstance(c, dict):
+        return False
+    return int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0
+
+
 def _unfullscreen_cmds(c: Dict[str, Any]) -> List[str]:
-    if int(c.get("fullscreen") or 0) > 0:
+    if _is_fullscreen_win(c):
         addr = str(c.get("address") or "")
         if addr:
             return [
@@ -788,10 +795,13 @@ def plan_fullscreen_isolate(
     if _is_shell_ignored_class(cls):
         return {"action": "noop", "cmds": [], "moved": [], "target_ws": None}
 
-    if int(active_win.get("fullscreen") or 0) > 0:
+    if _is_fullscreen_win(active_win):
         return {
             "action": "unfullscreen",
-            "cmds": ["dispatch fullscreenstate 0 0"],
+            "cmds": [
+                f"dispatch focuswindow address:{addr}",
+                "dispatch fullscreenstate 0 0",
+            ],
             "moved": [],
             "target_ws": None,
         }
@@ -865,10 +875,133 @@ def apply_fullscreen_isolate() -> Dict[str, Any]:
     return plan
 
 
+def plan_exit_fullscreen(
+    active_win: Optional[Dict[str, Any]],
+    clients: List[Dict[str, Any]],
+    active_ws_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Pure planner for exit-fullscreen: finds every fullscreen/fullscreenClient window on the active workspace
+    (plus active_win if fullscreen) and emits explicit focuswindow + fullscreenstate 0 0 commands."""
+    targets: List[str] = []
+    seen = set()
+    ws_id = active_ws_id
+    if ws_id is None and isinstance(active_win, dict):
+        ws_id = int((active_win.get("workspace") or {}).get("id") or 0) or None
+
+    if isinstance(active_win, dict) and active_win.get("address") and _is_fullscreen_win(active_win):
+        a = str(active_win["address"])
+        targets.append(a)
+        seen.add(a)
+
+    for c in (clients or []):
+        if not isinstance(c, dict) or not c.get("address"):
+            continue
+        if not c.get("mapped", True):
+            continue
+        c_ws = int((c.get("workspace") or {}).get("id") or 0)
+        if ws_id is not None and c_ws != ws_id:
+            continue
+        if _is_fullscreen_win(c):
+            a = str(c["address"])
+            if a not in seen:
+                targets.append(a)
+                seen.add(a)
+
+    cmds: List[str] = []
+    for a in targets:
+        cmds.append(f"dispatch focuswindow address:{a}")
+        cmds.append("dispatch fullscreenstate 0 0")
+    return {
+        "action": "exit_fullscreen" if targets else "noop",
+        "targets": targets,
+        "cmds": cmds,
+    }
+
+
+def apply_exit_fullscreen(*, force_active: bool = False) -> Dict[str, Any]:
+    """Reliably exit both compositor fullscreen and Wayland client fullscreenClient on the active workspace."""
+    _touch_self()
+    aw = hypr_json(["activewindow"]) or {}
+    aws = hypr_json(["activeworkspace"]) or {}
+    clients = hypr_json(["clients"]) or []
+    ws_id = int(aws.get("id") or 0) or None
+    plan = plan_exit_fullscreen(aw, clients, active_ws_id=ws_id)
+
+    targets = list(plan["targets"])
+    cmds = list(plan["cmds"])
+    if not targets and force_active and isinstance(aw, dict) and aw.get("address"):
+        addr = str(aw["address"])
+        targets = [addr]
+        cmds = [f"dispatch focuswindow address:{addr}", "dispatch fullscreenstate 0 0"]
+        plan["action"] = "exit_fullscreen"
+        plan["targets"] = targets
+        plan["cmds"] = cmds
+
+    if cmds:
+        hypr_batch(cmds)
+        _touch_self()
+        # Verify 80ms later: if a Wayland client resisted fullscreenstate 0 0, retry with fullscreen 0 fallback,
+        # and unclamp any restored floating window that still covers 100% of the monitor.
+        time.sleep(0.08)
+        post_clients = hypr_json(["clients"]) or []
+        by_addr = {str(c.get("address") or ""): c for c in post_clients if isinstance(c, dict)}
+        retry_cmds: List[str] = []
+        wx, wy, ww, wh = _work_area(use_strip=False)
+        for a in targets:
+            cur = by_addr.get(a)
+            if not cur:
+                continue
+            if _is_fullscreen_win(cur):
+                retry_cmds.append(f"dispatch focuswindow address:{a}")
+                retry_cmds.append("dispatch fullscreenstate 0 0")
+                if int(cur.get("fullscreen") or 0) > 0:
+                    retry_cmds.append("dispatch fullscreen 0")
+            elif cur.get("floating"):
+                sz = cur.get("size") or [0, 0]
+                cw, ch = int(sz[0] or 0), int(sz[1] or 0)
+                if cw >= ww + 4 and ch >= wh + 40:
+                    retry_cmds.append(f"dispatch resizewindowpixel exact {ww} {wh},address:{a}")
+                    retry_cmds.append(f"dispatch movewindowpixel exact {wx} {wy},address:{a}")
+        if retry_cmds:
+            hypr_batch(retry_cmds)
+            _touch_self()
+        _osd("◫ Exited Full Screen")
+    return plan
+
+
+def apply_toggle_fullscreen() -> Dict[str, Any]:
+    """Smart fullscreen toggle: ALWAYS exits if any window on the active workspace has fullscreen or fullscreenClient > 0;
+    otherwise enters clean synchronized fullscreen (fullscreenstate 2 2)."""
+    _touch_self()
+    aw = hypr_json(["activewindow"]) or {}
+    aws = hypr_json(["activeworkspace"]) or {}
+    clients = hypr_json(["clients"]) or []
+    ws_id = int(aws.get("id") or 0) or None
+    exit_plan = plan_exit_fullscreen(aw, clients, active_ws_id=ws_id)
+    if exit_plan["targets"]:
+        return apply_exit_fullscreen(force_active=False)
+    if isinstance(aw, dict) and aw.get("address") and not _is_shell_ignored_class(str(aw.get("class") or "")):
+        addr = str(aw["address"])
+        hypr_batch([
+            f"dispatch focuswindow address:{addr}",
+            "dispatch fullscreenstate 2 2",
+        ])
+        _touch_self()
+        _osd("⤢ Full Screen", "Press F11, Super+F, or 3F Swipe Down to exit")
+        return {"action": "enter_fullscreen", "targets": [addr]}
+    return {"action": "noop", "targets": []}
+
+
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "cycle"
     if cmd == "watch":
         return watch_loop()
+    if cmd == "exit-fullscreen":
+        print(json.dumps(apply_exit_fullscreen(force_active=True)))
+        return 0
+    if cmd == "toggle-fullscreen":
+        print(json.dumps(apply_toggle_fullscreen()))
+        return 0
     if cmd == "fullscreen-isolate":
         print(json.dumps(apply_fullscreen_isolate()))
         return 0

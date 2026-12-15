@@ -142,3 +142,34 @@ def test_portal_dialog_geometry_keeps_confirm_modals_compact_and_above_hotbar():
     assert "maxsize 76% 70%" in conf
     assert "maxsize 540 260" in conf
 
+
+def test_fullscreen_exit_clears_client_fullscreen_and_binds_f11_super_f():
+    lm = _load_script("awnix_layout_mode_fs_test", "awnix-layout-mode")
+    gs = _load_script("awnix_gestures_fs_test", "awnix-gestures")
+    st = _load_script("awnix_stage_fs_test", "awnix-stage")
+
+    # Desynced Wayland client fullscreen (fullscreen=0, fullscreenClient=2) must still be detected & cleared
+    desynced = {"address": "0xabc", "class": "chromium-browser", "fullscreen": 0, "fullscreenClient": 2, "workspace": {"id": 2}, "mapped": True}
+    assert lm._is_fullscreen_win(desynced) is True
+    assert gs._is_win_fullscreen(desynced) is True
+    assert st._unfullscreen_cmds(desynced) == ["dispatch focuswindow address:0xabc", "dispatch fullscreenstate 0 0"]
+
+    # Even if Desk overlay stole focus on ws=2, plan_exit_fullscreen finds and clears the fullscreen app on ws=2
+    desk = {"address": "0xdesk", "class": "Desk", "fullscreen": 0, "fullscreenClient": 0, "workspace": {"id": 2}, "mapped": True}
+    plan = lm.plan_exit_fullscreen(desk, [desk, desynced], active_ws_id=2)
+    assert plan["action"] == "exit_fullscreen"
+    assert plan["targets"] == ["0xabc"]
+    assert plan["cmds"] == ["dispatch focuswindow address:0xabc", "dispatch fullscreenstate 0 0"]
+
+    # plan_fullscreen_isolate must unfullscreen (never re-fullscreen) when fullscreenClient > 0
+    iso = lm.plan_fullscreen_isolate(desynced, [desynced], [{"id": 2, "windows": 1}])
+    assert iso["action"] == "unfullscreen"
+    assert "dispatch fullscreenstate 0 0" in iso["cmds"]
+
+    conf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "unbind = SUPER, F" in conf
+    assert "bind = SUPER, F, exec, $HOME/.local/bin/awnix-layout-mode toggle-fullscreen" in conf
+    assert "bind = SUPER SHIFT, F, exec, $HOME/.local/bin/awnix-layout-mode exit-fullscreen" in conf
+    assert "bind = , F11, exec, $HOME/.local/bin/awnix-layout-mode toggle-fullscreen" in conf
+
+

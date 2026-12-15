@@ -546,8 +546,8 @@ def capture_window_thumbnail(win: Dict[str, Any]) -> Optional[Path]:
 
 
 def _unfullscreen_cmds(c: Dict[str, Any]) -> List[str]:
-    """Always clear maximized/fullscreen state before floating/moving/resizing in Hyprland 0.45+."""
-    if int(c.get("fullscreen") or 0) > 0:
+    """Always clear maximized/fullscreen AND Wayland fullscreenClient state before floating/moving/resizing in Hyprland 0.45+."""
+    if int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
         addr = str(c["address"])
         return [
             f"dispatch focuswindow address:{addr}",

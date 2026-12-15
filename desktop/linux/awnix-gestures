@@ -698,6 +698,26 @@ def _set_window_opacity(addr: str, alpha: float) -> None:
     _osd(f"◐ Opacity {int(round(alpha * 100))}%")
 
 
+def _is_win_fullscreen(w: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(w, dict):
+        return False
+    return int(w.get("fullscreen") or 0) > 0 or int(w.get("fullscreenClient") or 0) > 0
+
+
+def _has_workspace_fullscreen() -> bool:
+    aw = _hypr_json(["activewindow"]) or {}
+    if _is_win_fullscreen(aw):
+        return True
+    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 0)
+    if ws_id <= 0:
+        return False
+    for c in (_hypr_json(["clients"]) or []):
+        if isinstance(c, dict) and c.get("mapped", True) and int((c.get("workspace") or {}).get("id") or 0) == ws_id:
+            if _is_win_fullscreen(c):
+                return True
+    return False
+
+
 def _toggle_sticky_pip() -> None:
     aw = _resolve_active_user_window()
     if not aw:
@@ -709,7 +729,7 @@ def _toggle_sticky_pip() -> None:
         return
     wx, wy, ww, wh = _work_area()
     cmds: list[str] = []
-    if int(aw.get("fullscreen") or 0) > 0:
+    if _is_win_fullscreen(aw):
         cmds.append(f"dispatch focuswindow address:{addr}")
         cmds.append("dispatch fullscreenstate 0 0")
     if not aw.get("floating"):
@@ -846,7 +866,7 @@ class PinchResizer:
         self.orig_cy = int(at[1]) + self.orig_h // 2
         self.orig_floating = bool(win.get("floating"))
         self.now_floating = self.orig_floating
-        self.was_fullscreen = int(win.get("fullscreen") or 0) > 0
+        self.was_fullscreen = _is_win_fullscreen(win)
         self.work = _work_area()
         self.last_w = self.orig_w
         self.last_h = self.orig_h
@@ -1248,8 +1268,8 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             if up_mode == "maximize":
                 aw = _resolve_active_user_window()
                 if aw:
-                    if int(aw.get("fullscreen") or 0) > 0:
-                        hypr_dispatch("fullscreenstate", "0 0")
+                    if _is_win_fullscreen(aw):
+                        hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                     else:
                         hypr_dispatch("fullscreen", "1")
                     return
@@ -1266,6 +1286,10 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             # 1) If Mission Overview is open -> cleanly dismiss it!
             if _scrubber_is_visible():
                 _scrubber_ipc({"cmd": "cancel"})
+                return
+            # 2) ALWAYS exit fullscreen FIRST if any window on the active workspace has fullscreen or fullscreenClient > 0!
+            if _has_workspace_fullscreen():
+                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
             if STAGE_PID.exists():
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
@@ -1286,9 +1310,8 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                     addr = str(real["address"])
                 else:
                     return
-            if addr and int(aw.get("fullscreen") or 0) > 0:
-                hypr_dispatch("fullscreenstate", "0 0")
-                _osd("↓ Exited Full Screen")
+            if addr and _is_win_fullscreen(aw):
+                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
             # In Stage Manager mode -> Park active window neatly onto left Stage Strip!
             if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
