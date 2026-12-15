@@ -867,9 +867,28 @@ def _run_daemon() -> int:
                         more.add_css_class("empty-lbl")
                         box.append(more)
 
+                # Clicking ANYWHERE on a desktop card (header, empty body, or "+ Fresh Desktop")
+                # jumps directly to that desktop — while letting child window/close Gtk.Buttons
+                # handle their own clicks cleanly without bubbling.
+                def _on_card_press(
+                    _g: Any,
+                    _n: int,
+                    x: float,
+                    y: float,
+                    card_box: Gtk.Box = box,
+                    cd: Dict[str, Any] = card,
+                ) -> None:
+                    picked = card_box.pick(x, y, Gtk.PickFlags.DEFAULT)
+                    cur = picked
+                    while cur is not None and cur is not card_box:
+                        if isinstance(cur, Gtk.Button):
+                            return
+                        cur = cur.get_parent()
+                    _jump_to_card(cd)
+
                 click_g = Gtk.GestureClick.new()
-                click_g.connect("pressed", lambda _g, _n, _x, _y, cd=card: _jump_to_card(cd))
-                top.add_controller(click_g)
+                click_g.connect("pressed", _on_card_press)
+                box.add_controller(click_g)
 
                 cards_row.append(box)
                 state["widgets"].append(box)
@@ -919,12 +938,12 @@ def _run_daemon() -> int:
         bg_click = Gtk.GestureClick.new()
 
         def _on_backdrop_press(_g: Any, _n: int, x: float, y: float) -> None:
-            ok, rect = shell.compute_bounds(root_overlay)
-            if ok and (
-                rect.origin.x <= x <= rect.origin.x + rect.size.width
-                and rect.origin.y <= y <= rect.origin.y + rect.size.height
-            ):
-                return
+            picked = root_overlay.pick(x, y, Gtk.PickFlags.DEFAULT)
+            cur = picked
+            while cur is not None:
+                if cur is shell:
+                    return
+                cur = cur.get_parent()
             _hide()
 
         bg_click.connect("pressed", _on_backdrop_press)

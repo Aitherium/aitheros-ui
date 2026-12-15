@@ -4,15 +4,15 @@
   === STANDARD GESTURES (NO MODIFIER, ZERO DIAGONAL LANDMINES) ===
   2F Scroll / Pinch / Swipe -> 100% Native in-app (never intercepted)
   3F Left / Right           -> Native Hyprland 1:1 smooth workspace swipe
-  3F Up                     -> Mission Overview / Stage Scrubber (or recall recent dock / hotbar summon)
+  3F Up                     -> Full Screen / Maximize active window (or hover MMO Bar to summon / recall docked app)
   3F Down                   -> Dismiss Overview / Exit Fullscreen / Park to Stage Strip (Stage ON) or Dock to Hotbar (Tile)
   3F Pinch In / Out         -> Silky 60Hz Direct-Socket 1:1 Window Resize (+ auto-unfullscreen & snap detents)
   3F Hold + Slide           -> Live Desktop Scrubber
-  3F Hold (>=420ms)         -> Voice Dictate toggle
+  3F Hold (>=420ms)         -> Voice Dictate toggle (opt-in)
   4F Up                     -> AitherOS Mission Control
   4F Down                   -> Toggle Stage Manager (Auto-Tile <-> Stage Strip)
   4F Left / Right           -> Cycle Staged Windows (Stage ON) or Carry Active Window Prev/Next Desktop (Tile)
-  4F Pinch In / Out         -> Capture HUD (in) / Toggle Clean Desktop Zen (out)
+  4F Pinch In / Out         -> Mission Overview (in) / Toggle Clean Desktop Zen (out)
   4F Hold (>=420ms)         -> MMO Hotbar Input & Nav Layer
 
   === SUPER + TOUCHPAD LAYER ===
@@ -105,7 +105,7 @@ SWIPE_FALLBACK_MIN_DIST: float = 115.0
 DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_min_dist": 38.0,
     "swipe_3f_fallback_min_dist": 115.0,
-    "swipe_3f_up": "overview",          # "overview" | "fullscreen-isolate" | "maximize"
+    "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
     "allow_diagonals": False,           # False eliminates accidental diagonal fires during 3F/4F swipes
     "pinch_3f_resize": True,
     "pinch_3f_snap_max_scale": 1.55,
@@ -1174,6 +1174,10 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
 
     if fingers == 3:
         if d in ("L", "R"):
+            # If Mission Overview is open, 3F Left/Right scrubs the highlighted desktop card directly!
+            if _scrubber_is_visible():
+                _scrubber_ipc({"cmd": "scrub", "delta": 1 if d == "R" else -1})
+                return
             # If a special:* workspace overlay is open, dismiss it cleanly and move desktops
             mons = _hypr_json(["monitors"]) or []
             for m in mons if isinstance(mons, list) else []:
@@ -1200,6 +1204,10 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             return
 
         if d == "U":
+            # 0) If Mission Overview is open -> commit/jump to the highlighted desktop!
+            if _scrubber_is_visible():
+                _scrubber_ipc({"cmd": "commit"})
+                return
             # 1) Hovering bottom MMO Hotbar + 3F Up -> summon hovered slot
             cx, cy = _cursor_pos()
             if _is_cursor_on_bottom_hotbar(cy):
@@ -1224,21 +1232,27 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                 _LAST_MIN_TS = 0.0
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall")
                 return
-            # 3) Configurable 3F Up primary action (default: Mission Overview / Desktop & Stage Scrubber!)
-            up_mode = str(cfg.get("swipe_3f_up") or "overview").strip().lower()
-            if up_mode == "fullscreen-isolate":
+            # 3) Configurable 3F Up primary action (default: fullscreen-isolate active window!)
+            up_mode = str(cfg.get("swipe_3f_up") or "fullscreen-isolate").strip().lower()
+            if up_mode == "overview":
+                if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
+                    hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
+                return
+            if up_mode == "maximize":
                 aw = _resolve_active_user_window()
                 if aw:
-                    hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+                    if int(aw.get("fullscreen") or 0) > 0:
+                        hypr_dispatch("fullscreenstate", "0 0")
+                    else:
+                        hypr_dispatch("fullscreen", "1")
                     return
-            elif up_mode == "maximize":
-                aw = _resolve_active_user_window()
-                if aw:
-                    hypr_dispatch("fullscreen", "1")
-                    return
-            # Default: Toggle Mission Overview (crisp macOS/GNOME 3F Up ergonomics!)
-            if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
-                hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
+            # Default: fullscreen-isolate (push other windows to next free desktop & fullscreen active)
+            aw = _resolve_active_user_window()
+            if aw:
+                hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} fullscreen-isolate")
+                return
+            if has_docked:
+                hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
             return
 
         if d == "D":

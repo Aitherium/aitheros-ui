@@ -233,19 +233,36 @@ def test_gestures_cardinal_eliminates_diagonal_landmines_and_micro_swipe_overrid
         assert not dispatches, f"3F left on WS 1 must be a clean noop: {dispatches}"
 
 
-def test_gestures_3f_up_opens_overview_and_3f_down_dismisses_overview():
+def test_gestures_3f_up_fullscreen_isolate_and_overview_scrub_controls():
     g = _load("awnix_gestures_overview_mod", "awnix-gestures")
     ipc_calls: list[dict] = []
+    dispatches: list[tuple[str, str]] = []
 
     def fake_hypr_json(args):
         if args == ["monitors"]:
             return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
         if args == ["activeworkspace"]:
             return {"id": 2, "name": "2"}
+        if args == ["activewindow"]:
+            return {"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}, "fullscreen": 0}
         if args == ["clients"]:
             return [{"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}}]
         return []
 
+    # 1. Default 3F Up (when Overview is NOT visible) -> fullscreen-isolate active window!
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(g, "_scrubber_is_visible", return_value=False),
+        mock.patch.object(g, "load_config", return_value=dict(g.DEFAULT_CONFIG)),
+        mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 0.0, -180.0)
+        assert any("fullscreen-isolate" in arg for cmd, arg in dispatches if cmd == "exec"), dispatches
+
+    # 2. When Overview IS visible: 3F Left/Right scrub, 3F Up commits, 3F Down cancels!
     with (
         mock.patch.object(g, "_is_super_held", return_value=False),
         mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
@@ -254,9 +271,14 @@ def test_gestures_3f_up_opens_overview_and_3f_down_dismisses_overview():
         mock.patch.object(g, "_scrubber_is_visible", return_value=True),
     ):
         g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 180.0, 0.0)
+        assert {"cmd": "scrub", "delta": 1} in ipc_calls
+        ipc_calls.clear()
+        g.trigger_swipe(3, -180.0, 0.0)
+        assert {"cmd": "scrub", "delta": -1} in ipc_calls
+        ipc_calls.clear()
         g.trigger_swipe(3, 0.0, -180.0)
-        assert {"cmd": "toggle"} in ipc_calls
-
+        assert {"cmd": "commit"} in ipc_calls
         ipc_calls.clear()
         g.trigger_swipe(3, 0.0, 180.0)
         assert {"cmd": "cancel"} in ipc_calls
