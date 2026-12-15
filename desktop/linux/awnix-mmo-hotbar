@@ -196,6 +196,390 @@ def build_magnify_deck_slots(mag_state: Dict[str, Any]) -> List[Dict[str, Any]]:
         {"action": "ask_ai", "icon": "✦",  "label": "Ask AI",      "active": False,    "color": "#C4B5FD", "desc": "Send magnified region to Aither Vision"},
         {"action": "reset",  "icon": "✕",  "label": "Exit",        "active": False,    "color": "#FB7185", "desc": "Reset zoom to 1.0×, close Loupe & restore normal hotbar"},
     ]
+
+
+# ── UprizeOS Context-Aware Adaptive Action Bar (F1-F10 per focused app) ──────
+CONTEXT_ORDER: Tuple[str, ...] = ("browser", "code", "terminal", "files", "media", "chat", "desktop")
+
+CONTEXT_META: Dict[str, Dict[str, str]] = {
+    "browser":  {"label": "BROWSER",  "color": "#38BDF8", "icon": "\uf0ac"},
+    "code":     {"label": "CODE",     "color": "#10B981", "icon": "\uf121"},
+    "terminal": {"label": "TERMINAL", "color": "#22D3EE", "icon": "\uf120"},
+    "files":    {"label": "FILES",    "color": "#F59E0B", "icon": "\uf07c"},
+    "media":    {"label": "MEDIA",    "color": "#F472B6", "icon": "\uf008"},
+    "chat":     {"label": "CHAT",     "color": "#A78BFA", "icon": "\uf086"},
+    "desktop":  {"label": "DESKTOP",  "color": "#10B981", "icon": "\uf108"},
+}
+
+CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
+    "browser": [
+        [
+            {"key": "F1",  "id": "br_newtab",   "icon": "\uf067", "color": "#38BDF8", "label": "New Tab",    "desc": "Open a new browser tab (Ctrl+T)",                "cmd": "wtype -M ctrl -k t -m ctrl"},
+            {"key": "F2",  "id": "br_back",     "icon": "\uf060", "color": "#94A3B8", "label": "Back",       "desc": "Navigate back (Alt+Left)",                       "cmd": "wtype -M alt -k Left -m alt"},
+            {"key": "F3",  "id": "br_reload",   "icon": "\uf021", "color": "#22D3EE", "label": "Reload",     "desc": "Reload current page (Ctrl+R)",                   "cmd": "wtype -M ctrl -k r -m ctrl"},
+            {"key": "F4",  "id": "br_find",     "icon": "\uf002", "color": "#FACC15", "label": "Find",       "desc": "Find on page (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
+            {"key": "F5",  "id": "br_bookmark", "icon": "\uf02e", "color": "#F59E0B", "label": "Bookmark",   "desc": "Bookmark page (Ctrl+D)",                         "cmd": "wtype -M ctrl -k d -m ctrl"},
+            {"key": "F6",  "id": "br_read",     "icon": "\uf028", "color": "#34D399", "label": "Read Page",  "desc": "Read selection or page aloud locally",           "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            {"key": "F7",  "id": "br_copilot",  "icon": "\uf0e7", "color": "#10B981", "label": "Copilot",    "desc": "Toggle local awcopilot rail",                    "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F8",  "id": "br_snip",     "icon": "\uf0c4", "color": "#FB7185", "label": "Snip AI",    "desc": "Snip region & ask local Aither Vision",          "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F9",  "id": "br_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn native Dynamic AI Window for this page",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "br_close",    "icon": "\uf00d", "color": "#FB7185", "label": "Close Tab",  "desc": "Close active tab (Ctrl+W)",                      "cmd": "wtype -M ctrl -k w -m ctrl"},
+        ],
+        [
+            {"key": "F1",  "id": "br_reopen",   "icon": "\uf0e2", "color": "#38BDF8", "label": "Reopen",     "desc": "Reopen closed tab (Ctrl+Shift+T)",               "cmd": "wtype -M ctrl -M shift -k t -m shift -m ctrl"},
+            {"key": "F2",  "id": "br_dev",      "icon": "\uf121", "color": "#10B981", "label": "DevTools",   "desc": "Toggle browser DevTools (F12)",                  "cmd": "wtype -k F12"},
+            {"key": "F3",  "id": "br_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Zoom +",     "desc": "Zoom in (Ctrl+=)",                               "cmd": "wtype -M ctrl -k equal -m ctrl"},
+            {"key": "F4",  "id": "br_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Zoom -",     "desc": "Zoom out (Ctrl+-)",                              "cmd": "wtype -M ctrl -k minus -m ctrl"},
+            {"key": "F5",  "id": "br_pin",      "icon": "\uf08d", "color": "#F59E0B", "label": "Pin URL",    "desc": "Copy URL & pin to desktop canvas",               "cmd": "wtype -M ctrl -k l -m ctrl"},
+            {"key": "F6",  "id": "br_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate into focused input",               "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F7",  "id": "br_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F8",  "id": "br_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth",      "desc": "Show 3D Planet Earth OSINT Globe",               "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view globe"},
+            {"key": "F9",  "id": "br_radial",   "icon": "\uf192", "color": "#C084FC", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "br_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle Hyprland fullscreen",                     "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+    ],
+    "code": [
+        [
+            {"key": "F1",  "id": "cd_palette",  "icon": "\uf120", "color": "#10B981", "label": "CmdPal",     "desc": "IDE command palette (Ctrl+Shift+P)",             "cmd": "wtype -M ctrl -M shift -k p -m shift -m ctrl"},
+            {"key": "F2",  "id": "cd_files",    "icon": "\uf002", "color": "#38BDF8", "label": "QuickOpen",  "desc": "Quick open file (Ctrl+P)",                       "cmd": "wtype -M ctrl -k p -m ctrl"},
+            {"key": "F3",  "id": "cd_term",     "icon": "\uf544", "color": "#22D3EE", "label": "Term",       "desc": "Toggle integrated terminal (Ctrl+`)",            "cmd": "wtype -M ctrl -k grave -m ctrl"},
+            {"key": "F4",  "id": "cd_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Open native AwCode / awsh coding harness",       "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F5",  "id": "cd_test",     "icon": "\uf058", "color": "#34D399", "label": "Run Tests",  "desc": "Run test suite in local terminal",               "cmd": "foot --title='Tests' -e bash -lc 'pytest -q; exec bash'"},
+            {"key": "F6",  "id": "cd_git",      "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "desc": "Inspect git / awgit working tree status",        "cmd": "foot --title='Git Status' -e bash -lc 'git status -sb; echo; exec bash'"},
+            {"key": "F7",  "id": "cd_format",   "icon": "\uf0d0", "color": "#A78BFA", "label": "Format",     "desc": "Format document (Ctrl+Shift+I)",                 "cmd": "wtype -M ctrl -M shift -k i -m shift -m ctrl"},
+            {"key": "F8",  "id": "cd_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Run local computer-use agent on editor",         "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F9",  "id": "cd_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn native Dynamic AI code helper window",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "cd_save",     "icon": "\uf0c7", "color": "#FACC15", "label": "Save All",   "desc": "Save current file (Ctrl+S)",                     "cmd": "wtype -M ctrl -k s -m ctrl"},
+        ],
+        [
+            {"key": "F1",  "id": "cd_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Grep All",   "desc": "Workspace search (Ctrl+Shift+F)",                "cmd": "wtype -M ctrl -M shift -k f -m shift -m ctrl"},
+            {"key": "F2",  "id": "cd_split",    "icon": "\uf0db", "color": "#22D3EE", "label": "Split",      "desc": "Split editor (Ctrl+\\)",                         "cmd": "wtype -M ctrl -k backslash -m ctrl"},
+            {"key": "F3",  "id": "cd_sidebar",  "icon": "\uf0c9", "color": "#94A3B8", "label": "Sidebar",    "desc": "Toggle sidebar (Ctrl+B)",                        "cmd": "wtype -M ctrl -k b -m ctrl"},
+            {"key": "F4",  "id": "cd_brain",    "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "desc": "Open local 6-Pillars cognitive HUD (:9446)",     "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
+            {"key": "F5",  "id": "cd_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run local adk doctor diagnostics",               "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; read -n1 -r -p \"Press key...\"'"},
+            {"key": "F6",  "id": "cd_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Dictate comments or prompts into editor",        "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F7",  "id": "cd_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip Err",   "desc": "Capture error region for local Vision AI",       "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F8",  "id": "cd_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open local AitherStrata files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F9",  "id": "cd_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "cd_tile",     "icon": "\uf24d", "color": "#F59E0B", "label": "Float/Tile", "desc": "Toggle floating window state",                   "cmd": "hyprctl dispatch togglefloating"},
+        ],
+    ],
+    "terminal": [
+        [
+            {"key": "F1",  "id": "tm_new",      "icon": "\uf120", "color": "#22D3EE", "label": "New Term",   "desc": "Open new native foot terminal",                  "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F2",  "id": "tm_awsh",     "icon": "\uf544", "color": "#10B981", "label": "awsh",       "desc": "Open awsh local agent shell",                    "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
+            {"key": "F3",  "id": "tm_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy terminal selection (Ctrl+Shift+C)",         "cmd": "wtype -M ctrl -M shift -k c -m shift -m ctrl"},
+            {"key": "F4",  "id": "tm_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste into terminal (Ctrl+Shift+V)",             "cmd": "wtype -M ctrl -M shift -k v -m shift -m ctrl"},
+            {"key": "F5",  "id": "tm_clear",    "icon": "\uf12d", "color": "#94A3B8", "label": "Clear",      "desc": "Clear terminal scrollback (Ctrl+L)",             "cmd": "wtype -M ctrl -k l -m ctrl"},
+            {"key": "F6",  "id": "tm_int",      "icon": "\uf04d", "color": "#FB7185", "label": "Stop ^C",    "desc": "Send SIGINT (Ctrl+C)",                           "cmd": "wtype -M ctrl -k c -m ctrl"},
+            {"key": "F7",  "id": "tm_history",  "icon": "\uf1da", "color": "#FACC15", "label": "Search ^R",  "desc": "Reverse command history search (Ctrl+R)",        "cmd": "wtype -M ctrl -k r -m ctrl"},
+            {"key": "F8",  "id": "tm_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate shell command",                    "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F9",  "id": "tm_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window from prompt",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "tm_top",      "icon": "\uf201", "color": "#F59E0B", "label": "Sys HUD",    "desc": "Open native System HUD",                         "cmd": "~/.local/bin/awnix-shell-mode system"},
+        ],
+        [
+            {"key": "F1",  "id": "tm_git",      "icon": "\uf126", "color": "#FB923C", "label": "Git Diff",   "desc": "Open git status & diff terminal",                "cmd": "foot --title='Git Diff' -e bash -lc 'git status -sb; git diff --stat; exec bash'"},
+            {"key": "F2",  "id": "tm_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run adk doctor diagnostics",                     "cmd": "foot --title='AitherOS Doctor' -e bash -lc 'adk doctor; exec bash'"},
+            {"key": "F3",  "id": "tm_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Font +",     "desc": "Increase terminal font size",                    "cmd": "wtype -M ctrl -k plus -m ctrl"},
+            {"key": "F4",  "id": "tm_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Font -",     "desc": "Decrease terminal font size",                    "cmd": "wtype -M ctrl -k minus -m ctrl"},
+            {"key": "F5",  "id": "tm_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard manager",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F6",  "id": "tm_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open Strata Files",                              "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F7",  "id": "tm_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F8",  "id": "tm_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch AwCode CLI",                              "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F9",  "id": "tm_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "tm_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle terminal maximize",                       "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+    ],
+    "files": [
+        [
+            {"key": "F1",  "id": "fl_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open native AitherStrata File Manager",          "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F2",  "id": "fl_home",     "icon": "\uf015", "color": "#10B981", "label": "Home",       "desc": "Open Home directory",                            "cmd": "xdg-open ~"},
+            {"key": "F3",  "id": "fl_dl",       "icon": "\uf019", "color": "#22D3EE", "label": "Downloads",  "desc": "Open ~/Downloads",                               "cmd": "xdg-open ~/Downloads"},
+            {"key": "F4",  "id": "fl_newdir",   "icon": "\uf65e", "color": "#F59E0B", "label": "New Dir",    "desc": "Create new folder (Ctrl+Shift+N)",               "cmd": "wtype -M ctrl -M shift -k n -m shift -m ctrl"},
+            {"key": "F5",  "id": "fl_rename",   "icon": "\uf044", "color": "#FACC15", "label": "Rename",     "desc": "Rename selected item (F2)",                      "cmd": "wtype -k F2"},
+            {"key": "F6",  "id": "fl_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find File",  "desc": "Search files (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
+            {"key": "F7",  "id": "fl_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Term Here",  "desc": "Open native terminal",                           "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F8",  "id": "fl_snip",     "icon": "\uf0c4", "color": "#FB7185", "label": "Snip",       "desc": "Capture screenshot to ~/Screenshots",            "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F9",  "id": "fl_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to organize files",      "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "fl_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
+        ],
+        [
+            {"key": "F1",  "id": "fl_hidden",   "icon": "\uf06e", "color": "#94A3B8", "label": "Hidden",     "desc": "Toggle hidden dotfiles (Ctrl+H)",                "cmd": "wtype -M ctrl -k h -m ctrl"},
+            {"key": "F2",  "id": "fl_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy selected file (Ctrl+C)",                    "cmd": "wtype -M ctrl -k c -m ctrl"},
+            {"key": "F3",  "id": "fl_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste file (Ctrl+V)",                            "cmd": "wtype -M ctrl -k v -m ctrl"},
+            {"key": "F4",  "id": "fl_trash",    "icon": "\uf2ed", "color": "#FB7185", "label": "Delete",     "desc": "Move selected item to trash (Delete)",           "cmd": "wtype -k Delete"},
+            {"key": "F5",  "id": "fl_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open Iris local Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F6",  "id": "fl_notes",    "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open Quick Notes palette",                       "cmd": "~/.local/bin/awnix-palette --notes"},
+            {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F8",  "id": "fl_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace desktop canvas",             "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view beadspace"},
+            {"key": "F9",  "id": "fl_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "fl_refresh",  "icon": "\uf021", "color": "#22D3EE", "label": "Refresh",    "desc": "Reload directory view (F5)",                     "cmd": "wtype -k F5"},
+        ],
+    ],
+    "media": [
+        [
+            {"key": "F1",  "id": "md_play",     "icon": "\uf04b", "color": "#10B981", "label": "Play/Pause", "desc": "Toggle media playback",                          "cmd": "playerctl play-pause"},
+            {"key": "F2",  "id": "md_prev",     "icon": "\uf048", "color": "#94A3B8", "label": "Prev",       "desc": "Previous track",                                 "cmd": "playerctl previous"},
+            {"key": "F3",  "id": "md_next",     "icon": "\uf051", "color": "#94A3B8", "label": "Next",       "desc": "Next track",                                     "cmd": "playerctl next"},
+            {"key": "F4",  "id": "md_voldown",  "icon": "\uf027", "color": "#38BDF8", "label": "Vol -",      "desc": "Lower volume 5%",                                "cmd": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"},
+            {"key": "F5",  "id": "md_volup",    "icon": "\uf028", "color": "#38BDF8", "label": "Vol +",      "desc": "Raise volume 5%",                                "cmd": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+"},
+            {"key": "F6",  "id": "md_mute",     "icon": "\uf6a9", "color": "#FB7185", "label": "Mute",       "desc": "Toggle audio mute",                              "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+            {"key": "F7",  "id": "md_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Toggle screen recording",                        "cmd": "~/.local/bin/awnix-record"},
+            {"key": "F8",  "id": "md_snip",     "icon": "\uf0c4", "color": "#F59E0B", "label": "Snip Edit",  "desc": "Capture & annotate region",                      "cmd": "~/.local/bin/awnix-screenshot edit"},
+            {"key": "F9",  "id": "md_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open local Iris Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F10", "id": "md_full",     "icon": "\uf065", "color": "#22D3EE", "label": "FullScr",    "desc": "Toggle fullscreen playback",                     "cmd": "hyprctl dispatch fullscreen 1"},
+        ],
+        [
+            {"key": "F1",  "id": "md_draw",     "icon": "\uf303", "color": "#FBBF24", "label": "Draw",       "desc": "Open native Kids Draw / Stylus Studio",          "cmd": "~/.local/bin/awnix-kids-draw"},
+            {"key": "F2",  "id": "md_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Toggle microphone mute",                         "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
+            {"key": "F3",  "id": "md_voice",    "icon": "\uf130", "color": "#10B981", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
+            {"key": "F4",  "id": "md_studio",   "icon": "\uf008", "color": "#F472B6", "label": "Studio",     "desc": "Open local Mission Control Studio (:9446)",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
+            {"key": "F5",  "id": "md_vision",   "icon": "\uf06e", "color": "#38BDF8", "label": "Vision",     "desc": "Ask local Vision AI about frame",                "cmd": "~/.local/bin/awnix-vision region"},
+            {"key": "F6",  "id": "md_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Media Dir",  "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F7",  "id": "md_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window for storyboard/notes",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F8",  "id": "md_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Focus BeadSpace canvas",                         "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view beadspace"},
+            {"key": "F9",  "id": "md_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F10", "id": "md_audio",    "icon": "\uf013", "color": "#94A3B8", "label": "Audio Cfg",  "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
+        ],
+    ],
+    "chat": [
+        [
+            {"key": "F1",  "id": "ch_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate message directly into reply box",  "cmd": "~/.local/bin/awnix-dictate toggle"},
+            {"key": "F2",  "id": "ch_read",     "icon": "\uf028", "color": "#38BDF8", "label": "Read Msg",   "desc": "Read highlighted message aloud",                 "cmd": "~/.local/bin/awnix-read-aloud toggle"},
+            {"key": "F3",  "id": "ch_voice",    "icon": "\uf0c0", "color": "#10B981", "label": "VoiceRoom",  "desc": "Open local Mission Control Voice Room (:9446)",  "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F4",  "id": "ch_decide",   "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "desc": "Open local Decisions Inbox (:9446)",             "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
+            {"key": "F5",  "id": "ch_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "desc": "Summarize top decision aloud",                   "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
+            {"key": "F6",  "id": "ch_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Paste from clipboard history",                   "cmd": "~/.local/bin/awnix-palette --clipboard"},
+            {"key": "F7",  "id": "ch_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Capture screenshot to share in chat",            "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F8",  "id": "ch_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Mute/unmute microphone for calls",               "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
+            {"key": "F9",  "id": "ch_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to draft/summarize",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F10", "id": "ch_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric radial menu",           "cmd": "~/.local/bin/awnix-radial --rings"},
+        ],
+        [
+            {"key": "F1",  "id": "ch_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find Chat",  "desc": "Quick jump / search chat (Ctrl+K)",              "cmd": "wtype -M ctrl -k k -m ctrl"},
+            {"key": "F2",  "id": "ch_notes",    "icon": "\uf249", "color": "#FACC15", "label": "QuickNote",  "desc": "Save meeting note locally",                      "cmd": "~/.local/bin/awnix-palette --notes"},
+            {"key": "F3",  "id": "ch_cal",      "icon": "\uf073", "color": "#34D399", "label": "Calendar",   "desc": "Open local Calendar (:9446/calendar)",           "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
+            {"key": "F4",  "id": "ch_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            {"key": "F5",  "id": "ch_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy identity window",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F6",  "id": "ch_copilot",  "icon": "\uf0e7", "color": "#10B981", "label": "Copilot",    "desc": "Toggle awcopilot desktop rail",                  "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F7",  "id": "ch_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Ask local agent to act on active chat",          "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F8",  "id": "ch_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace agents",                     "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view beadspace"},
+            {"key": "F9",  "id": "ch_rolodex",  "icon": "\uf02e", "color": "#38BDF8", "label": "Rolodex",    "desc": "Open native Rolodex deck",                       "cmd": "~/.local/bin/awnix-palette --rolodex"},
+            {"key": "F10", "id": "ch_keys",     "icon": "\uf11c", "color": "#94A3B8", "label": "TouchKeys",  "desc": "Toggle non-focus-stealing touch keys",           "cmd": "~/.local/bin/awnix-touch-keys toggle"},
+        ],
+    ],
+    "desktop": [
+        [
+            {"key": "F1",  "id": "dk_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open UprizeOS concentric 3-ring radial menu",    "cmd": "~/.local/bin/awnix-radial --rings"},
+            {"key": "F2",  "id": "dk_beads",    "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace",  "desc": "Focus live agent BeadSpace desktop canvas",      "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view beadspace"},
+            {"key": "F3",  "id": "dk_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth 3D",   "desc": "Focus interactive 3D Planet Earth OSINT globe",  "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view globe"},
+            {"key": "F4",  "id": "dk_a2ui",     "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn a native Dynamic AI OS Window",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
+            {"key": "F5",  "id": "dk_files",    "icon": "\uf07c", "color": "#38BDF8", "label": "Files",      "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
+            {"key": "F6",  "id": "dk_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Terminal",   "desc": "Open native Aither Terminal",                    "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"key": "F7",  "id": "dk_browser",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",    "desc": "Open native local browser",                      "cmd": "~/.local/bin/awnix-open-browser"},
+            {"key": "F8",  "id": "dk_voice",    "icon": "\uf130", "color": "#FB7185", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
+            {"key": "F9",  "id": "dk_rolodex",  "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",    "desc": "Open synced Rolodex launcher",                   "cmd": "~/.local/bin/awnix-palette --rolodex"},
+            {"key": "F10", "id": "dk_settings", "icon": "\uf013", "color": "#94A3B8", "label": "Settings",   "desc": "Open native Aither Settings",                    "cmd": "~/.local/bin/awnix-settings"},
+        ],
+        [
+            {"key": "F1",  "id": "dk_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch native AwCode CLI",                       "cmd": "foot --app-id=awcode --title='AwCode' -e bash -lc 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
+            {"key": "F2",  "id": "dk_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy integration window",     "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F3",  "id": "dk_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
+            {"key": "F4",  "id": "dk_copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "desc": "Toggle local awcopilot rail",                    "cmd": "~/.local/bin/awnix-shell-mode copilot"},
+            {"key": "F5",  "id": "dk_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F6",  "id": "dk_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Freeze-screen region snip",                      "cmd": "~/.local/bin/awnix-screenshot region"},
+            {"key": "F7",  "id": "dk_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Start/stop screen recording",                    "cmd": "~/.local/bin/awnix-record"},
+            {"key": "F8",  "id": "dk_magnify",  "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "desc": "Toggle cursor loupe & zoom",                     "cmd": "~/.local/bin/awnix-magnify toggle"},
+            {"key": "F9",  "id": "dk_shell",    "icon": "\uf0db", "color": "#FACC15", "label": "AitherOS",   "desc": "Switch shell between UprizeOS and AitherOS",     "cmd": "~/.local/bin/aither-desktop toggle-ui"},
+            {"key": "F10", "id": "dk_lock",     "icon": "\uf023", "color": "#94A3B8", "label": "Lock",       "desc": "Lock session",                                   "cmd": "~/.local/bin/awnix-power lock"},
+        ],
+    ],
+}
+
+
+def classify_focused_app_context(win_class: str, win_title: str = "") -> str:
+    """Classify a focused native Hyprland window into one of the 7 UprizeOS Adaptive Action Bar contexts."""
+    cls = str(win_class or "").strip().lower()
+    title = str(win_title or "").strip().lower()
+    hay = f"{cls} {title}".strip()
+    if not hay or any(k in cls for k in ("desktop-canvas", "awnix-desktop-canvas", "hyprpaper", "swww", "waybar")):
+        return "desktop"
+    if any(k in hay for k in ("code", "vscodium", "antigravity", "cursor", "zed", "neovim", "nvim", "jetbrains", "pycharm", "intellij", "clion", "goland", "sublime", "emacs", "kate", "awcode", "forgeide")):
+        return "code"
+    if any(k in hay for k in ("foot", "kitty", "alacritty", "wezterm", "ghostty", "konsole", "gnome-terminal", "xterm", "tmux", "awsh", "aither-tui", "terminal")):
+        return "terminal"
+    if any(k in hay for k in ("strata", "nautilus", "thunar", "dolphin", "nemo", "pcmanfm", "ranger", "yazi", "org.gnome.files", "files")):
+        return "files"
+    if any(k in hay for k in ("discord", "slack", "telegram", "signal", "element", "matrix", "thunderbird", "whatsapp", "teams", "zoom", "mattermost", "awnix-chat", "aither-chat", "aitherchat", "mail")):
+        return "chat"
+    if any(k in hay for k in ("mpv", "vlc", "obs", "blender", "gimp", "inkscape", "krita", "kdenlive", "audacity", "spotify", "media-director", "iris", "eusyra", "darktable", "imv", "loupe", "kids-draw")):
+        return "media"
+    if any(k in hay for k in ("chromium", "chrome", "brave", "firefox", "librewolf", "vivaldi", "edge", "floorp", "zen-browser", "browser", "navigator")):
+        return "browser"
+    return "desktop"
+
+
+def read_active_window_context(
+    *,
+    contextd_sock: Optional[Path] = None,
+    contextd_url: str = "http://127.0.0.1:9447/context",
+    hypr_fetcher: Optional[Any] = None,
+    http_timeout: float = 0.12,
+) -> Dict[str, Any]:
+    """Read focused native window class/title from awnix-contextd (socket/HTTP) with hyprctl activewindow -j fallback."""
+    sock_p = contextd_sock if contextd_sock is not None else (RT_DIR / "awnix-contextd.sock")
+    if sock_p and sock_p.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(http_timeout)
+                s.connect(str(sock_p))
+                s.sendall(b'{"cmd":"context"}\n')
+                raw = s.recv(8192).decode("utf-8", errors="replace").strip()
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    cls = str(data.get("active_app") or data.get("class") or "")
+                    title = str(data.get("active_title") or data.get("title") or "")
+                    return {
+                        "class": cls,
+                        "title": title,
+                        "context": classify_focused_app_context(cls, title),
+                        "source": "awnix-contextd-sock",
+                        "raw": data,
+                    }
+        except Exception:
+            pass
+    if contextd_url:
+        try:
+            import urllib.request
+            req = urllib.request.Request(contextd_url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                cls = str(data.get("active_app") or data.get("class") or "")
+                title = str(data.get("active_title") or data.get("title") or "")
+                return {
+                    "class": cls,
+                    "title": title,
+                    "context": classify_focused_app_context(cls, title),
+                    "source": "awnix-contextd-http",
+                    "raw": data,
+                }
+        except Exception:
+            pass
+    try:
+        raw_aw = hypr_fetcher() if callable(hypr_fetcher) else _hyprctl("activewindow", "-j")
+        aw = json.loads(raw_aw) if isinstance(raw_aw, str) and raw_aw.strip() else (raw_aw if isinstance(raw_aw, dict) else {})
+        if isinstance(aw, dict):
+            cls = str(aw.get("class") or aw.get("initialClass") or "")
+            title = str(aw.get("title") or "")
+            return {
+                "class": cls,
+                "title": title,
+                "context": classify_focused_app_context(cls, title),
+                "source": "hyprctl",
+                "raw": aw,
+            }
+    except Exception:
+        pass
+    return {"class": "", "title": "", "context": "desktop", "source": "fallback", "raw": {}}
+
+
+def get_adaptive_context_deck(context: str, page: int = 0) -> Dict[str, Any]:
+    """Return the normalized 10-slot (F1-F10) adaptive action deck for the given focused app context and vertical page."""
+    ctx = str(context or "desktop").strip().lower()
+    if ctx not in CONTEXT_DECKS:
+        ctx = "desktop"
+    pages = CONTEXT_DECKS[ctx]
+    p_idx = int(page) % len(pages)
+    meta = CONTEXT_META[ctx]
+    slots = [dict(s) for s in pages[p_idx][:10]]
+    return {
+        "context": ctx,
+        "label": meta["label"],
+        "color": meta["color"],
+        "icon": meta["icon"],
+        "page": p_idx,
+        "page_count": len(pages),
+        "code": f"▲ {meta['label']} {p_idx + 1}/{len(pages)}",
+        "slots": slots,
+    }
+
+
+class AdaptiveDeckController:
+    """State machine for the UprizeOS Adaptive Action Bar (context-switching + 2D horizontal/vertical deck cycling)."""
+
+    def __init__(self, initial_context: str = "desktop") -> None:
+        ctx = initial_context if initial_context in CONTEXT_DECKS else "desktop"
+        self.detected_context: str = ctx
+        self.active_context: str = ctx
+        self.manual_override: bool = False
+        self.pages_by_context: Dict[str, int] = {k: 0 for k in CONTEXT_ORDER}
+        self.last_win_class: str = ""
+        self.last_win_title: str = ""
+
+    def on_focus_change(self, win_class: str, win_title: str = "") -> bool:
+        """Update focused window context; returns True if the visible F1-F10 deck changed."""
+        cls = str(win_class or "").strip()
+        title = str(win_title or "").strip()
+        if cls == self.last_win_class and title == self.last_win_title:
+            return False
+        self.last_win_class = cls
+        self.last_win_title = title
+        detected = classify_focused_app_context(cls, title)
+        self.detected_context = detected
+        if detected != self.active_context or self.manual_override:
+            self.active_context = detected
+            self.manual_override = False
+            return True
+        return False
+
+    def cycle_horizontal(self, step: int = 1) -> Dict[str, Any]:
+        """Cycle horizontally across app-context decks (browser -> code -> terminal -> files -> media -> chat -> desktop)."""
+        idx = CONTEXT_ORDER.index(self.active_context) if self.active_context in CONTEXT_ORDER else 0
+        nxt = CONTEXT_ORDER[(idx + (1 if step >= 0 else -1)) % len(CONTEXT_ORDER)]
+        self.active_context = nxt
+        self.manual_override = (nxt != self.detected_context)
+        return self.current_deck()
+
+    def cycle_vertical(self, step: int = 1) -> Dict[str, Any]:
+        """Cycle vertically across pages (1/2 <-> 2/2) within the active context deck."""
+        pages = CONTEXT_DECKS[self.active_context]
+        cur_p = self.pages_by_context.get(self.active_context, 0)
+        nxt_p = (cur_p + (1 if step >= 0 else -1)) % len(pages)
+        self.pages_by_context[self.active_context] = nxt_p
+        return self.current_deck()
+
+    def set_context(self, context: str, *, page: Optional[int] = None) -> Dict[str, Any]:
+        ctx = str(context or "desktop").strip().lower()
+        if ctx not in CONTEXT_DECKS:
+            ctx = classify_focused_app_context(ctx)
+        self.active_context = ctx
+        self.manual_override = (ctx != self.detected_context)
+        if page is not None:
+            self.pages_by_context[ctx] = int(page) % len(CONTEXT_DECKS[ctx])
+        return self.current_deck()
+
+    def current_deck(self) -> Dict[str, Any]:
+        return get_adaptive_context_deck(self.active_context, self.pages_by_context.get(self.active_context, 0))
+
+    def slot(self, idx: int) -> Optional[Dict[str, str]]:
+        slots = self.current_deck()["slots"]
+        if 0 <= idx < len(slots):
+            return slots[idx]
+        return None
+
+    def status(self) -> Dict[str, Any]:
+        deck = self.current_deck()
+        return {
+            "context": deck["context"],
+            "detected_context": self.detected_context,
+            "manual_override": self.manual_override,
+            "page": deck["page"] + 1,
+            "page_count": deck["page_count"],
+            "code": deck["code"],
+            "win_class": self.last_win_class,
+        }
 CFG_PATH = Path.home() / ".config/awnix/mmo-hotbar-v2.json"
 
 BAR_H = 56
@@ -2151,7 +2535,7 @@ def _direct_dock_action(act: str) -> Dict[str, Any]:
     return {"ok": False, "error": f"unsupported direct fallback action: {act}"}
 
 
-def _run_daemon(monitor_name: Optional[str] = None) -> int:
+def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False) -> int:
     _configure_gtk_renderer_env()
     req_mon = (monitor_name or os.environ.get("AWNIX_HOTBAR_MONITOR") or "").strip() or None
     target_mon_name, target_bar_w, target_mon_x = _resolve_target_monitor(req_mon)
@@ -2210,6 +2594,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         "active_win_class": "",
         "adaptive_skills": _ranked_adaptive_skills("web"),
         "adaptive_mode": _init_adaptive,
+        "adaptive_context_deck": bool(adaptive_deck) or (_current_ui_shell() == "uprizeos" and adaptive_deck),
+        "adaptive_deck_ctrl": AdaptiveDeckController(),
         "dock_mode": _init_dock_mode,
         "current_edge": _init_edge,
         "last_edge_switch_ts": 0.0,
@@ -2744,6 +3130,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     nav.rotate(step)
                     _commit_activity_nav(nav, active=True)
                     return
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_horizontal(step)
+                _render()
+                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             state["cat_last_page"][c_idx] = state["layer"]
@@ -2761,6 +3152,11 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     nav.flip_deck(step)
                     _commit_activity_nav(nav, active=True)
                     return
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_vertical(step)
+                _render()
+                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             pages = CATEGORY_LAYERS[c_idx]
@@ -3173,6 +3569,27 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
                     sw["lbl"].set_text(asl["label"])
                     b.set_tooltip_text(f"F{i + 1} · {asl['label']} — {asl['desc']}\n←→ Switch Activity · ⇅ Flip Ring/Tasks/Apps")
+            elif bool(state.get("adaptive_context_deck")):
+                adeck = state["adaptive_deck_ctrl"].current_deck()
+                layer_lbl.set_text(adeck["code"])
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = adeck["slots"][i]
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"][:11])
+                    b.set_tooltip_text(
+                        f"[{adeck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}\n"
+                        "←→ Cycle App Contexts · ⇅ Flip Deck Page"
+                    )
             elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
@@ -3377,6 +3794,13 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                         _commit_activity_nav(nav, active=True)
                 elif asl.get("cmd"):
                     _launch(str(asl["cmd"]))
+                return
+            if bool(state.get("adaptive_context_deck")):
+                asl = state["adaptive_deck_ctrl"].slot(idx)
+                if asl and asl.get("cmd"):
+                    _record_hotbar_use(str(asl.get("id") or f"ctx_{idx}"), str(asl.get("label") or ""), 1.0)
+                    _launch(str(asl["cmd"]))
+                _render()
                 return
             layer = state["layer"]
             meta = LEVEL_META[layer - 1]
@@ -3745,13 +4169,16 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
         def _refresh_clients() -> bool:
             state["live_clients"] = _list_hypr_clients()
             try:
-                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                aw_ctx = read_active_window_context()
+                aw = aw_ctx.get("raw") if isinstance(aw_ctx.get("raw"), dict) and aw_ctx.get("source") == "hyprctl" else json.loads(_hyprctl("activewindow", "-j") or "{}")
                 aws = json.loads(_hyprctl("activeworkspace", "-j") or "{}")
                 state["active_win_addr"] = str(aw.get("address") or "")
                 if isinstance(aws, dict) and aws.get("id"):
                     state["active_ws_id"] = int(aws.get("id") or 1)
-                acls = str(aw.get("class") or "")
-                atitle = str(aw.get("title") or "")
+                acls = str(aw_ctx.get("class") or aw.get("class") or "")
+                atitle = str(aw_ctx.get("title") or aw.get("title") or "")
+                if acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
+                    state["adaptive_deck_ctrl"].on_focus_change(acls, atitle)
                 if acls and acls not in (AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"):
                     dom = _detect_window_domain(acls, atitle)
                     changed = (dom != state["active_domain"]) or (atitle[:60] != state["active_win_title"][:60])
@@ -3974,6 +4401,29 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 _set_dock_mode(str(cmd.get("value") or "bottom"), announce=True)
             elif act == "adaptive":
                 _set_adaptive_mode(str(cmd.get("value") or "on"), announce=True)
+            elif act == "adaptive-deck":
+                dv = str(cmd.get("value") or "toggle").strip().lower()
+                if dv in ("on", "true", "1", "enable"):
+                    state["adaptive_context_deck"] = True
+                elif dv in ("off", "false", "0", "disable"):
+                    state["adaptive_context_deck"] = False
+                elif dv == "toggle":
+                    state["adaptive_context_deck"] = not bool(state.get("adaptive_context_deck"))
+                _render()
+            elif act == "adaptive-cycle-h":
+                dv = str(cmd.get("value") or "next").strip().lower()
+                state["adaptive_deck_ctrl"].cycle_horizontal(-1 if dv in ("prev", "left", "-1") else 1)
+                state["adaptive_context_deck"] = True
+                _render()
+            elif act == "adaptive-cycle-v":
+                dv = str(cmd.get("value") or "next").strip().lower()
+                state["adaptive_deck_ctrl"].cycle_vertical(-1 if dv in ("prev", "up", "-1") else 1)
+                state["adaptive_context_deck"] = True
+                _render()
+            elif act == "adaptive-context":
+                state["adaptive_deck_ctrl"].set_context(str(cmd.get("value") or "desktop"))
+                state["adaptive_context_deck"] = True
+                _render()
             elif act == "magnify_update":
                 m_active = bool(cmd.get("active", False))
                 state["magnify_state"] = {
@@ -4045,6 +4495,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 "dock_mode": state.get("dock_mode", "bottom"),
                 "current_edge": state.get("current_edge", "bottom"),
                 "adaptive_mode": bool(state.get("adaptive_mode", True)),
+                "adaptive_context_deck": bool(state.get("adaptive_context_deck", False)),
+                "adaptive_deck": state["adaptive_deck_ctrl"].status(),
                 "top_used": _top_used_summary(state.get("hotbar_usage") or {}, limit=6),
                 "left_wing_page": int(state.get("left_wing_page") or 0) + 1,
                 "right_wing_page": int(state.get("right_wing_page") or 0) + 1,
@@ -4122,9 +4574,10 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     return 0
 
 
-def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
-    """Extract optional `--monitor <name>` / `--monitor=<name>` flag from CLI args."""
+def _parse_cli_flags(argv: List[str]) -> Tuple[Optional[str], bool, List[str]]:
+    """Extract optional `--monitor <name>` and `--adaptive` flags from CLI args."""
     monitor_name: Optional[str] = None
+    adaptive_flag = False
     rest: List[str] = [argv[0]] if argv else []
     i = 1
     while i < len(argv):
@@ -4137,15 +4590,31 @@ def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
             monitor_name = tok.split("=", 1)[1].strip() or None
             i += 1
             continue
+        if tok == "--adaptive":
+            adaptive_flag = True
+            i += 1
+            continue
         rest.append(tok)
         i += 1
+    return monitor_name, adaptive_flag, rest
+
+
+def _parse_monitor_arg(argv: List[str]) -> Tuple[Optional[str], List[str]]:
+    """Extract optional `--monitor <name>` / `--monitor=<name>` flag from CLI args."""
+    monitor_name, _adaptive, rest = _parse_cli_flags(argv)
     return monitor_name, rest
 
 
 def main(argv: List[str]) -> int:
-    monitor_name, clean_argv = _parse_monitor_arg(argv)
+    monitor_name, adaptive_flag, clean_argv = _parse_cli_flags(argv)
     if len(clean_argv) == 1:
-        return _run_daemon(monitor_name=monitor_name)
+        if adaptive_flag:
+            # If daemon is already running and healthy, toggle adaptive-deck live; otherwise start daemon in adaptive mode
+            existing = _send_ipc({"action": "adaptive-deck", "value": "on"}, timeout=0.6)
+            if existing is not None and existing.get("ok"):
+                print(json.dumps(existing))
+                return 0
+        return _run_daemon(monitor_name=monitor_name, adaptive_deck=adaptive_flag)
     act = clean_argv[1]
     if act == "--toggle-left":
         _launch("awnix-mmo-hotbar --toggle-left")

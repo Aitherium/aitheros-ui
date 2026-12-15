@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>AitherOS × Aether × BeadSpace — Live Operational C2 Field</title>
+<title>AitherOS × UprizeOS × BeadSpace &amp; Planet Earth — Live Operational C2 Field</title>
 <style>
   :root {
     --bg: #07080B;
@@ -106,12 +106,13 @@
 <canvas id="gpuCanvas"></canvas>
 <canvas id="threadCanvas" style="pointer-events:none;z-index:4;"></canvas>
 <div id="beadLayer"></div>
+<div id="globeLayer" style="position:fixed;inset:0;pointer-events:none;z-index:6;"></div>
 
 <div class="hud-top">
   <div class="hud-box">
-    <div class="title"><span class="pulse" id="titlePulse"></span> AitherOS × Aether × BeadSpace C2</div>
+    <div class="title"><span class="pulse" id="titlePulse"></span> AitherOS × UprizeOS × BeadSpace &amp; Planet Earth</div>
     <div class="meta" id="gpuStats">Initializing WebGPU…</div>
-    <div class="meta" id="muxStats">Polling :8127 · :8126 · :8182 · :8362 · :8363…</div>
+    <div class="meta" id="muxStats">Polling :8150 · :8126 · :8362 · :8240 ShadowBroker…</div>
   </div>
   <div class="controls-col">
     <div class="hud-box controls">
@@ -130,7 +131,8 @@
       <button type="button" class="btn fire" onclick="fire1MNeurons()" id="fireBtn">⚡ Fire 1M-Neuron Rust SIMD Gate</button>
       <button type="button" class="btn violet" onclick="runLiveMuxSweep()" id="sweepBtn">✦ Run Live Mux Sweep</button>
       <button type="button" class="btn" onclick="toggleAudio()" id="audioBtn">♪ Audio</button>
-      <button type="button" class="btn" onclick="toggleBeads()" id="beadBtn">Beads: ON</button>
+      <button type="button" class="btn active" onclick="toggleBeads()" id="beadBtn">Beads: ON</button>
+      <button type="button" class="btn active" onclick="toggleGlobe()" id="globeBtn">🌐 Planet Earth: ON</button>
     </div>
   </div>
 </div>
@@ -167,6 +169,7 @@ const SCENE_NAMES = [
 
 // ── BeadSpace Graph Nodes (live AitherOS Constellation) ─────────────────────
 const BEADS = [
+  { id: "aither-router", label: "AitherRouter :8150", role: "Local Fusion Router & Tiered Model Orchestrator", pos: [0.0, 0.42, 0.35], color: "#10B981", links: ["awzeal-35b", "awzeal-mux", "awsh"], probed: true },
   { id: "awzeal-mux", label: "awzeal-mux :8127", role: "Tier-0 Rust SIMD 1M-Neuron Gate & Parallel Mux Engine", pos: [0.0, 0.0, 0.0], color: "#A855F7", links: ["awzeal-35b", "mcpgateway", "atlas"], probed: true },
   { id: "awzeal-35b", label: "AitherZeal-35B :8126", role: "$0 Local 35B MoE Silicon (CUDA Graph + DFlash2 + 8 Slots)", pos: [-0.85, 0.32, 0.25], color: "#22D3EE", links: ["mcpgateway", "demi"], probed: true },
   { id: "mcpgateway", label: "MCPGateway :8182", role: "Unified MCP Router & Tool Registry", pos: [0.85, 0.28, -0.15], color: "#34D399", links: ["atlas", "pulse", "watch"], probed: true },
@@ -184,6 +187,7 @@ const BEADS = [
 
 // ── Live Service State & GPU Telemetry Uniforms ─────────────────────────────
 const LIVE = {
+  router: { ok: false, data: null },
   mux: { ok: false, data: null },
   zeal: { ok: false, data: null },
   mcp: { ok: false, data: null },
@@ -191,13 +195,36 @@ const LIVE = {
   awsh62: { ok: false, data: null },
   awsh63: { ok: false, data: null },
   shadowbroker: null,
+  globeFeed: { online: false, source: "offline_fallback", markers: [] },
   universe: null,
   quietSlept: 0,
   slotLoad: 0.0,
   alertLevel: 0.0,
   turbulence: 0.0,
 };
-let selectedBeadId = "awzeal-mux";
+let selectedBeadId = "aither-router";
+let showGlobe = true;
+let globeYaw = -22.0;
+let globePitch = 18.0;
+let selectedGlobePinId = "eu-milano-soc";
+
+const FALLBACK_GLOBE_PINS = [
+  { id: "us-east-core", label: "US-East · Aither Core", lat: 40.71, lon: -74.01, severity: "nominal", category: "mesh-node", summary: "Sovereign control plane standby (offline fallback)", source: "offline_fallback" },
+  { id: "eu-milano-soc", label: "Milano · ShadowBroker SOC", lat: 45.46, lon: 9.19, severity: "high", category: "osint-dossier", summary: "OP-MILANO-SILK corridor (local :8240 offline fallback)", source: "offline_fallback" },
+  { id: "us-west-spark", label: "US-West · DGX Spark GB10", lat: 37.39, lon: -122.08, severity: "nominal", category: "compute-node", summary: "121GB unified memory local inference lane", source: "offline_fallback" },
+  { id: "uk-london-relay", label: "London · AitherMesh Relay", lat: 51.51, lon: -0.13, severity: "medium", category: "telemetry", summary: "Encrypted WireGuard mesh peer monitor", source: "offline_fallback" },
+  { id: "ap-tokyo-edge", label: "Tokyo · Edge Threat Sensor", lat: 35.68, lon: 139.69, severity: "medium", category: "threat-feed", summary: "APAC OSINT watchpoint (awaiting :8240)", source: "offline_fallback" },
+  { id: "au-sydney-node", label: "Sydney · Southern Relay", lat: -33.87, lon: 151.21, severity: "nominal", category: "mesh-node", summary: "Southern hemisphere mesh health beacon", source: "offline_fallback" },
+];
+const GLOBE_CONTINENTS = [
+  [[60,-140],[68,-100],[50,-60],[25,-80],[15,-90],[30,-118],[48,-125]],
+  [[10,-75],[5,-50],[-15,-38],[-35,-55],[-52,-70],[-18,-76]],
+  [[36,-9],[48,-4],[58,10],[65,25],[50,38],[38,24],[42,12]],
+  [[35,-6],[31,32],[10,48],[-18,36],[-34,20],[-10,12],[14,-16]],
+  [[66,40],[70,130],[50,142],[22,118],[8,102],[22,72],[38,44]],
+  [[-14,130],[-18,146],[-36,150],[-36,116],[-22,114]],
+];
+LIVE.globeFeed.markers = FALLBACK_GLOBE_PINS.map((m) => ({ ...m }));
 
 // ── Camera & Interaction State ──────────────────────────────────────────────
 let sceneIdx = 0, targetScene = 0, sceneMix = 0;
@@ -220,8 +247,23 @@ function setScene(i) {
 
 function toggleBeads() {
   showBeads = !showBeads;
-  document.getElementById("beadBtn").textContent = "Beads: " + (showBeads ? "ON" : "OFF");
+  const btn = document.getElementById("beadBtn");
+  if (btn) {
+    btn.textContent = "Beads: " + (showBeads ? "ON" : "OFF");
+    btn.classList.toggle("active", showBeads);
+  }
   document.getElementById("beadLayer").style.display = showBeads ? "block" : "none";
+}
+
+function toggleGlobe() {
+  showGlobe = !showGlobe;
+  const btn = document.getElementById("globeBtn");
+  if (btn) {
+    btn.textContent = "🌐 Planet Earth: " + (showGlobe ? "ON" : "OFF");
+    btn.classList.toggle("active", showGlobe);
+  }
+  const gl = document.getElementById("globeLayer");
+  if (gl) gl.style.display = showGlobe ? "block" : "none";
 }
 
 // ── Procedural WebAudio Ambient Score (80 BPM double-beat + harmonic pad) ───
@@ -390,7 +432,8 @@ window.addEventListener("keydown", (e) => {
   if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
   if (e.key >= "0" && e.key <= "9") setScene(Number(e.key));
   if (e.code === "Space") { e.preventDefault(); paused = !paused; }
-  if (e.key.toLowerCase() === "c") { yaw = 0; pitch = 0.18; zoom = 1.0; }
+  if (e.key.toLowerCase() === "c") { yaw = 0; pitch = 0.18; zoom = 1.0; globeYaw = -22; globePitch = 18; }
+  if (e.key.toLowerCase() === "g") toggleGlobe();
   if (e.key.toLowerCase() === "m") toggleAudio();
 });
 window.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -410,6 +453,8 @@ window.addEventListener("pointermove", (e) => {
   if (rightDrag) {
     yaw += dx * 0.006;
     pitch = Math.max(-1.2, Math.min(1.2, pitch + dy * 0.006));
+    globeYaw = ((globeYaw + dx * 0.35 + 180) % 360) - 180;
+    globePitch = Math.max(-72, Math.min(72, globePitch + dy * 0.25));
   } else {
     handForce = e.shiftKey ? -1.4 : 1.4;
   }
@@ -541,7 +586,25 @@ function renderInspector(clearOutput = false) {
 
   if (actionsEl) actionsEl.innerHTML = "";
 
-  if (b.id === "awzeal-mux") {
+  if (b.id === "aither-router") {
+    if (LIVE.router.ok && LIVE.router.data) {
+      const d = LIVE.router.data;
+      stClass = "up";
+      stText = "LIVE :8150";
+      metrics = [
+        `service: ${d.service || "AitherRouter"} · preset: ${d.preset || "sovereign"}`,
+        `status: ${d.status || "healthy"} · endpoint: http://127.0.0.1:8150/health`,
+      ].join("\n");
+    } else {
+      stClass = "warn";
+      stText = "OFFLINE FALLBACK";
+      metrics = "http://127.0.0.1:8150/health offline — running in clean local BeadSpace standby mode.";
+    }
+    if (actionsEl) {
+      addActionButton(actionsEl, "↻ Refresh :8150", "", () => void pollHealth());
+      addActionButton(actionsEl, "🌐 Toggle Planet Earth", "", () => toggleGlobe());
+    }
+  } else if (b.id === "awzeal-mux") {
     if (LIVE.mux.ok && LIVE.mux.data) {
       const d = LIVE.mux.data;
       const comp = d.compute || {};
@@ -658,12 +721,113 @@ function renderInspector(clearOutput = false) {
   if (metricsEl) metricsEl.textContent = metrics;
 }
 
-// ── Live Polling: :8127, :8126, :8182, :8362, :8363 ─────────────────────────
+// ── Live Polling: :8150, :8127, :8126, :8182, :8362, :8363, :8240 ShadowBroker ─
+const ROUTER_BASE = "http://127.0.0.1:8150";
 const MUX_BASE = "http://127.0.0.1:8127";
 const ZEAL_BASE = "http://127.0.0.1:8126";
 const MCP_BASE = "http://127.0.0.1:8182";
 const AWSH_8362 = "http://127.0.0.1:8362";
 const AWSH_8363 = "http://127.0.0.1:8363";
+const SHADOWBROKER_BASE = "http://127.0.0.1:8240";
+
+const globeLayer = document.getElementById("globeLayer");
+const globePinEls = new Map();
+
+function syncGlobePinElements() {
+  if (!globeLayer) return;
+  const markers = LIVE.globeFeed.markers || FALLBACK_GLOBE_PINS;
+  const keep = new Set(markers.map((m) => m.id));
+  for (const [id, el] of globePinEls.entries()) {
+    if (!keep.has(id)) {
+      el.remove();
+      globePinEls.delete(id);
+    }
+  }
+  const sevCol = { critical: "#FB7185", high: "#F97316", medium: "#FACC15", nominal: "#10B981" };
+  for (const m of markers) {
+    let el = globePinEls.get(m.id);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "bead-node";
+      el.dataset.globePin = m.id;
+      const dot = document.createElement("span");
+      dot.className = "bead-dot";
+      const lbl = document.createElement("span");
+      el.appendChild(dot);
+      el.appendChild(lbl);
+      el.onclick = () => selectGlobePin(m.id);
+      globeLayer.appendChild(el);
+      globePinEls.set(m.id, el);
+    }
+    const col = sevCol[m.severity] || "#22D3EE";
+    el.firstChild.style.background = col;
+    el.firstChild.style.boxShadow = `0 0 10px ${col}`;
+    el.lastChild.textContent = m.label;
+    el.classList.toggle("selected", m.id === selectedGlobePinId);
+  }
+}
+
+function selectGlobePin(pinId) {
+  selectedGlobePinId = pinId;
+  const markers = LIVE.globeFeed.markers || FALLBACK_GLOBE_PINS;
+  const pin = markers.find((m) => m.id === pinId) || markers[0];
+  if (!pin) return;
+  syncGlobePinElements();
+  const titleEl = document.getElementById("inspectorTitle");
+  const statusEl = document.getElementById("inspectorStatus");
+  const textEl = document.getElementById("inspectorText");
+  const metricsEl = document.getElementById("inspectorMetrics");
+  if (titleEl) titleEl.textContent = `Planet Earth OSINT · ${pin.label}`;
+  if (statusEl) {
+    statusEl.className = `bead-tag ${pin.severity === "critical" ? "down" : (pin.severity === "high" || pin.severity === "medium" ? "warn" : "up")}`;
+    statusEl.textContent = String(pin.severity || "nominal").toUpperCase();
+  }
+  if (textEl) textEl.textContent = pin.summary || "Planet Earth OSINT marker";
+  if (metricsEl) {
+    metricsEl.textContent =
+      `coords: ${Number(pin.lat).toFixed(2)}°, ${Number(pin.lon).toFixed(2)}° · category: ${pin.category}\n` +
+      `feed: ${LIVE.globeFeed.source} (${LIVE.globeFeed.online ? "LIVE :8240" : "OFFLINE FALLBACK"})`;
+  }
+}
+
+async function pollShadowBrokerGlobe() {
+  const [threatsRes, healthRes] = await Promise.all([
+    probeJson(`${SHADOWBROKER_BASE}/api/threats`, 1400),
+    probeJson(`${SHADOWBROKER_BASE}/health`, 1400),
+  ]);
+  const rawList = Array.isArray(threatsRes.data)
+    ? threatsRes.data
+    : (threatsRes.data?.threats || threatsRes.data?.markers || threatsRes.data?.items || []);
+  const parsed = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const it = rawList[i];
+    if (!it || typeof it !== "object") continue;
+    const lat = Number(it.lat ?? it.latitude);
+    const lon = Number(it.lon ?? it.lng ?? it.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    parsed.push({
+      id: String(it.id || `sb-${i}`),
+      label: String(it.label || it.title || it.name || `Threat #${i + 1}`).slice(0, 36),
+      lat: Math.max(-90, Math.min(90, lat)),
+      lon: ((lon + 180) % 360) - 180,
+      severity: String(it.severity || it.level || "medium").toLowerCase(),
+      category: String(it.category || it.kind || "osint"),
+      summary: String(it.summary || it.description || "Live ShadowBroker :8240 alert").slice(0, 140),
+      source: "shadowbroker:8240",
+    });
+  }
+  if (parsed.length > 0) {
+    LIVE.globeFeed = { online: true, source: "shadowbroker:8240", markers: parsed };
+  } else {
+    LIVE.globeFeed = {
+      online: Boolean(healthRes.ok),
+      source: healthRes.ok ? "shadowbroker:8240" : "offline_fallback",
+      markers: FALLBACK_GLOBE_PINS.map((m) => ({ ...m })),
+    };
+  }
+  syncGlobePinElements();
+}
+syncGlobePinElements();
 
 async function probeJson(url, timeoutMs = 1800) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -681,8 +845,14 @@ async function probeJson(url, timeoutMs = 1800) {
 }
 
 async function pollHealth() {
-  // Single CORS-clean C2 snapshot from awzeal-mux (:8127) eliminates browser CORS false-OFFLINEs
-  const snapRes = await probeJson(`${MUX_BASE}/v1/c2/snapshot`, 3500);
+  // Poll local Router (:8150) & ShadowBroker (:8240) alongside awzeal-mux/zeal/awsh with clean offline fallback
+  const [snapRes, routerRes] = await Promise.all([
+    probeJson(`${MUX_BASE}/v1/c2/snapshot`, 2400),
+    probeJson(`${ROUTER_BASE}/health`, 1400),
+  ]);
+  void pollShadowBrokerGlobe();
+  LIVE.router = routerRes;
+  setBeadVisualState("aither-router", routerRes.ok ? "up" : "warn", routerRes.ok ? "LIVE :8150" : "STANDBY");
   let muxRes, zealRes, mcpRes, h62, h63, atlasRes;
   if (snapRes.ok && snapRes.data && snapRes.data.ok) {
     const s = snapRes.data;
@@ -792,14 +962,15 @@ async function pollHealth() {
     pulseEl.style.boxShadow = `0 0 12px ${col}`;
   }
 
-  const muxTxt = muxRes.ok ? `:8127 UP (${muxSlots}/${muxTotal})` : ":8127 DOWN";
-  const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 DOWN";
-  const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 DOWN";
-  const awshTxt = `awsh :8362=${h62.ok ? s62 : "DOWN"} :8363=${h63.ok ? s63 : "DOWN"}`;
-  const sbTxt = LIVE.shadowbroker ? `SB=${LIVE.shadowbroker.state.toUpperCase()}` : "SB=N/A";
+  const routerTxt = routerRes.ok ? ":8150 UP" : ":8150 STANDBY";
+  const muxTxt = muxRes.ok ? `:8127 UP (${muxSlots}/${muxTotal})` : ":8127 STANDBY";
+  const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 STANDBY";
+  const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 STANDBY";
+  const awshTxt = `awsh :8362=${h62.ok ? s62 : "STANDBY"} :8363=${h63.ok ? s63 : "STANDBY"}`;
+  const sbTxt = LIVE.globeFeed.online ? "SB :8240 LIVE" : "SB :8240 FALLBACK";
   const quietTxt = LIVE.quietSlept ? `Quiet=${LIVE.quietSlept} slept` : "";
   document.getElementById("muxStats").textContent =
-    `${muxTxt} · ${zealTxt} · ${mcpTxt} · ${awshTxt} · ${sbTxt}${quietTxt ? ` · ${quietTxt}` : ""}`;
+    `${routerTxt} · ${zealTxt} · ${awshTxt} · ${sbTxt} · ${muxTxt} · ${mcpTxt}${quietTxt ? ` · ${quietTxt}` : ""}`;
 
   renderInspector(false);
 }
@@ -902,49 +1073,149 @@ function project3D(p, w, h) {
   return [w * 0.5 + rx * scale, h * 0.5 - ry * scale, dist];
 }
 
+function projectGlobePoint(latDeg, lonDeg, cx, cy, r) {
+  const lat = (latDeg * Math.PI) / 180;
+  const lon = ((lonDeg + globeYaw) * Math.PI) / 180;
+  const p = (globePitch * Math.PI) / 180;
+  const x0 = Math.cos(lat) * Math.sin(lon);
+  const y0 = Math.sin(lat);
+  const z0 = Math.cos(lat) * Math.cos(lon);
+  const y1 = y0 * Math.cos(p) - z0 * Math.sin(p);
+  const z1 = y0 * Math.sin(p) + z0 * Math.cos(p);
+  return { x: cx + x0 * r, y: cy - y1 * r, z: z1, visible: z1 >= -0.02 };
+}
+
+function renderPlanetEarth(w, h) {
+  if (!showGlobe) {
+    for (const el of globePinEls.values()) el.style.display = "none";
+    return;
+  }
+  if (!paused && !dragging) globeYaw = ((globeYaw + 0.14 + 180) % 360) - 180;
+  const cx = showBeads ? w * 0.77 : w * 0.5;
+  const cy = h * 0.52;
+  const r = Math.max(96, Math.min(w, h) * (showBeads ? 0.19 : 0.30));
+
+  const halo = tCtx.createRadialGradient(cx, cy, r * 0.75, cx, cy, r * 1.24);
+  halo.addColorStop(0, "rgba(16, 185, 129, 0.03)");
+  halo.addColorStop(0.78, "rgba(16, 185, 129, 0.18)");
+  halo.addColorStop(1, "rgba(7, 8, 11, 0)");
+  tCtx.fillStyle = halo;
+  tCtx.beginPath();
+  tCtx.arc(cx, cy, r * 1.24, 0, Math.PI * 2);
+  tCtx.fill();
+
+  const body = tCtx.createRadialGradient(cx - r * 0.28, cy - r * 0.28, r * 0.08, cx, cy, r);
+  body.addColorStop(0, "rgba(18, 44, 62, 0.92)");
+  body.addColorStop(0.65, "rgba(9, 22, 36, 0.94)");
+  body.addColorStop(1, "rgba(5, 10, 16, 0.96)");
+  tCtx.fillStyle = body;
+  tCtx.beginPath();
+  tCtx.arc(cx, cy, r, 0, Math.PI * 2);
+  tCtx.fill();
+  tCtx.strokeStyle = "rgba(16, 185, 129, 0.55)";
+  tCtx.lineWidth = 1.4;
+  tCtx.stroke();
+
+  tCtx.strokeStyle = "rgba(34, 211, 238, 0.16)";
+  tCtx.lineWidth = 0.85;
+  for (const lat of [-60, -30, 0, 30, 60]) {
+    tCtx.beginPath();
+    let started = false;
+    for (let lon = -180; lon <= 180; lon += 12) {
+      const pt = projectGlobePoint(lat, lon, cx, cy, r);
+      if (pt.visible) {
+        if (!started) { tCtx.moveTo(pt.x, pt.y); started = true; } else tCtx.lineTo(pt.x, pt.y);
+      } else started = false;
+    }
+    tCtx.stroke();
+  }
+  for (let lon = -180; lon < 180; lon += 30) {
+    tCtx.beginPath();
+    let started = false;
+    for (let lat = -80; lat <= 80; lat += 10) {
+      const pt = projectGlobePoint(lat, lon, cx, cy, r);
+      if (pt.visible) {
+        if (!started) { tCtx.moveTo(pt.x, pt.y); started = true; } else tCtx.lineTo(pt.x, pt.y);
+      } else started = false;
+    }
+    tCtx.stroke();
+  }
+
+  tCtx.strokeStyle = "rgba(16, 185, 129, 0.62)";
+  tCtx.lineWidth = 1.3;
+  for (const poly of GLOBE_CONTINENTS) {
+    tCtx.beginPath();
+    let started = false;
+    for (const [lat, lon] of poly) {
+      const pt = projectGlobePoint(lat, lon, cx, cy, r);
+      if (pt.visible) {
+        if (!started) { tCtx.moveTo(pt.x, pt.y); started = true; } else tCtx.lineTo(pt.x, pt.y);
+      } else started = false;
+    }
+    tCtx.stroke();
+  }
+
+  const markers = LIVE.globeFeed.markers || FALLBACK_GLOBE_PINS;
+  for (const m of markers) {
+    const el = globePinEls.get(m.id);
+    if (!el) continue;
+    const pt = projectGlobePoint(m.lat, m.lon, cx, cy, r);
+    if (!pt.visible) {
+      el.style.display = "none";
+      continue;
+    }
+    el.style.display = "flex";
+    el.style.left = `${pt.x}px`;
+    el.style.top = `${pt.y}px`;
+    el.style.opacity = String(0.55 + Math.max(0, pt.z) * 0.45);
+  }
+}
+
 function renderBeadSpace() {
   const w = window.innerWidth, h = window.innerHeight;
   if (threadCanvas.width !== w || threadCanvas.height !== h) {
     threadCanvas.width = w; threadCanvas.height = h;
   }
   tCtx.clearRect(0, 0, w, h);
-  if (!showBeads) return;
-  const proj = {};
-  for (const b of BEADS) {
-    const bob = Math.sin(simTime * 1.1 + b.pos[0] * 3.0) * 0.04;
-    const p = project3D([b.pos[0], b.pos[1] + bob, b.pos[2]], w, h);
-    proj[b.id] = p;
-    const el = beadEls.get(b.id);
-    el.style.left = `${p[0]}px`;
-    el.style.top = `${p[1]}px`;
-    el.style.opacity = sceneIdx === 0 ? "0.95" : "0.46";
-  }
-  tCtx.lineWidth = 1.25;
-  for (const b of BEADS) {
-    const a = proj[b.id];
-    for (const lid of b.links) {
-      const c = proj[lid];
-      if (!c) continue;
-      const grad = tCtx.createLinearGradient(a[0], a[1], c[0], c[1]);
-      grad.addColorStop(0, b.color + "88");
-      grad.addColorStop(1, LIVE.alertLevel > 0.2 ? "#FB718566" : (LIVE.slotLoad > 0.5 ? "#F59E0B66" : "#22D3EE44"));
-      tCtx.strokeStyle = grad;
-      tCtx.beginPath();
-      tCtx.moveTo(a[0], a[1]);
-      tCtx.lineTo(c[0], c[1]);
-      tCtx.stroke();
-      const u = (simTime * (0.45 + LIVE.slotLoad * 0.5) + b.pos[0] * 0.7 + 10) % 1;
-      const px = a[0] + (c[0] - a[0]) * u;
-      const py = a[1] + (c[1] - a[1]) * u;
-      tCtx.fillStyle = shockwave > 0.2 || LIVE.slotLoad > 0.5 ? "#F59E0B" : (LIVE.alertLevel > 0.2 ? "#FB7185" : "#22D3EE");
-      tCtx.beginPath();
-      tCtx.arc(px, py, 2.4 + shockwave * 2.0, 0, Math.PI * 2);
-      tCtx.fill();
+  if (showBeads) {
+    const proj = {};
+    for (const b of BEADS) {
+      const bob = Math.sin(simTime * 1.1 + b.pos[0] * 3.0) * 0.04;
+      const p = project3D([b.pos[0], b.pos[1] + bob, b.pos[2]], w, h);
+      proj[b.id] = p;
+      const el = beadEls.get(b.id);
+      el.style.left = `${p[0]}px`;
+      el.style.top = `${p[1]}px`;
+      el.style.opacity = sceneIdx === 0 ? "0.95" : "0.46";
+    }
+    tCtx.lineWidth = 1.25;
+    for (const b of BEADS) {
+      const a = proj[b.id];
+      for (const lid of b.links) {
+        const c = proj[lid];
+        if (!c) continue;
+        const grad = tCtx.createLinearGradient(a[0], a[1], c[0], c[1]);
+        grad.addColorStop(0, b.color + "88");
+        grad.addColorStop(1, LIVE.alertLevel > 0.2 ? "#FB718566" : (LIVE.slotLoad > 0.5 ? "#F59E0B66" : "#22D3EE44"));
+        tCtx.strokeStyle = grad;
+        tCtx.beginPath();
+        tCtx.moveTo(a[0], a[1]);
+        tCtx.lineTo(c[0], c[1]);
+        tCtx.stroke();
+        const u = (simTime * (0.45 + LIVE.slotLoad * 0.5) + b.pos[0] * 0.7 + 10) % 1;
+        const px = a[0] + (c[0] - a[0]) * u;
+        const py = a[1] + (c[1] - a[1]) * u;
+        tCtx.fillStyle = shockwave > 0.2 || LIVE.slotLoad > 0.5 ? "#F59E0B" : (LIVE.alertLevel > 0.2 ? "#FB7185" : "#22D3EE");
+        tCtx.beginPath();
+        tCtx.arc(px, py, 2.4 + shockwave * 2.0, 0, Math.PI * 2);
+        tCtx.fill();
+      }
     }
   }
+  renderPlanetEarth(w, h);
 }
 
-// ── WebGPU (WGSL) 10-Scene Port of wizzense/aether + BeadSpace ──────────────
+// ── WebGPU (WGSL) 10-Scene AitherOS BeadSpace + Planet Earth Field ───────────
 const WGSL_SHADER = /* wgsl */`
 struct Uniforms {
   time_scene: vec4<f32>,   // x=time, y=sceneA, z=sceneB, w=mix

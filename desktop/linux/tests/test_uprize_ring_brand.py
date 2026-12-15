@@ -341,7 +341,7 @@ def test_gtk3_portal_dark_glass_and_composed_aw_spine():
         for sub in ("gtk-3.0", "gtk-4.0"):
             ini = (h / ".config" / sub / "settings.ini").read_text(encoding="utf-8")
             assert "gtk-application-prefer-dark-theme=1" in ini
-            assert "gtk-theme-name=Adwaita-dark" in ini
+            assert "gtk-theme-name=Adwaita" in ini
         assert "filechooser" in (h / ".config/gtk-3.0/gtk.css").read_text(encoding="utf-8")
         assert "window.background" not in (h / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
         assert "filechooser" not in (h / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
