@@ -307,7 +307,12 @@ def _strata_probe_urls() -> List[str]:
     env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
     if env_url:
         urls.append(env_url)
-    for default_url in ("https://127.0.0.1:8114", "https://100.64.0.2:8114"):
+    for default_url in (
+        "https://127.0.0.1:8136",
+        "https://100.64.0.2:8136",
+        "https://127.0.0.1:8114",
+        "https://100.64.0.2:8114",
+    ):
         if default_url not in urls:
             urls.append(default_url)
     return urls
@@ -439,7 +444,7 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
 
     def _remote_tier_card(tier_key: str, label: str) -> Dict[str, Any]:
         if not strata_online:
-            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8114 (offline)")
+            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8136 (offline)")
         rt = remote_by_tier.get(tier_key, {})
         st = str(rt.get("status") or "online")
         used_b = int(rt.get("used_bytes") or 0)
