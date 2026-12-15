@@ -643,6 +643,7 @@ function createEncasingShell({
   resolveAwcopilotExtId = null,
   ensureDesktopSession = null,
   handoffFetch = null,
+  loadLauncher = null,
   winAppBar = null,
   linuxAdapter = null,
   platform = process.platform,
@@ -846,29 +847,31 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 6;
+  const ROLODEX_SCHEMA_VERSION = 7;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
     { id: "hearth", title: "Hearth 3D", subtitle: "Home agent, spatial twin, Wi-Fi/IoT & decision cards", kind: "app", target: "hearth", deck: "Play", favorite: true, openMode: "window", order: 2 },
     { id: "gobbonet", title: "GobboNet", subtitle: "World channel, companion hub & Elysium", kind: "app", target: "gobbonet", deck: "Play", favorite: true, openMode: "window", order: 3 },
-    { id: "mediaforge", title: "Iris Media Studio", subtitle: "Generate, Gallery, Characters, Film & Audio — embedded Iris :8786", kind: "app", target: "mediaforge", deck: "Create", favorite: true, openMode: "window", adminOnly: true, order: 4 },
-    { id: "iris-media-web", title: "Media Studio (Full Tab)", subtitle: "Full-screen Iris / Eusyra Media Studio & local checkpoints/LoRAs", kind: "url", target: "https://app.aitherium.com/studio?mode=media", deck: "Create", favorite: true, openMode: "window", adminOnly: true, order: 5 },
-    { id: "aitherone", title: "AitherOne", subtitle: "Unified docs, notebooks, knowledge, mail, CRM, slides & canvas", kind: "app", target: "aitherone", deck: "Create", favorite: true, openMode: "window", order: 6 },
-    { id: "artcraft", title: "ArtCraft Studio", subtitle: "Sovereign local 2D/3D AI creative studio (Iris + ComfyUI)", kind: "app", target: "artcraft", deck: "Create", favorite: true, openMode: "window", order: 7 },
-    { id: "world-studio-web", title: "World Studio", subtitle: "Compile Saga bibles -> 3D + Genie 4 live worlds", kind: "app", target: "studio", deck: "Create", favorite: true, openMode: "window", order: 8 },
+    { id: "mediaforge", title: "Iris Media Studio", subtitle: "Generate, Gallery, Characters, Film & Audio — local Iris (:9446/studio)", kind: "app", target: "mediaforge", deck: "Create", favorite: true, openMode: "window", adminOnly: true, order: 4 },
+    { id: "iris-media-web", title: "Media Studio", subtitle: "Native Local Iris / Eusyra Media Studio & local checkpoints/LoRAs (:9446/studio)", kind: "app", target: "mediaforge", deck: "Create", favorite: true, openMode: "window", adminOnly: true, order: 5 },
+    { id: "aitherone", title: "AitherOne", subtitle: "Unified docs, notebooks, knowledge, mail, CRM, slides & canvas (:8224)", kind: "app", target: "aitherone", deck: "Create", favorite: true, openMode: "window", order: 6 },
+    { id: "artcraft", title: "ArtCraft Studio", subtitle: "Sovereign local 2D/3D AI creative studio (:9446/studio)", kind: "app", target: "artcraft", deck: "Create", favorite: true, openMode: "window", order: 7 },
+    { id: "world-studio-web", title: "World Studio", subtitle: "Compile Saga bibles -> 3D + Genie 4 live worlds (:9446/studio)", kind: "app", target: "studio", deck: "Create", favorite: true, openMode: "window", order: 8 },
     { id: "ide-copilot", title: "Copilot IDE", subtitle: "Code, Terminal, Git, Models & Research on your device", kind: "app", target: "ide", deck: "Ops", favorite: true, openMode: "window", order: 9 },
     { id: "aeon-shell", title: "AEON · AWSH", subtitle: "Chat, Messenger, Company Room & Shell workbench", kind: "app", target: "terminal", deck: "Ops", favorite: true, openMode: "window", order: 10 },
-    { id: "fusion-center", title: "Fusion Center", subtitle: "Aither Router presets, model tiers & spend policies", kind: "url", target: "https://app.aitherium.com/settings/fusion", deck: "Ops", favorite: true, openMode: "tab", adminOnly: true, order: 11 },
-    { id: "swarm-board", title: "Swarm Board", subtitle: "Live multi-agent runs and coordination", kind: "app", target: "swarm", deck: "Ops", favorite: true, openMode: "window", order: 12 },
-    { id: "strata-files", title: "AitherStrata Files", subtitle: "Local, AitherMesh & Strata cloud file manager", kind: "app", target: "strata", deck: "Ops", favorite: false, openMode: "window", order: 13 },
-    { id: "ops-board", title: "Fleet Ops & GPUs", subtitle: "AitherZeal-35B, ComfyUI GPU leases & service health", kind: "url", target: "https://app.aitherium.com/workspace/ops", deck: "Ops", favorite: false, openMode: "tab", adminOnly: true, order: 14 },
-    { id: "brain", title: "Brain & Models", subtitle: "Local inference ladder, VRAM fit & model planner", kind: "app", target: "brain", deck: "Ops", favorite: false, openMode: "window", order: 15 },
+    { id: "fusion-center", title: "Fusion Center", subtitle: "Native Local Aither Router presets, model tiers & spend policies (:9446/fusion)", kind: "app", target: "fusion", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 11 },
+    { id: "swarm-board", title: "Swarm Board", subtitle: "Live multi-agent runs and coordination (:9446/swarm)", kind: "app", target: "swarm", deck: "Ops", favorite: true, openMode: "window", order: 12 },
+    { id: "strata-files", title: "AitherStrata Files", subtitle: "Local, AitherMesh & Strata cloud file manager (:9445)", kind: "app", target: "strata", deck: "Ops", favorite: false, openMode: "window", order: 13 },
+    { id: "ops-board", title: "Fleet Ops & GPUs", subtitle: "Native Fleet Ops, AitherZeal-35B, ComfyUI GPU leases & service health (:9446/ops)", kind: "app", target: "ops", deck: "Ops", favorite: false, openMode: "window", adminOnly: true, order: 14 },
+    { id: "brain", title: "Brain & Models", subtitle: "Local inference ladder, VRAM fit & model planner (:9446/brain)", kind: "app", target: "brain", deck: "Ops", favorite: false, openMode: "window", order: 15 },
     { id: "openaw", title: "openAW.org", subtitle: "Open agentic collaboration & public/private projects", kind: "url", target: "https://www.openaw.org/", deck: "Ops", favorite: false, openMode: "tab", order: 16 },
     { id: "demos-hall", title: "Demos Hall", subtitle: "Living OS public demos & local AI", kind: "url", target: "https://demo.aitherium.com/", deck: "Play", favorite: false, openMode: "tab", order: 17 },
     { id: "obsidian-company-brain", title: "Obsidian Company Brain", subtitle: "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", kind: "app", target: "obsidian", deck: "Ops", favorite: true, openMode: "window", order: 18 },
     { id: "certtracker", title: "CertTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
-    { id: "microsec", title: "Aither MicroSec", subtitle: "Workspace Admin → Security — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
+    { id: "microsec", title: "Aither MicroSec", subtitle: "Mission Control → Security (:9446/?view=security) — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
+    { id: "aither-chat", title: "AitherChat", subtitle: "Local-first AitherChat powered by awsh-agent (:10001/chat)", kind: "app", target: "chat", deck: "Ops", favorite: true, openMode: "window", order: 21 },
+    { id: "decisions", title: "Decisions Inbox", subtitle: "Local-first Decision Cards Queue backed by awdesk (:47931 / :9446/decisions)", kind: "app", target: "decisions", deck: "Ops", favorite: true, openMode: "window", order: 22 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -887,10 +890,27 @@ function createEncasingShell({
       let nextSub = typeof r.subtitle === "string" ? r.subtitle.trim().slice(0, 140) : "";
       let nextTarget = target;
       let nextKind = r.kind === "url" ? "url" : "app";
-      if (id === "mediaforge" || (nextKind === "url" && /mediaforge\.aitherium\.com/i.test(target))) {
+      if (id === "mediaforge" || id === "iris-media-web" || (nextKind === "url" && /(?:mediaforge\.aitherium\.com|app\.aitherium\.com\/studio)/i.test(target))) {
         if (nextTitle === "Media Forge") nextTitle = "Iris Media Studio";
-        if (!nextSub || /private image, video/i.test(nextSub)) nextSub = "Generate, Gallery, Characters, Film & Audio — embedded Iris :8786";
-        if (nextKind === "url") nextTarget = "https://app.aitherium.com/studio?mode=media";
+        if (!nextSub || /private image, video/i.test(nextSub)) nextSub = "Generate, Gallery, Characters, Film & Audio — local Iris (:9446/studio)";
+        nextKind = "app";
+        nextTarget = "mediaforge";
+      }
+      if (id === "fusion-center" || (nextKind === "url" && /app\.aitherium\.com\/settings\/fusion/i.test(target))) {
+        nextKind = "app";
+        nextTarget = "fusion";
+      }
+      if (id === "ops-board" || (nextKind === "url" && /app\.aitherium\.com\/workspace\/ops/i.test(target))) {
+        nextKind = "app";
+        nextTarget = "ops";
+      }
+      if (nextKind === "url" && /app\.aitherium\.com\/workspace\/chats/i.test(target)) {
+        nextKind = "app";
+        nextTarget = "chat";
+      }
+      if (nextKind === "url" && /app\.aitherium\.com\/(?:decisions|decide)/i.test(target)) {
+        nextKind = "app";
+        nextTarget = "decisions";
       }
       if (id === "artcraft" || /getartcraft\.com/i.test(target)) {
         nextTitle = "ArtCraft Studio";
@@ -1514,7 +1534,7 @@ function createEncasingShell({
   function withEmbedParam(rawUrl) {
     try {
       const cleaned = /getartcraft\.com/i.test(String(rawUrl || ""))
-        ? "https://app.aitherium.com/workspace/one?tab=craft"
+        ? `http://127.0.0.1:${Number(process.env.AWNIX_MC_PORT || 9446)}/studio?tab=craft`
         : String(rawUrl || "");
       const u = new URL(cleaned);
       const host = u.hostname.toLowerCase();
@@ -2107,6 +2127,9 @@ function createEncasingShell({
   }
 
   function loadUiLauncher(filename) {
+    if (typeof loadLauncher === "function") {
+      try { return loadLauncher(filename); } catch { /* fall through */ }
+    }
     const candidates = [
       path.join(__dirname, "..", "..", "..", "desktop", "windows", filename),
       `D:\\aitheros-ui\\desktop\\windows\\${filename}`,
@@ -2118,6 +2141,87 @@ function createEncasingShell({
       } catch { /* try next */ }
     }
     return null;
+  }
+
+  function localMcBase() {
+    return `http://127.0.0.1:${Number(process.env.AWNIX_MC_PORT || 9446)}`;
+  }
+
+  function localStrataBase() {
+    return `http://127.0.0.1:${Number(process.env.AWNIX_STRATA_PORT || process.env.STRATA_PORT || 9445)}`;
+  }
+
+  function localAitherOneBase() {
+    return `http://127.0.0.1:${Number(process.env.AITHERONE_PORT || process.env.AITHER_ONE_PORT || 8224)}`;
+  }
+
+  function localNexusBase() {
+    return `http://127.0.0.1:${Number(process.env.AITHER_NEXUS_PORT || process.env.AWNIX_NEXUS_PORT || process.env.NEXUS_PORT || 8225)}`;
+  }
+
+  function openLocalMissionControl(route, matchRe, opts = {}) {
+    const cleanRoute = route && String(route).startsWith("/") ? String(route) : `/${String(route || "")}`;
+    const localUrl = `${localMcBase()}${cleanRoute}`;
+    const openFn = opts.standalone ? openStandaloneApp : openNativeAppWindow;
+    const launcher = loadUiLauncher("mission-control-desktop.cjs");
+    const waitMs = process.env.AITHER_TEST_OFFLINE === "1" ? 25 : 3500;
+    if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
+      launcher.ensureMissionControlUrl({ waitMs, route: cleanRoute, fallbackUrl: localUrl }).then((url) => {
+        openFn(url || localUrl, matchRe, opts);
+      }).catch(() => {
+        openFn(localUrl, matchRe, opts);
+      });
+      return;
+    }
+    openFn(localUrl, matchRe, opts);
+  }
+
+  function openLocalStrata(matchRe, opts = {}) {
+    const localUrl = `${localStrataBase()}/`;
+    const openFn = opts.standalone === false ? openNativeAppWindow : openStandaloneApp;
+    const launcher = loadUiLauncher("strata-desktop.cjs");
+    const waitMs = process.env.AITHER_TEST_OFFLINE === "1" ? 25 : 3500;
+    if (launcher && typeof launcher.ensureStrataUrl === "function") {
+      launcher.ensureStrataUrl({ waitMs, fallbackUrl: localUrl }).then((url) => {
+        openFn(url || localUrl, matchRe, opts);
+      }).catch(() => {
+        openFn(localUrl, matchRe, opts);
+      });
+      return;
+    }
+    openFn(localUrl, matchRe, opts);
+  }
+
+  function openLocalAitherOne(matchRe, opts = {}) {
+    const localUrl = `${localAitherOneBase()}/`;
+    const openFn = opts.standalone === false ? openNativeAppWindow : openStandaloneApp;
+    const launcher = loadUiLauncher("aitherone-desktop.cjs");
+    const waitMs = process.env.AITHER_TEST_OFFLINE === "1" ? 25 : 3500;
+    if (launcher && typeof launcher.ensureAitherOneUrl === "function") {
+      launcher.ensureAitherOneUrl({ waitMs, fallbackUrl: localUrl }).then((url) => {
+        openFn(url || localUrl, matchRe, opts);
+      }).catch(() => {
+        openFn(localUrl, matchRe, opts);
+      });
+      return;
+    }
+    openFn(localUrl, matchRe, opts);
+  }
+
+  function openLocalNexus(matchRe, opts = {}) {
+    const localUrl = `${localNexusBase()}/nexus`;
+    const openFn = opts.standalone === false ? openNativeAppWindow : openStandaloneApp;
+    const launcher = loadUiLauncher("nexus-desktop.cjs");
+    const waitMs = process.env.AITHER_TEST_OFFLINE === "1" ? 25 : 3500;
+    if (launcher && typeof launcher.ensureNexusUrl === "function") {
+      launcher.ensureNexusUrl({ waitMs, fallbackUrl: localUrl }).then((url) => {
+        openFn(url || localUrl, matchRe, opts);
+      }).catch(() => {
+        openFn(localUrl, matchRe, opts);
+      });
+      return;
+    }
+    openFn(localUrl, matchRe, opts);
   }
 
   function dispatchAction(cmd, arg) {
@@ -2302,8 +2406,8 @@ function createEncasingShell({
     if (cmd === "shell.sidecar-close") { void closeRight(); return; }
     if (cmd === "shell.spirits") { void openRight("spirits"); return; }
     if (cmd === "shell.system") { void openRight("system"); return; }
-    if (cmd === "shell.swarm") {
-      openNativeAppWindow("https://app.aitherium.com/swarm", /swarm.*aither/i, { width: 1320, height: 860, title: "AitherOS Swarm C2", key: "swarm" });
+    if (cmd === "shell.swarm" || cmd === "app.swarm") {
+      openLocalMissionControl("/swarm", /swarm|127\.0\.0\.1:9446\/swarm/i, { width: 1320, height: 860, title: "AitherOS Swarm C2", key: "swarm" });
       return;
     }
     if (cmd === "shell.awsh-sessions" || cmd === "shell.awsh-rc") {
@@ -2333,7 +2437,12 @@ function createEncasingShell({
       } catch { /* ignore */ }
       return;
     }
-    if (cmd.startsWith("fusion.preset:")) {
+    if (
+      cmd === "fusion.preset:sovereign" ||
+      cmd === "fusion.preset:balanced" ||
+      cmd === "fusion.preset:max" ||
+      cmd.startsWith("fusion.preset:")
+    ) {
       const preset = cmd.slice("fusion.preset:".length).trim().toLowerCase();
       if (["sovereign", "balanced", "max"].includes(preset)) {
         const https = require("node:https");
@@ -2368,7 +2477,7 @@ function createEncasingShell({
             { label: "Pool Fast (DeepSeek max tok/s)", click: () => { try { runCommand("models.pool-fast"); } catch { /* ignore */ } } },
             { label: "Pool Lean (DeepSeek local + gemma4)", click: () => { try { runCommand("models.pool-lean"); } catch { /* ignore */ } } },
             { type: "separator" },
-            { label: "Workspace & Model Settings…", click: () => openStandaloneApp("https://app.aitherium.com/workspace/settings", /settings.*aither|account.*aither/i, { width: 1160, height: 800 }) },
+            { label: "Workspace & Model Settings…", click: () => openLocalMissionControl("/settings", /settings|127\.0\.0\.1:9446\/settings/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings", standalone: true }) },
             { label: "Local GPU & System Telemetry", click: () => { void openRight("system"); } },
           ]);
           const popupWin = (topWin && !topWin.isDestroyed()) ? topWin : undefined;
@@ -2376,7 +2485,7 @@ function createEncasingShell({
           return;
         } catch { /* fallback to settings */ }
       }
-      openStandaloneApp("https://app.aitherium.com/workspace/settings", /settings.*aither|account.*aither/i, { width: 1160, height: 800 });
+      openLocalMissionControl("/settings", /settings|127\.0\.0\.1:9446\/settings/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings", standalone: true });
       return;
     }
     if (cmd === "console.open") {
@@ -2447,78 +2556,23 @@ function createEncasingShell({
       return;
     }
     if (cmd === "app.dreams" || cmd === "dreams.open") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:9446/dreams" : "https://app.aitherium.com/workspace/brain";
-      const opts = { width: 1420, height: 900, title: "Dreams · Daydream · Slumber · AitherSense", key: "dreams" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/dreams", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /dreams|127\.0\.0\.1:9446\/dreams/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /dreams|brain/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /dreams|brain/i, opts);
-      }
+      openLocalMissionControl("/dreams", /dreams|127\.0\.0\.1:9446\/dreams/i, { width: 1420, height: 900, title: "Dreams · Daydream · Slumber · AitherSense", key: "dreams" });
       return;
     }
     if (cmd === "app.flamegraph") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = "http://127.0.0.1:9446/brain#flame";
-      const opts = { width: 1420, height: 900, title: "Six Pillars · FlameGraph", key: "flamegraph" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/brain#flame", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /flame|brain|127\.0\.0\.1:9446/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /flame|brain/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /flame|brain/i, opts);
-      }
+      openLocalMissionControl("/brain#flame", /flame|brain|127\.0\.0\.1:9446/i, { width: 1420, height: 900, title: "Six Pillars · FlameGraph", key: "flamegraph" });
       return;
     }
     if (cmd === "app.neurons") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = "http://127.0.0.1:9446/brain#neurons";
-      const opts = { width: 1400, height: 900, title: "Six Pillars · Neurons", key: "neurons" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/brain#neurons", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /neurons|brain|127\.0\.0\.1:9446/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /neurons|brain/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /neurons|brain/i, opts);
-      }
+      openLocalMissionControl("/brain#neurons", /neurons|brain|127\.0\.0\.1:9446/i, { width: 1400, height: 900, title: "Six Pillars · Neurons", key: "neurons" });
       return;
     }
     if (cmd === "app.tasks") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = "http://127.0.0.1:9446/tasks";
-      const opts = { width: 1360, height: 880, title: "Mission Control · Tasks", key: "mc-tasks" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/tasks", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /tasks|127\.0\.0\.1:9446/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /tasks/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /tasks/i, opts);
-      }
+      openLocalMissionControl("/tasks", /tasks|127\.0\.0\.1:9446/i, { width: 1360, height: 880, title: "Mission Control · Tasks", key: "mc-tasks" });
       return;
     }
     if (cmd === "app.calendar.web") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = "http://127.0.0.1:9446/calendar";
-      const opts = { width: 1320, height: 860, title: "Mission Control · Calendar", key: "mc-calendar" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/calendar", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /calendar|127\.0\.0\.1:9446/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /calendar/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /calendar/i, opts);
-      }
+      openLocalMissionControl("/calendar", /calendar|127\.0\.0\.1:9446/i, { width: 1320, height: 860, title: "Mission Control · Calendar", key: "mc-calendar" });
       return;
     }
     if (cmd === "brain.warm_kv" || cmd === "brain.compact" || cmd === "brain.prune_stale") {
@@ -2546,13 +2600,19 @@ function createEncasingShell({
       return;
     }
     if (cmd === "app.skills") {
-      openNativeAppWindow("https://app.aitherium.com/skills?embed=1&host=os", /skills/i, { width: 1360, height: 880, title: "AitherOS · Skills", key: "skills" });
+      openLocalMissionControl("/skills", /skills|127\.0\.0\.1:9446\/skills/i, { width: 1360, height: 880, title: "AitherOS · Skills", key: "skills" });
       return;
     }
-    if (cmd === "inbox.open" || cmd === "app.decisions") { openStandaloneApp("https://app.aitherium.com/decisions", /decisions|inbox.*aither/i, { width: 1120, height: 780 }); return; }
-    if (cmd === "settings.open" || cmd === "app.profile") { openStandaloneApp("https://app.aitherium.com/workspace/settings", /settings.*aither|account.*aither/i, { width: 1160, height: 800 }); return; }
+    if (cmd === "inbox.open" || cmd === "app.decisions") {
+      openLocalMissionControl("/decisions", /decisions|inbox|127\.0\.0\.1:9446\/decisions/i, { width: 1120, height: 780, title: "AitherOS Decisions", key: "decisions", standalone: true });
+      return;
+    }
+    if (cmd === "settings.open" || cmd === "app.profile") {
+      openLocalMissionControl("/settings", /settings|127\.0\.0\.1:9446\/settings/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings", standalone: true });
+      return;
+    }
     if (cmd === "shell.user-hub") {
-      openNativeAppWindow("https://app.aitherium.com/workspace/settings", /settings.*aither|account.*aither|hub/i, { width: 1200, height: 820, title: "AitherOS · User Hub", key: "user-hub" });
+      openLocalMissionControl("/settings", /settings|hub|127\.0\.0\.1:9446\/settings/i, { width: 1200, height: 820, title: "AitherOS · User Hub", key: "user-hub" });
       return;
     }
     if (cmd === "app.awsettings" && process.platform === "win32") {
@@ -2611,65 +2671,19 @@ function createEncasingShell({
       }
     }
     if (cmd === "app.pillars" || cmd === "app.brain") {
-      const launcher = loadUiLauncher("mission-control-desktop.cjs");
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:9446/brain" : "https://app.aitherium.com/workspace/brain";
-      const opts = { width: 1380, height: 880, title: "Six Pillars Cognitive Spine", key: "pillars" };
-      if (launcher && typeof launcher.ensureMissionControlUrl === "function") {
-        launcher.ensureMissionControlUrl({ route: "/brain", fallbackUrl }).then((url) => {
-          openNativeAppWindow(url || fallbackUrl, /six pillars|127\.0\.0\.1:9446|brain/i, opts);
-        }).catch(() => {
-          openNativeAppWindow(fallbackUrl, /six pillars|brain/i, opts);
-        });
-      } else {
-        openNativeAppWindow(fallbackUrl, /six pillars|brain/i, opts);
-      }
+      openLocalMissionControl("/brain", /six pillars|127\.0\.0\.1:9446|brain/i, { width: 1380, height: 880, title: "Six Pillars Cognitive Spine", key: "pillars" });
       return;
     }
     if (cmd === "app.aitherone") {
-      const launcher = loadUiLauncher("aitherone-desktop.cjs");
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:8224/" : "https://one.aitherium.com/";
-      const opts = { width: 1440, height: 920 };
-      if (launcher && typeof launcher.ensureAitherOneUrl === "function") {
-        launcher.ensureAitherOneUrl().then((url) => {
-          openStandaloneApp(url || fallbackUrl, /aitherone|127\.0\.0\.1:8224|one\.aitherium\.com/i, opts);
-        }).catch(() => {
-          openStandaloneApp(fallbackUrl, /aitherone|one\.aitherium\.com/i, opts);
-        });
-      } else {
-        openStandaloneApp(fallbackUrl, /aitherone|one\.aitherium\.com/i, opts);
-      }
+      openLocalAitherOne(/aitherone|127\.0\.0\.1:8224/i, { width: 1440, height: 920, title: "AitherOne", key: "aitherone" });
       return;
     }
     if (cmd === "app.strata" || cmd === "files.open" || cmd === "strata.open") {
-      const launcher = loadUiLauncher("strata-desktop.cjs");
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:9445/" : "https://app.aitherium.com/workspace/storage";
-      const re = /strata|127\.0\.0\.1:9445|workspace\/storage/i;
-      const opts = { width: 1360, height: 880, title: "AitherStrata Files", key: "strata" };
-      if (launcher && typeof launcher.ensureStrataUrl === "function") {
-        launcher.ensureStrataUrl().then((url) => {
-          openStandaloneApp(url || fallbackUrl, re, opts);
-        }).catch(() => {
-          openStandaloneApp(fallbackUrl, re, opts);
-        });
-      } else {
-        openStandaloneApp(fallbackUrl, re, opts);
-      }
+      openLocalStrata(/strata|127\.0\.0\.1:9445/i, { width: 1360, height: 880, title: "AitherStrata Files", key: "strata" });
       return;
     }
     if (cmd === "app.nexus") {
-      const launcher = loadUiLauncher("nexus-desktop.cjs");
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:8225/" : "https://app.aitherium.com/workspace/one?tab=knowledge";
-      const re = /nexus|127\.0\.0\.1:8225|tab=knowledge/i;
-      const opts = { width: 1380, height: 880 };
-      if (launcher && typeof launcher.ensureNexusUrl === "function") {
-        launcher.ensureNexusUrl().then((url) => {
-          openStandaloneApp(url || fallbackUrl, re, opts);
-        }).catch(() => {
-          openStandaloneApp(fallbackUrl, re, opts);
-        });
-      } else {
-        openStandaloneApp(fallbackUrl, re, opts);
-      }
+      openLocalNexus(/nexus|127\.0\.0\.1:8225/i, { width: 1380, height: 880, title: "AitherNexus", key: "nexus" });
       return;
     }
     if (cmd === "app.agy") {
@@ -2687,11 +2701,17 @@ function createEncasingShell({
       return;
     }
     if (cmd === "app.cmdctr") { toggleMissionControl(); return; }
-    if (cmd === "app.aether-beadspace") { toggleAetherBeadspaceWindow(); return; }
+    if (cmd === "app.aither-beadspace" || cmd === "app.aether-beadspace") { toggleBeadspaceWindow(); return; }
     if (cmd === "app.cmdctr.close") { closeMissionControl(); return; }
-    if (cmd === "app.cmdctr.web") { openNativeAppWindow("https://app.aitherium.com/mission-control", /mission control|command center/i, { width: 1360, height: 880, title: "Mission Control", key: "cmdctr-web" }); return; }
+    if (cmd === "app.cmdctr.web" || cmd === "app.ops") {
+      openLocalMissionControl("/ops", /mission control|ops|127\.0\.0\.1:9446\/ops/i, { width: 1360, height: 880, title: "Mission Control · Ops", key: "ops" });
+      return;
+    }
     if (cmd === "app.openaw") { openNativeAppWindow("https://openaw.org/", /openaw/i, { width: 1280, height: 840, title: "openAW", key: "openaw" }); return; }
-    if (cmd === "app.ctrlctr") { openNativeAppWindow("https://app.aitherium.com/workspace/settings", /settings.*aither|account.*aither/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings" }); return; }
+    if (cmd === "app.ctrlctr") {
+      openLocalMissionControl("/settings", /settings|127\.0\.0\.1:9446\/settings/i, { width: 1160, height: 800, title: "AitherOS Settings", key: "settings" });
+      return;
+    }
     if (cmd === "app.audio") { try { runCommand("audio.settings"); } catch { /* ignore */ } return; }
     if (cmd === "app.notes") { try { runCommand("note.new"); } catch { /* ignore */ } return; }
     if (cmd === "app.clip") { toggleLauncher(); return; }
@@ -2726,26 +2746,26 @@ function createEncasingShell({
     if (cmd === "app.mail") { openStandaloneApp("https://mail.aitherium.com/", /aithermail|mail\.aitherium/i, { width: 1260, height: 840 }); return; }
     if (cmd === "app.relay") { openStandaloneApp("https://relay.aitherium.com/", /aitherrelay|relay\.aitherium/i, { width: 1240, height: 820 }); return; }
     if (cmd === "app.artcraft" || cmd === "app.draw") {
-      openNativeAppWindow("https://app.aitherium.com/solo?app=image-studio", /artcraft|image studio/i, { width: 1380, height: 880, title: "ArtCraft · Image Studio", key: "artcraft" });
+      openLocalMissionControl("/studio?tab=craft", /artcraft|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "ArtCraft · Image Studio", key: "artcraft" });
       return;
     }
     if (cmd === "app.pulse") { toggleMissionControl("pulse"); return; }
     if (cmd === "app.pulse.web") { openNativeAppWindow("https://pulse.aitherium.com/", /fleet pulse|pulse\.aitherium/i, { width: 1320, height: 860, title: "Fleet Pulse", key: "pulse-web" }); return; }
     if (cmd === "app.darkmatters") { openNativeAppWindow("https://aitherium.com/?app=darkmatters", /dark.?matters/i, { width: 1400, height: 900, title: "Dark Matters", key: "darkmatters" }); return; }
-    if (cmd === "app.mediaforge") {
-      openNativeAppWindow("https://app.aitherium.com/studio?mode=media", /media|iris|studio/i, { width: 1380, height: 880, title: "Iris Media Studio", key: "mediaforge" });
+    if (cmd === "app.mediaforge" || cmd === "app.studio") {
+      openLocalMissionControl("/studio", /media|iris|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "Iris Media Studio", key: "mediaforge" });
       return;
     }
     if (cmd === "app.eusyra") {
-      openNativeAppWindow("https://app.aitherium.com/solo?app=eusyra", /eusyra/i, { width: 1360, height: 880, title: "Eusyra Studio", key: "eusyra" });
+      openLocalMissionControl("/studio?tab=eusyra", /eusyra|studio|127\.0\.0\.1:9446\/studio/i, { width: 1360, height: 880, title: "Eusyra Studio", key: "eusyra" });
       return;
     }
     if (cmd === "app.iris") {
-      openNativeAppWindow("https://app.aitherium.com/iris", /iris/i, { width: 1380, height: 880, title: "Iris Studio", key: "iris" });
+      openLocalMissionControl("/studio", /iris|studio|127\.0\.0\.1:9446\/studio/i, { width: 1380, height: 880, title: "Iris Studio", key: "iris" });
       return;
     }
     if (cmd === "app.fusion") {
-      openNativeAppWindow("https://app.aitherium.com/settings/fusion", /fusion|router/i, { width: 1320, height: 860, title: "Aither Fusion Center", key: "fusion" });
+      openLocalMissionControl("/fusion", /fusion|router|127\.0\.0\.1:9446\/fusion/i, { width: 1320, height: 860, title: "Aither Fusion Center", key: "fusion" });
       return;
     }
     if (cmd === "app.saga") { openStandaloneApp("https://saga.aitherium.com/?view=creative", /saga/i, { width: 1360, height: 880 }); return; }
@@ -2754,37 +2774,46 @@ function createEncasingShell({
       const target = String(arg.target || "").trim();
       if (!target) return;
       if (kind === "url") {
-        const u = target.startsWith("/") ? `https://app.aitherium.com${target}` : target;
-        openStandaloneApp(u, new RegExp(String(arg.title || "aither").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"), { width: 1340, height: 870 });
+        if (target.startsWith("/")) {
+          openLocalMissionControl(target, new RegExp(String(arg.title || "aither").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"), { width: 1340, height: 870, standalone: true });
+          return;
+        }
+        openStandaloneApp(target, new RegExp(String(arg.title || "aither").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"), { width: 1340, height: 870 });
         return;
       }
       const t = target.toLowerCase();
       if (t === "darkmatters") { dispatchAction("app.darkmatters"); return; }
-      if (t === "mediaforge") { dispatchAction("app.mediaforge"); return; }
+      if (t === "mediaforge" || t === "studio" || t === "media-studio") { dispatchAction("app.mediaforge"); return; }
       if (t === "aitherone") { dispatchAction("app.aitherone"); return; }
-      if (t === "nexus") { dispatchAction("app.nexus"); return; }
+      if (t === "nexus" || t === "knowledge") { dispatchAction("app.nexus"); return; }
       if (t === "artcraft") { dispatchAction("app.artcraft"); return; }
       if (t === "saga") { dispatchAction("app.saga"); return; }
       if (t === "terminal") { dispatchAction("terminal.open"); return; }
-      if (t === "strata") { dispatchAction("files.open"); return; }
-      if (t === "swarm") { openStandaloneApp("https://app.aitherium.com/swarm", /swarm/i, { width: 1340, height: 860 }); return; }
+      if (t === "strata" || t === "storage") { dispatchAction("files.open"); return; }
+      if (t === "swarm") { dispatchAction("shell.swarm"); return; }
+      if (t === "fusion" || t === "fusion-center") { dispatchAction("app.fusion"); return; }
+      if (t === "ops" || t === "ops-board") { dispatchAction("app.ops"); return; }
+      if (t === "brain") { dispatchAction("app.brain"); return; }
+      if (t === "dreams") { dispatchAction("app.dreams"); return; }
+      if (t === "decisions") { dispatchAction("app.decisions"); return; }
+      if (t === "chat" || t === "aither-chat") { dispatchAction("chat.open"); return; }
+      if (t === "skills") { dispatchAction("app.skills"); return; }
+      if (t === "settings") { dispatchAction("settings.open"); return; }
       if (t === "certtracker") { dispatchAction("app.certtracker"); return; }
       if (t === "obsidian") { dispatchAction("app.obsidian"); return; }
       if (t === "microsec") { dispatchAction("app.microsec"); return; }
-      openStandaloneApp(`https://aitherium.com/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860 });
+      openLocalMissionControl(`/?app=${encodeURIComponent(t)}`, new RegExp(t, "i"), { width: 1320, height: 860, standalone: true });
       return;
     }
     if (cmd === "app.gargbot") { openGargbot(); return; }
     if (cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /certtracker|resume forge/i, { width: 1320, height: 860, title: "CertTracker & Resume Forge" }); return; }
     if (cmd === "app.microsec") {
-      const targetUrl = platform === "linux"
-        ? "http://127.0.0.1:9446/?view=security"
-        : "https://aitherium.com/os/?app=workspace-admin&section=security";
-      openStandaloneApp(targetUrl, /microsec|security|workspace-admin|127\.0\.0\.1:9446/i, {
+      openLocalMissionControl("/?view=security", /microsec|security|127\.0\.0\.1:9446/i, {
         width: 1320,
         height: 860,
         title: "Aither MicroSec",
         key: "microsec",
+        standalone: true,
       });
       return;
     }
@@ -3990,7 +4019,7 @@ function createEncasingShell({
     const hasHotbar = Boolean(hotbarWin && !hotbarWin.isDestroyed());
     let bottom = Math.min(b.y + b.height, wa.y + wa.height);
     if (hasHotbar) {
-      bottom = Math.min(bottom, (b.y + b.height) - HOTBAR_HEIGHT - 4);
+      bottom = Math.min(bottom, (wa.y + wa.height) - HOTBAR_HEIGHT - 4);
       try {
         const hb = hotbarWin.getBounds();
         if (hb && Number.isFinite(hb.y) && hb.y > top + 200) {
@@ -5744,21 +5773,21 @@ function createEncasingShell({
     meshWin.on("closed", () => { meshWin = null; });
   }
 
-  let aetherBeadspaceWin = null;
-  function toggleAetherBeadspaceWindow() {
+  let beadspaceWin = null;
+  function toggleBeadspaceWindow() {
     if (!BrowserWindow || !screen) return;
-    if (aetherBeadspaceWin && !aetherBeadspaceWin.isDestroyed()) {
-      if (aetherBeadspaceWin.isVisible()) { aetherBeadspaceWin.hide(); return; }
-      if (aetherBeadspaceWin.isMinimized()) aetherBeadspaceWin.restore();
-      aetherBeadspaceWin.show();
-      aetherBeadspaceWin.focus();
+    if (beadspaceWin && !beadspaceWin.isDestroyed()) {
+      if (beadspaceWin.isVisible()) { beadspaceWin.hide(); return; }
+      if (beadspaceWin.isMinimized()) beadspaceWin.restore();
+      beadspaceWin.show();
+      beadspaceWin.focus();
       return;
     }
     const disp = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     const wa = disp.workArea || disp.bounds || { x: 0, y: 0, width: 1600, height: 960 };
     const w = Math.min(1440, Math.max(1020, Math.round(wa.width * 0.82)));
     const h = Math.min(900, Math.max(680, Math.round(wa.height * 0.84)));
-    aetherBeadspaceWin = new BrowserWindow({
+    beadspaceWin = new BrowserWindow({
       x: Math.round(wa.x + (wa.width - w) / 2),
       y: Math.round(wa.y + (wa.height - h) / 2),
       width: w, height: h,
@@ -5769,7 +5798,7 @@ function createEncasingShell({
       resizable: true,
       movable: true,
       skipTaskbar: false,
-      title: "AitherOS × Aether × BeadSpace",
+      title: "AitherOS × BeadSpace",
       backgroundColor: "#07080B",
       webPreferences: {
         preload: path.join(__dirname, "encasing-shell-preload.cjs"),
@@ -5777,11 +5806,13 @@ function createEncasingShell({
         nodeIntegration: false,
       },
     });
-    aetherBeadspaceWin.loadFile(resolveAwkitSurface("aether-beadspace.html"));
-    aetherBeadspaceWin.once("ready-to-show", () => {
-      try { aetherBeadspaceWin?.show(); aetherBeadspaceWin?.focus(); } catch { /* ignore */ }
+    const aitherSurface = resolveAwkitSurface("aither-beadspace.html");
+    const beadspaceSurface = fs.existsSync(aitherSurface) ? aitherSurface : resolveAwkitSurface("aether-beadspace.html");
+    beadspaceWin.loadFile(beadspaceSurface);
+    beadspaceWin.once("ready-to-show", () => {
+      try { beadspaceWin?.show(); beadspaceWin?.focus(); } catch { /* ignore */ }
     });
-    aetherBeadspaceWin.on("closed", () => { aetherBeadspaceWin = null; });
+    beadspaceWin.on("closed", () => { beadspaceWin = null; });
   }
 
   function closeStratagem() {

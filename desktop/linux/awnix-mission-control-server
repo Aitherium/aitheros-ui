@@ -2122,7 +2122,8 @@ HTML_PAGE = r"""<!doctype html>
 
       <div class="sec-hdr" style="margin-top:auto">Open Externally</div>
       <div style="display:flex;gap:6px">
-        <button class="btn" style="flex:1;justify-content:center" onclick="act('launch',{url:'https://app.aitherium.com/workspace/chats'})">AitherChat</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-chat'})">AitherChat</button>
+        <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-decisions'})">Decisions</button>
         <button class="btn" style="flex:1;justify-content:center" onclick="act('cmd',{cmd:'$HOME/.local/bin/awnix-strata-files'})">Strata</button>
       </div>
     </div>
@@ -4607,6 +4608,8 @@ def _render_native_obsidian_hub(mode: str) -> str:
         "swarm": ("Swarm Board", "Active AitherOS swarms, local awsh harness sessions & live orchestration", "/api/swarm/state", "atlas", "Summarize active swarms and local awsh sessions"),
         "fusion": ("Fusion Center", "Local MicroScheduler, AitherZeal/DGX Spark routing policy & zero-cost tier telemetry", "/api/fusion/state", "aither", "Check active local models, Fusion policy, and GPU routing"),
         "studio": ("Iris & Media Studio", "Local draw studio, ComfyUI / embedded Iris :8786 health & creative gallery", "/api/studio/state", "iris", "Check local image generation readiness and gallery"),
+        "skills": ("Local Skills & Packs", "Installed AitherOS skills, awdk packs & local MCP tool catalog", "/api/skills/state", "aither", "List installed local skills and MCP tools"),
+        "settings": ("Workspace & Local Settings", "Sovereign ~/.aither/settings.json, active workspace, ring & daemon posture", "/api/settings/state", "aither", "Show current workspace settings and local daemon status"),
     }
     title, subtitle, api_url, default_agent, default_prompt = cfg_map.get(mode, cfg_map["ops"])
     nav = [
@@ -8790,7 +8793,7 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p in ("/", "/index.html"):
             qs = urllib.parse.parse_qs(parsed_u.query)
             view = ((qs.get("view") or [""])[0]).strip().lower()
-            if view in ("ops", "fleet", "security", "swarm", "fusion", "studio"):
+            if view in ("ops", "fleet", "security", "swarm", "fusion", "studio", "skills", "settings"):
                 self._send(200, _render_native_obsidian_hub(view).encode("utf-8"), "text/html; charset=utf-8")
                 return
             self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
@@ -8879,8 +8882,30 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
             return
-        if p in ("/ops", "/fleet", "/security", "/swarm", "/fusion"):
+        if p in ("/ops", "/fleet", "/security", "/swarm", "/fusion", "/skills", "/settings"):
             self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/skills/state":
+            skills_root = Path.home() / ".aither" / "skills"
+            installed: List[str] = []
+            try:
+                if skills_root.is_dir():
+                    installed = sorted(d.name for d in skills_root.iterdir() if d.is_dir())[:100]
+            except OSError:
+                pass
+            self._json(200, {"ok": True, "mode": "local", "skills_dir": str(skills_root), "skills": installed, "count": len(installed)})
+            return
+        if p == "/api/settings/state":
+            settings_path = Path.home() / ".aither" / "settings.json"
+            settings_doc: Dict[str, Any] = {}
+            try:
+                if settings_path.is_file():
+                    raw_s = json.loads(settings_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_s, dict):
+                        settings_doc = raw_s
+            except Exception:
+                pass
+            self._json(200, {"ok": True, "mode": "local", "settings_path": str(settings_path), "workspace": _load_workspace_record(), "settings": settings_doc})
             return
         if p == "/api/microsec/status":
             qs = urllib.parse.parse_qs(parsed_u.query)

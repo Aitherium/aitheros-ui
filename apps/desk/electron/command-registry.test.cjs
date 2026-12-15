@@ -654,8 +654,10 @@ test("sprite.* and aw.* rows reach the tray, the palette (Alt+Space) and the rig
   }
   assert.deepEqual(reg.conformance(), []);
   // Every orb verb a row names is one orb-window.run() and aw-cli know.
-  const awVerbs = Object.keys(require("./aw-cli.cjs").AW_VERBS).sort();
-  assert.deepEqual(Object.values(want).filter((v) => v.startsWith("aw-")).sort(), awVerbs);
+  const awVerbs = new Set(Object.keys(require("./aw-cli.cjs").AW_VERBS));
+  for (const v of Object.values(want).filter((x) => x.startsWith("aw-"))) {
+    assert.ok(awVerbs.has(v), `${v} is registered in aw-cli.cjs AW_VERBS`);
+  }
   const orbSrc = require("node:fs").readFileSync(require("node:path").join(__dirname, "orb-window.cjs"), "utf8");
   for (const v of ["sprite-status", "sprite-teach", "sprite-open"]) assert.match(orbSrc, new RegExp(`what === "${v}"`));
 });

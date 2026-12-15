@@ -265,7 +265,7 @@ test("100% of button commands across hotbar, left rail, right drawer, and radial
       isDataDrivenRegistryCmd(cmd) ||
       (hasEncasingDelegation && (
         ["chat.open", "inbox.open", "settings.open", "files.open", "strata.open", "terminal.open", "browser.open", "note.new", "board.new", "voice.talk"].includes(cmd) ||
-        ["app.", "brain.", "spirit.", "shell.", "input.", "radial.", "rolodex.", "launcher.", "stratagem.", "power.", "media.", "expedition.", "agent.", "read."].some((p) => cmd.startsWith(p))
+        ["app.", "brain.", "spirit.", "shell.", "input.", "radial.", "rolodex.", "launcher.", "stratagem.", "power.", "media.", "expedition.", "agent.", "read.", "fusion."].some((p) => cmd.startsWith(p))
       ));
     if (!handledByMain) missingInMain.push(cmd);
 
@@ -275,6 +275,7 @@ test("100% of button commands across hotbar, left rail, right drawer, and radial
       cmd.startsWith("input.layer.") ||
       cmd.startsWith("launcher.open:") ||
       cmd.startsWith("wol.wake:") ||
+      cmd.startsWith("fusion.preset:") ||
       mainCases.has(cmd) ||
       isDataDrivenRegistryCmd(cmd); // encasing-shell falls back to runCommand(cmd)
     if (!handledByShell) missingInShell.push(cmd);
@@ -304,11 +305,18 @@ test("createEncasingShell dispatchAction routes app.flamegraph, app.fusion, chat
   try {
     const { createEncasingShell } = require("./encasing-shell.cjs");
     const { createWinAppBar } = require("./win-appbar.cjs");
+    const launcherCalls = [];
     sh = createEncasingShell({
       electron: fakeElectron,
       winAppBar: createWinAppBar({ platform: "linux" }),
       statePath: tmpState,
       runCommand: (c) => runCalls.push(c),
+      loadLauncher: (name) => ({
+        ensureMissionControlUrl: async ({ route, fallbackUrl } = {}) => {
+          launcherCalls.push({ name, route, fallbackUrl });
+          return `http://127.0.0.1:9446${route || "/"}`;
+        },
+      }),
     });
 
     sh.dispatchAction("app.fusion");
@@ -321,8 +329,11 @@ test("createEncasingShell dispatchAction routes app.flamegraph, app.fusion, chat
       ...createdViews.map((v) => v.webContents.url).filter(Boolean),
       ...openedExternal,
     ];
-    assert.ok(urls.some((u) => /\/settings\/fusion/.test(u)), `expected fusion window URL, got ${JSON.stringify(urls)}`);
+    assert.ok(urls.some((u) => /127\.0\.0\.1:\d+\/fusion/.test(u)), `expected local fusion window URL, got ${JSON.stringify(urls)}`);
+    assert.ok(urls.some((u) => /127\.0\.0\.1:\d+\/brain#flame/.test(u)), `expected local flamegraph URL, got ${JSON.stringify(urls)}`);
+    assert.equal(urls.some((u) => /app\.aitherium\.com/.test(u)), false, `must never fall back to remote app.aitherium.com: ${JSON.stringify(urls)}`);
     assert.equal(urls.some((u) => /\/embed\/chat/.test(u)), false, "chat.open must never open /embed/chat");
+    assert.ok(launcherCalls.some((c) => c.name === "mission-control-desktop.cjs" && c.route === "/fusion"));
   } finally {
     try { await sh?.shutdown?.(); } catch { /* ignore */ }
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }

@@ -1,0 +1,887 @@
+#!/usr/bin/env python3
+"""awnix-chat — Local-first native AitherChat desktop app for awnix Linux.
+
+Talks directly to persistent local awsh-agent (`http://127.0.0.1:10001/chat`)
+with `X-Aither-Local-Token` loaded from `~/.aither/daemon-token` (or
+`AITHER_LOCAL_TOKEN`) plus local SQLite/JSON session persistence and memory
+parity (`awm`), with ZERO remote `https://app.aitherium.com` Veil pages.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import http.client
+import http.server
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = int(os.environ.get("AWNIX_CHAT_PORT", "9448"))
+AGENT_PORT = int(os.environ.get("AWNIX_AGENT_PORT", "10001"))
+AGENT_BASE = os.environ.get("AWNIX_AGENT_URL", f"http://127.0.0.1:{AGENT_PORT}").rstrip("/")
+SPIRITS: Tuple[Dict[str, str], ...] = (
+    {"id": "aither", "name": "Aither", "role": "Primary Sovereign Agent"},
+    {"id": "atlas", "name": "Atlas", "role": "Fleet Ops & Infrastructure"},
+    {"id": "demiurge", "name": "Demiurge", "role": "Code Forge & Engineering"},
+    {"id": "lyra", "name": "Lyra", "role": "Research & Knowledge"},
+    {"id": "iris", "name": "Iris", "role": "Media & Creative Studio"},
+    {"id": "vera", "name": "Vera", "role": "Specs & Verification"},
+    {"id": "saga", "name": "Saga", "role": "Worlds & Narrative"},
+    {"id": "hera", "name": "Hera", "role": "Comms & Newsroom"},
+)
+
+
+def _data_dir(home: Optional[Path] = None) -> Path:
+    base = home or Path.home()
+    return base / ".local" / "share" / "awnix"
+
+
+def _sessions_file(home: Optional[Path] = None) -> Path:
+    return _data_dir(home) / "chat-sessions.json"
+
+
+def _handoff_file(home: Optional[Path] = None) -> Path:
+    return _data_dir(home) / "fairy-handoff.md"
+
+
+def read_local_daemon_token(home: Optional[Path] = None) -> str:
+    """Read X-Aither-Local-Token from env or ~/.aither/daemon-token (never harness_token)."""
+    env_tok = os.environ.get("AITHER_LOCAL_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    base = home or Path.home()
+    tok_path = base / ".aither" / "daemon-token"
+    try:
+        if tok_path.is_file():
+            return tok_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+class SessionStore:
+    """Thread-safe local JSON session store with persistent session_ids."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path or _sessions_file()
+        self._lock = threading.Lock()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if self.path.is_file():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
+                    self._sessions = raw["sessions"]
+                elif isinstance(raw, dict):
+                    self._sessions = raw
+        except Exception:
+            self._sessions = {}
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            payload = {"version": 1, "sessions": self._sessions}
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = []
+            for sid, rec in self._sessions.items():
+                msgs = rec.get("messages") if isinstance(rec.get("messages"), list) else []
+                rows.append({
+                    "session_id": sid,
+                    "title": str(rec.get("title") or f"Session {sid[:8]}"),
+                    "agent": str(rec.get("agent") or "aither"),
+                    "updated_at": str(rec.get("updated_at") or ""),
+                    "message_count": len(msgs),
+                })
+            rows.sort(key=lambda r: r["updated_at"], reverse=True)
+            return rows
+
+    def get_session(self, session_id: str) -> Dict[str, Any]:
+        sid = str(session_id or "").strip() or f"awnix-chat-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            rec = self._sessions.get(sid)
+            if not isinstance(rec, dict):
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                rec = {
+                    "session_id": sid,
+                    "title": "New AitherChat",
+                    "agent": "aither",
+                    "created_at": now,
+                    "updated_at": now,
+                    "messages": [],
+                }
+                self._sessions[sid] = rec
+                self._save()
+            return json.loads(json.dumps(rec))
+
+    def append_turn(
+        self,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        *,
+        agent: str = "aither",
+        tool_calls: Optional[List[Any]] = None,
+        model: str = "",
+        error: str = "",
+    ) -> Dict[str, Any]:
+        sid = str(session_id or "").strip() or f"awnix-chat-{uuid.uuid4().hex[:12]}"
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._lock:
+            rec = self._sessions.get(sid)
+            if not isinstance(rec, dict):
+                rec = {
+                    "session_id": sid,
+                    "title": user_text.strip()[:56] or "AitherChat",
+                    "agent": agent or "aither",
+                    "created_at": now,
+                    "updated_at": now,
+                    "messages": [],
+                }
+                self._sessions[sid] = rec
+            if not rec.get("title") or rec.get("title") == "New AitherChat":
+                rec["title"] = user_text.strip()[:56] or "AitherChat"
+            rec["agent"] = agent or rec.get("agent") or "aither"
+            rec["updated_at"] = now
+            msgs = rec.setdefault("messages", [])
+            msgs.append({"role": "user", "content": user_text, "ts": now})
+            msgs.append({
+                "role": "assistant",
+                "content": assistant_text,
+                "agent": rec["agent"],
+                "tool_calls": list(tool_calls or []),
+                "model": model,
+                "error": error,
+                "ts": now,
+            })
+            if len(msgs) > 200:
+                rec["messages"] = msgs[-200:]
+            self._save()
+            return json.loads(json.dumps(rec))
+
+
+def probe_agent_health(agent_base: str = AGENT_BASE, timeout: float = 1.5) -> Dict[str, Any]:
+    url = f"{agent_base.rstrip('/')}/health"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+            if isinstance(body, dict):
+                return {"ok": True, "url": url, **body}
+            return {"ok": True, "url": url}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": str(exc)[:200]}
+
+
+def call_local_agent_chat(
+    message: str,
+    *,
+    session_id: str,
+    agent: str = "aither",
+    agent_base: str = AGENT_BASE,
+    token: Optional[str] = None,
+    timeout: float = 90.0,
+) -> Dict[str, Any]:
+    """Send a turn directly to local awsh-agent (:10001/chat) with X-Aither-Local-Token."""
+    tok = token if token is not None else read_local_daemon_token()
+    url = f"{agent_base.rstrip('/')}/chat"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if tok:
+        headers["X-Aither-Local-Token"] = tok
+    payload = json.dumps({
+        "session_id": session_id,
+        "message": message,
+        "prompt": message,
+        "agent": agent or "aither",
+        "source": "awnix-chat",
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                data = {"reply": str(data)}
+            reply = str(
+                data.get("reply")
+                or data.get("response")
+                or data.get("content")
+                or data.get("text")
+                or ""
+            ).strip()
+            tool_calls = data.get("tool_calls") if isinstance(data.get("tool_calls"), list) else []
+            return {
+                "ok": True,
+                "reply": reply or "(empty reply from local awsh-agent)",
+                "tool_calls": tool_calls,
+                "model": str(data.get("model") or ""),
+                "session_id": str(data.get("session_id") or session_id),
+            }
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", "replace")[:240]
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "reply": f"Local awsh-agent returned HTTP {exc.code}: {err_body or exc.reason}",
+            "tool_calls": [],
+            "error": f"http_{exc.code}",
+            "session_id": session_id,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reply": (
+                f"Local awsh-agent ({agent_base}/chat) is offline ({exc}). "
+                "Start it with: systemctl --user start awsh-agent.service"
+            ),
+            "tool_calls": [],
+            "error": str(exc)[:200],
+            "session_id": session_id,
+        }
+
+
+def query_local_memory(query: str, timeout: float = 4.0) -> Dict[str, Any]:
+    """Query local awm memory CLI (fail-soft when awm is not installed)."""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": True, "items": []}
+    awm_bin = shutil.which("awm")
+    if not awm_bin:
+        return {"ok": False, "items": [], "error": "awm CLI not installed"}
+    try:
+        res = subprocess.run(
+            [awm_bin, "recall", q, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode == 0:
+            try:
+                parsed = json.loads(res.stdout or "[]")
+                items = parsed if isinstance(parsed, list) else (parsed.get("items") or parsed.get("memories") or [])
+                return {"ok": True, "items": items}
+            except Exception:
+                return {"ok": True, "items": [{"text": res.stdout.strip()}]}
+        return {"ok": False, "items": [], "error": (res.stderr or res.stdout or "").strip()[:200]}
+    except Exception as exc:
+        return {"ok": False, "items": [], "error": str(exc)[:200]}
+
+
+def remember_local_memory(fact: str, timeout: float = 4.0) -> Dict[str, Any]:
+    """Crystallize a finding into local awm memory."""
+    text = str(fact or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty memory"}
+    awm_bin = shutil.which("awm")
+    if not awm_bin:
+        return {"ok": False, "error": "awm CLI not installed"}
+    try:
+        res = subprocess.run(
+            [awm_bin, "remember", text],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {"ok": res.returncode == 0, "output": (res.stdout or res.stderr or "").strip()[:240]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+CHAT_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AitherChat — Local-First Agent Spine (:10001/chat)</title>
+<style>
+:root {
+  --bg: #07080B;
+  --surface: #0C0E13;
+  --elevated: #11151E;
+  --border: #1B2232;
+  --border-hi: #2A364F;
+  --fg: #EDEFF5;
+  --muted: #7C869B;
+  --accent: #38BDF8;
+  --good: #34D399;
+  --warn: #F59E0B;
+  --pink: #F472B6;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.5 Inter, system-ui, -apple-system, sans-serif; }
+.app { display: grid; grid-template-columns: 260px 1fr; height: 100vh; }
+.rail { background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.rail-hdr { padding: 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.brand { font-weight: 700; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+.brand-dot { color: var(--pink); }
+.btn { background: var(--elevated); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+.btn:hover { border-color: var(--border-hi); }
+.btn.primary { border-color: var(--accent); color: var(--accent); }
+.sec { padding: 10px 14px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.list { flex: 1; overflow-y: auto; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.sess { text-align: left; width: 100%; background: transparent; color: var(--fg); border: 1px solid transparent; border-radius: 6px; padding: 8px 10px; cursor: pointer; }
+.sess:hover { background: var(--elevated); border-color: var(--border); }
+.sess.active { background: var(--elevated); border-color: var(--border-hi); }
+.sess-t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sess-m { font-size: 11px; color: var(--muted); }
+.status-box { padding: 10px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); font-size: 11px; }
+.pill.ok { border-color: rgba(52,211,153,0.45); color: var(--good); }
+.pill.err { border-color: rgba(245,158,11,0.45); color: var(--warn); }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.top { padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.top-left { display: flex; align-items: center; gap: 10px; }
+select { background: var(--elevated); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: inherit; }
+.feed { flex: 1; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
+.msg { max-width: 820px; padding: 11px 14px; border-radius: 8px; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; }
+.msg.user { align-self: flex-end; background: var(--elevated); border-color: var(--border-hi); }
+.msg.assistant { align-self: flex-start; background: var(--surface); }
+.msg-meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 8px; align-items: center; }
+.tools { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.tool-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--accent); background: var(--bg); }
+.composer { padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface); display: flex; gap: 10px; align-items: flex-end; }
+textarea { flex: 1; min-height: 44px; max-height: 180px; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font: inherit; outline: none; }
+textarea:focus { border-color: var(--accent); }
+.empty { margin: auto; max-width: 520px; text-align: center; color: var(--muted); border: 1px solid var(--border); border-radius: 10px; padding: 24px; background: var(--surface); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail">
+    <div class="rail-hdr">
+      <div class="brand"><span class="brand-dot">◈</span><span>AitherChat</span></div>
+      <button class="btn primary" id="btn-new" type="button">+ New</button>
+    </div>
+    <div class="sec">Local Sessions</div>
+    <div class="list" id="sessions-list"></div>
+    <div class="status-box">
+      <div id="agent-pill" class="pill">Probing :10001/health…</div>
+      <div class="mono" id="session-id-line">session: —</div>
+    </div>
+  </aside>
+  <main class="main">
+    <div class="top">
+      <div class="top-left">
+        <label for="spirit-sel" style="color:var(--muted);font-size:12px">Spirit</label>
+        <select id="spirit-sel"></select>
+        <span class="mono" style="font-size:11px;color:var(--muted)">127.0.0.1:10001/chat · Local Token</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn" id="btn-recall" type="button">Recall Memory</button>
+        <button class="btn" id="btn-remember" type="button">Remember Note</button>
+      </div>
+    </div>
+    <div class="feed" id="feed"></div>
+    <form class="composer" id="composer">
+      <textarea id="input" placeholder="Message local awsh-agent (:10001/chat with MCP tools &amp; memory)… (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn primary" id="btn-send" type="submit">Send</button>
+    </form>
+  </main>
+</div>
+<script>
+let currentSessionId = "";
+let currentAgent = "aither";
+let sending = false;
+
+async function jfetch(url, opts) {
+  const r = await fetch(url, opts);
+  return await r.json();
+}
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+async function refreshHealth() {
+  try {
+    const h = await jfetch("/api/health");
+    const pill = document.getElementById("agent-pill");
+    if (h.agent && h.agent.ok) {
+      const tools = h.agent.tools !== undefined ? ` · ${h.agent.tools} tools` : "";
+      pill.className = "pill ok";
+      pill.textContent = `awsh-agent :10001 online${tools}`;
+    } else {
+      pill.className = "pill err";
+      pill.textContent = "awsh-agent :10001 offline";
+    }
+  } catch (_) {}
+}
+
+async function loadSessions(selectId) {
+  const data = await jfetch("/api/sessions");
+  const list = document.getElementById("sessions-list");
+  list.textContent = "";
+  const sessions = data.sessions || [];
+  if (!selectId && !currentSessionId && sessions.length) {
+    currentSessionId = sessions[0].session_id;
+  } else if (selectId) {
+    currentSessionId = selectId;
+  }
+  if (!currentSessionId) {
+    await createNewSession();
+    return;
+  }
+  for (const s of sessions) {
+    const b = el("button", "sess" + (s.session_id === currentSessionId ? " active" : ""));
+    b.type = "button";
+    b.appendChild(el("div", "sess-t", s.title || s.session_id));
+    b.appendChild(el("div", "sess-m", `${s.agent || "aither"} · ${s.message_count || 0} msgs`));
+    b.onclick = () => openSession(s.session_id);
+    list.appendChild(b);
+  }
+  await openSession(currentSessionId);
+}
+
+async function openSession(sid) {
+  currentSessionId = sid;
+  document.getElementById("session-id-line").textContent = `session: ${sid}`;
+  const data = await jfetch(`/api/sessions/${encodeURIComponent(sid)}`);
+  const rec = data.session || { messages: [] };
+  if (rec.agent) {
+    currentAgent = rec.agent;
+    document.getElementById("spirit-sel").value = rec.agent;
+  }
+  renderMessages(rec.messages || []);
+}
+
+function renderMessages(messages) {
+  const feed = document.getElementById("feed");
+  feed.textContent = "";
+  if (!messages.length) {
+    const box = el("div", "empty");
+    box.appendChild(el("div", "", "Local-first AitherChat ready."));
+    box.appendChild(el("div", "mono", "Direct loopback to http://127.0.0.1:10001/chat with X-Aither-Local-Token + persistent session memory."));
+    feed.appendChild(box);
+    return;
+  }
+  for (const m of messages) {
+    const card = el("div", "msg " + (m.role === "user" ? "user" : "assistant"));
+    const meta = el("div", "msg-meta");
+    meta.appendChild(el("span", "", m.role === "user" ? "You" : (m.agent || "aither")));
+    if (m.model) meta.appendChild(el("span", "mono", m.model));
+    card.appendChild(meta);
+    card.appendChild(el("div", "", m.content || ""));
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const tb = el("div", "tools");
+      for (const tc of m.tool_calls) {
+        const name = typeof tc === "string" ? tc : (tc.name || tc.tool || "tool");
+        tb.appendChild(el("span", "tool-tag", `tool:${name}`));
+      }
+      card.appendChild(tb);
+    }
+    feed.appendChild(card);
+  }
+  feed.scrollTop = feed.scrollHeight;
+}
+
+async function createNewSession() {
+  const res = await jfetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agent: currentAgent }),
+  });
+  currentSessionId = res.session.session_id;
+  await loadSessions(currentSessionId);
+}
+
+async function sendPrompt(text) {
+  if (!text.trim() || sending) return;
+  sending = true;
+  const btn = document.getElementById("btn-send");
+  btn.disabled = true;
+  btn.textContent = "Thinking…";
+  try {
+    const res = await jfetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: currentSessionId,
+        agent: currentAgent,
+        message: text.trim(),
+      }),
+    });
+    if (res.session) {
+      currentSessionId = res.session.session_id;
+      renderMessages(res.session.messages || []);
+    }
+    await loadSessions(currentSessionId);
+  } finally {
+    sending = false;
+    btn.disabled = false;
+    btn.textContent = "Send";
+  }
+}
+
+async function init() {
+  const meta = await jfetch("/api/meta");
+  const sel = document.getElementById("spirit-sel");
+  for (const sp of (meta.spirits || [])) {
+    const opt = document.createElement("option");
+    opt.value = sp.id;
+    opt.textContent = `${sp.name} — ${sp.role}`;
+    sel.appendChild(opt);
+  }
+  sel.onchange = () => { currentAgent = sel.value; };
+  document.getElementById("btn-new").onclick = () => createNewSession();
+  document.getElementById("btn-recall").onclick = async () => {
+    const q = prompt("Recall from local awm memory:");
+    if (!q) return;
+    const r = await jfetch(`/api/memory?q=${encodeURIComponent(q)}`);
+    const input = document.getElementById("input");
+    const lines = (r.items || []).map((it) => typeof it === "string" ? it : JSON.stringify(it)).join("\n");
+    input.value = (input.value ? input.value + "\n" : "") + (lines || "(no matching local memories)");
+  };
+  document.getElementById("btn-remember").onclick = async () => {
+    const note = prompt("Remember into local awm memory:");
+    if (!note) return;
+    await jfetch("/api/memory", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fact: note }),
+    });
+  };
+  const input = document.getElementById("input");
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      const val = input.value;
+      input.value = "";
+      sendPrompt(val);
+    }
+  });
+  document.getElementById("composer").onsubmit = (ev) => {
+    ev.preventDefault();
+    const val = input.value;
+    input.value = "";
+    sendPrompt(val);
+  };
+  await refreshHealth();
+  await loadSessions();
+  if (meta.handoff && !input.value) {
+    input.placeholder = "Voice handoff loaded from ~/.local/share/awnix/fairy-handoff.md";
+  }
+  setInterval(refreshHealth, 10000);
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(
+    store: SessionStore,
+    *,
+    agent_base: str = AGENT_BASE,
+    port: int = DEFAULT_PORT,
+    home: Optional[Path] = None,
+):
+    class AwnixChatHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, obj: Any) -> None:
+            self._send(code, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            if p in ("/", "/chat", "/index.html"):
+                self._send(200, CHAT_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if p == "/health":
+                self._json(200, {
+                    "ok": True,
+                    "service": "awnix-chat",
+                    "port": port,
+                    "agent_base": agent_base,
+                    "token_present": bool(read_local_daemon_token(home)),
+                })
+                return
+            if p == "/api/health":
+                self._json(200, {
+                    "ok": True,
+                    "service": "awnix-chat",
+                    "agent": probe_agent_health(agent_base),
+                    "token_present": bool(read_local_daemon_token(home)),
+                })
+                return
+            if p == "/api/meta":
+                hpath = _handoff_file(home)
+                handoff = ""
+                try:
+                    if hpath.is_file():
+                        handoff = hpath.read_text(encoding="utf-8")[:2000]
+                except OSError:
+                    pass
+                self._json(200, {
+                    "ok": True,
+                    "spirits": list(SPIRITS),
+                    "agent_base": agent_base,
+                    "handoff": handoff,
+                })
+                return
+            if p == "/api/sessions":
+                self._json(200, {"ok": True, "sessions": store.list_sessions()})
+                return
+            if p.startswith("/api/sessions/"):
+                sid = urllib.parse.unquote(p[len("/api/sessions/"):]).strip()
+                self._json(200, {"ok": True, "session": store.get_session(sid)})
+                return
+            if p == "/api/memory":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                self._json(200, query_local_memory(q))
+                return
+            self._json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8", "replace") or "{}")
+            except Exception:
+                self._json(400, {"ok": False, "error": "invalid json"})
+                return
+            if not isinstance(data, dict):
+                self._json(400, {"ok": False, "error": "body must be object"})
+                return
+            if p == "/api/sessions":
+                sid = str(data.get("session_id") or f"awnix-chat-{uuid.uuid4().hex[:12]}")
+                rec = store.get_session(sid)
+                if data.get("agent"):
+                    rec["agent"] = str(data["agent"])
+                self._json(200, {"ok": True, "session": rec})
+                return
+            if p == "/api/chat":
+                msg = str(data.get("message") or data.get("prompt") or "").strip()
+                if not msg:
+                    self._json(400, {"ok": False, "error": "message required"})
+                    return
+                sid = str(data.get("session_id") or f"awnix-chat-{uuid.uuid4().hex[:12]}")
+                agent = str(data.get("agent") or "aither").strip().lower() or "aither"
+                res = call_local_agent_chat(
+                    msg,
+                    session_id=sid,
+                    agent=agent,
+                    agent_base=agent_base,
+                    token=read_local_daemon_token(home),
+                )
+                rec = store.append_turn(
+                    res.get("session_id") or sid,
+                    msg,
+                    res.get("reply") or "",
+                    agent=agent,
+                    tool_calls=res.get("tool_calls"),
+                    model=res.get("model") or "",
+                    error=res.get("error") or "",
+                )
+                self._json(200, {"ok": res.get("ok", False), "result": res, "session": rec})
+                return
+            if p == "/api/memory":
+                fact = str(data.get("fact") or data.get("text") or "").strip()
+                self._json(200, remember_local_memory(fact))
+                return
+            self._json(404, {"ok": False, "error": "not found"})
+
+    return AwnixChatHandler
+
+
+def _is_listening(port: int, timeout: float = 0.4) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{port}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def ensure_server_running(port: int = DEFAULT_PORT) -> str:
+    base = f"http://{HOST}:{port}"
+    if _is_listening(port):
+        return base
+    script = str(Path(__file__).resolve())
+    subprocess.Popen(
+        [sys.executable, script, "--serve", "--port", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 3.5
+    while time.monotonic() < deadline:
+        if _is_listening(port, timeout=0.25):
+            return base
+        time.sleep(0.12)
+    return base
+
+
+def open_native_window(url: str) -> int:
+    open_app = Path.home() / ".local" / "bin" / "awnix-open-app"
+    if open_app.is_file() and os.access(open_app, os.X_OK):
+        os.execv(str(open_app), [str(open_app), url, "aitherchat"])
+    for browser in ("chromium-browser", "chromium", "google-chrome"):
+        found = shutil.which(browser)
+        if found:
+            os.execv(found, [found, "--ozone-platform=wayland", f"--app={url}", "--class=awnix-app-aitherchat"])
+    print(url)
+    return 0
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    received: List[Dict[str, Any]] = []
+
+    class MockAgent(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({"status": "ok", "ok": True, "tools": 2060}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            received.append({"token": self.headers.get("X-Aither-Local-Token"), "body": body})
+            resp = json.dumps({
+                "reply": f"Local echo: {body.get('message')}",
+                "tool_calls": [{"name": "recall"}],
+                "model": "aitherzeal-local",
+                "session_id": body.get("session_id"),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_home = Path(td)
+        (fake_home / ".aither").mkdir(parents=True)
+        (fake_home / ".aither" / "daemon-token").write_text("tok-local-test-123\n", encoding="utf-8")
+        mock_agent = http.server.ThreadingHTTPServer((HOST, 0), MockAgent)
+        agent_port = mock_agent.server_address[1]
+        t_agent = threading.Thread(target=mock_agent.serve_forever, daemon=True)
+        t_agent.start()
+
+        store = SessionStore(path=fake_home / ".local" / "share" / "awnix" / "chat-sessions.json")
+        sock = socket.socket()
+        sock.bind((HOST, 0))
+        chat_port = sock.getsockname()[1]
+        sock.close()
+        handler = make_handler(store, agent_base=f"http://{HOST}:{agent_port}", port=chat_port, home=fake_home)
+        httpd = http.server.ThreadingHTTPServer((HOST, chat_port), handler)
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            conn = http.client.HTTPConnection(HOST, chat_port, timeout=5)
+            conn.request("GET", "/health")
+            r = conn.getresponse()
+            h = json.loads(r.read().decode("utf-8"))
+            assert r.status == 200 and h["ok"] is True and h["token_present"] is True
+
+            conn.request("GET", "/")
+            r_html = conn.getresponse()
+            html = r_html.read().decode("utf-8")
+            assert r_html.status == 200 and "127.0.0.1:10001/chat" in html and "app.aitherium.com" not in html
+
+            conn.request(
+                "POST",
+                "/api/chat",
+                body=json.dumps({"session_id": "sess-1", "agent": "aither", "message": "hello local"}),
+                headers={"Content-Type": "application/json"},
+            )
+            rc = conn.getresponse()
+            res = json.loads(rc.read().decode("utf-8"))
+            assert rc.status == 200 and res["ok"] is True
+            assert res["result"]["reply"] == "Local echo: hello local"
+            assert received and received[0]["token"] == "tok-local-test-123"
+            assert len(store.get_session("sess-1")["messages"]) == 2
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            mock_agent.shutdown()
+            mock_agent.server_close()
+    print("awnix-chat self-test PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Native local-first AitherChat (:10001/chat)")
+    parser.add_argument("--serve", action="store_true", help="Run loopback HTTP server in foreground")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Loopback server port")
+    parser.add_argument("--self-test", action="store_true", help="Run headless self-test")
+    parser.add_argument("--print-url", action="store_true", help="Ensure server is running and print local URL")
+    parser.add_argument("prompt", nargs="?", default="", help="Optional initial prompt or session arg")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.serve:
+        store = SessionStore()
+        handler = make_handler(store, agent_base=AGENT_BASE, port=args.port)
+        httpd = http.server.ThreadingHTTPServer((HOST, args.port), handler)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
+        return 0
+    base = ensure_server_running(args.port)
+    url = f"{base}/"
+    if args.print_url:
+        print(url)
+        return 0
+    return open_native_window(url)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
