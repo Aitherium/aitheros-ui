@@ -10,6 +10,7 @@ Checks:
   6. snapshots         - awnix-snapshot status --json & awnix-snapshot.service
   7. critical_units    - systemctl --user is-active for protected & Wave 1/2 daemons
   8. hygiene           - hardcoded /home/<user>/ paths or stale .bak-* / .old clutter in ~/.local/bin/
+  9. microsec_shield   - /usr/local/bin/awzeal-microsec (0-lib ELF) + /etc/aither/microsec-rules awseal verify + mode/rules
 
 Usage:
   awnix-doctor [--gui] [--json] [--fix] [--regression] [--ask-aither] [--self-test]
@@ -25,6 +26,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -356,6 +358,135 @@ def check_critical_units(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> D
 LEGACY_USER_HOME = "/" + "home/" + "wzns/"
 
 
+def _inspect_microsec_elf(bin_path: Path) -> Tuple[bool, bool, int]:
+    """Return (exists, is_static_zero_libc_elf, size_bytes) for /usr/local/bin/awzeal-microsec."""
+    if not bin_path.is_file():
+        return False, False, 0
+    try:
+        raw = bin_path.read_bytes()
+        size = len(raw)
+        if size < 64 or raw[:4] != b"\x7fELF":
+            return True, False, size
+        ei_class = raw[4]
+        endian = "<" if raw[5] == 1 else ">"
+        has_interp = False
+        has_dynamic = False
+        if ei_class == 2:
+            e_phoff = struct.unpack_from(f"{endian}Q", raw, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", raw, 54)
+            for idx in range(min(e_phnum, 64)):
+                off = e_phoff + idx * e_phentsize
+                if off + 4 > size:
+                    break
+                p_type = struct.unpack_from(f"{endian}I", raw, off)[0]
+                if p_type == 3:
+                    has_interp = True
+                elif p_type == 2:
+                    has_dynamic = True
+        return True, (not has_interp) and (not has_dynamic), size
+    except OSError:
+        return False, False, 0
+
+
+def check_microsec_shield(
+    *,
+    rules_dir: Optional[Path] = None,
+    mode_file: Optional[Path] = None,
+    bin_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Check #9: verify 0-lib static awzeal-microsec binary, awseal rules seal, active mode & rule count."""
+    rdir = rules_dir or Path(os.environ.get("AITHER_MICROSEC_RULES_DIR", "/etc/aither/microsec-rules"))
+    mfile = mode_file or Path(os.environ.get("AITHER_MICROSEC_MODE_FILE", str(rdir.parent / f"{rdir.name}.mode.json")))
+    bpath = bin_path or Path(os.environ.get("AITHER_MICROSEC_BIN", "/usr/local/bin/awzeal-microsec"))
+    h = home or Path.home()
+
+    bin_present, bin_static, bin_size = _inspect_microsec_elf(bpath)
+    manifest: Dict[str, Any] = {}
+    mode_doc: Dict[str, Any] = {}
+    for target_p, dest in ((rdir / "manifest.json", manifest), (mfile, mode_doc)):
+        if target_p.is_file():
+            try:
+                parsed = json.loads(target_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    dest.update(parsed)
+            except Exception:
+                pass
+
+    rules_count = int(mode_doc.get("rules_count") or manifest.get("rules_count") or 0)
+    bundle_id = str(mode_doc.get("bundle_id") or manifest.get("bundle_id") or "").strip()
+    mode = str(mode_doc.get("mode") or ("shadow" if rdir.is_dir() else "unconfigured")).strip().lower()
+
+    seal_present = (rdir / "awseal.json").is_file()
+    awseal_verified = False
+    awseal_status = "missing"
+    awseal_detail = "awseal.json missing"
+    if seal_present:
+        awseal_exe = None
+        for cand in (h / ".local/bin/awseal", Path("/usr/local/bin/awseal")):
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                awseal_exe = str(cand)
+                break
+        awseal_exe = awseal_exe or shutil.which("awseal")
+        if awseal_exe:
+            rc, out = run_fn([awseal_exe, "verify", str(rdir)], timeout=4.0)
+            first = next((ln.strip() for ln in (out or "").splitlines() if ln.strip()), "")
+            if rc == 0:
+                awseal_verified = True
+                awseal_status = "verified"
+                awseal_detail = first or "awseal Ed25519 verified"
+            elif rc == 1:
+                awseal_status = "failed"
+                awseal_detail = first or "awseal verification FAILED"
+            else:
+                awseal_status = "unverified"
+                awseal_detail = first or f"awseal exited {rc}"
+        else:
+            awseal_status = "unverified"
+            awseal_detail = "awseal binary not on PATH"
+
+    issues: List[str] = []
+    if not bin_present:
+        issues.append(f"missing {bpath}")
+    elif not bin_static:
+        issues.append(f"{bpath.name} is not 0-lib static ELF")
+    if awseal_status == "failed":
+        issues.append(f"awseal FAILED ({awseal_detail})")
+    elif not awseal_verified:
+        issues.append(awseal_detail)
+    if rules_count <= 0:
+        issues.append("0 active rules")
+
+    if awseal_status == "failed":
+        status = "fail"
+    elif not issues:
+        status = "pass"
+    else:
+        status = "warn"
+
+    summary = (
+        f"awseal verified · {rules_count} rules · {mode} · static {bin_size}B ELF"
+        if status == "pass"
+        else f"{'; '.join(issues)} (mode={mode}, rules={rules_count})"
+    )
+    return {
+        "id": "microsec_shield",
+        "name": "MicroSec Shield",
+        "status": status,
+        "fixable": status != "pass",
+        "summary": summary,
+        "binary_present": bin_present,
+        "binary_static": bin_static,
+        "binary_size_bytes": bin_size,
+        "awseal_verified": awseal_verified,
+        "awseal_status": awseal_status,
+        "mode": mode,
+        "rules_count": rules_count,
+        "bundle_id": bundle_id,
+    }
+
+
 def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     lb = h / ".local/bin"
@@ -615,6 +746,7 @@ def run_all_checks(*, home: Optional[Path] = None) -> Dict[str, Any]:
         check_snapshots(home=home),
         check_critical_units(),
         check_hygiene(home=home),
+        check_microsec_shield(home=home),
     ]
     counts = {"pass": 0, "warn": 0, "fail": 0}
     for c in checks:
@@ -655,6 +787,27 @@ def apply_deterministic_fixes(
         cid = c.get("id")
         if cid == "hyprland_layers":
             need_desktop_reload = True
+        if cid == "microsec_shield":
+            fc_cfg = h / ".config/awnix/fleet-checkin.json"
+            is_prod = False
+            if fc_cfg.is_file():
+                try:
+                    d_fc = json.loads(fc_cfg.read_text(encoding="utf-8", errors="replace"))
+                    is_prod = bool(d_fc.get("approval_required")) or str(d_fc.get("ring") or "").strip().lower() == "prod"
+                except Exception:
+                    pass
+            fc_bin = h / ".local/bin/awnix-fleet-checkin"
+            fc_exe = str(fc_bin) if fc_bin.is_file() else shutil.which("awnix-fleet-checkin")
+            ap_exe = shutil.which("awpatch")
+            if fc_exe:
+                argv_fc = [fc_exe, "run", "--trigger", "manual"] + (["--dry-run"] if is_prod else [])
+                rc, out = run_fn(argv_fc, timeout=25.0)
+                actions.append(f"microsec_shield converge ({'dry-run' if is_prod else 'apply'}): {'ok' if rc in (0, 2) else out[:120]}")
+            elif ap_exe:
+                rc, out = run_fn([ap_exe, "status"], timeout=10.0)
+                actions.append(f"microsec_shield awpatch status: {'ok' if rc == 0 else out[:120]}")
+            else:
+                actions.append("microsec_shield: awnix-fleet-checkin / awpatch not installed")
         unit = c.get("fix_unit")
         if unit and unit not in restarted:
             restarted.add(unit)
@@ -1178,6 +1331,46 @@ def self_test() -> int:
         )
         assert fus_res["ok"] is True and fus_res["backend"] == "copilot_fusion"
         assert fus_seen["preset"] == "sovereign" and fus_seen["auth"] == "Bearer jwt-fusion-ok"
+
+        # Check #9: microsec_shield (pass + fail/warn + --fix convergence)
+        ms_rdir = home / "ms-rules"
+        ms_rdir.mkdir()
+        (ms_rdir / "manifest.json").write_text(json.dumps({"bundle_id": "mpb-st", "rules_count": 10}), encoding="utf-8")
+        (ms_rdir / "awseal.json").write_text(json.dumps({"signature": "sig", "tree_digest": "dig"}), encoding="utf-8")
+        ms_mfile = home / "ms-rules.mode.json"
+        ms_mfile.write_text(json.dumps({"mode": "enforce", "rules_count": 10, "bundle_id": "mpb-st"}), encoding="utf-8")
+        ms_bin = home / "awzeal-microsec"
+        # Minimal valid 64-bit static ELF header (0 program headers => no PT_INTERP/PT_DYNAMIC)
+        elf_hdr = bytearray(64)
+        elf_hdr[0:4] = b"\x7fELF"
+        elf_hdr[4] = 2
+        elf_hdr[5] = 1
+        ms_bin.write_bytes(bytes(elf_hdr))
+        ms_bin.chmod(0o755)
+        fake_awseal = lb / "awseal"
+        fake_awseal.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_awseal.chmod(0o755)
+        ms_pass = check_microsec_shield(
+            rules_dir=ms_rdir, mode_file=ms_mfile, bin_path=ms_bin, home=home,
+            run_fn=lambda argv, timeout=4.0: (0, "ok"),
+        )
+        assert ms_pass["status"] == "pass" and ms_pass["binary_static"] is True and ms_pass["awseal_verified"] is True
+        ms_fail = check_microsec_shield(
+            rules_dir=ms_rdir, mode_file=ms_mfile, bin_path=ms_bin, home=home,
+            run_fn=lambda argv, timeout=4.0: (1, "tampered"),
+        )
+        assert ms_fail["status"] == "fail" and ms_fail["fixable"] is True
+        fake_fc = lb / "awnix-fleet-checkin"
+        fake_fc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_fc.chmod(0o755)
+        ms_cmds: List[List[str]] = []
+        ms_acts = apply_deterministic_fixes(
+            {"checks": [ms_fail]},
+            home=home,
+            run_fn=lambda argv, timeout=4.0: (ms_cmds.append(list(argv)), (0, "converged"))[1],
+        )
+        assert any("awnix-fleet-checkin" in " ".join(c) for c in ms_cmds)
+        assert any("microsec_shield converge" in a for a in ms_acts)
 
     print("awnix-doctor self-test: PASS")
     return 0

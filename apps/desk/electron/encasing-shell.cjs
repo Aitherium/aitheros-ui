@@ -846,7 +846,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 5;
+  const ROLODEX_SCHEMA_VERSION = 6;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -868,7 +868,7 @@ function createEncasingShell({
     { id: "demos-hall", title: "Demos Hall", subtitle: "Living OS public demos & local AI", kind: "url", target: "https://demo.aitherium.com/", deck: "Play", favorite: false, openMode: "tab", order: 17 },
     { id: "obsidian-company-brain", title: "Obsidian Company Brain", subtitle: "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", kind: "app", target: "obsidian", deck: "Ops", favorite: true, openMode: "window", order: 18 },
     { id: "certtracker", title: "CertTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
-    { id: "microsec", title: "Aither MicroSec", subtitle: "Autonomous zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
+    { id: "microsec", title: "Aither MicroSec", subtitle: "Workspace Admin → Security — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -2777,22 +2777,15 @@ function createEncasingShell({
     if (cmd === "app.gargbot") { openGargbot(); return; }
     if (cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /certtracker|resume forge/i, { width: 1320, height: 860, title: "CertTracker & Resume Forge" }); return; }
     if (cmd === "app.microsec") {
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:8224/aitherone#microsec" : "https://app.aitherium.com/microsec";
-      const re = /microsec|127\.0\.0\.1:8224/i;
-      const opts = { width: 1320, height: 860, title: "Aither MicroSec", key: "microsec" };
-      if (platform === "linux") {
-        const launcher = loadUiLauncher("aitherone-desktop.cjs");
-        if (launcher && typeof launcher.ensureAitherOneUrl === "function") {
-          launcher.ensureAitherOneUrl().then((url) => {
-            const base = String(url || "http://127.0.0.1:8224/aitherone").split("#")[0];
-            openStandaloneApp(`${base}#microsec`, re, opts);
-          }).catch(() => {
-            openStandaloneApp(fallbackUrl, re, opts);
-          });
-          return;
-        }
-      }
-      openStandaloneApp(fallbackUrl, re, opts);
+      const targetUrl = platform === "linux"
+        ? "http://127.0.0.1:9446/?view=security"
+        : "https://aitherium.com/os/?app=workspace-admin&section=security";
+      openStandaloneApp(targetUrl, /microsec|security|workspace-admin|127\.0\.0\.1:9446/i, {
+        width: 1320,
+        height: 860,
+        title: "Aither MicroSec",
+        key: "microsec",
+      });
       return;
     }
     if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }

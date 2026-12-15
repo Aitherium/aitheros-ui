@@ -1694,6 +1694,66 @@ def collect_wifi_telemetry(*, rescan: bool = False) -> Dict[str, Any]:
     }
 
 
+def read_microsec_shield_fast(
+    rules_dir: Optional[Path] = None,
+    mode_file: Optional[Path] = None,
+    boot_status_file: Optional[Path] = None,
+    bin_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Strictly non-blocking (<5ms) MicroSec Shield snapshot from local files only (zero subprocesses)."""
+    rdir = rules_dir or Path(os.environ.get("AITHER_MICROSEC_RULES_DIR", "/etc/aither/microsec-rules"))
+    mfile = mode_file or Path(os.environ.get("AITHER_MICROSEC_MODE_FILE", str(rdir.parent / f"{rdir.name}.mode.json")))
+    bfile = boot_status_file or Path("/run/awnix-microsec/boot-status.json")
+    bpath = bin_path or Path(os.environ.get("AITHER_MICROSEC_BIN", "/usr/local/bin/awzeal-microsec"))
+
+    def _rj(p: Path) -> Dict[str, Any]:
+        if not p.is_file():
+            return {}
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+
+    mode_doc = _rj(mfile)
+    manifest = _rj(rdir / "manifest.json")
+    seal_doc = _rj(rdir / "awseal.json")
+    boot_doc = _rj(bfile)
+
+    rules_count = int(mode_doc.get("rules_count") or manifest.get("rules_count") or 0)
+    bundle_id = str(mode_doc.get("bundle_id") or manifest.get("bundle_id") or "").strip()
+    raw_mode = str(mode_doc.get("mode") or ("shadow" if rdir.is_dir() else "pending")).strip().lower()
+    mode_disp = raw_mode.capitalize() if raw_mode else "Pending"
+
+    has_seal = bool(seal_doc.get("signature") and seal_doc.get("tree_digest"))
+    if "awseal_verified" in boot_doc:
+        verified = bool(boot_doc.get("awseal_verified"))
+    else:
+        mode_digest = str(mode_doc.get("awseal_tree_digest") or "").strip()
+        seal_digest = str(seal_doc.get("tree_digest") or "").strip()
+        verified = bool(has_seal and (not mode_digest or mode_digest == seal_digest))
+
+    bin_present = bpath.is_file() or bool(shutil.which("awzeal-microsec"))
+    status = "verified" if verified else ("pending" if not has_seal else "unverified")
+    if verified:
+        label = f"awseal Verified · {rules_count} rules · {mode_disp}"
+    elif has_seal:
+        label = f"Unverified Seal · {rules_count} rules · {mode_disp}"
+    else:
+        label = f"Pending · {rules_count} rules · {mode_disp}"
+
+    return {
+        "ok": verified,
+        "verified": verified,
+        "status": status,
+        "mode": raw_mode,
+        "rules_count": rules_count,
+        "bundle_id": bundle_id,
+        "binary_present": bin_present,
+        "label": label,
+    }
+
+
 def collect_live_telemetry() -> Dict[str, Any]:
     """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
     _ensure_wayland_hypr_env()
@@ -1820,6 +1880,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
         "worker_lending": read_worker_lending(),
         "hearth_consent": read_hearth_consent(),
     }
+    microsec = read_microsec_shield_fast()
 
     return {
         "updated_at": time.time(),
@@ -1845,6 +1906,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "battery": battery,
             "snapshot": snapshot,
             "auth": auth_hw,
+            "microsec": microsec,
         },
         "mdm": mdm,
     }
@@ -1862,7 +1924,7 @@ def _default_telemetry() -> Dict[str, Any]:
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
         "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}},
-        "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}},
+        "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}, "microsec": read_microsec_shield_fast()},
         "mdm": {
             "policy": read_device_policy(),
             "mesh_target": read_mesh_target(),
@@ -3960,6 +4022,26 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     pal_row.append(pb)
                 body_box.append(pal_row)
 
+                _section_lbl("MICROSEC SHIELD")
+                ms = hw.get("microsec") or read_microsec_shield_fast()
+                ms_lbl = Gtk.Label(label=str(ms.get("label") or "Pending · 0 rules"))
+                ms_lbl.set_xalign(0.0)
+                ms_lbl.add_css_class("cc-sub")
+                body_box.append(ms_lbl)
+
+                ms_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                ms_row.set_homogeneous(True)
+                ms_check_btn = Gtk.Button(label="Check Patches")
+                ms_check_btn.add_css_class("cc-pill")
+                ms_check_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-fleet-checkin"), "run", "--trigger", "manual"]), cache.refresh_async()))
+                ms_open_btn = Gtk.Button(label="Open Mission Control → Security")
+                ms_open_btn.add_css_class("cc-pill")
+                ms_open_btn.add_css_class("accent")
+                ms_open_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-mission-control"), "--view", "security"]), _hide_window()))
+                ms_row.append(ms_check_btn)
+                ms_row.append(ms_open_btn)
+                body_box.append(ms_row)
+
                 _section_lbl("HARDWARE, SNAPSHOTS & POWER")
                 bat = hw["battery"]
                 bat_s = f"{bat['percent']}% ({bat['status']})" if bat.get("percent") is not None else ("AC Power" if bat.get("on_ac") else "Battery")
@@ -4208,6 +4290,18 @@ def run_self_test() -> int:
         assert wl["ok"] is True and wl["parallel"] == 4
         assert write_hearth_consent({"child_device": True}, home=h)["child_restricted"] is True
         assert write_worker_lending({"worker_on": True}, home=h)["ok"] is False
+        t0 = time.monotonic()
+        ms_empty = read_microsec_shield_fast(rules_dir=h / "empty-rules", mode_file=h / "empty.mode.json", boot_status_file=h / "none.json", bin_path=h / "nobin")
+        assert ms_empty["status"] == "pending" and "Pending" in ms_empty["label"]
+        rdir = h / "rules"
+        rdir.mkdir()
+        (rdir / "manifest.json").write_text(json.dumps({"bundle_id": "mpb-test", "rules_count": 10}), encoding="utf-8")
+        (rdir / "awseal.json").write_text(json.dumps({"signature": "sig1", "tree_digest": "dig1"}), encoding="utf-8")
+        mfile = h / "rules.mode.json"
+        mfile.write_text(json.dumps({"mode": "enforce", "rules_count": 10, "bundle_id": "mpb-test", "awseal_tree_digest": "dig1"}), encoding="utf-8")
+        ms_ok = read_microsec_shield_fast(rules_dir=rdir, mode_file=mfile, boot_status_file=h / "none.json", bin_path=h / "nobin")
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        assert ms_ok["verified"] is True and ms_ok["label"] == "awseal Verified · 10 rules · Enforce" and dt_ms < 200.0
     print("awnix-control-center --self-test: PASS")
     return 0
 
