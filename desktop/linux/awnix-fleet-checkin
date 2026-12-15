@@ -1481,15 +1481,35 @@ _SKIP_PACK_SUFFIXES = frozenset({".pyc", ".pyo", ".tar.gz"})
 
 
 def _read_auth_bearer(home: Path) -> Tuple[str, str]:
-    """Read Bearer token from ``AITHER_API_TOKEN`` or ``~/.aither/auth.json``."""
+    """Read Bearer token from ``AITHER_API_TOKEN`` or ``~/.aither/auth.json`` (v2 profiles + legacy flat)."""
     env_tok = (os.environ.get("AITHER_API_TOKEN") or os.environ.get("AITHER_BEARER_TOKEN") or "").strip()
     if env_tok:
         return env_tok, "env"
     auth_doc = _read_json_dict(auth_json_path(home))
-    for key in ("access_token", "token", "id_token", "jwt", "bearer"):
-        val = str(auth_doc.get(key) or "").strip()
-        if val:
-            return val, "auth.json"
+    if isinstance(auth_doc, dict):
+        profiles = auth_doc.get("profiles") if isinstance(auth_doc.get("profiles"), dict) else {}
+        if profiles:
+            active = auth_doc.get("active_profile")
+            order: List[str] = []
+            for pname in (active, "api.aitherium.com::platform", "api.aitherium.com", "portal", "cloud", *profiles.keys()):
+                if isinstance(pname, str) and pname and pname not in order:
+                    order.append(pname)
+            # Prefer non-local Aitherium platform profiles first; fall back to local only if nothing else exists
+            for skip_local in (True, False):
+                for pname in order:
+                    if skip_local and pname == "local":
+                        continue
+                    prof = profiles.get(pname)
+                    if not isinstance(prof, dict):
+                        continue
+                    for key in ("access_token", "token", "id_token", "jwt", "bearer"):
+                        val = str(prof.get(key) or "").strip()
+                        if val:
+                            return val, f"auth.json:{pname}"
+        for key in ("access_token", "token", "id_token", "jwt", "bearer"):
+            val = str(auth_doc.get(key) or "").strip()
+            if val:
+                return val, "auth.json"
     return "", ""
 
 

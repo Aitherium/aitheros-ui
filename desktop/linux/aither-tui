@@ -235,10 +235,29 @@ def ensure_fleet_nodes_config(home: Path) -> Path:
 
 def _read_aither_bearer(home: Path) -> str:
     doc = _read_json(home / ".aither" / "auth.json")
-    for key in ("access_token", "token", "bearer"):
-        val = str(doc.get(key) or "").strip()
-        if val:
-            return val
+    if isinstance(doc, dict):
+        profiles = doc.get("profiles") if isinstance(doc.get("profiles"), dict) else {}
+        if profiles:
+            active = doc.get("active_profile")
+            order: List[str] = []
+            for pname in (active, "api.aitherium.com::platform", "api.aitherium.com", "portal", "cloud", *profiles.keys()):
+                if isinstance(pname, str) and pname and pname not in order:
+                    order.append(pname)
+            for skip_local in (True, False):
+                for pname in order:
+                    if skip_local and pname == "local":
+                        continue
+                    prof = profiles.get(pname)
+                    if not isinstance(prof, dict):
+                        continue
+                    for key in ("access_token", "token", "bearer", "id_token", "jwt"):
+                        val = str(prof.get(key) or "").strip()
+                        if val:
+                            return val
+        for key in ("access_token", "token", "bearer", "id_token", "jwt"):
+            val = str(doc.get(key) or "").strip()
+            if val:
+                return val
     return ""
 
 

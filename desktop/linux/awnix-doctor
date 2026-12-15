@@ -780,11 +780,11 @@ def capture_desktop_visual_audit(
     bearer = _read_aither_auth_bearer(h)
     candidates: List[Tuple[str, str, Dict[str, str]]] = [
         (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-5070"),
-         {"Content-Type": "application/json", "Accept": "application/json"}),
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor"}),
         ("https://100.64.0.2:8150/v1/chat/completions", "aither-vision",
-         {"Content-Type": "application/json", "Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
         ("https://fusion.a30.services/v1/chat/completions", "aither-vision",
-         {"Content-Type": "application/json", "Accept": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
     ]
 
     def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
@@ -841,7 +841,25 @@ def _read_aither_auth_bearer(home: Optional[Path] = None) -> str:
         if p.is_file():
             doc = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(doc, dict):
-                for k in ("access_token", "token", "bearer"):
+                profiles = doc.get("profiles") if isinstance(doc.get("profiles"), dict) else {}
+                if profiles:
+                    active = doc.get("active_profile")
+                    order: List[str] = []
+                    for pname in (active, "api.aitherium.com::platform", "api.aitherium.com", "portal", "cloud", *profiles.keys()):
+                        if isinstance(pname, str) and pname and pname not in order:
+                            order.append(pname)
+                    for skip_local in (True, False):
+                        for pname in order:
+                            if skip_local and pname == "local":
+                                continue
+                            prof = profiles.get(pname)
+                            if not isinstance(prof, dict):
+                                continue
+                            for k in ("access_token", "token", "bearer", "id_token", "jwt"):
+                                v = str(prof.get(k) or "").strip()
+                                if v:
+                                    return v
+                for k in ("access_token", "token", "bearer", "id_token", "jwt"):
                     v = str(doc.get(k) or "").strip()
                     if v:
                         return v
@@ -900,6 +918,7 @@ def fix_with_hermes_fusion(
         hdrs = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "AitherOS/awnix-doctor",
             "X-Priority": "critical",
             "X-Caller-Priority": "0",
         }

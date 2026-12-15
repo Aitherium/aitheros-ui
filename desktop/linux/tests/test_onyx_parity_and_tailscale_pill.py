@@ -102,3 +102,49 @@ def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
 
     changed2, _ = fc.sync_antigravity_mcp_config(home, dry_run=False)
     assert changed2 is False
+
+
+def test_v2_auth_json_profile_bearer_and_fusion_user_agent(tmp_path: Path):
+    fc = _load("awnix_fc_auth_v2_test", LINUX_DIR / "awnix-fleet-checkin")
+    tui = _load("aither_tui_auth_v2_test", LINUX_DIR / "aither-tui")
+    doc = _load("awnix_doctor_auth_v2_test", LINUX_DIR / "awnix-doctor")
+
+    home = tmp_path / "home"
+    aither_dir = home / ".aither"
+    aither_dir.mkdir(parents=True)
+    v2_auth = {
+        "version": 2,
+        "active_profile": "api.aitherium.com::platform",
+        "active_tenant_id": "tnt_aitherium",
+        "profiles": {
+            "local": {"access_token": "local-loopback-tok"},
+            "api.aitherium.com::platform": {
+                "endpoint": "https://api.aitherium.com",
+                "access_token": "jwt-platform-v2-live",
+                "tenant_id": "tnt_aitherium",
+            },
+        },
+    }
+    (aither_dir / "auth.json").write_text(json.dumps(v2_auth), encoding="utf-8")
+
+    with mock.patch.dict("os.environ", {"AITHER_API_TOKEN": "", "AITHER_BEARER_TOKEN": "", "AITHER_AUTH_TOKEN": ""}):
+        tok_fc, src_fc = fc._read_auth_bearer(home)
+        assert tok_fc == "jwt-platform-v2-live"
+        assert src_fc == "auth.json:api.aitherium.com::platform"
+        assert tui._read_aither_bearer(home) == "jwt-platform-v2-live"
+        assert doc._read_aither_auth_bearer(home) == "jwt-platform-v2-live"
+
+        seen_hdrs = {}
+
+        def _fake_fusion(url, body, hdrs):
+            seen_hdrs.update(hdrs)
+            return {"ok": True, "reply": "ok", "tier": "sovereign"}
+
+        res = doc.fix_with_hermes_fusion(
+            {"counts": {"pass": 1, "warn": 0, "fail": 0}, "checks": []},
+            home=home,
+            post_fn=_fake_fusion,
+        )
+        assert res["ok"] is True
+        assert seen_hdrs.get("Authorization") == "Bearer jwt-platform-v2-live"
+        assert "AitherOS/awnix-doctor" in str(seen_hdrs.get("User-Agent") or "")
