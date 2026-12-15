@@ -419,7 +419,7 @@ WING_SHORTCUT_META: Dict[str, Dict[str, str]] = {
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
     {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
-    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "AgentDo",    "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
+    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent",      "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
     {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "Read",       "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Left: Read highlighted text or screen aloud · Right: Toggle Auto-Read on highlight", "cmd": "~/.local/bin/awnix-read-aloud toggle", "rclick_cmd": "~/.local/bin/awnix-read-aloud watch-toggle"},
     {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
     {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "code", "files", "comms", "ops"], "base": 84, "desc": "Capture screen region & ask local vision agent to explain or act", "cmd": "~/.local/bin/awnix-vision region"},
@@ -769,8 +769,8 @@ button.mmo-slot.empty-slot {
     border-bottom-color: rgba(30, 41, 59, 0.45);
 }
 button.mmo-slot.selected {
-    border: 1.5px solid #FACC15;
-    box-shadow: 0 0 8px rgba(250, 204, 21, 0.50);
+    border: 1px solid rgba(0, 229, 255, 0.72);
+    box-shadow: 0 0 6px rgba(0, 229, 255, 0.28);
 }
 button.mmo-slot.flash {
     background: linear-gradient(180deg, rgba(0, 229, 255, 0.42), rgba(124, 77, 255, 0.34));
@@ -2198,7 +2198,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
     state: Dict[str, Any] = {
         "layer": DOCK_LAYER_1,  # Default to DOCK 1/2 (live + minimized/docked windows first)
         "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 9, 5: 10},
-        "selected": 0,
+        "selected": -1,
         "active_win_addr": "",
         "active_ws_id": 1,
         "hovered_idx": -1,
@@ -3054,9 +3054,8 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                 layer_lbl.set_text("🔍 MAGNIFY")
             elif act_deck_active:
                 v_lbl = str(act_st.get("verb_label") or act_st.get("verb") or "ACTIVITY").upper()
-                d_idx = int(act_st.get("deck_index") or 0) + 1
-                d_cnt = max(1, int(act_st.get("deck_count") or 3))
-                layer_lbl.set_text(f"✦ {v_lbl} {d_idx}/{d_cnt}")
+                d_mode = str(act_st.get("deck_mode") or "ring").strip().upper()
+                layer_lbl.set_text(f"✦ {v_lbl} · {d_mode}")
             active_pip = _activity_verb_pip_index(act_st, len(pip_btns)) if act_deck_active else layer
             for i_pip, pb in enumerate(pip_btns, start=1):
                 if i_pip == active_pip:
@@ -3315,11 +3314,9 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
                     )
 
         def _hover_select(idx: int) -> None:
+            # Track hover for scroll/tooltip without freezing a permanent selected border box on mouse-out
             state["hovered_idx"] = idx
             state["hover_ts"] = time.monotonic()
-            if state["selected"] != idx:
-                state["selected"] = idx
-                _render()
 
         def _set_layer(n: int) -> None:
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
@@ -3340,7 +3337,7 @@ def _run_daemon(monitor_name: Optional[str] = None) -> int:
 
         def _activate_slot(idx: int) -> None:
             idx = max(0, min(9, int(idx)))
-            state["selected"] = idx
+            state["selected"] = -1
             _flash_slot(idx)
             mag_st = state.get("magnify_state") if isinstance(state.get("magnify_state"), dict) else _read_magnify_state()
             if bool(mag_st.get("active")) and not bool(state.get("magnify_deck_bypass")):

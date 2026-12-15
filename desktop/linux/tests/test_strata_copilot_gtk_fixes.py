@@ -173,3 +173,38 @@ def test_fullscreen_exit_clears_client_fullscreen_and_binds_f11_super_f():
     assert "bind = , F11, exec, $HOME/.local/bin/awnix-layout-mode toggle-fullscreen" in conf
 
 
+def test_topbar_window_strip_action_bar_labels_and_safe_super_3f():
+    ws = _load_script("awnix_window_strip_test", "awnix-window-strip")
+    assert ws._clean_title("chromium-browser", "AITHERIUM LIVE // 24/7 Autonomous - Chromium", 18) == "Aitherium Live"
+    assert ws._clean_title("chrome-127.0.0.1__strata-Default", "AitherStrata — Mesh File Manager", 18) == "Strata Files"
+    assert ws._clean_title("foot", "foot", 18) == "Terminal"
+    assert ws._clean_title("chromium-browser", "Google Antigravity - Chromium", 18) == "Antigravity"
+
+    wb = (LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8")
+    assert '"max-length": 22' in wb
+    assert '"max-length": 11' not in wb
+
+    rings = _load_script("awnix_activity_rings_polish_test", "awnix_activity_rings.py")
+    nav = rings.ActivityRingNavigator()
+    for verb in rings.DEFAULT_ACTIVITY_VERBS:
+        vid = verb["id"]
+        nav.focus_verb(vid)
+        slots = nav.build_deck_slots("apps")
+        for s in slots[:8]:
+            if s["action"] != "noop":
+                assert len(s["label"]) <= 9, f"{vid} slot label too long: {s['label']!r}"
+        if vid == "locate":
+            assert slots[0]["cmd"] == "~/.local/bin/awnix-strata-files"
+
+    hotbar_src = (LINUX_DIR / "awnix-mmo-hotbar").read_text(encoding="utf-8")
+    assert '"selected": -1' in hotbar_src
+    assert 'f"✦ {v_lbl} · {d_mode}"' in hotbar_src
+
+    checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '("awnix_activity_rings.py", r"awnix-mmo-hotbar($| )")' in checkin_src
+
+    gest_src = (LINUX_DIR / "awnix-gestures").read_text(encoding="utf-8")
+    assert 'hypr_dispatch("killactive"' not in gest_src
+
+
+

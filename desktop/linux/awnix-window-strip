@@ -85,19 +85,35 @@ REGULAR_BROWSER_CLASSES = {
 def _clean_title(cls: str, title: str, max_len: int) -> str:
     cl = (cls or "").strip().lower()
     t = (title or "").strip()
+    tlow = t.lower()
     if cl in REGULAR_BROWSER_CLASSES:
         t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Mozilla Firefox|Brave)$", "", t, flags=re.I)
-        if "antigravity" in t.lower():
-            t = "Web · AGY"
-        elif not t or t.lower() in ("new tab", "chromium", "google chrome"):
+        tlow = t.lower()
+        if "antigravity" in tlow:
+            t = "Antigravity"
+        elif "aitherium live" in tlow:
+            t = "Aitherium Live"
+        elif "uprizeos" in tlow:
+            t = "UprizeOS"
+        elif "linkedin" in tlow:
+            t = "LinkedIn"
+        elif tlow.endswith("/ x") or tlow == "x":
+            t = "X"
+        elif tlow.startswith("index of "):
+            t = "Downloads"
+        elif not t or tlow in ("new tab", "chromium", "google chrome"):
             t = "Browser"
     else:
         t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
-        t = re.sub(r"^Google Antigravity\s*[-—]\s*", "AGY · ", t, flags=re.I)
+        t = re.sub(r"^Google Antigravity\s*[-—]\s*", "", t, flags=re.I)
         t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
-        if "antigravity" in cl and not t.lower().startswith("agy"):
-            t = f"AGY · {t}" if t else "AGY"
-        if t.lower() == "aither — aither browser":
+        if "strata" in cl or "aitherstrata" in tlow:
+            t = "Strata Files"
+        elif cl == "foot" and (not t or tlow == "foot"):
+            t = "Terminal"
+        elif "antigravity" in cl:
+            t = t if t else "Antigravity"
+        elif tlow in ("aither — aither browser", "aither"):
             t = "Aither"
     if not t:
         t = cls or "Window"
@@ -172,7 +188,7 @@ def format_slot_payload(
     if compact:
         text = f"{ws_badge}·{ico}"
     elif unified:
-        max_ch = 10 if n_vis <= 2 else (8 if n_vis == 3 else 7)
+        max_ch = 18 if n_vis <= 2 else (15 if n_vis == 3 else 13)
         short = _clean_title(w["class"], w["title"], max_ch)
         text = f"{ico} {short}"
     else:
@@ -284,10 +300,13 @@ def main(argv: List[str]) -> int:
         if w["ws_id"] < 0:
             aws = _hypr_json("activeworkspace") or {}
             cur_ws = int(aws.get("id") or 1)
-            subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{cur_ws},address:{addr}"], check=False)
+            subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{cur_ws},address:{addr}"], check=False)
         elif w["ws_id"] > 0:
             subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
-        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{addr}"], check=False)
+        subprocess.run(
+            ["hyprctl", "--batch", f"dispatch alterzorder top,address:{addr} ; dispatch focuswindow address:{addr}"],
+            check=False,
+        )
     elif action == "minimize" and addr:
         subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
     elif action == "close" and addr:

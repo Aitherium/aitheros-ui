@@ -181,8 +181,8 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◈",
         "color": (0.20, 0.83, 0.60),
         "rolodex_apps": [
-            _node("app_shop_browser", "AitherBrowser", "Browse & compare", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
-            _node("app_shop_notes", "AitherOne", "Wishlists & budgets", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
+            _node("app_shop_browser", "Browser", "AitherBrowser — browse & compare", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
+            _node("app_shop_notes", "One", "AitherOne — wishlists & budgets", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
         ],
         "children": [
             _node(
@@ -211,9 +211,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "color": (0.93, 0.29, 0.60),
         "rolodex_apps": [
             _node("app_create_artcraft", "ArtCraft", "Edit images directly", "✎", kind="app", app_id="image-studio", cmd="~/.local/bin/artcraft"),
-            _node("app_create_iris", "Iris Studio", "Media & video forge", "◈", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media'"),
-            _node("app_create_aitherone", "AitherOne", "Docs, slides & canvas", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
-            _node("app_create_awsh", "Code Forge", "Build with agents", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
+            _node("app_create_iris", "Iris", "Iris Studio — media & video forge", "◈", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media'"),
+            _node("app_create_aitherone", "One", "AitherOne — docs, slides & canvas", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
+            _node("app_create_awsh", "Forge", "Code Forge — build with agents (awsh)", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
         ],
         "children": [
             _node(
@@ -252,9 +252,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◎",
         "color": (0.22, 0.74, 0.97),
         "rolodex_apps": [
-            _node("app_res_lyra", "Deep Research", "Lyra cited dossiers", "◎", kind="app", app_id="deep-research", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=lyra'"),
-            _node("app_res_kb", "Knowledge Base", "Local RAG & wiki", "▤", kind="app", app_id="kb", cmd="~/.local/bin/awnix-aitherone"),
-            _node("app_res_browser", "AitherBrowser", "Live web inspect", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
+            _node("app_res_lyra", "Research", "Deep Research — Lyra cited dossiers", "◎", kind="app", app_id="deep-research", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=lyra'"),
+            _node("app_res_kb", "Wiki", "Knowledge Base — local RAG & wiki", "▤", kind="app", app_id="kb", cmd="~/.local/bin/awnix-aitherone"),
+            _node("app_res_browser", "Browser", "AitherBrowser — live web inspect", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
         ],
         "children": [
             _node(
@@ -281,9 +281,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◉",
         "color": (0.98, 0.44, 0.52),
         "rolodex_apps": [
-            _node("app_news_sb", "ShadowBroker", "Live OSINT pulse", "◉", kind="app", app_id="shadowbroker", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=shadowbroker'"),
+            _node("app_news_sb", "OSINT", "ShadowBroker — live OSINT pulse", "◉", kind="app", app_id="shadowbroker", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=shadowbroker'"),
             _node("app_news_brief", "Briefing", "Executive digest", "◫", kind="app", app_id="briefing", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=briefing'"),
-            _node("app_news_hera", "Hera Wire", "Newsroom agent", "✦", kind="app", app_id="agents", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=hera'"),
+            _node("app_news_hera", "Hera", "Hera Wire — newsroom agent", "✦", kind="app", app_id="agents", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=agents&tab=talk&agent=hera'"),
         ],
         "children": [
             _node("news_brief", "Today's Brief", "5-bullet signal", "◫", prompt="Give me a crisp 5-bullet world and tech briefing with zero fluff"),
@@ -300,8 +300,8 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "▶",
         "color": (0.00, 0.90, 1.00),
         "rolodex_apps": [
-            _node("app_watch_browser", "AitherBrowser", "Full web player", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
-            _node("app_watch_media", "Media Deck", "Local & fleet video", "▶", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=media'"),
+            _node("app_watch_browser", "Browser", "AitherBrowser — full web player", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
+            _node("app_watch_media", "Media", "Media Deck — local & fleet video", "▶", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=media'"),
         ],
         "children": [
             _node(
@@ -339,9 +339,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "♪",
         "color": (0.72, 0.56, 0.98),
         "rolodex_apps": [
-            _node("app_listen_voice", "Voice Room", "Talk with Aither", "◉", kind="app", app_id="comms", cmd="~/.local/bin/awnix-mission-control"),
-            _node("app_listen_read", "Read Aloud", "TTS screen reader", "♪", kind="cmd", cmd="~/.local/bin/awnix-read-aloud toggle"),
-            _node("app_listen_sound", "Eusyra Sound", "Music & mixes", "♫", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app https://eusyra.aitherium.com"),
+            _node("app_listen_voice", "Voice", "Voice Room — talk with Aither", "◉", kind="app", app_id="comms", cmd="~/.local/bin/awnix-mission-control"),
+            _node("app_listen_read", "Read", "Read Aloud — TTS screen reader", "♪", kind="cmd", cmd="~/.local/bin/awnix-read-aloud toggle"),
+            _node("app_listen_sound", "Eusyra", "Eusyra Sound — music & mixes", "♫", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app https://eusyra.aitherium.com"),
         ],
         "children": [
             _node("listen_focus", "Focus Mix", "Deep-work sound", "♪", prompt="Start a low-distraction focus soundscape for deep work"),
@@ -358,8 +358,8 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◫",
         "color": (0.29, 0.87, 0.50),
         "rolodex_apps": [
-            _node("app_read_aitherone", "AitherOne", "Docs & knowledge", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
-            _node("app_read_mail", "AitherMail", "Sovereign inbox", "✉", kind="app", app_id="comms", cmd="~/.local/bin/awnix-proton-mail"),
+            _node("app_read_aitherone", "One", "AitherOne — docs & knowledge", "◫", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
+            _node("app_read_mail", "Mail", "AitherMail — sovereign inbox", "✉", kind="app", app_id="comms", cmd="~/.local/bin/awnix-proton-mail"),
             _node("app_read_docs", "Docs", "Manuals & specs", "▤", kind="app", app_id="docs", cmd="~/.local/bin/awnix-manual"),
         ],
         "children": [
@@ -377,10 +377,10 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "⚙",
         "color": (0.96, 0.62, 0.04),
         "rolodex_apps": [
-            _node("app_fix_awsh", "awsh Terminal", "Agent debugger", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
-            _node("app_fix_doctor", "System Doctor", "Health & diagnostics", "✓", kind="app", app_id="services", cmd="~/.local/bin/awnix-doctor"),
+            _node("app_fix_awsh", "awsh", "awsh Terminal — agent debugger", ">_", kind="app", app_id="terminal", cmd="foot --app-id=aither-tui --title='Aither TUI (awsh)' -e ~/.local/bin/aither-tui"),
+            _node("app_fix_doctor", "Doctor", "System Doctor — health & diagnostics", "✓", kind="app", app_id="services", cmd="~/.local/bin/awnix-doctor"),
             _node("app_fix_artcraft", "ArtCraft", "Fix an image", "✎", kind="app", app_id="image-studio", cmd="~/.local/bin/artcraft"),
-            _node("app_fix_ctrl", "Control Center", "Wi-Fi · Mesh · GPU", "⚙", kind="app", app_id="control", cmd="~/.local/bin/awnix-control-center"),
+            _node("app_fix_ctrl", "Controls", "Control Center — Wi-Fi · Mesh · GPU", "⚙", kind="app", app_id="control", cmd="~/.local/bin/awnix-control-center"),
         ],
         "children": [
             _node(
@@ -408,9 +408,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "⌖",
         "color": (0.38, 0.72, 1.00),
         "rolodex_apps": [
-            _node("app_loc_files", "Strata Files", "Local & mesh files", "▤", kind="app", app_id="my-files", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=my-files'"),
-            _node("app_loc_palette", "Quick Search", "Files · Clips · Apps", "⌕", kind="cmd", cmd="~/.local/bin/awnix-palette"),
-            _node("app_loc_mesh", "AitherMesh", "Fleet & laptops", "◉", kind="app", app_id="netmon", cmd="~/.local/bin/awnix-control-center"),
+            _node("app_loc_files", "Strata", "AitherStrata Mesh File Manager (:9445)", "▤", kind="app", app_id="my-files", cmd="~/.local/bin/awnix-strata-files"),
+            _node("app_loc_palette", "Search", "Quick Search — Files · Clips · Apps", "⌕", kind="cmd", cmd="~/.local/bin/awnix-palette"),
+            _node("app_loc_mesh", "Mesh", "AitherMesh — fleet & laptops", "◉", kind="app", app_id="netmon", cmd="~/.local/bin/awnix-control-center"),
         ],
         "children": [
             _node("loc_files", "Find a File", "Local + Strata", "▤", kind="cmd", cmd="~/.local/bin/awnix-palette --files"),
@@ -427,9 +427,9 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◌",
         "color": (0.55, 0.45, 0.98),
         "rolodex_apps": [
-            _node("app_soc_chat", "AitherChat", "DMs & rooms", "✦", kind="app", app_id="dm", cmd="~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats"),
-            _node("app_soc_relay", "Relay Commons", "Live channels", "◉", kind="app", app_id="relay", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=relay'"),
-            _node("app_soc_comms", "Comms Hub", "Unified threads", "◌", kind="app", app_id="comms", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=comms'"),
+            _node("app_soc_chat", "Chat", "AitherChat — DMs & rooms", "✦", kind="app", app_id="dm", cmd="~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats"),
+            _node("app_soc_relay", "Relay", "Relay Commons — live channels", "◉", kind="app", app_id="relay", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=relay'"),
+            _node("app_soc_comms", "Comms", "Comms Hub — unified threads", "◌", kind="app", app_id="comms", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=comms'"),
         ],
         "children": [
             _node("soc_dms", "Unread Messages", "Catch up fast", "◌", prompt="Summarize my unread messages across AitherChat and Relay"),
@@ -446,7 +446,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "icon": "◇",
         "color": (0.98, 0.80, 0.18),
         "rolodex_apps": [
-            _node("app_fin_tax", "Tax Desk", "1040 & deductions", "◫", kind="app", app_id="tax-desk", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=tax-desk'"),
+            _node("app_fin_tax", "Tax", "Tax Desk — 1040 & deductions", "◫", kind="app", app_id="tax-desk", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=tax-desk'"),
             _node("app_fin_aitherone", "Sheets", "Budgets & models", "▦", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
         ],
         "children": [

@@ -389,11 +389,16 @@ def _evdev_keys_held(keycodes: tuple[int, ...]) -> bool | None:
     return False if any_ok else None
 
 
-def _read_mod_state(path: Path, max_age_s: float = 15.0) -> bool:
-    """Read Hyprland non-consuming bindn/bindnr modifier state file with stale-hold safety timeout."""
+def _read_mod_state(path: Path, max_age_s: float = 0.65) -> bool:
+    """Read Hyprland non-consuming bindn/bindnr modifier state file with tight stale-hold safety timeout."""
     try:
         st = path.stat()
         if (time.time() - st.st_mtime) > max_age_s:
+            try:
+                if path.read_text().strip() == "1":
+                    path.write_text("0")
+            except OSError:
+                pass
             return False
         return path.read_text().strip() == "1"
     except OSError:
@@ -404,14 +409,14 @@ def _is_super_held() -> bool:
     hw = _evdev_keys_held((_KEY_LEFTMETA, _KEY_RIGHTMETA))
     if hw is not None:
         return hw
-    return _read_mod_state(SUPER_STATE_FILE, max_age_s=1.6)
+    return _read_mod_state(SUPER_STATE_FILE, max_age_s=0.65)
 
 
 def _is_shift_held() -> bool:
     hw = _evdev_keys_held((_KEY_LEFTSHIFT, _KEY_RIGHTSHIFT))
     if hw is not None:
         return hw and _is_super_held()
-    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=1.6) and _is_super_held()
+    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=0.65) and _is_super_held()
 
 
 def query_touchpad_abs_bounds(fd: int) -> tuple[float, float]:
@@ -1182,8 +1187,11 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                     "fi'",
                 )
             elif d == "D":
-                _osd("✕ Close Active Window")
-                hypr_dispatch("killactive", "")
+                if _has_workspace_fullscreen():
+                    hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
+                else:
+                    _osd("◫ Center Window")
+                    hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap center")
             return
         if fingers >= 4:
             if d == "L":
