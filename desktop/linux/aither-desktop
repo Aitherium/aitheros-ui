@@ -1877,6 +1877,25 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
 _LAST_AWDESK_CONVERGED_PID: Optional[int] = None
 
 
+def _desk_display_prefs(home: Optional[Path] = None) -> tuple[bool, bool]:
+    """Return (want_avatar, want_fairy) from ~/.config/Desk/avatar-dock.json (default both)."""
+    h = home or HOME
+    dock_path = h / ".config" / "Desk" / "avatar-dock.json"
+    mode = "both"
+    if dock_path.is_file():
+        try:
+            raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                m = str(raw.get("displayMode") or "both").strip().lower()
+                if m in ("both", "avatar", "fairy", "orb", "off", "none", "hidden"):
+                    mode = m
+        except Exception:
+            pass
+    want_avatar = mode in ("both", "avatar")
+    want_fairy = mode in ("both", "fairy", "orb")
+    return want_avatar, want_fairy
+
+
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
@@ -1893,9 +1912,12 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     if comp_path.is_file():
         try:
             raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(raw, dict) and (raw.get("avatarHidden") is not True or raw.get("companion") != "fairy"):
-                raw["avatarHidden"] = True
-                raw["companion"] = "fairy"
+            want_avatar, want_fairy = _desk_display_prefs(h)
+            target_hidden = not want_avatar
+            target_comp = "both" if (want_avatar and want_fairy) else ("avatar" if want_avatar else "fairy")
+            if isinstance(raw, dict) and (raw.get("avatarHidden") is not target_hidden or raw.get("companion") != target_comp):
+                raw["avatarHidden"] = target_hidden
+                raw["companion"] = target_comp
                 _atomic_write(comp_path, json.dumps(raw, separators=(",", ":")))
                 changed["companion_json"] = True
         except Exception:
@@ -1909,8 +1931,9 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
             raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 dirty = False
+                _wa, _wf = _desk_display_prefs(h)
                 for k, v in (
-                    ("visible", False),
+                    ("visible", _wf),
                     ("swarm", False),
                     ("cluster", False),
                     ("desktopRing", False),
@@ -2023,7 +2046,8 @@ def _ensure_headless_awdesk_bridge() -> bool:
     env = _hypr_env()
     env.setdefault("DISPLAY", ":0")
     env["AWDESK_NO_UPDATE"] = "1"
-    env["AWDESK_DISABLE_ORB"] = "1"
+    _wa_e, _wf_e = _desk_display_prefs()
+    env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
     try:
@@ -2041,9 +2065,17 @@ def _ensure_headless_awdesk_bridge() -> bool:
 def _enforce_fairy_pins() -> int:
     env = _hypr_env()
     pinned = 0
+    want_avatar, want_fairy = _desk_display_prefs()
     muted_titles = {"Aither swarm", "Aither nudge"}
-    if not is_unified_shell_enabled():
-        muted_titles.update({"Aither spirit", "Aither"})
+    visible_desk_titles = set()
+    if want_avatar:
+        visible_desk_titles.add("Aither")
+    elif not is_unified_shell_enabled():
+        muted_titles.add("Aither")
+    if want_fairy:
+        visible_desk_titles.add("Aither spirit")
+    elif not is_unified_shell_enabled():
+        muted_titles.add("Aither spirit")
     try:
         out = subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
         for c in json.loads(out or "[]"):
@@ -2054,6 +2086,20 @@ def _enforce_fairy_pins() -> int:
                 subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 subprocess.run(["hyprctl", "dispatch", "alterzorder", f"top,address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 pinned += 1
+            elif cls == "desk" and title in visible_desk_titles and addr:
+                ws_name = str((c.get("workspace") or {}).get("name") or "")
+                if ws_name == "special:desk-nudge-muted":
+                    try:
+                        aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
+                        target_ws = str(aw.get("id") or "1")
+                    except Exception:
+                        target_ws = "1"
+                    subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if not c.get("floating"):
+                    subprocess.run(["hyprctl", "dispatch", "setfloating", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if not c.get("pinned"):
+                    subprocess.run(["hyprctl", "dispatch", "pin", f"address:{addr}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    pinned += 1
             elif cls == "desk" and title in muted_titles and addr:
                 ws_name = str((c.get("workspace") or {}).get("name") or "")
                 is_pinned = bool(c.get("pinned"))

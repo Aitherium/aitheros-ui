@@ -2771,7 +2771,10 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
             freqs = np.fft.rfftfreq(min(sig.size, 32768), d=1.0 / SAMPLE_RATE)
             e_low = float(np.sum(spec[(freqs >= 75.0) & (freqs < 260.0)]))
             e_mid = float(np.sum(spec[(freqs >= 260.0) & (freqs < 3400.0)])) + 1e-12
-            if (e_low / e_mid) < 0.022 and _is_media_playing_local():
+            # Laptop MEMS mics naturally roll off <260Hz; never drop close-range near-field owner speech
+            # (snr >= 10.5 dB & d <= 1.6m) or active conversations here — wake-word gate filters media speech.
+            nearfield_owner = active_convo or (snr_db >= 10.5 and est_d <= 1.6)
+            if (e_low / e_mid) < 0.022 and _is_media_playing_local() and not nearfield_owner:
                 return False, "local_media_speaker_playback"
     except Exception:
         pass
@@ -2820,6 +2823,8 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
             # even when no media is playing; never silently drop the owner's live voice when idle.
             if not allow and verdict == "REJECT_PHONE_PLAYBACK" and not media_now:
                 return True, "mems_mic_pass_no_media"
+            if not allow and verdict in ("REJECT_PHONE_PLAYBACK", "REJECT_MEDIA_BACKGROUND") and (active_convo or (snr_db >= 10.5 and est_d <= 1.6)):
+                return True, "nearfield_mems_pass"
             return allow, verdict
     except Exception:
         pass
@@ -6289,7 +6294,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
             floor_db = round(20.0 * _m.log10(floor_lin), 2)
             snr_db, est_d = _hearth_estimate_distance(rms_db, floor_db, _ROOM_EAR._mic_gain_offset_db)
             arrival_ms = round(time.time() * 1000.0, 2)
-            ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo)
+            ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo, snr_db=snr_db, est_d=est_d)
             bio_strong = ok_bio and verdict not in ("offline_fallback", "no_cloud_token", "short_pass")
             _LAST_ACOUSTIC.update({
                 "rms_db": rms_db,
