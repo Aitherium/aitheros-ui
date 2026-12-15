@@ -2,8 +2,32 @@
 # Single-instance launcher for AitherOS Command Center (:9446).
 # Pulls an existing Command Center window out of special:hotbar / special:minimized
 # onto the active workspace and focuses it instead of leaving it invisible in the background.
-# Pass --new to explicitly open a second window.
+# Pass --new to explicitly open a second window, or --view <name> (e.g. security, ops, fleet)
+# to open a specific native Mission Control view directly.
 set -euo pipefail
+
+VIEW=""
+FORCE_NEW=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --new)
+            FORCE_NEW=1
+            shift
+            ;;
+        --view)
+            VIEW="${2:-}"
+            shift 2 || break
+            ;;
+        --view=*)
+            VIEW="${1#--view=}"
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+VIEW="$(printf '%s' "$VIEW" | tr -cd 'a-zA-Z0-9_-')"
 
 if ! curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1; then
     MC_BIN="$HOME/.local/bin/awnix-mission-control-server"
@@ -16,7 +40,16 @@ if ! curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1; then
     done
 fi
 
-if [ "${1:-}" != "--new" ] && command -v hyprctl >/dev/null 2>&1; then
+if [ -n "$VIEW" ]; then
+    TARGET_URL="http://127.0.0.1:9446/?view=${VIEW}"
+    if [ -x "$HOME/.local/bin/awnix-open-app" ]; then
+        exec "$HOME/.local/bin/awnix-open-app" "$TARGET_URL" "mission-control-${VIEW}"
+    fi
+    chromium-browser --ozone-platform=wayland --disable-pinch --app="$TARGET_URL" >/dev/null 2>&1 &
+    exit 0
+fi
+
+if [ "$FORCE_NEW" -eq 0 ] && command -v hyprctl >/dev/null 2>&1; then
     RECALL_CMD="$(hyprctl clients -j 2>/dev/null | python3 -c '
 import json, subprocess, sys
 try:

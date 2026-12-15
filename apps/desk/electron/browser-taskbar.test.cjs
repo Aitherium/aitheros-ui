@@ -290,3 +290,11 @@ test("browser-window re-seats the avatar only when the layout really changed", (
   assert.match(body, /if \(layoutChanged\b/);
   assert.doesNotMatch(body, /^\s{2}notifyGeometry\("layout"\);/m, "no unconditional notify");
 });
+
+test("browser-window suppresses redundant inner taskbar on awnix Linux Hyprland and enforces >= 960x620 min size", () => {
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "browser-window.cjs"), "utf8");
+  assert.match(src, /function isInnerTaskbarSuppressedByOs\(/);
+  assert.match(src, /HYPRLAND_INSTANCE_SIGNATURE/);
+  assert.match(src, /minWidth:\s*960/);
+  assert.match(src, /minHeight:\s*620/);
+});

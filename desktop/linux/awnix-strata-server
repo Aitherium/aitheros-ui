@@ -14,6 +14,7 @@ Replaces bright-white Thunar with a fast, local + AitherMesh-connected file mana
 from __future__ import annotations
 
 import datetime
+import gzip
 import html
 import http.server
 import json
@@ -26,12 +27,14 @@ import socketserver
 import ssl
 import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -43,6 +46,8 @@ INBOX_DIR = HOME / "Downloads" / "StrataInbox"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus"}
+ARCHIVE_EXTS = {".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar"}
+ARCHIVE_COMPOUND_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4")
 TEXT_EXTS = {
     ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".jsonc",
     ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".sh", ".bash", ".zsh",
@@ -63,9 +68,226 @@ def _human_size(n: int) -> str:
     return f"{n} B"
 
 
+def _is_archive_path(p: Path) -> bool:
+    low = p.name.lower()
+    if any(low.endswith(s) for s in ARCHIVE_COMPOUND_SUFFIXES):
+        return True
+    return p.suffix.lower() in ARCHIVE_EXTS
+
+
+def _archive_stem(p: Path) -> str:
+    low = p.name.lower()
+    for suf in ARCHIVE_COMPOUND_SUFFIXES:
+        if low.endswith(suf):
+            return p.name[: -len(suf)] or p.stem
+    return p.stem or p.name
+
+
+def _unique_path(parent: Path, name: str, suffix: str = "") -> Path:
+    cand = parent / f"{name}{suffix}"
+    if not cand.exists():
+        return cand
+    idx = 2
+    while True:
+        cand = parent / f"{name}_{idx}{suffix}"
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _safe_extract_target(dest_root: Path, member_name: str) -> Path:
+    """Resolve an archive member path inside dest_root, blocking zip-slip / tar-slip escapes."""
+    clean = str(member_name or "").replace("\\", "/").lstrip("/")
+    parts = [seg for seg in clean.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise ValueError(f"Blocked path traversal in archive entry: {member_name}")
+    root_res = dest_root.resolve()
+    target = (root_res.joinpath(*parts)).resolve() if parts else root_res
+    if target != root_res and not target.is_relative_to(root_res):
+        raise ValueError(f"Archive entry escapes destination: {member_name}")
+    return target
+
+
+def _list_archive_preview(p: Path, limit: int = 80) -> str:
+    low = p.name.lower()
+    lines: List[str] = []
+    try:
+        if low.endswith(".zip") or zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p, "r") as zf:
+                infos = zf.infolist()
+                lines.append(f"ZIP archive · {len(infos)} entries")
+                lines.append("─" * 38)
+                for info in infos[:limit]:
+                    sz = "DIR" if info.is_dir() else _human_size(info.file_size)
+                    lines.append(f"{sz:>9}  {info.filename}")
+                if len(infos) > limit:
+                    lines.append(f"… (+{len(infos) - limit} more entries)")
+            return "\n".join(lines)
+        if any(low.endswith(s) for s in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            with tarfile.open(p, "r:*") as tf:
+                members = tf.getmembers()
+                lines.append(f"TAR archive · {len(members)} entries")
+                lines.append("─" * 38)
+                for m in members[:limit]:
+                    sz = "DIR" if m.isdir() else _human_size(m.size)
+                    lines.append(f"{sz:>9}  {m.name}")
+                if len(members) > limit:
+                    lines.append(f"… (+{len(members) - limit} more entries)")
+            return "\n".join(lines)
+        return f"Archive: {p.name} ({_human_size(p.stat().st_size)})\nClick Extract to unpack."
+    except Exception as exc:
+        return f"Archive preview unavailable: {exc}"
+
+
+def _extract_archive(src: Path, mode: str = "folder") -> Dict[str, Any]:
+    """Safely extract zip/tar/tgz/gz/7z/rar archives into <stem>/ (mode='folder') or parent dir (mode='here')."""
+    if not src.is_file():
+        return {"ok": False, "error": f"Archive not found: {src.name}"}
+    low = src.name.lower()
+    mode_norm = "here" if str(mode or "").strip().lower() == "here" else "folder"
+    stem = _archive_stem(src)
+
+    def _choose_dest(top_roots: List[str]) -> Tuple[Path, bool]:
+        """Return (extract_base, strip_none); avoid double-nesting <stem>/<stem>/ when archive already has a single top folder."""
+        if mode_norm == "here":
+            return src.parent, False
+        uniq_roots = {r.strip("/") for r in top_roots if r.strip("/")}
+        if len(uniq_roots) == 1:
+            only = next(iter(uniq_roots))
+            if not (src.parent / only).exists():
+                return src.parent, True
+        dest = _unique_path(src.parent, stem)
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest, False
+
+    if low.endswith(".zip") or zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src, "r") as zf:
+            infos = zf.infolist()
+            top_roots = [i.filename.split("/", 1)[0] for i in infos if i.filename and not i.filename.startswith("__MACOSX")]
+            dest_root, single_root_in_parent = _choose_dest(top_roots)
+            count = 0
+            for info in infos:
+                if not info.filename or info.filename.startswith("__MACOSX/"):
+                    continue
+                out_path = _safe_extract_target(dest_root, info.filename)
+                if info.is_dir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as rfh, out_path.open("wb") as wfh:
+                        shutil.copyfileobj(rfh, wfh)
+                    unix_mode = (info.external_attr >> 16) & 0o777
+                    if unix_mode:
+                        try:
+                            os.chmod(out_path, unix_mode)
+                        except OSError:
+                            pass
+                    count += 1
+            reveal = (dest_root / next(iter({r for r in top_roots if r}))) if (single_root_in_parent and top_roots) else dest_root
+            return {
+                "ok": True,
+                "dest": str(reveal),
+                "extracted_count": count,
+                "msg": f"Extracted {count} file{'s' if count != 1 else ''} → {reveal.name}/",
+            }
+
+    if any(low.endswith(s) for s in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+        with tarfile.open(src, "r:*") as tf:
+            members = tf.getmembers()
+            top_roots = [m.name.lstrip("./").split("/", 1)[0] for m in members if m.name and m.name not in (".", "./")]
+            dest_root, single_root_in_parent = _choose_dest(top_roots)
+            count = 0
+            for m in members:
+                if not m.name or m.name in (".", "./"):
+                    continue
+                if m.issym() or m.islnk() or m.isdev():
+                    continue
+                out_path = _safe_extract_target(dest_root, m.name)
+                if m.isdir():
+                    out_path.mkdir(parents=True, exist_ok=True)
+                elif m.isfile():
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(m)
+                    if src_fh is not None:
+                        with src_fh, out_path.open("wb") as wfh:
+                            shutil.copyfileobj(src_fh, wfh)
+                        if m.mode:
+                            try:
+                                os.chmod(out_path, m.mode & 0o777)
+                            except OSError:
+                                pass
+                        count += 1
+            reveal = (dest_root / next(iter({r for r in top_roots if r}))) if (single_root_in_parent and top_roots) else dest_root
+            return {
+                "ok": True,
+                "dest": str(reveal),
+                "extracted_count": count,
+                "msg": f"Extracted {count} file{'s' if count != 1 else ''} → {reveal.name}/",
+            }
+
+    if low.endswith(".tar.zst"):
+        dest_root = src.parent if mode_norm == "here" else _unique_path(src.parent, stem)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(["tar", "--zstd", "-xf", str(src), "-C", str(dest_root)], capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            return {"ok": False, "error": (res.stderr or res.stdout or "tar --zstd failed").strip()[:180]}
+        return {"ok": True, "dest": str(dest_root), "msg": f"Extracted {src.name} → {dest_root.name}/"}
+
+    if low.endswith(".gz"):
+        out_file = _unique_path(src.parent, stem)
+        with gzip.open(src, "rb") as rfh, out_file.open("wb") as wfh:
+            shutil.copyfileobj(rfh, wfh)
+        return {"ok": True, "dest": str(out_file), "extracted_count": 1, "msg": f"Decompressed → {out_file.name}"}
+
+    if low.endswith((".7z", ".rar")):
+        dest_root = src.parent if mode_norm == "here" else _unique_path(src.parent, stem)
+        dest_root.mkdir(parents=True, exist_ok=True)
+        tool = shutil.which("7z") or shutil.which("7za") or shutil.which("bsdtar") or shutil.which("unrar")
+        if not tool:
+            return {"ok": False, "error": f"No extractor found for {src.suffix} (install p7zip or bsdtar)"}
+        cmd = [tool, "x", "-y", f"-o{dest_root}", str(src)] if os.path.basename(tool).startswith("7z") else (
+            [tool, "-xf", str(src), "-C", str(dest_root)] if os.path.basename(tool) == "bsdtar" else [tool, "x", "-o+", str(src), str(dest_root)]
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            return {"ok": False, "error": (res.stderr or res.stdout or "Archive extraction failed").strip()[:180]}
+        return {"ok": True, "dest": str(dest_root), "msg": f"Extracted {src.name} → {dest_root.name}/"}
+
+    return {"ok": False, "error": f"Unsupported archive format: {src.name}"}
+
+
+def _compress_to_zip(src: Path) -> Dict[str, Any]:
+    """Compress a file or folder into a sibling .zip archive."""
+    if not src.exists():
+        return {"ok": False, "error": f"Path not found: {src.name}"}
+    base_name = src.name if src.is_dir() else src.stem
+    out_zip = _unique_path(src.parent, base_name, ".zip")
+    count = 0
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        if src.is_file():
+            zf.write(src, arcname=src.name)
+            count = 1
+        else:
+            root_parent = src.parent
+            for dirpath, _dirnames, filenames in os.walk(src):
+                dp = Path(dirpath)
+                if not filenames:
+                    rel_dir = str(dp.relative_to(root_parent)).replace("\\", "/") + "/"
+                    zf.writestr(rel_dir, b"")
+                for fn in filenames:
+                    fp = dp / fn
+                    if fp.is_symlink():
+                        continue
+                    zf.write(fp, arcname=str(fp.relative_to(root_parent)).replace("\\", "/"))
+                    count += 1
+    return {"ok": True, "path": str(out_zip), "count": count, "msg": f"Compressed {count} item{'s' if count != 1 else ''} → {out_zip.name}"}
+
+
 def _file_kind(p: Path, is_dir: bool) -> str:
     if is_dir:
         return "dir"
+    if _is_archive_path(p):
+        return "archive"
     ext = p.suffix.lower()
     if ext in IMAGE_EXTS:
         return "image"
@@ -219,6 +441,7 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
                     "name": name,
                     "path": str(p),
                     "is_dir": is_dir,
+                    "is_archive": (not is_dir) and _is_archive_path(p),
                     "is_link": entry.is_symlink(),
                     "kind": kind,
                     "ext": p.suffix.lower().lstrip("."),
@@ -307,7 +530,12 @@ def _strata_probe_urls() -> List[str]:
     env_url = os.environ.get("AITHER_STRATA_URL", "").strip().rstrip("/")
     if env_url:
         urls.append(env_url)
-    for default_url in ("https://127.0.0.1:8114", "https://100.64.0.2:8114"):
+    for default_url in (
+        "https://127.0.0.1:8136",
+        "https://100.64.0.2:8136",
+        "https://127.0.0.1:8114",
+        "https://100.64.0.2:8114",
+    ):
         if default_url not in urls:
             urls.append(default_url)
     return urls
@@ -374,12 +602,17 @@ def _count_local_objects(root: Path, limit: int = 5000) -> int:
     return count
 
 
-def _probe_strata_service(timeout: float = 0.65) -> Tuple[bool, str, Dict[str, Any], List[str]]:
+def _probe_strata_service(timeout: float = 4.5) -> Tuple[bool, str, Dict[str, Any], List[str]]:
     probed = _strata_probe_urls()
     for base in probed:
-        for suffix in ("/api/tiers", "/v1/tiers", "/health"):
+        for suffix in ("/health", "/api/tiers"):
             res = _http_get_json(f"{base}{suffix}", timeout=timeout)
             if res is not None:
+                # If /health succeeded, opportunistically fetch /api/tiers for live tier stats
+                if suffix == "/health":
+                    tiers_res = _http_get_json(f"{base}/api/tiers", timeout=timeout)
+                    if tiers_res is not None:
+                        res = tiers_res
                 return True, base, res, probed
     return False, "", {}, probed
 
@@ -390,7 +623,7 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
         if not force and _TIERS_CACHE["data"] is not None and (now - _TIERS_CACHE["ts"]) < 10.0:
             return _TIERS_CACHE["data"]
 
-    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "0.65"))
+    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "4.5"))
     strata_online, strata_url, remote_data, probed = _probe_strata_service(timeout=timeout)
 
     try:
@@ -439,7 +672,7 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
 
     def _remote_tier_card(tier_key: str, label: str) -> Dict[str, Any]:
         if not strata_online:
-            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8114 (offline)")
+            return _build_card(tier_key, label, "offline", 0, 0, 0, "strata:8136 (offline)")
         rt = remote_by_tier.get(tier_key, {})
         st = str(rt.get("status") or "online")
         used_b = int(rt.get("used_bytes") or 0)
@@ -926,6 +1159,60 @@ HTML_PAGE = r"""<!doctype html>
     box-shadow: 0 8px 30px rgba(0,0,0,0.6); display: none; z-index: 99;
   }
 
+  /* Native Obsidian Right-Click Context Menu */
+  .ctx-menu {
+    position: fixed; display: none; min-width: 232px; max-width: 290px;
+    background: rgba(12, 14, 19, 0.98);
+    border: 1px solid rgba(0, 229, 255, 0.30);
+    border-top: 2px solid var(--cyan);
+    border-radius: 8px;
+    padding: 5px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255,255,255,0.04);
+    backdrop-filter: blur(18px);
+    z-index: 250;
+    user-select: none;
+  }
+  .ctx-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .ctx-hdr {
+    padding: 5px 9px 6px;
+    font-size: 10.5px; font-weight: 600; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-bottom: 1px solid rgba(148,163,184,0.12);
+    margin-bottom: 3px;
+  }
+  .ctx-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--text);
+    padding: 6px 9px; font-size: 12px; text-align: left; cursor: pointer;
+    font-family: inherit;
+  }
+  .ctx-item:hover {
+    background: rgba(0, 229, 255, 0.12);
+    border-color: rgba(0, 229, 255, 0.28);
+    color: #FFFFFF;
+  }
+  .ctx-item.primary {
+    background: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.38);
+    color: var(--cyan);
+    font-weight: 600;
+  }
+  .ctx-item.primary:hover {
+    background: rgba(0, 229, 255, 0.24);
+    color: #FFFFFF;
+  }
+  .ctx-item.danger { color: #FCA5A5; }
+  .ctx-item.danger:hover {
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.36);
+    color: #FECACA;
+  }
+  .ctx-lbl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ctx-ic { width: 15px; text-align: center; opacity: 0.9; font-style: normal; }
+  .ctx-kbd { font-size: 10px; color: var(--muted); opacity: 0.85; }
+  .ctx-sep { height: 1px; background: rgba(148,163,184,0.12); margin: 3px 4px; }
+
   /* === AitherOS Obsidian Responsive & Dark Scrollbars === */
   * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.28) #06080E; }
   ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1031,6 +1318,8 @@ HTML_PAGE = r"""<!doctype html>
     </section>
     <div class="subbar">
       <button class="btn primary" id="btn-mkdir">+ New Folder</button>
+      <button class="btn primary" id="btn-extract" style="display:none" title="1-click extract archive into folder">⇪ Extract</button>
+      <button class="btn" id="btn-compress" title="Compress selected file or folder to .zip">📦 Zip</button>
       <button class="btn" id="btn-rename">✎ Rename</button>
       <button class="btn" id="btn-dup">⧉ Duplicate</button>
       <button class="btn danger" id="btn-trash">⌫ Trash</button>
@@ -1055,10 +1344,12 @@ HTML_PAGE = r"""<!doctype html>
       <div id="insp-name" style="font-weight:700;font-size:14px;word-break:break-word">No selection</div>
       <div class="kv" id="insp-kv"></div>
       <div class="act-grid">
+        <button class="btn primary" id="act-extract" style="display:none;grid-column:1 / -1;justify-content:center">⇪ Extract Archive (1-Click)</button>
         <button class="btn primary" id="act-open">↗ Open</button>
         <button class="btn" id="act-copy">⎘ Copy</button>
+        <button class="btn" id="act-compress">📦 Zip</button>
         <button class="btn violet" id="act-iris">✦ Edit w/ Iris</button>
-        <button class="btn" id="act-term">>_ Term</button>
+        <button class="btn" id="act-term" style="grid-column:1 / -1;justify-content:center">>_ Open Terminal</button>
       </div>
       <div class="tokengate-box" id="tokengate-panel">
         <div class="tg-hdr">
@@ -1094,6 +1385,7 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="ctx-menu" id="ctx-menu" role="menu" aria-label="File Actions"></div>
 
 <script>
 const state = {
@@ -1448,6 +1740,12 @@ function renderItems() {
       `;
       t.onclick = () => selectItem(it);
       t.ondblclick = () => openItem(it);
+      t.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectItem(it);
+        showContextMenu(e.clientX, e.clientY, it);
+      });
       makeItemDraggable(t, it);
       g.appendChild(t);
     });
@@ -1471,6 +1769,12 @@ function renderItems() {
       `;
       r.onclick = () => selectItem(it);
       r.ondblclick = () => openItem(it);
+      r.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectItem(it);
+        showContextMenu(e.clientX, e.clientY, it);
+      });
       makeItemDraggable(r, it);
       l.appendChild(r);
     });
@@ -1481,6 +1785,11 @@ function renderItems() {
 async function selectItem(it) {
   state.selected = it;
   renderItems();
+  const isArch = !!(it && (it.is_archive || it.kind === "archive"));
+  const btnExt = document.getElementById("btn-extract");
+  const actExt = document.getElementById("act-extract");
+  if (btnExt) btnExt.style.display = isArch ? "inline-flex" : "none";
+  if (actExt) actExt.style.display = isArch ? "inline-flex" : "none";
   const tgFile = document.getElementById("tg-file");
   if (tgFile) {
     tgFile.textContent = it.is_dir ? `${it.name}/ (select a file to ask)` : `${it.name} · ${it.size_h}`;
@@ -1500,8 +1809,8 @@ async function selectItem(it) {
     pb.innerHTML = `<video controls preload="metadata" src="/api/raw?path=${encodeURIComponent(it.path)}"></video>`;
   } else if (it.kind === "audio") {
     pb.innerHTML = `<audio controls src="/api/raw?path=${encodeURIComponent(it.path)}" style="width:92%"></audio>`;
-  } else if (it.kind === "text") {
-    pb.innerHTML = `<pre>Loading preview…</pre>`;
+  } else if (it.kind === "text" || isArch) {
+    pb.innerHTML = `<pre>${isArch ? "Inspecting archive…" : "Loading preview…"}</pre>`;
     const d = await api(`/api/preview?path=${encodeURIComponent(it.path)}`);
     pb.innerHTML = `<pre></pre>`;
     pb.querySelector("pre").textContent = d.text || "(empty)";
@@ -1510,9 +1819,142 @@ async function selectItem(it) {
   }
 }
 
+async function extractItem(it, mode = "folder") {
+  if (!it) return toast("Select an archive first");
+  toast(`Extracting ${it.name}…`);
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "extract", path: it.path, mode}),
+  });
+  toast(r.ok ? (r.msg || "Extracted") : (r.error || "Extract failed"));
+  if (r.ok) {
+    await loadDir(state.path);
+    if (r.dest) {
+      const found = state.items.find(x => x.path === r.dest);
+      if (found) selectItem(found);
+    }
+  }
+}
+
+async function compressItem(it) {
+  if (!it) return toast("Select a file or folder first");
+  toast(`Compressing ${it.name}…`);
+  const r = await api("/api/action", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action: "compress", path: it.path}),
+  });
+  toast(r.ok ? (r.msg || "Compressed") : (r.error || "Compress failed"));
+  if (r.ok) {
+    await loadDir(state.path);
+    if (r.path) {
+      const found = state.items.find(x => x.path === r.path);
+      if (found) selectItem(found);
+    }
+  }
+}
+
+function hideContextMenu() {
+  const m = document.getElementById("ctx-menu");
+  if (m) m.classList.remove("open");
+}
+
+function showContextMenu(x, y, item) {
+  const m = document.getElementById("ctx-menu");
+  if (!m) return;
+  m.innerHTML = "";
+
+  const hdr = document.createElement("div");
+  hdr.className = "ctx-hdr mono";
+  hdr.textContent = item ? item.name : (state.path || "Current Folder");
+  m.appendChild(hdr);
+
+  const addBtn = (icon, label, kbd, cls, onClick) => {
+    const b = document.createElement("button");
+    b.className = "ctx-item" + (cls ? " " + cls : "");
+    b.innerHTML = `<span class="ctx-lbl"><i class="ctx-ic">${icon}</i><span>${label}</span></span>${kbd ? `<span class="ctx-kbd mono">${kbd}</span>` : ""}`;
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      hideContextMenu();
+      onClick();
+    };
+    m.appendChild(b);
+  };
+  const addSep = () => {
+    const d = document.createElement("div");
+    d.className = "ctx-sep";
+    m.appendChild(d);
+  };
+
+  if (item) {
+    const isArch = !!(item.is_archive || item.kind === "archive");
+    if (isArch) {
+      addBtn("⇪", "Extract to Folder", "1-Click", "primary", () => extractItem(item, "folder"));
+      addBtn("⇲", "Extract Here", "", "", () => extractItem(item, "here"));
+      addSep();
+    }
+    addBtn("↗", item.is_dir ? "Open Folder" : "Open", "Enter", isArch ? "" : "primary", () => openItem(item));
+    if (item.is_dir) {
+      addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: item.path})}));
+    } else if (["image", "video", "audio"].includes(item.kind)) {
+      addBtn("✦", "Edit with Iris Director", "", "", async () => {
+        const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"iris_edit", path: item.path})});
+        toast(r.msg || r.error);
+      });
+    }
+    if (!isArch) {
+      addBtn("📦", "Compress to .zip", "", "", () => compressItem(item));
+    }
+    addSep();
+    addBtn("⎘", "Copy", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy", path: item.path})});
+      toast(r.msg || r.error);
+    });
+    addBtn("📋", "Copy Full Path", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: item.path})});
+      toast(r.msg || r.error);
+    });
+    addBtn("✎", "Rename…", "F2", "", () => document.getElementById("btn-rename").click());
+    addBtn("⧉", "Duplicate", "", "", () => document.getElementById("btn-dup").click());
+    if (!item.is_dir) {
+      const peerSel = document.getElementById("peer-select");
+      const peerVal = peerSel ? peerSel.value : "";
+      if (peerVal) {
+        addBtn("⇄", `Send via AitherMesh (${peerVal})`, "", "", () => sendToPeer(peerVal));
+      }
+    }
+    addSep();
+    addBtn("⌫", "Move to Trash", "Del", "danger", () => document.getElementById("btn-trash").click());
+  } else {
+    addBtn("+", "New Folder…", "", "primary", () => document.getElementById("btn-mkdir").click());
+    addBtn(">_", "Open Terminal Here", "", "", () => api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"terminal", path: state.path})}));
+    addSep();
+    addBtn("↻", "Refresh", "", "", () => loadDir(state.path));
+    addBtn("·", state.hidden ? "Hide Dotfiles" : "Show Hidden Files", "", "", () => { state.hidden = !state.hidden; loadDir(state.path); });
+    addBtn("📋", "Copy Current Path", "", "", async () => {
+      const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: state.path})});
+      toast(r.msg || r.error);
+    });
+  }
+
+  m.classList.add("open");
+  const rect = m.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const left = Math.max(8, Math.min(x, vw - rect.width - 10));
+  const top = Math.max(8, Math.min(y, vh - rect.height - 10));
+  m.style.left = left + "px";
+  m.style.top = top + "px";
+}
+
 async function openItem(it) {
   if (it.is_dir) {
     navigate(it.path);
+    return;
+  }
+  if (it.is_archive || it.kind === "archive") {
+    await extractItem(it, "folder");
     return;
   }
   const r = await api("/api/action", {
@@ -1689,6 +2131,10 @@ document.getElementById("search").oninput = (e) => {
   window._sq = setTimeout(() => loadDir(state.path), 140);
 };
 
+document.getElementById("btn-extract").onclick = () => extractItem(state.selected, "folder");
+document.getElementById("btn-compress").onclick = () => compressItem(state.selected);
+document.getElementById("act-extract").onclick = () => extractItem(state.selected, "folder");
+document.getElementById("act-compress").onclick = () => compressItem(state.selected);
 document.getElementById("act-open").onclick = () => state.selected && openItem(state.selected);
 document.getElementById("act-copy").onclick = async () => {
   if (!state.selected) return toast("Select an item first");
@@ -1705,15 +2151,38 @@ document.getElementById("act-term").onclick = () => {
 };
 document.getElementById("act-send-peer").onclick = () => sendToPeer(document.getElementById("peer-select").value);
 
+// Suppress Chromium's browser context menu everywhere outside text inputs; show native Strata menu on empty canvas
+document.addEventListener("contextmenu", (e) => {
+  if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
+  e.preventDefault();
+  if (e.target && e.target.closest && e.target.closest("#content")) {
+    showContextMenu(e.clientX, e.clientY, null);
+  } else {
+    hideContextMenu();
+  }
+});
+document.addEventListener("click", () => hideContextMenu());
+window.addEventListener("blur", () => hideContextMenu());
+document.getElementById("content").addEventListener("scroll", () => hideContextMenu());
+
 // Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    hideContextMenu();
+    return;
+  }
+  const inInput = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName || "");
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     document.getElementById("search").focus();
-  } else if (e.key === "Backspace" && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+  } else if (e.key === "Backspace" && !inInput) {
     document.getElementById("btn-up").click();
-  } else if (e.key === "F2" && state.selected) {
+  } else if (e.key === "F2" && state.selected && !inInput) {
     document.getElementById("btn-rename").click();
+  } else if (e.key === "Delete" && state.selected && !inInput) {
+    document.getElementById("btn-trash").click();
+  } else if (e.key === "Enter" && state.selected && !inInput) {
+    openItem(state.selected);
   }
 });
 
@@ -1894,6 +2363,9 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "Not a file"})
                 return
             try:
+                if _is_archive_path(p):
+                    self._send_json(200, {"ok": True, "text": _list_archive_preview(p)})
+                    return
                 raw = p.read_bytes()[:131072]
                 text = raw.decode("utf-8", errors="replace")
                 self._send_json(200, {"ok": True, "text": text})
@@ -2042,6 +2514,21 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "msg": msg})
                 return
 
+            if act == "copy_path":
+                subprocess.run(["wl-copy", str(p)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._send_json(200, {"ok": True, "msg": f"Copied path {p}"})
+                return
+
+            if act == "extract":
+                res = _extract_archive(p, mode=str(data.get("mode") or "folder"))
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if act == "compress":
+                res = _compress_to_zip(p)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
             if act == "mkdir":
                 name = str(data.get("name") or "").strip()
                 if not name or "/" in name:
@@ -2123,7 +2610,7 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "iris_edit":
-                cmd = ["/home/wzns/.local/bin/awnix-media-director"]
+                cmd = [str(Path.home() / ".local/bin/awnix-media-director")]
                 if raw_path and p.is_file():
                     cmd.append(str(p))
                 _launch_detached(cmd)

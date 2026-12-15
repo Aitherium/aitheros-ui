@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""awnix-harness-tailnet — Expose local awsh harness daemon strictly on this host's AitherMesh IP:8362.
+
+Resolves the live Tailscale/AitherMesh IPv4 (`tailscale ip -4`) and probes which local loopback
+port serves the harness daemon (`127.0.0.1:8362` on awnix laptops, `127.0.0.1:10002` on DGX Spark
+per-user harness units), then execs `socat` bound strictly to the tailnet interface.
+Zero hardcoded IPs, zero public 0.0.0.0 exposure, 100% portable across awnix0 and DGX Spark.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from typing import Optional, Sequence, Tuple
+
+CANDIDATE_LOCAL_PORTS: Tuple[int, ...] = (8362, 10002, 8363)
+
+
+def resolve_tailnet_ipv4(timeout: float = 3.0) -> str:
+    env_ip = os.environ.get("AITHER_MESH_IP", "").strip()
+    if env_ip.startswith("100."):
+        return env_ip
+    ts = shutil.which("tailscale")
+    if not ts:
+        return ""
+    try:
+        out = subprocess.check_output([ts, "ip", "-4"], text=True, stderr=subprocess.DEVNULL, timeout=timeout)
+        for line in out.splitlines():
+            ip = line.strip()
+            if ip.startswith("100."):
+                return ip
+    except Exception:
+        pass
+    return ""
+
+
+def detect_local_harness_port(ports: Sequence[int] = CANDIDATE_LOCAL_PORTS, timeout: float = 0.6) -> int:
+    env_port = os.environ.get("AITHER_HARNESS_LOCAL_PORT", "").strip()
+    if env_port.isdigit():
+        return int(env_port)
+    for port in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+                return int(port)
+        except OSError:
+            continue
+    return 8362
+
+
+def build_socat_argv(bind_ip: str, listen_port: int, local_port: int, socat_bin: Optional[str] = None) -> list[str]:
+    sb = socat_bin or shutil.which("socat") or "/usr/bin/socat"
+    return [
+        sb,
+        f"TCP-LISTEN:{listen_port},bind={bind_ip},reuseaddr,fork",
+        f"TCP:127.0.0.1:{local_port}",
+    ]
+
+
+def is_tailnet_port_already_serving(bind_ip: str, listen_port: int, timeout: float = 0.6) -> bool:
+    try:
+        with socket.create_connection((bind_ip, int(listen_port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def main() -> int:
+    socat = shutil.which("socat")
+    if not socat:
+        print("awnix-harness-tailnet: socat not installed", file=sys.stderr)
+        return 1
+    listen_port = int(os.environ.get("AITHER_HARNESS_TAILNET_PORT", "8362"))
+    bind_ip = ""
+    for _ in range(15):
+        bind_ip = resolve_tailnet_ipv4()
+        if bind_ip:
+            break
+        time.sleep(2.0)
+    if not bind_ip:
+        print("awnix-harness-tailnet: no 100.x Tailscale/AitherMesh IPv4 found", file=sys.stderr)
+        return 1
+    if is_tailnet_port_already_serving(bind_ip, listen_port):
+        print(f"awnix-harness-tailnet: {bind_ip}:{listen_port} already served directly; monitoring.", flush=True)
+        while is_tailnet_port_already_serving(bind_ip, listen_port):
+            time.sleep(15.0)
+    local_port = detect_local_harness_port()
+    argv = build_socat_argv(bind_ip, listen_port, local_port, socat_bin=socat)
+    print(f"awnix-harness-tailnet: forwarding {bind_ip}:{listen_port} -> 127.0.0.1:{local_port}", flush=True)
+    os.execv(socat, argv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

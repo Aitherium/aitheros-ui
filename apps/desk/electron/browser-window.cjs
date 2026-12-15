@@ -1071,8 +1071,19 @@ function avatarSlotRect() {
   const slot = currentRectsFor(bounds, true).avatar;
   return slot ? { x: bounds.x + slot.x, y: bounds.y + slot.y, width: slot.width, height: slot.height } : null;
 }
-/** The strip is enabled and its route is served (it may still step aside, below). */
+/** The strip is enabled and its route is served (it may still step aside, below).
+ *  Suppressed inside awnix Linux Hyprland (which already renders native Waybar + MMO Hotbar)
+ *  unless explicitly overridden with `AWDESK_FORCE_INNER_TASKBAR=1`. */
+function isInnerTaskbarSuppressedByOs(env = process.env, platform = process.platform) {
+  if (platform !== "linux") return false;
+  if (env && String(env.AWDESK_FORCE_INNER_TASKBAR || "").trim() === "1") return false;
+  const orbRaw = env && env.AWDESK_DISABLE_ORB;
+  const orbOff = orbRaw != null && ["1", "true", "yes", "on"].includes(String(orbRaw).trim().toLowerCase());
+  return Boolean((env && env.HYPRLAND_INSTANCE_SIGNATURE) || orbOff);
+}
+
 function stripEnabled() {
+  if (isInnerTaskbarSuppressedByOs()) return false;
   return Boolean(getPrefs().taskbar) && taskbarStatus !== "unavailable";
 }
 /** Who owns the browser's taskbar right now (browser-taskbar.cjs stripOwner). */
@@ -1097,8 +1108,8 @@ function syncEncasingShell(shellActive) {
         win.maximize();
       } else {
         const b = win.getBounds();
-        const nx = Math.max(wa.x, Math.min(b.x, wa.x + Math.max(0, wa.width - 720)));
-        const ny = Math.max(wa.y, Math.min(b.y, wa.y + Math.max(0, wa.height - 480)));
+        const nx = Math.max(wa.x, Math.min(b.x, wa.x + Math.max(0, wa.width - 960)));
+        const ny = Math.max(wa.y, Math.min(b.y, wa.y + Math.max(0, wa.height - 620)));
         const nw = Math.min(b.width, wa.width);
         const nh = Math.min(b.height, wa.height);
         win.setBounds({ x: nx, y: ny, width: nw, height: nh });
@@ -4858,8 +4869,8 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   win = new BrowserWindow({
     width: 1320,
     height: 880,
-    minWidth: 720,
-    minHeight: 480,
+    minWidth: 960,
+    minHeight: 620,
     show: false,
     title: deskTenant.decorateTitle("Aither Browser", deskTenant.currentTenant()),
     backgroundColor: "#0f1218",

@@ -45,7 +45,21 @@ DEMATERIALIZE_COUNT = 44
 MATERIALIZE_SMOKE_COUNT = 22
 DEMATERIALIZE_SMOKE_COUNT = 28
 
-CYAN_RGB = (0.0, 0.898, 1.0)               # #00E5FF
+def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.0, 0.898, 1.0)) -> Tuple[float, float, float]:
+    try:
+        dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip().lstrip("#")
+                if len(raw_a) == 6:
+                    return (int(raw_a[0:2], 16) / 255.0, int(raw_a[2:4], 16) / 255.0, int(raw_a[4:6], 16) / 255.0)
+    except Exception:
+        pass
+    return default
+
+
+CYAN_RGB = _load_live_accent_rgb((0.0, 0.898, 1.0))  # Live DarkGlass accent (#00E5FF AitherOS / #10B981 UprizeOS / #F4B740 GargBot)
 ICE_WHITE_RGB = (0.878, 0.949, 0.996)      # #E0F2FE
 VIOLET_RGB = (0.753, 0.518, 0.988)         # #C084FC
 AMETHYST_RGB = (0.486, 0.227, 0.929)       # #7C3AED
@@ -1105,6 +1119,8 @@ class EpoxyGLRenderer:
 
 
 def _run_daemon() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "gl")
     _preload_layer_shell()
     import cairo
     import gi

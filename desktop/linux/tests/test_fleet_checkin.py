@@ -520,10 +520,11 @@ def test_desktop_units_use_killmode_process_and_detach_chromium():
         "awnix-control-center.service",
         "awnix-waybar-top.service",
         "awnix-taskbar-top.service",
-        "awnix-gestures.service",
     ):
         txt = (LINUX_DIR / unit_name).read_text(encoding="utf-8")
         assert "KillMode=process" in txt, f"{unit_name} missing KillMode=process"
+    # awnix-gestures intentionally uses KillMode=control-group to clean up its libinput child
+    assert "KillMode=control-group" in (LINUX_DIR / "awnix-gestures.service").read_text(encoding="utf-8")
 
     assert "systemd-run" in (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
     assert "systemd-run" in (LINUX_DIR / "awnix-open-browser").read_text(encoding="utf-8")
@@ -758,10 +759,445 @@ def test_single_bar_legacy_config_migrates_to_omni_pills(tmp_path: Path, monkeyp
     assert "custom/trio" in migrated and "custom/sysops" in migrated and "custom/device" in migrated
 
 
+def _seed_mock_monorepo(base: Path) -> Path:
+    (base / "AitherOS" / "config").mkdir(parents=True, exist_ok=True)
+    (base / "packs" / "garg.certtracker").mkdir(parents=True, exist_ok=True)
+    (base / "packs" / "garg.certtracker" / ".toolpack.yaml").write_text("id: garg.certtracker\nversion: 0.1.0\n", encoding="utf-8")
+    (base / "packs" / "garg.certtracker" / "tools.py").write_bytes(b"CERT = 1\r\n")
+    (base / "packs" / "aitherium-workspace").mkdir(parents=True, exist_ok=True)
+    (base / "packs" / "aitherium-workspace" / "pack.yaml").write_text("id: aitherium-workspace\nversion: 0.1.0\n", encoding="utf-8")
+    (base / "packs" / "aitherium-workspace" / "__init__.py").write_text("WS = 1\n", encoding="utf-8")
+
+    skills = base / "AitherOS" / "assets" / "skills"
+    (skills / "codegraph").mkdir(parents=True, exist_ok=True)
+    (skills / "codegraph" / "SKILL.md").write_bytes(b"# Codegraph\r\n")
+    (skills / "context-engineering.skill.md").write_bytes(b"# Context\r\n")
+    (skills / "content-pipeline.skill.md").write_bytes(b"# Pipeline\r\n")
+
+    (base / "AitherOS" / "config" / "rings.yaml").write_text(
+        "\n".join(
+            [
+                "schema_version: 3",
+                "device_rings:",
+                "  lanes:",
+                "    dev:",
+                '      ui_branch: "develop"',
+                '      oci_lane: "ghcr.io/aitherium/awnix:dev"',
+                '      bootc_image: "ghcr.io/aitherium/awnix:dev"',
+                '      default_tenant: "aitherium"',
+                "      auto_converge: true",
+                "      approval_required: false",
+                "      awzeal:",
+                '        serve_script: "AitherOS/dev/benchmarks/awzeal_unified/engine/awzeal_qwen4_v2_serve.py"',
+                '        model_file: "AitherZeal-35B-Engineer-v1-Mixed-body.gguf"',
+                "    prod:",
+                '      ui_branch: "release"',
+                '      oci_lane: "ghcr.io/aitherium/awnix:prod"',
+                '      bootc_image: "ghcr.io/aitherium/awnix:prod"',
+                '      default_tenant: "garg"',
+                "      auto_converge: false",
+                "      approval_required: true",
+                "  devices:",
+                "    dgx-spark:",
+                '      hostname: "dgx-spark"',
+                '      ring: "dev"',
+                '      tenant: "aitherium"',
+                "      awzeal_enabled: true",
+                "      awzeal_port: 8124",
+                "      auto_converge: true",
+                "      approval_required: false",
+                "    laptop-dgg:",
+                '      hostname: "laptop-dgg"',
+                '      ring: "dev"',
+                '      tenant: "dgg"',
+                "      awzeal_enabled: false",
+                "      auto_converge: true",
+                "      approval_required: false",
+                "    garg-jason:",
+                '      hostname: "garg-jason"',
+                '      ring: "prod"',
+                '      tenant: "garg"',
+                "      approval_required: true",
+                "      awzeal_enabled: false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (base / "AitherOS" / "config" / "tenant_packs.yaml").write_text(
+        "\n".join(
+            [
+                "version: 1",
+                "defaults:",
+                '  packs_source_subdir: "packs"',
+                '  skills_source_subdir: "AitherOS/assets/skills"',
+                "tenants:",
+                "  aitherium:",
+                '    tenant_id: "tnt_aitherium"',
+                '    portal_host: "aitherium.com"',
+                '    api_host: "api.aitherium.com"',
+                '    default_ring: "dev"',
+                "    packs:",
+                "      - aitherium-workspace",
+                "    skills:",
+                "      - codegraph",
+                "      - context-engineering.skill.md",
+                "  garg:",
+                '    tenant_id: "tnt_garg"',
+                '    portal_host: "garg.aitherium.com"',
+                '    api_host: "garg-api.aitherium.com"',
+                '    default_ring: "prod"',
+                "    packs:",
+                "      - garg.certtracker",
+                "    skills:",
+                "      - context-engineering.skill.md",
+                "  dgg:",
+                '    tenant_id: "tnt_dgg"',
+                '    portal_host: "dgg.aitherium.com"',
+                '    api_host: "dgg-api.aitherium.com"',
+                '    default_ring: "dev"',
+                "    packs:",
+                "      - aitherium-workspace",
+                "    skills:",
+                "      - content-pipeline.skill.md",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return base
+
+
+def test_prod_approval_gate_and_monorepo_tenant_convergence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_r2_prod_mono")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    _git(author, "checkout", "-b", "release")
+    (author / "desktop" / "linux" / "awnix-aitherone").write_text("#!/usr/bin/env bash\necho prod-rel\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "release branch")
+    _git(author, "push", "origin", "release")
+
+    _git(author, "checkout", "-b", "develop")
+    (author / "desktop" / "linux" / "awnix-aitherone").write_text("#!/usr/bin/env bash\necho dev-rel\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "develop branch")
+    _git(author, "push", "origin", "develop")
+
+    mono = _seed_mock_monorepo(tmp_path / "mono")
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.delenv("AITHER_UI_BRANCH", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_RING", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_APPROVE", raising=False)
+
+    # 1. garg-jason (prod / tnt_garg via desk-tenant.json) MUST refuse unapproved mutation
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "garg-jason")
+    garg_home = tmp_path / "garg_home"
+    (garg_home / ".aither").mkdir(parents=True)
+    (garg_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps({"tenant_id": "tnt_garg", "host": "garg.aitherium.com", "ring": "prod"}),
+        encoding="utf-8",
+    )
+    rc_gate, rec_gate = mod.run_checkin(
+        trigger="timer",
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_gate == 0
+    assert rec_gate["status"] == "approval_required"
+    assert rec_gate["approval_required"] is True
+    assert rec_gate["tenant_id"] == "tnt_garg"
+    assert rec_gate["ring"] == "prod"
+    assert rec_gate["branch"] == "release"
+    assert rec_gate["awzeal"]["status"] == "not_applicable"
+    assert not (garg_home / ".local" / "bin" / "awnix-aitherone").exists()
+    assert not (garg_home / ".aither" / "packs" / "garg.certtracker").exists()
+
+    # 2. With approve=True, prod converges release UI + ONLY garg packs/skills
+    rc_ok, rec_ok = mod.run_checkin(
+        trigger="manual",
+        approve=True,
+        monorepo_dir=mono,
+        home=garg_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_ok == 0
+    assert rec_ok["status"] == "converged"
+    assert "prod-rel" in (garg_home / ".local" / "bin" / "awnix-aitherone").read_text(encoding="utf-8")
+    assert (garg_home / ".aither" / "packs" / "garg.certtracker" / "tools.py").is_file()
+    assert b"\r" not in (garg_home / ".aither" / "packs" / "garg.certtracker" / "tools.py").read_bytes()
+    assert not (garg_home / ".aither" / "packs" / "aitherium-workspace").exists()
+    assert (garg_home / ".aither" / "skills" / "context-engineering.skill.md").is_file()
+    assert not (garg_home / ".aither" / "skills" / "content-pipeline.skill.md").exists()
+    assert (garg_home / ".config" / "awnix" / "rings.yaml").is_file()
+    assert (garg_home / ".config" / "awnix" / "tenant_packs.yaml").is_file()
+
+    # 3. dgg tenant on dev converges ONLY dgg packs/skills (and directory skill for aitherium)
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "laptop-dgg")
+    dgg_home = tmp_path / "dgg_home"
+    (dgg_home / ".aither").mkdir(parents=True)
+    (dgg_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps({"tenant_id": "tnt_dgg", "host": "dgg.aitherium.com", "ring": "dev"}),
+        encoding="utf-8",
+    )
+    rc_dgg, rec_dgg = mod.run_checkin(
+        trigger="boot",
+        monorepo_dir=mono,
+        home=dgg_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_dgg == 0
+    assert rec_dgg["packs"]["synced"] == ["aitherium-workspace"]
+    assert not (dgg_home / ".aither" / "packs" / "garg.certtracker").exists()
+    assert (dgg_home / ".aither" / "skills" / "content-pipeline.skill.md").is_file()
+    assert rec_dgg["awzeal"]["status"] == "not_applicable"
+
+    # 4. Absent desk-tenant.json defaults cleanly to aitherium & syncs directory skill codegraph/SKILL.md
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "unknown-laptop")
+    aith_home = tmp_path / "aith_home"
+    monkeypatch.setenv("AITHER_FLEET_RING", "dev")
+    rc_aith, rec_aith = mod.run_checkin(
+        trigger="boot",
+        monorepo_dir=mono,
+        home=aith_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_aith == 0
+    assert rec_aith["tenant_id"] == "tnt_aitherium"
+    assert (aith_home / ".aither" / "skills" / "codegraph" / "SKILL.md").is_file()
+
+
+def test_remote_https_pack_fetch_auth_degradation_and_tar_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import hashlib
+    import io
+    import tarfile
+    import urllib.error
+
+    mod = _load_checkin_module("fc_r2_http")
+    bare, _ = _init_mock_ui_repo(tmp_path)
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.delenv("AITHER_API_TOKEN", raising=False)
+
+    # 1. Missing auth.json degrades packs cleanly to degraded_no_auth while UI still converges!
+    remote_home = tmp_path / "remote_home"
+    (remote_home / ".aither").mkdir(parents=True)
+    (remote_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps({"tenant_id": "tnt_dgg", "api_host": "dgg-api.aitherium.com"}),
+        encoding="utf-8",
+    )
+    rc_noauth, rec_noauth = mod.run_checkin(
+        trigger="timer",
+        home=remote_home,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_noauth == 0
+    assert rec_noauth["ok"] is True
+    assert rec_noauth["packs"]["status"] == "degraded_no_auth"
+    assert (remote_home / ".local" / "bin" / "awnix-aitherone").is_file()
+
+    # 2. Authenticated HTTPS fetch downloads & extracts packs + dir skills with SHA-256 verification
+    def _make_tar_gz(files: Dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        return buf.getvalue()
+
+    pack_tar = _make_tar_gz({"aitherium-workspace-1.0.0/pack.yaml": b"id: aitherium-workspace\r\n"})
+    skill_tar = _make_tar_gz({"skill-codegraph-1.0.0/codegraph/SKILL.md": b"# Codegraph\r\n"})
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, headers: Dict[str, str]):
+            self.status = status
+            self._body = body
+            self.headers = headers
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    seen_auth: List[str] = []
+
+    def fake_opener(req, timeout):
+        seen_auth.append(req.headers.get("Authorization", ""))
+        url = req.full_url
+        if url.endswith("/v1/packs/tenant-entitlements"):
+            body = json.dumps({"tenant": "dgg", "tenant_id": "tnt_dgg", "packs": ["aitherium-workspace"], "skills": ["codegraph"]}).encode()
+            return _FakeResp(200, body, {})
+        if url.endswith("/v1/packs/download/aitherium-workspace"):
+            return _FakeResp(200, pack_tar, {"X-Pack-SHA256": hashlib.sha256(pack_tar).hexdigest()})
+        if url.endswith("/v1/packs/skills/download/codegraph"):
+            return _FakeResp(200, skill_tar, {"X-Pack-SHA256": hashlib.sha256(skill_tar).hexdigest()})
+        raise AssertionError(f"unexpected url: {url}")
+
+    (remote_home / ".aither" / "auth.json").write_text(json.dumps({"access_token": "jwt-secret-123"}), encoding="utf-8")
+    rc_http, rec_http = mod.run_checkin(
+        trigger="timer",
+        home=remote_home,
+        http_opener=fake_opener,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_http == 0
+    assert all(h == "Bearer jwt-secret-123" for h in seen_auth)
+    assert rec_http["packs"]["synced"] == ["aitherium-workspace"]
+    assert rec_http["skills"]["synced"] == ["codegraph"]
+    assert (remote_home / ".aither" / "packs" / "aitherium-workspace" / "pack.yaml").read_bytes() == b"id: aitherium-workspace\n"
+    assert (remote_home / ".aither" / "skills" / "codegraph" / "SKILL.md").read_bytes() == b"# Codegraph\n"
+
+    # 3. Offline API still succeeds UI sync with packs.status == "offline"
+    def offline_opener(req, timeout):
+        raise urllib.error.URLError("dns offline")
+
+    rc_offapi, rec_offapi = mod.run_checkin(
+        trigger="timer",
+        home=remote_home,
+        http_opener=offline_opener,
+        run_cmd=lambda argv, timeout=45, env=None: (0, "", "") if argv and argv[0] in ("systemctl", "hyprctl") else mod._default_run_cmd(argv, timeout=timeout, env=env),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc_offapi == 0
+    assert rec_offapi["packs"]["status"] == "offline"
+
+    # 4. Unsafe tarballs (path traversal & symlink) are strictly rejected
+    evil_trav = _make_tar_gz({"pkg-1.0/../../escape.txt": b"pwn"})
+    with pytest.raises(ValueError):
+        mod._safe_extract_tar_gz_strip_top(evil_trav, tmp_path / "extract_dst")
+
+    sym_buf = io.BytesIO()
+    with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
+        sinfo = tarfile.TarInfo(name="pkg-1.0/evil_link")
+        sinfo.type = tarfile.SYMTYPE
+        sinfo.linkname = "/etc/passwd"
+        tf.addfile(sinfo)
+    with pytest.raises(ValueError):
+        mod._safe_extract_tar_gz_strip_top(sym_buf.getvalue(), tmp_path / "extract_dst")
+
+
+def test_bootc_lane_and_awzeal_posture_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_r2_bootc_awzeal")
+    bare, author = _init_mock_ui_repo(tmp_path)
+    _git(author, "checkout", "-b", "develop")
+    (author / "desktop" / "linux" / "awnix-aitherone").write_text("#!/usr/bin/env bash\necho dev\n", encoding="utf-8")
+    _git(author, "add", "-A")
+    _git(author, "commit", "-m", "develop branch")
+    _git(author, "push", "origin", "develop")
+    mono = _seed_mock_monorepo(tmp_path / "mono")
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".config" / "awnix" / "fleet-checkin.json").write_text(
+        json.dumps({"ring": "dev"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_RINGS_CONFIG", str(mono / "AitherOS" / "config" / "rings.yaml"))
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "bootc" else None)
+
+    bootc_calls: List[List[str]] = []
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "bootc":
+            bootc_calls.append(list(argv))
+            if argv[1] == "status":
+                return (
+                    0,
+                    json.dumps({"status": {"booted": {"image": {"image": {"image": "ghcr.io/aitherium/awnix:staging"}}}}}),
+                    "",
+                )
+            if argv[1] == "switch":
+                return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    # dgx-spark simulation: awzeal healthy + bootc switch staged with converge_os=True
+    monkeypatch.setattr(mod.socket, "gethostname", lambda: "dgx-spark")
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        monorepo_dir=mono,
+        converge_os=True,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        awzeal_probe_fn=lambda port: (True, {"status": "ok", "port": port}),
+        heartbeat_fn=lambda u, r, t: (True, "http_200"),
+    )
+    assert rc == 0
+    assert rec["awzeal"]["status"] == "in_sync"
+    assert rec["awzeal"]["port"] == 8124
+    assert rec["bootc"]["bootc_available"] is True
+    assert rec["bootc"]["expected_lane"] == "ghcr.io/aitherium/awnix:dev"
+    assert rec["bootc"]["switched"] is True
+    assert ["bootc", "switch", "--quiet", "ghcr.io/aitherium/awnix:dev"] in bootc_calls
+
+
+def test_desk_tenant_garg_without_local_yaml_preserves_tenant_and_prod_approval_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test (R2): live garg-jason ~/.aither/desk-tenant.json has
+    tenant_id='tnt_garg' and host='garg.aitherium.com' without a 'ring' key.
+    When rings.yaml and tenant_packs.yaml are absent locally, load_config must
+    not silently downgrade tenant_id to 'tnt_aitherium' or drop the prod
+    approval_required gate."""
+    mod = _load_checkin_module("fc_r2_garg_no_yaml")
+    fake_home = tmp_path / "home"
+    (fake_home / ".aither").mkdir(parents=True)
+    (fake_home / ".aither" / "desk-tenant.json").write_text(
+        json.dumps(
+            {
+                "host": "garg.aitherium.com",
+                "name": "GargBot",
+                "accent": "#f4b740",
+                "tenant_id": "tnt_garg",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for var in (
+        "AITHER_FLEET_RING",
+        "AITHER_RINGS_CONFIG",
+        "AITHER_TENANT_PACKS_CONFIG",
+        "AITHER_MONOREPO_DIR",
+        "AITHER_UI_BRANCH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    orig_find = mod._find_first_file
+    monkeypatch.setattr(
+        mod,
+        "_find_first_file",
+        lambda paths: orig_find([p for p in paths if not str(p).startswith("/etc/aitheros/")]),
+    )
+
+    cfg = mod.load_config(home=fake_home, hostname="garg-jason")
+    assert cfg["tenant_id"] == "tnt_garg"
+    assert cfg["ring"] == "prod"
+    assert cfg["approval_required"] is True
+    assert cfg["auto_converge"] is False
+
+
 def test_checkin_converges_voice_remote_and_mesh_pill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     mod = _load_checkin_module("fc_voice_remote_mesh_pill")
     assert "awnix-voice-remote" in mod.BIN_FILES
     assert "awnix-mesh-pill" in mod.BIN_FILES
+    assert "awnix-stage" in mod.BIN_FILES
+    assert "awnix-support" in mod.BIN_FILES
+    assert "awnix-remote" in mod.BIN_FILES
 
     bare, author = _init_mock_ui_repo(tmp_path)
     ld = author / "desktop" / "linux"
@@ -827,4 +1263,6 @@ def test_checkin_converges_voice_remote_and_mesh_pill(tmp_path: Path, monkeypatc
     migrated = json.loads(live_cfg.read_text(encoding="utf-8"))
     assert "custom/mesh-pill" in migrated["modules-right"]
     assert "custom/mesh-pill" in migrated
+
+
 

@@ -50,6 +50,15 @@ STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audi
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+AWZEAL_TTS_URL = (
+    os.environ.get("AWNIX_AWZEAL_URL")
+    or os.environ.get("AITHER_AWZEAL_AUDIO_URL")
+    or "http://100.64.0.2:8098"
+).strip().rstrip("/")
+if AWZEAL_TTS_URL.lower() in ("0", "off", "none", "false", "disabled"):
+    AWZEAL_TTS_URL = ""
+AWZEAL_TTS_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
+_AWZEAL_TTS_DOWN_UNTIL = 0.0
 MESH_CLONER_URLS: Tuple[str, ...] = (
     "https://100.64.0.2:8768",
     "http://100.64.0.2:8768",
@@ -2619,6 +2628,8 @@ def _waybar_fairy_payload(
 def _wayland_env() -> Dict[str, str]:
     """Build a Wayland+Hyprland child env even when launched by systemd --user before Hyprland sets env vars."""
     env = dict(os.environ)
+    env.setdefault("GDK_DISABLE", "vulkan")
+    env.setdefault("GSK_RENDERER", "cairo")
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = rt
     if not env.get("WAYLAND_DISPLAY"):
@@ -2668,12 +2679,6 @@ def _home_presence_state(force_refresh: bool = False) -> Dict[str, Any]:
     now = time.time()
     if not force_refresh and (now - float(_HOME_STATE_CACHE.get("ts") or 0.0)) < 20.0:
         return dict(_HOME_STATE_CACHE)
-    # Check local enrolled voice profile first (instant offline speaker verification)
-    vs_cfg = load_voice_sense_config()
-    if bool(vs_cfg.get("voice_profile_enforce", True)):
-        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
-        if local_res is not None:
-            return local_res
     tok = _read_cloud_token()
     if not tok:
         return dict(_HOME_STATE_CACHE)
@@ -2757,7 +2762,7 @@ def _post_ambient_telemetry(
         return None
 
 
-def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = False) -> Tuple[bool, str]:
+def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = False, snr_db: float = 0.0, est_d: float = 9.9) -> Tuple[bool, str]:
     """Verify live owner voice (rejecting phone-speaker playback / fake TTS) before executing spoken replies."""
     raw = b"".join(pcm_frames)
     if len(raw) < SAMPLE_RATE // 2:
@@ -2775,7 +2780,10 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
             freqs = np.fft.rfftfreq(min(sig.size, 32768), d=1.0 / SAMPLE_RATE)
             e_low = float(np.sum(spec[(freqs >= 75.0) & (freqs < 260.0)]))
             e_mid = float(np.sum(spec[(freqs >= 260.0) & (freqs < 3400.0)])) + 1e-12
-            if (e_low / e_mid) < 0.022 and _is_media_playing_local():
+            # Laptop MEMS mics naturally roll off <260Hz; never drop close-range near-field owner speech
+            # (snr >= 10.5 dB & d <= 1.6m) or active conversations here — wake-word gate filters media speech.
+            nearfield_owner = active_convo or (snr_db >= 10.5 and est_d <= 1.6)
+            if (e_low / e_mid) < 0.022 and _is_media_playing_local() and not nearfield_owner:
                 return False, "local_media_speaker_playback"
     except Exception:
         pass
@@ -2824,6 +2832,8 @@ def _verify_speaker_biometrics(pcm_frames: List[bytes], active_convo: bool = Fal
             # even when no media is playing; never silently drop the owner's live voice when idle.
             if not allow and verdict == "REJECT_PHONE_PLAYBACK" and not media_now:
                 return True, "mems_mic_pass_no_media"
+            if not allow and verdict in ("REJECT_PHONE_PLAYBACK", "REJECT_MEDIA_BACKGROUND") and (active_convo or (snr_db >= 10.5 and est_d <= 1.6)):
+                return True, "nearfield_mems_pass"
             return allow, verdict
     except Exception:
         pass
@@ -3011,14 +3021,66 @@ def _try_cloner_url(base_url: str, payload: bytes, hdrs: Dict[str, str], timeout
     return None
 
 
+def _try_awzeal_plane1_tts(text: str, agent: str = "aither", timeout: float = AWZEAL_TTS_TIMEOUT_S) -> Optional[bytes]:
+    """Synthesize native TRT Chatterbox-Turbo WAV via AitherMesh awzeal Plane-1 (:8098 /v1/audio/speech)."""
+    global _AWZEAL_TTS_DOWN_UNTIL
+    if not AWZEAL_TTS_URL:
+        return None
+    now = time.monotonic()
+    if now < _AWZEAL_TTS_DOWN_UNTIL:
+        return None
+    voice_tag = f"chatterbox:{(agent or 'aither').strip().lower() or 'aither'}"
+    payload = json.dumps({
+        "model": "chatterbox-turbo",
+        "input": text,
+        "voice": voice_tag,
+        "speed": 1.0,
+        "response_format": "wav",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{AWZEAL_TTS_URL}/v1/audio/speech",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read()
+        if ("audio/" in ctype or raw[:4] == b"RIFF") and len(raw) > 44 and raw[:4] == b"RIFF":
+            _AWZEAL_TTS_DOWN_UNTIL = 0.0
+            return raw
+        d = json.loads(raw.decode("utf-8"))
+        b64 = d.get("audio_b64") or d.get("audio_base64") or d.get("audio") or ""
+        if b64:
+            wav = base64.b64decode(b64.split(",", 1)[-1])
+            if len(wav) > 44 and wav[:4] == b"RIFF":
+                _AWZEAL_TTS_DOWN_UNTIL = 0.0
+                return wav
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] awzeal plane1 {AWZEAL_TTS_URL} synth error: {exc}", flush=True)
+        _AWZEAL_TTS_DOWN_UNTIL = time.monotonic() + 30.0
+    return None
+
+
 def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
-    """Synthesize real Chatterbox-Turbo WAV from local CUDA VoiceCloner (:8768) or AitherMesh peers before :10004."""
+    """Synthesize real Chatterbox-Turbo WAV from AitherMesh Plane-1 (:8098), local VoiceCloner (:8768), or peers before :10004."""
+    tts_text = _apply_tts_phonetics(text)
+
+    # 1. Native CUDA/TRT Chatterbox-Turbo on AitherMesh Plane-1 (:8098) FIRST — zero local laptop VRAM contention.
+    wav_p1 = _try_awzeal_plane1_tts(tts_text, agent=agent)
+    if wav_p1:
+        return wav_p1
+
     sec = _read_cloner_secret()
     hdrs = {"Content-Type": "application/json"}
     if sec:
         hdrs["X-Internal-Key"] = sec
     voice_id = _resolve_cloner_voice_id(agent)
-    tts_text = _apply_tts_phonetics(text)
     payload = json.dumps({
         "text": tts_text,
         "voice": voice_id,
@@ -3041,7 +3103,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
         if mesh_url.rstrip("/") == CLONER_URL:
             continue
         try:
-            wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=2.5)
+            wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=12.0)
             if wav_m:
                 print(f"[awnix-fairy-voice] chatterbox mesh fallback ok ({mesh_url})", flush=True)
                 return wav_m
@@ -3056,7 +3118,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req2, timeout=6.0) as r2:
+        with urllib.request.urlopen(req2, timeout=26.0) as r2:
             raw2 = r2.read()
         if raw2[:4] == b"RIFF":
             return raw2
@@ -3247,6 +3309,8 @@ def parse_voice_desktop_intent(text: str) -> Optional[Dict[str, Any]]:
 
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
+    env.setdefault("GDK_DISABLE", "vulkan")
+    env.setdefault("GSK_RENDERER", "cairo")
     rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     env["XDG_RUNTIME_DIR"] = rt
     env.setdefault("WAYLAND_DISPLAY", "wayland-1")
@@ -3471,6 +3535,7 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
 BUBBLE_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-state.json"
+BUBBLE_QUEUE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-queue.json"
 BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
 BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 BUBBLE_ANNOUNCED_FILE = Path.home() / ".local/state/awnix/fairy-announced-cards.json"
@@ -3515,10 +3580,14 @@ def _reconcile_live_bubble(
     now: Optional[float] = None,
     state_file: Path = BUBBLE_STATE_FILE,
     kill_fn=os.kill,
-    required_misses: int = 2,
-    grace_s: float = 3.0,
+    required_misses: int = 4,
+    grace_s: float = 15.0,
 ) -> Optional[str]:
-    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere."""
+    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere.
+
+    NEVER yanks the bubble off screen while the user is actively hovering, engaged,
+    or browsing history (↺).
+    """
     if not fetch_ok:
         return None
     if not state_file.is_file():
@@ -3529,6 +3598,9 @@ def _reconcile_live_bubble(
     except Exception:
         return None
     if not isinstance(st, dict):
+        return None
+    # Never auto-dismiss while the user is actively reading / hovering / browsing history!
+    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
         return None
     cid = str(st.get("card_id") or "").strip()
     pid = int(st.get("pid") or 0)
@@ -3552,17 +3624,97 @@ def _reconcile_live_bubble(
     try:
         kill_fn(pid, sig)
     except ProcessLookupError:
-        pass
+        try:
+            state_file.unlink(missing_ok=True)
+        except Exception:
+            pass
     except Exception:
         try:
             kill_fn(pid, signal.SIGTERM)
         except Exception:
             pass
+    return cid
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
     try:
-        state_file.unlink(missing_ok=True)
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _should_defer_bubble_preemption(
+    incoming_payload: Dict[str, Any],
+    *,
+    now: Optional[float] = None,
+    state_file: Path = BUBBLE_STATE_FILE,
+    pid_alive_fn=_pid_is_alive,
+    min_reading_s: float = 25.0,
+) -> bool:
+    """Return True if an active decision-card bubble is being read and must NOT be killed by a burst arrival."""
+    inc_kind = str((incoming_payload or {}).get("kind") or "").strip().lower()
+    # Explicit user voice interactions always surface immediately
+    if inc_kind in ("voice_thinking", "voice_reply", "voice_action", "cli_say"):
+        return False
+    if not state_file.is_file():
+        return False
+    try:
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(st, dict):
+        return False
+    cur_cid = str(st.get("card_id") or "").strip()
+    cur_pid = int(st.get("pid") or 0)
+    if not cur_cid or cur_pid <= 1 or not pid_alive_fn(cur_pid):
+        return False
+    inc_cid = str((incoming_payload or {}).get("card_id") or "").strip()
+    if inc_cid and inc_cid == cur_cid:
+        return False
+    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
+        return True
+    shown_at = float(st.get("shown_at") or 0.0)
+    ts = time.time() if now is None else float(now)
+    if shown_at and (ts - shown_at) < min_reading_s:
+        return True
+    return False
+
+
+def _enqueue_deferred_bubble(payload: Dict[str, Any], queue_file: Path = BUBBLE_QUEUE_FILE) -> None:
+    try:
+        items: List[Dict[str, Any]] = []
+        if queue_file.is_file():
+            raw = json.loads(queue_file.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = [x for x in raw if isinstance(x, dict)]
+        cid = str(payload.get("card_id") or "").strip()
+        if cid:
+            items = [x for x in items if str(x.get("card_id") or "").strip() != cid]
+        items.append(dict(payload))
+        queue_file.write_text(json.dumps(items[-12:]), encoding="utf-8")
     except Exception:
         pass
-    return cid
+
+
+def _pop_next_deferred_bubble(queue_file: Path = BUBBLE_QUEUE_FILE) -> Optional[Dict[str, Any]]:
+    try:
+        if not queue_file.is_file():
+            return None
+        raw = json.loads(queue_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not raw:
+            queue_file.unlink(missing_ok=True)
+            return None
+        nxt = raw.pop(0)
+        if raw:
+            queue_file.write_text(json.dumps(raw), encoding="utf-8")
+        else:
+            queue_file.unlink(missing_ok=True)
+        return nxt if isinstance(nxt, dict) else None
+    except Exception:
+        return None
 
 
 def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: str = "decision-card") -> Dict[str, Any]:
@@ -3873,16 +4025,28 @@ def _run_streaming_bubble(
     except Exception:
         pass
     eff_state_cid = str((payload or {}).get("card_id") or card_id or "").strip()
-    try:
-        if eff_state_cid:
-            BUBBLE_STATE_FILE.write_text(
-                json.dumps({"pid": os.getpid(), "card_id": eff_state_cid, "shown_at": time.time()}),
-                encoding="utf-8",
-            )
-        else:
-            BUBBLE_STATE_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
+    shown_at_ts = time.time()
+
+    def _write_bubble_state(hovered: bool = False, engaged: bool = False, browsing_history: bool = False) -> None:
+        try:
+            if eff_state_cid:
+                BUBBLE_STATE_FILE.write_text(
+                    json.dumps({
+                        "pid": os.getpid(),
+                        "card_id": eff_state_cid,
+                        "shown_at": shown_at_ts,
+                        "hovered": bool(hovered),
+                        "engaged": bool(engaged),
+                        "browsing_history": bool(browsing_history),
+                    }),
+                    encoding="utf-8",
+                )
+            else:
+                BUBBLE_STATE_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    _write_bubble_state()
 
     p: Dict[str, Any] = dict(payload or {})
     agent = str(p.get("agent") or agent or "aither").strip().lower() or "aither"
@@ -4106,6 +4270,8 @@ def _run_streaming_bubble(
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
 
+    user_dismissed = {"flag": False}
+
     def _on_activate(a):
         prov = Gtk.CssProvider()
         prov.load_from_data(css)
@@ -4258,6 +4424,7 @@ def _run_streaming_bubble(
         close_btn.add_css_class("close")
         close_btn.set_tooltip_text("Dismiss bubble (Esc)")
         def _on_dismiss(*_):
+            user_dismissed["flag"] = True
             if card_id:
                 _mark_cards_announced([card_id])
             _fly_out_and_quit(force=True)
@@ -4541,6 +4708,10 @@ def _run_streaming_bubble(
 
         # Wire History recall (↺)
         def _on_hist(*_):
+            # Reload fresh history so burst-queued cards that arrived while reading appear immediately
+            fresh = _load_bubble_history()
+            if fresh:
+                st["hist_items"] = fresh
             items = st["hist_items"]
             if not items:
                 status_l.set_text("no earlier fairy messages")
@@ -4554,6 +4725,7 @@ def _run_streaming_bubble(
                 st["hist_pos"] = max(0, len(items) - 2)
             else:
                 st["hist_pos"] = (st["hist_pos"] - 1) % len(items)
+            _write_bubble_state(hovered=st["hovered"], engaged=True, browsing_history=True)
             prev = items[st["hist_pos"]]
             p_src = str(prev.get("source") or "awnix-fairy")
             p_host = str(prev.get("host") or NODE_ID)
@@ -4658,6 +4830,7 @@ def _run_streaming_bubble(
         key_ctrl = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _keycode, _state):
             if keyval == Gdk.KEY_Escape:
+                user_dismissed["flag"] = True
                 if card_id:
                     _mark_cards_announced([card_id])
                 _fly_out_and_quit(force=True)
@@ -4767,11 +4940,15 @@ def _run_streaming_bubble(
 
         mot = Gtk.EventControllerMotion.new()
         def _hold_hover(*_):
+            was_hov = st["hovered"]
             st["hovered"] = True
+            if not was_hov:
+                _write_bubble_state(hovered=True, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if not (st.get("answered") and not st["pinned"]):
                 _cancel_close()
         def _leave(*_):
             st["hovered"] = False
+            _write_bubble_state(hovered=False, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if st.get("answered") and not st["pinned"] and not st["busy"]:
                 if not st["close_id"]:
                     _schedule_close(1200, after_answer=True)
@@ -4808,7 +4985,8 @@ def _run_streaming_bubble(
             return False
 
         def _on_remote_resolved(*_):
-            if st["busy"]:
+            if st["busy"] or st["hovered"] or st["engaged"] or st["hist_pos"] >= 0:
+                status_l.set_text("✓ Card resolved elsewhere · paused while reading (× to close)")
                 return GLib.SOURCE_CONTINUE
             st["answered"] = True
             st["engaged"] = False
@@ -4839,9 +5017,11 @@ def _run_streaming_bubble(
     try:
         app.run([])
     finally:
+        was_owner = False
         try:
             if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
                 BUBBLE_PID_FILE.unlink(missing_ok=True)
+                was_owner = True
         except Exception:
             pass
         try:
@@ -4851,6 +5031,21 @@ def _run_streaming_bubble(
                     BUBBLE_STATE_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+        # If another decision card arrived in a burst while this card was being read,
+        # surface the next queued card cleanly now that the user finished this one!
+        if was_owner and not user_dismissed["flag"]:
+            nxt = _pop_next_deferred_bubble()
+            if nxt:
+                try:
+                    _surface_visual_fairy_bubble(
+                        str(nxt.get("text") or ""),
+                        agent=str(nxt.get("agent") or "aither"),
+                        card_id=str(nxt.get("card_id") or ""),
+                        duration_s=float(nxt.get("duration_s") or 10.0),
+                        meta=nxt,
+                    )
+                except Exception:
+                    pass
     return 0
 
 
@@ -4873,6 +5068,9 @@ def _surface_visual_fairy_bubble(
     payload["persistent"] = _should_persist_bubble(payload)
     payload["ts"] = int(time.time())
     _record_bubble_history(payload)
+    if _should_defer_bubble_preemption(payload):
+        _enqueue_deferred_bubble(payload)
+        return
     payload_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"awnix-fairy-bubble-payload-{os.getpid()}-{int(time.time()*1000)}.json"
     bubble_log = Path.home() / ".local/state/awnix/fairy-bubble.log"
     try:
@@ -5149,7 +5347,7 @@ def _fetch_cloud_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
         out: List[Dict[str, Any]] = []
         try:
             req = urllib.request.Request(
-                f"{CLOUD_DECISIONS_URL}?status=open&order=queue&limit=20",
+                f"{CLOUD_DECISIONS_URL}?status=open&order=queue&limit=100",
                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": CLOUD_UA},
             )
             with urllib.request.urlopen(req, timeout=4.0) as r:
@@ -5181,17 +5379,38 @@ def _fetch_cloud_cards() -> List[Dict[str, Any]]:
 
 
 def _fetch_open_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
-    cards: List[Dict[str, Any]] = []
+    """Merge open decision cards across local awdesk (:47931), local harness (:8362/:10002),
+    cloud app.aitherium.com/api/decisions, and local Mission Control (:9446/api/decisions).
+
+    Never short-circuits on a single local card (e.g. a stale local approval on :47931),
+    which previously blinded awnix-fairy-voice to all cloud decision cards!
+    """
+    by_id: Dict[str, Dict[str, Any]] = {}
+    any_ok = False
+
+    def _add(items: Any) -> None:
+        for c in (items or []):
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "").strip()
+            if not cid:
+                continue
+            if str(c.get("status") or "open").lower() != "open":
+                continue
+            if str(c.get("kind") or "").lower() == "credential":
+                continue
+            by_id.setdefault(cid, c)
+
+    # 1) Local awdesk bridge (:47931)
     try:
         with urllib.request.urlopen(DESK_DECISIONS_URL, timeout=1.5) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
-            for c in (d.get("decisions") or []):
-                if isinstance(c, dict) and str(c.get("kind") or "").lower() != "credential":
-                    cards.append(c)
+            _add(d.get("decisions") if isinstance(d, dict) else d)
+            any_ok = True
     except Exception:
         pass
-    if cards:
-        return cards, True
+
+    # 2) Local harness daemons (:8362 / :10002)
     tok = _read_token()
     if tok:
         for port in HARNESS_PORTS:
@@ -5202,18 +5421,35 @@ def _fetch_open_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
                 )
                 with urllib.request.urlopen(req, timeout=1.5) as r:
                     d = json.loads(r.read().decode("utf-8", errors="replace"))
-                    for c in (d.get("decisions") or []):
-                        if (
-                            isinstance(c, dict)
-                            and c.get("status", "open") == "open"
-                            and str(c.get("kind") or "").lower() != "credential"
-                        ):
-                            cards.append(c)
-                    if cards:
-                        return cards, True
+                    _add(d.get("decisions") if isinstance(d, dict) else d)
+                    any_ok = True
             except Exception:
                 pass
-    return _fetch_cloud_cards_with_status()
+
+    # 3) Cloud API (app.aitherium.com/api/decisions) — ALWAYS merged with local cards!
+    cloud_cards, cloud_ok = _fetch_cloud_cards_with_status()
+    if cloud_ok:
+        _add(cloud_cards)
+        any_ok = True
+
+    # 4) Local Mission Control (:9446/api/decisions) fallback/supplement (e.g. tenant/Garg cards)
+    mc_ok = False
+    if not cloud_ok or not by_id:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9446/api/decisions", timeout=2.0) as r:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                _add(d.get("decisions") if isinstance(d, dict) else d)
+                any_ok = True
+                mc_ok = True
+        except Exception:
+            pass
+
+    # If cloud auth tokens exist and BOTH cloud AND :9446 failed, do NOT claim fetch_ok=True
+    # from local :47931 alone — otherwise _reconcile_live_bubble would falsely auto-dismiss
+    # live cloud cards during a brief cloud timeout!
+    has_cloud_tokens = bool(_read_cloud_tokens())
+    reconcile_ok = (cloud_ok or mc_ok) if has_cloud_tokens else any_ok
+    return list(by_id.values()), reconcile_ok
 
 
 def _fetch_open_cards() -> List[Dict[str, Any]]:
@@ -5988,6 +6224,9 @@ def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
         data = json.loads(out or "{}")
         if not isinstance(data, dict):
             return ""
+        if data.get("error"):
+            print(f"[awnix-fairy-voice] STT backend error (snr={snr_db:.1f}dB): {data.get('error')}", flush=True)
+            return ""
         txt = str(data.get("text") or "").strip()
         segments = data.get("segments")
         if isinstance(segments, list):
@@ -6119,7 +6358,7 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
             floor_db = round(20.0 * _m.log10(floor_lin), 2)
             snr_db, est_d = _hearth_estimate_distance(rms_db, floor_db, _ROOM_EAR._mic_gain_offset_db)
             arrival_ms = round(time.time() * 1000.0, 2)
-            ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo)
+            ok_bio, verdict = _verify_speaker_biometrics(speech_frames, active_convo=active_convo, snr_db=snr_db, est_d=est_d)
             bio_strong = ok_bio and verdict not in ("offline_fallback", "no_cloud_token", "short_pass")
             _LAST_ACOUSTIC.update({
                 "rms_db": rms_db,
@@ -7469,16 +7708,21 @@ def main(argv: List[str]) -> int:
             for c in to_announce:
                 cid = str(c.get("id") or "")
                 active_card_id = cid
+                ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
+                spoken = _format_card_announcement(c)
+                prov = _extract_card_provenance(c)
                 won_room, room_winner = _ROOM_EAR.try_claim(rms=-25.0, wait_s=0.06, include_presence=True)
                 if not won_room:
-                    print(f"[awnix-fairy-voice] card {cid} announcement yielded to active room device {room_winner}", flush=True)
+                    # Another device in the room owns speaker audio, but STILL surface the
+                    # interactive GTK4 Fairy Action Card silently on this screen!
+                    print(f"[awnix-fairy-voice] card {cid} audio yielded to {room_winner} — showing visual card silently", flush=True)
+                    _surface_visual_fairy_bubble(spoken, agent=ag, card_id=cid, duration_s=12.0, meta=prov)
                     continue
                 convo_mode = "card"
                 consec_ignores = 0
                 convo_until = time.monotonic() + 35.0
-                ag = infer_spirit(str(c.get("agent") or ""), str(c.get("title") or ""))
                 try:
-                    speech_q.put_nowait((ag, _format_card_announcement(c), _extract_card_provenance(c)))
+                    speech_q.put_nowait((ag, spoken, prov))
                 except queue.Full:
                     pass
         elif to_announce:

@@ -15,6 +15,7 @@
         "clock"
     ],
     "modules-right": [
+        "custom/awdive",
         "custom/layout",
         "custom/recording",
         "custom/mesh-pill",
@@ -66,6 +67,15 @@
         "format": "{:%a %d %b  %H:%M}",
         "tooltip": false,
         "on-click": "chromium-browser --ozone-platform=wayland --app=http://127.0.0.1:9446/calendar --window-size=340,390"
+    },
+    "custom/awdive": {
+        "exec": "$HOME/.local/bin/awnix-shell-mode awdive-pill",
+        "return-type": "json",
+        "interval": 2,
+        "signal": 12,
+        "on-click": "$HOME/.local/bin/awnix-shell-mode awdive-toggle",
+        "on-click-right": "$HOME/.local/bin/awnix-shell-mode awdive-guide",
+        "on-click-middle": "$HOME/.local/bin/awnix-shell-mode awdive-voice"
     },
     "custom/layout": {
         "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); lm=str(d.get('layout_mode') or '').lower(); is_zen=(lm in ('minimal','zen')) or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Zen','class':'zen','tooltip':'Zen Mode active — Click to return to Command Cockpit (Super+Shift+A)'} if is_zen else {'text':'◫','class':'command','tooltip':'Command Cockpit — Click to enter Zen Mode (Super+Shift+A)'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"command\",\"tooltip\":\"Toggle Zen / Command\"}'",

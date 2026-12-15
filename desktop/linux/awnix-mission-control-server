@@ -32,9 +32,11 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2072,6 +2074,8 @@ HTML_PAGE = r"""<!doctype html>
     <a class="btn" style="text-decoration:none" href="/dreams">☾ Dreams &amp; Sense</a>
     <a class="btn" style="text-decoration:none" href="/tasks">⚙ Processes</a>
     <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
+    <a class="btn" style="text-decoration:none" href="/fleet">◈ Fleet Drift</a>
+    <a class="btn" style="text-decoration:none" href="/security">◈ Security</a>
     <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
     <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
     <button class="btn danger" id="btn-stop" onclick="stopSpeaking()" style="display:none">■ Interrupt</button>
@@ -2099,6 +2103,18 @@ HTML_PAGE = r"""<!doctype html>
     <div class="side-body">
       <div class="sec-hdr">Hardware & AitherMesh Fleet</div>
       <div class="fcard" id="gpu-card">Loading…</div>
+      <div class="fcard" id="drift-summary-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span style="font-weight:700;font-size:11.5px">Fleet &amp; Tenant Drift</span>
+          <a href="/fleet" class="mono" style="font-size:10px;color:var(--cyan);text-decoration:none">Matrix ↗</a>
+        </div>
+        <div id="drift-summary-line" class="mono" style="font-size:10.5px;color:var(--muted)">Loading drift matrix…</div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px">
+          <button class="ws-b" onclick="mcPromoteRing('dev','staging')" title="Raise Decision Card to promote dev to staging">dev→staging</button>
+          <button class="ws-b" style="border-color:rgba(245,158,11,0.45);color:var(--amber)" onclick="mcPromoteRing('staging','prod')" title="Raise Decision Card to promote staging to prod">staging→prod</button>
+        </div>
+        <div id="drift-promote-msg" class="mono" style="font-size:10px;color:var(--amber);display:none"></div>
+      </div>
       <div id="fleet-list" style="display:flex;flex-direction:column;gap:6px"></div>
 
       <div class="sec-hdr" style="margin-top:6px">Open Windows</div>
@@ -2289,6 +2305,42 @@ async function loadFleet() {
   });
 }
 
+async function loadDriftSidebar() {
+  const el = document.getElementById("drift-summary-line");
+  if (!el) return;
+  try {
+    const d = await api("/api/fleet/drift-matrix");
+    const s = d.summary || {};
+    const devs = (d.devices || []).length;
+    const tens = (d.tenants || []).length;
+    el.textContent = `${devs} dev · ${tens} ten | sync:${s.in_sync ?? 0} drift:${s.drifted ?? 0} gated:${s.gated ?? 0} off:${s.offline ?? 0}`;
+    el.style.color = (s.drifted || 0) > 0 ? "var(--red)" : ((s.gated || 0) > 0 ? "var(--amber)" : "var(--green)");
+  } catch (_) {
+    el.textContent = "Drift matrix unavailable";
+  }
+}
+
+async function mcPromoteRing(source, target) {
+  const msgEl = document.getElementById("drift-promote-msg");
+  if (msgEl) { msgEl.style.display = "block"; msgEl.textContent = `Raising Decision Card (${source}→${target})…`; }
+  try {
+    const d = await api("/api/fleet/promote", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({source, target, require_card: true}),
+    });
+    if (msgEl) {
+      msgEl.style.color = d.ok !== false ? "var(--amber)" : "var(--red)";
+      msgEl.textContent = d.ok !== false
+        ? `Card ${d.card_id || "queued"} (${d.status || "pending_approval"})`
+        : (d.error || "Promote failed");
+    }
+    loadDriftSidebar();
+  } catch (e) {
+    if (msgEl) { msgEl.style.color = "var(--red)"; msgEl.textContent = "Promote error: " + e; }
+  }
+}
+
 async function loadWindows() {
   const d = await api("/api/windows");
   const el = document.getElementById("win-list");
@@ -2316,6 +2368,7 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
   spiritsMeta = meta.spirits || [];
   pollRoom();
   loadFleet();
+  loadDriftSidebar();
   loadWindows();
   // Native titlebar click-drag + double-click fullscreen for frameless Wayland app mode
   (function initTitlebarDrag() {
@@ -2356,6 +2409,7 @@ document.getElementById("prompt").addEventListener("keydown", e => { if (e.key =
   setInterval(pollRoom, 350);
   setInterval(loadWindows, 4000);
   setInterval(loadFleet, 18000);
+  setInterval(loadDriftSidebar, 30000);
 })();
 </script>
 </body>
@@ -2394,9 +2448,14 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   .sess-empty { font-size:12px; color:var(--muted); opacity:.8; }
   .sess-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; padding:6px 9px; border-radius:8px; background:#0B0E17; border:1px solid var(--line); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
+  .card.focused { border-color:var(--cyan); box-shadow:0 0 0 1px rgba(0,229,255,.35), 0 8px 28px rgba(0,229,255,.08); }
   .card-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
   .pill { padding:2px 7px; border-radius:6px; border:1px solid var(--line); background:#0B0E17; }
   .pill.high { border-color:rgba(248,113,113,.45); color:var(--red); }
+  .pill.focus { border-color:rgba(0,229,255,.55); color:var(--cyan); background:rgba(0,229,255,.10); }
+  .filter-row { display:flex; gap:8px; align-items:center; }
+  .filter-in { flex:1; background:#0A0D14; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:7px 11px; font-size:12.5px; outline:none; }
+  .filter-in:focus { border-color:var(--cyan); }
   .human { font-size:15px; line-height:1.45; font-weight:600; color:#F8FAFC; }
   .opts { display:flex; flex-wrap:wrap; gap:8px; }
   .opt { padding:8px 13px; border-radius:9px; border:1px solid #2A3348; background:#0B0F19; color:var(--ink); font-size:12.5px; font-weight:600; cursor:pointer; }
@@ -2422,6 +2481,10 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   <div class="wrap">
     <section id="pending-decisions-section" class="sec-stack" aria-label="Pending Decision Cards">
       <div class="sec-bar mono"><span>Pending Decision Cards</span><span id="pending-sub">prioritized above running sessions</span></div>
+      <div class="filter-row">
+        <input id="filterInput" class="filter-in" type="search" placeholder="Filter decisions by title, agent, or ID…" oninput="render()" />
+        <button id="showAllBtn" class="btn" style="display:none" onclick="clearFocus()">Show All</button>
+      </div>
       <div id="list" class="sec-stack"><div class="empty">Loading open decisions from local + cloud…</div></div>
     </section>
     <section id="running-sessions-section" class="sess-box" aria-label="Running Sessions">
@@ -2432,6 +2495,18 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   <div id="toast" class="toast"></div>
 <script>
 let cards = [];
+const _qs = new URLSearchParams(location.search || "");
+let focusCardId = (_qs.get("card") || "").trim();
+let nowOnlyMode = (_qs.get("mode") || "").trim().toLowerCase() === "now";
+let scrolledFocus = false;
+function clearFocus() {
+  focusCardId = "";
+  nowOnlyMode = false;
+  const f = document.getElementById("filterInput");
+  if (f) f.value = "";
+  try { history.replaceState(null, "", "/decisions"); } catch (_) {}
+  render();
+}
 function toast(m) {
   const t = document.getElementById("toast");
   t.textContent = m; t.style.display = "block";
@@ -2483,25 +2558,49 @@ async function parkStale() {
 function render() {
   const el = document.getElementById("list");
   document.getElementById("cnt").textContent = `${cards.length} open`;
+  const showAllBtn = document.getElementById("showAllBtn");
+  if (showAllBtn) showAllBtn.style.display = (focusCardId || nowOnlyMode) ? "inline-block" : "none";
   if (!cards.length) {
     el.innerHTML = `<div class="empty">✦ All clear — zero decisions waiting on you right now.</div>`;
     return;
   }
+  const q = ((document.getElementById("filterInput") || {}).value || "").trim().toLowerCase();
+  let list = cards.slice();
+  if (focusCardId) {
+    const idx = list.findIndex(c => String(c.id || "") === focusCardId);
+    if (idx > 0) {
+      const [hit] = list.splice(idx, 1);
+      list.unshift(hit);
+    }
+  }
+  if (q) {
+    list = list.filter(c => {
+      const hay = [c.id, c.title, c.summary, c.human_summary, (c.source && c.source.agent) || c.agent].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  if (nowOnlyMode && list.length > 1) list = [list[0]];
+  if (!list.length) {
+    el.innerHTML = `<div class="empty">No matching decision cards.</div>`;
+    return;
+  }
   el.innerHTML = "";
-  cards.forEach(c => {
+  list.forEach(c => {
+    const isFocused = Boolean(focusCardId && String(c.id || "") === focusCardId);
     const d = document.createElement("div");
-    d.className = "card";
+    d.className = "card" + (isFocused ? " focused" : "");
+    d.dataset.cardId = c.id || "";
     const ag = (c.source && c.source.agent) || c.agent || "agent";
     const urg = String(c.urgency || "normal").toLowerCase();
     const human = c.human_summary || c.title || c.summary || "Decision waiting";
     d.innerHTML = `
       <div class="card-top mono">
-        <div><span class="pill ${urg === 'high' ? 'high' : ''}">${urg.toUpperCase()}</span> <span class="pill">${ag}</span> <span style="opacity:.6">${c.id || ""}</span></div>
+        <div>${isFocused ? '<span class="pill focus">FOCUSED</span> ' : ''}<span class="pill ${urg === 'high' ? 'high' : ''}">${urg.toUpperCase()}</span> <span class="pill">${ag}</span> <span style="opacity:.6">${c.id || ""}</span></div>
         <button class="btn" style="padding:3px 9px;font-size:11px" data-read="${c.id}">🔊 Read</button>
       </div>
       <div class="human"></div>
       <div class="opts"></div>
-      <details><summary class="mono">Raw technical card details</summary><div class="raw mono"></div></details>
+      <details${isFocused ? " open" : ""}><summary class="mono">Raw technical card details</summary><div class="raw mono"></div></details>
     `;
     d.querySelector(".human").textContent = human;
     d.querySelector(".raw").textContent = [c.title, c.summary && c.summary !== c.title ? c.summary : "", ...(c.facts || [])].filter(Boolean).join("\n\n");
@@ -2519,6 +2618,10 @@ function render() {
       optsEl.appendChild(b);
     });
     el.appendChild(d);
+    if (isFocused && !scrolledFocus) {
+      scrolledFocus = true;
+      setTimeout(() => { try { d.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {} }, 50);
+    }
   });
 }
 async function loadCards() {
@@ -2654,6 +2757,400 @@ def _mc_local_json(url: str, timeout: float = 2.0) -> Dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def _read_harness_token(token_file: Optional[Path] = None) -> str:
+    if token_file is not None:
+        p = Path(token_file)
+        try:
+            return p.read_text(encoding="utf-8", errors="replace").strip() if p.is_file() else ""
+        except OSError:
+            return ""
+    env_tok = (os.environ.get("AITHER_HARNESS_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    cands: List[Path] = []
+    env_file = (os.environ.get("AITHER_HARNESS_TOKEN_FILE") or "").strip()
+    if env_file:
+        cands.append(Path(env_file))
+    cands.append(Path.home() / ".aither" / "harness_token")
+    for p in cands:
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8", errors="replace").strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    return ""
+
+
+def _resolve_harness_url(harness_url: Optional[str] = None) -> str:
+    base = (harness_url or os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").strip()
+    return base.rstrip("/")
+
+
+def _load_yaml_safe(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        import yaml  # type: ignore[import-untyped]
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_fleet_config(explicit: Optional[Path], env_key: str, filename: str, home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    cands: List[Path] = []
+    if explicit is not None:
+        cands.append(Path(explicit))
+    env_p = (os.environ.get(env_key) or "").strip()
+    if env_p:
+        cands.append(Path(env_p))
+    cands.extend([
+        h / ".config" / "awnix" / filename,
+        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/config") / filename,
+        Path("/var/lib/aither/release-checkout/AitherOS/config") / filename,
+        Path("/mnt/e/AitherOS-Fresh/AitherOS/config") / filename,
+    ])
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _build_local_drift_matrix_fallback(
+    *,
+    rings_path: Optional[Path] = None,
+    tenant_packs_path: Optional[Path] = None,
+    checkin_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    h = home or Path.home()
+    rc_path = _resolve_fleet_config(rings_path, "AITHER_RINGS_CONFIG", "rings.yaml", home=h)
+    tp_path = _resolve_fleet_config(tenant_packs_path, "AITHER_TENANT_PACKS_CONFIG", "tenant_packs.yaml", home=h)
+
+    rings_doc = _load_yaml_safe(rc_path) if rc_path else {}
+    tp_doc = _load_yaml_safe(tp_path) if tp_path else {}
+
+    device_rings = rings_doc.get("device_rings") if isinstance(rings_doc.get("device_rings"), dict) else {}
+    lanes = device_rings.get("lanes") if isinstance(device_rings.get("lanes"), dict) else {}
+    raw_devices = device_rings.get("devices") if isinstance(device_rings.get("devices"), dict) else {}
+
+    checkin = _read_json_dict_safe(checkin_path or (h / ".aither" / "state" / "fleet-checkin.json"))
+    desk_tenant = _read_json_dict_safe(h / ".aither" / "desk-tenant.json")
+    converge_receipt = _read_json_dict_safe(h / ".aither" / "fleet_converge_receipt.json")
+    receipt_by_dev = {
+        str(d.get("device") or ""): d
+        for d in (converge_receipt.get("devices") or [])
+        if isinstance(d, dict) and d.get("device")
+    }
+
+    tenants_cfg = tp_doc.get("tenants") if isinstance(tp_doc.get("tenants"), dict) else {}
+    if not tenants_cfg:
+        tenants_cfg = {
+            "aitherium": {"tenant_id": "tnt_aitherium", "portal_host": "aitherium.com", "api_host": "api.aitherium.com", "default_ring": "dev", "packs": []},
+            "garg": {"tenant_id": "tnt_garg", "portal_host": "garg.aitherium.com", "api_host": "garg-api.aitherium.com", "default_ring": "prod", "packs": []},
+            "dgg": {"tenant_id": "tnt_dgg", "portal_host": "dgg.aitherium.com", "api_host": "dgg-api.aitherium.com", "default_ring": "staging", "packs": []},
+            "vibe": {"tenant_id": "tnt_vibe", "portal_host": "vibe.aitherium.com", "api_host": "vibe-api.aitherium.com", "default_ring": "staging", "packs": []},
+        }
+
+    def _resolve_tenant_slug(raw_val: str, ring_name: str) -> str:
+        val = (raw_val or "").strip().lower()
+        if not val:
+            lane_cfg = lanes.get(ring_name) if isinstance(lanes.get(ring_name), dict) else {}
+            val = str(lane_cfg.get("default_tenant") or ("garg" if ring_name == "prod" else "aitherium")).lower()
+        for slug, cfg in tenants_cfg.items():
+            if not isinstance(cfg, dict):
+                continue
+            aliases = [str(a).lower() for a in (cfg.get("aliases") or [])]
+            tid = str(cfg.get("tenant_id") or "").lower()
+            phost = str(cfg.get("portal_host") or "").lower()
+            if val in (str(slug).lower(), tid, phost) or val in aliases:
+                return str(slug)
+        return re.sub(r"^tnt_", "", val) or "aitherium"
+
+    local_host = socket.gethostname().strip().lower()
+    local_checkin_host = str(checkin.get("hostname") or "").strip().lower()
+
+    devices_out: List[Dict[str, Any]] = []
+    for dev_name, dev_cfg in raw_devices.items():
+        if not isinstance(dev_cfg, dict):
+            continue
+        hostname = str(dev_cfg.get("hostname") or dev_name)
+        ring_name = str(dev_cfg.get("ring") or "dev")
+        lane_cfg = lanes.get(ring_name) if isinstance(lanes.get(ring_name), dict) else {}
+        approval_req = bool(dev_cfg.get("approval_required") if "approval_required" in dev_cfg else lane_cfg.get("approval_required", False))
+        is_local = hostname.lower() in (local_host, local_checkin_host) or str(dev_name).lower() in (local_host, local_checkin_host)
+
+        raw_ten = str(dev_cfg.get("tenant") or "")
+        if is_local and not raw_ten:
+            raw_ten = str(checkin.get("tenant_id") or desk_tenant.get("tenant_id") or desk_tenant.get("host") or "")
+        tenant_slug = _resolve_tenant_slug(raw_ten, ring_name)
+        t_cfg = tenants_cfg.get(tenant_slug) if isinstance(tenants_cfg.get(tenant_slug), dict) else {}
+
+        expected_os = str(dev_cfg.get("oci_lane") or lane_cfg.get("bootc_image") or lane_cfg.get("oci_lane") or f"ghcr.io/aitherium/awnix:{ring_name}")
+        expected_branch = str(dev_cfg.get("ui_branch") or lane_cfg.get("ui_branch") or "main")
+        entitled_packs = [str(x) for x in (t_cfg.get("packs") or [])]
+
+        r_entry = receipt_by_dev.get(str(dev_name)) or receipt_by_dev.get(hostname) or {}
+        online = True if is_local else (bool(r_entry) and not bool(r_entry.get("offline")))
+
+        # OS / bootc plane
+        actual_os = ""
+        os_status = "gated" if approval_req else "unknown"
+        if is_local and isinstance(checkin.get("bootc"), dict):
+            bc = checkin["bootc"]
+            actual_os = str(bc.get("actual_lane") or bc.get("staged_lane") or "")
+            if approval_req and str(checkin.get("status") or "") == "approval_required":
+                os_status = "gated"
+            elif bc.get("bootc_available") is False:
+                os_status = "not_applicable" if str(dev_cfg.get("platform") or "") == "windows" else "unknown"
+            elif bc.get("drifted") is True:
+                os_status = "drifted"
+            elif actual_os == expected_os or bc.get("drifted") is False:
+                os_status = "in_sync"
+
+        # UI plane
+        actual_branch = ""
+        rev = ""
+        ui_status = "gated" if approval_req else "unknown"
+        if is_local and checkin:
+            actual_branch = str(checkin.get("branch") or "")
+            rev = str(checkin.get("git_rev") or "")
+            if approval_req and str(checkin.get("status") or "") == "approval_required":
+                ui_status = "gated"
+            elif actual_branch == expected_branch and checkin.get("ok") is True:
+                ui_status = "in_sync"
+            elif actual_branch and actual_branch != expected_branch:
+                ui_status = "drifted"
+        elif r_entry:
+            if r_entry.get("skipped_reason") == "approval_required":
+                ui_status = "gated"
+            elif r_entry.get("skipped_reason") == "no_drift" or (r_entry.get("ok") and not r_entry.get("offline")):
+                ui_status = "in_sync"
+            elif not r_entry.get("ok"):
+                ui_status = "drifted"
+
+        # Packs plane
+        synced_packs: List[str] = []
+        missing_packs: List[str] = []
+        packs_status = "gated" if approval_req else "unknown"
+        if is_local and isinstance(checkin.get("packs"), dict):
+            pk = checkin["packs"]
+            synced_packs = [str(x) for x in (pk.get("synced") or [])]
+            ent = [str(x) for x in (pk.get("entitled") or entitled_packs)]
+            entitled_packs = ent
+            missing_packs = [p for p in ent if p not in synced_packs]
+            p_stat = str(pk.get("status") or "")
+            if approval_req and str(checkin.get("status") or "") == "approval_required":
+                packs_status = "gated"
+            elif pk.get("in_sync") is True or (not missing_packs and p_stat in ("in_sync", "synced", "ok")):
+                packs_status = "in_sync"
+            elif missing_packs or p_stat in ("drifted", "degraded_no_auth", "offline"):
+                packs_status = "drifted"
+
+        # awzeal plane
+        aw_cfg = lane_cfg.get("awzeal") if isinstance(lane_cfg.get("awzeal"), dict) else {}
+        expected_model = str(aw_cfg.get("model_file") or aw_cfg.get("model_tag") or "")
+        has_awzeal = bool(dev_cfg.get("awzeal_enabled")) or bool(dev_cfg.get("awzeal_port"))
+        if not has_awzeal:
+            awzeal_obj: Dict[str, Any] = {"status": "not_applicable", "reason": "no_local_awzeal"}
+        else:
+            aw_local = checkin.get("awzeal") if (is_local and isinstance(checkin.get("awzeal"), dict)) else {}
+            aw_stat = str(aw_local.get("status") or ("gated" if approval_req else "unknown"))
+            awzeal_obj = {
+                "expected_model": expected_model,
+                "actual_model": str(aw_local.get("serve_version") or aw_local.get("model") or ""),
+                "loras_ok": bool(aw_local.get("loras_ok", aw_stat == "in_sync")),
+                "status": aw_stat,
+            }
+
+        portal_host = str(t_cfg.get("portal_host") or f"{tenant_slug}.aitherium.com")
+        devices_out.append({
+            "device": str(dev_name),
+            "hostname": hostname,
+            "ip": str(dev_cfg.get("tailscale_ip") or dev_cfg.get("ip") or ""),
+            "ring": ring_name,
+            "tenant": tenant_slug,
+            "online": online,
+            "approval_required": approval_req,
+            "os": {"expected": expected_os, "actual": actual_os, "status": os_status},
+            "ui": {"expected_branch": expected_branch, "actual_branch": actual_branch, "rev": rev, "status": ui_status},
+            "packs": {"entitled": entitled_packs, "synced": synced_packs, "missing": missing_packs, "status": packs_status},
+            "awzeal": awzeal_obj,
+            "portal": {"host": portal_host, "http_status": None, "status": "unknown"},
+        })
+
+    def _agg_status(vals: List[str], *, allow_na: bool = False) -> str:
+        clean = [v for v in vals if v and (not allow_na or v != "not_applicable")]
+        if not clean:
+            return "not_applicable" if allow_na else "unknown"
+        if "drifted" in clean or "degraded" in clean:
+            return "drifted"
+        if "gated" in clean:
+            return "gated"
+        if all(v == "in_sync" for v in clean):
+            return "in_sync"
+        if "in_sync" in clean:
+            return "in_sync"
+        return clean[0]
+
+    tenants_out: List[Dict[str, Any]] = []
+    for slug, cfg in tenants_cfg.items():
+        if not isinstance(cfg, dict):
+            continue
+        t_devs = [d for d in devices_out if d["tenant"] == slug]
+        p_host = str(cfg.get("portal_host") or f"{slug}.aitherium.com")
+        a_host = str(cfg.get("api_host") or f"{slug}-api.aitherium.com")
+        tenants_out.append({
+            "tenant": str(slug),
+            "tenant_id": str(cfg.get("tenant_id") or f"tnt_{slug}"),
+            "ring": str(cfg.get("default_ring") or "dev"),
+            "os_status": _agg_status([d["os"]["status"] for d in t_devs]),
+            "ui_status": _agg_status([d["ui"]["status"] for d in t_devs]),
+            "packs_status": _agg_status([d["packs"]["status"] for d in t_devs]),
+            "awzeal_status": _agg_status([d["awzeal"]["status"] for d in t_devs], allow_na=True),
+            "portal_status": _agg_status([d["portal"]["status"] for d in t_devs]),
+            "portal_url": f"https://{p_host}",
+            "api_url": f"https://{a_host}",
+        })
+
+    in_sync_cnt = 0
+    drifted_cnt = 0
+    gated_cnt = 0
+    offline_cnt = 0
+    for d in devices_out:
+        statuses = [d["os"]["status"], d["ui"]["status"], d["packs"]["status"], d["awzeal"]["status"]]
+        if not d["online"]:
+            offline_cnt += 1
+        elif d.get("approval_required") or "gated" in statuses:
+            gated_cnt += 1
+        elif "drifted" in statuses:
+            drifted_cnt += 1
+        elif all(s in ("in_sync", "not_applicable") for s in statuses) and any(s == "in_sync" for s in statuses):
+            in_sync_cnt += 1
+
+    return {
+        "ok": True,
+        "source": "local_fallback",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "devices": devices_out,
+        "tenants": tenants_out,
+        "summary": {
+            "total_devices": len(devices_out),
+            "in_sync": in_sync_cnt,
+            "drifted": drifted_cnt,
+            "gated": gated_cnt,
+            "offline": offline_cnt,
+        },
+    }
+
+
+def _fleet_drift_matrix(
+    query: str = "",
+    *,
+    harness_url: Optional[str] = None,
+    token_file: Optional[Path] = None,
+    rings_path: Optional[Path] = None,
+    tenant_packs_path: Optional[Path] = None,
+    checkin_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    timeout: float = 4.0,
+) -> Tuple[int, Dict[str, Any]]:
+    tok = _read_harness_token(token_file=token_file)
+    base = _resolve_harness_url(harness_url=harness_url)
+    if tok:
+        q = query if (not query or query.startswith("?")) else f"?{query}"
+        url = f"{base}/ops/fleet/drift-matrix{q}"
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw else {}
+                if isinstance(parsed, dict) and "devices" in parsed:
+                    parsed.setdefault("source", "harness_daemon")
+                    return r.status, parsed
+        except Exception:
+            pass
+    fallback = _build_local_drift_matrix_fallback(
+        rings_path=rings_path,
+        tenant_packs_path=tenant_packs_path,
+        checkin_path=checkin_path,
+        home=home,
+    )
+    return 200, fallback
+
+
+def _fleet_promote(
+    payload: Any,
+    *,
+    harness_url: Optional[str] = None,
+    token_file: Optional[Path] = None,
+    timeout: float = 15.0,
+) -> Tuple[int, Dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return 400, {"ok": False, "error": "JSON object payload required"}
+    source = str(payload.get("source") or "").strip().lower()
+    target = str(payload.get("target") or "").strip().lower()
+    if (source, target) not in (("dev", "staging"), ("staging", "prod")):
+        return 400, {
+            "ok": False,
+            "error": "Invalid ring transition; allowed: dev -> staging or staging -> prod",
+        }
+    tok = _read_harness_token(token_file=token_file)
+    if not tok:
+        return 503, {
+            "ok": False,
+            "error": "harness_token_missing",
+            "detail": "Set AITHER_HARNESS_TOKEN or populate ~/.aither/harness_token.",
+        }
+    base = _resolve_harness_url(harness_url=harness_url)
+    body = {
+        "source": source,
+        "target": target,
+        "dry_run": bool(payload.get("dry_run", False)),
+        "wait": bool(payload.get("wait", False)),
+        "require_card": payload.get("require_card", True) is not False,
+    }
+    req = urllib.request.Request(
+        f"{base}/ops/fleet/promote",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw else {}
+            if isinstance(parsed, dict):
+                return r.status, parsed
+            return r.status, {"ok": True, "raw": raw}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+            if isinstance(parsed, dict):
+                return exc.code, parsed
+        except Exception:
+            pass
+        return exc.code, {"ok": False, "error": raw or f"HTTP {exc.code}"}
+    except Exception as exc:
+        return 502, {
+            "ok": False,
+            "error": "harness_daemon_unreachable",
+            "detail": str(exc),
+        }
+
+
 def _native_ops_state() -> Dict[str, Any]:
     local_dec = _mc_local_json("http://127.0.0.1:47931/decisions", timeout=0.8)
     decisions = list(_DECISIONS_LAST_GOOD)
@@ -2661,9 +3158,10 @@ def _native_ops_state() -> Dict[str, Any]:
         local_list = [c for c in (local_dec["data"].get("decisions") or []) if isinstance(c, dict)]
         if local_list:
             decisions = local_list
-    aitherone = _mc_local_json("http://127.0.0.1:8224/api/publish/social", timeout=1.5)
+    aitherone = _mc_local_json("http://127.0.0.1:8224/health", timeout=1.0)
     awsh_agent = _mc_local_json("http://127.0.0.1:10001/health", timeout=0.8)
     strata = _mc_local_json("http://127.0.0.1:9445/health", timeout=0.8)
+    ms = _microsec_status(include_remote=False)
     return {
         "ok": True,
         "host": socket.gethostname(),
@@ -2675,8 +3173,485 @@ def _native_ops_state() -> Dict[str, Any]:
             "strata_9445": bool(strata.get("ok")),
             "awsh_agent_10001": bool(awsh_agent.get("ok")),
         },
-        "scheduled_social_items": len(((aitherone.get("data") or {}).get("items") or [])) if aitherone.get("ok") and isinstance(aitherone.get("data"), dict) else None,
+        "microsec": {
+            "awseal_verified": bool(ms.get("awseal_verified")),
+            "awseal_status": ms.get("awseal_status"),
+            "bundle_id": ms.get("bundle_id"),
+            "rules_count": ms.get("rules_count", 0),
+            "mode": ms.get("mode"),
+            "binary_static": bool((ms.get("binary") or {}).get("static_zero_libc")),
+        },
         "cloud_auth_present": bool(_read_cloud_auth_token()),
+    }
+
+
+# ── Native MicroSec Shield & Signed Patch Management (:9446/security) ────────
+
+MICROSEC_RULES_DIR = Path(os.environ.get("AITHER_MICROSEC_RULES_DIR", "/etc/aither/microsec-rules"))
+MICROSEC_MODE_FILE = Path(os.environ.get("AITHER_MICROSEC_MODE_FILE", "/etc/aither/microsec-rules.mode.json"))
+MICROSEC_BIN_PATH = Path(os.environ.get("AITHER_MICROSEC_BIN", "/usr/local/bin/awzeal-microsec"))
+THREAT_FEED_API_BASE = os.environ.get("AITHER_THREAT_FEED_URL", "http://127.0.0.1:8240").rstrip("/")
+_MICROSEC_PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
+
+
+def _ms_read_json(path: Path) -> Optional[Any]:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _ms_find_bin(name: str, home: Optional[Path] = None) -> Optional[str]:
+    h = home or Path.home()
+    for cand in (h / ".local" / "bin" / name, Path("/usr/local/bin") / name):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return shutil.which(name)
+
+
+def _ms_inspect_elf_binary(bin_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Fast (<1ms) ELF header inspection proving zero-libc static binary (no PT_INTERP / PT_DYNAMIC)."""
+    p = bin_path or MICROSEC_BIN_PATH
+    if not p.is_file():
+        found = shutil.which("awzeal-microsec")
+        if found:
+            p = Path(found)
+        else:
+            return {"present": False, "path": str(p), "size_bytes": 0, "static_zero_libc": False, "detail": "not installed"}
+    try:
+        raw = p.read_bytes()
+        size = len(raw)
+        if len(raw) < 64 or raw[:4] != b"\x7fELF":
+            return {"present": True, "path": str(p), "size_bytes": size, "static_zero_libc": False, "detail": "non-ELF binary"}
+        ei_class = raw[4]
+        endian = "<" if raw[5] == 1 else ">"
+        has_interp = False
+        has_dynamic = False
+        if ei_class == 2:  # 64-bit ELF
+            e_phoff = struct.unpack_from(f"{endian}Q", raw, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", raw, 54)
+            for idx in range(min(e_phnum, 64)):
+                off = e_phoff + idx * e_phentsize
+                if off + 4 > len(raw):
+                    break
+                p_type = struct.unpack_from(f"{endian}I", raw, off)[0]
+                if p_type == 3:  # PT_INTERP
+                    has_interp = True
+                elif p_type == 2:  # PT_DYNAMIC
+                    has_dynamic = True
+        static_zero_libc = (not has_interp) and (not has_dynamic)
+        return {
+            "present": True,
+            "path": str(p),
+            "size_bytes": size,
+            "static_zero_libc": static_zero_libc,
+            "detail": f"{size:,} B · 0 shared libs" if static_zero_libc else f"{size:,} B · dynamic ELF",
+        }
+    except Exception as exc:
+        return {"present": False, "path": str(p), "size_bytes": 0, "static_zero_libc": False, "detail": str(exc)[:120]}
+
+
+def _ms_resolve_tenant(requested: str = "", home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    tid = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(requested or "").strip())[:64]
+    brand = "Aitherium"
+    for rel in (".aither/desk-tenant.json", ".config/awnix/desktop.json", ".aither/workspace.json"):
+        doc = _ms_read_json(h / rel)
+        if not isinstance(doc, dict):
+            continue
+        if not tid:
+            for k in ("tenant_id", "tenant"):
+                v = str(doc.get(k) or "").strip()
+                if v:
+                    tid = re.sub(r"[^a-zA-Z0-9_.-]+", "", v)[:64]
+                    break
+        for bk in ("brand", "name", "display_name"):
+            bv = str(doc.get(bk) or "").strip()
+            if bv and bv.lower() not in ("default", "local"):
+                brand = bv
+                break
+        if str(doc.get("theme") or "").strip().lower() == "gargbot":
+            brand = "GargBot"
+            if not tid:
+                tid = "tnt_garg"
+    if not tid or tid.lower() in _MICROSEC_PLATFORM_TENANTS:
+        tid = "tnt_aitherium"
+    return {
+        "tenant_id": tid,
+        "brand": brand,
+        "is_customer_tenant": tid.lower() not in _MICROSEC_PLATFORM_TENANTS,
+    }
+
+
+def _ms_pull_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    cfg = _ms_read_json(h / ".config" / "awnix" / "fleet-checkin.json")
+    st = _ms_read_json(h / ".local" / "state" / "aitheros" / "ring-converge-state.json")
+    ring = ""
+    approval_required = False
+    branch = ""
+    last_sync = ""
+    if isinstance(cfg, dict):
+        ring = str(cfg.get("ring") or "").strip().lower()
+        approval_required = bool(cfg.get("approval_required", False))
+        branch = str(cfg.get("branch") or "").strip()
+    if isinstance(st, dict):
+        ring = ring or str(st.get("ring") or "").strip().lower()
+        if "approval_required" in st:
+            approval_required = approval_required or bool(st.get("approval_required"))
+        branch = branch or str(st.get("branch") or "").strip()
+        for k in ("microsec_last_sync_utc", "last_checkin_utc", "last_run_utc", "updated_utc", "timestamp"):
+            v = str(st.get(k) or "").strip()
+            if v:
+                last_sync = v
+                break
+    return {
+        "ring": ring or "local",
+        "branch": branch or "main",
+        "approval_required": approval_required or (ring == "prod"),
+        "last_pull_on_wake_sync": last_sync,
+    }
+
+
+def _ms_verify_awseal(rules_dir: Path, home: Optional[Path] = None) -> Dict[str, Any]:
+    if not rules_dir.is_dir():
+        return {"verified": False, "status": "missing", "detail": f"Rules dir not found ({rules_dir})"}
+    if not (rules_dir / "awseal.json").is_file():
+        return {"verified": False, "status": "missing", "detail": "No awseal.json seal in rules directory"}
+    awseal_bin = _ms_find_bin("awseal", home=home)
+    if not awseal_bin:
+        return {"verified": False, "status": "unverified", "detail": "awseal CLI not on PATH"}
+    try:
+        proc = subprocess.run([awseal_bin, "verify", str(rules_dir)], capture_output=True, text=True, timeout=4.0, check=False)
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        if proc.returncode == 0:
+            return {"verified": True, "status": "verified", "detail": first or "awseal Ed25519 signature verified"}
+        if proc.returncode == 1:
+            return {"verified": False, "status": "failed", "detail": first or "awseal signature FAILED"}
+        return {"verified": False, "status": "unverified", "detail": first or f"awseal exited {proc.returncode}"}
+    except Exception as exc:
+        return {"verified": False, "status": "unverified", "detail": f"awseal error: {exc}"}
+
+
+def _ms_extract_rules(raw_rules: Any, advisory_ids: List[str]) -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    seq: List[Any] = []
+    if isinstance(raw_rules, list):
+        seq = raw_rules
+    elif isinstance(raw_rules, dict):
+        for k in ("rules", "active_rules", "items"):
+            if isinstance(raw_rules.get(k), list):
+                seq = raw_rules[k]
+                break
+    for entry in seq[:24]:
+        if not isinstance(entry, dict):
+            continue
+        rid = str(entry.get("rule_id") or entry.get("id") or entry.get("advisory_id") or "").strip()
+        adv = str(entry.get("advisory_id") or entry.get("cve") or "").strip()
+        sev = str(entry.get("severity") or entry.get("level") or "HIGH").strip().upper()
+        act = str(entry.get("action") or entry.get("enforcement") or "block").strip().lower()
+        title = str(entry.get("title") or entry.get("name") or entry.get("description") or rid or adv).strip()[:120]
+        if rid or adv or title:
+            items.append({"id": rid or adv, "advisory_id": adv, "severity": sev, "action": act, "title": title})
+    if not items and advisory_ids:
+        for aid in advisory_ids[:24]:
+            items.append({"id": str(aid), "advisory_id": str(aid), "severity": "VERIFIED", "action": "enforce", "title": str(aid)})
+    return items
+
+
+def _ms_query_soc(tenant_id: str) -> Dict[str, Any]:
+    base = (os.environ.get("AITHER_THREAT_FEED_URL") or THREAT_FEED_API_BASE).strip().rstrip("/")
+    if not base:
+        return {"reachable": False, "detail": "AITHER_THREAT_FEED_URL unset", "hosts": []}
+    headers = {"Accept": "application/json", "X-Tenant-ID": tenant_id, "User-Agent": "awnix-mission-control/2.0"}
+    tok = _read_cloud_auth_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    ctx = ssl._create_unverified_context() if base.startswith("https://127.0.0.1") or base.startswith("https://localhost") else None
+    last_err = ""
+    for path in (
+        "/api/v1/microsec/fleet/summary",
+        f"/api/v1/microsec/tenants/{urllib.parse.quote(tenant_id)}",
+    ):
+        url = f"{base}{path}"
+        try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=1.6, context=ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw) if raw.strip() else {}
+                if not isinstance(data, dict):
+                    continue
+                if path.endswith("/fleet/summary"):
+                    hosts = data.get("hosts") if isinstance(data.get("hosts"), list) else []
+                    return {
+                        "reachable": True,
+                        "endpoint": path,
+                        "url": base,
+                        "active_bundle_id": data.get("active_bundle_id") or "",
+                        "awseal_verified": data.get("awseal_verified"),
+                        "rules_count": data.get("rules_count"),
+                        "mode": data.get("mode"),
+                        "hosts_converged": data.get("hosts_converged", 0),
+                        "hosts_total": data.get("hosts_total", len(hosts)),
+                        "hosts": hosts,
+                        "last_sweep_at": data.get("last_sweep_at"),
+                        "cost_usd_30d": data.get("cost_usd_30d", 0.0),
+                    }
+                tenant = data.get("tenant") if isinstance(data.get("tenant"), dict) else data
+                fleet = tenant.get("fleet") if isinstance(tenant.get("fleet"), list) else []
+                metering = tenant.get("metering") if isinstance(tenant.get("metering"), dict) else {}
+                conv = sum(1 for n in fleet if isinstance(n, dict) and str(n.get("status") or "").lower() in ("converged", "online", "in_sync"))
+                return {
+                    "reachable": True,
+                    "endpoint": path,
+                    "url": base,
+                    "active_bundle_id": tenant.get("active_bundle_id") or "",
+                    "awseal_verified": tenant.get("awseal_verified"),
+                    "rules_count": tenant.get("rules_count"),
+                    "mode": tenant.get("mode"),
+                    "require_approval_for_prod": tenant.get("require_approval_for_prod", True),
+                    "llm_tier_policy": tenant.get("llm_tier_policy") or "sovereign_local",
+                    "hosts_converged": conv,
+                    "hosts_total": len(fleet),
+                    "hosts": fleet,
+                    "last_sweep_at": tenant.get("last_sweep_at"),
+                    "cost_usd_30d": metering.get("cost_usd_30d", 0.0),
+                }
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code} ({path})"
+        except Exception as exc:
+            last_err = str(exc)[:140]
+            break
+    return {"reachable": False, "url": base, "detail": last_err or "unreachable", "hosts": []}
+
+
+def _microsec_status(
+    tenant_id: str = "",
+    *,
+    home: Optional[Path] = None,
+    include_remote: bool = True,
+) -> Dict[str, Any]:
+    h = home or Path.home()
+    tinfo = _ms_resolve_tenant(requested=tenant_id, home=h)
+    tid = tinfo["tenant_id"]
+
+    rules_dir = MICROSEC_RULES_DIR
+    mode_file = MICROSEC_MODE_FILE
+    if tinfo["is_customer_tenant"]:
+        for cand_dir in (MICROSEC_RULES_DIR.parent / "microsec-tenants" / tid, MICROSEC_RULES_DIR / "tenants" / tid):
+            if cand_dir.is_dir():
+                rules_dir = cand_dir
+                for cand_mode in (cand_dir / "mode.json", cand_dir.parent / f"{tid}.mode.json"):
+                    if cand_mode.is_file():
+                        mode_file = cand_mode
+                        break
+                break
+
+    manifest = _ms_read_json(rules_dir / "manifest.json")
+    seal_doc = _ms_read_json(rules_dir / "awseal.json")
+    mode_doc = _ms_read_json(mode_file)
+    active_raw = _ms_read_json(rules_dir / "active_rules.json")
+
+    m_d = manifest if isinstance(manifest, dict) else {}
+    s_d = seal_doc if isinstance(seal_doc, dict) else {}
+    md_d = mode_doc if isinstance(mode_doc, dict) else {}
+
+    advisory_ids = [str(x) for x in (m_d.get("advisory_ids") or []) if x]
+    rules = _ms_extract_rules(active_raw, advisory_ids)
+    rules_count = int(md_d.get("rules_count") or m_d.get("rules_count") or len(rules) or 0)
+    bundle_id = str(md_d.get("bundle_id") or m_d.get("bundle_id") or "").strip()
+    mode = str(md_d.get("mode") or ("shadow" if rules_dir.is_dir() else "unconfigured")).strip().lower()
+    updated_utc = str(md_d.get("updated_utc") or m_d.get("created_utc") or s_d.get("created") or "").strip()
+
+    seal_check = _ms_verify_awseal(rules_dir, home=h)
+    binary = _ms_inspect_elf_binary()
+    pull_state = _ms_pull_state(home=h)
+    remote_soc = _ms_query_soc(tid) if include_remote else {"reachable": False, "hosts": []}
+
+    return {
+        "ok": True,
+        "host": socket.gethostname(),
+        "tenant_id": tid,
+        "brand": tinfo["brand"],
+        "rules_dir": str(rules_dir),
+        "rules_dir_exists": rules_dir.is_dir(),
+        "mode": mode,
+        "bundle_id": bundle_id,
+        "deploy_id": str(md_d.get("deploy_id") or "").strip(),
+        "rules_count": rules_count,
+        "advisory_ids": advisory_ids,
+        "rules": rules,
+        "updated_utc": updated_utc,
+        "awseal_verified": bool(seal_check["verified"]),
+        "awseal_status": seal_check["status"],
+        "awseal_detail": seal_check["detail"],
+        "awseal_tree_digest": str(s_d.get("tree_digest") or md_d.get("awseal_tree_digest") or "").strip(),
+        "awseal_public_key": str(s_d.get("public_key") or md_d.get("awseal_public_key") or "").strip(),
+        "binary": binary,
+        "pull_on_wake": pull_state,
+        "last_pull_on_wake_sync": pull_state["last_pull_on_wake_sync"] or updated_utc,
+        "remote_soc": remote_soc,
+        "admin_security_url": "https://app.aitherium.com/admin/security",
+        "workspace_security_url": "https://aitherium.com/os/?app=workspace-admin&section=security",
+        "checked_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _microsec_sync(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    req = body if isinstance(body, dict) else {}
+    tid = str(req.get("tenant_id") or "").strip()
+    pull_state = _ms_pull_state(home=h)
+    prod_guarded = bool(pull_state.get("approval_required"))
+    effective_dry_run = bool(req.get("dry_run", False)) or prod_guarded
+
+    checkin_bin = _ms_find_bin("awnix-fleet-checkin", home=h)
+    awpatch_bin = _ms_find_bin("awpatch", home=h)
+    cmd_used: List[str] = []
+    exit_code = 0
+    action = "verify_only"
+    summary = ""
+
+    if checkin_bin:
+        action = "fleet_checkin"
+        cmd_used = [checkin_bin, "run", "--trigger", "manual"]
+        if effective_dry_run:
+            cmd_used.append("--dry-run")
+        try:
+            proc = subprocess.run(cmd_used, capture_output=True, text=True, timeout=25.0, check=False)
+            exit_code = proc.returncode
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            summary = out[:600] if out else f"awnix-fleet-checkin exited {exit_code}"
+        except Exception as exc:
+            exit_code = 1
+            summary = f"awnix-fleet-checkin error: {exc}"
+    elif awpatch_bin:
+        action = "awpatch_status"
+        cmd_used = [awpatch_bin, "status"]
+        try:
+            proc = subprocess.run(cmd_used, capture_output=True, text=True, timeout=15.0, check=False)
+            exit_code = proc.returncode
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            summary = out[:600] if out else f"awpatch exited {exit_code}"
+        except Exception as exc:
+            exit_code = 1
+            summary = f"awpatch error: {exc}"
+
+    status_after = _microsec_status(tenant_id=tid, home=h)
+    if not summary:
+        summary = f"Local verification complete ({status_after['awseal_status']}): {status_after['awseal_detail']}"
+    return {
+        "ok": exit_code in (0, 2),
+        "action": action,
+        "dry_run": effective_dry_run,
+        "prod_guarded": prod_guarded,
+        "command": cmd_used,
+        "exit_code": exit_code,
+        "summary": summary,
+        "synced_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "status": status_after,
+    }
+
+
+def _microsec_set_mode(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """Switch MicroSec enforcement mode (shadow|enforce) via :8240 / awsettings; fails closed HTTP 409 on prod."""
+    h = home or Path.home()
+    req = body if isinstance(body, dict) else {}
+    target_mode = str(req.get("mode") or "").strip().lower()
+    if target_mode not in ("shadow", "enforce"):
+        return 400, {"ok": False, "error": "invalid_mode", "detail": "mode must be 'shadow' or 'enforce'"}
+
+    tinfo = _ms_resolve_tenant(requested=str(req.get("tenant_id") or ""), home=h)
+    tid = tinfo["tenant_id"]
+    approval_id = str(req.get("approval_decision_id") or "").strip()
+    pull_state = _ms_pull_state(home=h)
+    prod_guarded = bool(pull_state.get("approval_required"))
+
+    if prod_guarded and target_mode == "enforce" and not approval_id:
+        return 409, {
+            "ok": False,
+            "error": "approval_required",
+            "tenant_id": tid,
+            "mode": target_mode,
+            "decision_hint": "Prod ring requires an approved Decision Card (approval_decision_id) before enabling enforce mode.",
+        }
+
+    # 1. Try live :8240 policy / deploy endpoint (honoring 409 approval_required verbatim!)
+    base = (os.environ.get("AITHER_THREAT_FEED_URL") or THREAT_FEED_API_BASE).strip().rstrip("/")
+    remote_applied = False
+    remote_detail = ""
+    if base:
+        url = f"{base}/api/v1/microsec/tenants/{urllib.parse.quote(tid)}/policy"
+        payload: Dict[str, Any] = {"mode": target_mode}
+        if approval_id:
+            payload["approval_decision_id"] = approval_id
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Tenant-ID": tid,
+            "User-Agent": "awnix-mission-control/2.0",
+        }
+        tok = _read_cloud_auth_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        ctx = ssl._create_unverified_context() if base.startswith("https://127.0.0.1") or base.startswith("https://localhost") else None
+        try:
+            r = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="PUT")
+            with urllib.request.urlopen(r, timeout=2.5, context=ctx) as resp:
+                if 200 <= resp.status < 300:
+                    remote_applied = True
+                    remote_detail = f"SOC :8240 updated ({target_mode})"
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_doc = json.loads(raw)
+            except Exception:
+                err_doc = {"ok": False, "error": f"HTTP {exc.code}", "detail": raw[:240]}
+            if exc.code == 409:
+                if isinstance(err_doc, dict):
+                    err_doc.setdefault("ok", False)
+                    err_doc.setdefault("error", "approval_required")
+                return 409, err_doc if isinstance(err_doc, dict) else {"ok": False, "error": "approval_required"}
+            remote_detail = f"SOC :8240 HTTP {exc.code}"
+        except Exception as exc:
+            remote_detail = f"SOC :8240 offline ({exc})"
+
+    # 2. Sync via awsettings CLI when available
+    awsettings_applied = False
+    awsettings_bin = _ms_find_bin("awsettings", home=h)
+    if awsettings_bin:
+        try:
+            proc = subprocess.run([awsettings_bin, "set", "microsec.mode", target_mode], capture_output=True, text=True, timeout=4.0, check=False)
+            if proc.returncode == 0:
+                awsettings_applied = True
+        except Exception:
+            pass
+
+    # 3. Update local mode file if writable (non-prod only, or approved)
+    local_applied = False
+    try:
+        if MICROSEC_MODE_FILE.parent.is_dir() and os.access(str(MICROSEC_MODE_FILE.parent), os.W_OK):
+            cur = _ms_read_json(MICROSEC_MODE_FILE)
+            doc = dict(cur) if isinstance(cur, dict) else {}
+            doc["mode"] = target_mode
+            doc["updated_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            MICROSEC_MODE_FILE.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            local_applied = True
+    except OSError:
+        pass
+
+    return 200, {
+        "ok": True,
+        "tenant_id": tid,
+        "mode": target_mode,
+        "remote_applied": remote_applied,
+        "awsettings_applied": awsettings_applied,
+        "local_applied": local_applied,
+        "detail": remote_detail or ("awsettings synced" if awsettings_applied else "local mode updated"),
+        "status": _microsec_status(tenant_id=tid, home=h),
     }
 
 
@@ -3626,7 +4601,9 @@ loadGrants();
 
 def _render_native_obsidian_hub(mode: str) -> str:
     cfg_map = {
-        "ops": ("Ops Board", "Live fleet health, local sovereign daemons, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status and top open decisions"),
+        "ops": ("Ops Board", "Live fleet health, local sovereign daemons, MicroSec Shield, open decisions & Atlas dispatch", "/api/ops/summary", "atlas", "Check fleet status, MicroSec Shield, and top open decisions"),
+        "fleet": ("Fleet & Tenant Drift Matrix", "Desired-state parity across rings (dev → staging → prod), tenants & MicroSec bundles — Decision-Card gated", "/api/fleet/drift-matrix", "atlas", "Inspect fleet drift matrix across devices and tenants"),
+        "security": ("MicroSec Shield & Patches", "Zero-libc endpoint security, awseal verified rules, enforcement mode & signed fleet convergence", "/api/microsec/status", "atlas", "Check local MicroSec awseal status, active rules, and fleet convergence"),
         "swarm": ("Swarm Board", "Active AitherOS swarms, local awsh harness sessions & live orchestration", "/api/swarm/state", "atlas", "Summarize active swarms and local awsh sessions"),
         "fusion": ("Fusion Center", "Local MicroScheduler, AitherZeal/DGX Spark routing policy & zero-cost tier telemetry", "/api/fusion/state", "aither", "Check active local models, Fusion policy, and GPU routing"),
         "studio": ("Iris & Media Studio", "Local draw studio, ComfyUI / embedded Iris :8786 health & creative gallery", "/api/studio/state", "iris", "Check local image generation readiness and gallery"),
@@ -3635,6 +4612,8 @@ def _render_native_obsidian_hub(mode: str) -> str:
     nav = [
         ("/", "Mission Control"),
         ("/ops", "Ops"),
+        ("/fleet", "Fleet Drift"),
+        ("/security", "Security"),
         ("/swarm", "Swarm"),
         ("/fusion", "Fusion"),
         ("/brain", "Brain"),
@@ -3643,11 +4622,108 @@ def _render_native_obsidian_hub(mode: str) -> str:
         ("/share", "Share Vault"),
         ("/studio", "Studio"),
         ("/draw", "Draw"),
-        ("http://127.0.0.1:8224/#publish", "AitherOne"),
+        ("http://127.0.0.1:8224/", "AitherOne"),
     ]
     nav_html = "".join(
         f'<a class="nav-pill{" active" if href == "/" + mode else ""}" href="{href}">{label}</a>'
         for href, label in nav
+    )
+    security_section_html = ""
+    if mode == "security":
+        security_section_html = """
+    <div class="card" id="microsec-controls-card" style="margin-bottom:16px;">
+      <div class="hdr" style="margin-bottom:10px;">
+        <div>
+          <div class="k" style="margin-bottom:4px;">LOCAL SHIELD CONTROLS · <span id="ms-tenant-tag">tnt_aitherium</span> · <span id="ms-ring-tag">ring: local</span></div>
+          <div id="ms-sub-line" class="sub" style="margin-top:0;">Loading local awseal bundle &amp; static engine posture…</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn primary" id="btn-ms-sync" onclick="runMicroSecSync()">Check Signed Patches</button>
+          <button class="btn" id="btn-ms-shadow" onclick="setMicroSecMode('shadow')">Shadow Mode</button>
+          <button class="btn warn-btn" id="btn-ms-enforce" onclick="setMicroSecMode('enforce')">Enforce Mode</button>
+          <a class="btn" href="https://aitherium.com/os/?app=workspace-admin&amp;section=security" target="_blank" rel="noreferrer">Workspace Security ↗</a>
+        </div>
+      </div>
+      <div id="ms-action-banner" class="reply" style="margin-top:0;"></div>
+    </div>
+    <div class="ms-split" style="margin-bottom:16px;">
+      <div class="card">
+        <div class="hdr" style="margin-bottom:10px;">
+          <div>
+            <div class="k" style="margin-bottom:2px;">ACTIVE SIGNED RULES</div>
+            <div class="sub" style="margin-top:0;" id="ms-rules-sub">Cryptographically sealed MicroSec firewall &amp; guard rules</div>
+          </div>
+          <span class="st-pill st-in_sync" id="ms-seal-pill">VERIFYING</span>
+        </div>
+        <div id="ms-rules-body" class="ms-list"><div class="sub">Loading local rules…</div></div>
+      </div>
+      <div class="card">
+        <div class="hdr" style="margin-bottom:10px;">
+          <div>
+            <div class="k" style="margin-bottom:2px;">FLEET CONVERGENCE &amp; LIVE SOC (:8240)</div>
+            <div class="sub" style="margin-top:0;" id="ms-soc-sub">Probing local AitherThreatFeed (:8240)…</div>
+          </div>
+          <span class="st-pill st-unknown" id="ms-soc-pill">LOCAL-FIRST</span>
+        </div>
+        <div id="ms-soc-kv" class="ms-kv"></div>
+        <div id="ms-hosts-list" class="ms-list" style="margin-top:10px;"></div>
+      </div>
+    </div>"""
+    drift_section_html = ""
+    if mode in ("fleet", "ops"):
+        drift_section_html = """
+    <div class="card" id="drift-matrix-section" style="margin-bottom:16px;">
+      <div class="hdr" style="margin-bottom:12px;">
+        <div>
+          <div class="k" style="margin-bottom:4px;">R5 · FLEET &amp; TENANT DRIFT MATRIX (OS · UI · PACKS · AWZEAL · MICROSEC · PORTAL)</div>
+          <div id="drift-meta" class="sub" style="margin-top:0;">Loading drift snapshot…</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn primary" onclick="promoteRing('dev','staging')">Promote dev → staging</button>
+          <button class="btn warn-btn" onclick="promoteRing('staging','prod')">Promote staging → prod (Decision Card)</button>
+        </div>
+      </div>
+      <div id="promote-banner" class="reply" style="margin-bottom:12px;margin-top:0;"></div>
+      <div style="overflow-x:auto;">
+        <table class="dtable" id="drift-device-table">
+          <thead>
+            <tr>
+              <th>Device</th><th>Ring</th><th>Tenant</th><th>OS</th><th>UI</th><th>Packs</th><th>awzeal</th><th>MicroSec</th><th>Portal</th>
+            </tr>
+          </thead>
+          <tbody id="drift-device-body"><tr><td colspan="9" style="color:var(--dim)">Loading devices…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="k" style="margin:14px 0 6px;">Tenant Drift Matrix</div>
+      <div style="overflow-x:auto;">
+        <table class="dtable" id="drift-tenant-table">
+          <thead>
+            <tr>
+              <th>Tenant</th><th>Default Ring</th><th>OS</th><th>UI</th><th>Packs</th><th>awzeal</th><th>Portal</th>
+            </tr>
+          </thead>
+          <tbody id="drift-tenant-body"><tr><td colspan="7" style="color:var(--dim)">Loading tenants…</td></tr></tbody>
+        </table>
+      </div>
+    </div>"""
+    raw_block_html = (
+        f"""<details class="card ms-raw-details" id="ms-raw-details">
+      <summary class="k" style="cursor:pointer;margin:0;user-select:none;">Forensic Seal Paths &amp; Raw Telemetry ({api_url}) ▾</summary>
+      <pre id="raw" style="margin-top:10px;">Loading…</pre>
+    </details>"""
+        if mode == "security"
+        else f"""<div class="card">
+      <div class="k">Live State ({api_url})</div>
+      <pre id="raw">Loading…</pre>
+    </div>"""
+    )
+    cloud_surface_path = (
+        "settings/fusion" if mode == "fusion"
+        else "studio?mode=media" if mode == "studio"
+        else "swarm" if mode == "swarm"
+        else "admin/security" if mode == "security"
+        else "mission-control?tab=fleet" if mode == "fleet"
+        else "workspace/ops"
     )
     return f"""<!doctype html>
 <html lang="en">
@@ -3656,9 +4732,9 @@ def _render_native_obsidian_hub(mode: str) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{title} · AitherOS Native</title>
 <style>
-  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#F3F4F6; --dim:#8B92A5; --cyan:#00E5FF; --gold:#F59E0B; --ok:#34D399; }}
+  :root {{ --bg:#07080B; --card:#0C0E13; --line:rgba(255,255,255,.08); --ink:#F3F4F6; --dim:#8B92A5; --cyan:#00E5FF; --gold:#F59E0B; --ok:#34D399; --bad:#FB7185; }}
   * {{ box-sizing:border-box; }}
-  body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; }}
+  body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; overflow-x:clip; }}
   .topbar {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
   .brand {{ font:600 11px/1 "JetBrains Mono",ui-monospace,monospace; letter-spacing:.14em; text-transform:uppercase; color:var(--cyan); margin-right:8px; }}
   .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 10px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
@@ -3667,19 +4743,47 @@ def _render_native_obsidian_hub(mode: str) -> str:
   .wrap {{ max-width:1180px; margin:0 auto; padding:18px 16px 40px; }}
   .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:16px; }}
   h1 {{ margin:0; font-size:20px; font-weight:600; }}
-  .sub {{ color:var(--dim); font-size:12px; margin-top:4px; }}
+  .sub {{ color:var(--dim); font-size:12px; margin-top:4px; overflow-wrap:anywhere; }}
   .btn {{ background:#111520; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:7px 12px; cursor:pointer; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
   .btn:hover {{ border-color:rgba(0,229,255,.45); }}
   .btn.primary {{ background:rgba(0,229,255,.12); border-color:rgba(0,229,255,.4); color:var(--cyan); }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin-bottom:16px; }}
-  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }}
+  .btn.warn-btn {{ background:rgba(245,158,11,.12); border-color:rgba(245,158,11,.42); color:var(--gold); }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px; margin-bottom:16px; }}
+  .ms-split {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; min-width:0; }}
   .k {{ font:500 10px/1 "JetBrains Mono",monospace; letter-spacing:.12em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
-  .v {{ font-size:18px; font-weight:600; }}
-  .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }}
+  .v {{ font-size:18px; font-weight:600; overflow-wrap:anywhere; }}
+  .v-sub {{ font-size:11.5px; color:var(--dim); margin-top:4px; overflow-wrap:anywhere; }}
+  .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }} .bad {{ color:var(--bad); }}
+  .ms-list {{ display:flex; flex-direction:column; gap:6px; max-height:415px; overflow-y:auto; }}
+  .ms-row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border-radius:6px; background:#07080B; border:1px solid var(--line); min-width:0; }}
+  .ms-row-main {{ min-width:0; flex:1; }}
+  .ms-row-title {{ font-size:12.5px; font-weight:600; overflow-wrap:anywhere; }}
+  .ms-row-meta {{ font:400 11px/1.3 "JetBrains Mono",monospace; color:var(--dim); overflow-wrap:anywhere; }}
+  .ms-kv {{ display:flex; flex-direction:column; gap:6px; }}
+  .ms-kv-row {{ display:flex; justify-content:space-between; gap:10px; padding:6px 0; border-bottom:1px solid rgba(255,255,255,.05); font-size:12.5px; min-width:0; }}
+  .ms-kv-row:last-child {{ border-bottom:0; }}
+  .ms-kv-row > span {{ color:var(--dim); flex-shrink:0; }}
+  .ms-kv-row > strong {{ text-align:right; overflow-wrap:anywhere; min-width:0; }}
+  .dtable {{ width:100%; border-collapse:collapse; font-size:12px; min-width:820px; }}
+  .dtable th {{ text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); font:500 10px/1 "JetBrains Mono",monospace; letter-spacing:.1em; text-transform:uppercase; color:var(--dim); }}
+  .dtable td {{ padding:8px; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:top; }}
+  .st-pill {{ display:inline-block; padding:2px 6px; border-radius:4px; border:1px solid var(--line); font:600 10px/1.3 "JetBrains Mono",monospace; text-transform:uppercase; white-space:nowrap; }}
+  .st-in_sync,.st-verified,.st-converged {{ color:var(--ok); border-color:rgba(52,211,153,.35); background:rgba(52,211,153,.09); }}
+  .st-drifted,.st-degraded,.st-failed {{ color:var(--bad); border-color:rgba(251,113,133,.35); background:rgba(251,113,133,.09); }}
+  .st-gated,.st-approval_required,.st-pending_approval,.st-shadow,.st-unverified {{ color:var(--gold); border-color:rgba(245,158,11,.35); background:rgba(245,158,11,.09); }}
+  .st-not_applicable,.st-unknown,.st-missing,.st-offline {{ color:var(--dim); background:rgba(255,255,255,.03); }}
+  .st-sub {{ font:400 10px/1.3 "JetBrains Mono",monospace; color:var(--dim); margin-top:2px; max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
   pre {{ margin:0; background:#050608; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; max-height:420px; font:12px/1.45 "JetBrains Mono",ui-monospace,monospace; color:#CBD5E1; }}
   .askbar {{ display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }}
-  .askbar input {{ flex:1; min-width:220px; background:#050608; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:13px/1.3 Inter,sans-serif; }}
+  .askbar input {{ flex:1; min-width:180px; background:#050608; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:13px/1.3 Inter,sans-serif; }}
   .reply {{ margin-top:10px; white-space:pre-wrap; font-size:12.5px; color:#E2E8F0; background:#090C12; border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:none; }}
+  @media (max-width:760px) {{
+    .ms-split {{ grid-template-columns:minmax(0,1fr); }}
+    .wrap {{ padding:12px 12px 32px; }}
+    .ms-kv-row {{ flex-direction:column; gap:2px; }}
+    .ms-kv-row > strong {{ text-align:left; }}
+  }}
 </style>
 </head>
 <body data-awnix-native-hub="{mode}">
@@ -3692,14 +4796,13 @@ def _render_native_obsidian_hub(mode: str) -> str:
       <div><h1>{title}</h1><div class="sub">{subtitle}</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button class="btn primary" onclick="refreshState()">Refresh</button>
-        <a class="btn" href="https://app.aitherium.com/{'settings/fusion' if mode=='fusion' else 'studio?mode=media' if mode=='studio' else 'swarm' if mode=='swarm' else 'workspace/ops'}" target="_blank" rel="noreferrer">Open Cloud Surface ↗</a>
+        <a class="btn" href="https://app.aitherium.com/{cloud_surface_path}" target="_blank" rel="noreferrer">Open Cloud Surface ↗</a>
       </div>
     </div>
     <div id="cards" class="grid"></div>
-    <div class="card">
-      <div class="k">Live State ({api_url})</div>
-      <pre id="raw">Loading…</pre>
-    </div>
+    {security_section_html}
+    {drift_section_html}
+    {raw_block_html}
     <div class="card" style="margin-top:14px;">
       <div class="k">Direct Local Agent Spine (:10001/chat · {default_agent})</div>
       <div class="askbar">
@@ -3712,34 +4815,234 @@ def _render_native_obsidian_hub(mode: str) -> str:
 <script>
 const API_URL = {json.dumps(api_url)};
 const MODE = {json.dumps(mode)};
+function esc(v) {{
+  return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}}
+function pill(st, sub) {{
+  const s = String(st || 'unknown').toLowerCase();
+  const cls = 'st-pill st-' + s.replace(/[^a-z0-9_]/g,'');
+  return `<span class="${{cls}}">${{esc(s.replace(/_/g,' '))}}</span>` + (sub ? `<div class="st-sub" title="${{esc(sub)}}">${{esc(sub)}}</div>` : '');
+}}
+function shortBundle(b) {{
+  const s = String(b || '');
+  return s.length > 26 ? (s.slice(0, 26) + '…') : (s || 'none');
+}}
+function renderSecurityPanel(d) {{
+  const setTxt = (id, v) => {{ const el = document.getElementById(id); if (el) el.textContent = String(v ?? ''); }};
+  setTxt('ms-tenant-tag', d.tenant_id || 'tnt_aitherium');
+  setTxt('ms-ring-tag', 'ring: ' + ((d.pull_on_wake && d.pull_on_wake.ring) || 'local'));
+  const bin = d.binary || {{}};
+  setTxt('ms-sub-line', `Binary: ${{bin.present ? (bin.detail || 'installed') : 'not installed'}} · Last sync: ${{d.last_pull_on_wake_sync || d.updated_utc || 'never'}}`);
+  const sp = document.getElementById('ms-seal-pill');
+  if (sp) {{
+    const st = d.awseal_verified ? 'verified' : (d.awseal_status || 'unverified');
+    sp.className = 'st-pill st-' + String(st).replace(/[^a-z0-9_]/g, '');
+    sp.textContent = d.awseal_verified ? 'AWSEAL VERIFIED' : String(st).toUpperCase();
+  }}
+  const rulesEl = document.getElementById('ms-rules-body');
+  if (rulesEl) {{
+    const rules = Array.isArray(d.rules) ? d.rules : [];
+    rulesEl.innerHTML = rules.length ? rules.map(r => `
+      <div class="ms-row">
+        <div class="ms-row-main">
+          <div class="ms-row-title">${{esc(r.title || r.id || 'Signed Rule')}}</div>
+          <div class="ms-row-meta">${{esc(r.advisory_id || r.id || '')}} · action: ${{esc(r.action || 'enforce')}}</div>
+        </div>
+        <span class="st-pill ${{String(r.severity||'').toUpperCase()==='CRITICAL' ? 'st-gated' : 'st-in_sync'}}">${{esc(r.severity || 'VERIFIED')}}</span>
+      </div>`).join('') : `<div class="sub">No active local rules in <code>${{esc(d.rules_dir || '/etc/aither/microsec-rules')}}</code>.</div>`;
+  }}
+  const soc = d.remote_soc || {{}};
+  const socPill = document.getElementById('ms-soc-pill');
+  if (socPill) {{
+    socPill.className = 'st-pill ' + (soc.reachable ? 'st-in_sync' : 'st-unknown');
+    socPill.textContent = soc.reachable ? 'SOC :8240 LIVE' : 'LOCAL-FIRST';
+  }}
+  setTxt('ms-soc-sub', soc.reachable ? `Connected via ${{soc.endpoint || ':8240'}}` : 'Operating local-first (AitherThreatFeed :8240 unreachable)');
+  const kvEl = document.getElementById('ms-soc-kv');
+  if (kvEl) {{
+    const rows = [
+      ['Active Bundle', shortBundle(d.bundle_id)],
+      ['Static Engine', bin.present ? (bin.static_zero_libc ? `Zero-Libc ELF (${{bin.size_bytes}} B)` : `Dynamic (${{bin.size_bytes}} B)`) : 'Not installed'],
+      ['Fleet Hosts', soc.reachable ? `${{soc.hosts_converged ?? 0}} / ${{soc.hosts_total ?? (soc.hosts||[]).length}} converged` : 'Local host only'],
+      ['Prod Gate', (d.pull_on_wake && d.pull_on_wake.approval_required) ? 'Fail-Closed (409 Decision Card)' : 'Non-Prod Ring'],
+      ['30d Cloud Cost', `$${{Number(soc.cost_usd_30d || 0).toFixed(2)}} (Sovereign)`],
+    ];
+    kvEl.innerHTML = rows.map(([k, v]) => `<div class="ms-kv-row"><span>${{esc(k)}}</span><strong>${{esc(v)}}</strong></div>`).join('');
+  }}
+  const hostsEl = document.getElementById('ms-hosts-list');
+  if (hostsEl) {{
+    const hosts = Array.isArray(soc.hosts) ? soc.hosts : [];
+    hostsEl.innerHTML = hosts.length ? hosts.map(h => `
+      <div class="ms-row">
+        <div class="ms-row-main">
+          <div class="ms-row-title">${{esc(h.hostname || h.host || h.node_id || 'host')}}</div>
+          <div class="ms-row-meta">bundle: ${{esc(shortBundle(h.bundle_id || h.active_bundle_id || d.bundle_id))}}</div>
+        </div>
+        ${{pill(h.status || 'unknown')}}
+      </div>`).join('') : '';
+  }}
+}}
+async function runMicroSecSync() {{
+  const box = document.getElementById('ms-action-banner');
+  const btn = document.getElementById('btn-ms-sync');
+  if (btn) btn.disabled = true;
+  if (box) {{ box.style.display = 'block'; box.textContent = 'Running local signed-patch convergence check…'; }}
+  try {{
+    const r = await fetch('/api/microsec/sync', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: '{{}}' }});
+    const d = await r.json();
+    if (d.status) renderSecurityPanel(d.status);
+    if (box) box.textContent = (d.prod_guarded ? '[Prod Dry-Run Gate] ' : '') + (d.summary || 'Signed patch check complete.');
+  }} catch (e) {{
+    if (box) box.textContent = 'Sync error: ' + e;
+  }} finally {{
+    if (btn) btn.disabled = false;
+  }}
+}}
+async function setMicroSecMode(mode) {{
+  const box = document.getElementById('ms-action-banner');
+  if (box) {{ box.style.display = 'block'; box.textContent = `Requesting mode → ${{mode}}…`; }}
+  try {{
+    const r = await fetch('/api/microsec/mode', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ mode }})
+    }});
+    const d = await r.json();
+    if (r.status === 409) {{
+      if (box) box.innerHTML = `⚠ <strong>Prod Approval Required (HTTP 409):</strong> ${{esc(d.decision_hint || d.error || 'Decision Card required before enabling enforce on prod.')}} · <a href="/decisions" style="color:var(--cyan)">Open Decisions ↗</a>`;
+      return;
+    }}
+    if (d.status) renderSecurityPanel(d.status);
+    if (box) box.textContent = d.ok ? `✓ MicroSec mode set to ${{String(d.mode || mode).toUpperCase()}} (${{d.detail || 'ok'}})` : `✕ ${{d.detail || d.error || 'Mode update failed'}}`;
+    refreshState();
+  }} catch (e) {{
+    if (box) box.textContent = 'Mode switch error: ' + e;
+  }}
+}}
+async function loadDriftMatrix(existingData) {{
+  const devBody = document.getElementById('drift-device-body');
+  const tenBody = document.getElementById('drift-tenant-body');
+  if (!devBody || !tenBody) return;
+  try {{
+    const [d, ms] = await Promise.all([
+      existingData ? Promise.resolve(existingData) : fetch('/api/fleet/drift-matrix', {{ cache: 'no-store' }}).then(r => r.json()),
+      fetch('/api/microsec/status', {{ cache: 'no-store' }}).then(r => r.json()).catch(() => ({{}})),
+    ]);
+    const msHosts = {{}};
+    for (const h of ((ms.remote_soc && ms.remote_soc.hosts) || [])) {{
+      const k = String(h.hostname || h.host || h.node_id || '').toLowerCase();
+      if (k) msHosts[k] = h;
+    }}
+    const s = d.summary || {{}};
+    const meta = document.getElementById('drift-meta');
+    if (meta) {{
+      meta.textContent = `Source: ${{d.source || 'daemon'}} · Devices: ${{s.total_devices ?? (d.devices||[]).length}} · In Sync: ${{s.in_sync ?? 0}} · Drifted: ${{s.drifted ?? 0}} · Gated: ${{s.gated ?? 0}} · Offline: ${{s.offline ?? 0}}`;
+    }}
+    const devs = d.devices || [];
+    devBody.innerHTML = devs.length ? devs.map(x => {{
+      const pSub = x.packs?.missing?.length ? ('missing: ' + x.packs.missing.slice(0,2).join(', ')) : (x.packs?.entitled?.length ? `${{(x.packs?.synced||[]).length}}/${{x.packs.entitled.length}}` : '');
+      const mh = msHosts[String(x.device || '').toLowerCase()] || msHosts[String(x.hostname || '').toLowerCase()] || null;
+      const isLocal = String(x.device || '').toLowerCase() === String(ms.host || '').toLowerCase();
+      const msSt = mh ? (mh.status || 'converged') : (isLocal ? (ms.awseal_verified ? 'verified' : (ms.awseal_status || 'unknown')) : (x.approval_required ? 'gated' : 'unknown'));
+      const msSub = mh ? shortBundle(mh.bundle_id || mh.active_bundle_id || ms.bundle_id) : (isLocal ? shortBundle(ms.bundle_id) : (x.approval_required ? 'prod approval gate' : 'pull-on-wake'));
+      return `<tr>
+        <td><strong>${{esc(x.device)}}</strong><div class="st-sub">${{esc(x.ip || x.hostname || '')}} ${{x.online ? '· online' : '· offline'}}</div></td>
+        <td><code>${{esc(x.ring)}}${{x.approval_required ? ' 🔒' : ''}}</code></td>
+        <td><code>${{esc(x.tenant)}}</code></td>
+        <td>${{pill(x.os?.status, x.os?.actual || x.os?.expected)}}</td>
+        <td>${{pill(x.ui?.status, x.ui?.actual_branch || x.ui?.expected_branch)}}</td>
+        <td>${{pill(x.packs?.status, pSub)}}</td>
+        <td>${{pill(x.awzeal?.status, x.awzeal?.actual_model || x.awzeal?.expected_model)}}</td>
+        <td>${{pill(msSt, msSub)}}</td>
+        <td>${{pill(x.portal?.status, x.portal?.host)}}</td>
+      </tr>`;
+    }}).join('') : '<tr><td colspan="9" style="color:var(--dim)">No devices configured.</td></tr>';
+    const tens = d.tenants || [];
+    tenBody.innerHTML = tens.length ? tens.map(t => `<tr>
+      <td><strong>${{esc(t.tenant)}}</strong><div class="st-sub">${{esc(t.tenant_id)}}</div></td>
+      <td><code>${{esc(t.ring)}}</code></td>
+      <td>${{pill(t.os_status)}}</td>
+      <td>${{pill(t.ui_status)}}</td>
+      <td>${{pill(t.packs_status)}}</td>
+      <td>${{pill(t.awzeal_status)}}</td>
+      <td>${{pill(t.portal_status, t.portal_url)}}</td>
+    </tr>`).join('') : '<tr><td colspan="7" style="color:var(--dim)">No tenants configured.</td></tr>';
+  }} catch (e) {{
+    devBody.innerHTML = `<tr><td colspan="9" class="bad">Failed to load drift matrix: ${{esc(e)}}</td></tr>`;
+  }}
+}}
+async function promoteRing(source, target) {{
+  const box = document.getElementById('promote-banner');
+  if (box) {{
+    box.style.display = 'block';
+    box.textContent = `Raising Decision Card for ${{source}} → ${{target}}…`;
+  }}
+  try {{
+    const r = await fetch('/api/fleet/promote', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ source, target, require_card: true }}),
+    }});
+    const d = await r.json();
+    if (box) {{
+      box.innerHTML = d.ok !== false
+        ? `✓ Decision Card queued (<strong>${{esc(source)}} → ${{esc(target)}}</strong>): <code>${{esc(d.status || 'pending_approval')}}</code> · card <code>${{esc(d.card_id || '')}}</code> · <a href="/decisions" style="color:var(--cyan)">Open Decisions ↗</a>`
+        : `✕ ${{esc(d.error || d.detail || 'Promote failed')}}`;
+    }}
+    loadDriftMatrix();
+  }} catch (e) {{
+    if (box) box.textContent = 'Promote error: ' + e;
+  }}
+}}
 async function refreshState() {{
   try {{
     const r = await fetch(API_URL, {{ cache: 'no-store' }});
     const d = await r.json();
-    document.getElementById('raw').textContent = JSON.stringify(d, null, 2);
+    const rawEl = document.getElementById('raw');
+    if (rawEl) rawEl.textContent = JSON.stringify(d, null, 2);
     const cards = [];
-    if (d.host) cards.push(['Host', d.host, 'ok']);
-    if (MODE === 'ops' && d.daemons) {{
-      for (const [k, v] of Object.entries(d.daemons)) cards.push([k, v ? 'LIVE' : 'OFFLINE', v ? 'ok' : 'warn']);
-      cards.push(['Open Decisions', String(d.open_decisions ?? 0), d.open_decisions ? 'warn' : 'ok']);
-      if (d.scheduled_social_items !== null && d.scheduled_social_items !== undefined) cards.push(['Scheduled Social', String(d.scheduled_social_items), 'ok']);
-    }} else if (MODE === 'swarm') {{
-      cards.push(['Cloud Swarm API', d.cloud_swarms?.ok ? 'CONNECTED' : 'LOCAL-ONLY', d.cloud_swarms?.ok ? 'ok' : 'warn']);
-      cards.push(['Local awsh (:8362)', d.local_awsh?.ok ? 'LIVE' : 'OFFLINE', d.local_awsh?.ok ? 'ok' : 'warn']);
-    }} else if (MODE === 'fusion') {{
-      cards.push(['Local LLM (:' + d.local_llm_port + ')', d.local_llm?.ok ? 'LIVE' : 'IDLE', d.local_llm?.ok ? 'ok' : 'warn']);
-      cards.push(['MicroScheduler (:8150)', d.local_router?.ok ? 'LIVE' : 'CLOUD-ROUTED', d.local_router?.ok ? 'ok' : 'warn']);
-      cards.push(['Cloud Router Policy', d.cloud_policy?.ok ? 'SYNCED' : 'OFFLINE', d.cloud_policy?.ok ? 'ok' : 'warn']);
-    }} else if (MODE === 'studio') {{
-      cards.push(['Local Iris (:8786)', d.iris_local_8786 ? 'LIVE' : 'FLEET-ROUTED', d.iris_local_8786 ? 'ok' : 'warn']);
-      cards.push(['Local ComfyUI (:8188)', d.comfyui_local_8188 ? 'LIVE' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn']);
-      cards.push(['Local Gallery Items', String(d.gallery_count ?? 0), 'ok']);
+    if (MODE === 'security') {{
+      const bin = d.binary || {{}};
+      cards.push(['Local Seal Status', d.awseal_verified ? 'awseal Verified' : String(d.awseal_status || 'Unverified').toUpperCase(), d.awseal_verified ? 'ok' : (d.awseal_status === 'failed' ? 'bad' : 'warn'), d.awseal_detail || 'Ed25519 bundle check']);
+      cards.push(['Active Rules & Bundle', `${{d.rules_count ?? 0}} Rules`, (d.rules_count ?? 0) > 0 ? 'ok' : 'warn', `Bundle: ${{shortBundle(d.bundle_id)}}`]);
+      cards.push(['Enforcement & Engine', String(d.mode || 'unconfigured').toUpperCase(), d.mode === 'enforce' ? 'ok' : 'warn', bin.present ? (bin.detail || 'static ELF') : 'awzeal-microsec not installed']);
+      renderSecurityPanel(d);
+    }} else {{
+      if (d.host) cards.push(['Host', d.host, 'ok', '']);
+      if (MODE === 'fleet') {{
+        const s = d.summary || {{}};
+        cards.push(['Devices', String(s.total_devices ?? (d.devices||[]).length), 'ok', '']);
+        cards.push(['In Sync', String(s.in_sync ?? 0), 'ok', '']);
+        cards.push(['Drifted', String(s.drifted ?? 0), (s.drifted ?? 0) > 0 ? 'bad' : 'ok', '']);
+        cards.push(['Gated (Prod)', String(s.gated ?? 0), (s.gated ?? 0) > 0 ? 'warn' : 'ok', '']);
+        cards.push(['Offline', String(s.offline ?? 0), (s.offline ?? 0) > 0 ? 'warn' : 'ok', '']);
+        loadDriftMatrix(d);
+      }} else if (MODE === 'ops' && d.daemons) {{
+        for (const [k, v] of Object.entries(d.daemons)) cards.push([k, v ? 'LIVE' : 'OFFLINE', v ? 'ok' : 'warn', '']);
+        if (d.microsec) {{
+          cards.push(['MicroSec Shield', d.microsec.awseal_verified ? `${{String(d.microsec.mode || 'enforce').toUpperCase()}} · VERIFIED` : String(d.microsec.awseal_status || 'PENDING').toUpperCase(), d.microsec.awseal_verified ? 'ok' : 'warn', `${{d.microsec.rules_count ?? 0}} rules · ${{shortBundle(d.microsec.bundle_id)}}`]);
+        }}
+        cards.push(['Open Decisions', String(d.open_decisions ?? 0), d.open_decisions ? 'warn' : 'ok', '']);
+        loadDriftMatrix();
+      }} else if (MODE === 'swarm') {{
+        cards.push(['Cloud Swarm API', d.cloud_swarms?.ok ? 'CONNECTED' : 'LOCAL-ONLY', d.cloud_swarms?.ok ? 'ok' : 'warn', '']);
+        cards.push(['Local awsh (:8362)', d.local_awsh?.ok ? 'LIVE' : 'OFFLINE', d.local_awsh?.ok ? 'ok' : 'warn', '']);
+      }} else if (MODE === 'fusion') {{
+        cards.push(['Local LLM (:' + d.local_llm_port + ')', d.local_llm?.ok ? 'LIVE' : 'IDLE', d.local_llm?.ok ? 'ok' : 'warn', '']);
+        cards.push(['MicroScheduler (:8150)', d.local_router?.ok ? 'LIVE' : 'CLOUD-ROUTED', d.local_router?.ok ? 'ok' : 'warn', '']);
+        cards.push(['Cloud Router Policy', d.cloud_policy?.ok ? 'SYNCED' : 'OFFLINE', d.cloud_policy?.ok ? 'ok' : 'warn', '']);
+      }} else if (MODE === 'studio') {{
+        cards.push(['Local Iris (:8786)', d.iris_local_8786 ? 'LIVE' : 'FLEET-ROUTED', d.iris_local_8786 ? 'ok' : 'warn', '']);
+        cards.push(['Local ComfyUI (:8188)', d.comfyui_local_8188 ? 'LIVE' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn', '']);
+        cards.push(['Local Gallery Items', String(d.gallery_count ?? 0), 'ok', '']);
+      }}
     }}
-    document.getElementById('cards').innerHTML = cards.map(([k,v,c]) =>
-      `<div class="card"><div class="k">${{k}}</div><div class="v ${{c}}">${{v}}</div></div>`
+    document.getElementById('cards').innerHTML = cards.map(([k,v,c,sub]) =>
+      `<div class="card"><div class="k">${{esc(k)}}</div><div class="v ${{c}}">${{esc(v)}}</div>${{sub ? `<div class="v-sub">${{esc(sub)}}</div>` : ''}}</div>`
     ).join('');
   }} catch (e) {{
-    document.getElementById('raw').textContent = 'Error: ' + e;
+    const rawEl = document.getElementById('raw');
+    if (rawEl) rawEl.textContent = 'Error: ' + e;
   }}
 }}
 async function askLocal() {{
@@ -6942,6 +8245,168 @@ setInterval(loadStatus, 20000);
 _COPILOT_SESSION_NONCE = secrets.token_urlsafe(32)
 _COPILOT_ALLOWED_HOSTS = frozenset({"127.0.0.1:9446", "localhost:9446"})
 
+_COPILOT_CHROME_SHIM_TAG = """<script id="awnix-copilot-chrome-shim">
+(function(){
+  if (typeof window === "undefined") return;
+  var c = window.chrome = window.chrome || {};
+  function mkEvent(){
+    var ls = [];
+    return {
+      addListener: function(fn){ if (typeof fn === "function" && ls.indexOf(fn) < 0) ls.push(fn); },
+      removeListener: function(fn){ var i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
+      hasListener: function(fn){ return ls.indexOf(fn) >= 0; },
+      _emit: function(){ var a = arguments; ls.slice().forEach(function(fn){ try { fn.apply(null, a); } catch(_){} }); }
+    };
+  }
+  function mkArea(storeObj, prefix, areaName, onChanged){
+    function readKey(k){
+      try {
+        var raw = storeObj.getItem(prefix + k);
+        return raw === null ? undefined : JSON.parse(raw);
+      } catch(_) { return undefined; }
+    }
+    return {
+      get: function(keys, cb){
+        var out = {};
+        try {
+          if (keys === null || keys === undefined) {
+            for (var i = 0; i < storeObj.length; i++) {
+              var fk = storeObj.key(i);
+              if (fk && fk.indexOf(prefix) === 0) {
+                var sk = fk.slice(prefix.length);
+                var val = readKey(sk);
+                if (val !== undefined) out[sk] = val;
+              }
+            }
+          } else if (typeof keys === "string") {
+            var v = readKey(keys);
+            if (v !== undefined) out[keys] = v;
+          } else if (Array.isArray(keys)) {
+            keys.forEach(function(k){ var v = readKey(k); if (v !== undefined) out[k] = v; });
+          } else if (typeof keys === "object") {
+            Object.keys(keys).forEach(function(k){ var v = readKey(k); out[k] = v !== undefined ? v : keys[k]; });
+          }
+        } catch(_) {}
+        if (typeof cb === "function") { try { cb(out); } catch(_) {} }
+        return Promise.resolve(out);
+      },
+      set: function(items, cb){
+        var changes = {};
+        try {
+          Object.keys(items || {}).forEach(function(k){
+            var oldV = readKey(k);
+            var newV = items[k];
+            storeObj.setItem(prefix + k, JSON.stringify(newV));
+            changes[k] = { oldValue: oldV, newValue: newV };
+          });
+        } catch(_) {}
+        if (onChanged && Object.keys(changes).length) onChanged._emit(changes, areaName);
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      },
+      remove: function(keys, cb){
+        var arr = Array.isArray(keys) ? keys : [keys];
+        var changes = {};
+        try {
+          arr.forEach(function(k){
+            var oldV = readKey(k);
+            storeObj.removeItem(prefix + k);
+            if (oldV !== undefined) changes[k] = { oldValue: oldV };
+          });
+        } catch(_) {}
+        if (onChanged && Object.keys(changes).length) onChanged._emit(changes, areaName);
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      },
+      clear: function(cb){
+        try {
+          var rm = [];
+          for (var i = 0; i < storeObj.length; i++) {
+            var fk = storeObj.key(i);
+            if (fk && fk.indexOf(prefix) === 0) rm.push(fk);
+          }
+          rm.forEach(function(fk){ storeObj.removeItem(fk); });
+        } catch(_) {}
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      }
+    };
+  }
+  if (!c.storage || !c.storage.local) {
+    var onChanged = mkEvent();
+    var localArea = mkArea(window.localStorage, "awnix_copilot_local:", "local", onChanged);
+    var sessArea = mkArea(window.sessionStorage, "awnix_copilot_session:", "session", onChanged);
+    c.storage = c.storage || {};
+    if (!c.storage.local) c.storage.local = localArea;
+    if (!c.storage.session) c.storage.session = sessArea;
+    if (!c.storage.sync) c.storage.sync = localArea;
+    if (!c.storage.onChanged) c.storage.onChanged = onChanged;
+  }
+  if (!c.runtime) c.runtime = {};
+  if (!c.runtime.id) c.runtime.id = "awnix-local-copilot";
+  if (!c.runtime.getURL) c.runtime.getURL = function(p){ return "/copilot/" + String(p || "").replace(/^\\/+/, ""); };
+  if (!c.runtime.getManifest) c.runtime.getManifest = function(){ return { name: "awcopilot", version: "5.2.0", manifest_version: 3 }; };
+  if (!c.runtime.onMessage) c.runtime.onMessage = mkEvent();
+  if (!c.runtime.sendMessage) c.runtime.sendMessage = function(_msg, cb){
+    var res = { ok: false, standalone: true };
+    if (typeof cb === "function") { try { cb(res); } catch(_) {} }
+    return Promise.resolve(res);
+  };
+  if (!c.runtime.reload) c.runtime.reload = function(){ window.location.reload(); };
+  if (!c.tabs) c.tabs = {
+    query: function(_q, cb){ if (typeof cb === "function") cb([]); return Promise.resolve([]); },
+    create: function(opts, cb){
+      try { if (opts && opts.url) window.open(opts.url, "_blank", "noopener"); } catch(_) {}
+      var t = { id: 1, url: (opts && opts.url) || "" };
+      if (typeof cb === "function") cb(t);
+      return Promise.resolve(t);
+    },
+    remove: function(_id, cb){ if (typeof cb === "function") cb(); return Promise.resolve(); },
+    captureVisibleTab: function(){ return Promise.reject(new Error("standalone-app")); },
+    onUpdated: mkEvent(), onActivated: mkEvent(), onRemoved: mkEvent()
+  };
+  if (!c.scripting) c.scripting = {
+    getRegisteredContentScripts: function(){ return Promise.resolve([]); },
+    registerContentScripts: function(){ return Promise.resolve(); },
+    unregisterContentScripts: function(){ return Promise.resolve(); },
+    executeScript: function(){ return Promise.resolve([]); }
+  };
+  if (!c.permissions) c.permissions = {
+    contains: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    request: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    remove: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    onAdded: mkEvent(), onRemoved: mkEvent()
+  };
+  if (!c.windows) c.windows = {
+    getCurrent: function(cb){ var w = { id: 1, focused: true }; if (typeof cb === "function") cb(w); return Promise.resolve(w); },
+    getAll: function(cb){ if (typeof cb === "function") cb([]); return Promise.resolve([]); },
+    onFocusChanged: mkEvent()
+  };
+  if (!c.identity) c.identity = {
+    getRedirectURL: function(p){ return window.location.origin + "/copilot/" + String(p || "").replace(/^\\/+/, ""); },
+    launchWebAuthFlow: function(){ return Promise.reject(new Error("standalone-app")); }
+  };
+  if (!c.alarms) c.alarms = { create: function(){}, clear: function(){ return Promise.resolve(true); }, onAlarm: mkEvent() };
+  if (!c.cookies) c.cookies = { get: function(){ return Promise.resolve(null); }, getAll: function(){ return Promise.resolve([]); } };
+  if (!c.management) c.management = { getSelf: function(){ return Promise.resolve({ id: "awnix-local-copilot", installType: "normal" }); } };
+})();
+</script>"""
+
+
+def _inject_copilot_chrome_shim(body: bytes) -> bytes:
+    """Inject standalone chrome.storage/runtime/tabs shim into /copilot/*.html so awconnect renders outside chrome-extension://."""
+    try:
+        txt = body.decode("utf-8")
+    except Exception:
+        return body
+    if 'id="awnix-copilot-chrome-shim"' in txt:
+        return body
+    idx = txt.lower().find("<head>")
+    if idx >= 0:
+        ins = idx + len("<head>")
+        return (txt[:ins] + "\n" + _COPILOT_CHROME_SHIM_TAG + txt[ins:]).encode("utf-8")
+    return (_COPILOT_CHROME_SHIM_TAG + "\n" + txt).encode("utf-8")
+
 
 def _read_copilot_auth(auth_path: Optional[Path] = None) -> Dict[str, Any]:
     """Read active device-flow auth record from ~/.aither/auth.json."""
@@ -7320,8 +8785,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self) -> None:
-        p = urllib.parse.urlparse(self.path).path
+        parsed_u = urllib.parse.urlparse(self.path)
+        p = parsed_u.path
         if p in ("/", "/index.html"):
+            qs = urllib.parse.parse_qs(parsed_u.query)
+            view = ((qs.get("view") or [""])[0]).strip().lower()
+            if view in ("ops", "fleet", "security", "swarm", "fusion", "studio"):
+                self._send(200, _render_native_obsidian_hub(view).encode("utf-8"), "text/html; charset=utf-8")
+                return
             self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p in ("/embed/taskbar", "/embed/taskbar/"):
@@ -7408,8 +8879,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self._send(200, _render_native_obsidian_hub("studio").encode("utf-8"), "text/html; charset=utf-8")
             return
-        if p in ("/ops", "/swarm", "/fusion"):
+        if p in ("/ops", "/fleet", "/security", "/swarm", "/fusion"):
             self._send(200, _render_native_obsidian_hub(p.lstrip("/")).encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/microsec/status":
+            qs = urllib.parse.parse_qs(parsed_u.query)
+            tid = (qs.get("tenant_id") or [""])[0]
+            self._json(200, _microsec_status(tenant_id=tid))
             return
         if p == "/api/studio/sana/status":
             import awnix_studio_native as _sn
@@ -7472,11 +8948,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 return
             ctype, _ = mimetypes.guess_type(str(target))
             extra = None
+            raw = target.read_bytes()
+            if target.suffix.lower() in (".html", ".htm"):
+                raw = _inject_copilot_chrome_shim(raw)
             if rel in ("", "sidepanel.html", "index.html") or p in ("/copilot", "/copilot/"):
                 extra = {
                     "Set-Cookie": f"awnix_copilot_nonce={_COPILOT_SESSION_NONCE}; SameSite=Strict; HttpOnly; Path=/"
                 }
-            self._send(200, target.read_bytes(), ctype or "application/octet-stream", extra_headers=extra)
+            self._send(200, raw, ctype or "application/octet-stream", extra_headers=extra)
             return
         if p == "/api/decisions":
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})
@@ -7512,6 +8991,11 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/room/state":
             ROOM.last_client_ping = time.time()
             self._json(200, ROOM.snapshot())
+            return
+        if p == "/api/fleet/drift-matrix":
+            qs_raw = urllib.parse.urlparse(self.path).query
+            code, res = _fleet_drift_matrix(f"?{qs_raw}" if qs_raw else "")
+            self._json(code, res)
             return
         if p == "/api/fleet":
             self._json(200, _probe_fleet())
@@ -7709,6 +9193,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/api/share/revoke":
             code, res = _share_vault_revoke(data if isinstance(data, dict) else {})
+            self._json(code, res)
+            return
+
+        if p == "/api/fleet/promote":
+            code, res = _fleet_promote(data)
+            self._json(code, res)
+            return
+
+        if p == "/api/microsec/sync":
+            res = _microsec_sync(data if isinstance(data, dict) else {})
+            self._json(200 if res.get("ok") else 500, res)
+            return
+
+        if p == "/api/microsec/mode":
+            code, res = _microsec_set_mode(data if isinstance(data, dict) else {})
             self._json(code, res)
             return
 

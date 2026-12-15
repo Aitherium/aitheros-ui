@@ -1,0 +1,413 @@
+"""Comprehensive tests for the Stage Manager & Gestures overhaul."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+from unittest import mock
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, filename: str):
+    p = LINUX_DIR / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(p))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_stage_workspace_unfullscreens_and_parks_per_workspace(monkeypatch):
+    st = _load("awnix_stage_test_mod", "awnix-stage")
+    dispatched: list[str] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        if cmd == ["activeworkspace"]:
+            return {"id": 2}
+        if cmd == ["activewindow"]:
+            return {"address": "0x1", "class": "antigravity"}
+        if cmd == ["clients"]:
+            return [
+                {
+                    "address": "0x1",
+                    "class": "antigravity",
+                    "title": "Antigravity",
+                    "mapped": True,
+                    "floating": False,
+                    "fullscreen": 1,
+                    "workspace": {"id": 2, "name": "2"},
+                    "focusHistoryID": 0,
+                },
+                {
+                    "address": "0x2",
+                    "class": "chromium-browser",
+                    "title": "Google Antigravity - Chromium",
+                    "mapped": True,
+                    "floating": True,
+                    "fullscreen": 0,
+                    "workspace": {"id": 2, "name": "2"},
+                    "focusHistoryID": 1,
+                },
+                {
+                    "address": "0x3",
+                    "class": "Desk",
+                    "title": "Aither spirit",
+                    "mapped": True,
+                    "floating": True,
+                    "fullscreen": 0,
+                    "workspace": {"id": 2, "name": "2"},
+                    "focusHistoryID": 2,
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(st, "hypr_json", fake_hypr_json)
+    monkeypatch.setattr(st, "hypr_batch", lambda cmds: dispatched.extend(cmds))
+    monkeypatch.setattr(st, "capture_window_thumbnail", lambda _w: None)
+    monkeypatch.setattr(st, "load_stage_config", lambda: {"autohide": False, "strip_width": 208, "capture_thumbnails": False})
+
+    res = st.stage_workspace(ws_id=2, focus_addr="0x1")
+    assert res["ok"] is True
+    assert res["active"] == ["0x1"]
+    assert res["staged_count"] == 1
+    # Unfocused window parked into per-workspace special:stage-2 (full resolution preserved!)
+    assert "dispatch movetoworkspacesilent special:stage-2,address:0x2" in dispatched
+    # Fullscreen Antigravity MUST clear fullscreenstate 0 0 before floating/moving!
+    assert "dispatch fullscreenstate 0 0" in dispatched
+    assert "dispatch setfloating address:0x1" in dispatched
+    # Active stage window must clear left Stage Strip (>= 226px)
+    move_1 = [c for c in dispatched if c.startswith("dispatch movewindowpixel exact ") and "address:0x1" in c]
+    assert len(move_1) == 1
+    parts = move_1[0].split()
+    ax, ay = int(parts[3]), int(parts[4].split(",")[0])
+    assert ax >= 226, f"active stage overlapped Stage Strip: x={ax}"
+    assert ay >= 40, f"active stage overlapped top bar: y={ay}"
+    # Desk orb must NEVER be touched
+    assert not any("0x3" in c for c in dispatched)
+
+
+def test_stage_pair_places_two_windows_side_by_side(monkeypatch):
+    st = _load("awnix_stage_pair_mod", "awnix-stage")
+    dispatched: list[str] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        if cmd == ["activeworkspace"]:
+            return {"id": 2}
+        if cmd == ["activewindow"]:
+            return {"address": "0x1", "class": "antigravity"}
+        if cmd == ["clients"]:
+            return [
+                {"address": "0x1", "class": "antigravity", "mapped": True, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 0},
+                {"address": "0x2", "class": "chromium-browser", "mapped": True, "workspace": {"id": -97, "name": "special:stage-2"}, "focusHistoryID": 1},
+                {"address": "0x3", "class": "foot", "mapped": True, "workspace": {"id": -97, "name": "special:stage-2"}, "focusHistoryID": 2},
+            ]
+        return []
+
+    monkeypatch.setattr(st, "hypr_json", fake_hypr_json)
+    monkeypatch.setattr(st, "hypr_batch", lambda cmds: dispatched.extend(cmds))
+    monkeypatch.setattr(st, "capture_window_thumbnail", lambda _w: None)
+    monkeypatch.setattr(st, "load_stage_config", lambda: {"autohide": False, "strip_width": 208, "capture_thumbnails": False})
+    monkeypatch.setattr(st, "_osd", lambda *_a, **_k: None)
+
+    res = st.pair_window_onto_stage("0x2")
+    assert res["ok"] is True
+    assert res["active"] == ["0x1", "0x2"]
+    assert res["staged_count"] == 1
+    assert "dispatch movetoworkspacesilent 2,address:0x2" in dispatched
+    mv1 = [c for c in dispatched if c.startswith("dispatch movewindowpixel exact ") and "address:0x1" in c][0]
+    mv2 = [c for c in dispatched if c.startswith("dispatch movewindowpixel exact ") and "address:0x2" in c][0]
+    x1 = int(mv1.split()[3])
+    x2 = int(mv2.split()[3])
+    assert x2 > x1 + 400, f"paired windows must sit side-by-side: x1={x1}, x2={x2}"
+
+
+def test_restore_all_staged_returns_every_workspace_home(monkeypatch):
+    st = _load("awnix_stage_restore_mod", "awnix-stage")
+    dispatched: list[str] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["activeworkspace"]:
+            return {"id": 2}
+        if cmd == ["clients"]:
+            return [
+                {"address": "0x1", "class": "foot", "mapped": True, "workspace": {"id": -91, "name": "special:stage-1"}},
+                {"address": "0x2", "class": "chromium-browser", "mapped": True, "workspace": {"id": -92, "name": "special:stage-2"}},
+                {"address": "0x3", "class": "antigravity", "mapped": True, "floating": True, "workspace": {"id": 2, "name": "2"}},
+            ]
+        return []
+
+    monkeypatch.setattr(st, "hypr_json", fake_hypr_json)
+    monkeypatch.setattr(st, "hypr_batch", lambda cmds: dispatched.extend(cmds))
+
+    res = st.restore_all_staged_windows(retile=True)
+    assert res["restored"] == 2
+    assert "dispatch movetoworkspacesilent 1,address:0x1" in dispatched
+    assert "dispatch movetoworkspacesilent 2,address:0x2" in dispatched
+    assert "dispatch settiled address:0x1" in dispatched
+    assert "dispatch settiled address:0x2" in dispatched
+    assert "dispatch settiled address:0x3" in dispatched
+
+
+def test_gestures_pinch_resizer_clears_fullscreen_and_resolves_user_window(monkeypatch):
+    g = _load("awnix_gestures_pinch_mod", "awnix-gestures")
+    batches: list[list[str]] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["activewindow"]:
+            # Simulate Desk orb holding brief focus when user starts 3F pinch
+            return {"address": "0xdesk", "class": "Desk", "pinned": True, "size": [54, 54], "at": [1740, 404]}
+        if cmd == ["activeworkspace"]:
+            return {"id": 2}
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        if cmd == ["clients"]:
+            return [
+                {
+                    "address": "0xide",
+                    "class": "antigravity",
+                    "mapped": True,
+                    "floating": False,
+                    "fullscreen": 1,
+                    "pinned": False,
+                    "at": [19, 43],
+                    "size": [1890, 1090],
+                    "workspace": {"id": 2, "name": "2"},
+                    "focusHistoryID": 0,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(g, "_hypr_json", fake_hypr_json)
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(g, "_osd", lambda *_a: None)
+    monkeypatch.setattr(g, "_stage_ipc", lambda *_a, **_k: {"ok": True})
+
+    pr = g.PinchResizer()
+    pr.begin()
+    assert pr.active is True
+    assert pr.addr == "0xide"
+    assert pr.was_fullscreen is True
+
+    pr.update(0.78, 0.5)
+    assert pr.resized is True
+    assert batches, "expected live batch resize"
+    flat = [c for b in batches for c in b]
+    assert "dispatch fullscreenstate 0 0" in flat
+    assert "dispatch setfloating address:0xide" in flat
+    assert any(c.startswith("dispatch resizewindowpixel exact ") for c in flat)
+    assert pr.end(0.78, 0.5) is True
+
+
+def test_gestures_cardinal_eliminates_diagonal_landmines_and_micro_swipe_override():
+    g = _load("awnix_gestures_cardinal_mod", "awnix-gestures")
+    dispatches: list[tuple[str, str]] = []
+
+    # Angled 3F swipe left (dx=-349.6, dy=110.0) MUST stay L, never fire DL (MMO hotbar)!
+    assert g._classify_swipe_dir(-349.6, 110.0, allow_diagonals=False) == "L"
+    assert g._classify_swipe_dir(-120.0, -90.0, allow_diagonals=False) == "L"
+
+    # Tiny cancelled 3F horizontal swipe (dx=37.1, below 115 fallback threshold) MUST NOT force workspace r+1!
+    def fake_hypr_json_ws1(args):
+        if args == ["monitors"]:
+            return [{"name": "eDP-1", "specialWorkspace": {"id": 0, "name": ""}}]
+        if args == ["activeworkspace"]:
+            return {"id": 1, "name": "1"}
+        return []
+
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "SWIPE_NATIVE_SETTLE_S", 0.0),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json_ws1),
+        mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        g.trigger_swipe(3, 55.0, 5.0, ws_before=1)
+        assert not dispatches, f"short micro-swipe must not override Hyprland cancel: {dispatches}"
+        # Swiping left on Desktop 1 must never dispatch r-1
+        g.trigger_swipe(3, -240.0, 10.0, ws_before=1)
+        assert not dispatches, f"3F left on WS 1 must be a clean noop: {dispatches}"
+
+
+def test_gestures_3f_up_fullscreen_isolate_and_overview_scrub_controls():
+    g = _load("awnix_gestures_overview_mod", "awnix-gestures")
+    ipc_calls: list[dict] = []
+    dispatches: list[tuple[str, str]] = []
+
+    def fake_hypr_json(args):
+        if args == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        if args == ["activeworkspace"]:
+            return {"id": 2, "name": "2"}
+        if args == ["activewindow"]:
+            return {"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}, "fullscreen": 0}
+        if args == ["clients"]:
+            return [{"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}}]
+        return []
+
+    # 1. Default 3F Up (when Overview is NOT visible) -> fullscreen-isolate active window!
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(g, "_scrubber_is_visible", return_value=False),
+        mock.patch.object(g, "load_config", return_value=dict(g.DEFAULT_CONFIG)),
+        mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 0.0, -180.0)
+        assert any("fullscreen-isolate" in arg for cmd, arg in dispatches if cmd == "exec"), dispatches
+
+    # 2. When Overview IS visible: 3F Left/Right scrub, 3F Up commits, 3F Down cancels!
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(g, "_scrubber_ipc", side_effect=lambda p, **_k: (ipc_calls.append(p), {"ok": True})[1]),
+        mock.patch.object(g, "_scrubber_is_visible", return_value=True),
+    ):
+        g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 180.0, 0.0)
+        assert {"cmd": "scrub", "delta": 1} in ipc_calls
+        ipc_calls.clear()
+        g.trigger_swipe(3, -180.0, 0.0)
+        assert {"cmd": "scrub", "delta": -1} in ipc_calls
+        ipc_calls.clear()
+        g.trigger_swipe(3, 0.0, -180.0)
+        assert {"cmd": "commit"} in ipc_calls
+        ipc_calls.clear()
+        g.trigger_swipe(3, 0.0, 180.0)
+        assert {"cmd": "cancel"} in ipc_calls
+
+
+def test_scrubber_folds_per_workspace_staged_windows_into_home_desktop():
+    sc = _load("awnix_scrubber_stage_mod", "awnix-desktop-scrubber")
+    wss = [{"id": 1, "windows": 1}, {"id": 2, "windows": 1}]
+    clients = [
+        {"address": "0x1", "class": "antigravity", "title": "Main IDE", "mapped": True, "workspace": {"id": 2, "name": "2"}},
+        {"address": "0x2", "class": "chromium-browser", "title": "Staged Web", "mapped": True, "workspace": {"id": -97, "name": "special:stage-2"}},
+        {"address": "0x3", "class": "foot", "title": "Shelved Term", "mapped": True, "workspace": {"id": -98, "name": "special:hotbar"}},
+    ]
+    cards = sc.build_desktop_cards(wss, clients, active_ws_id=2)
+    ws2 = next(c for c in cards if c["kind"] == "workspace" and c["id"] == 2)
+    assert ws2["count"] == 2
+    assert ws2["staged_count"] == 1
+    assert any(w["address"] == "0x2" and w["staged"] is True for w in ws2["windows"])
+    shelved = next(c for c in cards if c["kind"] == "stage")
+    assert shelved["count"] == 1 and shelved["windows"][0]["address"] == "0x3"
+
+
+def test_mt_3f_pinch_handles_thumb_anchored_pinch_and_suppresses_swipe(monkeypatch):
+    g = _load("awnix_gestures_mt_pinch_mod", "awnix-gestures")
+    batches: list[list[str]] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["activewindow"]:
+            return {
+                "address": "0xapp",
+                "class": "chromium-browser",
+                "mapped": True,
+                "floating": False,
+                "fullscreen": 0,
+                "pinned": False,
+                "at": [19, 43],
+                "size": [1890, 1090],
+                "workspace": {"id": 1, "name": "1"},
+            }
+        if cmd == ["monitors"]:
+            return [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+        return []
+
+    monkeypatch.setattr(g, "_hypr_json", fake_hypr_json)
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(g, "_osd", lambda *_a: None)
+    monkeypatch.setattr(g, "_stage_ipc", lambda *_a, **_k: {"ok": True})
+
+    tracker = g.MultiTouchPinchTracker()
+    # 1. Thumb-anchored 3F pinch IN (thumb fixed at bottom, index+middle pull DOWN toward thumb):
+    #    libinput misclassifies this as 3F Swipe Down, but raw MT spread radius shrinks cleanly!
+    p0 = [(1400.0, 1450.0), (1050.0, 520.0), (1750.0, 520.0)]
+    p1 = [(1400.0, 1450.0), (1220.0, 920.0), (1580.0, 920.0)]
+    p2 = [(1400.0, 1450.0), (1300.0, 1140.0), (1500.0, 1140.0)]
+    tracker.feed(p0, now=10.00)
+    tracker.feed(p0, now=10.04)  # settled
+    ev = tracker.feed(p1, now=10.08)
+    assert ev == "3f_update"
+    assert tracker.latched is True
+    assert g._is_mt_pinch_suppressed() is True
+    ev2 = tracker.feed(p2, now=10.12)
+    assert ev2 == "3f_update"
+    end_ev = tracker.feed([], now=10.16)
+    assert end_ev == "3f_end"
+    flat = [c for b in batches for c in b]
+    assert "dispatch setfloating address:0xapp" in flat
+    # Final resized width MUST be noticeably smaller than original 1890
+    resizes = [c for c in flat if c.startswith("dispatch resizewindowpixel exact ")]
+    assert resizes
+    final_w = int(resizes[-1].split()[3])
+    assert final_w < 1350, f"expected window shrunk cleanly, got final_w={final_w}"
+
+    # 2. True parallel 3F swipe DOWN (fingers move together, spread unchanged) MUST NOT latch pinch!
+    batches.clear()
+    g._MT_PINCH_SUPPRESS_UNTIL = 0.0
+    s0 = [(1200.0, 400.0), (1400.0, 380.0), (1600.0, 400.0)]
+    s1 = [(1205.0, 820.0), (1402.0, 800.0), (1598.0, 822.0)]
+    tracker.feed(s0, now=20.00)
+    tracker.feed(s0, now=20.04)
+    assert tracker.feed(s1, now=20.08) is None
+    assert tracker.latched is False
+    assert not batches
+
+    # 3. 2F pinch MUST NEVER trigger window resize
+    tracker.feed([(1000.0, 800.0), (1800.0, 800.0)], now=30.00)
+    assert tracker.feed([(1300.0, 800.0), (1500.0, 800.0)], now=30.06) is None
+    assert not batches
+
+    # 4. 4F pinch IN triggers Overview toggle; 4F pinch OUT triggers Clean Desktop toggle
+    scrubber_calls: list[dict] = []
+    dispatches: list[tuple[str, str]] = []
+    monkeypatch.setattr(g, "_scrubber_ipc", lambda p, **_k: (scrubber_calls.append(p), {"ok": True})[1])
+    monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    f0 = [(900.0, 400.0), (1300.0, 350.0), (1700.0, 400.0), (1350.0, 1400.0)]
+    f1 = [(1180.0, 750.0), (1300.0, 720.0), (1420.0, 750.0), (1330.0, 1080.0)]
+    tracker.feed(f0, now=40.00)
+    tracker.feed(f0, now=40.04)
+    tracker.feed(f1, now=40.08)
+    assert tracker.latched is True
+    assert tracker.feed([], now=40.12) == "4f_in"
+    assert {"cmd": "toggle"} in scrubber_calls
+
+
+def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
+    files = [
+        LINUX_DIR / "awnix-stage",
+        LINUX_DIR / "awnix-stage.service",
+        LINUX_DIR / "awnix-layout-mode",
+        LINUX_DIR / "awnix-desktop-scrubber",
+        LINUX_DIR / "awnix-gestures",
+        LINUX_DIR / "awnix-gestures.service",
+        LINUX_DIR / "awnix-user.conf",
+    ]
+    for p in files:
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {p}"
+        txt = raw.decode("utf-8")
+        assert "/home/wzns" not in txt, f"Hardcoded /home/wzns in {p}"
+        assert "Aether" not in txt, f"Misspelled Aether in {p}"
+
+    assert "KillMode=control-group" in (LINUX_DIR / "awnix-gestures.service").read_text(encoding="utf-8")
+    assert "KillMode=process" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
+    stage_src = (LINUX_DIR / "awnix-stage").read_text(encoding="utf-8")
+    assert 'setdefault("GDK_DISABLE", "vulkan")' in stage_src
+    assert 'setdefault("GSK_RENDERER", "cairo")' in stage_src
+    gest_src = (LINUX_DIR / "awnix-gestures").read_text(encoding="utf-8")
+    assert "_resize_cascade_watcher" not in gest_src, "CPU-burning resize polling watcher must stay retired"
+    assert "_click_raise_watcher" not in gest_src, "Duplicate socket2 watcher must stay retired"
+    user_conf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "disabled useless stage manager" not in user_conf
+    assert "awnix-stage toggle" in user_conf
+    assert "awnix-stage" in user_conf and "layerrule = blur" in user_conf

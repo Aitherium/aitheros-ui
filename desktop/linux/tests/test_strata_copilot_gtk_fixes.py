@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import io
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_script(name: str, filename: str):
+    path = LINUX_DIR / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def test_aither_desktop_uses_builtin_adwaita_dark_not_missing_adwaita_dark(tmp_path: Path):
+    ad = _load_script("aither_desktop_gtk_fix_test", "aither-desktop")
+    theme = ad.resolve_theme_dict({"preset": "uprizeos"})
+    gtk4_css = ad.render_gtk_css(theme)
+    gtk3_css = ad.render_gtk3_portal_css(theme)
+    assert "window.background" not in gtk4_css
+    assert "filechooser" in gtk3_css
+
+    ad._sync_system_gtk_css(tmp_path, gtk4_css, gtk3_css_text=gtk3_css, is_light=False, live=False)
+    for sub in ("gtk-3.0", "gtk-4.0"):
+        ini = (tmp_path / ".config" / sub / "settings.ini").read_text(encoding="utf-8")
+        assert "gtk-application-prefer-dark-theme=1" in ini
+        assert "gtk-theme-name=Adwaita\n" in ini
+        assert "Adwaita-dark" not in ini
+
+
+def test_mission_control_copilot_chrome_shim_injected_before_module():
+    mc = _load_script("mission_control_copilot_shim_test", "awnix-mission-control-server")
+    sample_html = (
+        b'<!doctype html><html><head><meta charset="utf-8">'
+        b'<script type="module" src="./assets/sidepanel.js"></script></head><body><div id="root"></div></body></html>'
+    )
+    out = mc._inject_copilot_chrome_shim(sample_html).decode("utf-8")
+    assert 'id="awnix-copilot-chrome-shim"' in out
+    assert out.index('id="awnix-copilot-chrome-shim"') < out.index('./assets/sidepanel.js')
+    for token in (
+        "c.storage.local",
+        "c.storage.session",
+        "c.storage.onChanged",
+        "c.runtime.sendMessage",
+        "c.tabs",
+        "c.scripting",
+        "c.permissions",
+    ):
+        assert token in out
+    # Idempotent
+    assert mc._inject_copilot_chrome_shim(out.encode("utf-8")).decode("utf-8") == out
+
+
+def test_strata_archive_extract_compress_preview_and_zipslip_guard(tmp_path: Path):
+    strata = _load_script("awnix_strata_server_test", "awnix-strata-server")
+
+    # 1. Build a multi-file zip (no single top folder) -> extracts to <stem>/
+    z1 = tmp_path / "year-one-sovereign-bundle.zip"
+    with zipfile.ZipFile(z1, "w") as zf:
+        zf.writestr("README.md", "# Year One\n")
+        zf.writestr("docs/spec.txt", "hello strata\n")
+
+    assert strata._is_archive_path(z1)
+    prev = strata._list_archive_preview(z1)
+    assert "ZIP archive · 2 entries" in prev
+    assert "README.md" in prev
+
+    res = strata._extract_archive(z1, mode="folder")
+    assert res["ok"] is True
+    assert res["extracted_count"] == 2
+    out_dir = Path(res["dest"])
+    assert out_dir.name == "year-one-sovereign-bundle"
+    assert (out_dir / "README.md").read_text(encoding="utf-8") == "# Year One\n"
+    assert (out_dir / "docs" / "spec.txt").read_text(encoding="utf-8") == "hello strata\n"
+
+    # 2. Compress folder back to .zip and verify round-trip
+    comp = strata._compress_to_zip(out_dir)
+    assert comp["ok"] is True
+    assert Path(comp["path"]).is_file()
+    assert Path(comp["path"]).suffix == ".zip"
+
+    # 3. Tar.gz extraction works cleanly
+    tgz = tmp_path / "pkg.tar.gz"
+    with tarfile.open(tgz, "w:gz") as tf:
+        data = b"tar payload"
+        ti = tarfile.TarInfo("pkg/hello.txt")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    res_tar = strata._extract_archive(tgz, mode="folder")
+    assert res_tar["ok"] is True
+    assert (Path(res_tar["dest"]) / "hello.txt").read_text(encoding="utf-8") == "tar payload"
+
+    # 4. Zip-slip path traversal must be blocked
+    evil = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("../../escaped.txt", "nope")
+    with pytest.raises(ValueError):
+        strata._extract_archive(evil, mode="folder")
+
+    # 5. Native Obsidian context menu & 1-click Extract UI markers present
+    assert 'id="ctx-menu"' in strata.HTML_PAGE
+    assert 'document.addEventListener("contextmenu"' in strata.HTML_PAGE
+    assert "Extract to Folder" in strata.HTML_PAGE
+    assert "Extract Here" in strata.HTML_PAGE
+    assert "Compress to .zip" in strata.HTML_PAGE
+    assert 'id="act-extract"' in strata.HTML_PAGE
+    assert 'id="btn-extract"' in strata.HTML_PAGE
+
+
+def test_portal_dialog_geometry_keeps_confirm_modals_compact_and_above_hotbar():
+    st = _load_script("awnix_stage_portal_geom_test", "awnix-stage")
+    # 1920x1200 monitor with 32px Waybar top + 56px bottom hotbar -> work_area=(8, 40, 1904, 1092)
+    area = (8, 40, 1904, 1092)
+    wx, wy, ww, wh = area
+
+    # Compact "Replace file?" modal (empty title or Question/Replace) MUST NOT stretch to 960x660
+    for title in ("", "Question", "Replace file?"):
+        x, y, w, h = st.plan_portal_dialog_geometry("xdg-desktop-portal-gtk", title, area)
+        assert w <= 520 and h <= 220
+        assert x >= wx and x + w <= wx + ww
+        assert y >= wy and y + h <= wy + wh
+
+    # File chooser stays bounded and strictly above bottom hotbar
+    fx, fy, fw, fh = st.plan_portal_dialog_geometry("xdg-desktop-portal-gtk", "Save File", area)
+    assert fw == 920 and fh == 600
+    assert fx >= wx and fx + fw <= wx + ww
+    assert fy >= wy and fy + fh <= wy + wh
+
+    conf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "maxsize 76% 70%" in conf
+    assert "maxsize 540 260" in conf
+
+
+def test_fullscreen_exit_clears_client_fullscreen_and_binds_f11_super_f():
+    lm = _load_script("awnix_layout_mode_fs_test", "awnix-layout-mode")
+    gs = _load_script("awnix_gestures_fs_test", "awnix-gestures")
+    st = _load_script("awnix_stage_fs_test", "awnix-stage")
+
+    # Desynced Wayland client fullscreen (fullscreen=0, fullscreenClient=2) must still be detected & cleared
+    desynced = {"address": "0xabc", "class": "chromium-browser", "fullscreen": 0, "fullscreenClient": 2, "workspace": {"id": 2}, "mapped": True}
+    assert lm._is_fullscreen_win(desynced) is True
+    assert gs._is_win_fullscreen(desynced) is True
+    assert st._unfullscreen_cmds(desynced) == ["dispatch focuswindow address:0xabc", "dispatch fullscreenstate 0 0"]
+
+    # Even if Desk overlay stole focus on ws=2, plan_exit_fullscreen finds and clears the fullscreen app on ws=2
+    desk = {"address": "0xdesk", "class": "Desk", "fullscreen": 0, "fullscreenClient": 0, "workspace": {"id": 2}, "mapped": True}
+    plan = lm.plan_exit_fullscreen(desk, [desk, desynced], active_ws_id=2)
+    assert plan["action"] == "exit_fullscreen"
+    assert plan["targets"] == ["0xabc"]
+    assert plan["cmds"] == ["dispatch focuswindow address:0xabc", "dispatch fullscreenstate 0 0"]
+
+    # plan_fullscreen_isolate must unfullscreen (never re-fullscreen) when fullscreenClient > 0
+    iso = lm.plan_fullscreen_isolate(desynced, [desynced], [{"id": 2, "windows": 1}])
+    assert iso["action"] == "unfullscreen"
+    assert "dispatch fullscreenstate 0 0" in iso["cmds"]
+
+    conf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "unbind = SUPER, F" in conf
+    assert "bind = SUPER, F, exec, $HOME/.local/bin/awnix-layout-mode toggle-fullscreen" in conf
+    assert "bind = SUPER SHIFT, F, exec, $HOME/.local/bin/awnix-layout-mode exit-fullscreen" in conf
+    assert "bind = , F11, exec, $HOME/.local/bin/awnix-layout-mode toggle-fullscreen" in conf
+
+
+def test_topbar_window_strip_action_bar_labels_and_safe_super_3f():
+    ws = _load_script("awnix_window_strip_test", "awnix-window-strip")
+    assert ws._clean_title("chromium-browser", "AITHERIUM LIVE // 24/7 Autonomous - Chromium", 18) == "Aitherium Live"
+    assert ws._clean_title("chrome-127.0.0.1__strata-Default", "AitherStrata — Mesh File Manager", 18) == "Strata Files"
+    assert ws._clean_title("foot", "foot", 18) == "Terminal"
+    assert ws._clean_title("chromium-browser", "Google Antigravity - Chromium", 18) == "Antigravity"
+
+    wb = (LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8")
+    assert '"max-length": 22' in wb
+    assert '"max-length": 11' not in wb
+
+    rings = _load_script("awnix_activity_rings_polish_test", "awnix_activity_rings.py")
+    nav = rings.ActivityRingNavigator()
+    for verb in rings.DEFAULT_ACTIVITY_VERBS:
+        vid = verb["id"]
+        nav.focus_verb(vid)
+        slots = nav.build_deck_slots("apps")
+        for s in slots[:8]:
+            if s["action"] != "noop":
+                assert len(s["label"]) <= 9, f"{vid} slot label too long: {s['label']!r}"
+        if vid == "locate":
+            assert slots[0]["cmd"] == "~/.local/bin/awnix-strata-files"
+
+    hotbar_src = (LINUX_DIR / "awnix-mmo-hotbar").read_text(encoding="utf-8")
+    assert '"selected": -1' in hotbar_src
+    assert 'f"✦ {v_lbl} · {d_mode}"' in hotbar_src
+
+    checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '("awnix_activity_rings.py", r"awnix-mmo-hotbar($| )")' in checkin_src
+
+    gest_src = (LINUX_DIR / "awnix-gestures").read_text(encoding="utf-8")
+    assert 'hypr_dispatch("killactive"' not in gest_src
+
+
+

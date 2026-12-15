@@ -75,15 +75,16 @@ def test_reconcile_live_bubble_auto_dismisses_remotely_answered_card(tmp_path):
     assert mod._reconcile_live_bubble([{"id": "card_xyz"}], True, misses, now=120.0, state_file=state_file, kill_fn=fake_kill) is None
     assert misses.get("card_xyz") == 0
 
-    # 1st clean miss waits for confirmation
-    assert mod._reconcile_live_bubble([], True, misses, now=125.0, state_file=state_file, kill_fn=fake_kill) is None
-    assert killed == []
+    # Misses 1..3 wait for confirmation (required_misses=4 prevents premature dismissal)
+    for ts in (125.0, 128.0, 131.0):
+        assert mod._reconcile_live_bubble([], True, misses, now=ts, state_file=state_file, kill_fn=fake_kill) is None
+        assert killed == []
 
-    # 2nd consecutive clean miss auto-dismisses with SIGUSR1 and cleans state_file
-    dismissed = mod._reconcile_live_bubble([], True, misses, now=130.0, state_file=state_file, kill_fn=fake_kill)
+    # 4th consecutive clean miss signals SIGUSR1 (live bubble handles its own state_file cleanup)
+    dismissed = mod._reconcile_live_bubble([], True, misses, now=134.0, state_file=state_file, kill_fn=fake_kill)
     assert dismissed == "card_xyz"
     assert killed == [(43210, getattr(signal, "SIGUSR1", signal.SIGTERM))]
-    assert not state_file.exists()
+    assert state_file.exists()
 
 
 def test_awnix_shell_mode_cleans_atlas_task_expedition_titles():

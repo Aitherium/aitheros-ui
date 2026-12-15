@@ -30,6 +30,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+os.environ.setdefault("GDK_DISABLE", "vulkan")
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
 try:
     ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
 except OSError:
@@ -354,8 +357,10 @@ class DesktopCanvasApp(Gtk.Application):
         LayerShell.set_namespace(win, "awnix-desktop-canvas")
         LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
         LayerShell.set_exclusive_zone(win, -1)
-        # ON_DEMAND allows typing directly into sticky notes when clicked without stealing focus from apps!
-        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+        # Keep KeyboardMode.NONE by default so clicking exposed desktop canvas around
+        # floating windows NEVER steals wl_keyboard focus in Hyprland! Elevated to
+        # ON_DEMAND only while explicitly editing a sticky note TextView.
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
         for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
             LayerShell.set_anchor(win, edge, True)
 
@@ -539,7 +544,22 @@ class DesktopCanvasApp(Gtk.Application):
                 pass
         self._clear_all_notes()
 
+    def _set_canvas_keyboard_mode(self, interactive: bool) -> None:
+        """Toggle LayerShell keyboard interactivity only while editing a sticky note."""
+        try:
+            LayerShell.set_keyboard_mode(
+                self.win,
+                LayerShell.KeyboardMode.ON_DEMAND if interactive else LayerShell.KeyboardMode.NONE,
+            )
+            if not interactive:
+                self.win.set_focus(None)
+        except Exception:
+            pass
+
     def _on_canvas_click(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+        if n_press == 1:
+            self._set_canvas_keyboard_mode(False)
+            return
         if self.draw_mode or n_press != 2:
             return
         picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
@@ -988,9 +1008,28 @@ class DesktopCanvasApp(Gtk.Application):
         tv.set_right_margin(10)
         tv.set_top_margin(8)
         tv.set_bottom_margin(8)
+        def _focus_note_tv(*_a) -> None:
+            self._set_canvas_keyboard_mode(True)
+            self.win.present()
+            tv.grab_focus()
+
         tv_click = Gtk.GestureClick()
-        tv_click.connect("pressed", lambda *_: (self.win.present(), tv.grab_focus()))
+        tv_click.connect("pressed", _focus_note_tv)
         tv.add_controller(tv_click)
+
+        tv_focus = Gtk.EventControllerFocus()
+        tv_focus.connect("enter", lambda *_: self._set_canvas_keyboard_mode(True))
+        tv_focus.connect("leave", lambda *_: self._set_canvas_keyboard_mode(False))
+        tv.add_controller(tv_focus)
+
+        tv_keys = Gtk.EventControllerKey()
+        def _on_tv_key(_c, keyval, _kc, _mod):
+            if keyval == Gdk.KEY_Escape:
+                self._set_canvas_keyboard_mode(False)
+                return True
+            return False
+        tv_keys.connect("key-pressed", _on_tv_key)
+        tv.add_controller(tv_keys)
         buf = tv.get_buffer()
         buf.set_text(note.get("text") or "")
         buf.place_cursor(buf.get_end_iter())
@@ -1072,7 +1111,7 @@ class DesktopCanvasApp(Gtk.Application):
         if kind == "image":
             b_open = Gtk.Button(label="Iris")
             b_open.add_css_class("sticky-mini")
-            b_open.connect("clicked", lambda *_: _spawn(["/home/wzns/.local/bin/awnix-media-director", pin["path"]]))
+            b_open.connect("clicked", lambda *_: _spawn([str(Path.home() / ".local/bin/awnix-media-director"), pin["path"]]))
             hdr.append(b_open)
         elif kind == "link":
             b_open = Gtk.Button(label="Open")

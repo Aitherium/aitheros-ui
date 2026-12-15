@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import socket
 import fcntl
+import html
 import json
 import os
 import re
@@ -770,6 +772,112 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
     return [by_slug[s] for s in order]
 
 
+def _pango_escape(text: str) -> str:
+    """Escape plain text for Waybar's Pango markup parser (&, <, >) so tooltips never render blank."""
+    return html.escape(str(text or ""), quote=False)
+
+
+def awdive_pill_payload(
+    *,
+    status_data: Optional[Dict[str, Any]] = None,
+    port: int = 9452,
+    timeout: float = 0.35,
+) -> Dict[str, Any]:
+    """Return Waybar JSON payload for custom/awdive shared across AitherOS, Zen Mode, and UprizeOS."""
+    st = status_data
+    if st is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=timeout) as resp:
+                raw = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                st = raw if isinstance(raw, dict) else {}
+        except Exception:
+            st = None
+
+    if not st or not st.get("ok"):
+        return {
+            "text": "◎ Dive",
+            "class": "offline",
+            "tooltip": _pango_escape(
+                "awdive Screen Agent (Standby)\n"
+                "Left-click: Start & Open HUD (Ctrl+Space)\n"
+                "Right-click: Guide Mode (Ctrl+Shift+Space)\n"
+                "Middle-click: Voice Command (Ctrl+Alt+Space)"
+            ),
+            "running": False,
+        }
+
+    active = bool(st.get("active"))
+    paused = bool(st.get("paused_takeover"))
+    mode = str(st.get("mode") or "drive").strip().lower()
+    step = int(st.get("step") or 0)
+    brand = str(st.get("os_brand") or st.get("kicker_brand") or "AitherOS").strip()
+    privacy = bool(st.get("privacy_mask", True))
+    scope = str(st.get("scope_window") or "").strip()
+
+    if paused:
+        text = "⏸ Dive"
+        cls = "paused"
+        state_desc = "Paused (Mouse Takeover)"
+    elif active and mode == "guide":
+        text = f"◎ Guide{f' · {step}' if step else ''}"
+        cls = "guiding"
+        state_desc = f"Guiding on-screen (step {step})"
+    elif active:
+        text = f"● Dive{f' · {step}' if step else ''}"
+        cls = "driving"
+        state_desc = f"Driving screen (step {step}) — Click or Esc×2 to stop"
+    else:
+        text = "◎ Dive"
+        cls = "ready"
+        state_desc = "Ready"
+
+    scope_line = f" · Scope: {scope}" if scope else ""
+    shield_line = "Privacy Shield: ON" if privacy else "Privacy Shield: OFF"
+    return {
+        "text": text,
+        "class": cls,
+        "tooltip": _pango_escape(
+            f"awdive · {brand} · {state_desc}\n"
+            f"{shield_line}{scope_line}\n"
+            "Left-click: Toggle HUD / Stop (Ctrl+Space) · Right: Guide · Middle: Voice"
+        ),
+        "running": True,
+        "active": active,
+        "mode": mode,
+    }
+
+
+def _invoke_awdive(action: str) -> int:
+    """Invoke shared awdive CLI / daemon across AitherOS, Zen Mode, and UprizeOS."""
+    act = action.strip().lower()
+    if act not in ("toggle", "guide", "voice", "stop"):
+        return 2
+    aw_bin = Path.home() / ".local" / "bin" / "awdive"
+    if not aw_bin.is_file():
+        aw_bin = Path(shutil.which("awdive") or str(aw_bin))
+    if aw_bin.is_file():
+        _launch(f"{shlex.quote(str(aw_bin))} {act}")
+    else:
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:9452/{act}",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6):
+                pass
+        except Exception:
+            if shutil.which("notify-send"):
+                subprocess.Popen(
+                    ["notify-send", "-a", "awdive", "-t", "2600", "◎ awdive not installed yet", "Run awnix-fleet-checkin run to install awdive"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            return 1
+    subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
     """Return Waybar JSON payload for custom/workspace ('◫ Aitherium ▾' default, '◫ GargBot ▾' for tnt_garg)."""
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
@@ -785,7 +893,10 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     return {
         "text": f"◫ {display} ▾",
         "class": cls,
-        "tooltip": f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\nLeft-click: Switch Workspace &amp; Layout · Right-click: Control Center",
+        "tooltip": _pango_escape(
+            f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
+            "Left-click: Switch Workspace & Layout · Right-click: Control Center"
+        ),
         "workspace": display,
         "slug": slug,
         "tenant_id": tid,
@@ -980,25 +1091,215 @@ def load_brand_profile(cfg_path: Optional[Path] = None, home: Optional[Path] = N
     }
 
 
+def read_active_theme_id(home: Optional[Path] = None) -> str:
+    """Resolve active theme ID string cleanly (handles dict OR string in desktop.json['theme'])."""
+    h = (home or Path.home()).expanduser()
+    try:
+        dp = h / ".config/awnix/desktop.json"
+        if dp.is_file():
+            raw = json.loads(dp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                th = raw.get("theme")
+                if isinstance(th, dict):
+                    val = str(th.get("preset") or th.get("id") or th.get("name") or "").strip()
+                    if val:
+                        return val
+                elif isinstance(th, str) and th.strip():
+                    return th.strip()
+    except Exception:
+        pass
+    try:
+        live = _read_json_dict(h / ".config/awnix/theme/darkglass-live.json")
+        val = str(live.get("id") or live.get("preset") or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    try:
+        cur_f = h / ".config/awnix/theme/current"
+        if cur_f.is_file():
+            val = cur_f.read_text(encoding="utf-8", errors="replace").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return "aitherium-obsidian"
+
+
+def _resolve_darkglass_tokens(brand: Optional[Dict[str, Any]] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve live Aitherium Engineering Dark Glass palette (hyprland-share-picker parity)."""
+    h = (home or Path.home()).expanduser()
+    b = brand if brand is not None else load_brand_profile(home=h)
+    live = _read_json_dict(h / ".config/awnix/theme/darkglass-live.json")
+    desk = _read_json_dict(h / ".config/awnix/desktop.json")
+    desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
+
+    if isinstance(b, dict) and b.get("is_branded"):
+        name_up = str(b.get("name") or "WORKSPACE").strip().upper()
+        return {
+            "tenant": str(b.get("slug") or "branded"),
+            "kicker_brand": name_up,
+            "bg_deep": _valid_hex_color(b.get("bg_deep"), "#0D1117"),
+            "bg_surface": _valid_hex_color(b.get("bg_surface"), "#111827"),
+            "bg_elevated": "#1A2336",
+            "accent": _valid_hex_color(b.get("accent"), "#F4B740"),
+            "accent_alt": _valid_hex_color(b.get("accent_alt"), "#3B82F6"),
+            "good": "#34D399",
+            "warn": "#F59E0B",
+            "urgent": "#F87171",
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "border": _valid_hex_color(b.get("border"), "#262D3D"),
+        }
+
+    ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
+    preset_low = str(live.get("preset") or desk_theme.get("preset") or "").strip().lower()
+    is_uprize_shell = ui_shell_low in ("uprizeos", "uprize", "activity") or preset_low == "uprizeos"
+
+    tokens: Dict[str, Any] = {
+        "tenant": "uprizeos" if is_uprize_shell else "aitherium",
+        "kicker_brand": "UPRIZEOS" if is_uprize_shell else "AITHERIUM",
+        "bg_deep": "#080A0C" if is_uprize_shell else "#07080B",
+        "bg_surface": "#141920" if is_uprize_shell else "#0C0E13",
+        "bg_elevated": "#1D2530" if is_uprize_shell else "#141824",
+        "accent": "#10B981" if is_uprize_shell else "#00E5FF",
+        "accent_alt": "#F97316" if is_uprize_shell else "#8B5CF6",
+        "good": "#34D399",
+        "warn": "#F59E0B",
+        "urgent": "#F87171",
+        "fg": "#F1F5F9",
+        "fg_dim": "#CBD5E1",
+        "muted": "#64748B",
+        "border": "#1F2937" if is_uprize_shell else "#1E2433",
+    }
+    raw_kb = str(live.get("kicker_brand") or "").strip()
+    if raw_kb:
+        tokens["kicker_brand"] = raw_kb.upper()
+    if not bool(live.get("is_light", False)):
+        for k in ("bg_deep", "bg_surface", "bg_elevated", "accent", "accent_alt", "good", "warn", "urgent", "fg", "fg_dim", "muted"):
+            v = live.get(k) or desk_theme.get(k)
+            if isinstance(v, str) and _HEX_COLOR_RE.match(v.strip()):
+                tokens[k] = v.strip().upper()
+    return tokens
+
+
+def _hex_rgb_tuple(hx: str, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    s = str(hx or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        except ValueError:
+            pass
+    return default
+
+
+def _load_wifi_backend() -> Optional[Any]:
+    """Load the canonical Wi-Fi backend from awnix-control-center (single source of truth)."""
+    import importlib.machinery
+    import importlib.util
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix-control-center",
+        Path.home() / ".local/bin/awnix-control-center",
+    ):
+        if cand.is_file():
+            try:
+                mod_name = "_awnix_cc_wifi_shared"
+                if mod_name in sys.modules:
+                    return sys.modules[mod_name]
+                loader = importlib.machinery.SourceFileLoader(mod_name, str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                continue
+    return None
+
+
+def render_darkglass_live_css(brand: Optional[Dict[str, Any]] = None, home: Optional[Path] = None) -> bytes:
+    """Return dynamic Aitherium Engineering Dark Glass CSS tokens from darkglass-live.json / active tenant."""
+    tokens = _resolve_darkglass_tokens(brand=brand, home=home)
+    acc = tokens["accent"]
+    bg_deep = tokens["bg_deep"]
+    bg_surf = tokens["bg_surface"]
+    bg_elev = tokens["bg_elevated"]
+    r, g, b = _hex_rgb_tuple(acc, (0, 229, 255))
+    dr, dg, db = _hex_rgb_tuple(bg_deep, (7, 8, 11))
+    sr, sg, sb = _hex_rgb_tuple(bg_surf, (12, 14, 19))
+    er, eg, eb = _hex_rgb_tuple(bg_elev, (20, 24, 36))
+    return f"""
+.user-card {{
+    background-color: rgba({dr}, {dg}, {db}, 0.92);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid rgba({r}, {g}, {b}, 0.78);
+    border-radius: 14px;
+    padding: 15px 16px 14px 16px;
+}}
+.pd-kicker {{ color: {acc}; }}
+.omni-seg {{ background-color: rgba({sr}, {sg}, {sb}, 0.94); }}
+button.omni-seg-active {{
+    background-color: rgba({r}, {g}, {b}, 0.14);
+    border-color: rgba({r}, {g}, {b}, 0.44);
+    color: {acc};
+}}
+button.primary-pill {{
+    background-color: rgba({r}, {g}, {b}, 0.15);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba({r}, {g}, {b}, 0.48);
+    color: {acc};
+}}
+button.primary-pill:hover {{
+    background-color: rgba({r}, {g}, {b}, 0.25);
+    border-color: {acc};
+    color: #FFFFFF;
+}}
+button.user-action-btn:hover {{
+    background-color: rgba({er}, {eg}, {eb}, 0.94);
+    border-color: rgba({r}, {g}, {b}, 0.45);
+    color: #F8FAFC;
+}}
+.user-card scale highlight {{ background-color: {acc}; }}
+.user-card scale slider {{ border: 1px solid rgba({r}, {g}, {b}, 0.55); }}
+.pd-search-row:focus-within, .pd-entry:focus-within {{ border-color: rgba({r}, {g}, {b}, 0.56); }}
+.pd-join-drawer {{ background-color: rgba({er}, {eg}, {eb}, 0.96); border-color: rgba({r}, {g}, {b}, 0.42); }}
+.pd-net-bars {{ color: {acc}; }}
+.pd-row:hover, .pd-row:focus {{ background-color: rgba({er}, {eg}, {eb}, 0.96); border-color: rgba({r}, {g}, {b}, 0.50); }}
+.pd-row:hover .pd-row-cta, .pd-row:focus .pd-row-cta {{
+    background-color: rgba({r}, {g}, {b}, 0.14);
+    border-color: rgba({r}, {g}, {b}, 0.45);
+    color: {acc};
+}}
+scrollbar slider:hover {{ background-color: rgba({r}, {g}, {b}, 0.45); }}
+""".encode("utf-8")
+
+
 def render_brand_css_override(brand: Dict[str, Any]) -> bytes:
     """Return CSS overrides applying tenant palette (e.g. GargBot Gold/Slate) over SHELL_CSS."""
     if not brand or not brand.get("is_branded"):
         return b""
-    acc = str(brand.get("accent") or "#F4B740")
-    bg_deep = str(brand.get("bg_deep") or "#0D1117")
-    bg_surf = str(brand.get("bg_surface") or "#161B22")
-    border = str(brand.get("border") or "#262D3D")
-    hx = acc.lstrip("#")
-    r, g, b = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)) if len(hx) == 6 else (244, 183, 64)
-    return f"""
+    tokens = _resolve_darkglass_tokens(brand=brand)
+    acc = tokens["accent"]
+    bg_deep = tokens["bg_deep"]
+    bg_surf = tokens["bg_surface"]
+    border = tokens["border"]
+    r, g, b = _hex_rgb_tuple(acc, (244, 183, 64))
+    dr, dg, db = _hex_rgb_tuple(bg_deep, (13, 17, 23))
+    return render_darkglass_live_css(brand=brand) + f"""
 window, .background, .rail-left, .rail-right, .bottom-dock, .edge-strip, .edge-strip-right {{
     background-color: {bg_deep};
     border-color: {border};
 }}
-.avatar-card, .user-card, .card {{
-    background-color: rgba(7, 8, 11, 0.96);
+.avatar-card, .card {{
+    background-color: rgba({dr}, {dg}, {db}, 0.92);
     background-image: none;
-    border-color: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.10);
 }}
 .cyan {{ color: {acc}; }}
 .edge-strip {{ border-right: 2px solid rgba({r}, {g}, {b}, 0.78); }}
@@ -1008,14 +1309,6 @@ window, .background, .rail-left, .rail-right, .bottom-dock, .edge-strip, .edge-s
     color: {acc};
     border-color: rgba({r}, {g}, {b}, 0.55);
 }}
-button.primary-pill {{
-    background-color: rgba(255, 255, 255, 0.11);
-    background-image: none;
-    box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    color: #F8FAFC;
-}}
-button.primary-pill:hover {{ background-color: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.30); color: #FFFFFF; }}
 button.nav-btn:hover, button.dock-cmd:hover, button.dock-icon:hover {{
     border-color: rgba({r}, {g}, {b}, 0.45);
     color: {acc};
@@ -1274,123 +1567,325 @@ button.tier-btn:hover {
     padding: 8px;
 }
 .omni-seg {
-    background-color: #0B0D12;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 7px;
-    padding: 2px;
+    background-color: rgba(12, 14, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 4px;
 }
 button.omni-seg-btn {
     background-color: transparent;
     background-image: none;
     box-shadow: none;
     border: 1px solid transparent;
-    border-radius: 5px;
-    padding: 3px 6px;
-    min-height: 22px;
+    border-radius: 7px;
+    padding: 5px 8px;
+    min-height: 26px;
     min-width: 0;
-    color: #7C8699;
-    font-family: "Inter", sans-serif;
-    font-size: 11px;
-    font-weight: 500;
-}
-button.omni-seg-btn:hover {
-    color: #E2E8F0;
-    background-color: rgba(255, 255, 255, 0.04);
-}
-button.omni-seg-active {
-    background-color: #171B24;
-    background-image: none;
-    box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 5px;
-    padding: 3px 6px;
-    min-height: 22px;
-    min-width: 0;
-    color: #F8FAFC;
-    font-family: "Inter", sans-serif;
+    color: #94A3B8;
+    font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
+}
+button.omni-seg-btn:hover {
+    color: #F1F5F9;
+    background-color: rgba(255, 255, 255, 0.05);
+}
+button.omni-seg-active {
+    background-color: rgba(0, 229, 255, 0.14);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(0, 229, 255, 0.44);
+    border-radius: 7px;
+    padding: 5px 8px;
+    min-height: 26px;
+    min-width: 0;
+    color: #00E5FF;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
 }
 button.omni-row-btn label {
     margin-left: 2px;
 }
 .user-card {
-    background-color: rgba(7, 8, 11, 0.96);
+    background-color: rgba(7, 8, 11, 0.92);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 10px;
-    padding: 12px 13px;
-    font-family: "Inter", "SF Pro Display", sans-serif;
-    color: #E2E8F0;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid rgba(0, 229, 255, 0.78);
+    border-radius: 14px;
+    padding: 15px 16px 14px 16px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    color: #F1F5F9;
 }
 .user-card label {
-    font-family: "Inter", "SF Pro Display", sans-serif;
+    font-family: "Inter", "Noto Sans", sans-serif;
+}
+.pd-kicker {
+    color: #00E5FF;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+}
+.pd-title {
+    color: #F8FAFC;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 14.5px;
+    font-weight: 700;
+}
+.pd-sub {
+    color: #64748B;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    padding: 3px 1px 0px 1px;
+}
+.pd-status-pill {
+    background-color: rgba(52, 211, 153, 0.10);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    border-radius: 999px;
+    padding: 2px 8px;
+    color: #34D399;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+}
+.pd-status-pill.warn {
+    background-color: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.38);
+    color: #F59E0B;
+}
+.pd-status-pill.danger {
+    background-color: rgba(248, 113, 113, 0.12);
+    border-color: rgba(248, 113, 113, 0.42);
+    color: #F87171;
+}
+.pd-status-pill.muted {
+    background-color: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #94A3B8;
+}
+button.pd-close-btn {
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    color: #94A3B8;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 15px;
+    font-weight: 500;
+    min-width: 28px;
+    min-height: 26px;
+    padding: 0 6px;
+}
+button.pd-close-btn:hover {
+    background-color: rgba(248, 113, 113, 0.15);
+    border-color: rgba(248, 113, 113, 0.50);
+    color: #FFFFFF;
+}
+.pd-divider {
+    background-color: rgba(255, 255, 255, 0.08);
+    min-height: 1px;
+    margin: 2px 0;
+}
+.pd-active-card {
+    background-color: rgba(12, 14, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-left: 2px solid rgba(52, 211, 153, 0.72);
+    border-radius: 9px;
+    padding: 9px 11px;
+}
+.pd-active-card.offline {
+    border-left-color: rgba(245, 158, 11, 0.65);
+}
+.pd-search-row {
+    background-color: rgba(12, 14, 19, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    padding: 2px 9px;
+}
+entry.pd-search-entry {
+    background: transparent;
+    background-color: transparent;
+    border: none;
+    color: #F8FAFC;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    min-height: 24px;
+}
+.pd-entry {
+    background-color: rgba(7, 8, 11, 0.94);
+    background-image: none;
+    box-shadow: none;
+    color: #F8FAFC;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 8px;
+    padding: 4px 9px;
+    min-height: 28px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+.pd-row {
+    background-color: rgba(12, 14, 19, 0.94);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    padding: 7px 10px;
+    color: #E2E8F0;
+}
+.pd-row.active {
+    border-color: rgba(52, 211, 153, 0.38);
+    background-color: rgba(52, 211, 153, 0.07);
+}
+.pd-net-bars {
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    color: #00E5FF;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    min-width: 34px;
+    min-height: 26px;
+    padding: 0 4px;
+}
+.pd-net-bars.good { color: #34D399; border-color: rgba(52, 211, 153, 0.30); }
+.pd-net-bars.warn { color: #F59E0B; border-color: rgba(245, 158, 11, 0.30); }
+.pd-net-title {
+    color: #F1F5F9;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+.pd-net-meta {
+    color: #64748B;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+}
+.pd-row-cta {
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 2px 7px;
+    color: #94A3B8;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 600;
+}
+.pd-row-cta.good {
+    background-color: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.38);
+    color: #34D399;
+}
+.pd-join-drawer {
+    background-color: rgba(20, 24, 36, 0.96);
+    border: 1px solid rgba(0, 229, 255, 0.42);
+    border-radius: 9px;
+    padding: 9px 10px;
+}
+.pd-status-banner {
+    background-color: rgba(0, 229, 255, 0.10);
+    border: 1px solid rgba(0, 229, 255, 0.34);
+    border-radius: 8px;
+    padding: 6px 9px;
+    color: #00E5FF;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+}
+.pd-status-banner.good {
+    background-color: rgba(52, 211, 153, 0.10);
+    border-color: rgba(52, 211, 153, 0.36);
+    color: #34D399;
+}
+.pd-status-banner.err {
+    background-color: rgba(248, 113, 113, 0.12);
+    border-color: rgba(248, 113, 113, 0.42);
+    color: #F87171;
+}
+.pd-footer-hint {
+    color: #7B8BA1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
 }
 button.user-action-btn {
-    background-color: rgba(255, 255, 255, 0.03);
+    background-color: rgba(12, 14, 19, 0.92);
     background-image: none;
     box-shadow: none;
     text-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 6px;
-    padding: 4px 9px;
-    min-height: 24px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 26px;
     min-width: 0;
     color: #CBD5E1;
-    font-family: "Inter", sans-serif;
-    font-size: 11px;
-    font-weight: 500;
-}
-button.user-action-btn:hover {
-    background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #F8FAFC;
-}
-button.primary-pill {
-    background-color: rgba(255, 255, 255, 0.11);
-    background-image: none;
-    box-shadow: none;
-    text-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    border-radius: 6px;
-    padding: 4px 9px;
-    min-height: 24px;
-    min-width: 0;
-    color: #F8FAFC;
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
 }
+button.user-action-btn:hover {
+    background-color: rgba(20, 24, 36, 0.96);
+    border-color: rgba(0, 229, 255, 0.44);
+    color: #F8FAFC;
+}
+button.user-action-btn.danger:hover {
+    background-color: rgba(248, 113, 113, 0.14);
+    border-color: rgba(248, 113, 113, 0.48);
+    color: #F87171;
+}
+button.primary-pill {
+    background-color: rgba(0, 229, 255, 0.15);
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    border: 1px solid rgba(0, 229, 255, 0.48);
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 26px;
+    min-width: 0;
+    color: #00E5FF;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+}
 button.primary-pill:hover {
-    background-color: rgba(255, 255, 255, 0.16);
-    border-color: rgba(255, 255, 255, 0.30);
+    background-color: rgba(0, 229, 255, 0.25);
+    border-color: #00E5FF;
     color: #FFFFFF;
 }
 .user-card scale {
-    padding: 4px 0;
+    padding: 6px 8px;
 }
 .user-card scale trough {
-    min-height: 3px;
-    background-color: rgba(255, 255, 255, 0.11);
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
+    background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     border: none;
-    border-radius: 2px;
+    border-radius: 3px;
 }
 .user-card scale highlight {
-    min-height: 3px;
-    background-color: #E2E8F0;
+    min-height: 4px;
+    margin: 0;
+    padding: 0;
+    background-color: #00E5FF;
     background-image: none;
     border: none;
-    border-radius: 2px;
+    border-radius: 3px;
 }
 .user-card scale slider {
-    min-width: 11px;
-    min-height: 11px;
-    margin: -4px;
+    min-width: 14px;
+    min-height: 14px;
+    margin: -5px 0;
+    padding: 0;
     border-radius: 99px;
     background-color: #F8FAFC;
     background-image: none;
-    border: 1px solid rgba(7, 8, 11, 0.85);
+    border: 1px solid rgba(0, 229, 255, 0.55);
     box-shadow: none;
 }
 button.user-status-bar {
@@ -2204,6 +2699,8 @@ def _fetch_fleet_pulse() -> Dict[str, Any]:
 
 
 def _init_gtk():
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -2221,8 +2718,9 @@ def _init_gtk():
     except Exception:
         ls = None
 
+    brand_prof = load_brand_profile()
     css = Gtk.CssProvider()
-    css.load_from_data(SHELL_CSS + render_brand_css_override(load_brand_profile()))
+    css.load_from_data(SHELL_CSS + render_darkglass_live_css(brand_prof) + render_brand_css_override(brand_prof))
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
     )
@@ -3340,7 +3838,7 @@ def _run_left_rail() -> int:
                         hw_tip = f"Host RAM {snap['ram_pct']}% · load {snap['load']}\nClick: System HUD"
                     (st_dir / "top-hw.json").write_text(json.dumps({
                         "text": hw_text,
-                        "tooltip": hw_tip,
+                        "tooltip": _pango_escape(hw_tip),
                         "class": "ok",
                     }))
                     hosts = [h for h in (pulse.get("hosts") or []) if isinstance(h, dict)]
@@ -3356,7 +3854,7 @@ def _run_left_rail() -> int:
                         fl_cls = "ok" if all_ok else "warn"
                     (st_dir / "top-fleet.json").write_text(json.dumps({
                         "text": fl_text,
-                        "tooltip": fl_tip,
+                        "tooltip": _pango_escape(fl_tip),
                         "class": fl_cls,
                     }))
                 except Exception:
@@ -4242,41 +4740,63 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         key_ctrl.connect("key-pressed", _on_key)
         win.add_controller(key_ctrl)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        root.add_css_class("rail-right")
+        dg_hud = _resolve_darkglass_tokens()
+        host_short = os.uname().nodename.split(".")[0] or "awnix"
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        root.add_css_class("user-card")
         root.set_size_request(pop_w, min(480, pop_h))
 
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        hdr_lbl = Gtk.Label()
-        hdr_lbl.set_markup("<b>✦ Health &amp; Telemetry</b> <span foreground='#00E5FF' size='small'>● awnix0</span>")
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        top_l.set_hexpand(True)
+        k_lbl = Gtk.Label(label=f"◈ {dg_hud['kicker_brand']} // HEALTH & TELEMETRY")
+        k_lbl.add_css_class("pd-kicker")
+        k_lbl.set_xalign(0.0)
+        hdr_lbl = Gtk.Label(label="Health & Telemetry")
+        hdr_lbl.add_css_class("pd-title")
         hdr_lbl.set_xalign(0.0)
-        hdr_lbl.set_hexpand(True)
-        x_btn = Gtk.Button(label="✕")
-        x_btn.add_css_class("nav-btn")
+        top_l.append(k_lbl)
+        top_l.append(hdr_lbl)
+        top.append(top_l)
+        top_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top_r.set_valign(Gtk.Align.START)
+        host_pill = Gtk.Label(label=f"● {host_short}")
+        host_pill.add_css_class("pd-status-pill")
+        x_btn = Gtk.Button(label="×")
+        x_btn.add_css_class("pd-close-btn")
         x_btn.set_tooltip_text("Close (Esc)")
         x_btn.connect("clicked", lambda *_: win.close())
-        top.append(hdr_lbl)
-        top.append(x_btn)
+        top_r.append(host_pill)
+        top_r.append(x_btn)
+        top.append(top_r)
         root.append(top)
 
-        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        div_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div_top.add_css_class("pd-divider")
+        root.append(div_top)
+
+        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         tabs_box.set_homogeneous(True)
+        tabs_box.add_css_class("omni-seg")
         stack = Gtk.Stack()
         stack.set_vexpand(True)
+        stack.set_hhomogeneous(False)
         tab_btns: Dict[str, Gtk.Button] = {}
 
         def _select_tab(tid: str):
             stack.set_visible_child_name(tid)
             for k, b in tab_btns.items():
                 if k == tid:
-                    b.add_css_class("active")
+                    b.add_css_class("omni-seg-active")
+                    b.remove_css_class("omni-seg-btn")
                 else:
-                    b.remove_css_class("active")
+                    b.add_css_class("omni-seg-btn")
+                    b.remove_css_class("omni-seg-active")
 
         # Consolidated Health Metrics + Scratch Notes only (redundant Spirits tab removed)
         for tid, tlabel in (("system", "Health Metrics"), ("notes", "Notes")):
             b = Gtk.Button(label=tlabel)
-            b.add_css_class("tab-btn")
+            b.add_css_class("omni-seg-btn")
             b.connect("clicked", lambda *_, t=tid: _select_tab(t))
             tabs_box.append(b)
             tab_btns[tid] = b
@@ -4287,25 +4807,25 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         sys_scroll.set_vexpand(True)
         sys_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         hw_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        hw_card.add_css_class("card")
-        hw_lbl = Gtk.Label(label="Reading Linux /proc & RTX 5070…")
+        hw_card.add_css_class("pd-active-card")
+        hw_lbl = Gtk.Label(label="Reading Linux /proc & GPU telemetry…")
         hw_lbl.set_xalign(0.0)
         hw_lbl.set_wrap(True)
         hw_lbl.add_css_class("mono")
         hw_card.append(hw_lbl)
         sys_box.append(hw_card)
 
-        # Quick System Tray controls (moved off top-bar text bloat into this flush dropdown)
+        # Quick System Tray controls (zero emojis, engineering Dark Glass)
         tray_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         tray_row1.set_homogeneous(True)
         for lbl, tip, cmd in (
-            ("❯ Ask", "Quick Ask / Command Palette", "awnix-palette"),
-            ("📋 Clip", "Clipboard History", "awnix-clipboard"),
-            ("👁 Vision", "Screen Region Vision", f"{_lbin('awnix-vision')} region"),
-            ("🎨 Theme", "DarkGlass Theme Picker", "awnix-theme"),
+            ("Palette", "Quick Ask / Command Palette", "awnix-palette"),
+            ("Clipboard", "Clipboard History", "awnix-clipboard"),
+            ("Vision", "Screen Region Vision", f"{_lbin('awnix-vision')} region"),
+            ("Theme", "DarkGlass Theme Studio", "awnix-theme-studio"),
         ):
             tb = Gtk.Button(label=lbl)
-            tb.add_css_class("nav-btn")
+            tb.add_css_class("user-action-btn")
             tb.set_tooltip_text(tip)
             tb.connect("clicked", lambda *_, c=cmd: _launch(c))
             tray_row1.append(tb)
@@ -4313,16 +4833,16 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         act_row.set_homogeneous(True)
-        btn_model = Gtk.Button(label="⚡ Model Lane")
-        btn_model.add_css_class("nav-btn")
+        btn_model = Gtk.Button(label="Model Lane")
+        btn_model.add_css_class("user-action-btn")
         btn_model.set_tooltip_text("Open Local Model Engine Swapper (:9444)")
         btn_model.connect("clicked", lambda *_: _launch("chromium-browser --app=http://127.0.0.1:9444/"))
-        btn_pulse = Gtk.Button(label="♥ Full Pulse")
-        btn_pulse.add_css_class("nav-btn")
+        btn_pulse = Gtk.Button(label="Full Pulse")
+        btn_pulse.add_css_class("primary-pill")
         btn_pulse.set_tooltip_text("Drop down local Mission Control (:9446) metrics")
         btn_pulse.connect("clicked", lambda *_: (win.close(), _launch(f"{_lbin('awnix-shell-mode')} fleet-drop")))
-        btn_layout = Gtk.Button(label="⇄ Minimal/Desk")
-        btn_layout.add_css_class("nav-btn")
+        btn_layout = Gtk.Button(label="Layout")
+        btn_layout.add_css_class("user-action-btn")
         btn_layout.set_tooltip_text("Toggle Full Desktop / Minimal Mode (Super+Shift+A)")
         btn_layout.connect("clicked", lambda *_: _launch(f"{_lbin('aither-desktop')} toggle-layout"))
         act_row.append(btn_model)
@@ -4331,7 +4851,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
         sys_box.append(act_row)
 
         fleet_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        fleet_card.add_css_class("card")
+        fleet_card.add_css_class("pd-active-card")
         fleet_lbl = Gtk.Label(label="Querying local Mission Control (:9446)…")
         fleet_lbl.set_xalign(0.0)
         fleet_lbl.set_wrap(True)
@@ -4341,7 +4861,7 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
 
         proc_hdr = Gtk.Label(label="TOP PROCESSES (/proc)")
         proc_hdr.set_xalign(0.0)
-        proc_hdr.add_css_class("section-hdr")
+        proc_hdr.add_css_class("pd-sub")
         sys_box.append(proc_hdr)
         proc_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         sys_box.append(proc_list)
@@ -4364,9 +4884,9 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                     _dot(snap["awsh_ok"], "awsh"),
                 ])
                 hw_lbl.set_markup(
-                    f"<b>HOST HEALTH · awnix0</b>\n"
-                    f"GPU: <span foreground='#4ADE80'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
-                    f"RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)   Load: <span foreground='#00E5FF'>{snap['load']}</span>\n"
+                    f"<b>HOST HEALTH · {GLib.markup_escape_text(host_short)}</b>\n"
+                    f"GPU: <span foreground='#34D399'>{snap['gpu_name']}</span>  {snap['vram_used_mb']}/{snap['vram_tot_mb']} MiB  {snap['gpu_util']}%  {snap['gpu_temp']}°C\n"
+                    f"RAM: <b>{snap['ram_used_gb']}/{snap['ram_tot_gb']} GB</b> ({snap['ram_pct']}%)   Load: <span foreground='{dg_hud['accent']}'>{snap['load']}</span>\n"
                     f"Power: {snap['bat_pct'] or 'AC'}   Services: {svc_line}"
                 )
                 hosts = pulse.get("hosts") or []
@@ -4642,27 +5162,53 @@ def _run_user_hub_popup() -> int:
                 pass
             a.quit()
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        dg_uh = _resolve_darkglass_tokens()
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         card.add_css_class("user-card")
-        card.set_size_request(310, -1)
+        card.set_size_request(356, -1)
         card.set_margin_top(2)
         card.set_margin_bottom(2)
         card.set_margin_start(2)
         card.set_margin_end(2)
 
-        # 1. Account header (real user identity, never hardcoded David)
-        acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        acct_lbl = Gtk.Label()
-        acct_lbl.set_xalign(0.0)
-        acct_lbl.set_hexpand(True)
-        acct_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        dot_col = "#34D399" if signed_in else "#F59E0B"
-        acct_lbl.set_markup(
-            f"<span foreground='{dot_col}'>●</span> <b>{GLib.markup_escape_text(user_name)}</b> "
-            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(user_sub)}</span>"
-        )
-        acct_row.append(acct_lbl)
-        card.append(acct_row)
+        def _pd_divider(box=None):
+            d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            d.add_css_class("pd-divider")
+            (box if box is not None else card).append(d)
+
+        # Engineering Dark Glass Header
+        uh_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        uh_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        uh_l.set_hexpand(True)
+        uh_k = Gtk.Label(label=f"◈ {dg_uh['kicker_brand']} // ACCOUNT & HUB")
+        uh_k.add_css_class("pd-kicker")
+        uh_k.set_xalign(0.0)
+        uh_t = Gtk.Label(label=user_name)
+        uh_t.add_css_class("pd-title")
+        uh_t.set_xalign(0.0)
+        uh_t.set_ellipsize(Pango.EllipsizeMode.END)
+        uh_s = Gtk.Label(label=user_sub)
+        uh_s.add_css_class("pd-net-meta")
+        uh_s.set_xalign(0.0)
+        uh_s.set_ellipsize(Pango.EllipsizeMode.END)
+        uh_l.append(uh_k)
+        uh_l.append(uh_t)
+        uh_l.append(uh_s)
+        uh_hdr.append(uh_l)
+        uh_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        uh_r.set_valign(Gtk.Align.START)
+        uh_st = Gtk.Label(label="● SIGNED IN" if signed_in else "○ LOCAL")
+        uh_st.add_css_class("pd-status-pill")
+        if not signed_in:
+            uh_st.add_css_class("warn")
+        uh_x = Gtk.Button(label="×")
+        uh_x.add_css_class("pd-close-btn")
+        uh_x.connect("clicked", lambda *_: a.quit())
+        uh_r.append(uh_st)
+        uh_r.append(uh_x)
+        uh_hdr.append(uh_r)
+        card.append(uh_hdr)
+        _pd_divider()
 
         # 2. Active Workspace identification card
         ws_hdr = Gtk.Label()
@@ -4772,7 +5318,20 @@ def _run_user_hub_popup() -> int:
         )
         card.append(ugrid)
 
+        _pd_divider()
+        pd_ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pf_l = Gtk.Label(label="Esc Close  ·  Click outside to dismiss")
+        pf_l.add_css_class("pd-footer-hint")
+        pf_l.set_xalign(0.0)
+        pf_l.set_hexpand(True)
+        pf_r = Gtk.Label(label="DARK GLASS")
+        pf_r.add_css_class("pd-footer-hint")
+        pd_ftr.append(pf_l)
+        pd_ftr.append(pf_r)
+        card.append(pd_ftr)
+
         key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
@@ -5251,7 +5810,7 @@ def trio_pill_payload() -> Dict[str, str]:
     return {
         "text": f"{eye_icon}  {mic_icon}  {spk_txt}",
         "class": cls,
-        "tooltip": (
+        "tooltip": _pango_escape(
             f"Senses & Audio Trio · Vision: {vis_lbl} · Mic: {mic_lbl} · Volume: {spk_lbl}\n"
             "Left: Omni Trio Menu | Right: Mute Mic | Middle: Mute Volume | Scroll: Volume ±5%"
         ),
@@ -5341,6 +5900,28 @@ def _probe_pulse_health() -> Tuple[bool, str]:
     return (False, "Offline")
 
 
+def _read_tailscale_summary() -> Tuple[bool, bool, str, int, int]:
+    """Return (installed, connected, self_ip, online_peers, total_peers) for Tailscale / AitherMesh."""
+    ts = shutil.which("tailscale")
+    if not ts:
+        return (False, False, "", 0, 0)
+    try:
+        raw = subprocess.check_output([ts, "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=0.9)
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return (True, False, "", 0, 0)
+        running = str(doc.get("BackendState") or "").strip().lower() == "running"
+        self_obj = doc.get("Self") if isinstance(doc.get("Self"), dict) else {}
+        ips = self_obj.get("TailscaleIPs") if isinstance(self_obj.get("TailscaleIPs"), list) else []
+        ip4 = next((str(x).strip() for x in ips if isinstance(x, str) and "." in x), "")
+        peers = doc.get("Peer") if isinstance(doc.get("Peer"), dict) else {}
+        total = len(peers)
+        online = sum(1 for p in peers.values() if isinstance(p, dict) and p.get("Online"))
+        return (True, running and bool(ip4), ip4, online, total)
+    except Exception:
+        return (True, False, "", 0, 0)
+
+
 def sysops_pill_payload() -> Dict[str, str]:
     """Unified Model Posture + Agent Stack + HW + Pulse pill."""
     used, tot, pct, temp_c = _read_hw_telemetry()
@@ -5348,8 +5929,11 @@ def sysops_pill_payload() -> Dict[str, str]:
     m_up = _probe_tcp_port(10000)
     a_up = _probe_tcp_port(10001)
     h_up, h_port = _probe_local_harness()
-    mcp_up = _probe_tcp_port(10003)
+    dive_up = _probe_tcp_port(9452)
+    stt_up = _probe_tcp_port(10004)
+    mc_up = _probe_tcp_port(9446)
     pulse_ok, pulse_lbl = _probe_pulse_health()
+    ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
 
     hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
     heart = "♡" if pulse_ok else "♥"
@@ -5360,17 +5944,25 @@ def sysops_pill_payload() -> Dict[str, str]:
     else:
         cls = "ok"
     h_lbl = f":{h_port}" if h_port else ":8362/:10002"
+    ts_line = (
+        f"AitherMesh (Tailscale): {ts_ip} ({ts_on}/{ts_tot} peers online)\n"
+        if ts_up
+        else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
+    )
     tip = (
-        f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
+        f"aw* Living OS Spine · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
-        f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
-        f"Harness ({h_lbl}): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
-        "Left: Fleet & System Menu | Right: Open Mission Control"
+        f"{ts_line}"
+        f"awzeal (:10000): {'UP' if m_up else 'DOWN'} · awdk/Agent (:10001): {'UP' if a_up else 'DOWN'} · "
+        f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
+        f"awdive (:9452): {'UP' if dive_up else 'DOWN'} · Voice STT/TTS (:10004): {'UP' if stt_up else 'DOWN'} · "
+        f"Mission Control (:9446): {'UP' if mc_up else 'DOWN'}\n"
+        "Left: aw* Spine & Launchers | Right: Open Mission Control"
     )
     return {
         "text": f"󰚩 {hw_s} · {heart}",
         "class": cls,
-        "tooltip": tip,
+        "tooltip": _pango_escape(tip),
     }
 
 
@@ -5419,11 +6011,13 @@ def _read_bt_summary() -> Tuple[bool, int]:
 
 
 def device_pill_payload() -> Dict[str, str]:
-    """Unified Device & Power pill: Wi-Fi + Bluetooth + Battery/Power + Theme/Settings (Notifications stays separate)."""
+    """Unified Device & Power pill: Wi-Fi + Tailscale/AitherMesh + Bluetooth + Battery/Power."""
     net_ico, net_lbl, net_ok = _read_net_summary()
+    ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
     bt_on, bt_cnt = _read_bt_summary()
     cap, st = _read_battery_info()
 
+    mesh_seg = f"◈ {ts_ip.split('.')[-1]}" if ts_up else ("◈ Off" if ts_inst else "")
     bt_seg = f"{(' ' + str(bt_cnt)) if bt_cnt else ''}" if bt_on else ""
     if cap >= 0:
         if st.lower() in ("charging", "full"):
@@ -5435,7 +6029,7 @@ def device_pill_payload() -> Dict[str, str]:
     else:
         bat_seg = " AC"
 
-    segs = [s for s in (net_ico, bt_seg, bat_seg) if s]
+    segs = [s for s in (net_ico, mesh_seg, bt_seg, bat_seg) if s]
     if cap >= 0 and cap <= 10 and st.lower() == "discharging":
         cls = "crit"
     elif (cap >= 0 and cap <= 25 and st.lower() == "discharging") or not net_ok:
@@ -5447,11 +6041,17 @@ def device_pill_payload() -> Dict[str, str]:
 
     bt_tip = (f"ON ({bt_cnt} connected)" if bt_cnt else "ON") if bt_on else "OFF"
     bat_tip = f"{cap}% ({st})" if cap >= 0 else "AC Power"
+    mesh_tip = (
+        f"AitherMesh (Tailscale): Connected · {ts_ip} ({ts_on}/{ts_tot} peers)\n"
+        if ts_up
+        else ("AitherMesh (Tailscale): Disconnected (click AitherMesh to reconnect)\n" if ts_inst else "")
+    )
     return {
         "text": "  ".join(segs),
         "class": cls,
-        "tooltip": (
+        "tooltip": _pango_escape(
             f"Device & Power · Network: {net_lbl} · Bluetooth: {bt_tip} · Battery: {bat_tip}\n"
+            f"{mesh_tip}"
             "Left: Device & Power Menu | Right: Control Center | Middle: User Hub"
         ),
     }
@@ -5469,6 +6069,11 @@ def _run_topbar_pulldown(kind: str) -> int:
 
     base_kind = kind.split(":", 1)[0]
     trio_init_tab = kind.split(":", 1)[1] if ":" in kind else "audio"
+    if base_kind == "wifi":
+        base_kind = "device"
+        trio_init_tab = "wifi"
+    dg_tokens = _resolve_darkglass_tokens()
+    kicker_brand = dg_tokens["kicker_brand"]
 
     margin_right_map = {
         "theme": 22,
@@ -5485,22 +6090,23 @@ def _run_topbar_pulldown(kind: str) -> int:
         "device": 120,
     }
     width_map = {
-        "power": 300,
-        "audio": 320,
-        "wifi": 320,
-        "bluetooth": 310,
-        "theme": 260,
-        "agent": 340,
-        "posture": 340,
-        "mic": 350,
-        "vision": 350,
-        "trio": 360,
-        "sysops": 360,
-        "device": 380,
+        "power": 340,
+        "audio": 360,
+        "wifi": 412,
+        "bluetooth": 340,
+        "theme": 310,
+        "agent": 360,
+        "posture": 360,
+        "mic": 380,
+        "vision": 380,
+        "trio": 396,
+        "sysops": 396,
+        "device": 412,
     }
 
+    safe_kind_id = re.sub(r"[^A-Za-z0-9_-]+", "_", kind).strip("_") or "menu"
     app = Gtk.Application(
-        application_id=f"com.aitherium.awnix.shell.pd.{kind}.p{os.getpid()}",
+        application_id=f"com.aitherium.awnix.shell.pd.{safe_kind_id}.p{os.getpid()}",
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
 
@@ -5523,32 +6129,73 @@ def _run_topbar_pulldown(kind: str) -> int:
             ls.set_exclusive_zone(win, -1)
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         card.add_css_class("user-card")
-        card.set_size_request(width_map.get(base_kind, 310), -1)
+        card.set_size_request(width_map.get(base_kind, 340), -1)
         card.set_margin_top(2)
         card.set_margin_bottom(2)
         card.set_margin_start(2)
         card.set_margin_end(2)
 
-        def _hdr(title: str, badge_markup: str = ""):
-            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            l = Gtk.Label()
-            l.set_xalign(0.0)
-            l.set_hexpand(True)
-            l.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
-            r.append(l)
+        def _set_kb_exclusive(exclusive: bool) -> None:
+            if ls is not None and ls.is_supported():
+                try:
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE if exclusive else ls.KeyboardMode.ON_DEMAND)
+                except Exception:
+                    pass
+
+        def _hdr(title: str, badge_markup: str = "", kicker_suffix: str = "", badge_class: str = ""):
+            outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            left.set_hexpand(True)
+            k_lbl = Gtk.Label(label=f"◈ {kicker_brand} // {(kicker_suffix or title).upper()}")
+            k_lbl.add_css_class("pd-kicker")
+            k_lbl.set_xalign(0.0)
+            k_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            k_lbl.set_max_width_chars(38)
+            left.append(k_lbl)
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.add_css_class("pd-title")
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            t_lbl.set_max_width_chars(30)
+            left.append(t_lbl)
+            outer.append(left)
+
+            right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            right.set_valign(Gtk.Align.START)
             if badge_markup:
                 b = Gtk.Label()
-                b.set_markup(badge_markup)
-                r.append(b)
-            card.append(r)
+                b.add_css_class("pd-status-pill")
+                if badge_class:
+                    b.add_css_class(badge_class)
+                b.set_ellipsize(Pango.EllipsizeMode.END)
+                b.set_max_width_chars(24)
+                if "<" in badge_markup:
+                    b.set_markup(badge_markup)
+                else:
+                    b.set_text(badge_markup)
+                right.append(b)
+            xbtn = Gtk.Button(label="×")
+            xbtn.add_css_class("pd-close-btn")
+            xbtn.set_tooltip_text("Close (Esc)")
+            xbtn.connect("clicked", lambda *_: a.quit())
+            right.append(xbtn)
+            outer.append(right)
+            card.append(outer)
 
-        def _sub(text: str):
-            l = Gtk.Label()
+        def _sub(text: str, box=None):
+            l = Gtk.Label(label=text)
+            l.add_css_class("pd-sub")
             l.set_xalign(0.0)
-            l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
-            card.append(l)
+            l.set_ellipsize(Pango.EllipsizeMode.END)
+            l.set_max_width_chars(44)
+            (box if box is not None else card).append(l)
+
+        def _pd_divider(box=None):
+            d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            d.add_css_class("pd-divider")
+            (box if box is not None else card).append(d)
 
         def _omni_row_btn(label: str, active: bool = False, hint: str = "", show_dot: bool = True):
             btn = Gtk.Button()
@@ -5566,10 +6213,13 @@ def _run_topbar_pulldown(kind: str) -> int:
             lbl.set_xalign(0.0)
             lbl.set_hexpand(True)
             lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(28)
             row.append(lbl)
             if hint:
                 hlbl = Gtk.Label()
                 hlbl.set_xalign(1.0)
+                hlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                hlbl.set_max_width_chars(18)
                 hlbl.set_markup(
                     f"<span foreground='{'#CBD5E1' if active else '#64748B'}' size='x-small'>{GLib.markup_escape_text(hint)}</span>"
                 )
@@ -5679,29 +6329,48 @@ def _run_topbar_pulldown(kind: str) -> int:
             cap, bat_st = _read_battery_info()
             net_ico, net_lbl, net_ok = _read_net_summary()
             bt_on, bt_cnt = _read_bt_summary()
-            bat_s = f"{cap}% · {bat_st}" if cap >= 0 else "AC"
-            _hdr("Device & Power", f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(net_lbl)} · {GLib.markup_escape_text(bat_s)}</span>")
+            net_short = "Ethernet" if net_lbl.lower().startswith("wired connection") else (net_lbl[:14] if net_lbl else "Offline")
+            bat_s = f"{cap}%" if cap >= 0 else "AC"
+            badge_cls = "warn" if (not net_ok or (0 <= cap <= 15)) else ""
+            _hdr(
+                "Device & Power",
+                f"{'●' if net_ok else '○'} {net_short} · {bat_s}",
+                kicker_suffix="DEVICE & POWER",
+                badge_class=badge_cls,
+            )
 
-            # Compact Quick-Launch strip
-            dqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            # Compact Quick-Launch strip (zero broken NerdFont glyphs)
+            dqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             dqrow.set_homogeneous(True)
+            ts_inst_d, ts_up_d, ts_ip_d, ts_on_d, ts_tot_d = _read_tailscale_summary()
+            mesh_lbl_d = f"◈ {ts_ip_d.split('.')[-1]}" if ts_up_d else "AitherMesh"
             for dlbl, dcmd in (
-                ("⚙ Settings", _lbin("awnix-control-center")),
-                (" Studio", _lbin("awnix-theme-studio")),
-                (" Account", f"{_lbin('awnix-shell-mode')} user-hub"),
+                (mesh_lbl_d, f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/mesh"),
+                ("Control Center", _lbin("awnix-control-center")),
+                ("Theme Studio", _lbin("awnix-theme-studio")),
+                ("Account", f"{_lbin('awnix-shell-mode')} user-hub"),
             ):
                 db = Gtk.Button(label=dlbl)
-                db.add_css_class("user-action-btn")
+                db.add_css_class("primary-pill" if (dlbl == mesh_lbl_d and ts_up_d) else "user-action-btn")
+                if dlbl == mesh_lbl_d:
+                    db.set_tooltip_text(
+                        f"Tailscale / AitherMesh: {ts_ip_d} ({ts_on_d}/{ts_tot_d} peers online) — click to manage mesh"
+                        if ts_up_d
+                        else "Open AitherMesh & Tailscale Network Manager"
+                    )
                 db.connect("clicked", lambda *_, _c=dcmd: (_launch(_c), a.quit()))
                 dqrow.append(db)
             card.append(dqrow)
 
             # 4-Tab Recessed Segmented Switcher: Power | Wi-Fi | BT | Theme
-            dtab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            dtab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             dtab_row.set_homogeneous(True)
             dtab_row.add_css_class("omni-seg")
             dstack = Gtk.Stack()
             dstack.set_vhomogeneous(False)
+            dstack.set_hhomogeneous(False)
+            dstack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            dstack.set_transition_duration(90)
             dtab_btns: Dict[str, Any] = {}
             init_dtab = trio_init_tab if trio_init_tab in ("power", "wifi", "bt", "theme") else "power"
 
@@ -5711,7 +6380,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     b.add_css_class("omni-seg-active" if k == tid else "omni-seg-btn")
                     b.remove_css_class("omni-seg-btn" if k == tid else "omni-seg-active")
 
-            for tid, tlbl in (("power", " Power"), ("wifi", " Wi-Fi"), ("bt", " BT"), ("theme", " Theme")):
+            for tid, tlbl in (("power", "Power"), ("wifi", "Wi-Fi"), ("bt", "Bluetooth"), ("theme", "Theme")):
                 tb = Gtk.Button(label=tlbl)
                 tb.add_css_class("omni-seg-active" if tid == init_dtab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_dtab(_t))
@@ -5720,21 +6389,19 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(dtab_row)
 
             def _dtab_sub(box, text: str):
-                l = Gtk.Label()
-                l.set_xalign(0.0)
-                l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
-                box.append(l)
+                _sub(text, box=box)
 
             # --- TAB 1: POWER & BRIGHTNESS ---
-            p_pwr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            p_pwr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
             try:
                 bm = subprocess.check_output(["brightnessctl", "-m"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).strip().split(",")
                 cur_br_d = int(bm[3].rstrip("%")) if len(bm) >= 4 else 80
             except Exception:
                 cur_br_d = 80
             _dtab_sub(p_pwr, "DISPLAY BRIGHTNESS")
-            br_row_d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            br_row_d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             br_lbl_d = Gtk.Label(label=f"{cur_br_d}%")
+            br_lbl_d.add_css_class("mono")
             br_lbl_d.set_width_chars(4)
             br_scale_d = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
             br_scale_d.set_value(cur_br_d)
@@ -5755,7 +6422,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             except Exception:
                 pass
             _dtab_sub(p_pwr, "POWER PROFILE")
-            prow_d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            prow_d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             prow_d.set_homogeneous(True)
             pbtns_d: Dict[str, Any] = {}
             def _set_prof_d(pid: str):
@@ -5772,12 +6439,12 @@ def _run_topbar_pulldown(kind: str) -> int:
             p_pwr.append(prow_d)
 
             caf_alive_d = _pid_alive(CAFFEINE_PID_FILE) is not None
-            caf_btn_d = Gtk.Button(label="Stay Awake: ON" if caf_alive_d else "Stay Awake: OFF")
+            caf_btn_d = Gtk.Button(label="● Stay Awake: ON" if caf_alive_d else "○ Stay Awake: OFF")
             caf_btn_d.add_css_class("primary-pill" if caf_alive_d else "user-action-btn")
             def _toggle_caf_d(_b):
                 if _pid_alive(CAFFEINE_PID_FILE) is not None:
                     _kill_pidfile(CAFFEINE_PID_FILE)
-                    caf_btn_d.set_label("Stay Awake: OFF")
+                    caf_btn_d.set_label("○ Stay Awake: OFF")
                     caf_btn_d.remove_css_class("primary-pill")
                     caf_btn_d.add_css_class("user-action-btn")
                 else:
@@ -5786,242 +6453,512 @@ def _run_topbar_pulldown(kind: str) -> int:
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
                     CAFFEINE_PID_FILE.write_text(str(p.pid))
-                    caf_btn_d.set_label("Stay Awake: ON")
+                    caf_btn_d.set_label("● Stay Awake: ON")
                     caf_btn_d.add_css_class("primary-pill")
                     caf_btn_d.remove_css_class("user-action-btn")
             caf_btn_d.connect("clicked", _toggle_caf_d)
             p_pwr.append(caf_btn_d)
 
-            _dtab_sub(p_pwr, "SESSION")
-            sgrid_d = Gtk.Grid(column_spacing=5, row_spacing=5)
+            _pd_divider(p_pwr)
+            _dtab_sub(p_pwr, "SESSION CONTROLS")
+            sgrid_d = Gtk.Grid(column_spacing=6, row_spacing=6)
             sgrid_d.set_column_homogeneous(True)
-            for idx, (lbl, cmd) in enumerate([
-                ("Sleep", "systemctl suspend"),
-                ("Lock", "loginctl lock-session"),
-                ("Reboot", "systemctl reboot"),
-                ("Power Off", "systemctl poweroff"),
+            for idx, (lbl, cmd, is_danger) in enumerate([
+                ("Sleep", "systemctl suspend", False),
+                ("Lock", f"{_lbin('awnix-power')} lock", False),
+                ("Reboot", "systemctl reboot", False),
+                ("Power Off", "systemctl poweroff", True),
             ]):
                 b = Gtk.Button(label=lbl)
                 b.add_css_class("user-action-btn")
+                if is_danger:
+                    b.add_css_class("danger")
                 b.connect("clicked", lambda *_, _c=cmd: (_launch(_c), a.quit()))
                 sgrid_d.attach(b, idx % 2, idx // 2, 1, 1)
             p_pwr.append(sgrid_d)
             dstack.add_named(p_pwr, "power")
 
-            # --- TAB 2: WI-FI ---
-            p_wifi = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            _dtab_sub(p_wifi, f"NETWORK · {net_lbl.upper()}")
-            wifi_on_d = True
-            try:
-                wifi_on_d = "enabled" in subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.2).lower()
-            except Exception:
-                pass
-            w_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            wtog_d = Gtk.Button(label="Wi-Fi: ON" if wifi_on_d else "Wi-Fi: OFF")
-            wtog_d.add_css_class("primary-pill" if wifi_on_d else "user-action-btn")
+            # --- TAB 2: WI-FI (Canonical Shared NetworkManager Engine) ---
+            wifi_be = _load_wifi_backend()
+            p_wifi = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+
+            w_state: Dict[str, Any] = {
+                "enabled": True,
+                "nets": [],
+                "active": {"iface": "", "ipv4": "", "gateway": "", "active_con": "", "connectivity": "unknown", "portal": False},
+                "pw_ssid": None,
+                "pw_sec": "",
+                "hidden_open": False,
+                "hidden_sec": "WPA2/WPA3",
+                "filter": "",
+                "scanning": False,
+                "connecting": False,
+            }
+
+            def _scan_wifi_snapshot(rescan: bool = False) -> Dict[str, Any]:
+                if wifi_be is not None and hasattr(wifi_be, "collect_wifi_telemetry"):
+                    return wifi_be.collect_wifi_telemetry(rescan=rescan)
+                # Minimal self-contained fallback if awnix-control-center is absent
+                on_b = False
+                nets_f: List[Dict[str, Any]] = []
+                try:
+                    on_b = "enabled" in subprocess.check_output(["nmcli", "radio", "wifi"], text=True, stderr=subprocess.DEVNULL, timeout=1.5).lower()
+                    if on_b:
+                        if rescan:
+                            subprocess.run(["nmcli", "dev", "wifi", "rescan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0, check=False)
+                        raw_w = subprocess.check_output(
+                            ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
+                            text=True, stderr=subprocess.DEVNULL, timeout=2.5,
+                        )
+                        seen_s: set[str] = set()
+                        for ln in raw_w.splitlines():
+                            ps = ln.split(":")
+                            if len(ps) >= 3 and ps[1].strip() and ps[1].strip() not in seen_s:
+                                seen_s.add(ps[1].strip())
+                                sig_v = int(ps[2]) if ps[2].isdigit() else 0
+                                sec_v = ps[3] if len(ps) >= 4 else ""
+                                nets_f.append({
+                                    "ssid": ps[1].strip(),
+                                    "signal": sig_v,
+                                    "bars": "▂▄▆█" if sig_v >= 75 else ("▂▄▆·" if sig_v >= 50 else "▂▄··"),
+                                    "security": sec_v or "Open",
+                                    "sec_badge": "OPEN" if (not sec_v or sec_v == "--") else sec_v.split()[0][:8].upper(),
+                                    "secured": bool(sec_v and sec_v != "--"),
+                                    "band": "",
+                                    "saved": False,
+                                    "in_use": ps[0].strip() == "*",
+                                })
+                except Exception:
+                    pass
+                return {"enabled": on_b, "networks": nets_f, "active": {"iface": "", "ipv4": "", "portal": False}}
+
+            def _do_wifi_connect_call(ssid_t: str, pw_t: Optional[str], is_saved: bool, is_hidden: bool, sec_t: str) -> Dict[str, Any]:
+                if wifi_be is not None and hasattr(wifi_be, "connect_wifi_network"):
+                    return wifi_be.connect_wifi_network(ssid_t, pw_t, saved=is_saved, hidden=is_hidden, security=sec_t)
+                cmd = ["nmcli", "dev", "wifi", "connect", ssid_t]
+                if pw_t:
+                    cmd.extend(["password", pw_t])
+                if is_hidden:
+                    cmd.extend(["hidden", "yes"])
+                r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=18.0, check=False)
+                out_s = (r.stdout or "").strip()
+                return {
+                    "ok": r.returncode == 0,
+                    "needs_password": any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets")),
+                    "detail": (out_s.splitlines()[-1][:120] if out_s else ("Connected" if r.returncode == 0 else "Connection failed")),
+                }
+
+            def _do_wifi_disconnect_call(ssid_t: str, forget: bool) -> Dict[str, Any]:
+                if wifi_be is not None and hasattr(wifi_be, "disconnect_or_forget_wifi"):
+                    return wifi_be.disconnect_or_forget_wifi(ssid_t, forget=forget)
+                cmd = ["nmcli", "con", "delete" if forget else "down", "id", ssid_t]
+                r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8.0, check=False)
+                return {"ok": r.returncode == 0, "detail": (r.stdout or "").strip().splitlines()[-1][:100] if (r.stdout or "").strip() else "Done"}
+
+            # Active Wi-Fi telemetry card container
+            w_active_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            p_wifi.append(w_active_box)
+
+            # Action bar: Wi-Fi ON/OFF | Rescan | + Hidden
+            w_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            wtog_d = Gtk.Button(label="Wi-Fi: ON")
+            wtog_d.add_css_class("primary-pill")
             wtog_d.set_hexpand(True)
-            wtog_d.connect("clicked", lambda *_: (_launch(f"nmcli radio wifi {'off' if wifi_on_d else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
             wrescan_d = Gtk.Button(label="Rescan")
             wrescan_d.add_css_class("user-action-btn")
+            whidden_d = Gtk.Button(label="+ Hidden")
+            whidden_d.add_css_class("user-action-btn")
             w_hdr_row.append(wtog_d)
             w_hdr_row.append(wrescan_d)
+            w_hdr_row.append(whidden_d)
             p_wifi.append(w_hdr_row)
 
-            w_filter_entry = Gtk.Entry()
-            w_filter_entry.set_placeholder_text("Filter Wi-Fi SSID…")
-            w_filter_entry.set_visible(False)
-            p_wifi.append(w_filter_entry)
-
+            # Status banner
             w_status_lbl = Gtk.Label(label="")
+            w_status_lbl.add_css_class("pd-status-banner")
             w_status_lbl.set_xalign(0.0)
             w_status_lbl.set_wrap(True)
+            w_status_lbl.set_max_width_chars(42)
             w_status_lbl.set_visible(False)
             p_wifi.append(w_status_lbl)
+
+            # Hidden network drawer slot
+            w_hidden_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            w_hidden_box.set_visible(False)
+            p_wifi.append(w_hidden_box)
+
+            # Hairline live filter row
+            w_search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            w_search_row.add_css_class("pd-search-row")
+            ws_ico = Gtk.Label(label="⌕")
+            ws_ico.add_css_class("pd-net-meta")
+            w_filter_entry = Gtk.Entry()
+            w_filter_entry.add_css_class("pd-search-entry")
+            w_filter_entry.set_placeholder_text("Filter Wi-Fi SSID…")
+            w_filter_entry.set_hexpand(True)
+            w_match_lbl = Gtk.Label(label="")
+            w_match_lbl.add_css_class("pd-net-meta")
+            w_search_row.append(ws_ico)
+            w_search_row.append(w_filter_entry)
+            w_search_row.append(w_match_lbl)
+            w_search_row.set_visible(False)
+            p_wifi.append(w_search_row)
 
             w_scroll = Gtk.ScrolledWindow()
             w_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             w_scroll.set_propagate_natural_height(True)
-            w_scroll.set_max_content_height(260)
+            w_scroll.set_max_content_height(265)
             w_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             w_scroll.set_child(w_list_box)
             p_wifi.append(w_scroll)
 
-            w_state: Dict[str, Any] = {"nets": [], "pw_ssid": None, "filter": ""}
+            def _clear_vbox(bx) -> None:
+                ch = bx.get_first_child()
+                while ch is not None:
+                    nxt = ch.get_next_sibling()
+                    bx.remove(ch)
+                    ch = nxt
 
-            def _split_nmcli_t(line: str) -> List[str]:
-                fields: List[str] = []
-                cur_f: List[str] = []
-                esc_f = False
-                for ch in line:
-                    if esc_f:
-                        cur_f.append(ch)
-                        esc_f = False
-                    elif ch == "\\":
-                        esc_f = True
-                    elif ch == ":":
-                        fields.append("".join(cur_f))
-                        cur_f = []
-                    else:
-                        cur_f.append(ch)
-                fields.append("".join(cur_f))
-                return fields
-
-            def _scan_wifi_rows(rescan: bool = False) -> List[Dict[str, Any]]:
-                try:
-                    if rescan:
-                        subprocess.run(["nmcli", "dev", "wifi", "rescan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6.0, check=False)
-                    saved_raw = subprocess.check_output(["nmcli", "-t", "-f", "NAME", "con", "show"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-                    saved_cons = {_split_nmcli_t(ln)[0].strip() for ln in saved_raw.splitlines() if ln.strip()}
-                    wlist = subprocess.check_output(
-                        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"],
-                        text=True, stderr=subprocess.DEVNULL, timeout=2.5,
-                    )
-                    by_ssid: Dict[str, Dict[str, Any]] = {}
-                    for ln in wlist.splitlines():
-                        parts = _split_nmcli_t(ln)
-                        if len(parts) < 3 or not parts[1].strip():
-                            continue
-                        ssid_w = parts[1].strip()
-                        in_use = parts[0].strip() == "*"
-                        try:
-                            sig = max(0, min(100, int(parts[2].strip() or "0")))
-                        except ValueError:
-                            sig = 0
-                        sec_w = parts[3].strip() if len(parts) >= 4 else ""
-                        secured = bool(sec_w and sec_w != "--")
-                        is_saved = ssid_w in saved_cons
-                        prev = by_ssid.get(ssid_w)
-                        if prev is None or (in_use and not prev["in_use"]) or (not prev["in_use"] and sig > prev["signal"]):
-                            by_ssid[ssid_w] = {
-                                "ssid": ssid_w,
-                                "signal": sig,
-                                "secured": secured,
-                                "saved": is_saved,
-                                "in_use": in_use,
-                            }
-                    return sorted(by_ssid.values(), key=lambda x: (not x["in_use"], not x["saved"], -x["signal"], x["ssid"].lower()))
-                except Exception:
-                    return []
-
-            def _set_w_status(msg: str, color: str = "#94A3B8") -> None:
+            def _set_w_status(msg: str, kind_s: str = "info") -> None:
+                w_status_lbl.remove_css_class("good")
+                w_status_lbl.remove_css_class("err")
                 if msg:
-                    w_status_lbl.set_markup(f"<span foreground='{color}' size='x-small'>{GLib.markup_escape_text(msg)}</span>")
+                    if kind_s in ("good", "err"):
+                        w_status_lbl.add_css_class(kind_s)
+                    w_status_lbl.set_text(msg)
                     w_status_lbl.set_visible(True)
                 else:
                     w_status_lbl.set_visible(False)
 
-            def _connect_wifi_inline(ssid_t: str, password_t: Optional[str] = None, is_saved: bool = False) -> None:
-                _set_w_status(f"Connecting to {ssid_t}…", "#38BDF8")
+            def _sync_wifi_kb() -> None:
+                _set_kb_exclusive(bool(w_state["pw_ssid"] or w_state["hidden_open"]))
+
+            def _connect_wifi_inline(
+                ssid_t: str,
+                password_t: Optional[str] = None,
+                is_saved: bool = False,
+                is_hidden: bool = False,
+                sec_t: str = "",
+            ) -> None:
+                if w_state["connecting"]:
+                    return
+                w_state["connecting"] = True
+                w_state["pw_ssid"] = None
+                w_state["hidden_open"] = False
+                _sync_wifi_kb()
+                _render_hidden_drawer()
+                _set_w_status(f"Connecting to {ssid_t}…", "info")
 
                 def _bg() -> None:
-                    ok_c = False
-                    detail = ""
-                    needs_pw = False
+                    res: Dict[str, Any] = {"ok": False, "needs_password": False, "detail": "Connection failed"}
+                    snap_fresh: Optional[Dict[str, Any]] = None
                     try:
-                        if is_saved and password_t is None:
-                            r1 = subprocess.run(["nmcli", "con", "up", "id", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
-                            if r1.returncode == 0:
-                                ok_c = True
-                            else:
-                                r2 = subprocess.run(["nmcli", "dev", "wifi", "connect", ssid_t], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15.0, check=False)
-                                ok_c = r2.returncode == 0
-                                out_s = (r2.stdout or r1.stdout or "").strip()
-                                detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
-                                needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
-                        else:
-                            if is_saved and password_t is not None:
-                                subprocess.run(["nmcli", "con", "delete", "id", ssid_t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0, check=False)
-                            cmd = ["nmcli", "dev", "wifi", "connect", ssid_t]
-                            if password_t:
-                                cmd.extend(["password", password_t])
-                            r = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=18.0, check=False)
-                            ok_c = r.returncode == 0
-                            out_s = (r.stdout or "").strip()
-                            detail = out_s.splitlines()[-1][:100] if out_s else "Connection failed"
-                            needs_pw = any(k in out_s.lower() for k in ("secret", "password", "psk", "no secrets"))
+                        res = _do_wifi_connect_call(ssid_t, password_t, is_saved, is_hidden, sec_t)
+                        if res.get("ok"):
+                            subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        snap_fresh = _scan_wifi_snapshot(rescan=False)
                     except Exception as exc:
-                        detail = str(exc)[:100]
+                        res = {"ok": False, "needs_password": False, "detail": str(exc)[:100]}
+                    finally:
+                        def _finish() -> bool:
+                            w_state["connecting"] = False
+                            if snap_fresh is not None:
+                                w_state["enabled"] = bool(snap_fresh.get("enabled", True))
+                                w_state["nets"] = list(snap_fresh.get("networks") or [])
+                                w_state["active"] = dict(snap_fresh.get("active") or {})
+                            if res.get("ok"):
+                                w_state["pw_ssid"] = None
+                                _set_w_status(str(res.get("detail") or f"Connected to {ssid_t}"), "good")
+                            else:
+                                if res.get("needs_password"):
+                                    w_state["pw_ssid"] = ssid_t
+                                    w_state["pw_sec"] = sec_t
+                                _set_w_status(str(res.get("detail") or f"Failed to connect to {ssid_t}"), "err")
+                            _sync_wifi_kb()
+                            _render_wifi_list()
+                            return False
 
-                    fresh = _scan_wifi_rows(rescan=False)
-                    if ok_c:
-                        subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                    def _finish() -> bool:
-                        w_state["nets"] = fresh
-                        if ok_c:
-                            w_state["pw_ssid"] = None
-                            _set_w_status(f"Connected to {ssid_t}", "#34D399")
-                        else:
-                            if needs_pw:
-                                w_state["pw_ssid"] = ssid_t
-                            _set_w_status(detail or f"Failed to connect to {ssid_t}", "#FB7185")
-                        _render_wifi_list()
-                        return False
-
-                    GLib.idle_add(_finish)
+                        GLib.idle_add(_finish)
 
                 threading.Thread(target=_bg, daemon=True).start()
 
+            def _render_hidden_drawer() -> None:
+                _clear_vbox(w_hidden_box)
+                if not w_state["hidden_open"]:
+                    w_hidden_box.set_visible(False)
+                    whidden_d.set_label("+ Hidden")
+                    whidden_d.remove_css_class("primary-pill")
+                    whidden_d.add_css_class("user-action-btn")
+                    return
+                whidden_d.set_label("Cancel")
+                whidden_d.add_css_class("primary-pill")
+                whidden_d.remove_css_class("user-action-btn")
+                w_hidden_box.set_visible(True)
+                dr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                dr.add_css_class("pd-join-drawer")
+                _sub("JOIN HIDDEN OR MANUAL SSID", box=dr)
+                hs_e = Gtk.Entry()
+                hs_e.add_css_class("pd-entry")
+                hs_e.set_placeholder_text("Network name (SSID)")
+                hp_e = Gtk.PasswordEntry()
+                hp_e.add_css_class("pd-entry")
+                hp_e.set_property("placeholder-text", "Passphrase (blank if Open)")
+                hp_e.set_show_peek_icon(True)
+                srow_h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                srow_h.set_homogeneous(True)
+                hbtns: Dict[str, Any] = {}
+
+                def _pick_hsec(sc_name: str):
+                    w_state["hidden_sec"] = sc_name
+                    hp_e.set_visible(sc_name != "Open")
+                    for k, b in hbtns.items():
+                        b.add_css_class("primary-pill" if k == sc_name else "user-action-btn")
+                        b.remove_css_class("user-action-btn" if k == sc_name else "primary-pill")
+
+                for opt in ("WPA2/WPA3", "WPA3 SAE", "Open"):
+                    sb = Gtk.Button(label=opt)
+                    sb.add_css_class("primary-pill" if w_state["hidden_sec"] == opt else "user-action-btn")
+                    sb.connect("clicked", lambda *_, _o=opt: _pick_hsec(_o))
+                    hbtns[opt] = sb
+                    srow_h.append(sb)
+                hp_e.set_visible(w_state["hidden_sec"] != "Open")
+
+                def _submit_h(*_):
+                    sv = hs_e.get_text().strip()
+                    pv = "" if w_state["hidden_sec"] == "Open" else hp_e.get_text()
+                    if sv:
+                        _connect_wifi_inline(sv, pv or None, is_saved=False, is_hidden=True, sec_t=w_state["hidden_sec"])
+
+                hs_e.connect("activate", lambda *_: hp_e.grab_focus() if hp_e.get_visible() else _submit_h())
+                hp_e.connect("activate", _submit_h)
+                jbtn = Gtk.Button(label="Join Hidden Network →")
+                jbtn.add_css_class("primary-pill")
+                jbtn.connect("clicked", _submit_h)
+                dr.append(hs_e)
+                dr.append(srow_h)
+                dr.append(hp_e)
+                dr.append(jbtn)
+                w_hidden_box.append(dr)
+                GLib.idle_add(lambda _e=hs_e: (_e.grab_focus(), False)[1])
+
             def _render_wifi_list() -> None:
-                ch = w_list_box.get_first_child()
-                while ch is not None:
-                    nxt = ch.get_next_sibling()
-                    w_list_box.remove(ch)
-                    ch = nxt
+                _clear_vbox(w_active_box)
+                _clear_vbox(w_list_box)
+                is_on = bool(w_state["enabled"])
+                wtog_d.set_label("Wi-Fi: ON" if is_on else "Wi-Fi: OFF")
+                wtog_d.add_css_class("primary-pill" if is_on else "user-action-btn")
+                wtog_d.remove_css_class("user-action-btn" if is_on else "primary-pill")
+                wrescan_d.set_sensitive(is_on and not w_state["scanning"])
+                whidden_d.set_sensitive(is_on)
+
                 nets_all = w_state["nets"]
-                w_filter_entry.set_visible(len(nets_all) > 6 or bool(w_state["filter"]))
+                act_net = next((n for n in nets_all if n.get("in_use")), None)
+                act_info = w_state.get("active") or {}
+
+                # Active Connection Card
+                ac = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                ac.add_css_class("pd-active-card")
+                if act_net is None:
+                    ac.add_css_class("offline")
+                ac_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                ac_l.set_hexpand(True)
+                if act_net is not None:
+                    at = Gtk.Label(label=f"●  {act_net['ssid']}")
+                    at.add_css_class("pd-net-title")
+                    at.set_xalign(0.0)
+                    at.set_ellipsize(Pango.EllipsizeMode.END)
+                    at.set_max_width_chars(24)
+                    mb = [str(act_net.get("sec_badge") or "WPA2"), f"{act_net['signal']}%"]
+                    if act_net.get("band"):
+                        mb.append(str(act_net["band"]))
+                    if act_info.get("ipv4"):
+                        mb.append(str(act_info["ipv4"]))
+                    asub = Gtk.Label(label=" · ".join(mb))
+                    asub.add_css_class("pd-net-meta")
+                    asub.set_xalign(0.0)
+                    asub.set_ellipsize(Pango.EllipsizeMode.END)
+                    ac_l.append(at)
+                    ac_l.append(asub)
+                else:
+                    at = Gtk.Label(label="Wi-Fi Radio Off" if not is_on else "Not Connected")
+                    at.add_css_class("pd-net-title")
+                    at.set_xalign(0.0)
+                    asub = Gtk.Label(label="Click Wi-Fi: OFF to enable" if not is_on else "Select any network below to join")
+                    asub.add_css_class("pd-net-meta")
+                    asub.set_xalign(0.0)
+                    asub.set_ellipsize(Pango.EllipsizeMode.END)
+                    ac_l.append(at)
+                    ac_l.append(asub)
+                ac.append(ac_l)
+                if act_net is not None:
+                    dbtn = Gtk.Button(label="Off")
+                    dbtn.add_css_class("user-action-btn")
+                    dbtn.add_css_class("danger")
+                    dbtn.set_valign(Gtk.Align.CENTER)
+
+                    def _on_disc_a(_b, _s=act_net["ssid"]):
+                        def _bg_da():
+                            res = _do_wifi_disconnect_call(_s, forget=False)
+                            subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            sf = _scan_wifi_snapshot(rescan=False)
+                            def _dn():
+                                w_state["nets"] = list(sf.get("networks") or [])
+                                w_state["active"] = dict(sf.get("active") or {})
+                                _set_w_status(str(res.get("detail") or ""), "good" if res.get("ok") else "err")
+                                _render_wifi_list()
+                                return False
+                            GLib.idle_add(_dn)
+                        threading.Thread(target=_bg_da, daemon=True).start()
+
+                    dbtn.connect("clicked", _on_disc_a)
+                    ac.append(dbtn)
+                w_active_box.append(ac)
+                if act_info.get("portal"):
+                    pbtn = Gtk.Button(label="Captive Portal — Open Sign-In →")
+                    pbtn.add_css_class("primary-pill")
+                    pbtn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://neverssl.com"), a.quit()))
+                    w_active_box.append(pbtn)
+
+                w_search_row.set_visible(len(nets_all) > 4 or bool(w_state["filter"]))
                 q = w_state["filter"].strip().lower()
                 shown = [n for n in nets_all if (not q or q in n["ssid"].lower())]
-                if not wifi_on_d:
-                    lbl_off = Gtk.Label()
+                w_match_lbl.set_text(f"{len(shown)}/{len(nets_all)}" if q else f"{len(nets_all)}")
+
+                if not is_on:
+                    lbl_off = Gtk.Label(label="Wi-Fi radio is disabled.")
+                    lbl_off.add_css_class("pd-net-meta")
                     lbl_off.set_xalign(0.0)
-                    lbl_off.set_markup("<span foreground='#64748B' size='x-small'>Wi-Fi radio is off</span>")
                     w_list_box.append(lbl_off)
                     return
                 if not shown:
-                    lbl_e = Gtk.Label()
+                    lbl_e = Gtk.Label(label="No matching networks — click Rescan or + Hidden.")
+                    lbl_e.add_css_class("pd-net-meta")
                     lbl_e.set_xalign(0.0)
-                    lbl_e.set_markup("<span foreground='#64748B' size='x-small'>No matching networks — click Rescan</span>")
                     w_list_box.append(lbl_e)
                     return
                 for item in shown[:30]:
                     ssid_w = item["ssid"]
-                    hint_parts = []
-                    if item["saved"] and not item["in_use"]:
-                        hint_parts.append("Saved")
-                    hint_parts.append(f"{item['signal']}%")
-                    if item["secured"] and not item["saved"]:
-                        hint_parts.append("Lock")
-                    wb = _omni_row_btn(
-                        ssid_w[:32],
-                        active=item["in_use"],
-                        hint=" · ".join(hint_parts),
-                    )
-                    if item["in_use"]:
-                        wb.connect("clicked", lambda *_, _s=ssid_w: _set_w_status(f"Connected to {_s}", "#34D399"))
-                    elif item["saved"] or not item["secured"]:
-                        wb.connect("clicked", lambda *_, _s=ssid_w, _sv=item["saved"]: _connect_wifi_inline(_s, None, is_saved=_sv))
+                    is_sec = bool(item["secured"]) if "secured" in item else (str(item.get("security") or "").strip().upper() not in ("", "OPEN", "--", "NONE"))
+                    is_saved = bool(item.get("saved", False))
+                    is_in_use = bool(item.get("in_use", False))
+                    sig_pct = int(item.get("signal", 0) or 0)
+                    sec_b = str(item.get("sec_badge") or ("OPEN" if not is_sec else (str(item.get("security") or "WPA2").strip() or "WPA2")))
+                    bars_s = str(item.get("bars") or ("▂▄▆█" if sig_pct >= 75 else "▂▄▆·"))
+                    rwrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+                    wb = Gtk.Button()
+                    wb.add_css_class("pd-row")
+                    wb.set_hexpand(True)
+                    if is_in_use:
+                        wb.add_css_class("active")
+                    rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    bl = Gtk.Label(label=bars_s)
+                    bl.add_css_class("pd-net-bars")
+                    if is_in_use or sig_pct >= 70:
+                        bl.add_css_class("good")
+                    elif sig_pct < 40:
+                        bl.add_css_class("warn")
+                    bl.set_valign(Gtk.Align.CENTER)
+                    rbox.append(bl)
+
+                    icol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    icol.set_hexpand(True)
+                    tl = Gtk.Label(label=ssid_w)
+                    tl.add_css_class("pd-net-title")
+                    tl.set_xalign(0.0)
+                    tl.set_ellipsize(Pango.EllipsizeMode.END)
+                    tl.set_max_width_chars(22)
+                    icol.append(tl)
+                    mp = [sec_b, f"{sig_pct}%"]
+                    if item.get("band"):
+                        mp.append(str(item["band"]))
+                    if is_saved and not is_in_use:
+                        mp.append("SAVED")
+                    ml = Gtk.Label(label=" · ".join(mp))
+                    ml.add_css_class("pd-net-meta")
+                    ml.set_xalign(0.0)
+                    ml.set_ellipsize(Pango.EllipsizeMode.END)
+                    icol.append(ml)
+                    rbox.append(icol)
+
+                    cta = Gtk.Label(label="ACTIVE" if is_in_use else ("Connect →" if is_saved or not is_sec else "Join →"))
+                    cta.add_css_class("pd-row-cta")
+                    if is_in_use:
+                        cta.add_css_class("good")
+                    cta.set_valign(Gtk.Align.CENTER)
+                    rbox.append(cta)
+                    wb.set_child(rbox)
+
+                    if is_in_use:
+                        wb.connect("clicked", lambda *_, _s=ssid_w: _set_w_status(f"Connected to {_s}", "good"))
+                    elif is_saved or not is_sec:
+                        wb.connect(
+                            "clicked",
+                            lambda *_, _s=ssid_w, _sv=is_saved, _sec=str(item.get("security") or ""): _connect_wifi_inline(
+                                _s, None, is_saved=_sv, sec_t=_sec
+                            ),
+                        )
                     else:
-                        def _toggle_pw(_b, _s=ssid_w):
-                            w_state["pw_ssid"] = None if w_state["pw_ssid"] == _s else _s
+                        def _toggle_pw(_b, _s=ssid_w, _sec=str(item.get("security") or "")):
+                            if w_state["pw_ssid"] == _s:
+                                w_state["pw_ssid"] = None
+                            else:
+                                w_state["pw_ssid"] = _s
+                                w_state["pw_sec"] = _sec
+                            w_state["hidden_open"] = False
+                            _sync_wifi_kb()
+                            _render_hidden_drawer()
                             _render_wifi_list()
                         wb.connect("clicked", _toggle_pw)
-                    w_list_box.append(wb)
+                    rwrap.append(wb)
+
+                    if item["saved"] and not item["in_use"]:
+                        fg_b = Gtk.Button(label="Forget")
+                        fg_b.add_css_class("user-action-btn")
+                        fg_b.add_css_class("danger")
+                        fg_b.set_valign(Gtk.Align.CENTER)
+
+                        def _on_fg(_b, _s=ssid_w):
+                            def _bg_fg():
+                                res = _do_wifi_disconnect_call(_s, forget=True)
+                                sf = _scan_wifi_snapshot(rescan=False)
+                                def _dn_fg():
+                                    w_state["nets"] = list(sf.get("networks") or [])
+                                    _set_w_status(str(res.get("detail") or ""), "good" if res.get("ok") else "err")
+                                    _render_wifi_list()
+                                    return False
+                                GLib.idle_add(_dn_fg)
+                            threading.Thread(target=_bg_fg, daemon=True).start()
+
+                        fg_b.connect("clicked", _on_fg)
+                        rwrap.append(fg_b)
+
+                    w_list_box.append(rwrap)
+
                     if w_state["pw_ssid"] == ssid_w:
+                        pw_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                        pw_card.add_css_class("pd-join-drawer")
+                        _sub(f"PASSCODE · {ssid_w[:20]} ({sec_b})", box=pw_card)
                         pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                         pe = Gtk.PasswordEntry()
-                        pe.set_placeholder_text(f"Password for {ssid_w}")
+                        pe.add_css_class("pd-entry")
+                        pe.set_property("placeholder-text", "Enter Wi-Fi passphrase…")
                         pe.set_show_peek_icon(True)
                         pe.set_hexpand(True)
-                        cbtn = Gtk.Button(label="Join")
+                        cbtn = Gtk.Button(label="Join →")
                         cbtn.add_css_class("primary-pill")
-                        def _do_join(*_, _s=ssid_w, _e=pe, _sv=item["saved"]):
-                            _connect_wifi_inline(_s, _e.get_text(), is_saved=_sv)
+                        xpw = Gtk.Button(label="✕")
+                        xpw.add_css_class("pd-close-btn")
+                        xpw.connect("clicked", lambda *_: (w_state.update({"pw_ssid": None}), _sync_wifi_kb(), _render_wifi_list()))
+                        def _do_join(*_, _s=ssid_w, _e=pe, _sv=item["saved"], _sec=str(item.get("security") or "")):
+                            _connect_wifi_inline(_s, _e.get_text(), is_saved=_sv, sec_t=_sec)
                         pe.connect("activate", _do_join)
                         cbtn.connect("clicked", _do_join)
                         pw_row.append(pe)
                         pw_row.append(cbtn)
-                        w_list_box.append(pw_row)
+                        pw_row.append(xpw)
+                        pw_card.append(pw_row)
+                        w_list_box.append(pw_card)
                         GLib.idle_add(lambda _e=pe: (_e.grab_focus(), False)[1])
 
             def _on_w_filter(ent):
@@ -6030,35 +6967,104 @@ def _run_topbar_pulldown(kind: str) -> int:
 
             w_filter_entry.connect("changed", _on_w_filter)
 
-            def _on_rescan_click(_b):
-                wrescan_d.set_sensitive(False)
-                wrescan_d.set_label("Scanning…")
-                _set_w_status("Scanning nearby Wi-Fi…", "#38BDF8")
-                def _bg_r():
-                    fresh = _scan_wifi_rows(rescan=True)
-                    def _done_r():
-                        w_state["nets"] = fresh
-                        wrescan_d.set_sensitive(True)
-                        wrescan_d.set_label("Rescan")
-                        _set_w_status(f"Found {len(fresh)} network(s)" if fresh else "No networks found", "#94A3B8")
+            def _on_wtog_click(_b):
+                want_on = not w_state["enabled"]
+                wtog_d.set_sensitive(False)
+                _set_w_status("Enabling Wi-Fi…" if want_on else "Disabling Wi-Fi…", "info")
+                def _bg_t():
+                    res = (
+                        wifi_be.toggle_wifi_radio(want_on)
+                        if (wifi_be is not None and hasattr(wifi_be, "toggle_wifi_radio"))
+                        else {"ok": subprocess.run(["nmcli", "radio", "wifi", "on" if want_on else "off"], check=False).returncode == 0, "detail": "Updated Wi-Fi radio."}
+                    )
+                    subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if want_on:
+                        time.sleep(0.9)
+                    sf = _scan_wifi_snapshot(rescan=want_on)
+                    def _dn_t():
+                        wtog_d.set_sensitive(True)
+                        w_state["enabled"] = bool(sf.get("enabled", want_on))
+                        w_state["nets"] = list(sf.get("networks") or [])
+                        w_state["active"] = dict(sf.get("active") or {})
+                        _set_w_status(str(res.get("detail") or ""), "good" if res.get("ok") else "err")
                         _render_wifi_list()
                         return False
-                    GLib.idle_add(_done_r)
+                    GLib.idle_add(_dn_t)
+                threading.Thread(target=_bg_t, daemon=True).start()
+
+            def _on_rescan_click(_b, *, silent: bool = False):
+                if w_state["scanning"]:
+                    return
+                w_state["scanning"] = True
+                wrescan_d.set_sensitive(False)
+                wrescan_d.set_label("Scanning…")
+                if not silent:
+                    _set_w_status("Scanning nearby Wi-Fi networks…", "info")
+                def _bg_r():
+                    sf = None
+                    err = ""
+                    try:
+                        sf = _scan_wifi_snapshot(rescan=True)
+                    except Exception as exc:
+                        err = str(exc)[:100]
+                    finally:
+                        def _done_r():
+                            w_state["scanning"] = False
+                            wrescan_d.set_sensitive(bool(w_state["enabled"]))
+                            wrescan_d.set_label("Rescan")
+                            if sf is not None:
+                                w_state["enabled"] = bool(sf.get("enabled", True))
+                                w_state["nets"] = list(sf.get("networks") or [])
+                                w_state["active"] = dict(sf.get("active") or {})
+                            if err:
+                                _set_w_status(f"Scan failed: {err}", "err")
+                            elif not silent:
+                                cnt = len(w_state["nets"])
+                                _set_w_status(f"Found {cnt} nearby network{'s' if cnt != 1 else ''}" if cnt else "No networks found", "good" if cnt else "info")
+                            if not w_state["pw_ssid"] and not w_state["hidden_open"]:
+                                _render_wifi_list()
+                            return False
+                        GLib.idle_add(_done_r)
                 threading.Thread(target=_bg_r, daemon=True).start()
 
-            wrescan_d.connect("clicked", _on_rescan_click)
-            w_state["nets"] = _scan_wifi_rows(rescan=False) if wifi_on_d else []
-            _render_wifi_list()
+            def _on_hidden_click(_b):
+                w_state["hidden_open"] = not w_state["hidden_open"]
+                if w_state["hidden_open"]:
+                    w_state["pw_ssid"] = None
+                _sync_wifi_kb()
+                _render_hidden_drawer()
+                _render_wifi_list()
 
-            wcc = _omni_row_btn("Network & Mesh Settings…", active=False, hint="›", show_dot=False)
+            wtog_d.connect("clicked", _on_wtog_click)
+            wrescan_d.connect("clicked", lambda _b: _on_rescan_click(_b, silent=False))
+            whidden_d.connect("clicked", _on_hidden_click)
+
+            init_wsnap = _scan_wifi_snapshot(rescan=False)
+            w_state["enabled"] = bool(init_wsnap.get("enabled", True))
+            w_state["nets"] = list(init_wsnap.get("networks") or [])
+            w_state["active"] = dict(init_wsnap.get("active") or {})
+            _render_wifi_list()
+            if w_state["enabled"]:
+                GLib.timeout_add(200, lambda: (_on_rescan_click(None, silent=True), False)[1])
+
+            wfoot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            wcc = _omni_row_btn("Full Network & Mesh Settings", active=False, hint="→", show_dot=False)
+            wcc.set_hexpand(True)
             wcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab wifi"), a.quit()))
-            p_wifi.append(wcc)
+            wfoot.append(wcc)
+            if shutil.which("nm-connection-editor"):
+                wadv = Gtk.Button(label="802.1X")
+                wadv.add_css_class("user-action-btn")
+                wadv.set_tooltip_text("Open nm-connection-editor for Enterprise 802.1X / VPN")
+                wadv.connect("clicked", lambda *_: (_launch("nm-connection-editor"), a.quit()))
+                wfoot.append(wadv)
+            p_wifi.append(wfoot)
             dstack.add_named(p_wifi, "wifi")
 
             # --- TAB 3: BLUETOOTH ---
-            p_bt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            p_bt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
             _dtab_sub(p_bt, f"BLUETOOTH · {'ON' if bt_on else 'OFF'}")
-            bttog = Gtk.Button(label="Bluetooth: ON" if bt_on else "Bluetooth: OFF")
+            bttog = Gtk.Button(label="● Bluetooth: ON" if bt_on else "○ Bluetooth: OFF")
             bttog.add_css_class("primary-pill" if bt_on else "user-action-btn")
             bttog.connect("clicked", lambda *_: (_launch(f"bluetoothctl power {'off' if bt_on else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
             p_bt.append(bttog)
@@ -6066,43 +7072,45 @@ def _run_topbar_pulldown(kind: str) -> int:
                 try:
                     paired = subprocess.check_output(["bluetoothctl", "devices", "Paired"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
                     conn_out = subprocess.check_output(["bluetoothctl", "devices", "Connected"], text=True, stderr=subprocess.DEVNULL, timeout=1.2)
-                    for ln in paired.splitlines()[:5]:
+                    found_bt = False
+                    for ln in paired.splitlines()[:6]:
                         parts = ln.strip().split(" ", 2)
                         if len(parts) == 3 and parts[0] == "Device":
+                            found_bt = True
                             mac, dname = parts[1], parts[2]
                             is_c = mac in conn_out
                             bb = _omni_row_btn(dname[:30], active=is_c, hint="Connected" if is_c else "Paired")
                             bb.connect("clicked", lambda *_, _m=mac, _ic=is_c: (_launch(f"bluetoothctl {'disconnect' if _ic else 'connect'} {_m} && pkill -RTMIN+14 waybar"), a.quit()))
                             p_bt.append(bb)
+                    if not found_bt:
+                        el_bt = Gtk.Label(label="No paired Bluetooth devices.")
+                        el_bt.add_css_class("pd-net-meta")
+                        el_bt.set_xalign(0.0)
+                        p_bt.append(el_bt)
                 except Exception:
                     pass
-            btcc = _omni_row_btn("Bluetooth Settings…", active=False, hint="›", show_dot=False)
+            btcc = _omni_row_btn("Bluetooth & Fairies Settings", active=False, hint="→", show_dot=False)
             btcc.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-control-center')} --tab bluetooth"), a.quit()))
             p_bt.append(btcc)
             dstack.add_named(p_bt, "bt")
 
-            # --- TAB 4: THEME ---
+            # --- TAB 4: THEME (uses read_active_theme_id — NEVER stringifies theme dict!) ---
             p_thm = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            cur_thm_d = "aitherium-dark-glass"
-            try:
-                dp = Path.home() / ".config/awnix/desktop.json"
-                if dp.is_file():
-                    cur_thm_d = str(json.loads(dp.read_text(encoding="utf-8")).get("theme") or cur_thm_d)
-            except Exception:
-                pass
-            _dtab_sub(p_thm, f"ACTIVE THEME · {cur_thm_d}")
+            cur_thm_d = read_active_theme_id()
+            _dtab_sub(p_thm, f"ACTIVE THEME · {cur_thm_d.upper()}")
             for tid_m, tname_m in (
-                ("aitherium-dark-glass", "Aitherium Dark Glass"),
-                ("aitherium-obsidian", "Aitherium Obsidian"),
-                ("aitherium-neon", "Aither Neon (Classic)"),
+                ("aitherium-obsidian", "Aitherium Dark Glass"),
+                ("ethereal", "Ethereal Dark Glass"),
+                ("tokyo-night", "Tokyo Night"),
+                ("catppuccin-mocha", "Catppuccin Mocha"),
+                ("matte-black", "Matte Black"),
                 ("daylight", "Daylight (Light)"),
-                ("midnight-violet", "Midnight Violet"),
             ):
-                is_cur_thm = tid_m == cur_thm_d
-                tb = _omni_row_btn(tname_m, active=is_cur_thm, hint="Active" if is_cur_thm else "")
-                tb.connect("clicked", lambda *_, _t=tid_m: (_launch(f"{_lbin('awnix-theme')} {_t}"), a.quit()))
+                is_cur_thm = tid_m == cur_thm_d or (tid_m == "aitherium-obsidian" and cur_thm_d in ("aitherium-dark-glass", "aither-dark"))
+                tb = _omni_row_btn(tname_m, active=is_cur_thm, hint="ACTIVE" if is_cur_thm else "")
+                tb.connect("clicked", lambda *_, _t=tid_m: (_launch(f"{_lbin('awnix-theme')} apply {_t}"), a.quit()))
                 p_thm.append(tb)
-            tstd = _omni_row_btn("Open Theme Studio…", active=False, hint="›", show_dot=False)
+            tstd = _omni_row_btn("Open Theme Studio (12 Themes)", active=False, hint="→", show_dot=False)
             tstd.connect("clicked", lambda *_: (_launch(_lbin("awnix-theme-studio")), a.quit()))
             p_thm.append(tstd)
             dstack.add_named(p_thm, "theme")
@@ -6122,16 +7130,18 @@ def _run_topbar_pulldown(kind: str) -> int:
             sys_col = "#FB7185" if (pct >= 90 or temp_c >= 88 or not a_up) else ("#FBBF24" if (not m_up or not pulse_ok) else "#34D399")
             _hdr(
                 "Fleet & System",
-                f"<span foreground='{sys_col}' size='x-small'><b>{used:.1f}G · {temp_c}°C · {pulse_lbl}</b></span>",
+                f"{used:.1f}G · {temp_c}°C · {pulse_lbl}",
+                kicker_suffix="FLEET & SYSTEM",
+                badge_class="danger" if (pct >= 90 or temp_c >= 88 or not a_up) else ("warn" if (not m_up or not pulse_ok) else ""),
             )
 
             # Always-visible Quick-Launch strip
-            sqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            sqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             sqrow.set_homogeneous(True)
-            b_mc = Gtk.Button(label="✦ Mission Control")
+            b_mc = Gtk.Button(label="Mission Control")
             b_mc.add_css_class("primary-pill")
             b_mc.connect("clicked", lambda *_: (_launch(_lbin("awnix-mission-control")), a.quit()))
-            b_dec = Gtk.Button(label=" Decisions")
+            b_dec = Gtk.Button(label="Decisions")
             b_dec.add_css_class("user-action-btn")
             b_dec.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
             sqrow.append(b_mc)
@@ -6139,11 +7149,14 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(sqrow)
 
             # 3-Tab Recessed Segmented Switcher: Stack & HW | Posture | Pulse
-            stab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            stab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             stab_row.set_homogeneous(True)
             stab_row.add_css_class("omni-seg")
             sstack = Gtk.Stack()
             sstack.set_vhomogeneous(False)
+            sstack.set_hhomogeneous(False)
+            sstack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            sstack.set_transition_duration(90)
             stab_btns: Dict[str, Any] = {}
             init_stab = trio_init_tab if trio_init_tab in ("stack", "posture", "pulse") else "stack"
 
@@ -6153,7 +7166,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     b.add_css_class("omni-seg-active" if k == tid else "omni-seg-btn")
                     b.remove_css_class("omni-seg-btn" if k == tid else "omni-seg-active")
 
-            for tid, tlbl in (("stack", "󰚩 Stack & HW"), ("posture", "󰚀 Posture"), ("pulse", "♡ Pulse")):
+            for tid, tlbl in (("stack", "Stack & HW"), ("posture", "Posture"), ("pulse", "Pulse")):
                 tb = Gtk.Button(label=tlbl)
                 tb.add_css_class("omni-seg-active" if tid == init_stab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_stab(_t))
@@ -6162,20 +7175,22 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(stab_row)
 
             def _stab_sub(box, text: str):
-                l = Gtk.Label()
-                l.set_xalign(0.0)
-                l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
-                box.append(l)
+                _sub(text, box=box)
 
-            # --- TAB 1: STACK & HW ---
+            # --- TAB 1: STACK & HW (Composed aw* Living OS Spine) ---
             p_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             _stab_sub(p_stack, f"HARDWARE · RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · {temp_c}°C")
-            _stab_sub(p_stack, "LOCAL AGENT STACK")
+            _stab_sub(p_stack, "AW* LIVING OS SPINE")
+            dive_up = _probe_tcp_port(9452)
+            stt_up = _probe_tcp_port(10004)
+            mc_up = _probe_tcp_port(9446)
             for svc_lbl, port, is_up in (
-                ("Local Model (:10000)", 10000, m_up),
-                ("Agent Daemon (:10001)", 10001, a_up),
-                (f"Harness Daemon (:{h_port})" if h_port else "Harness Daemon (:8362/:10002)", h_port or 8362, h_up),
-                ("MCP Hub (:10003)", 10003, mcp_up),
+                ("awzeal Local GPU (:10000)", 10000, m_up),
+                ("awdk / awsh-agent (:10001)", 10001, a_up),
+                (f"awharness / awsh (:{h_port})" if h_port else "awharness / awsh (:8362)", h_port or 8362, h_up),
+                ("awdive Screen Agent (:9452)", 9452, dive_up),
+                ("Voice STT / TTS (:10004)", 10004, stt_up),
+                ("Mission Control (:9446)", 9446, mc_up),
             ):
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 sl = Gtk.Label()
@@ -6190,6 +7205,19 @@ def _run_topbar_pulldown(kind: str) -> int:
                 srow.append(sr)
                 p_stack.append(srow)
 
+            open_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            open_row.set_homogeneous(True)
+            for olbl, ocmd in (
+                (">_ aither-tui", f"foot --app-id=aither-tui --title='Aither TUI (awsh)' -e {shlex.quote(_lbin('aither-tui'))}"),
+                ("◎ awdive", f"{_lbin('awnix-shell-mode')} awdive-toggle"),
+                ("⚡ Mission Ctrl", _lbin("awnix-mission-control")),
+            ):
+                ob = Gtk.Button(label=olbl)
+                ob.add_css_class("primary-pill" if "aither-tui" in olbl else "user-action-btn")
+                ob.connect("clicked", lambda *_, _c=ocmd: (_launch(_c), a.quit()))
+                open_row.append(ob)
+            p_stack.append(open_row)
+
             act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             act_row.set_homogeneous(True)
             b_rmod = Gtk.Button(label="Start Model" if not m_up else "Restart Model")
@@ -6201,12 +7229,12 @@ def _run_topbar_pulldown(kind: str) -> int:
                     a.quit(),
                 ),
             )
-            b_rstack = Gtk.Button(label="Restart Agent")
+            b_rstack = Gtk.Button(label="Restart aw* Spine")
             b_rstack.add_css_class("user-action-btn")
             b_rstack.connect(
                 "clicked",
                 lambda *_: (
-                    _launch("systemctl --user restart awsh-agent.service awnix-fairy-voice.service; pkill -RTMIN+9 waybar"),
+                    _launch("systemctl --user restart awsh-agent.service awsh-harness.service awdive.service awnix-fairy-voice.service; pkill -RTMIN+9 waybar; pkill -RTMIN+12 waybar"),
                     a.quit(),
                 ),
             )
@@ -6287,6 +7315,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             cur_lvl = _vision_level_of(vcfg)
 
             trio_badge = Gtk.Label()
+            trio_badge.add_css_class("pd-status-pill")
             def _refresh_trio_header():
                 ov, om = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
                 _, mm = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
@@ -6294,35 +7323,51 @@ def _run_topbar_pulldown(kind: str) -> int:
                 sp_s = "MUTE" if om else f"{ov}%"
                 mc_s = "MUTED" if mm else ("LIVE" if _read_fairy_alerts_enabled() else "DND")
                 vs_s = {"off": "OFF", "ondemand": "ASK", "screen": "SCR", "camera": "CAM", "full": "FULL"}.get(vl, vl.upper())
-                col = "#FB7185" if (mm or om) else ("#00E5FF" if vl in ("full", "screen", "camera") else "#94A3B8")
-                trio_badge.set_markup(f"<span foreground='{col}' size='x-small'><b>{vs_s} · {mc_s} · {sp_s}</b></span>")
+                trio_badge.remove_css_class("danger")
+                trio_badge.remove_css_class("warn")
+                if mm or om:
+                    trio_badge.add_css_class("danger")
+                trio_badge.set_text(f"{vs_s} · {mc_s} · {sp_s}")
             _refresh_trio_header()
 
-            thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            ttitle = Gtk.Label()
+            thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            thdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            thdr_l.set_hexpand(True)
+            tkick = Gtk.Label(label=f"◈ {kicker_brand} // AUDIO · MIC · VISION")
+            tkick.add_css_class("pd-kicker")
+            tkick.set_xalign(0.0)
+            ttitle = Gtk.Label(label="Senses & Audio")
+            ttitle.add_css_class("pd-title")
             ttitle.set_xalign(0.0)
-            ttitle.set_hexpand(True)
-            ttitle.set_markup("<b>Senses &amp; Audio</b>")
-            thdr.append(ttitle)
-            thdr.append(trio_badge)
+            thdr_l.append(tkick)
+            thdr_l.append(ttitle)
+            thdr.append(thdr_l)
+            thdr_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            thdr_r.set_valign(Gtk.Align.START)
+            thdr_r.append(trio_badge)
+            txbtn = Gtk.Button(label="✕")
+            txbtn.add_css_class("pd-close-btn")
+            txbtn.connect("clicked", lambda *_: a.quit())
+            thdr_r.append(txbtn)
+            thdr.append(thdr_r)
             card.append(thdr)
 
             # Always-visible 3-button Quick-Kill / Mute strip (Speaker | Mic | Vision)
-            qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             qrow.set_homogeneous(True)
 
-            q_spk = Gtk.Button(label=" Muted" if out_muted else f" {out_vol}%")
+            q_spk = Gtk.Button(label="Spk Muted" if out_muted else f"Out {out_vol}%")
             q_spk.add_css_class("primary-pill" if out_muted else "user-action-btn")
-            q_mic = Gtk.Button(label=" Mic Off" if mic_muted else " Mic On")
+            q_mic = Gtk.Button(label="Mic Muted" if mic_muted else "Mic Live")
             q_mic.add_css_class("primary-pill" if mic_muted else "user-action-btn")
-            q_vis = Gtk.Button(label="󰈉 Vis Off" if cur_lvl == "off" else "󰈈 Vis On")
+            q_vis = Gtk.Button(label="Vis Off" if cur_lvl == "off" else "Vis On")
             q_vis.add_css_class("primary-pill" if cur_lvl != "off" else "user-action-btn")
 
             def _q_toggle_spk(_b):
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 ov, om = _wpctl_vol("@DEFAULT_AUDIO_SINK@")
-                q_spk.set_label(" Muted" if om else f" {ov}%")
+                q_spk.set_label("Spk Muted" if om else f"Out {ov}%")
                 q_spk.add_css_class("primary-pill" if om else "user-action-btn")
                 q_spk.remove_css_class("user-action-btn" if om else "primary-pill")
                 _refresh_trio_header()
@@ -6331,7 +7376,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                 subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 _, mm = _wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
-                q_mic.set_label(" Mic Off" if mm else " Mic On")
+                q_mic.set_label("Mic Muted" if mm else "Mic Live")
                 q_mic.add_css_class("primary-pill" if mm else "user-action-btn")
                 q_mic.remove_css_class("user-action-btn" if mm else "primary-pill")
                 _refresh_trio_header()
@@ -6339,7 +7384,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _q_toggle_vis(_b):
                 _vision_toggle_off()
                 nl = _vision_level_of(_read_vision_config())
-                q_vis.set_label("󰈉 Vis Off" if nl == "off" else "󰈈 Vis On")
+                q_vis.set_label("Vis Off" if nl == "off" else "Vis On")
                 q_vis.add_css_class("primary-pill" if nl != "off" else "user-action-btn")
                 q_vis.remove_css_class("user-action-btn" if nl != "off" else "primary-pill")
                 _refresh_trio_header()
@@ -6353,11 +7398,14 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(qrow)
 
             # 3-Tab Recessed Segmented Switcher: Audio | Mic & Voice | Vision
-            tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            tab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
             tab_row.set_homogeneous(True)
             tab_row.add_css_class("omni-seg")
             stack = Gtk.Stack()
             stack.set_vhomogeneous(False)
+            stack.set_hhomogeneous(False)
+            stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            stack.set_transition_duration(90)
             tab_btns: Dict[str, Any] = {}
 
             def _select_trio_tab(tid: str):
@@ -6370,7 +7418,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                         b.remove_css_class("omni-seg-active")
                         b.add_css_class("omni-seg-btn")
 
-            for tid, tlbl in (("audio", " Audio"), ("mic", " Mic & Voice"), ("vision", "󰈈 Vision")):
+            for tid, tlbl in (("audio", "Audio"), ("mic", "Mic & Voice"), ("vision", "Vision")):
                 tb = Gtk.Button(label=tlbl)
                 tb.add_css_class("omni-seg-active" if tid == trio_init_tab else "omni-seg-btn")
                 tb.connect("clicked", lambda *_, _t=tid: _select_trio_tab(_t))
@@ -6379,10 +7427,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             card.append(tab_row)
 
             def _tab_sub(box, text: str):
-                l = Gtk.Label()
-                l.set_xalign(0.0)
-                l.set_markup(f"<span foreground='#64748B' size='x-small'>{GLib.markup_escape_text(text)}</span>")
-                box.append(l)
+                _sub(text, box=box)
 
             # --- TAB 1: AUDIO (Volume + Mic Gain + Devices) ---
             p_audio = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
@@ -6400,7 +7445,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _on_t_ovol(sc):
                 v = int(sc.get_value())
                 olbl.set_text(f"{v}%")
-                q_spk.set_label(f" {v}%")
+                q_spk.set_label(f"Out {v}%")
                 subprocess.Popen(["sh", "-c", f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}% && pkill -RTMIN+10 waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 _refresh_trio_header()
             oscale.connect("value-changed", _on_t_ovol)
@@ -6580,7 +7625,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                     t_scr_ref[0].set_label("Screen: ON" if so else "Screen: OFF")
                     t_scr_ref[0].add_css_class("primary-pill" if so else "user-action-btn")
                     t_scr_ref[0].remove_css_class("user-action-btn" if so else "primary-pill")
-                q_vis.set_label("󰈉 Vis Off" if nl == "off" else "󰈈 Vis On")
+                q_vis.set_label("Vis Off" if nl == "off" else "Vis On")
                 q_vis.add_css_class("primary-pill" if nl != "off" else "user-action-btn")
                 q_vis.remove_css_class("user-action-btn" if nl != "off" else "primary-pill")
                 _refresh_trio_header()
@@ -7264,7 +8309,20 @@ def _run_topbar_pulldown(kind: str) -> int:
                 pb.connect("clicked", _apply_p)
                 card.append(pb)
 
+        _pd_divider()
+        pd_ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pf_l = Gtk.Label(label="Esc Close  ·  Click outside to dismiss")
+        pf_l.add_css_class("pd-footer-hint")
+        pf_l.set_xalign(0.0)
+        pf_l.set_hexpand(True)
+        pf_r = Gtk.Label(label="DARK GLASS")
+        pf_r.add_css_class("pd-footer-hint")
+        pd_ftr.append(pf_l)
+        pd_ftr.append(pf_r)
+        card.append(pd_ftr)
+
         key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
@@ -7366,20 +8424,53 @@ def _run_workspace_menu_popup() -> int:
         mods = d_cfg.get("modules") if isinstance(d_cfg.get("modules"), dict) else {}
         is_zen = (lm_raw in ("zen", "minimal")) or (d_cfg.get("layout_mode") is None and not mods.get("left_rail", True) and not mods.get("mmo_hotbar", True))
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        dg_ws = _resolve_darkglass_tokens()
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         card.add_css_class("user-card")
 
+        def _pd_divider(box=None):
+            d = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            d.add_css_class("pd-divider")
+            (box if box is not None else card).append(d)
+
+        # Engineering Dark Glass Header
+        ws_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ws_tl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        ws_tl.set_hexpand(True)
+        ws_tk = Gtk.Label(label=f"◈ {dg_ws['kicker_brand']} // WORKSPACE")
+        ws_tk.add_css_class("pd-kicker")
+        ws_tk.set_xalign(0.0)
+        ws_tt = Gtk.Label(label=ws_name)
+        ws_tt.add_css_class("pd-title")
+        ws_tt.set_xalign(0.0)
+        ws_tt.set_ellipsize(Pango.EllipsizeMode.END)
+        ws_tl.append(ws_tk)
+        ws_tl.append(ws_tt)
+        ws_top.append(ws_tl)
+        ws_tr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ws_tr.set_valign(Gtk.Align.START)
+        ws_pill = Gtk.Label(label=f"● {ws_tenant}")
+        ws_pill.add_css_class("pd-status-pill")
+        ws_x = Gtk.Button(label="×")
+        ws_x.add_css_class("pd-close-btn")
+        ws_x.connect("clicked", lambda *_: a.quit())
+        ws_tr.append(ws_pill)
+        ws_tr.append(ws_x)
+        ws_top.append(ws_tr)
+        card.append(ws_top)
+        _pd_divider()
+
         # 1. Active workspace + Portal action
-        hdr = Gtk.Label()
+        hdr = Gtk.Label(label="ACTIVE WORKSPACE")
+        hdr.add_css_class("pd-sub")
         hdr.set_xalign(0.0)
-        hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>ACTIVE WORKSPACE</span>")
         card.append(hdr)
 
         ws_info = Gtk.Label()
         ws_info.set_xalign(0.0)
         ws_info.set_ellipsize(Pango.EllipsizeMode.END)
         ws_info.set_markup(
-            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◫</span> "
+            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
             f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
             f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>\n"
             f"<span foreground='#64748B' size='x-small'>OIDC: {GLib.markup_escape_text(ws_issuer.replace('https://', ''))}</span>"
@@ -7411,53 +8502,86 @@ def _run_workspace_menu_popup() -> int:
                 pass
             a.quit()
 
+        active_slug_l = str(active_ws.get("slug") or "").strip().lower()
+        active_name_l = str(active_ws.get("name") or active_ws.get("brand") or "").strip().lower()
+        has_slug_match = any(
+            (str(w.get("slug") or "").strip().lower() == active_slug_l and active_slug_l)
+            or (str(w.get("name") or w.get("brand") or "").strip().lower() == active_name_l and active_name_l)
+            for w in workspaces[:8]
+        )
         for w in workspaces[:8]:
             w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
-            w_slug = str(w.get("slug") or "").lower()
-            is_cur = (w_slug and w_slug == str(active_ws.get("slug") or "").lower()) or (w.get("tenant_id") == ws_tenant)
+            w_slug = str(w.get("slug") or "").strip().lower()
+            w_name = w_label.strip().lower()
+            if has_slug_match:
+                is_cur = (bool(w_slug) and w_slug == active_slug_l) or (bool(active_name_l) and w_name == active_name_l)
+            else:
+                is_cur = bool(ws_tenant) and (w.get("tenant_id") == ws_tenant)
             wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
             wb.set_hexpand(True)
             wb.add_css_class("primary-pill" if is_cur else "user-action-btn")
             wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
             card.append(wb)
 
-        # 3. Switchable Desktop UI Shell (Classic AitherOS vs New UprizeOS UI)
+        # 3. Three Distinct Desktop UI Modes (AitherOS Classic · Zen Mode · UprizeOS)
         cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
         is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "activity")
+        act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP UI SHELL</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP UI MODE · Super+Shift+A</span>")
         card.append(ui_hdr)
 
         ui_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ui_row.set_homogeneous(True)
-        btn_ui_aith = Gtk.Button(label=("✓ " if not is_uprize_ui else "") + "◈ AitherOS")
-        btn_ui_aith.add_css_class("primary-pill" if not is_uprize_ui else "user-action-btn")
+        is_aith_active = (not is_uprize_ui) and (not is_zen)
+        is_uprize_active = is_uprize_ui and (not is_zen)
+        btn_ui_aith = Gtk.Button(label=("✓ " if is_aith_active else "") + "◈ AitherOS")
+        btn_ui_aith.set_tooltip_text("Classic AitherOS Command Cockpit (distinct classic hotbar + cyan Obsidian)")
+        btn_ui_aith.add_css_class("primary-pill" if is_aith_active else "user-action-btn")
         btn_ui_aith.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui aitheros"), a.quit()))
-        btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_ui else "") + "✦ UprizeOS (New)")
-        btn_ui_up.add_css_class("primary-pill" if is_uprize_ui else "user-action-btn")
+        btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
+        btn_zen.set_tooltip_text("Zero-distraction fullscreen workspace with single 32px unified top bar (Super+Shift+A)")
+        btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
+        btn_zen.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout zen"), a.quit()))
+        btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_active else "") + "▲ UprizeOS")
+        btn_ui_up.set_tooltip_text("Full-OS UprizeOS Spatial AI Desktop (emerald Obsidian + Activity Verbs + Spatial UI)")
+        btn_ui_up.add_css_class("primary-pill" if is_uprize_active else "user-action-btn")
         btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
         ui_row.append(btn_ui_aith)
+        ui_row.append(btn_zen)
         ui_row.append(btn_ui_up)
         card.append(ui_row)
 
-        # 3b. Layout Mode toggle (Zen Mode vs Command Cockpit)
-        lm_hdr = Gtk.Label()
-        lm_hdr.set_xalign(0.0)
-        lm_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>LAYOUT MODE · Super+Shift+A</span>")
-        card.append(lm_hdr)
+        # 3b. Opt-in option: allow UprizeOS Activity Verbs on Classic AitherOS hotbar (OFF by default)
+        if not is_uprize_ui:
+            av_btn = Gtk.Button(
+                label=("✓ AitherOS Hotbar Activity Verbs: ON" if act_verbs_opt else "○ AitherOS Hotbar Activity Verbs: OFF (Option)")
+            )
+            av_btn.set_hexpand(True)
+            av_btn.set_tooltip_text("Optional: display UprizeOS Activity Verbs on the AitherOS bottom hotbar (OFF by default)")
+            av_btn.add_css_class("primary-pill" if act_verbs_opt else "user-action-btn")
+            av_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-activity-verbs toggle"), a.quit()))
+            card.append(av_btn)
 
-        lm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        lm_row.set_homogeneous(True)
-        btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
-        btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
-        btn_zen.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout zen"), a.quit()))
-        btn_cmd = Gtk.Button(label=("✓ " if not is_zen else "") + "◫ Command Cockpit")
-        btn_cmd.add_css_class("primary-pill" if not is_zen else "user-action-btn")
-        btn_cmd.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout command"), a.quit()))
-        lm_row.append(btn_zen)
-        lm_row.append(btn_cmd)
-        card.append(lm_row)
+        # 3c. Shared awdive real-time screen agent (identical engine across AitherOS, Zen Mode, and UprizeOS)
+        dive_hdr = Gtk.Label()
+        dive_hdr.set_xalign(0.0)
+        dive_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>SCREEN AGENT · AWDIVE (Ctrl+Space)</span>")
+        card.append(dive_hdr)
+        dive_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dive_row.set_homogeneous(True)
+        for dlbl, dact, dtip in (
+            ("◎ Drive", "awdive-toggle", "Toggle awdive real-time HUD / instant stop (Ctrl+Space)"),
+            ("◎ Guide", "awdive-guide", "Guide Mode — live on-screen annotations without moving mouse (Ctrl+Shift+Space)"),
+            ("🎙 Voice", "awdive-voice", "Speak directly to awdive with full-duplex barge-in (Ctrl+Alt+Space)"),
+        ):
+            db = Gtk.Button(label=dlbl)
+            db.set_tooltip_text(dtip)
+            db.add_css_class("user-action-btn")
+            db.connect("clicked", lambda *_, _act=dact: (_launch(f"{_lbin('awnix-shell-mode')} {_act}"), a.quit()))
+            dive_row.append(db)
+        card.append(dive_row)
 
         # 4. Quick actions
         act_hdr = Gtk.Label()
@@ -7475,7 +8599,20 @@ def _run_workspace_menu_popup() -> int:
             ab.connect("clicked", lambda *_, c=cmd: (_launch(c), a.quit()))
             card.append(ab)
 
+        _pd_divider()
+        pd_ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pf_l = Gtk.Label(label="Esc Close  ·  Click outside to dismiss")
+        pf_l.add_css_class("pd-footer-hint")
+        pf_l.set_xalign(0.0)
+        pf_l.set_hexpand(True)
+        pf_r = Gtk.Label(label="DARK GLASS")
+        pf_r.add_css_class("pd-footer-hint")
+        pd_ftr.append(pf_l)
+        pd_ftr.append(pf_r)
+        card.append(pd_ftr)
+
         key_ctrl = Gtk.EventControllerKey.new()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(key_ctrl)
 
@@ -7602,6 +8739,17 @@ def main(argv: List[str]) -> int:
                 return 0
         _spawn_self(f"--pulldown={kind}")
         return 0
+    if cmd == "awdive-pill":
+        print(json.dumps(awdive_pill_payload()))
+        return 0
+    if cmd == "awdive-toggle":
+        return _invoke_awdive("toggle")
+    if cmd == "awdive-guide":
+        return _invoke_awdive("guide")
+    if cmd == "awdive-voice":
+        return _invoke_awdive("voice")
+    if cmd == "awdive-stop":
+        return _invoke_awdive("stop")
     if cmd == "workspace-pill":
         print(json.dumps(workspace_pill_payload()))
         return 0

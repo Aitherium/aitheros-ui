@@ -652,7 +652,7 @@ function createEncasingShell({
   liveThemePath = path.join(os.homedir(), ".config", "awnix", "theme", "darkglass-live.json"),
   watchDebounceMs = 50,
 } = {}) {
-  const { BrowserWindow, WebContentsView, ipcMain, screen, shell, clipboard, Menu, globalShortcut } = electron || {};
+  const { BrowserWindow, WebContentsView, ipcMain, screen, shell, clipboard, Menu, globalShortcut, powerSaveBlocker } = electron || {};
   const appBar = winAppBar || createWinAppBar({ platform });
   const hyprAdapter = linuxAdapter || (platform === "linux" ? createLinuxHyprAdapter() : null);
   const winOps = {
@@ -710,6 +710,7 @@ function createEncasingShell({
   let bubblePersistent = false;
   let bubbleReconcileTimer = null;
   let readAloudProc = null;
+  let stayAwakeBlockerId = null;
   let leftMinimized = false;
   let autoHideLeft = false;
   let leftOverlay = false;
@@ -762,6 +763,52 @@ function createEncasingShell({
     } catch { /* ignore */ }
   }
 
+  function isStayAwakeActive() {
+    if (stayAwakeBlockerId === null) return false;
+    try {
+      if (powerSaveBlocker && typeof powerSaveBlocker.isStarted === "function") {
+        return Boolean(powerSaveBlocker.isStarted(stayAwakeBlockerId));
+      }
+    } catch { /* ignore */ }
+    return true;
+  }
+
+  function stopStayAwake({ silent = false } = {}) {
+    if (stayAwakeBlockerId === null) return false;
+    const id = stayAwakeBlockerId;
+    stayAwakeBlockerId = null;
+    try {
+      if (powerSaveBlocker && typeof powerSaveBlocker.stop === "function") {
+        if (typeof powerSaveBlocker.isStarted !== "function" || powerSaveBlocker.isStarted(id)) {
+          powerSaveBlocker.stop(id);
+        }
+      }
+    } catch { /* ignore */ }
+    if (!silent) {
+      showOsd("Stay Awake: OFF", 2400, { sub: "Normal sleep restored", source: "fleet-power" });
+    }
+    return true;
+  }
+
+  function toggleStayAwake() {
+    if (isStayAwakeActive()) {
+      stopStayAwake({ silent: false });
+      return { ok: true, active: false };
+    }
+    if (!powerSaveBlocker || typeof powerSaveBlocker.start !== "function") {
+      showOsd("Stay Awake unavailable", 2200, { sub: "powerSaveBlocker not supported", source: "fleet-power" });
+      return { ok: false, active: false };
+    }
+    try {
+      stayAwakeBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      showOsd("Stay Awake: ON", 2600, { sub: "Keeping GargBot & workstation online", source: "fleet-power" });
+      return { ok: true, active: true, id: stayAwakeBlockerId };
+    } catch {
+      stayAwakeBlockerId = null;
+      return { ok: false, active: false };
+    }
+  }
+
   function getState() {
     return {
       active: Boolean(active || (leftWin && !leftWin.isDestroyed()) || (topWin && !topWin.isDestroyed())),
@@ -777,6 +824,7 @@ function createEncasingShell({
       layoutMode,
       layout_mode: layoutMode,
       zen: layoutMode === "zen",
+      stayAwake: isStayAwakeActive(),
       platform: process.platform,
       appBarSupported: Boolean(appBar.isSupported()),
     };
@@ -798,7 +846,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 5;
+  const ROLODEX_SCHEMA_VERSION = 6;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -820,7 +868,7 @@ function createEncasingShell({
     { id: "demos-hall", title: "Demos Hall", subtitle: "Living OS public demos & local AI", kind: "url", target: "https://demo.aitherium.com/", deck: "Play", favorite: false, openMode: "tab", order: 17 },
     { id: "obsidian-company-brain", title: "Obsidian Company Brain", subtitle: "Interactive Knowledge Graph Vault (People · Projects · Certs · Packs)", kind: "app", target: "obsidian", deck: "Ops", favorite: true, openMode: "window", order: 18 },
     { id: "certtracker", title: "CertTracker & Resume Forge", subtitle: "Employee Certs, TC, 3-Source Epoch Rebuild & SF330 DOCX/PDF Resumes (:8792)", kind: "url", target: "http://127.0.0.1:8792/", deck: "Ops", favorite: true, openMode: "window", order: 19 },
-    { id: "microsec", title: "Aither MicroSec", subtitle: "Autonomous zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
+    { id: "microsec", title: "Aither MicroSec", subtitle: "Workspace Admin → Security — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -2086,6 +2134,10 @@ function createEncasingShell({
       try { fleetPower.lock(); } catch { /* ignore */ }
       return;
     }
+    if (cmd === "power.stay-awake") {
+      toggleStayAwake();
+      return;
+    }
     if (cmd === "power.sleep") {
       try { fleetPower.sleep(); } catch { /* ignore */ }
       return;
@@ -2115,8 +2167,15 @@ function createEncasingShell({
       try {
         if (Menu && typeof Menu.buildFromTemplate === "function") {
           const hosts = fleetPower.loadWolHosts();
+          const stayAwakeOn = isStayAwakeActive();
           const template = [
             { label: "Lock Workstation", click: () => dispatchAction("power.lock") },
+            {
+              label: "Stay Awake (Keep GargBot Online)",
+              type: "checkbox",
+              checked: stayAwakeOn,
+              click: () => dispatchAction("power.stay-awake"),
+            },
             { label: "Sleep", click: () => dispatchAction("power.sleep") },
             { label: "Hibernate", click: () => dispatchAction("power.hibernate") },
             { label: "Power & Sleep Settings…", click: () => dispatchAction("power.settings") },
@@ -2517,7 +2576,11 @@ function createEncasingShell({
     }
     if (cmd === "terminal.open") {
       if (process.platform === "win32") {
-        const cleanLabel = (v) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80);
+        const cleanLabel = (v) =>
+          Array.from(String(v == null ? "" : v), (ch) => {
+            const code = ch.charCodeAt(0);
+            return code < 32 || code === 127 ? " " : ch;
+          }).join("").trim().slice(0, 80);
         let wtArgs = ["-w", "0", "nt", "--title", "✦ awsh", "--suppressApplicationTitle"];
         if (typeof arg === "string" && cleanLabel(arg)) {
           const raw = cleanLabel(arg);
@@ -2714,22 +2777,15 @@ function createEncasingShell({
     if (cmd === "app.gargbot") { openGargbot(); return; }
     if (cmd === "app.certtracker") { openStandaloneApp("http://127.0.0.1:8792/", /certtracker|resume forge/i, { width: 1320, height: 860, title: "CertTracker & Resume Forge" }); return; }
     if (cmd === "app.microsec") {
-      const fallbackUrl = platform === "linux" ? "http://127.0.0.1:8224/aitherone#microsec" : "https://app.aitherium.com/microsec";
-      const re = /microsec|127\.0\.0\.1:8224/i;
-      const opts = { width: 1320, height: 860, title: "Aither MicroSec", key: "microsec" };
-      if (platform === "linux") {
-        const launcher = loadUiLauncher("aitherone-desktop.cjs");
-        if (launcher && typeof launcher.ensureAitherOneUrl === "function") {
-          launcher.ensureAitherOneUrl().then((url) => {
-            const base = String(url || "http://127.0.0.1:8224/aitherone").split("#")[0];
-            openStandaloneApp(`${base}#microsec`, re, opts);
-          }).catch(() => {
-            openStandaloneApp(fallbackUrl, re, opts);
-          });
-          return;
-        }
-      }
-      openStandaloneApp(fallbackUrl, re, opts);
+      const targetUrl = platform === "linux"
+        ? "http://127.0.0.1:9446/?view=security"
+        : "https://aitherium.com/os/?app=workspace-admin&section=security";
+      openStandaloneApp(targetUrl, /microsec|security|workspace-admin|127\.0\.0\.1:9446/i, {
+        width: 1320,
+        height: 860,
+        title: "Aither MicroSec",
+        key: "microsec",
+      });
       return;
     }
     if (cmd === "app.obsidian") { openExternalUrl("obsidian://open?path=E%3A%5CAither-Media%5Cgarg-company-brain%5Cobsidian-vault"); return; }
@@ -5943,6 +5999,7 @@ function createEncasingShell({
     closeBubble();
     closeCalendar();
     stopReadAloud();
+    stopStayAwake({ silent: true });
     stopThemeWatcher();
     clearPinTimers();
     if (hoverTimer) { clearInterval(hoverTimer); hoverTimer = null; }
@@ -6045,6 +6102,8 @@ function createEncasingShell({
     toggleCalendar,
     closeCalendar,
     playSynthWav,
+    toggleStayAwake,
+    isStayAwakeActive,
     shutdown,
     getTheme: loadSavedTheme,
     setTheme,

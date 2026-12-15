@@ -822,6 +822,53 @@ def _launch_hud() -> int:
 
         dir_btn.connect("clicked", on_dir)
         foot.append(dir_btn)
+
+        sup_btn = Gtk.Button(label="🎫 Support")
+        sup_btn.add_css_class("rec-util-btn")
+
+        def on_support(*_: Any) -> None:
+            latest_rec = ""
+            if OUT_DIR.is_dir():
+                clips = sorted(
+                    (p for p in OUT_DIR.iterdir() if p.suffix.lower() in (".mp4", ".gif", ".webm")),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if clips:
+                    latest_rec = str(clips[0])
+            win.close()
+
+            def _send_worker() -> None:
+                import urllib.request
+                payload = json.dumps({
+                    "kind": "bug",
+                    "title": "Desktop Capture Support Report",
+                    "message": "Submitted from Aither Capture HUD.",
+                    "include_screenshot": True,
+                    "include_assist": True,
+                    "assist_mode": "view_only",
+                    "recording_path": latest_rec,
+                }).encode("utf-8")
+                try:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:9449/api/support/report",
+                        data=payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                        doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        _notify(
+                            "Sent to Aither Support",
+                            f"Report {doc.get('report_id', '')} queued with screenshot & 15m live assist.",
+                        )
+                except Exception:
+                    _notify("Support Report", "Start awnix-remote.service (:9449) to attach live screen assist.")
+
+            threading.Thread(target=_send_worker, daemon=True).start()
+
+        sup_btn.connect("clicked", on_support)
+        foot.append(sup_btn)
         card.append(foot)
 
         # Esc closes HUD cleanly

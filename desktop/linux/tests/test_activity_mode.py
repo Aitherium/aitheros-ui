@@ -206,3 +206,23 @@ def test_layout_mode_supports_activity_tier(monkeypatch):
             assert res["ui_tier"] == "activity"
             assert lm._load_mode() == "activity"
             assert any("--mode" in call.args[0] and "activity" in call.args[0] for call in mock_popen.call_args_list)
+
+
+def test_hotbar_activity_pip_moves_across_verbs_and_no_dead_task_app_slots():
+    arm = _load("awnix_activity_rings_pip_test", RINGS_MOD)
+    hb = _load("awnix_hotbar_pip_test", HOTBAR_BIN)
+
+    pips = [
+        hb._activity_verb_pip_index({"verb": v}, 10)
+        for v in ("shop", "create", "research", "news", "watch", "social")
+    ]
+    assert pips == [1, 2, 3, 4, 5, 10], f"expected pip dot to track verb index, got {pips}"
+
+    nav = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(customer_tenant=False, include_tasks=False))
+    for verb_id in ("create", "research", "shop"):
+        nav.focus_verb(verb_id)
+        for mode in ("tasks", "apps"):
+            slots = nav.build_deck_slots(mode)
+            assert len(slots) == 10
+            live_content = [s for s in slots[:8] if s["action"] != "noop"]
+            assert len(live_content) >= 5, f"{verb_id}/{mode} had too many empty slots: {slots[:8]}"

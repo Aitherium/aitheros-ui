@@ -10,18 +10,23 @@ Checks:
   6. snapshots         - awnix-snapshot status --json & awnix-snapshot.service
   7. critical_units    - systemctl --user is-active for protected & Wave 1/2 daemons
   8. hygiene           - hardcoded /home/<user>/ paths or stale .bak-* / .old clutter in ~/.local/bin/
+  9. microsec_shield   - /usr/local/bin/awzeal-microsec (0-lib ELF) + /etc/aither/microsec-rules awseal verify + mode/rules
 
 Usage:
-  awnix-doctor [--gui] [--json] [--fix] [--ask-aither] [--self-test]
+  awnix-doctor [--gui] [--json] [--fix] [--regression] [--ask-aither] [--self-test]
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import json
 import os
+import re
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +38,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 CRITICAL_USER_UNITS: Tuple[str, ...] = (
     "awnix-fairy-voice.service",
+    "awnix-gestures.service",
+    "awnix-stage.service",
     "awnix-idle.service",
     "awnix-power-guard.service",
     "awnix-snapshot.service",
@@ -268,7 +275,11 @@ def check_aithermesh(
                 ts_self = str(((d.get("Self") or {}).get("TailscaleIPs") or [""])[0])
             except Exception:
                 pass
-    spark_ok, spark_msg = tcp_fn("100.64.0.1", 8124, 1.0)
+    spark8131_ok, spark8131_msg = tcp_fn("100.64.0.1", 8131, 1.0)
+    spark8124_ok, spark8124_msg = (True, "skipped") if spark8131_ok else tcp_fn("100.64.0.1", 8124, 1.0)
+    spark_ok = spark8131_ok or spark8124_ok
+    spark_label = "Spark:8131=OK" if spark8131_ok else ("Spark:8124=OK" if spark8124_ok else "Spark:8131/8124=OFF")
+    spark_msg = spark8131_msg if spark8131_ok else spark8124_msg
     gpu5090_ok, gpu5090_msg = tcp_fn("100.64.0.2", 8126, 1.0)
     bonsai_ok, bonsai_msg = tcp_fn("100.64.0.2", 8098, 1.0)
     if ts_ok and (spark_ok or gpu5090_ok):
@@ -281,7 +292,7 @@ def check_aithermesh(
         "id": "aithermesh",
         "title": "AitherMesh & GPU Fleet",
         "status": status,
-        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); Spark:8124={'OK' if spark_ok else 'OFF'}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
+        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); {spark_label}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
         "detail": f"{spark_msg} | {gpu5090_msg} | {bonsai_msg}",
         "fixable": False,
     }
@@ -347,6 +358,135 @@ def check_critical_units(run_fn: Callable[..., Tuple[int, str]] = _run_cmd) -> D
 LEGACY_USER_HOME = "/" + "home/" + "wzns/"
 
 
+def _inspect_microsec_elf(bin_path: Path) -> Tuple[bool, bool, int]:
+    """Return (exists, is_static_zero_libc_elf, size_bytes) for /usr/local/bin/awzeal-microsec."""
+    if not bin_path.is_file():
+        return False, False, 0
+    try:
+        raw = bin_path.read_bytes()
+        size = len(raw)
+        if size < 64 or raw[:4] != b"\x7fELF":
+            return True, False, size
+        ei_class = raw[4]
+        endian = "<" if raw[5] == 1 else ">"
+        has_interp = False
+        has_dynamic = False
+        if ei_class == 2:
+            e_phoff = struct.unpack_from(f"{endian}Q", raw, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", raw, 54)
+            for idx in range(min(e_phnum, 64)):
+                off = e_phoff + idx * e_phentsize
+                if off + 4 > size:
+                    break
+                p_type = struct.unpack_from(f"{endian}I", raw, off)[0]
+                if p_type == 3:
+                    has_interp = True
+                elif p_type == 2:
+                    has_dynamic = True
+        return True, (not has_interp) and (not has_dynamic), size
+    except OSError:
+        return False, False, 0
+
+
+def check_microsec_shield(
+    *,
+    rules_dir: Optional[Path] = None,
+    mode_file: Optional[Path] = None,
+    bin_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Check #9: verify 0-lib static awzeal-microsec binary, awseal rules seal, active mode & rule count."""
+    rdir = rules_dir or Path(os.environ.get("AITHER_MICROSEC_RULES_DIR", "/etc/aither/microsec-rules"))
+    mfile = mode_file or Path(os.environ.get("AITHER_MICROSEC_MODE_FILE", str(rdir.parent / f"{rdir.name}.mode.json")))
+    bpath = bin_path or Path(os.environ.get("AITHER_MICROSEC_BIN", "/usr/local/bin/awzeal-microsec"))
+    h = home or Path.home()
+
+    bin_present, bin_static, bin_size = _inspect_microsec_elf(bpath)
+    manifest: Dict[str, Any] = {}
+    mode_doc: Dict[str, Any] = {}
+    for target_p, dest in ((rdir / "manifest.json", manifest), (mfile, mode_doc)):
+        if target_p.is_file():
+            try:
+                parsed = json.loads(target_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    dest.update(parsed)
+            except Exception:
+                pass
+
+    rules_count = int(mode_doc.get("rules_count") or manifest.get("rules_count") or 0)
+    bundle_id = str(mode_doc.get("bundle_id") or manifest.get("bundle_id") or "").strip()
+    mode = str(mode_doc.get("mode") or ("shadow" if rdir.is_dir() else "unconfigured")).strip().lower()
+
+    seal_present = (rdir / "awseal.json").is_file()
+    awseal_verified = False
+    awseal_status = "missing"
+    awseal_detail = "awseal.json missing"
+    if seal_present:
+        awseal_exe = None
+        for cand in (h / ".local/bin/awseal", Path("/usr/local/bin/awseal")):
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                awseal_exe = str(cand)
+                break
+        awseal_exe = awseal_exe or shutil.which("awseal")
+        if awseal_exe:
+            rc, out = run_fn([awseal_exe, "verify", str(rdir)], timeout=4.0)
+            first = next((ln.strip() for ln in (out or "").splitlines() if ln.strip()), "")
+            if rc == 0:
+                awseal_verified = True
+                awseal_status = "verified"
+                awseal_detail = first or "awseal Ed25519 verified"
+            elif rc == 1:
+                awseal_status = "failed"
+                awseal_detail = first or "awseal verification FAILED"
+            else:
+                awseal_status = "unverified"
+                awseal_detail = first or f"awseal exited {rc}"
+        else:
+            awseal_status = "unverified"
+            awseal_detail = "awseal binary not on PATH"
+
+    issues: List[str] = []
+    if not bin_present:
+        issues.append(f"missing {bpath}")
+    elif not bin_static:
+        issues.append(f"{bpath.name} is not 0-lib static ELF")
+    if awseal_status == "failed":
+        issues.append(f"awseal FAILED ({awseal_detail})")
+    elif not awseal_verified:
+        issues.append(awseal_detail)
+    if rules_count <= 0:
+        issues.append("0 active rules")
+
+    if awseal_status == "failed":
+        status = "fail"
+    elif not issues:
+        status = "pass"
+    else:
+        status = "warn"
+
+    summary = (
+        f"awseal verified · {rules_count} rules · {mode} · static {bin_size}B ELF"
+        if status == "pass"
+        else f"{'; '.join(issues)} (mode={mode}, rules={rules_count})"
+    )
+    return {
+        "id": "microsec_shield",
+        "name": "MicroSec Shield",
+        "status": status,
+        "fixable": status != "pass",
+        "summary": summary,
+        "binary_present": bin_present,
+        "binary_static": bin_static,
+        "binary_size_bytes": bin_size,
+        "awseal_verified": awseal_verified,
+        "awseal_status": awseal_status,
+        "mode": mode,
+        "rules_count": rules_count,
+        "bundle_id": bundle_id,
+    }
+
+
 def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     lb = h / ".local/bin"
@@ -400,6 +540,202 @@ def check_hygiene(home: Optional[Path] = None) -> Dict[str, Any]:
     }
 
 
+def check_hyprland_invariants_live(
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Verify live Hyprland runtime options match non-regression desktop invariants."""
+    _ensure_wayland_hypr_env()
+    if not shutil.which("hyprctl"):
+        return {
+            "id": "hyprland_invariants_live",
+            "title": "Hyprland Runtime Invariants",
+            "status": "warn",
+            "summary": "hyprctl not installed",
+            "detail": "",
+            "fixable": False,
+        }
+    expected: Tuple[Tuple[str, str], ...] = (
+        ("input:follow_mouse", "2"),
+        ("input:mouse_refocus", "1"),
+        ("cursor:no_warps", "1"),
+        ("gestures:workspace_swipe", "1"),
+        ("gestures:workspace_swipe_fingers", "3"),
+        ("gestures:workspace_swipe_invert", "0"),
+        ("gestures:workspace_swipe_create_new", "1"),
+        ("misc:focus_on_activate", "1"),
+        ("misc:new_window_takes_over_fullscreen", "2"),
+    )
+    failures: List[str] = []
+    rc_e, errs = run_fn(["hyprctl", "configerrors"], timeout=1.5)
+    if rc_e == 0 and errs.strip():
+        failures.append(f"configerrors={errs.strip()[:120]}")
+    for opt, want in expected:
+        rc, out = run_fn(["hyprctl", "getoption", opt], timeout=1.5)
+        m = re.search(r"int:\s*(-?\d+)", out)
+        got = m.group(1) if m else (out.splitlines()[0].strip() if out else "missing")
+        if rc != 0 or got != want:
+            failures.append(f"{opt}={got} (want {want})")
+    return {
+        "id": "hyprland_invariants_live",
+        "title": "Hyprland Runtime Invariants",
+        "status": "pass" if not failures else "fail",
+        "summary": (
+            f"All {len(expected)} Hyprland invariants green (0 configerrors)"
+            if not failures
+            else "; ".join(failures[:5])
+        ),
+        "detail": "; ".join(failures),
+        "fixable": bool(failures),
+        "fix_hint": "hyprctl reload",
+    }
+
+
+def check_stage_and_gestures_live(
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Verify Stage Manager, Mission Overview, and Touchpad Gestures live IPC, services, processes, and self-tests."""
+    _ensure_wayland_hypr_env()
+    h = home or Path.home()
+    lb = h / ".local/bin"
+    failures: List[str] = []
+    notes: List[str] = []
+
+    for unit in ("awnix-stage.service", "awnix-gestures.service"):
+        rc, out = run_fn(["systemctl", "--user", "is-active", unit], timeout=1.5)
+        if rc != 0 or out.strip() != "active":
+            failures.append(f"{unit}={out.strip() or 'inactive'}")
+
+    stage_bin = lb / "awnix-stage"
+    gest_bin = lb / "awnix-gestures"
+    scrub_bin = lb / "awnix-desktop-scrubber"
+
+    if stage_bin.is_file():
+        rc, out = run_fn([str(stage_bin), "status"], timeout=2.0)
+        try:
+            st = json.loads(out) if rc == 0 and out.strip() else {}
+        except Exception:
+            st = {}
+        if not st.get("ok"):
+            failures.append(f"awnix-stage status failed ({out[:80]})")
+        else:
+            notes.append(f"stage={st.get('mode')}")
+
+    if gest_bin.is_file():
+        rc, out = run_fn([str(gest_bin), "status"], timeout=2.0)
+        try:
+            gst = json.loads(out) if rc == 0 and out.strip() else {}
+        except Exception:
+            gst = {}
+        if not gst.get("stage_daemon_alive"):
+            failures.append("awnix-gestures reports stage_daemon_alive=false")
+        if not gst.get("scrubber_daemon_alive"):
+            failures.append("awnix-gestures reports scrubber_daemon_alive=false")
+
+    if scrub_bin.is_file():
+        rc, out = run_fn([str(scrub_bin), "status"], timeout=2.0)
+        try:
+            sc = json.loads(out) if rc == 0 and out.strip() else {}
+        except Exception:
+            sc = {}
+        if not sc.get("ok"):
+            failures.append("awnix-desktop-scrubber daemon offline")
+
+    # Guard against orphan libinput-debug-events & legacy duplicate awnix-layout-mode watch
+    rc_li, out_li = run_fn(["pgrep", "-fc", "libinput-debug-events"], timeout=1.5)
+    try:
+        li_n = int((out_li.splitlines() or ["0"])[-1].strip()) if rc_li == 0 else 0
+    except ValueError:
+        li_n = 0
+    if li_n > 1:
+        failures.append(f"orphan libinput-debug-events processes ({li_n} running, want <=1)")
+    elif li_n == 1:
+        notes.append("libinput=1")
+
+    rc_lw, out_lw = run_fn(["pgrep", "-fc", "awnix-layout-mode watch"], timeout=1.5)
+    try:
+        lw_n = int((out_lw.splitlines() or ["0"])[-1].strip()) if rc_lw == 0 else 0
+    except ValueError:
+        lw_n = 0
+    if lw_n > 0:
+        failures.append(f"legacy duplicate awnix-layout-mode watch running ({lw_n})")
+
+    # Run live --self-test on all three binaries
+    for b in (stage_bin, gest_bin, scrub_bin):
+        if b.is_file():
+            rc_t, out_t = run_fn([str(b), "--self-test"], timeout=4.0)
+            if rc_t != 0:
+                failures.append(f"{b.name} --self-test FAIL: {out_t[:100]}")
+
+    return {
+        "id": "stage_and_gestures_live",
+        "title": "Stage Manager, Overview & Gestures",
+        "status": "pass" if not failures else "fail",
+        "summary": (
+            f"All live sockets, services, process hygiene & self-tests PASS ({', '.join(notes)})"
+            if not failures
+            else "; ".join(failures[:4])
+        ),
+        "detail": "; ".join(failures),
+        "fixable": bool(failures),
+        "down_units": [u for u in ("awnix-stage.service", "awnix-gestures.service") if any(u in f for f in failures)],
+    }
+
+
+def check_nvidia_wayland_and_swap_live(
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Verify GTK4 Vulkan/syncobj guard, Chromium WaylandLinuxDrmSyncobj suppression, zram swap, and overlay FD counts."""
+    h = home or Path.home()
+    issues: List[str] = []
+    warns: List[str] = []
+
+    env_conf = h / ".config/environment.d/60-awnix.conf"
+    if not env_conf.is_file() or "GDK_DISABLE=vulkan" not in env_conf.read_text(encoding="utf-8", errors="ignore"):
+        issues.append("60-awnix.conf missing GDK_DISABLE=vulkan")
+
+    cflags = h / ".config/chromium-flags.conf"
+    if cflags.is_file():
+        if "WaylandLinuxDrmSyncobj" not in cflags.read_text(encoding="utf-8", errors="ignore"):
+            warns.append("chromium-flags.conf missing --disable-features=WaylandLinuxDrmSyncobj")
+    else:
+        warns.append("~/.config/chromium-flags.conf missing")
+
+    rc_sw, out_sw = run_fn(["swapon", "--show"], timeout=1.5)
+    if rc_sw == 0 and "zram" not in out_sw.lower():
+        warns.append("no active zram swap")
+
+    # Check open FD count on live GTK4 overlays (catch dmabuf/syncobj leaks before deadlock!)
+    for proc_pat in ("awnix-mmo-hotbar", "awnix-stage", "awnix-desktop-scrubber"):
+        rc_p, out_p = run_fn(["pgrep", "-f", proc_pat], timeout=1.0)
+        if rc_p == 0 and out_p.strip():
+            for pid_s in out_p.splitlines()[:2]:
+                pid_s = pid_s.strip()
+                if pid_s.isdigit():
+                    fd_dir = Path(f"/proc/{pid_s}/fd")
+                    try:
+                        n_fd = len(list(fd_dir.iterdir()))
+                        if n_fd > 220:
+                            issues.append(f"{proc_pat} (pid {pid_s}) FD leak: {n_fd} open FDs")
+                    except OSError:
+                        pass
+
+    status = "fail" if issues else ("warn" if warns else "pass")
+    return {
+        "id": "nvidia_wayland_and_swap_live",
+        "title": "NVIDIA Wayland, SyncObj Guard & Swap",
+        "status": status,
+        "summary": (
+            "GDK_DISABLE=vulkan, Chromium syncobj guard, zram & overlay FD counts clean"
+            if (not issues and not warns)
+            else "; ".join(issues + warns)
+        ),
+        "detail": "; ".join(issues + warns),
+        "fixable": False,
+    }
+
+
 def run_all_checks(*, home: Optional[Path] = None) -> Dict[str, Any]:
     checks = [
         check_hyprland_layers(),
@@ -410,11 +746,27 @@ def run_all_checks(*, home: Optional[Path] = None) -> Dict[str, Any]:
         check_snapshots(home=home),
         check_critical_units(),
         check_hygiene(home=home),
+        check_microsec_shield(home=home),
     ]
     counts = {"pass": 0, "warn": 0, "fail": 0}
     for c in checks:
         counts[c["status"]] = counts.get(c["status"], 0) + 1
     return {"checks": checks, "counts": counts}
+
+
+def run_regression_suite(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Run full live OS non-regression gate (all core checks + Hyprland invariants + Stage/Gestures + NVIDIA/FD checks)."""
+    base = run_all_checks(home=home)
+    extra = [
+        check_hyprland_invariants_live(),
+        check_stage_and_gestures_live(home=home),
+        check_nvidia_wayland_and_swap_live(home=home),
+    ]
+    checks = list(base["checks"]) + extra
+    counts = {"pass": 0, "warn": 0, "fail": 0}
+    for c in checks:
+        counts[c["status"]] = counts.get(c["status"], 0) + 1
+    return {"mode": "regression", "checks": checks, "counts": counts}
 
 
 def apply_deterministic_fixes(
@@ -435,6 +787,27 @@ def apply_deterministic_fixes(
         cid = c.get("id")
         if cid == "hyprland_layers":
             need_desktop_reload = True
+        if cid == "microsec_shield":
+            fc_cfg = h / ".config/awnix/fleet-checkin.json"
+            is_prod = False
+            if fc_cfg.is_file():
+                try:
+                    d_fc = json.loads(fc_cfg.read_text(encoding="utf-8", errors="replace"))
+                    is_prod = bool(d_fc.get("approval_required")) or str(d_fc.get("ring") or "").strip().lower() == "prod"
+                except Exception:
+                    pass
+            fc_bin = h / ".local/bin/awnix-fleet-checkin"
+            fc_exe = str(fc_bin) if fc_bin.is_file() else shutil.which("awnix-fleet-checkin")
+            ap_exe = shutil.which("awpatch")
+            if fc_exe:
+                argv_fc = [fc_exe, "run", "--trigger", "manual"] + (["--dry-run"] if is_prod else [])
+                rc, out = run_fn(argv_fc, timeout=25.0)
+                actions.append(f"microsec_shield converge ({'dry-run' if is_prod else 'apply'}): {'ok' if rc in (0, 2) else out[:120]}")
+            elif ap_exe:
+                rc, out = run_fn([ap_exe, "status"], timeout=10.0)
+                actions.append(f"microsec_shield awpatch status: {'ok' if rc == 0 else out[:120]}")
+            else:
+                actions.append("microsec_shield: awnix-fleet-checkin / awpatch not installed")
         unit = c.get("fix_unit")
         if unit and unit not in restarted:
             restarted.add(unit)
@@ -497,7 +870,243 @@ def ask_aither_fix(
         return {"ok": False, "error": str(exc), "endpoint": url, "prompt": prompt}
 
 
+def capture_desktop_visual_audit(
+    *,
+    home: Optional[Path] = None,
+    llm_url: str = "",
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Capture live desktop screenshot via awnix-capture and audit UI/UX defects with local RTX 5070 Vision (:10000)."""
+    _ensure_wayland_hypr_env()
+    h = home or Path.home()
+    base_url = (llm_url or os.environ.get("AITHER_LOCAL_VISION_URL") or "http://127.0.0.1:10000").rstrip("/")
+    v1_url = base_url if base_url.endswith("/v1") else f"{base_url}/v1"
+
+    shot_path: Optional[Path] = None
+    cap_bin = h / ".local" / "bin" / "awnix-capture"
+    tmp_shot = Path(tempfile.gettempdir()) / f"awnix-doctor-visual-{os.getpid()}.png"
+    try:
+        if cap_bin.is_file() or shutil.which("awnix-capture"):
+            cmd = [str(cap_bin) if cap_bin.is_file() else "awnix-capture", "--output", str(tmp_shot)]
+            rc, _ = run_fn(cmd, timeout=8.0)
+            if rc == 0 and tmp_shot.is_file() and tmp_shot.stat().st_size > 100:
+                shot_path = tmp_shot
+        if shot_path is None and shutil.which("grim"):
+            rc, _ = run_fn(["grim", str(tmp_shot)], timeout=6.0)
+            if rc == 0 and tmp_shot.is_file() and tmp_shot.stat().st_size > 100:
+                shot_path = tmp_shot
+    except Exception:
+        shot_path = None
+
+    if shot_path is None:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "No Wayland display or capture tool (awnix-capture/grim) available",
+            "findings": [],
+        }
+
+    try:
+        raw_bytes = shot_path.read_bytes()
+        mime = "image/png"
+        try:
+            import io
+            from PIL import Image  # type: ignore
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+            im.thumbnail((960, 960))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=82)
+            raw_bytes = buf.getvalue()
+            mime = "image/jpeg"
+        except Exception:
+            pass
+        b64_img = base64.b64encode(raw_bytes).decode("ascii")
+    finally:
+        try:
+            shot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    prompt = (
+        "You are inspecting a live AitherOS / awnix Wayland desktop screenshot on an RTX 5070 laptop. "
+        "List ONLY concrete visual or UX defects you can actually observe (e.g., overlapping Waybar pills, "
+        "blank/missing Tailscale/AitherMesh or status icons, clipped text, broken borders, black windows, "
+        "rendering artifacts). If the desktop looks clean, respond with 'UI_CLEAN'."
+    )
+    bearer = _read_aither_auth_bearer(h)
+    candidates: List[Tuple[str, str, Dict[str, str]]] = [
+        (f"{v1_url}/chat/completions", os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b-5070"),
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor"}),
+        ("https://100.64.0.2:8150/v1/chat/completions", "aither-vision",
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+        ("https://fusion.a30.services/v1/chat/completions", "aither-vision",
+         {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "AitherOS/awnix-doctor", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}),
+    ]
+
+    def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        ctx = ssl.create_default_context()
+        if any(host in u for host in ("127.0.0.1", "localhost", "100.64.")):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=45.0, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    last_err = ""
+    for ep_url, model_name, hdrs in candidates:
+        payload = {
+            "model": model_name,
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_img}"}},
+                    ],
+                }
+            ],
+        }
+        try:
+            res = (post_fn or _default_post)(ep_url, payload, hdrs)
+            choices = res.get("choices") if isinstance(res, dict) else None
+            msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices else {}
+            content = str(msg.get("content") or res.get("reply") or "").strip()
+            clean = "UI_CLEAN" in content.upper()
+            findings = [] if clean or not content else [ln.strip("- •* ") for ln in content.splitlines() if ln.strip()]
+            return {
+                "ok": True,
+                "endpoint": ep_url,
+                "model": model_name,
+                "clean": clean,
+                "summary": content,
+                "findings": findings[:12],
+            }
+        except Exception as exc:
+            last_err = f"{ep_url} ({model_name}): {exc}"
+            continue
+    return {"ok": False, "endpoint": candidates[0][0], "error": last_err, "findings": []}
+
+
+def _read_aither_auth_bearer(home: Optional[Path] = None) -> str:
+    h = home or Path.home()
+    try:
+        p = h / ".aither" / "auth.json"
+        if p.is_file():
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                profiles = doc.get("profiles") if isinstance(doc.get("profiles"), dict) else {}
+                if profiles:
+                    active = doc.get("active_profile")
+                    order: List[str] = []
+                    for pname in (active, "api.aitherium.com::platform", "api.aitherium.com", "portal", "cloud", *profiles.keys()):
+                        if isinstance(pname, str) and pname and pname not in order:
+                            order.append(pname)
+                    for skip_local in (True, False):
+                        for pname in order:
+                            if skip_local and pname == "local":
+                                continue
+                            prof = profiles.get(pname)
+                            if not isinstance(prof, dict):
+                                continue
+                            for k in ("access_token", "token", "bearer", "id_token", "jwt"):
+                                v = str(prof.get(k) or "").strip()
+                                if v:
+                                    return v
+                for k in ("access_token", "token", "bearer", "id_token", "jwt"):
+                    v = str(doc.get(k) or "").strip()
+                    if v:
+                        return v
+    except Exception:
+        pass
+    return os.environ.get("AITHER_AUTH_TOKEN", "").strip()
+
+
+def fix_with_hermes_fusion(
+    report: Dict[str, Any],
+    *,
+    visual_audit: Optional[Dict[str, Any]] = None,
+    repo_dir: str = "",
+    preset: str = "sovereign",
+    home: Optional[Path] = None,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Send structured diagnostics + RTX 5070 Vision UI/UX findings to Hermes x Copilot Fusion (sovereign $0)."""
+    h = home or Path.home()
+    failing = [c for c in (report.get("checks") or []) if c.get("status") != "pass"]
+    visual_findings = (visual_audit or {}).get("findings") or []
+    task = (
+        "Self-diagnose and fix AitherOS / awnix desktop & UI/UX issues found on this RTX 5070 host. "
+        "Keep every fix portable (~ paths, zero hardcoded usernames), follow Aitherium Obsidian UI rules, "
+        "and verify with pytest / --self-test.\n"
+        f"System Diagnostics:\n{json.dumps({'counts': report.get('counts'), 'issues': failing}, indent=2)}\n"
+        f"Local RTX 5070 Vision UI/UX Audit:\n{json.dumps(visual_findings, indent=2)}"
+    )
+    bearer = _read_aither_auth_bearer(h)
+    fusion_urls = [
+        os.environ.get("AITHER_FUSION_URL", "").strip(),
+        "https://127.0.0.1:8150/v1/fusion/run",
+        "https://100.64.0.2:8150/v1/fusion/run",
+        "https://fusion.a30.services/v1/fusion/run",
+    ]
+    payload: Dict[str, Any] = {
+        "task": task,
+        "preset": preset or "sovereign",
+        "mode": "build" if repo_dir else "qa",
+        "budget_seconds": 120,
+    }
+    if repo_dir:
+        payload["workspace"] = repo_dir
+
+    def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        ctx = ssl.create_default_context()
+        if any(host in u for host in ("127.0.0.1", "localhost", "100.64.")):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=130.0, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    last_err = ""
+    for url in [u for u in fusion_urls if u]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "AitherOS/awnix-doctor",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        }
+        if bearer:
+            hdrs["Authorization"] = f"Bearer {bearer}"
+        try:
+            res = (post_fn or _default_post)(url, payload, hdrs)
+            reply = str(
+                res.get("answer") or res.get("summary") or res.get("result") or res.get("reply") or json.dumps(res)
+            ).strip()
+            return {
+                "ok": True,
+                "backend": "copilot_fusion",
+                "preset": payload["preset"],
+                "endpoint": url,
+                "reply": reply,
+            }
+        except Exception as exc:
+            last_err = f"{url}: {exc}"
+            continue
+
+    # Fallback cleanly to persistent local awsh-agent (:10001/chat)
+    fb = ask_aither_fix(report, home=h, post_fn=post_fn)
+    fb["fusion_error"] = last_err
+    fb["backend"] = "awsh_agent_fallback"
+    return fb
+
+
 def _run_gui() -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
     _ensure_wayland_hypr_env()
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -707,6 +1316,62 @@ def self_test() -> int:
         ai_res = ask_aither_fix(rep, home=home, post_fn=_fake_post)
         assert ai_res["ok"] is True and seen_hdrs["X-Aither-Local-Token"] == "tok-123"
 
+        (home / ".aither/auth.json").write_text(json.dumps({"access_token": "jwt-fusion-ok"}), encoding="utf-8")
+        fus_seen: Dict[str, Any] = {}
+        def _fake_fusion(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+            fus_seen["url"] = u
+            fus_seen["preset"] = body.get("preset")
+            fus_seen["auth"] = hdrs.get("Authorization")
+            return {"answer": "Patched waybar pill & verified pytest green."}
+        fus_res = fix_with_hermes_fusion(
+            rep,
+            visual_audit={"ok": True, "findings": ["Missing Tailscale pill in top bar"]},
+            home=home,
+            post_fn=_fake_fusion,
+        )
+        assert fus_res["ok"] is True and fus_res["backend"] == "copilot_fusion"
+        assert fus_seen["preset"] == "sovereign" and fus_seen["auth"] == "Bearer jwt-fusion-ok"
+
+        # Check #9: microsec_shield (pass + fail/warn + --fix convergence)
+        ms_rdir = home / "ms-rules"
+        ms_rdir.mkdir()
+        (ms_rdir / "manifest.json").write_text(json.dumps({"bundle_id": "mpb-st", "rules_count": 10}), encoding="utf-8")
+        (ms_rdir / "awseal.json").write_text(json.dumps({"signature": "sig", "tree_digest": "dig"}), encoding="utf-8")
+        ms_mfile = home / "ms-rules.mode.json"
+        ms_mfile.write_text(json.dumps({"mode": "enforce", "rules_count": 10, "bundle_id": "mpb-st"}), encoding="utf-8")
+        ms_bin = home / "awzeal-microsec"
+        # Minimal valid 64-bit static ELF header (0 program headers => no PT_INTERP/PT_DYNAMIC)
+        elf_hdr = bytearray(64)
+        elf_hdr[0:4] = b"\x7fELF"
+        elf_hdr[4] = 2
+        elf_hdr[5] = 1
+        ms_bin.write_bytes(bytes(elf_hdr))
+        ms_bin.chmod(0o755)
+        fake_awseal = lb / "awseal"
+        fake_awseal.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_awseal.chmod(0o755)
+        ms_pass = check_microsec_shield(
+            rules_dir=ms_rdir, mode_file=ms_mfile, bin_path=ms_bin, home=home,
+            run_fn=lambda argv, timeout=4.0: (0, "ok"),
+        )
+        assert ms_pass["status"] == "pass" and ms_pass["binary_static"] is True and ms_pass["awseal_verified"] is True
+        ms_fail = check_microsec_shield(
+            rules_dir=ms_rdir, mode_file=ms_mfile, bin_path=ms_bin, home=home,
+            run_fn=lambda argv, timeout=4.0: (1, "tampered"),
+        )
+        assert ms_fail["status"] == "fail" and ms_fail["fixable"] is True
+        fake_fc = lb / "awnix-fleet-checkin"
+        fake_fc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_fc.chmod(0o755)
+        ms_cmds: List[List[str]] = []
+        ms_acts = apply_deterministic_fixes(
+            {"checks": [ms_fail]},
+            home=home,
+            run_fn=lambda argv, timeout=4.0: (ms_cmds.append(list(argv)), (0, "converged"))[1],
+        )
+        assert any("awnix-fleet-checkin" in " ".join(c) for c in ms_cmds)
+        assert any("microsec_shield converge" in a for a in ms_acts)
+
     print("awnix-doctor self-test: PASS")
     return 0
 
@@ -716,7 +1381,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--gui", action="store_true", help="open Obsidian Doctor GUI")
     ap.add_argument("--json", action="store_true", help="emit diagnostic report as JSON")
     ap.add_argument("--fix", action="store_true", help="apply deterministic local repairs")
+    ap.add_argument("--regression", action="store_true", help="run full live OS non-regression gate")
     ap.add_argument("--ask-aither", action="store_true", help="send unresolved diagnostics to awsh-agent (:10001)")
+    ap.add_argument("--visual-audit", action="store_true", help="capture desktop and audit UI/UX via local RTX 5070 Vision (:10000)")
+    ap.add_argument("--fix-with-fusion", action="store_true", help="run RTX 5070 Vision UI/UX audit + Hermes x Copilot Fusion sovereign repair")
+    ap.add_argument("--repo", default="", help="optional workspace repo path for Copilot Fusion build mode")
     ap.add_argument("--self-test", action="store_true")
     ns = ap.parse_args(argv)
 
@@ -725,32 +1394,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if ns.gui:
         return _run_gui()
 
-    report = run_all_checks()
+    report = run_regression_suite() if ns.regression else run_all_checks()
     fixes: List[str] = []
     if ns.fix:
         fixes = apply_deterministic_fixes(report)
-        report = run_all_checks()
+        report = run_regression_suite() if ns.regression else run_all_checks()
+
+    visual_audit: Optional[Dict[str, Any]] = None
+    if ns.visual_audit or ns.fix_with_fusion:
+        visual_audit = capture_desktop_visual_audit()
 
     aither_resp: Optional[Dict[str, Any]] = None
-    if ns.ask_aither:
+    if ns.fix_with_fusion:
+        aither_resp = fix_with_hermes_fusion(report, visual_audit=visual_audit, repo_dir=ns.repo)
+    elif ns.ask_aither:
         aither_resp = ask_aither_fix(report)
 
     if ns.json:
         out: Dict[str, Any] = dict(report)
         if fixes:
             out["fixes"] = fixes
+        if visual_audit is not None:
+            out["visual_audit"] = visual_audit
         if aither_resp is not None:
             out["ask_aither"] = aither_resp
         print(json.dumps(out, indent=2))
     else:
         for c in report["checks"]:
             print(f"[{c['status'].upper():4}] {c['title']}: {c['summary']}")
+        if visual_audit is not None:
+            print("\nLocal RTX 5070 Vision UI/UX Audit:")
+            if visual_audit.get("ok"):
+                print(" ", visual_audit.get("summary") or "UI_CLEAN")
+            else:
+                print("  skipped/unavailable:", visual_audit.get("reason") or visual_audit.get("error"))
         if fixes:
             print("\nApplied fixes:")
             for f in fixes:
                 print(f"  - {f}")
         if aither_resp is not None:
-            print("\nAither response:")
+            print("\nHermes x Copilot Fusion / Aither response:")
             print(aither_resp.get("reply") or aither_resp.get("error"))
     return 0 if report["counts"].get("fail", 0) == 0 else 1
 

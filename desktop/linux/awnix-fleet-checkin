@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -42,6 +44,8 @@ import urllib.request
 
 DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
 DEFAULT_BRANCH = "main"
+DEFAULT_AWDIVE_REPO_URL = "https://github.com/Aitherium/awdive.git"
+DEFAULT_AWDIVE_BRANCH = "main"
 EXIT_OFFLINE = 2
 RING_DEFAULT_BRANCHES: Dict[str, str] = {
     "anchor": "main",
@@ -76,6 +80,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-fleet-checkin",
     "awnix-gestures",
     "awnix-gobbonet",
+    "awnix-harness-tailnet",
     "awnix-install",
     "awnix-keyhud",
     "awnix-kids-draw",
@@ -99,13 +104,16 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-radial",
     "awnix-read-aloud",
     "awnix-record",
+    "awnix-remote",
     "awnix-resolve-llm-env",
     "awnix-screenshot",
     "awnix-shell-mode",
     "awnix-snapshot",
+    "awnix-stage",
     "awnix-strata-files",
     "awnix-strata-server",
     "awnix-stratagem",
+    "awnix-support",
     "awnix-theme",
     "awnix-theme-studio",
     "awnix-touch-keys",
@@ -141,11 +149,14 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-palette.service",
     "awnix-power-guard.service",
     "awnix-radial.service",
+    "awnix-remote.service",
     "awnix-right-handle.service",
     "awnix-snapshot.service",
+    "awnix-stage.service",
     "awnix-taskbar-top.service",
     "awnix-waybar-top.service",
     "awnix-window-fx.service",
+    "awsh-harness-tailnet.service",
     "awzeal-v2-5070.service",
 )
 WAYBAR_FILES: Tuple[str, ...] = (
@@ -185,6 +196,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_vision_predict.py"})),
     ("awnix-voice-remote.service", frozenset({"awnix-voice-remote"})),
+    ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service"})),
     (
         "aither-desktop.service",
         frozenset(
@@ -211,20 +223,22 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service"})),
+    ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
+    ("awsh-harness-tailnet.service", frozenset({"awnix-harness-tailnet", "awsh-harness-tailnet.service"})),
     (
         "awnix-waybar-top.service",
         frozenset(
             {
-                "awnix-mesh-pill",
                 "waybar.jsonc",
                 "config.jsonc",
                 "waybar.css",
                 "waybar-unified.jsonc",
                 "waybar-unified.css",
                 "awnix-waybar-top.service",
+                "awnix-mesh-pill",
                 "themes_12.json",
             }
         ),
@@ -249,19 +263,148 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def sync_awzeal_loras(home: Path, *, dry_run: bool = False, timeout_s: int = 45) -> Dict[str, Any]:
-    """Idempotently sync SHA-256 verified AitherZeal per-slot LoRAs when AitherZeal-35B v2 is present."""
+def sync_awdive(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    repo_url: str = DEFAULT_AWDIVE_REPO_URL,
+    branch: str = DEFAULT_AWDIVE_BRANCH,
+    repo_dir: Optional[Path] = None,
+    timeout_s: int = 30,
+) -> Dict[str, Any]:
+    """Idempotently install/converge Aitherium/awdive across AitherOS, Zen Mode, and UprizeOS."""
+    src_repo = repo_dir or (home / ".local" / "share" / "awnix" / "repos" / "awdive")
+    git_rev = ""
+    if repo_dir is None:
+        try:
+            if (src_repo / ".git").is_dir():
+                r_fetch = subprocess.run(
+                    ["git", "-C", str(src_repo), "fetch", "--depth", "1", "origin", branch],
+                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                )
+                if r_fetch.returncode != 0:
+                    return {"status": "offline", "changed": [], "detail": (r_fetch.stderr or "").strip()[:160]}
+                if not dry_run:
+                    subprocess.run(
+                        ["git", "-C", str(src_repo), "reset", "--hard", f"origin/{branch}"],
+                        capture_output=True, text=True, timeout=timeout_s, check=False,
+                    )
+            else:
+                if dry_run:
+                    return {"status": "would_clone", "changed": ["awdive (would clone)"], "repo_url": repo_url}
+                src_repo.parent.mkdir(parents=True, exist_ok=True)
+                r_clone = subprocess.run(
+                    ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(src_repo)],
+                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                )
+                if r_clone.returncode != 0:
+                    return {"status": "offline", "changed": [], "detail": (r_clone.stderr or "").strip()[:160]}
+            r_rev = subprocess.run(
+                ["git", "-C", str(src_repo), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            git_rev = (r_rev.stdout or "").strip()
+        except Exception as exc:
+            return {"status": "offline", "changed": [], "detail": str(exc)[:160]}
+
+    if not src_repo.is_dir():
+        return {"status": "missing_source", "changed": []}
+
+    changed: List[str] = []
+    lib_dst = home / ".local" / "lib" / "awdive"
+    bin_dst = home / ".local" / "bin" / "awdive"
+    compat_dst = home / ".local" / "bin" / "aitherdive"
+    unit_dst = home / ".config" / "systemd" / "user" / "awdive.service"
+    hypr_dst = home / ".config" / "hypr" / "conf.d" / "75-awdive.conf"
+    desk_dst = home / ".local" / "share" / "applications" / "awdive.desktop"
+
+    def _install_file(src: Path, dst: Path, mode: int, label: str) -> bool:
+        if not src.is_file():
+            return False
+        raw = src.read_bytes().replace(b"\r\n", b"\n")
+        if dst.is_file() and dst.read_bytes() == raw:
+            if not dry_run:
+                try:
+                    os.chmod(dst, mode)
+                except OSError:
+                    pass
+            return False
+        changed.append(label)
+        if dry_run:
+            return True
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(raw)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+        return True
+
+    pkg_src = src_repo / "awdive"
+    if pkg_src.is_dir():
+        for pyf in sorted(pkg_src.glob("*.py")):
+            _install_file(pyf, lib_dst / pyf.name, 0o644, f"awdive/lib/{pyf.name}")
+
+    _install_file(src_repo / "bin" / "awdive", bin_dst, 0o755, "awdive/bin/awdive")
+    if not dry_run and bin_dst.is_file():
+        try:
+            if not compat_dst.is_symlink() or os.readlink(compat_dst) != "awdive":
+                compat_dst.unlink(missing_ok=True)
+                compat_dst.symlink_to("awdive")
+                changed.append("awdive/bin/aitherdive")
+        except OSError:
+            pass
+
+    unit_changed = _install_file(src_repo / "systemd" / "awdive.service", unit_dst, 0o644, "awdive/systemd/awdive.service")
+    hypr_changed = _install_file(src_repo / "hyprland" / "75-awdive.conf", hypr_dst, 0o644, "awdive/hypr/75-awdive.conf")
+    _install_file(src_repo / "desktop" / "awdive.desktop", desk_dst, 0o644, "awdive/desktop/awdive.desktop")
+
+    restarted = False
+    if changed and not dry_run and home.resolve() == Path.home().resolve():
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if unit_changed or any(c.startswith("awdive/lib/") or c.startswith("awdive/bin/") for c in changed):
+                subprocess.run(["systemctl", "--user", "enable", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                r_rst = subprocess.run(["systemctl", "--user", "restart", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                restarted = r_rst.returncode == 0
+        if hypr_changed and shutil.which("hyprctl"):
+            subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "status": "converged" if changed else "up_to_date",
+        "git_rev": git_rev,
+        "changed": changed,
+        "restarted": restarted,
+    }
+
+
+def sync_awzeal_loras(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    timeout_s: int = 45,
+    loras_spec: Optional[Sequence[Dict[str, Any]]] = None,
+    model_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Idempotently sync SHA-256 verified AitherZeal per-slot LoRAs when AitherZeal base weights are present."""
     models_dir = home / ".local" / "share" / "awnix" / "models"
-    if not (models_dir / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf").is_file():
+    model_candidates = ["AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"]
+    if model_file and model_file not in model_candidates:
+        model_candidates.append(model_file)
+    if not any((models_dir / cand).is_file() for cand in model_candidates):
         return {"status": "skipped_no_base_model", "synced": [], "present": []}
     loras_dir = home / ".local" / "share" / "awnix" / "loras"
     synced: List[str] = []
     present: List[str] = []
     errors: List[str] = []
-    for spec in AWZEAL_SPECIALIST_LORAS:
+    specs = tuple(loras_spec) if loras_spec else AWZEAL_SPECIALIST_LORAS
+    for spec in specs:
         dst = loras_dir / str(spec["name"])
         want_sha = str(spec["sha256"]).lower()
         want_bytes = int(spec["bytes"])
+        spec_url = str(
+            spec.get("url")
+            or f"https://github.com/Aitherium/aitherkvcache/releases/download/{spec.get('release_tag', '')}/{spec['name']}"
+        )
         try:
             if dst.is_file() and dst.stat().st_size == want_bytes and _sha256_file(dst) == want_sha:
                 present.append(dst.name)
@@ -274,7 +417,7 @@ def sync_awzeal_loras(home: Path, *, dry_run: bool = False, timeout_s: int = 45)
         try:
             loras_dir.mkdir(parents=True, exist_ok=True)
             tmp = loras_dir / f".{dst.name}.tmp.{os.getpid()}"
-            req = urllib.request.Request(str(spec["url"]), headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+            req = urllib.request.Request(spec_url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
             h = hashlib.sha256()
             nbytes = 0
             with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp.open("wb") as out:
@@ -358,53 +501,111 @@ def ring_state_path(home: Optional[Path] = None) -> Path:
     return _home(home) / ".local" / "state" / "aitheros" / "ring-converge-state.json"
 
 
-def _read_desktop_modes(home: Optional[Path] = None) -> Tuple[str, str]:
-    """Read (top_bar_mode, layout_mode) from ~/.config/awnix/desktop.json without mutating it."""
-    data = _read_json_dict(desktop_config_path(home))
-    raw_tbm = str(data.get("top_bar_mode") or "").strip().lower()
-    top_bar_mode = raw_tbm if raw_tbm in ("single", "dual") else "dual"
-    raw_lm = str(data.get("layout_mode") or "").strip().lower()
-    if raw_lm == "minimal":
-        layout_mode = "zen"
-    elif raw_lm == "desktop":
-        layout_mode = "command"
-    else:
-        layout_mode = raw_lm
-    return top_bar_mode, layout_mode
+def desk_tenant_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".aither" / "desk-tenant.json"
 
 
-def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
-    """Zero-dependency stdlib parser for ``device_rings.{lanes,devices}`` in rings.yaml.
+def auth_json_path(home: Optional[Path] = None) -> Path:
+    return _home(home) / ".aither" / "auth.json"
 
-    Returns ``(lane_branches, device_map)`` where ``device_map[name_lower] = (ring, ui_branch)``.
-    """
-    lane_branches: Dict[str, str] = {}
-    device_map: Dict[str, Tuple[str, str]] = {}
+
+def load_desk_tenant(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read ``~/.aither/desk-tenant.json`` (never fails when absent)."""
+    return _read_json_dict(desk_tenant_path(home))
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"-?\d+", val):
+        try:
+            return int(val)
+        except ValueError:
+            return val
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(part) for part in inner.split(",") if part.strip()]
+    return val
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_rings_yaml_full(path: Path) -> Dict[str, Any]:
+    """Zero-dependency stdlib parser for ``device_rings`` in rings.yaml."""
+    empty: Dict[str, Any] = {"lane_branches": {}, "device_map": {}, "lanes": {}, "devices": {}}
     if not path.is_file():
-        return lane_branches, device_map
+        return empty
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return lane_branches, device_map
+        return empty
+
+    lanes_meta: Dict[str, Dict[str, Any]] = {}
+    devices_meta: Dict[str, Dict[str, Any]] = {}
+    lane_branches: Dict[str, str] = {}
+    device_map: Dict[str, Tuple[str, str]] = {}
 
     in_device_rings = False
     section = ""  # "lanes" | "devices" | ""
     cur_key = ""
-    cur_fields: Dict[str, str] = {}
+    cur_fields: Dict[str, Any] = {}
+    cur_subkey = ""
+    cur_subdict: Dict[str, Any] = {}
+    in_loras = False
+    cur_lora: Optional[Dict[str, Any]] = None
+
+    def _flush_sub() -> None:
+        nonlocal cur_subkey, cur_subdict, in_loras, cur_lora
+        if cur_lora and cur_subkey:
+            cur_subdict.setdefault("loras", []).append(cur_lora)
+            cur_lora = None
+        if cur_subkey:
+            cur_fields[cur_subkey] = cur_subdict
+        cur_subkey = ""
+        cur_subdict = {}
+        in_loras = False
 
     def _flush() -> None:
         nonlocal cur_key, cur_fields
+        _flush_sub()
         if not cur_key:
             return
         if section == "lanes":
-            br = cur_fields.get("ui_branch", "")
+            lk = cur_key.lower()
+            lanes_meta[lk] = dict(cur_fields)
+            br = str(cur_fields.get("ui_branch") or "")
             if br:
-                lane_branches[cur_key.lower()] = br
+                lane_branches[lk] = br
         elif section == "devices":
-            ring_val = cur_fields.get("ring", "").lower()
-            br = cur_fields.get("ui_branch", "")
+            devices_meta[cur_key.lower()] = dict(cur_fields)
+            if cur_fields.get("hostname"):
+                devices_meta[str(cur_fields["hostname"]).strip().lower()] = dict(cur_fields)
+            ring_val = str(cur_fields.get("ring") or "").lower()
+            br = str(cur_fields.get("ui_branch") or "")
             if ring_val:
-                for alias in (cur_key, cur_fields.get("hostname", "")):
+                for alias in (cur_key, str(cur_fields.get("hostname") or "")):
                     a = alias.strip().lower()
                     if a:
                         device_map[a] = (ring_val, br)
@@ -413,7 +614,7 @@ def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str
         cur_fields = {}
 
     for raw_line in lines:
-        stripped = raw_line.split("#", 1)[0].rstrip()
+        stripped = _strip_yaml_comment(raw_line)
         if not stripped.strip():
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
@@ -443,11 +644,203 @@ def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str
             cur_fields = {}
             continue
         if indent == 6 and ":" in text and cur_key:
+            _flush_sub()
             k, v = text.split(":", 1)
-            cur_fields[k.strip()] = v.strip().strip("\"'")
+            k = k.strip()
+            v_s = v.strip()
+            if not v_s:
+                cur_subkey = k
+                cur_subdict = {}
+            else:
+                cur_fields[k] = _parse_yaml_scalar(v_s)
+            continue
+        if cur_subkey and indent == 8:
+            if text == "loras:":
+                in_loras = True
+                cur_subdict["loras"] = []
+                continue
+            in_loras = False
+            if ":" in text:
+                k, v = text.split(":", 1)
+                cur_subdict[k.strip()] = _parse_yaml_scalar(v)
+            continue
+        if in_loras and indent >= 10:
+            if text.startswith("- "):
+                if cur_lora:
+                    cur_subdict.setdefault("loras", []).append(cur_lora)
+                cur_lora = {}
+                rest = text[2:].strip()
+                if ":" in rest:
+                    k, v = rest.split(":", 1)
+                    cur_lora[k.strip()] = _parse_yaml_scalar(v)
+            elif ":" in text and cur_lora is not None:
+                k, v = text.split(":", 1)
+                cur_lora[k.strip()] = _parse_yaml_scalar(v)
 
     _flush()
-    return lane_branches, device_map
+    return {
+        "lane_branches": lane_branches,
+        "device_map": device_map,
+        "lanes": lanes_meta,
+        "devices": devices_meta,
+    }
+
+
+def _parse_rings_yaml_device_rings(path: Path) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
+    """Zero-dependency stdlib parser for ``device_rings.{lanes,devices}`` in rings.yaml.
+
+    Returns ``(lane_branches, device_map)`` where ``device_map[name_lower] = (ring, ui_branch)``.
+    """
+    parsed = _parse_rings_yaml_full(path)
+    return parsed["lane_branches"], parsed["device_map"]
+
+
+def _parse_tenant_packs_yaml(path: Path) -> Dict[str, Any]:
+    """Zero-dependency stdlib parser for ``AitherOS/config/tenant_packs.yaml``."""
+    empty: Dict[str, Any] = {"version": 1, "defaults": {}, "tenants": {}}
+    if not path.is_file():
+        return empty
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return empty
+
+    defaults: Dict[str, Any] = {}
+    tenants: Dict[str, Dict[str, Any]] = {}
+    section = ""
+    cur_tenant = ""
+    cur_list_key = ""
+
+    for raw_line in lines:
+        stripped = _strip_yaml_comment(raw_line)
+        if not stripped.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        text = stripped.strip()
+
+        if indent == 0:
+            cur_tenant = ""
+            cur_list_key = ""
+            if text == "defaults:":
+                section = "defaults"
+            elif text == "tenants:":
+                section = "tenants"
+            else:
+                section = ""
+            continue
+        if section == "defaults" and indent == 2 and ":" in text:
+            k, v = text.split(":", 1)
+            defaults[k.strip()] = _parse_yaml_scalar(v)
+            continue
+        if section != "tenants":
+            continue
+        if indent == 2 and text.endswith(":"):
+            cur_tenant = text[:-1].strip().strip("\"'")
+            tenants[cur_tenant] = {"packs": [], "skills": [], "awzeal_loras": [], "aliases": []}
+            cur_list_key = ""
+            continue
+        if not cur_tenant:
+            continue
+        if indent == 4 and ":" in text:
+            k, v = text.split(":", 1)
+            k = k.strip()
+            v_s = v.strip()
+            if not v_s:
+                cur_list_key = k
+                tenants[cur_tenant].setdefault(k, [])
+            else:
+                cur_list_key = ""
+                tenants[cur_tenant][k] = _parse_yaml_scalar(v_s)
+            continue
+        if indent == 6 and text.startswith("- ") and cur_list_key:
+            item = _parse_yaml_scalar(text[2:])
+            tenants[cur_tenant].setdefault(cur_list_key, []).append(item)
+
+    return {"version": 1, "defaults": defaults, "tenants": tenants}
+
+
+def _find_first_file(candidates: Sequence[Path]) -> Optional[Path]:
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_tenant_entry(
+    doc: Dict[str, Any],
+    candidates: Sequence[str],
+    *,
+    desk_tenant: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, Dict[str, Any]]:
+    tenants = doc.get("tenants") if isinstance(doc.get("tenants"), dict) else {}
+    for ident in candidates:
+        norm = str(ident or "").strip().lower()
+        if not norm:
+            continue
+        for slug, raw in tenants.items():
+            if not isinstance(raw, dict):
+                continue
+            aliases = [str(a).strip().lower() for a in (raw.get("aliases") or ()) if str(a).strip()]
+            keys = {
+                str(slug).strip().lower(),
+                str(raw.get("tenant_id") or "").strip().lower(),
+                str(raw.get("portal_host") or "").strip().lower(),
+                *aliases,
+            }
+            if norm in keys:
+                return str(slug), str(raw.get("tenant_id") or f"tnt_{slug}"), raw
+
+    dt = desk_tenant if isinstance(desk_tenant, dict) else {}
+    raw_tid = str(dt.get("tenant_id") or "").strip()
+    raw_slug = str(dt.get("slug") or dt.get("tenant") or "").strip().lower()
+    raw_host = str(dt.get("host") or "").strip().lower()
+    raw_api = str(dt.get("api_host") or "").strip().lower()
+    raw_ring = str(dt.get("ring") or "").strip().lower()
+
+    non_default = [str(c).strip() for c in candidates if str(c).strip() and str(c).strip().lower() != "aitherium"]
+    if dt or non_default:
+        slug = raw_slug
+        if not slug and raw_tid.lower().startswith("tnt_") and len(raw_tid) > 4:
+            slug = raw_tid[4:].lower()
+        if not slug and raw_host:
+            slug = "aitherium" if raw_host in ("aitherium.com", "hq.aitherium.com") else raw_host.split(".")[0]
+        if not slug and non_default:
+            first = non_default[0].lower()
+            if first.startswith("tnt_") and len(first) > 4:
+                slug = first[4:]
+            elif "." in first:
+                slug = "aitherium" if first in ("aitherium.com", "hq.aitherium.com") else first.split(".")[0]
+            else:
+                slug = first
+        slug = slug or "aitherium"
+        tid = raw_tid or (f"tnt_{slug}" if slug != "aitherium" else "tnt_aitherium")
+        api_host = raw_api or ("api.aitherium.com" if slug == "aitherium" else f"{slug}-api.aitherium.com")
+        default_ring = raw_ring or ("prod" if (slug == "garg" or tid.lower() == "tnt_garg") else "")
+        return slug, tid, {
+            "tenant_id": tid,
+            "portal_host": raw_host,
+            "api_host": api_host,
+            "default_ring": default_ring,
+            "packs": [],
+            "skills": [],
+        }
+
+    return "aitherium", "tnt_aitherium", dict(tenants.get("aitherium") or {})
+
+
+def _read_desktop_modes(home: Optional[Path] = None) -> Tuple[str, str]:
+    """Read (top_bar_mode, layout_mode) from ~/.config/awnix/desktop.json without mutating it."""
+    data = _read_json_dict(desktop_config_path(home))
+    raw_tbm = str(data.get("top_bar_mode") or "").strip().lower()
+    top_bar_mode = raw_tbm if raw_tbm in ("single", "dual") else "dual"
+    raw_lm = str(data.get("layout_mode") or "").strip().lower()
+    if raw_lm == "minimal":
+        layout_mode = "zen"
+    elif raw_lm == "desktop":
+        layout_mode = "command"
+    else:
+        layout_mode = raw_lm
+    return top_bar_mode, layout_mode
 
 
 def resolve_ring_branch(
@@ -550,19 +943,26 @@ def load_config(
     *,
     hostname: Optional[str] = None,
     rings_config: Optional[Path] = None,
+    tenant_packs_config: Optional[Path] = None,
+    monorepo_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Load merged checkin configuration from defaults, ring metadata, settings, local config, and env."""
+    """Load merged checkin configuration from defaults, ring metadata, desk-tenant, settings, local config, and env."""
+    h = _home(home)
     cfg: Dict[str, Any] = {
         "enabled": True,
         "repo_url": DEFAULT_REPO_URL,
         "branch": DEFAULT_BRANCH,
         "ring": "",
         "rings_config": "",
+        "tenant_packs_config": "",
+        "monorepo_dir": "",
+        "pack_api_base": "",
         "repo_cache_dir": str(default_repo_cache_dir(home)),
         "heartbeat_url": "",
         "git_timeout_s": 45,
         "manage_services": True,
-        "openaw_pack_dir": str(_home(home) / ".aither" / "packs" / "openaw"),
+        "bootc_auto_switch": False,
+        "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
     }
 
     explicit_branch = False
@@ -574,7 +974,21 @@ def load_config(
     aw_raw = _read_json_dict(awsettings_path(home))
     fc_sec = aw_raw.get("fleet_checkin")
     if isinstance(fc_sec, dict):
-        for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+        for k in (
+            "enabled",
+            "repo_url",
+            "branch",
+            "ring",
+            "rings_config",
+            "tenant_packs_config",
+            "monorepo_dir",
+            "pack_api_base",
+            "repo_cache_dir",
+            "heartbeat_url",
+            "git_timeout_s",
+            "manage_services",
+            "bootc_auto_switch",
+        ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
                 if k == "branch" and str(fc_sec[k]).strip():
@@ -582,7 +996,21 @@ def load_config(
 
     # 2. Local config override (~/.config/awnix/fleet-checkin.json)
     local_raw = _read_json_dict(config_path(home))
-    for k in ("enabled", "repo_url", "branch", "ring", "rings_config", "repo_cache_dir", "heartbeat_url", "git_timeout_s", "manage_services"):
+    for k in (
+        "enabled",
+        "repo_url",
+        "branch",
+        "ring",
+        "rings_config",
+        "tenant_packs_config",
+        "monorepo_dir",
+        "pack_api_base",
+        "repo_cache_dir",
+        "heartbeat_url",
+        "git_timeout_s",
+        "manage_services",
+        "bootc_auto_switch",
+    ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
             if k == "branch" and str(local_raw[k]).strip():
@@ -601,6 +1029,12 @@ def load_config(
         cfg["ring"] = os.environ["AITHER_FLEET_RING"].strip().lower()
     if os.environ.get("AITHER_RINGS_CONFIG"):
         cfg["rings_config"] = os.environ["AITHER_RINGS_CONFIG"].strip()
+    if os.environ.get("AITHER_TENANT_PACKS_CONFIG"):
+        cfg["tenant_packs_config"] = os.environ["AITHER_TENANT_PACKS_CONFIG"].strip()
+    if os.environ.get("AITHER_MONOREPO_DIR"):
+        cfg["monorepo_dir"] = os.environ["AITHER_MONOREPO_DIR"].strip()
+    if os.environ.get("AITHER_PACK_API_BASE"):
+        cfg["pack_api_base"] = os.environ["AITHER_PACK_API_BASE"].strip()
     if os.environ.get("AITHER_UI_BRANCH"):
         cfg["branch"] = os.environ["AITHER_UI_BRANCH"].strip()
         explicit_branch = True
@@ -609,11 +1043,47 @@ def load_config(
     if os.environ.get("AITHER_FLEET_HEARTBEAT_URL"):
         cfg["heartbeat_url"] = os.environ["AITHER_FLEET_HEARTBEAT_URL"].strip()
 
-    rc_arg = rings_config or (Path(cfg["rings_config"]).expanduser() if str(cfg.get("rings_config") or "").strip() else None)
+    if monorepo_dir is not None:
+        cfg["monorepo_dir"] = str(Path(monorepo_dir).expanduser())
+    mono_path = Path(str(cfg["monorepo_dir"])).expanduser() if str(cfg.get("monorepo_dir") or "").strip() else None
+
+    desk_tenant = load_desk_tenant(home)
+    if not str(cfg.get("ring") or "").strip() and isinstance(desk_tenant.get("ring"), str) and desk_tenant["ring"].strip():
+        cfg["ring"] = desk_tenant["ring"].strip().lower()
+
+    rc_candidates: List[Path] = []
+    if rings_config is not None:
+        rc_candidates.append(Path(rings_config).expanduser())
+    if str(cfg.get("rings_config") or "").strip():
+        rc_candidates.append(Path(str(cfg["rings_config"])).expanduser())
+    rc_candidates.append(h / ".config" / "awnix" / "rings.yaml")
+    rc_candidates.append(Path("/etc/aitheros/rings.yaml"))
+    if mono_path is not None:
+        rc_candidates.append(mono_path / "AitherOS" / "config" / "rings.yaml")
+    found_rings_cfg = _find_first_file(rc_candidates)
+
+    tp_candidates: List[Path] = []
+    if tenant_packs_config is not None:
+        tp_candidates.append(Path(tenant_packs_config).expanduser())
+    if str(cfg.get("tenant_packs_config") or "").strip():
+        tp_candidates.append(Path(str(cfg["tenant_packs_config"])).expanduser())
+    tp_candidates.append(h / ".config" / "awnix" / "tenant_packs.yaml")
+    tp_candidates.append(Path("/etc/aitheros/tenant_packs.yaml"))
+    if mono_path is not None:
+        tp_candidates.append(mono_path / "AitherOS" / "config" / "tenant_packs.yaml")
+    found_tp_cfg = _find_first_file(tp_candidates)
+
+    rings_full = _parse_rings_yaml_full(found_rings_cfg) if found_rings_cfg else {"lanes": {}, "devices": {}, "lane_branches": {}, "device_map": {}}
+    tp_doc = _parse_tenant_packs_yaml(found_tp_cfg) if found_tp_cfg else {"version": 1, "defaults": {}, "tenants": {}}
+
+    host = (hostname or socket.gethostname()).strip().lower()
+    short_host = host.split(".")[0]
+    device_meta = dict(rings_full["devices"].get(host) or rings_full["devices"].get(short_host) or {})
+
     resolved_ring, ring_branch = resolve_ring_branch(
         ring=str(cfg.get("ring") or ""),
         hostname=hostname,
-        rings_config=rc_arg,
+        rings_config=found_rings_cfg,
         home=home,
     )
     if resolved_ring:
@@ -621,15 +1091,81 @@ def load_config(
     else:
         cfg["ring"] = str(cfg.get("ring") or "").strip().lower()
 
+    # Resolve tenant from desk-tenant.json -> device_meta -> lane_meta -> default "aitherium"
+    lane_meta = dict(rings_full["lanes"].get(cfg["ring"], {}) or {})
+    tenant_cands: List[str] = []
+    if desk_tenant:
+        for tk in ("tenant_id", "tenant", "slug", "host"):
+            tv = str(desk_tenant.get(tk) or "").strip()
+            if tv:
+                tenant_cands.append(tv)
+    if device_meta.get("tenant"):
+        tenant_cands.append(str(device_meta["tenant"]))
+    if lane_meta.get("default_tenant"):
+        tenant_cands.append(str(lane_meta["default_tenant"]))
+    tenant_cands.append("aitherium")
+
+    tenant_slug, tenant_id, tenant_entry = _resolve_tenant_entry(tp_doc, tenant_cands, desk_tenant=desk_tenant)
+    if not cfg["ring"]:
+        if desk_tenant and tenant_entry.get("default_ring"):
+            cfg["ring"] = str(tenant_entry["default_ring"]).strip().lower()
+        elif tenant_slug == "garg" or tenant_id.lower() == "tnt_garg":
+            cfg["ring"] = "prod"
+        if cfg["ring"]:
+            lane_meta = dict(rings_full["lanes"].get(cfg["ring"], {}) or {})
+            ring_branch = str(lane_meta.get("ui_branch") or RING_DEFAULT_BRANCHES.get(cfg["ring"], DEFAULT_BRANCH))
+
     if not explicit_branch:
-        if resolved_ring:
-            cfg["branch"] = ring_branch
+        if cfg["ring"]:
+            cfg["branch"] = ring_branch or RING_DEFAULT_BRANCHES.get(cfg["ring"], DEFAULT_BRANCH)
         elif isinstance(ring_state.get("ui_branch"), str) and ring_state["ui_branch"].strip():
             cfg["branch"] = ring_state["ui_branch"].strip()
 
+    approval_required = bool(
+        cfg["ring"] == "prod"
+        or tenant_slug == "garg"
+        or tenant_id.lower() == "tnt_garg"
+        or device_meta.get("approval_required", lane_meta.get("approval_required", False))
+    )
+    auto_converge = (
+        False
+        if approval_required
+        else bool(device_meta.get("auto_converge", lane_meta.get("auto_converge", cfg["ring"] != "anchor")))
+    )
+    bootc_image = str(
+        device_meta.get("bootc_image")
+        or device_meta.get("oci_lane")
+        or lane_meta.get("bootc_image")
+        or lane_meta.get("oci_lane")
+        or (f"ghcr.io/aitherium/awnix:{cfg['ring']}" if cfg["ring"] else "")
+    )
+    awzeal_cfg = lane_meta.get("awzeal") if isinstance(lane_meta.get("awzeal"), dict) else {}
+    raw_port = device_meta.get("awzeal_port")
+    awzeal_port = int(raw_port) if raw_port not in (None, "") else None
+    if "awzeal_enabled" in device_meta:
+        awzeal_enabled: Optional[bool] = bool(device_meta["awzeal_enabled"])
+    elif awzeal_port is not None:
+        awzeal_enabled = True
+    else:
+        awzeal_enabled = None
+
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["manage_services"] = bool(cfg["manage_services"])
+    cfg["bootc_auto_switch"] = bool(cfg["bootc_auto_switch"])
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
+    cfg["tenant"] = tenant_slug
+    cfg["tenant_id"] = tenant_id
+    cfg["tenant_entry"] = tenant_entry
+    cfg["tenant_packs_defaults"] = dict(tp_doc.get("defaults") or {})
+    cfg["desk_tenant"] = desk_tenant
+    cfg["approval_required"] = approval_required
+    cfg["auto_converge"] = auto_converge
+    cfg["bootc_image"] = bootc_image
+    cfg["awzeal_enabled"] = awzeal_enabled
+    cfg["awzeal_port"] = awzeal_port
+    cfg["awzeal_cfg"] = awzeal_cfg
+    cfg["rings_config_resolved"] = str(found_rings_cfg) if found_rings_cfg else ""
+    cfg["tenant_packs_config_resolved"] = str(found_tp_cfg) if found_tp_cfg else ""
     return cfg
 
 
@@ -797,12 +1333,33 @@ def _collect_artifact_plan(
             continue
         src = source_linux_dir / name
         if src.is_file():
-            plan.append((src, waybar_dir / name, 0o644, "waybar", f"waybar/{name}"))
+            dst_wb = waybar_dir / name
+            if name in ("waybar.css", "waybar-unified.css"):
+                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, GargBot, Theme Studio)
+                dst_themed = False
+                if dst_wb.is_file():
+                    try:
+                        dst_themed = dst_wb.read_text(encoding="utf-8", errors="ignore")[:120].startswith("/* GENERATED by ")
+                    except OSError:
+                        dst_themed = False
+                if not dst_themed:
+                    plan.append((src, dst_wb, 0o644, "waybar", f"waybar/{name}"))
+            else:
+                plan.append((src, dst_wb, 0o644, "waybar", f"waybar/{name}"))
             if name == "waybar.jsonc" and top_bar_mode != "single":
                 plan.append((src, waybar_dir / "config.jsonc", 0o644, "waybar", "waybar/config.jsonc"))
             elif name == "waybar.css":
                 theme_wb = home / ".config" / "awnix" / "theme" / "waybar.css"
-                plan.append((src, theme_wb, 0o644, "waybar", "theme/waybar.css"))
+                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, GargBot, Theme Studio)
+                is_themed = False
+                if theme_wb.is_file():
+                    try:
+                        head_wb = theme_wb.read_text(encoding="utf-8", errors="ignore")[:120]
+                        is_themed = head_wb.startswith("/* GENERATED by ")
+                    except OSError:
+                        is_themed = False
+                if not is_themed:
+                    plan.append((src, theme_wb, 0o644, "waybar", "theme/waybar.css"))
 
     for name in HYPR_USER_FILES:
         src = source_linux_dir / name
@@ -918,28 +1475,698 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
     return True
 
 
+DEFAULT_PACK_API_BASE = "https://api.aitherium.com"
+_SKIP_PACK_DIRS = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"})
+_SKIP_PACK_SUFFIXES = frozenset({".pyc", ".pyo", ".tar.gz"})
+
+
+def _read_auth_bearer(home: Path) -> Tuple[str, str]:
+    """Read Bearer token from ``AITHER_API_TOKEN`` or ``~/.aither/auth.json`` (v2 profiles + legacy flat)."""
+    env_tok = (os.environ.get("AITHER_API_TOKEN") or os.environ.get("AITHER_BEARER_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok, "env"
+    auth_doc = _read_json_dict(auth_json_path(home))
+    if isinstance(auth_doc, dict):
+        profiles = auth_doc.get("profiles") if isinstance(auth_doc.get("profiles"), dict) else {}
+        if profiles:
+            active = auth_doc.get("active_profile")
+            order: List[str] = []
+            for pname in (active, "api.aitherium.com::platform", "api.aitherium.com", "portal", "cloud", *profiles.keys()):
+                if isinstance(pname, str) and pname and pname not in order:
+                    order.append(pname)
+            # Prefer non-local Aitherium platform profiles first; fall back to local only if nothing else exists
+            for skip_local in (True, False):
+                for pname in order:
+                    if skip_local and pname == "local":
+                        continue
+                    prof = profiles.get(pname)
+                    if not isinstance(prof, dict):
+                        continue
+                    for key in ("access_token", "token", "id_token", "jwt", "bearer"):
+                        val = str(prof.get(key) or "").strip()
+                        if val:
+                            return val, f"auth.json:{pname}"
+        for key in ("access_token", "token", "id_token", "jwt", "bearer"):
+            val = str(auth_doc.get(key) or "").strip()
+            if val:
+                return val, "auth.json"
+    return "", ""
+
+
+def _resolve_pack_api_base(cfg: Dict[str, Any]) -> str:
+    raw = (
+        str(cfg.get("pack_api_base") or "").strip()
+        or str((cfg.get("desk_tenant") or {}).get("api_host") or "").strip()
+        or str((cfg.get("tenant_entry") or {}).get("api_host") or "").strip()
+        or DEFAULT_PACK_API_BASE
+    )
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    return raw.rstrip("/")
+
+
+def _safe_extract_tar_gz_strip_top(
+    tar_bytes: bytes,
+    dest_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> Tuple[List[str], int]:
+    """Safely extract a gzipped tarball stripping a single top-level directory prefix.
+
+    Rejects symlinks, hardlinks, device nodes, absolute paths, and ``..`` traversal.
+    Returns ``(changed_rel_paths, unchanged_count)``.
+    """
+    changed: List[str] = []
+    unchanged = 0
+    dest_resolved = dest_dir.resolve() if dest_dir.exists() else dest_dir.parent.resolve() / dest_dir.name
+    entries: List[Tuple[str, bytes]] = []
+
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        members = tf.getmembers()
+        raw_parts: List[List[str]] = []
+        for m in members:
+            if m.issym() or m.islnk() or m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                raise ValueError(f"Unsafe tar member type rejected: {m.name}")
+            norm_name = m.name.replace("\\", "/")
+            if norm_name.startswith("/") or norm_name.startswith("~"):
+                raise ValueError(f"Absolute path rejected in tar: {m.name}")
+            parts = [p for p in norm_name.split("/") if p and p != "."]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Path traversal rejected in tar: {m.name}")
+            if m.isfile() and parts:
+                raw_parts.append(parts)
+
+        strip_top = len(raw_parts) > 0 and all(len(p) >= 2 for p in raw_parts) and len({p[0] for p in raw_parts}) == 1
+        for m in members:
+            if not m.isfile():
+                continue
+            parts = [p for p in m.name.replace("\\", "/").split("/") if p and p != "."]
+            if strip_top:
+                parts = parts[1:]
+            if not parts:
+                continue
+            rel = "/".join(parts)
+            target = (dest_dir / rel).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Escaped target dir in tar: {m.name}") from exc
+            fobj = tf.extractfile(m)
+            data = fobj.read() if fobj is not None else b""
+            data = _normalize_bytes(data, Path(rel))
+            entries.append((rel, data))
+
+    for rel, data in entries:
+        dst = dest_dir / rel
+        if dst.is_file():
+            try:
+                if _sha256(dst.read_bytes()) == _sha256(data):
+                    unchanged += 1
+                    continue
+            except OSError:
+                pass
+        changed.append(rel)
+        if not dry_run:
+            _atomic_write_bytes(dst, data, mode=0o644)
+    return changed, unchanged
+
+
+def _sync_dir_atomic(src_root: Path, dst_root: Path, *, dry_run: bool = False) -> Tuple[List[str], int]:
+    """Copy plain non-symlink files from *src_root* to *dst_root* with LF normalization."""
+    changed: List[str] = []
+    unchanged = 0
+    if not src_root.is_dir():
+        return changed, unchanged
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_PACK_DIRS and not (Path(dirpath) / d).is_symlink())
+        for name in sorted(filenames):
+            src = Path(dirpath) / name
+            if src.is_symlink() or not src.is_file():
+                continue
+            if any(name.endswith(suf) for suf in _SKIP_PACK_SUFFIXES):
+                continue
+            rel = src.relative_to(src_root).as_posix()
+            dst = dst_root / rel
+            data = _normalize_bytes(src.read_bytes(), src)
+            if dst.is_file():
+                try:
+                    if _sha256(dst.read_bytes()) == _sha256(data):
+                        unchanged += 1
+                        continue
+                except OSError:
+                    pass
+            changed.append(rel)
+            if not dry_run:
+                _atomic_write_bytes(dst, data, mode=0o644)
+    return changed, unchanged
+
+
+def _sync_desired_manifests_local(home: Path, mono_root: Path, *, dry_run: bool = False) -> List[str]:
+    changed: List[str] = []
+    cfg_dir = home / ".config" / "awnix"
+    for fname in ("rings.yaml", "tenant_packs.yaml"):
+        src = mono_root / "AitherOS" / "config" / fname
+        if not src.is_file():
+            continue
+        dst = cfg_dir / fname
+        data = _normalize_bytes(src.read_bytes(), src)
+        if dst.is_file():
+            try:
+                if _sha256(dst.read_bytes()) == _sha256(data):
+                    continue
+            except OSError:
+                pass
+        changed.append(fname)
+        if not dry_run:
+            _atomic_write_bytes(dst, data, mode=0o644)
+    return changed
+
+
+def _is_approval_granted(home: Path, cfg: Dict[str, Any], approve: bool) -> bool:
+    if approve:
+        return True
+    env_ap = (os.environ.get("AITHER_FLEET_APPROVE") or "").strip().lower()
+    if env_ap in ("1", "true", "yes"):
+        return True
+    marker = _read_json_dict(home / ".aither" / "state" / "fleet-checkin-approved.json")
+    if marker.get("approved") is True and (not marker.get("ring") or marker.get("ring") == cfg.get("ring")):
+        return True
+    return False
+
+
+def sync_tenant_packs_and_skills(
+    home: Path,
+    cfg: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Converge tenant-entitled packs & skills from local monorepo or authenticated Genesis HTTPS."""
+    entry = cfg.get("tenant_entry") if isinstance(cfg.get("tenant_entry"), dict) else {}
+    defaults = cfg.get("tenant_packs_defaults") if isinstance(cfg.get("tenant_packs_defaults"), dict) else {}
+    entitled_packs = [str(p).strip() for p in (entry.get("packs") or ()) if str(p).strip()]
+    entitled_skills = [str(s).strip() for s in (entry.get("skills") or ()) if str(s).strip()]
+    packs_dst_root = home / ".aither" / "packs"
+    skills_dst_root = home / ".aither" / "skills"
+
+    mono_raw = str(cfg.get("monorepo_dir") or "").strip()
+    mono_root = Path(mono_raw).expanduser() if mono_raw else None
+
+    if mono_root is not None and (mono_root / str(defaults.get("packs_source_subdir") or "packs")).is_dir():
+        if not dry_run:
+            _sync_desired_manifests_local(home, mono_root, dry_run=False)
+        packs_src_base = mono_root / str(defaults.get("packs_source_subdir") or "packs")
+        skills_src_base = mono_root / str(defaults.get("skills_source_subdir") or "AitherOS/assets/skills")
+        synced_packs: List[str] = []
+        missing_packs: List[str] = []
+        pack_changed: List[str] = []
+        for pid in entitled_packs:
+            p_src = packs_src_base / pid
+            if not p_src.is_dir():
+                missing_packs.append(pid)
+                continue
+            ch, _ = _sync_dir_atomic(p_src, packs_dst_root / pid, dry_run=dry_run)
+            synced_packs.append(pid)
+            pack_changed.extend(f"{pid}/{c}" for c in ch)
+
+        synced_skills: List[str] = []
+        missing_skills: List[str] = []
+        skill_changed: List[str] = []
+        for sname in entitled_skills:
+            s_src = skills_src_base / sname
+            alt_src = skills_src_base / f"{sname}.skill.md"
+            if s_src.is_file() and not s_src.is_symlink():
+                data = _normalize_bytes(s_src.read_bytes(), s_src)
+                dst = skills_dst_root / s_src.name
+                if not (dst.is_file() and _sha256(dst.read_bytes()) == _sha256(data)):
+                    skill_changed.append(s_src.name)
+                    if not dry_run:
+                        _atomic_write_bytes(dst, data, mode=0o644)
+                synced_skills.append(sname)
+            elif not sname.endswith(".skill.md") and alt_src.is_file() and not alt_src.is_symlink():
+                data = _normalize_bytes(alt_src.read_bytes(), alt_src)
+                dst = skills_dst_root / alt_src.name
+                if not (dst.is_file() and _sha256(dst.read_bytes()) == _sha256(data)):
+                    skill_changed.append(alt_src.name)
+                    if not dry_run:
+                        _atomic_write_bytes(dst, data, mode=0o644)
+                synced_skills.append(sname)
+            elif s_src.is_dir() and (s_src / "SKILL.md").is_file():
+                ch, _ = _sync_dir_atomic(s_src, skills_dst_root / s_src.name, dry_run=dry_run)
+                synced_skills.append(sname)
+                skill_changed.extend(f"{s_src.name}/{c}" for c in ch)
+            else:
+                missing_skills.append(sname)
+
+        p_in_sync = not missing_packs and len(synced_packs) == len(entitled_packs)
+        s_in_sync = not missing_skills and len(synced_skills) == len(entitled_skills)
+        return (
+            {
+                "mode": "local",
+                "status": "converged" if pack_changed else ("in_sync" if p_in_sync else "drifted"),
+                "entitled": entitled_packs,
+                "synced": synced_packs,
+                "missing": missing_packs,
+                "changed_files": pack_changed,
+                "in_sync": p_in_sync,
+            },
+            {
+                "mode": "local",
+                "status": "converged" if skill_changed else ("in_sync" if s_in_sync else "drifted"),
+                "entitled": entitled_skills,
+                "synced": synced_skills,
+                "missing": missing_skills,
+                "changed_files": skill_changed,
+                "in_sync": s_in_sync,
+            },
+        )
+
+    # Remote laptop mode: authenticated HTTPS tarball fetch from Genesis pack_delivery
+    token, token_src = _read_auth_bearer(home)
+    has_tenant_cfg = bool(cfg.get("tenant_packs_config_resolved") or cfg.get("desk_tenant") or cfg.get("pack_api_base"))
+    if not token:
+        existing_packs = [p for p in entitled_packs if (packs_dst_root / p).is_dir()]
+        existing_skills = [s for s in entitled_skills if (skills_dst_root / s).exists() or (skills_dst_root / f"{s}.skill.md").is_file()]
+        status = "degraded_no_auth" if has_tenant_cfg else "unconfigured"
+        return (
+            {
+                "mode": "http",
+                "status": status,
+                "entitled": entitled_packs,
+                "synced": existing_packs,
+                "changed_files": [],
+                "in_sync": False,
+            },
+            {
+                "mode": "http",
+                "status": status,
+                "entitled": entitled_skills,
+                "synced": existing_skills,
+                "changed_files": [],
+                "in_sync": False,
+            },
+        )
+
+    api_base = _resolve_pack_api_base(cfg)
+    opener = http_opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+    resolved_tenant = str(cfg.get("tenant") or "aitherium")
+    resolved_tenant_id = str(cfg.get("tenant_id") or "tnt_aitherium")
+
+    def _http_call(method: str, path: str, timeout: float = 20.0) -> Tuple[int, bytes, Dict[str, str]]:
+        req = urllib.request.Request(
+            f"{api_base}{path}",
+            data=(b"{}" if method == "POST" else None),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "awnix-fleet-checkin/1.0",
+                **({"Content-Type": "application/json"} if method == "POST" else {}),
+            },
+            method=method,
+        )
+        with opener(req, timeout) as resp:
+            hdrs = {k.lower(): v for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
+            return int(getattr(resp, "status", 200)), resp.read(), hdrs
+
+    try:
+        st_code, raw_ent, _ = _http_call("GET", "/v1/packs/tenant-entitlements", timeout=10.0)
+        if 200 <= st_code < 300:
+            ent_doc = json.loads(raw_ent.decode("utf-8", errors="replace"))
+            if isinstance(ent_doc, dict):
+                if ent_doc.get("tenant"):
+                    resolved_tenant = str(ent_doc["tenant"])
+                if ent_doc.get("tenant_id"):
+                    resolved_tenant_id = str(ent_doc["tenant_id"])
+                if isinstance(ent_doc.get("packs"), list):
+                    entitled_packs = [str(p).strip() for p in ent_doc["packs"] if str(p).strip()]
+                if isinstance(ent_doc.get("skills"), list):
+                    entitled_skills = [str(s).strip() for s in ent_doc["skills"] if str(s).strip()]
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return (
+                {"mode": "http", "status": "degraded_no_auth", "entitled": entitled_packs, "synced": [], "in_sync": False, "auth_source": token_src},
+                {"mode": "http", "status": "degraded_no_auth", "entitled": entitled_skills, "synced": [], "in_sync": False, "auth_source": token_src},
+            )
+        if exc.code >= 500:
+            return (
+                {"mode": "http", "status": "offline", "error": f"http_{exc.code}", "entitled": entitled_packs, "synced": [], "in_sync": False},
+                {"mode": "http", "status": "offline", "error": f"http_{exc.code}", "entitled": entitled_skills, "synced": [], "in_sync": False},
+            )
+    except Exception as exc:
+        return (
+            {"mode": "http", "status": "offline", "error": str(exc), "entitled": entitled_packs, "synced": [], "in_sync": False},
+            {"mode": "http", "status": "offline", "error": str(exc), "entitled": entitled_skills, "synced": [], "in_sync": False},
+        )
+
+    synced_packs = []
+    pack_errors: List[str] = []
+    pack_changed = []
+    for pid in entitled_packs:
+        try:
+            code, tar_bytes, hdrs = _http_call("POST", f"/v1/packs/download/{pid}", timeout=25.0)
+            if code != 200:
+                pack_errors.append(f"{pid}:http_{code}")
+                continue
+            want_sha = str(hdrs.get("x-pack-sha256") or "").strip().lower()
+            if want_sha and _sha256(tar_bytes) != want_sha:
+                pack_errors.append(f"{pid}:sha256_mismatch")
+                continue
+            ch, _ = _safe_extract_tar_gz_strip_top(tar_bytes, packs_dst_root / pid, dry_run=dry_run)
+            synced_packs.append(pid)
+            pack_changed.extend(f"{pid}/{c}" for c in ch)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                pack_errors.append(f"{pid}:auth_{exc.code}")
+            else:
+                pack_errors.append(f"{pid}:http_{exc.code}")
+        except Exception as exc:
+            pack_errors.append(f"{pid}:{type(exc).__name__}")
+
+    synced_skills = []
+    skill_errors: List[str] = []
+    skill_changed = []
+    for sname in entitled_skills:
+        try:
+            code, tar_bytes, hdrs = _http_call("POST", f"/v1/packs/skills/download/{sname}", timeout=20.0)
+            if code != 200:
+                skill_errors.append(f"{sname}:http_{code}")
+                continue
+            want_sha = str(hdrs.get("x-pack-sha256") or "").strip().lower()
+            if want_sha and _sha256(tar_bytes) != want_sha:
+                skill_errors.append(f"{sname}:sha256_mismatch")
+                continue
+            ch, _ = _safe_extract_tar_gz_strip_top(tar_bytes, skills_dst_root, dry_run=dry_run)
+            synced_skills.append(sname)
+            skill_changed.extend(ch)
+        except urllib.error.HTTPError as exc:
+            skill_errors.append(f"{sname}:http_{exc.code}")
+        except Exception as exc:
+            skill_errors.append(f"{sname}:{type(exc).__name__}")
+
+    p_in_sync = not pack_errors and len(synced_packs) == len(entitled_packs)
+    s_in_sync = not skill_errors and len(synced_skills) == len(entitled_skills)
+    p_status = "offline" if (pack_errors and not synced_packs and all("URLError" in e or "OSError" in e or "Timeout" in e for e in pack_errors)) else ("converged" if pack_changed else ("in_sync" if p_in_sync else "degraded"))
+    s_status = "offline" if (skill_errors and not synced_skills and all("URLError" in e or "OSError" in e or "Timeout" in e for e in skill_errors)) else ("converged" if skill_changed else ("in_sync" if s_in_sync else "degraded"))
+    return (
+        {
+            "mode": "http",
+            "api_base": api_base,
+            "tenant": resolved_tenant,
+            "tenant_id": resolved_tenant_id,
+            "status": p_status,
+            "entitled": entitled_packs,
+            "synced": synced_packs,
+            "errors": pack_errors,
+            "changed_files": pack_changed,
+            "in_sync": p_in_sync,
+        },
+        {
+            "mode": "http",
+            "api_base": api_base,
+            "tenant": resolved_tenant,
+            "tenant_id": resolved_tenant_id,
+            "status": s_status,
+            "entitled": entitled_skills,
+            "synced": synced_skills,
+            "errors": skill_errors,
+            "changed_files": skill_changed,
+            "in_sync": s_in_sync,
+        },
+    )
+
+
+def check_awzeal_posture(
+    home: Path,
+    cfg: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+    probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Check local ``awzeal`` serving & LoRA posture; return ``not_applicable`` on non-GPU laptops."""
+    awzeal_cfg = cfg.get("awzeal_cfg") if isinstance(cfg.get("awzeal_cfg"), dict) else {}
+    awzeal_enabled = cfg.get("awzeal_enabled")
+    awzeal_port = cfg.get("awzeal_port")
+    models_dir = home / ".local" / "share" / "awnix" / "models"
+    has_local_gguf = models_dir.is_dir() and any(models_dir.glob("AitherZeal-*.gguf"))
+    has_local_bin = (
+        bool(shutil.which("awzeal-d"))
+        if home.resolve() == Path.home().resolve()
+        else (home / ".local" / "bin" / "awzeal-d").is_file()
+    )
+
+    if awzeal_enabled is False or (awzeal_enabled is None and awzeal_port is None and not has_local_gguf and not has_local_bin):
+        return {
+            "status": "not_applicable",
+            "reason": "no_local_awzeal",
+            "loras": {"status": "not_applicable", "synced": [], "present": []},
+            "serve_version": "",
+        }
+
+    loras_spec = awzeal_cfg.get("loras") if isinstance(awzeal_cfg.get("loras"), list) else None
+    cfg_model_file = str(awzeal_cfg.get("model_file") or "").strip() or None
+    lora_sync = sync_awzeal_loras(home, dry_run=dry_run, loras_spec=loras_spec, model_file=cfg_model_file)
+
+    serve_rel = str(awzeal_cfg.get("serve_script") or "AitherOS/dev/benchmarks/awzeal_unified/engine/awzeal_qwen4_v2_serve.py")
+    serve_version = ""
+    mono_raw = str(cfg.get("monorepo_dir") or "").strip()
+    if mono_raw:
+        sp = Path(mono_raw).expanduser() / serve_rel
+        if sp.is_file():
+            serve_version = _sha256(sp.read_bytes())[:12]
+
+    port = int(awzeal_port or 8124)
+    if probe_fn is not None:
+        healthy, health_doc = probe_fn(port)
+    else:
+        healthy = False
+        health_doc = {}
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+                healthy = 200 <= resp.status < 300
+                health_doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            health_doc = {"error": str(exc)}
+
+    status = "in_sync" if healthy else "offline"
+    if lora_sync.get("status") == "error":
+        status = "drifted"
+    return {
+        "status": status,
+        "port": port,
+        "healthy": healthy,
+        "health": health_doc,
+        "serve_script": serve_rel,
+        "serve_version": serve_version,
+        "model_file": str(awzeal_cfg.get("model_file") or ""),
+        "loras": lora_sync,
+    }
+
+
+def _parse_bootc_status(raw_json: str) -> Dict[str, Any]:
+    try:
+        doc = json.loads(raw_json)
+    except ValueError:
+        return {"bootc_available": False, "actual_lane": None, "staged_lane": None}
+    if not isinstance(doc, dict):
+        return {"bootc_available": False, "actual_lane": None, "staged_lane": None}
+    status = doc.get("status") if isinstance(doc.get("status"), dict) else doc
+    booted = (((status.get("booted") or {}).get("image") or {}).get("image") or {}).get("image")
+    staged = (((status.get("staged") or {}).get("image") or {}).get("image") or {}).get("image")
+    return {
+        "bootc_available": True,
+        "actual_lane": str(booted).strip() if booted else None,
+        "staged_lane": str(staged).strip() if staged else None,
+    }
+
+
+def check_bootc_lane(
+    cfg: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+    converge_os: bool = False,
+    approved: bool = False,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Dict[str, Any]:
+    """Inspect ``bootc status --json`` and optionally stage ``bootc switch`` when permitted."""
+    expected_lane = str(cfg.get("bootc_image") or "").strip()
+    if not shutil.which("bootc"):
+        return {
+            "bootc_available": False,
+            "expected_lane": expected_lane,
+            "actual_lane": None,
+            "staged_lane": None,
+            "drifted": False,
+            "status": "unavailable",
+        }
+    rc, out, err = run_cmd(["bootc", "status", "--json"], timeout=10)
+    if rc != 0 or not out.strip():
+        return {
+            "bootc_available": False,
+            "expected_lane": expected_lane,
+            "actual_lane": None,
+            "staged_lane": None,
+            "drifted": False,
+            "status": "unavailable",
+            "detail": err,
+        }
+    parsed = _parse_bootc_status(out)
+    actual_lane = parsed.get("actual_lane")
+    staged_lane = parsed.get("staged_lane")
+    drifted = bool(expected_lane and actual_lane and actual_lane != expected_lane and staged_lane != expected_lane)
+    switched = False
+    switch_detail = ""
+    want_switch = bool(converge_os or cfg.get("bootc_auto_switch"))
+    if want_switch and drifted and not dry_run:
+        if cfg.get("approval_required") and not approved:
+            switch_detail = "approval_required"
+        elif cfg.get("auto_converge"):
+            rc_sw, _, err_sw = run_cmd(["bootc", "switch", "--quiet", expected_lane], timeout=60)
+            if rc_sw == 0:
+                switched = True
+                staged_lane = expected_lane
+                drifted = False
+            else:
+                switch_detail = err_sw or f"rc={rc_sw}"
+
+    status = "gated" if (cfg.get("approval_required") and drifted and not approved) else ("drifted" if drifted else "in_sync")
+    return {
+        "bootc_available": True,
+        "expected_lane": expected_lane,
+        "actual_lane": actual_lane,
+        "staged_lane": staged_lane,
+        "drifted": drifted,
+        "switched": switched,
+        "switch_detail": switch_detail,
+        "status": status,
+    }
+
+
+def _find_awdk_python(home: Path) -> str:
+    """Locate the Python interpreter that has ``adk`` installed (uv tool venv first)."""
+    uv_py = home / ".local" / "share" / "uv" / "tools" / "awdk" / "bin" / "python"
+    if uv_py.is_file() and os.access(uv_py, os.X_OK):
+        return str(uv_py)
+    for cand in ("python3", "python3.13", "python3.12", "python3.11"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return "/usr/bin/python3"
+
+
+def _is_broken_legacy_mcp_spec(spec: Any) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    args = spec.get("args") or []
+    if not isinstance(args, list):
+        return False
+    joined = " ".join(str(a) for a in args)
+    return any(
+        bad in joined
+        for bad in (
+            "adk.harnesses.fusion_mcp",
+            "adk.harnesses.router_mcp",
+            "adk.harnesses.local_mcp",
+            "mcp --awsh",
+        )
+    )
+
+
+def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[bool, Path]:
+    """Ensure Antigravity (`agy`) has working sovereign AitherOS MCP servers without clobbering user entries."""
+    cfg_path = home / ".gemini" / "antigravity" / "mcp_config.json"
+    existing: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        except Exception:
+            existing = {}
+    servers = existing.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        existing["mcpServers"] = servers
+
+    py3_bin = shutil.which("python3") or "/usr/bin/python3"
+    awdk_py = _find_awdk_python(home)
+    plugins_dir = home / ".gemini" / "config" / "plugins"
+    router_url = os.environ.get("AITHER_ROUTER_URL", "https://100.64.0.2:8150").strip() or "https://100.64.0.2:8150"
+
+    desired: Dict[str, Dict[str, Any]] = {
+        "aitheros-awsh": {
+            "command": awdk_py,
+            "args": ["-m", "adk.harnesses.mcp_stdio"],
+        },
+        "aither-local": {
+            "command": awdk_py,
+            "args": ["-m", "adk.awdelegate", "--mcp"],
+        },
+        "aither-mail": {
+            "command": awdk_py,
+            "args": ["-m", "adk.harnesses.mail_mcp"],
+        },
+        "aitherium": {
+            "url": "https://mcp.aitherium.com/mcp",
+        },
+    }
+    fusion_srv = plugins_dir / "aither-fusion-copilot" / "mcp_server.py"
+    if fusion_srv.is_file() or "aither-fusion-copilot" not in servers or _is_broken_legacy_mcp_spec(servers.get("aither-fusion-copilot")):
+        desired["aither-fusion-copilot"] = {
+            "command": py3_bin,
+            "args": [str(fusion_srv)],
+            "env": {
+                "AITHER_ROUTER_URL": router_url,
+                "AITHER_FUSION_PRESET": "sovereign",
+            },
+        }
+    router_srv = plugins_dir / "aither-router" / "mcp_server.py"
+    if router_srv.is_file() or "aither-router" not in servers or _is_broken_legacy_mcp_spec(servers.get("aither-router")):
+        desired["aither-router"] = {
+            "command": py3_bin,
+            "args": [str(router_srv)],
+            "env": {
+                "AITHER_ROUTER_URL": router_url,
+            },
+        }
+
+    changed = False
+    for name, spec in desired.items():
+        if name not in servers or _is_broken_legacy_mcp_spec(servers.get(name)):
+            if servers.get(name) != spec:
+                servers[name] = spec
+                changed = True
+    if changed and not dry_run:
+        _atomic_write_json(cfg_path, existing)
+    return changed, cfg_path
+
+
 def run_checkin(
     *,
     trigger: str = "timer",
     source_dir: Optional[Path] = None,
     dry_run: bool = False,
     force: bool = False,
+    approve: bool = False,
+    monorepo_dir: Optional[Path] = None,
+    converge_os: bool = False,
     home: Optional[Path] = None,
     run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
     heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one idempotent pull-and-converge checkin pass.
 
     Returns ``(exit_code, receipt_dict)``.
-    Exit codes: ``0`` converged/up_to_date/disabled, ``2`` offline/unreachable, ``1`` hard error.
+    Exit codes: ``0`` converged/up_to_date/disabled/approval_required, ``2`` offline/unreachable, ``1`` hard error.
     """
     h = _home(home)
-    cfg = load_config(h)
+    cfg = load_config(h, monorepo_dir=monorepo_dir)
     ts = now_iso()
     rc_path = receipt_path(h)
     pack_info = inspect_openaw_pack(h)
     host = socket.gethostname()
     user = os.environ.get("USER") or h.name
+    approved = _is_approval_granted(h, cfg, approve)
 
     if not cfg["enabled"] and not force:
         receipt: Dict[str, Any] = {
@@ -952,10 +2179,46 @@ def run_checkin(
             "repo_url": cfg["repo_url"],
             "branch": cfg["branch"],
             "ring": cfg.get("ring", ""),
+            "tenant": cfg.get("tenant", "aitherium"),
+            "tenant_id": cfg.get("tenant_id", "tnt_aitherium"),
+            "approval_required": bool(cfg.get("approval_required", False)),
             "changed_files": [],
             "unchanged_count": 0,
             "reloaded_units": [],
             "openaw_pack": pack_info,
+        }
+        if not dry_run:
+            _atomic_write_json(rc_path, receipt)
+        return 0, receipt
+
+    if cfg.get("approval_required") and not approved:
+        awzeal_snap = check_awzeal_posture(h, cfg, dry_run=True, probe_fn=awzeal_probe_fn)
+        bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
+        packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
+        receipt = {
+            "ok": True,
+            "status": "approval_required",
+            "dry_run": dry_run,
+            "trigger": trigger,
+            "hostname": host,
+            "user": user,
+            "timestamp": ts,
+            "repo_url": cfg["repo_url"],
+            "branch": cfg["branch"],
+            "ring": cfg.get("ring", ""),
+            "tenant": cfg.get("tenant", "aitherium"),
+            "tenant_id": cfg.get("tenant_id", "tnt_aitherium"),
+            "approval_required": True,
+            "approved": False,
+            "git_rev": "",
+            "changed_files": [],
+            "unchanged_count": 0,
+            "reloaded_units": [],
+            "openaw_pack": pack_info,
+            "packs": packs_snap,
+            "skills": skills_snap,
+            "awzeal": awzeal_snap,
+            "bootc": bootc_snap,
         }
         if not dry_run:
             _atomic_write_json(rc_path, receipt)
@@ -1113,7 +2376,11 @@ def run_checkin(
                 if line.startswith("CHROMIUM_USER_FLAGS="):
                     val = line.split("=", 1)[1].replace("$HOME", str(h))
                     run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
-                    break
+                elif line.startswith(("GDK_DISABLE=", "AWDESK_DISABLE_ORB=", "AWDESK_DISABLE_CARD_TOASTS=")):
+                    k, v = line.split("=", 1)
+                    v = v.strip()
+                    if v:
+                        run_cmd(["systemctl", "--user", "set-environment", f"{k}={v}"], timeout=10, env=s_env)
         if systemd_changed:
             rc_dr, _, _ = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
             if rc_dr == 0:
@@ -1158,6 +2425,18 @@ def run_checkin(
                     rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-v2-5070.service"], timeout=15, env=s_env)
                     if rc_az_en == 0:
                         reloaded_units.append("awzeal-v2-5070.service(started)")
+
+        # Auto-enable & start awsh-harness-tailnet.service whenever tailscale + socat are installed
+        if (
+            shutil.which("tailscale")
+            and shutil.which("socat")
+            and (h / ".config" / "systemd" / "user" / "awsh-harness-tailnet.service").is_file()
+        ):
+            rc_ht, out_ht, _ = run_cmd(["systemctl", "--user", "is-active", "awsh-harness-tailnet.service"], timeout=10, env=s_env)
+            if rc_ht != 0 or out_ht.strip() != "active":
+                rc_ht_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awsh-harness-tailnet.service"], timeout=15, env=s_env)
+                if rc_ht_en == 0:
+                    reloaded_units.append("awsh-harness-tailnet.service(started)")
 
         if wake_changed and trigger != "wake":
             rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
@@ -1206,6 +2485,7 @@ def run_checkin(
         detached_restarts = (
             ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
             ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
+            ("awnix_activity_rings.py", r"awnix-mmo-hotbar($| )"),
             ("awnix-layout-mode", r"awnix-layout-mode watch"),
             ("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"),
         )
@@ -1268,11 +2548,60 @@ def run_checkin(
                         start_new_session=True,
                     )
 
-    lora_sync = sync_awzeal_loras(h, dry_run=dry_run)
+    # Sync Antigravity (`agy`) MCP config non-destructively when agy is installed or ~/.gemini/antigravity exists
+    if (h / ".gemini" / "antigravity").is_dir() or (h / ".local" / "bin" / "agy").is_file() or shutil.which("agy"):
+        agy_changed, _ = sync_antigravity_mcp_config(h, dry_run=dry_run)
+        if agy_changed:
+            changed_files.append("antigravity/mcp_config.json")
+
+    awzeal_cfg = cfg.get("awzeal_cfg") if isinstance(cfg.get("awzeal_cfg"), dict) else {}
+    loras_spec = awzeal_cfg.get("loras") if isinstance(awzeal_cfg.get("loras"), list) else None
+    cfg_model_file = str(awzeal_cfg.get("model_file") or "").strip() or None
+    lora_sync = sync_awzeal_loras(h, dry_run=dry_run, loras_spec=loras_spec, model_file=cfg_model_file)
     for lname in lora_sync.get("synced") or []:
         changed_files.append(f"loras/{lname}")
 
-    status = "converged" if changed_files else "up_to_date"
+    awdive_repo_cfg = str(cfg.get("awdive_repo_url") or "").strip()
+    is_remote_checkin = str(cfg.get("repo_url") or "").startswith(("http://", "https://", "git@"))
+    if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin):
+        awdive_sync = sync_awdive(
+            h,
+            dry_run=dry_run,
+            repo_url=awdive_repo_cfg or DEFAULT_AWDIVE_REPO_URL,
+            branch=str(cfg.get("awdive_branch") or DEFAULT_AWDIVE_BRANCH),
+        )
+    else:
+        awdive_sync = {"status": "skipped_local_repo", "changed": []}
+    for dname in awdive_sync.get("changed") or []:
+        changed_files.append(dname)
+
+    packs_sync, skills_sync = sync_tenant_packs_and_skills(
+        h,
+        cfg,
+        dry_run=dry_run,
+        http_opener=http_opener,
+    )
+    awzeal_posture = check_awzeal_posture(
+        h,
+        cfg,
+        dry_run=dry_run,
+        probe_fn=awzeal_probe_fn,
+    )
+    bootc_lane = check_bootc_lane(
+        cfg,
+        dry_run=dry_run,
+        converge_os=converge_os,
+        approved=approved,
+        run_cmd=run_cmd,
+    )
+
+    any_plane_changed = bool(
+        changed_files
+        or packs_sync.get("changed_files")
+        or skills_sync.get("changed_files")
+        or bootc_lane.get("switched")
+    )
+    status = "converged" if any_plane_changed else "up_to_date"
     receipt = {
         "ok": True,
         "status": status,
@@ -1284,6 +2613,10 @@ def run_checkin(
         "repo_url": cfg["repo_url"],
         "branch": cfg["branch"],
         "ring": cfg.get("ring", ""),
+        "tenant": str(packs_sync.get("tenant") or cfg.get("tenant", "aitherium")),
+        "tenant_id": str(packs_sync.get("tenant_id") or cfg.get("tenant_id", "tnt_aitherium")),
+        "approval_required": bool(cfg.get("approval_required", False)),
+        "approved": approved,
         "preserve_top_bar_single": top_bar_mode == "single",
         "layout_mode": layout_mode,
         "prev_git_rev": prev_rev,
@@ -1294,7 +2627,12 @@ def run_checkin(
         "reloaded_units": reloaded_units,
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
+        "packs": packs_sync,
+        "skills": skills_sync,
+        "awzeal": awzeal_posture,
+        "bootc": bootc_lane,
         "awzeal_loras": lora_sync,
+        "awdive": awdive_sync,
         "awsettings_pull": awsettings_pull,
     }
 
@@ -1427,8 +2765,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_run = sub.add_parser("run", help="Pull latest Aitherium/aitheros-ui and converge changed files")
     p_run.add_argument("--trigger", default="manual", help="Trigger label (boot|timer|wake|network_reconnect|manual)")
     p_run.add_argument("--source-dir", default="", help="Optional local aitheros-ui checkout instead of git pull")
+    p_run.add_argument("--monorepo-dir", default="", help="Optional local AitherOS-Fresh checkout for packs/skills/manifests")
     p_run.add_argument("--dry-run", action="store_true", help="Compute diff without modifying disk or restarting units")
     p_run.add_argument("--force", action="store_true", help="Run even if disabled in settings")
+    p_run.add_argument("--approve", action="store_true", help="Explicitly approve prod/approval-gated convergence")
+    p_run.add_argument("--converge-os", action="store_true", help="Stage bootc switch when OS lane is drifted")
 
     sub.add_parser("status", help="Show active config and last fleet-checkin receipt")
     sub.add_parser("enable", help="Enable automatic pull-based fleet checkin")
@@ -1462,11 +2803,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return watch_wake_loop()
 
     src_arg = Path(args.source_dir) if getattr(args, "source_dir", "") else None
+    mono_arg = Path(args.monorepo_dir) if getattr(args, "monorepo_dir", "") else None
     code, receipt = run_checkin(
         trigger=getattr(args, "trigger", "manual"),
         source_dir=src_arg,
         dry_run=bool(getattr(args, "dry_run", False)),
         force=bool(getattr(args, "force", False)),
+        approve=bool(getattr(args, "approve", False)),
+        monorepo_dir=mono_arg,
+        converge_os=bool(getattr(args, "converge_os", False)),
     )
     if (
         code == 0

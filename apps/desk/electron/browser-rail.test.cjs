@@ -602,3 +602,16 @@ test("the rail carries Rooms (toggles the dock) and Pages (AitherOne in the Work
   assert.match(win, /new URL\("\/companyroom", internal\.onlineUrl\(\)\)/, "the pane is /companyroom on the Online host");
   assert.match(win, /createPageView\("hosted", \{ paneId: null, partition \}, partition\)/, "on the Online session");
 });
+
+test("narrow floating window (720x480) auto-collapses rail & panel so the center page is never crushed", () => {
+  const narrow = rail.railLayout({ width: 720, height: 480 }, { chromeHeight: 78, railWidth: 248, panelWidth: 340 });
+  assert.equal(narrow.rail.width, rail.RAIL_COLLAPSED_WIDTH, "left rail folds to icon width below breakpoint");
+  assert.equal(narrow.panel.width, 0, "right assistant panel steps aside rather than crushing the center Inbox");
+  assert.ok(narrow.page.width >= 600, `center page stays wide and readable (got ${narrow.page.width}px)`);
+  assert.equal(narrow.avatar, null, "docked avatar stays hidden when rail is auto-collapsed");
+
+  const medium = rail.railLayout({ width: 920, height: 620 }, { chromeHeight: 78, railWidth: 248, panelWidth: 340 });
+  assert.equal(medium.rail.width, rail.RAIL_COLLAPSED_WIDTH);
+  assert.ok(medium.page.width >= rail.PAGE_MIN_WIDTH);
+  assert.ok(medium.panel.width >= rail.PANEL_MIN);
+});

@@ -1,4 +1,4 @@
-"""Tests for native Aither MicroSec desktop surface (awnix + awdesk + AitherOne + fleet-checkin)."""
+"""Wave 8 tests: native MicroSec inside awnix Mission Control (:9446), Control Center, Doctor & Rolodex v22/v6."""
 
 from __future__ import annotations
 
@@ -7,21 +7,23 @@ import http.server
 import importlib.machinery
 import importlib.util
 import json
-import re
 import socket
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict
 
 import pytest
 
 LINUX_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = LINUX_DIR.parent.parent
 PALETTE_BIN = LINUX_DIR / "awnix-palette"
-SERVER_BIN = LINUX_DIR / "awnix-aitherone-server"
+MC_SERVER_BIN = LINUX_DIR / "awnix-mission-control-server"
+MC_LAUNCHER_BIN = LINUX_DIR / "awnix-mission-control"
+CC_BIN = LINUX_DIR / "awnix-control-center"
+DOCTOR_BIN = LINUX_DIR / "awnix-doctor"
 CHECKIN_BIN = LINUX_DIR / "awnix-fleet-checkin"
+AITHERONE_BIN = LINUX_DIR / "awnix-aitherone-server"
 DESKTOP_FILE = LINUX_DIR / "aither-microsec.desktop"
 ENCASING_SHELL = REPO_ROOT / "apps" / "desk" / "electron" / "encasing-shell.cjs"
 UI_DIR = LINUX_DIR / "aitherone-ui"
@@ -37,112 +39,101 @@ def _load_mod(name: str, path: Path):
     return mod
 
 
-def test_awnix_palette_rolodex_v21_microsec_and_tenant_hygiene():
-    mod = _load_mod("awnix_palette_microsec_test", PALETTE_BIN)
-    assert mod.ROLODEX_SCHEMA_VERSION == 21
+def test_aitherone_stays_pure_office_suite_without_microsec_tab():
+    one_html = (UI_DIR / "one.html").read_text(encoding="utf-8")
+    one_js = (UI_DIR / "one.js").read_text(encoding="utf-8")
+    a1_srv = AITHERONE_BIN.read_text(encoding="utf-8")
+    assert 'data-tab="microsec"' not in one_html
+    assert 'id="panel-microsec"' not in one_html
+    assert "/api/microsec/" not in one_js
+    assert "/api/microsec/" not in a1_srv
+
+
+def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
+    mod = _load_mod("awnix_palette_w8_test", PALETTE_BIN)
+    assert mod.ROLODEX_SCHEMA_VERSION == 22
 
     by_id = {it["id"]: it for it in mod.DEFAULT_AWNIX_ROLODEX}
     assert "microsec" in by_id
     card = by_id["microsec"]
     assert card["title"] == "Aither MicroSec"
     assert card["target"] == "microsec"
-    assert card["deck"] == "Ops"
+    assert ":9446" in card["subtitle"]
+    assert ":8224" not in card["subtitle"]
     assert "dark matters" not in json.dumps(card).lower()
 
-    # Upgrading from v20 auto-merges Aither MicroSec while preserving user entries
-    v20_items = [it for it in mod.DEFAULT_AWNIX_ROLODEX if it["id"] != "microsec"]
-    migrated = mod.migrate_rolodex_list(v20_items, version=20, customer_tenant=False)
-    assert any(it["id"] == "microsec" for it in migrated)
-
-    # Customer tenant (tnt_garg) keeps Aither MicroSec and strips Dark Matters / Saga
-    garg_migrated = mod.migrate_rolodex_list(v20_items, version=20, customer_tenant=True)
-    garg_ids = {it["id"] for it in garg_migrated}
-    assert "microsec" in garg_ids
-    assert "darkmatters" not in garg_ids
-    assert "saga-studio" not in garg_ids
+    # Upgrading from v21 rewrites stale :8224 subtitle to Mission Control :9446
+    v21_items = [
+        {"id": "microsec", "title": "Aither MicroSec", "subtitle": "Old (:8224/#microsec)", "kind": "app", "target": "microsec", "deck": "Ops"}
+    ]
+    migrated = mod.migrate_rolodex_list(v21_items, version=21, customer_tenant=True)
+    m_by_id = {it["id"]: it for it in migrated}
+    assert "microsec" in m_by_id
+    assert ":9446" in m_by_id["microsec"]["subtitle"]
+    assert "darkmatters" not in m_by_id
+    assert "saga-studio" not in m_by_id
 
     cmd = mod.rolodex_cmd_for_item(card)
-    assert "#microsec" in cmd or "app.aitherium.com/microsec" in cmd
+    assert ("awnix-mission-control" in cmd and "--view security" in cmd) or "127.0.0.1:9446/?view=security" in cmd
+    assert "8224" not in cmd
     assert "/home/wzns" not in cmd
 
-    hits = {r["id"] for r in mod.headless_search("microsec")}
+    hits = {r["id"]: r for r in mod.headless_search("microsec")}
     assert "ctrl-microsec" in hits
+    assert "awnix-mission-control --view security" in hits["ctrl-microsec"]["cmd"]
 
 
-def test_awdesk_encasing_shell_rolodex_v5_microsec_and_node_syntax():
+def test_awdesk_rolodex_v6_and_desktop_launcher_doorways():
     src = ENCASING_SHELL.read_text(encoding="utf-8")
-    assert "const ROLODEX_SCHEMA_VERSION = 5;" in src
+    assert "const ROLODEX_SCHEMA_VERSION = 6;" in src
     assert 'id: "microsec"' in src
-    assert 'title: "Aither MicroSec"' in src
-    assert 'if (t === "microsec")' in src
-    assert 'if (cmd === "app.microsec")' in src
-    assert "https://app.aitherium.com/microsec" in src
-    assert "http://127.0.0.1:8224/aitherone#microsec" in src
+    assert "https://aitherium.com/os/?app=workspace-admin&section=security" in src
+    assert "http://127.0.0.1:9446/?view=security" in src
+    assert "8224/aitherone#microsec" not in src
     assert "/home/wzns" not in src
 
     proc = subprocess.run(["node", "--check", str(ENCASING_SHELL)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
 
-
-def test_desktop_entry_and_ui_assets_valid_and_portable():
-    assert DESKTOP_FILE.is_file()
     txt = DESKTOP_FILE.read_text(encoding="utf-8")
     assert "[Desktop Entry]" in txt
     assert "Name=Aither MicroSec" in txt
-    assert "awnix-aitherone" in txt
-    assert "#microsec" in txt
-    assert "https://aitherium.com/os/?app=microsec" in txt
-    assert "Terminal=false" in txt
+    assert "awnix-mission-control" in txt
+    assert "--view security" in txt
+    assert "awnix-aitherone" not in txt
+    assert "8224" not in txt
     assert "/home/wzns" not in txt
     assert "\r\n" not in txt
 
-    one_html = (UI_DIR / "one.html").read_text(encoding="utf-8")
-    one_js = (UI_DIR / "one.js").read_text(encoding="utf-8")
-    assert 'data-tab="microsec"' in one_html
-    assert 'id="panel-microsec"' in one_html
-    assert 'id="btn-ms-sync"' in one_html
-    assert "https://app.aitherium.com/microsec" in one_html
-    assert "https://aitherium.com/os/?app=microsec" in one_html
-    assert "/api/microsec/status" in one_js
-    assert "/api/microsec/sync" in one_js
 
-    proc = subprocess.run(["node", "--check", str(UI_DIR / "one.js")], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
-
-
-def test_fleet_checkin_distributes_microsec_desktop_palette_and_aitherone(tmp_path: Path):
-    mod = _load_mod("awnix_fleet_checkin_microsec_test", CHECKIN_BIN)
-    assert "awnix-palette" in mod.BIN_FILES
-    assert "awnix-aitherone" in mod.BIN_FILES
-    assert "awnix-aitherone-server" in mod.BIN_FILES
-
+def test_fleet_checkin_distributes_all_wave8_microsec_management_binaries(tmp_path: Path):
+    mod = _load_mod("awnix_fleet_checkin_w8_test", CHECKIN_BIN)
     plan = mod._collect_artifact_plan(LINUX_DIR, home=tmp_path)
     labels = {item[4] for item in plan}
-    assert "desktop/aither-microsec.desktop" in labels
-    assert "bin/awnix-palette" in labels
-    assert "bin/awnix-aitherone" in labels
-    assert "bin/awnix-aitherone-server" in labels
-    assert "ui/one.html" in labels
-    assert "ui/one.js" in labels
-    assert "ui/one.css" in labels
+    for req in (
+        "bin/awnix-mission-control",
+        "bin/awnix-mission-control-server",
+        "bin/awnix-control-center",
+        "bin/awnix-doctor",
+        "bin/awnix-palette",
+        "bin/awnix-aitherone-server",
+        "desktop/aither-microsec.desktop",
+        "ui/one.html",
+        "ui/one.js",
+        "ui/one.css",
+    ):
+        assert req in labels, f"missing {req}"
 
 
-def test_aitherone_microsec_api_local_first_fail_soft_and_prod_guard(
+def test_mission_control_microsec_routes_ops_fleet_and_409_prod_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    srv_mod = _load_mod("awnix_aitherone_microsec_test", SERVER_BIN)
-
+    mc = _load_mod("awnix_mc_w8_test", MC_SERVER_BIN)
     fake_home = tmp_path / "home"
     (fake_home / ".aither").mkdir(parents=True)
-    (fake_home / ".local" / "state" / "aitheros").mkdir(parents=True)
     (fake_home / ".config" / "awnix").mkdir(parents=True)
+    (fake_home / ".local" / "state" / "aitheros").mkdir(parents=True)
 
-    # Plant an auth token to verify it is NEVER leaked in API responses
-    secret_tok = "tok_super_secret_do_not_leak_998877"
-    (fake_home / ".aither" / "auth.json").write_text(
-        json.dumps({"active_profile": "api.aitherium.com", "profiles": {"api.aitherium.com": {"access_token": secret_tok}}}),
-        encoding="utf-8",
-    )
     (fake_home / ".aither" / "desk-tenant.json").write_text(
         json.dumps({"tenant_id": "tnt_garg", "brand": "GargBot", "theme": "gargbot"}),
         encoding="utf-8",
@@ -151,102 +142,122 @@ def test_aitherone_microsec_api_local_first_fail_soft_and_prod_guard(
         json.dumps({"ring": "prod", "approval_required": True, "branch": "release"}),
         encoding="utf-8",
     )
-    (fake_home / ".local" / "state" / "aitheros" / "ring-converge-state.json").write_text(
-        json.dumps({"ring": "prod", "last_checkin_utc": "2026-12-15T18:00:00Z"}),
-        encoding="utf-8",
-    )
 
     rules_dir = tmp_path / "microsec-rules"
-    mode_file = tmp_path / "microsec-rules.mode.json"
-
-    monkeypatch.setattr(srv_mod, "DATA_DIR", tmp_path / "aitherone-data")
-    monkeypatch.setattr(srv_mod, "DB_PATH", tmp_path / "aitherone-data" / "aitherone.db")
-    monkeypatch.setattr(srv_mod, "UI_ASSETS_DIR", UI_DIR)
-    monkeypatch.setattr(srv_mod, "MICROSEC_RULES_DIR", rules_dir)
-    monkeypatch.setattr(srv_mod, "MICROSEC_MODE_FILE", mode_file)
-    monkeypatch.setattr(srv_mod, "THREAT_FEED_API_BASE", "http://127.0.0.1:1")
-    monkeypatch.setenv("AITHER_THREAT_FEED_URL", "http://127.0.0.1:1")
-    monkeypatch.setenv("HOME", str(fake_home))
-
-    # 1. Fail-soft when rules directory is absent
-    st_missing = srv_mod.microsec_get_status(home=fake_home)
-    assert st_missing["ok"] is True
-    assert st_missing["tenant_id"] == "tnt_garg"
-    assert st_missing["brand"] == "GargBot"
-    assert st_missing["awseal_status"] == "missing"
-    assert st_missing["mode"] == "unconfigured"
-    assert st_missing["has_auth_token"] is True
-    assert secret_tok not in json.dumps(st_missing)
-
-    # 2. Populate local rules + mode.json and spin up live HTTP server on ephemeral port
-    rules_dir.mkdir(parents=True)
+    rules_dir.mkdir()
     (rules_dir / "manifest.json").write_text(
-        json.dumps({
-            "bundle_id": "mpb-20261215T171945Z-test1234",
-            "rules_count": 2,
-            "advisory_ids": ["AITH-ADV-2026-0001", "AITH-ADV-2026-0002"],
-            "created_utc": "2026-12-15T17:19:45Z",
-        }),
+        json.dumps({"bundle_id": "mpb-20261215-w8", "rules_count": 2, "advisory_ids": ["ADV-1", "ADV-2"]}),
         encoding="utf-8",
     )
     (rules_dir / "active_rules.json").write_text(
         json.dumps([
-            {"id": "R-1", "advisory_id": "AITH-ADV-2026-0001", "severity": "CRITICAL", "action": "block", "title": "Block RCE"},
-            {"id": "R-2", "advisory_id": "AITH-ADV-2026-0002", "severity": "HIGH", "action": "block", "title": "Block Escape"},
+            {"id": "R1", "advisory_id": "ADV-1", "severity": "CRITICAL", "action": "drop_and_alert", "title": "Block RCE"},
+            {"id": "R2", "advisory_id": "ADV-2", "severity": "HIGH", "action": "drop_and_alert", "title": "Block Exfil"},
         ]),
         encoding="utf-8",
     )
     (rules_dir / "awseal.json").write_text(
-        json.dumps({"tree_digest": "abcd1234", "public_key": "3249be9b", "subject": "test-bundle", "files": {"manifest.json": "aa"}}),
+        json.dumps({"signature": "sig1", "tree_digest": "dig1", "public_key": "pub1"}),
         encoding="utf-8",
     )
+    mode_file = tmp_path / "microsec-rules.mode.json"
     mode_file.write_text(
-        json.dumps({"mode": "enforce", "bundle_id": "mpb-20261215T171945Z-test1234", "rules_count": 2, "updated_utc": "2026-12-15T17:19:45Z"}),
+        json.dumps({"mode": "shadow", "bundle_id": "mpb-20261215-w8", "rules_count": 2}),
         encoding="utf-8",
     )
+    elf_bin = tmp_path / "awzeal-microsec"
+    hdr = bytearray(64)
+    hdr[0:4] = b"\x7fELF"
+    hdr[4] = 2
+    hdr[5] = 1
+    elf_bin.write_bytes(bytes(hdr))
+    elf_bin.chmod(0o755)
+
+    monkeypatch.setattr(mc, "MICROSEC_RULES_DIR", rules_dir)
+    monkeypatch.setattr(mc, "MICROSEC_MODE_FILE", mode_file)
+    monkeypatch.setattr(mc, "MICROSEC_BIN_PATH", elf_bin)
+    monkeypatch.setattr(mc, "THREAT_FEED_API_BASE", "http://127.0.0.1:1")
+    monkeypatch.setenv("AITHER_THREAT_FEED_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("HOME", str(fake_home))
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
 
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), srv_mod.AitherOneHandler)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), mc.MCHandler)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        for route in ("/security", "/?view=security"):
+            conn.request("GET", route)
+            r = conn.getresponse()
+            html_txt = r.read().decode("utf-8")
+            assert r.status == 200
+            assert 'data-awnix-native-hub="security"' in html_txt
+            assert "MicroSec Shield &amp; Patches" in html_txt or "MicroSec Shield & Patches" in html_txt
+            assert "btn-ms-sync" in html_txt
+
+        conn.request("GET", "/fleet")
+        rf = conn.getresponse()
+        fleet_html = rf.read().decode("utf-8")
+        assert rf.status == 200
+        assert "<th>MicroSec</th>" in fleet_html
+
         conn.request("GET", "/api/microsec/status")
-        r = conn.getresponse()
-        body = json.loads(r.read().decode("utf-8"))
-        assert r.status == 200
-        assert body["ok"] is True
-        assert body["rules_count"] == 2
-        assert body["mode"] == "enforce"
-        assert body["bundle_id"] == "mpb-20261215T171945Z-test1234"
-        assert len(body["rules"]) == 2
-        assert body["last_pull_on_wake_sync"] == "2026-12-15T18:00:00Z"
-        assert body["console_url"] == "https://app.aitherium.com/microsec"
-        assert body["os_console_url"] == "https://aitherium.com/os/?app=microsec"
-        assert secret_tok not in json.dumps(body)
+        rs = conn.getresponse()
+        st = json.loads(rs.read().decode("utf-8"))
+        assert rs.status == 200
+        assert st["ok"] is True
+        assert st["tenant_id"] == "tnt_garg"
+        assert st["rules_count"] == 2
+        assert st["mode"] == "shadow"
+        assert st["binary"]["static_zero_libc"] is True
 
-        # POST /api/microsec/sync on prod ring must force dry_run & prod_guarded (never mutate prod!)
-        monkeypatch.setattr(srv_mod, "_find_local_bin", lambda name, home=None: None)
-        conn.request("POST", "/api/microsec/sync", body=json.dumps({}), headers={"Content-Type": "application/json"})
-        r2 = conn.getresponse()
-        sync_body = json.loads(r2.read().decode("utf-8"))
-        assert r2.status == 200
-        assert sync_body["ok"] is True
-        assert sync_body["prod_guarded"] is True
-        assert sync_body["dry_run"] is True
-        assert "status" in sync_body
+        # Hard fail-closed 409 on prod ring when requesting enforce without approval
+        conn.request(
+            "POST",
+            "/api/microsec/mode",
+            body=json.dumps({"mode": "enforce"}),
+            headers={"Content-Type": "application/json"},
+        )
+        rm = conn.getresponse()
+        mb = json.loads(rm.read().decode("utf-8"))
+        assert rm.status == 409
+        assert mb["ok"] is False
+        assert mb["error"] == "approval_required"
 
-        # GET /aitherone serves the MicroSec UI panel
-        conn.request("GET", "/aitherone")
-        r3 = conn.getresponse()
-        html_txt = r3.read().decode("utf-8")
-        assert r3.status == 200
-        assert 'id="panel-microsec"' in html_txt
-        assert 'data-tab="microsec"' in html_txt
+        # Invalid mode returns 400
+        conn.request(
+            "POST",
+            "/api/microsec/mode",
+            body=json.dumps({"mode": "bogus"}),
+            headers={"Content-Type": "application/json"},
+        )
+        rb = conn.getresponse()
+        rb.read()
+        assert rb.status == 400
+
+        # Prod sync forces dry_run
+        monkeypatch.setattr(mc, "_ms_find_bin", lambda name, home=None: None)
+        conn.request("POST", "/api/microsec/sync", body="{}", headers={"Content-Type": "application/json"})
+        ry = conn.getresponse()
+        yb = json.loads(ry.read().decode("utf-8"))
+        assert ry.status == 200
+        assert yb["ok"] is True
+        assert yb["prod_guarded"] is True
+        assert yb["dry_run"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_control_center_and_doctor_self_tests_pass():
+    cc_proc = subprocess.run([sys.executable, str(CC_BIN), "--self-test"], capture_output=True, text=True, check=False)
+    assert cc_proc.returncode == 0, cc_proc.stdout + cc_proc.stderr
+    assert "PASS" in cc_proc.stdout
+
+    doc_proc = subprocess.run([sys.executable, str(DOCTOR_BIN), "--self-test"], capture_output=True, text=True, check=False)
+    assert doc_proc.returncode == 0, doc_proc.stdout + doc_proc.stderr
+    assert "PASS" in doc_proc.stdout
