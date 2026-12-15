@@ -777,6 +777,107 @@ def _pango_escape(text: str) -> str:
     return html.escape(str(text or ""), quote=False)
 
 
+def awdive_pill_payload(
+    *,
+    status_data: Optional[Dict[str, Any]] = None,
+    port: int = 9452,
+    timeout: float = 0.35,
+) -> Dict[str, Any]:
+    """Return Waybar JSON payload for custom/awdive shared across AitherOS, Zen Mode, and UprizeOS."""
+    st = status_data
+    if st is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=timeout) as resp:
+                raw = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                st = raw if isinstance(raw, dict) else {}
+        except Exception:
+            st = None
+
+    if not st or not st.get("ok"):
+        return {
+            "text": "◎ Dive",
+            "class": "offline",
+            "tooltip": _pango_escape(
+                "awdive Screen Agent (Standby)\n"
+                "Left-click: Start & Open HUD (Ctrl+Space)\n"
+                "Right-click: Guide Mode (Ctrl+Shift+Space)\n"
+                "Middle-click: Voice Command (Ctrl+Alt+Space)"
+            ),
+            "running": False,
+        }
+
+    active = bool(st.get("active"))
+    paused = bool(st.get("paused_takeover"))
+    mode = str(st.get("mode") or "drive").strip().lower()
+    step = int(st.get("step") or 0)
+    brand = str(st.get("os_brand") or st.get("kicker_brand") or "AitherOS").strip()
+    privacy = bool(st.get("privacy_mask", True))
+    scope = str(st.get("scope_window") or "").strip()
+
+    if paused:
+        text = "⏸ Dive"
+        cls = "paused"
+        state_desc = "Paused (Mouse Takeover)"
+    elif active and mode == "guide":
+        text = f"◎ Guide{f' · {step}' if step else ''}"
+        cls = "guiding"
+        state_desc = f"Guiding on-screen (step {step})"
+    elif active:
+        text = f"● Dive{f' · {step}' if step else ''}"
+        cls = "driving"
+        state_desc = f"Driving screen (step {step}) — Click or Esc×2 to stop"
+    else:
+        text = "◎ Dive"
+        cls = "ready"
+        state_desc = "Ready"
+
+    scope_line = f" · Scope: {scope}" if scope else ""
+    shield_line = "Privacy Shield: ON" if privacy else "Privacy Shield: OFF"
+    return {
+        "text": text,
+        "class": cls,
+        "tooltip": _pango_escape(
+            f"awdive · {brand} · {state_desc}\n"
+            f"{shield_line}{scope_line}\n"
+            "Left-click: Toggle HUD / Stop (Ctrl+Space) · Right: Guide · Middle: Voice"
+        ),
+        "running": True,
+        "active": active,
+        "mode": mode,
+    }
+
+
+def _invoke_awdive(action: str) -> int:
+    """Invoke shared awdive CLI / daemon across AitherOS, Zen Mode, and UprizeOS."""
+    act = action.strip().lower()
+    if act not in ("toggle", "guide", "voice", "stop"):
+        return 2
+    aw_bin = Path.home() / ".local" / "bin" / "awdive"
+    if not aw_bin.is_file():
+        aw_bin = Path(shutil.which("awdive") or str(aw_bin))
+    if aw_bin.is_file():
+        _launch(f"{shlex.quote(str(aw_bin))} {act}")
+    else:
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:9452/{act}",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6):
+                pass
+        except Exception:
+            if shutil.which("notify-send"):
+                subprocess.Popen(
+                    ["notify-send", "-a", "awdive", "-t", "2600", "◎ awdive not installed yet", "Run awnix-fleet-checkin run to install awdive"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            return 1
+    subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
     """Return Waybar JSON payload for custom/workspace ('◫ Aitherium ▾' default, '◫ GargBot ▾' for tnt_garg)."""
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
@@ -8441,6 +8542,25 @@ def _run_workspace_menu_popup() -> int:
             av_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-activity-verbs toggle"), a.quit()))
             card.append(av_btn)
 
+        # 3c. Shared awdive real-time screen agent (identical engine across AitherOS, Zen Mode, and UprizeOS)
+        dive_hdr = Gtk.Label()
+        dive_hdr.set_xalign(0.0)
+        dive_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>SCREEN AGENT · AWDIVE (Ctrl+Space)</span>")
+        card.append(dive_hdr)
+        dive_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dive_row.set_homogeneous(True)
+        for dlbl, dact, dtip in (
+            ("◎ Drive", "awdive-toggle", "Toggle awdive real-time HUD / instant stop (Ctrl+Space)"),
+            ("◎ Guide", "awdive-guide", "Guide Mode — live on-screen annotations without moving mouse (Ctrl+Shift+Space)"),
+            ("🎙 Voice", "awdive-voice", "Speak directly to awdive with full-duplex barge-in (Ctrl+Alt+Space)"),
+        ):
+            db = Gtk.Button(label=dlbl)
+            db.set_tooltip_text(dtip)
+            db.add_css_class("user-action-btn")
+            db.connect("clicked", lambda *_, _act=dact: (_launch(f"{_lbin('awnix-shell-mode')} {_act}"), a.quit()))
+            dive_row.append(db)
+        card.append(dive_row)
+
         # 4. Quick actions
         act_hdr = Gtk.Label()
         act_hdr.set_xalign(0.0)
@@ -8597,6 +8717,17 @@ def main(argv: List[str]) -> int:
                 return 0
         _spawn_self(f"--pulldown={kind}")
         return 0
+    if cmd == "awdive-pill":
+        print(json.dumps(awdive_pill_payload()))
+        return 0
+    if cmd == "awdive-toggle":
+        return _invoke_awdive("toggle")
+    if cmd == "awdive-guide":
+        return _invoke_awdive("guide")
+    if cmd == "awdive-voice":
+        return _invoke_awdive("voice")
+    if cmd == "awdive-stop":
+        return _invoke_awdive("stop")
     if cmd == "workspace-pill":
         print(json.dumps(workspace_pill_payload()))
         return 0

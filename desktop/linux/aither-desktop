@@ -969,11 +969,11 @@ tooltip label {{
 #battery, #cpu, #memory, #tray, #custom-theme, #custom-agent, #custom-layout,
 #custom-inbox, #custom-user, #custom-recording, #custom-ws-add, #custom-workspace,
 #custom-hw, #custom-pulse, #custom-mode, #custom-minimized,
-#custom-trio, #custom-sysops, #custom-device {{
+#custom-trio, #custom-sysops, #custom-device, #custom-awdive {{
     padding: 0 6px;
     color: {fg_dim};
 }}
-#custom-trio, #custom-sysops, #custom-device {{
+#custom-trio, #custom-sysops, #custom-device, #custom-awdive {{
     padding: 0 7px;
     margin: 2px 2px;
     border-radius: 6px;
@@ -984,10 +984,35 @@ tooltip label {{
     font-size: 8.6pt;
     font-weight: 500;
 }}
-#custom-trio:hover, #custom-sysops:hover, #custom-device:hover {{
+#custom-trio:hover, #custom-sysops:hover, #custom-device:hover, #custom-awdive:hover {{
     background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.18);
+    border-color: {_rgba(accent, 0.45)};
     color: {fg};
+}}
+#custom-awdive.ready {{
+    color: {fg};
+    border-color: {_rgba(accent, 0.28)};
+}}
+#custom-awdive.driving {{
+    color: {accent};
+    background: {_rgba(accent, 0.16)};
+    border-color: {_rgba(accent, 0.65)};
+    font-weight: 700;
+}}
+#custom-awdive.guiding {{
+    color: {good};
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.55);
+    font-weight: 700;
+}}
+#custom-awdive.paused {{
+    color: {warn};
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.55);
+    font-weight: 700;
+}}
+#custom-awdive.offline {{
+    color: {muted};
 }}
 #custom-device.ok, #custom-device.charging, #custom-sysops.ok, #custom-trio.ready, #custom-trio.full, #custom-trio.quiet {{
     color: {fg};
@@ -2883,7 +2908,9 @@ def apply_layout_command(
         res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
         if res is None:
             apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        _sync_awdive_theme()
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     return {"ok": True, "layout": target, "layout_mode": target, "zen": zen, "top_bar_mode": top_bar_mode, "effective_top_bar_mode": eff_mode, "theme": cfg.get("theme")}
 
@@ -3027,6 +3054,21 @@ def _restart_live_theme_surfaces(lbin: Path) -> List[str]:
                 _ensure_spawn(argv, log_p)
                 restarted.append(pat)
     return restarted
+
+
+def _sync_awdive_theme() -> None:
+    """Push instant 0ms OS theme/shell/Zen sync to pre-warmed awdive daemon (:9452) across all 3 UIs."""
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:9452/sync-theme",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.35):
+            pass
+    except Exception:
+        pass
 
 
 def _sync_activity_hotbar_state(active: bool, *, home: Path, lbin: Path) -> None:
@@ -3185,6 +3227,7 @@ def apply_ui_shell(
         #   - UprizeOS: initialize clean populated Activity deck (Watch / RING 1/3)
         want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
+        _sync_awdive_theme()
         restarted_services = _restart_live_theme_surfaces(lbin)
         if target == "aitheros" and shutil.which("hyprctl"):
             for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):

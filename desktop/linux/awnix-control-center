@@ -3911,6 +3911,20 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     )
                     body_box.append(av_cc_btn)
 
+                _section_lbl("REAL-TIME SCREEN AGENT · AWDIVE (Ctrl+Space)")
+                dive_cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                dive_cc_row.set_homogeneous(True)
+                for d_lbl, d_cmd in (
+                    ("◎ Toggle HUD", [_resolve_bin("awnix-shell-mode"), "awdive-toggle"]),
+                    ("◎ Guide Mode", [_resolve_bin("awnix-shell-mode"), "awdive-guide"]),
+                    ("🎙 Voice", [_resolve_bin("awnix-shell-mode"), "awdive-voice"]),
+                ):
+                    db = Gtk.Button(label=d_lbl)
+                    db.add_css_class("cc-pill")
+                    db.connect("clicked", lambda _b, _c=d_cmd: (_launch_detached(_c), _hide_window()))
+                    dive_cc_row.append(db)
+                body_box.append(dive_cc_row)
+
                 _section_lbl("HEARTH CONSENT & WEAR PALETTE")
                 hc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 cal_on = bool(hc.get("calendar_read_only"))

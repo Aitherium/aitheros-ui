@@ -254,3 +254,73 @@ def test_aitheros_keeps_classic_hotbar_by_default_and_activity_verbs_are_opt_in(
         assert saved["modules"]["left_rail"] is False
         assert saved["modules"]["canvas"] is False
 
+
+def test_awdive_shared_across_all_three_uis_and_fleet_checkin():
+    # 1. Both waybar.jsonc (AitherOS/UprizeOS Command) and waybar-unified.jsonc (Zen Mode) expose custom/awdive identically
+    for fname in ("waybar.jsonc", "waybar-unified.jsonc"):
+        wb = json.loads((ROOT / fname).read_text(encoding="utf-8"))
+        assert "custom/awdive" in wb["modules-right"], f"{fname} missing custom/awdive"
+        mod_cfg = wb["custom/awdive"]
+        assert "awdive-pill" in mod_cfg["exec"]
+        assert "awdive-toggle" in mod_cfg["on-click"]
+        assert "awdive-guide" in mod_cfg["on-click-right"]
+        assert "awdive-voice" in mod_cfg["on-click-middle"]
+
+    # 2. awnix-shell-mode awdive_pill_payload renders all live states cleanly
+    sm = _load("awnix_shell_mode_awdive_test", ROOT / "awnix-shell-mode")
+    assert sm.awdive_pill_payload(status_data=None, port=1)["class"] == "offline"
+    idle = sm.awdive_pill_payload(status_data={"ok": True, "active": False, "os_brand": "Zen Mode", "privacy_mask": True})
+    assert idle["class"] == "ready" and "Dive" in idle["text"]
+    drv = sm.awdive_pill_payload(status_data={"ok": True, "active": True, "mode": "drive", "step": 3, "os_brand": "UprizeOS"})
+    assert drv["class"] == "driving" and "3" in drv["text"]
+    gd = sm.awdive_pill_payload(status_data={"ok": True, "active": True, "mode": "guide", "step": 2, "os_brand": "AitherOS"})
+    assert gd["class"] == "guiding" and "Guide" in gd["text"]
+    psd = sm.awdive_pill_payload(status_data={"ok": True, "active": True, "paused_takeover": True})
+    assert psd["class"] == "paused"
+
+    # 3. awnix-keyhud classifies awdive bindings under AI & Voice with clean descriptions
+    kh = _load("awnix_keyhud_awdive_test", ROOT / "awnix-keyhud")
+    assert kh.classify_plane("exec", "$HOME/.local/bin/awdive toggle") == "AI & Voice"
+    assert "awdive" in kh.smart_human_fallback("exec", "$HOME/.local/bin/awdive guide").lower()
+
+    # 4. Workspace menu & Control Center both surface shared awdive controls
+    assert "SCREEN AGENT · AWDIVE" in (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "REAL-TIME SCREEN AGENT · AWDIVE" in (ROOT / "awnix-control-center").read_text(encoding="utf-8")
+
+    # 5. Zen Mode in aither-desktop never stops awdive.service and syncs awdive theme
+    ad_src = (ROOT / "aither-desktop").read_text(encoding="utf-8")
+    assert "def _sync_awdive_theme" in ad_src
+    assert '"awdive.service"' not in ad_src.split("def apply_layout_command")[1].split("def _is_customer_hidden_game_entry")[0]
+
+    # 6. awnix-fleet-checkin sync_awdive installs package, binary, unit, Hyprland drop-in & desktop entry idempotently
+    fc = _load("awnix_fleet_checkin_awdive_test", ROOT / "awnix-fleet-checkin")
+    with tempfile.TemporaryDirectory(prefix="awnix-awdive-sync-") as td:
+        fake_repo = Path(td) / "awdive-src"
+        (fake_repo / "awdive").mkdir(parents=True)
+        (fake_repo / "bin").mkdir(parents=True)
+        (fake_repo / "systemd").mkdir(parents=True)
+        (fake_repo / "hyprland").mkdir(parents=True)
+        (fake_repo / "desktop").mkdir(parents=True)
+        (fake_repo / "awdive" / "__init__.py").write_text('__version__ = "1.1.1"\n', encoding="utf-8")
+        (fake_repo / "awdive" / "config.py").write_text("HTTP_PORT = 9452\n", encoding="utf-8")
+        (fake_repo / "bin" / "awdive").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        (fake_repo / "systemd" / "awdive.service").write_text("[Unit]\nDescription=awdive\n", encoding="utf-8")
+        (fake_repo / "hyprland" / "75-awdive.conf").write_text("bind = CTRL, space, exec, $HOME/.local/bin/awdive toggle\n", encoding="utf-8")
+        (fake_repo / "desktop" / "awdive.desktop").write_text("[Desktop Entry]\nName=awdive\n", encoding="utf-8")
+
+        fake_home = Path(td) / "home"
+        r1 = fc.sync_awdive(fake_home, dry_run=False, repo_dir=fake_repo)
+        assert r1["status"] == "converged"
+        assert (fake_home / ".local/bin/awdive").is_file()
+        assert (fake_home / ".local/bin/aitherdive").is_symlink()
+        assert (fake_home / ".local/lib/awdive/config.py").is_file()
+        assert (fake_home / ".config/systemd/user/awdive.service").is_file()
+        assert (fake_home / ".config/hypr/conf.d/75-awdive.conf").is_file()
+        assert (fake_home / ".local/share/applications/awdive.desktop").is_file()
+
+        # Idempotent second run changes nothing
+        r2 = fc.sync_awdive(fake_home, dry_run=False, repo_dir=fake_repo)
+        assert r2["status"] == "up_to_date"
+        assert r2["changed"] == []
+
+

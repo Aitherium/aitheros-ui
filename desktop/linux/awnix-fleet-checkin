@@ -44,6 +44,8 @@ import urllib.request
 
 DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
 DEFAULT_BRANCH = "main"
+DEFAULT_AWDIVE_REPO_URL = "https://github.com/Aitherium/awdive.git"
+DEFAULT_AWDIVE_BRANCH = "main"
 EXIT_OFFLINE = 2
 RING_DEFAULT_BRANCHES: Dict[str, str] = {
     "anchor": "main",
@@ -259,6 +261,120 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sync_awdive(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    repo_url: str = DEFAULT_AWDIVE_REPO_URL,
+    branch: str = DEFAULT_AWDIVE_BRANCH,
+    repo_dir: Optional[Path] = None,
+    timeout_s: int = 30,
+) -> Dict[str, Any]:
+    """Idempotently install/converge Aitherium/awdive across AitherOS, Zen Mode, and UprizeOS."""
+    src_repo = repo_dir or (home / ".local" / "share" / "awnix" / "repos" / "awdive")
+    git_rev = ""
+    if repo_dir is None:
+        try:
+            if (src_repo / ".git").is_dir():
+                r_fetch = subprocess.run(
+                    ["git", "-C", str(src_repo), "fetch", "--depth", "1", "origin", branch],
+                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                )
+                if r_fetch.returncode != 0:
+                    return {"status": "offline", "changed": [], "detail": (r_fetch.stderr or "").strip()[:160]}
+                if not dry_run:
+                    subprocess.run(
+                        ["git", "-C", str(src_repo), "reset", "--hard", f"origin/{branch}"],
+                        capture_output=True, text=True, timeout=timeout_s, check=False,
+                    )
+            else:
+                if dry_run:
+                    return {"status": "would_clone", "changed": ["awdive (would clone)"], "repo_url": repo_url}
+                src_repo.parent.mkdir(parents=True, exist_ok=True)
+                r_clone = subprocess.run(
+                    ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(src_repo)],
+                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                )
+                if r_clone.returncode != 0:
+                    return {"status": "offline", "changed": [], "detail": (r_clone.stderr or "").strip()[:160]}
+            r_rev = subprocess.run(
+                ["git", "-C", str(src_repo), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            git_rev = (r_rev.stdout or "").strip()
+        except Exception as exc:
+            return {"status": "offline", "changed": [], "detail": str(exc)[:160]}
+
+    if not src_repo.is_dir():
+        return {"status": "missing_source", "changed": []}
+
+    changed: List[str] = []
+    lib_dst = home / ".local" / "lib" / "awdive"
+    bin_dst = home / ".local" / "bin" / "awdive"
+    compat_dst = home / ".local" / "bin" / "aitherdive"
+    unit_dst = home / ".config" / "systemd" / "user" / "awdive.service"
+    hypr_dst = home / ".config" / "hypr" / "conf.d" / "75-awdive.conf"
+    desk_dst = home / ".local" / "share" / "applications" / "awdive.desktop"
+
+    def _install_file(src: Path, dst: Path, mode: int, label: str) -> bool:
+        if not src.is_file():
+            return False
+        raw = src.read_bytes().replace(b"\r\n", b"\n")
+        if dst.is_file() and dst.read_bytes() == raw:
+            if not dry_run:
+                try:
+                    os.chmod(dst, mode)
+                except OSError:
+                    pass
+            return False
+        changed.append(label)
+        if dry_run:
+            return True
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(raw)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+        return True
+
+    pkg_src = src_repo / "awdive"
+    if pkg_src.is_dir():
+        for pyf in sorted(pkg_src.glob("*.py")):
+            _install_file(pyf, lib_dst / pyf.name, 0o644, f"awdive/lib/{pyf.name}")
+
+    _install_file(src_repo / "bin" / "awdive", bin_dst, 0o755, "awdive/bin/awdive")
+    if not dry_run and bin_dst.is_file():
+        try:
+            if not compat_dst.is_symlink() or os.readlink(compat_dst) != "awdive":
+                compat_dst.unlink(missing_ok=True)
+                compat_dst.symlink_to("awdive")
+                changed.append("awdive/bin/aitherdive")
+        except OSError:
+            pass
+
+    unit_changed = _install_file(src_repo / "systemd" / "awdive.service", unit_dst, 0o644, "awdive/systemd/awdive.service")
+    hypr_changed = _install_file(src_repo / "hyprland" / "75-awdive.conf", hypr_dst, 0o644, "awdive/hypr/75-awdive.conf")
+    _install_file(src_repo / "desktop" / "awdive.desktop", desk_dst, 0o644, "awdive/desktop/awdive.desktop")
+
+    restarted = False
+    if changed and not dry_run and home.resolve() == Path.home().resolve():
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if unit_changed or any(c.startswith("awdive/lib/") or c.startswith("awdive/bin/") for c in changed):
+                subprocess.run(["systemctl", "--user", "enable", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                r_rst = subprocess.run(["systemctl", "--user", "restart", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                restarted = r_rst.returncode == 0
+        if hypr_changed and shutil.which("hyprctl"):
+            subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "status": "converged" if changed else "up_to_date",
+        "git_rev": git_rev,
+        "changed": changed,
+        "restarted": restarted,
+    }
 
 
 def sync_awzeal_loras(
@@ -2372,6 +2488,20 @@ def run_checkin(
     for lname in lora_sync.get("synced") or []:
         changed_files.append(f"loras/{lname}")
 
+    awdive_repo_cfg = str(cfg.get("awdive_repo_url") or "").strip()
+    is_remote_checkin = str(cfg.get("repo_url") or "").startswith(("http://", "https://", "git@"))
+    if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin):
+        awdive_sync = sync_awdive(
+            h,
+            dry_run=dry_run,
+            repo_url=awdive_repo_cfg or DEFAULT_AWDIVE_REPO_URL,
+            branch=str(cfg.get("awdive_branch") or DEFAULT_AWDIVE_BRANCH),
+        )
+    else:
+        awdive_sync = {"status": "skipped_local_repo", "changed": []}
+    for dname in awdive_sync.get("changed") or []:
+        changed_files.append(dname)
+
     packs_sync, skills_sync = sync_tenant_packs_and_skills(
         h,
         cfg,
@@ -2429,6 +2559,7 @@ def run_checkin(
         "awzeal": awzeal_posture,
         "bootc": bootc_lane,
         "awzeal_loras": lora_sync,
+        "awdive": awdive_sync,
         "awsettings_pull": awsettings_pull,
     }
 
