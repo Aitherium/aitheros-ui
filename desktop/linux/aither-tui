@@ -360,6 +360,32 @@ def ensure_config(
                     changed = True
             cprovs = doc.setdefault("custom_providers", [])
             if isinstance(cprovs, list):
+                has_local_10k = any(
+                    isinstance(p, dict) and "127.0.0.1:10000" in str(p.get("base_url") or "")
+                    for p in cprovs
+                )
+                if not has_local_10k:
+                    cprovs.insert(0, {
+                        "name": "Local AitherZeal-35B (RTX 5070 :10000)",
+                        "base_url": "http://127.0.0.1:10000/v1",
+                        "api_key": "local-sovereign",
+                        "ssl_verify": False,
+                        "models": ["aitherzeal-35b-5070", "aitherzeal-35b", "default"],
+                    })
+                    changed = True
+                has_spark_apex = any(
+                    isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or "")
+                    for p in cprovs
+                )
+                if not has_spark_apex:
+                    cprovs.append({
+                        "name": "DGX Spark AitherApex-552B (100.64.0.1:8131)",
+                        "base_url": "http://100.64.0.1:8131/v1",
+                        "api_key": "local-sovereign",
+                        "ssl_verify": False,
+                        "models": ["aitherapex-552b"],
+                    })
+                    changed = True
                 has_fusion = any(
                     isinstance(p, dict) and ("fusion.a30.services" in str(p.get("base_url") or "") or "Copilot Fusion" in str(p.get("name") or ""))
                     for p in cprovs
@@ -378,6 +404,12 @@ def ensure_config(
                             "aitherzeal-35b:ignis",
                         ],
                     })
+                    changed = True
+                # Repair dead Spark :8124 fallback -> live local :10000 when local endpoint is live
+                fb = doc.get("fallback_model")
+                if isinstance(fb, dict) and "100.64.0.1:8124" in str(fb.get("base_url") or ""):
+                    fb["base_url"] = "http://127.0.0.1:10000/v1"
+                    fb["model"] = "aitherzeal-35b-5070"
                     changed = True
             if changed:
                 cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")

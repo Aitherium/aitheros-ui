@@ -273,7 +273,11 @@ def check_aithermesh(
                 ts_self = str(((d.get("Self") or {}).get("TailscaleIPs") or [""])[0])
             except Exception:
                 pass
-    spark_ok, spark_msg = tcp_fn("100.64.0.1", 8124, 1.0)
+    spark8131_ok, spark8131_msg = tcp_fn("100.64.0.1", 8131, 1.0)
+    spark8124_ok, spark8124_msg = (True, "skipped") if spark8131_ok else tcp_fn("100.64.0.1", 8124, 1.0)
+    spark_ok = spark8131_ok or spark8124_ok
+    spark_label = "Spark:8131=OK" if spark8131_ok else ("Spark:8124=OK" if spark8124_ok else "Spark:8131/8124=OFF")
+    spark_msg = spark8131_msg if spark8131_ok else spark8124_msg
     gpu5090_ok, gpu5090_msg = tcp_fn("100.64.0.2", 8126, 1.0)
     bonsai_ok, bonsai_msg = tcp_fn("100.64.0.2", 8098, 1.0)
     if ts_ok and (spark_ok or gpu5090_ok):
@@ -286,7 +290,7 @@ def check_aithermesh(
         "id": "aithermesh",
         "title": "AitherMesh & GPU Fleet",
         "status": status,
-        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); Spark:8124={'OK' if spark_ok else 'OFF'}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
+        "summary": f"Tailscale={'Running' if ts_ok else 'Down'} ({ts_self}); {spark_label}; 5090:8126={'OK' if gpu5090_ok else 'OFF'}; :8098={'OK' if bonsai_ok else 'OFF'}",
         "detail": f"{spark_msg} | {gpu5090_msg} | {bonsai_msg}",
         "fixable": False,
     }

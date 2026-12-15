@@ -90,18 +90,70 @@ def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
     cfg_dir = home / ".gemini" / "antigravity"
     cfg_dir.mkdir(parents=True)
     cfg_file = cfg_dir / "mcp_config.json"
-    cfg_file.write_text(json.dumps({"mcpServers": {"custom-user": {"command": "my-mcp"}}}), encoding="utf-8")
+    # Seed both a user custom server AND a broken legacy entry that must be healed
+    cfg_file.write_text(
+        json.dumps({
+            "mcpServers": {
+                "custom-user": {"command": "my-mcp"},
+                "aitheros-awsh": {"command": "/home/wzns/.local/bin/adk", "args": ["mcp", "--awsh"]},
+                "aither-fusion-copilot": {"command": "/usr/bin/python3.11", "args": ["-m", "adk.harnesses.fusion_mcp"]},
+            }
+        }),
+        encoding="utf-8",
+    )
 
     changed1, out_path = fc.sync_antigravity_mcp_config(home, dry_run=False)
     assert changed1 is True and out_path == cfg_file
     doc = json.loads(cfg_file.read_text(encoding="utf-8"))
     servers = doc["mcpServers"]
     assert "custom-user" in servers
-    for req in ("aither-fusion-copilot", "aither-router", "aitheros-awsh", "aither-local"):
+    for req in ("aither-fusion-copilot", "aither-router", "aitheros-awsh", "aither-local", "aither-mail"):
         assert req in servers
+    assert servers["aitheros-awsh"]["args"] == ["-m", "adk.harnesses.mcp_stdio"]
+    assert servers["aither-local"]["args"] == ["-m", "adk.awdelegate", "--mcp"]
+    assert servers["aither-fusion-copilot"]["args"][0].endswith("aither-fusion-copilot/mcp_server.py")
 
     changed2, _ = fc.sync_antigravity_mcp_config(home, dry_run=False)
     assert changed2 is False
+
+
+def test_doctor_aithermesh_accepts_spark_8131_and_tui_repairs_8124_fallback(tmp_path: Path):
+    doc = _load("awnix_doctor_spark_8131_test", LINUX_DIR / "awnix-doctor")
+    tui = _load("aither_tui_spark_repair_test", LINUX_DIR / "aither-tui")
+
+    def _fake_tcp(host: str, port: int, timeout: float = 1.0):
+        if host == "100.64.0.1" and port == 8131:
+            return True, "ok"
+        if host == "100.64.0.2" and port in (8126, 8098):
+            return True, "ok"
+        return False, "closed"
+
+    res = doc.check_aithermesh(
+        run_fn=lambda argv, timeout=1.5: (0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.3"]}})),
+        tcp_fn=_fake_tcp,
+    )
+    assert res["status"] == "pass"
+    assert "Spark:8131=OK" in res["summary"]
+
+    home = tmp_path / "home"
+    hdir = home / ".hermes"
+    hdir.mkdir(parents=True)
+    cfg = hdir / "config.yaml"
+    cfg.write_text(
+        "model:\n  provider: custom\n  default: aitherzeal-35b\n  base_url: http://100.64.0.2:8126/v1\n"
+        "fallback_model:\n  provider: custom\n  model: aitherzeal-35b-dgx\n  base_url: http://100.64.0.1:8124/v1\n"
+        "custom_providers: []\n",
+        encoding="utf-8",
+    )
+    tui.ensure_config(
+        home=home,
+        tenant={"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]},
+        endpoint={"label": "Local", "base_url": "http://127.0.0.1:10000/v1", "root_url": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070", "ssl_verify": False, "live": True},
+    )
+    updated = cfg.read_text(encoding="utf-8")
+    assert "http://127.0.0.1:10000/v1" in updated
+    assert "http://100.64.0.1:8131/v1" in updated
+    assert "http://100.64.0.1:8124/v1" not in updated
 
 
 def test_v2_auth_json_profile_bearer_and_fusion_user_agent(tmp_path: Path):

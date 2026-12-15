@@ -2040,8 +2040,38 @@ def check_bootc_lane(
     }
 
 
+def _find_awdk_python(home: Path) -> str:
+    """Locate the Python interpreter that has ``adk`` installed (uv tool venv first)."""
+    uv_py = home / ".local" / "share" / "uv" / "tools" / "awdk" / "bin" / "python"
+    if uv_py.is_file() and os.access(uv_py, os.X_OK):
+        return str(uv_py)
+    for cand in ("python3", "python3.13", "python3.12", "python3.11"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return "/usr/bin/python3"
+
+
+def _is_broken_legacy_mcp_spec(spec: Any) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    args = spec.get("args") or []
+    if not isinstance(args, list):
+        return False
+    joined = " ".join(str(a) for a in args)
+    return any(
+        bad in joined
+        for bad in (
+            "adk.harnesses.fusion_mcp",
+            "adk.harnesses.router_mcp",
+            "adk.harnesses.local_mcp",
+            "mcp --awsh",
+        )
+    )
+
+
 def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[bool, Path]:
-    """Ensure Antigravity (`agy`) has sovereign AitherOS MCP servers configured without clobbering user entries."""
+    """Ensure Antigravity (`agy`) has working sovereign AitherOS MCP servers without clobbering user entries."""
     cfg_path = home / ".gemini" / "antigravity" / "mcp_config.json"
     existing: Dict[str, Any] = {}
     if cfg_path.is_file():
@@ -2056,32 +2086,54 @@ def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[b
         servers = {}
         existing["mcpServers"] = servers
 
-    py_bin = shutil.which("python3.11") or shutil.which("python3") or "/usr/bin/python3"
-    adk_bin = str(home / ".local" / "bin" / "adk") if (home / ".local" / "bin" / "adk").is_file() else (shutil.which("adk") or "adk")
+    py3_bin = shutil.which("python3") or "/usr/bin/python3"
+    awdk_py = _find_awdk_python(home)
+    plugins_dir = home / ".gemini" / "config" / "plugins"
+    router_url = os.environ.get("AITHER_ROUTER_URL", "https://100.64.0.2:8150").strip() or "https://100.64.0.2:8150"
+
     desired: Dict[str, Dict[str, Any]] = {
-        "aither-fusion-copilot": {
-            "command": py_bin,
-            "args": ["-m", "adk.harnesses.fusion_mcp"],
-            "env": {"AITHER_FUSION_PRESET": "sovereign"},
-        },
-        "aither-router": {
-            "command": py_bin,
-            "args": ["-m", "adk.harnesses.router_mcp"],
-        },
         "aitheros-awsh": {
-            "command": adk_bin,
-            "args": ["mcp", "--awsh"],
+            "command": awdk_py,
+            "args": ["-m", "adk.harnesses.mcp_stdio"],
         },
         "aither-local": {
-            "command": py_bin,
-            "args": ["-m", "adk.harnesses.local_mcp"],
+            "command": awdk_py,
+            "args": ["-m", "adk.awdelegate", "--mcp"],
+        },
+        "aither-mail": {
+            "command": awdk_py,
+            "args": ["-m", "adk.harnesses.mail_mcp"],
+        },
+        "aitherium": {
+            "url": "https://mcp.aitherium.com/mcp",
         },
     }
+    fusion_srv = plugins_dir / "aither-fusion-copilot" / "mcp_server.py"
+    if fusion_srv.is_file() or "aither-fusion-copilot" not in servers or _is_broken_legacy_mcp_spec(servers.get("aither-fusion-copilot")):
+        desired["aither-fusion-copilot"] = {
+            "command": py3_bin,
+            "args": [str(fusion_srv)],
+            "env": {
+                "AITHER_ROUTER_URL": router_url,
+                "AITHER_FUSION_PRESET": "sovereign",
+            },
+        }
+    router_srv = plugins_dir / "aither-router" / "mcp_server.py"
+    if router_srv.is_file() or "aither-router" not in servers or _is_broken_legacy_mcp_spec(servers.get("aither-router")):
+        desired["aither-router"] = {
+            "command": py3_bin,
+            "args": [str(router_srv)],
+            "env": {
+                "AITHER_ROUTER_URL": router_url,
+            },
+        }
+
     changed = False
     for name, spec in desired.items():
-        if name not in servers:
-            servers[name] = spec
-            changed = True
+        if name not in servers or _is_broken_legacy_mcp_spec(servers.get(name)):
+            if servers.get(name) != spec:
+                servers[name] = spec
+                changed = True
     if changed and not dry_run:
         _atomic_write_json(cfg_path, existing)
     return changed, cfg_path
