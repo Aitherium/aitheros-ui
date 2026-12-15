@@ -59,6 +59,14 @@ def build_socat_argv(bind_ip: str, listen_port: int, local_port: int, socat_bin:
     ]
 
 
+def is_tailnet_port_already_serving(bind_ip: str, listen_port: int, timeout: float = 0.6) -> bool:
+    try:
+        with socket.create_connection((bind_ip, int(listen_port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     socat = shutil.which("socat")
     if not socat:
@@ -74,6 +82,10 @@ def main() -> int:
     if not bind_ip:
         print("awnix-harness-tailnet: no 100.x Tailscale/AitherMesh IPv4 found", file=sys.stderr)
         return 1
+    if is_tailnet_port_already_serving(bind_ip, listen_port):
+        print(f"awnix-harness-tailnet: {bind_ip}:{listen_port} already served directly; monitoring.", flush=True)
+        while is_tailnet_port_already_serving(bind_ip, listen_port):
+            time.sleep(15.0)
     local_port = detect_local_harness_port()
     argv = build_socat_argv(bind_ip, listen_port, local_port, socat_bin=socat)
     print(f"awnix-harness-tailnet: forwarding {bind_ip}:{listen_port} -> 127.0.0.1:{local_port}", flush=True)
