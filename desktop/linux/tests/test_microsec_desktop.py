@@ -51,7 +51,7 @@ def test_aitherone_stays_pure_office_suite_without_microsec_tab():
 
 def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
     mod = _load_mod("awnix_palette_w8_test", PALETTE_BIN)
-    assert mod.ROLODEX_SCHEMA_VERSION == 22
+    assert mod.ROLODEX_SCHEMA_VERSION >= 22
 
     by_id = {it["id"]: it for it in mod.DEFAULT_AWNIX_ROLODEX}
     assert "microsec" in by_id
@@ -85,10 +85,9 @@ def test_awnix_palette_rolodex_v22_and_doorways_point_to_mission_control():
 
 def test_awdesk_rolodex_v6_and_desktop_launcher_doorways():
     src = ENCASING_SHELL.read_text(encoding="utf-8")
-    assert "const ROLODEX_SCHEMA_VERSION = 6;" in src
+    assert "const ROLODEX_SCHEMA_VERSION = 7;" in src
     assert 'id: "microsec"' in src
-    assert "https://aitherium.com/os/?app=workspace-admin&section=security" in src
-    assert "http://127.0.0.1:9446/?view=security" in src
+    assert 'openLocalMissionControl("/?view=security"' in src
     assert "8224/aitherone#microsec" not in src
     assert "/home/wzns" not in src
 

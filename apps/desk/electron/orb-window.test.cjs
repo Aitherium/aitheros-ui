@@ -825,7 +825,7 @@ function blockedCard(over = {}) {
     blocking: true,
     createdAt: Math.floor(Date.now() / 1000) - 600,
     deadline: 0,
-    options: [{ key: "ack", label: "I am looking now" }, { key: "later", label: "Not now" }],
+    options: [{ key: "ack", label: "Open & unblock" }, { key: "later", label: "Not now" }],
     defaultKey: "ack",
     agent: "",
     tab: "Desktop canvas layout",
@@ -1183,7 +1183,7 @@ test("Chat opens the fairy bubble focused with the card as context; the next que
   assert.equal(asked.ok, true);
   const p = prompts.pop();
   assert.match(p, /AitherOS-Fresh -- Desktop canvas layout/);
-  assert.match(p, /1\. I am looking now \(suggested\)/);
+  assert.match(p, /1\. Open & unblock \(suggested\)/);
   assert.match(p, /The owner asks: what happens if I wait\?/);
   // closing the bubble drops the card: the next question is about the screen again
   await invoke("desk:orb-close", bubble);

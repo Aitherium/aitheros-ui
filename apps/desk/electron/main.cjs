@@ -6257,12 +6257,29 @@ function runCommand(id, arg, { surface = "menu", slotId = null } = {}) {
     case "app.calendar.web":
     case "app.skills":
     case "app.fusion":
+    case "app.ops":
+    case "app.studio":
+    case "app.swarm":
+    case "app.aither-beadspace":
+    case "app.aether-beadspace":
     case "app.aitherone":
     case "app.mediaforge":
     case "app.iris":
     case "app.eusyra":
     case "app.artcraft":
     case "app.draw":
+    case "fusion.preset:sovereign":
+    case "fusion.preset:balanced":
+    case "fusion.preset:max":
+    case "aw.recover.list":
+    case "aw.share.status":
+    case "aw.repl":
+    case "aw.predict":
+    case "aw.relay":
+    case "aw.quiet.status":
+    case "aw.quiet.scream":
+    case "aw.quiet.sleep":
+    case "aw.quiet.wake":
     case "brain.warm_kv":
     case "brain.compact":
     case "brain.prune_stale":

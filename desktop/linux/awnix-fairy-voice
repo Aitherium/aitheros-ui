@@ -5774,11 +5774,16 @@ def _open_chat_handoff(card: Dict[str, Any], history: List[Dict[str, str]], tran
     except Exception:
         pass
     try:
+        chat_bin = Path.home() / ".local/bin/awnix-chat"
         open_app = Path.home() / ".local/bin/awnix-open-app"
         cmd = (
-            f"{open_app} https://app.aitherium.com/workspace/chats"
-            if open_app.is_file()
-            else "chromium-browser --ozone-platform=wayland --app=https://app.aitherium.com/workspace/chats"
+            str(chat_bin)
+            if chat_bin.is_file()
+            else (
+                f"{open_app} http://127.0.0.1:9446/chat aitherchat"
+                if open_app.is_file()
+                else "awnix-chat"
+            )
         )
         subprocess.Popen(
             ["hyprctl", "dispatch", "exec", cmd],

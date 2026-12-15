@@ -139,6 +139,8 @@ test("toggleRadial shows synchronously before slow telemetry resolves and handle
   let resolveTelem;
   const slowTelem = new Promise((r) => { resolveTelem = r; });
   const tmpState = path.join(os.tmpdir(), `encasing-radial-test-${process.pid}-${Date.now()}.json`);
+  const prevUnified = process.env.AWKIT_UNIFIED_SHELL;
+  process.env.AWKIT_UNIFIED_SHELL = "1";
   try {
     const sh = createEncasingShell({
       electron: fakeElectron,
@@ -167,6 +169,8 @@ test("toggleRadial shows synchronously before slow telemetry resolves and handle
     assert.ok(telemMsg, "async telemetry update sent to visible radial");
     assert.match(telemMsg[1].gpuLabel, /RTX 5090/);
   } finally {
+    if (prevUnified === undefined) delete process.env.AWKIT_UNIFIED_SHELL;
+    else process.env.AWKIT_UNIFIED_SHELL = prevUnified;
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
@@ -219,6 +223,8 @@ test("vendor/stratagems.json has 32 prefix-free sequences across 4 banks, all ma
   }
   const ran = [];
   const tmpState = path.join(os.tmpdir(), `encasing-strat-test-${process.pid}-${Date.now()}.json`);
+  const prevUnified = process.env.AWKIT_UNIFIED_SHELL;
+  process.env.AWKIT_UNIFIED_SHELL = "1";
   try {
     const sh = createEncasingShell({
       electron: {
@@ -243,6 +249,8 @@ test("vendor/stratagems.json has 32 prefix-free sequences across 4 banks, all ma
     assert.equal(res.cmd, "snip.region");
     assert.ok(ran.includes("snip.region"));
   } finally {
+    if (prevUnified === undefined) delete process.env.AWKIT_UNIFIED_SHELL;
+    else process.env.AWKIT_UNIFIED_SHELL = prevUnified;
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
@@ -328,6 +336,8 @@ test("openRight switches cleanly from chrome-extension:// sidepanel back to enca
     workArea: { x: 0, y: 0, width: 3840, height: 2112 },
     scaleFactor: 1.75,
   };
+  const prevUnified = process.env.AWKIT_UNIFIED_SHELL;
+  process.env.AWKIT_UNIFIED_SHELL = "1";
   const sh = createEncasingShell({
     platform: "linux",
     electron: {
@@ -356,6 +366,8 @@ test("openRight switches cleanly from chrome-extension:// sidepanel back to enca
     assert.deepEqual(rw.sent[0], ["aither-shell:tab", "spirits"]);
   } finally {
     await sh.shutdown();
+    if (prevUnified === undefined) delete process.env.AWKIT_UNIFIED_SHELL;
+    else process.env.AWKIT_UNIFIED_SHELL = prevUnified;
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
@@ -392,6 +404,8 @@ test("toggleMinimizeLeft clamps height inside TopBar/WinStrip and Hotbar band at
     workArea: { x: 0, y: 0, width: 3840, height: 2112 },
     scaleFactor: 1.75,
   };
+  const prevUnified = process.env.AWKIT_UNIFIED_SHELL;
+  process.env.AWKIT_UNIFIED_SHELL = "1";
   const sh = createEncasingShell({
     platform: "linux",
     electron: {
@@ -417,6 +431,8 @@ test("toggleMinimizeLeft clamps height inside TopBar/WinStrip and Hotbar band at
     assert.ok(leftWin.bounds.y + leftWin.bounds.height <= 2112 - 60, `leftWin overlapped taskbar/hotbar: bottom=${leftWin.bounds.y + leftWin.bounds.height}`);
   } finally {
     await sh.shutdown();
+    if (prevUnified === undefined) delete process.env.AWKIT_UNIFIED_SHELL;
+    else process.env.AWKIT_UNIFIED_SHELL = prevUnified;
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
@@ -616,6 +632,8 @@ test("openRight recreates BrowserWindow with matching preload when switching con
     workArea: { x: 0, y: 0, width: 1920, height: 1040 },
     scaleFactor: 1,
   };
+  const prevUnified = process.env.AWKIT_UNIFIED_SHELL;
+  process.env.AWKIT_UNIFIED_SHELL = "1";
   const sh = createEncasingShell({
     platform: "linux",
     resolveAwcopilotExtId: async () => "ext_test_id",
@@ -648,6 +666,8 @@ test("openRight recreates BrowserWindow with matching preload when switching con
     assert.match(created[2].opts.webPreferences.preload, /awcopilot-preload\.cjs$/);
   } finally {
     await sh.shutdown();
+    if (prevUnified === undefined) delete process.env.AWKIT_UNIFIED_SHELL;
+    else process.env.AWKIT_UNIFIED_SHELL = prevUnified;
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
   }
 });
@@ -831,8 +851,8 @@ test("openNativeAppWindow routes *.aitherium.com apps onto signed-in persist:liv
   });
 
   try {
-    // 1. Hub -> hosted partition; loadURL MUST wait for ensureDesktopSession to resolve
-    sh.dispatchAction("shell.user-hub");
+    // 1. Hosted *.aitherium.com -> hosted partition; loadURL MUST wait for ensureDesktopSession to resolve
+    sh.openNativeAppWindow("https://app.aitherium.com/workspace/settings", /settings/i, { width: 1200, height: 820, title: "AitherOS · User Hub", key: "user-hub" });
     assert.equal(createdViews.length, 1);
     const hubView = createdViews[0];
     assert.equal(hubView.opts.webPreferences.partition, "persist:living-desktop");
@@ -1042,7 +1062,7 @@ test("openNativeAppWindow recovers from Next.js SPA did-navigate-in-page /login 
     statePath: tmpState,
   });
   try {
-    sh.dispatchAction("shell.user-hub");
+    sh.openNativeAppWindow("https://app.aitherium.com/workspace/settings", /settings/i, { width: 1200, height: 820, title: "AitherOS · User Hub", key: "user-hub" });
     await new Promise((r) => setTimeout(r, 25));
     const v = views[0];
     assert.equal(sessionCalls, 1);
@@ -1202,6 +1222,116 @@ test("openNativeAppWindow proactively seeds consent on dom-ready for *.aitherium
     const localView = views[1];
     localView.webContents.emit("dom-ready");
     assert.equal(localView.execCalls.length, 0, "loopback native app view must not inject *.aitherium.com consent JS");
+  } finally {
+    await sh.shutdown();
+    try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
+  }
+});
+
+test("Windows local-first parity: all local OS apps auto-spawn desktop CJS launchers and never fall back to remote app.aitherium.com", async () => {
+  const { EventEmitter } = require("node:events");
+  const tmpState = path.join(os.tmpdir(), `encasing-local-parity-${process.pid}-${Date.now()}.json`);
+  const views = [];
+  const openedExternal = [];
+  const launcherCalls = [];
+  class FakeView {
+    constructor(opts) {
+      this.opts = opts;
+      this.loadedUrls = [];
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => false;
+      wc.close = () => {};
+      wc.setWindowOpenHandler = () => {};
+      wc.insertCSS = () => Promise.resolve();
+      wc.executeJavaScript = () => Promise.resolve();
+      wc.getURL = () => this.loadedUrls[this.loadedUrls.length - 1] || "";
+      wc.loadURL = (u) => { this.loadedUrls.push(u); return Promise.resolve(); };
+      this.webContents = wc;
+      views.push(this);
+    }
+    setBounds() {}
+  }
+  class FakeWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      this.loadedFiles = [];
+      this.contentView = { addChildView() {} };
+      this.webContents = { executeJavaScript: () => Promise.resolve() };
+    }
+    getContentBounds() { return { x: 0, y: 0, width: 1200, height: 820 }; }
+    isDestroyed() { return false; }
+    isMinimized() { return false; }
+    show() {}
+    focus() {}
+    setTitle() {}
+    loadFile(f) { this.loadedFiles.push(f); return Promise.resolve(); }
+    close() { this.emit("closed"); }
+  }
+  const fakeLauncher = (name) => ({
+    ensureMissionControlUrl: async ({ route, fallbackUrl } = {}) => {
+      launcherCalls.push({ name, route, fallbackUrl });
+      return fallbackUrl;
+    },
+    ensureStrataUrl: async ({ fallbackUrl } = {}) => {
+      launcherCalls.push({ name, fallbackUrl });
+      return fallbackUrl;
+    },
+    ensureAitherOneUrl: async ({ fallbackUrl } = {}) => {
+      launcherCalls.push({ name, fallbackUrl });
+      return fallbackUrl;
+    },
+    ensureNexusUrl: async ({ fallbackUrl } = {}) => {
+      launcherCalls.push({ name, fallbackUrl });
+      return fallbackUrl;
+    },
+  });
+  const sh = createEncasingShell({
+    platform: "win32",
+    loadLauncher: fakeLauncher,
+    electron: {
+      BrowserWindow: FakeWin,
+      WebContentsView: FakeView,
+      ipcMain: { on() {}, handle() {} },
+      screen: {
+        getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1600, height: 900 } }),
+        getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1600, height: 900 } }),
+        getCursorScreenPoint: () => ({ x: 800, y: 450 }),
+      },
+      shell: { openExternal: (u) => openedExternal.push(u) },
+    },
+    openUrl: (u) => openedExternal.push(u),
+    statePath: tmpState,
+  });
+  try {
+    const cmds = [
+      "app.brain", "app.dreams", "app.strata", "app.nexus", "app.aitherone",
+      "app.fusion", "app.mediaforge", "app.studio", "app.ops", "shell.swarm",
+      "app.decisions", "inbox.open", "app.skills", "settings.open", "shell.user-hub",
+      "app.ctrlctr", "app.microsec",
+    ];
+    for (const c of cmds) sh.dispatchAction(c);
+    sh.dispatchAction("rolodex.launch", { kind: "app", target: "fusion" });
+    sh.dispatchAction("rolodex.launch", { kind: "app", target: "ops" });
+    sh.dispatchAction("rolodex.launch", { kind: "app", target: "swarm" });
+    sh.dispatchAction("rolodex.launch", { kind: "url", target: "/decisions", title: "Decisions" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const names = new Set(launcherCalls.map((c) => c.name));
+    assert.ok(names.has("mission-control-desktop.cjs"), "must auto-spawn mission-control-desktop.cjs");
+    assert.ok(names.has("strata-desktop.cjs"), "must auto-spawn strata-desktop.cjs");
+    assert.ok(names.has("aitherone-desktop.cjs"), "must auto-spawn aitherone-desktop.cjs");
+    assert.ok(names.has("nexus-desktop.cjs"), "must auto-spawn nexus-desktop.cjs");
+
+    for (const call of launcherCalls) {
+      assert.match(call.fallbackUrl, /^http:\/\/127\.0\.0\.1:\d+\//, `fallbackUrl must stay local-first: ${JSON.stringify(call)}`);
+      assert.doesNotMatch(call.fallbackUrl, /app\.aitherium\.com/i);
+    }
+    const allUrls = [...views.flatMap((v) => v.loadedUrls), ...openedExternal];
+    assert.ok(allUrls.length >= 10, `expected local windows opened, got ${allUrls.length}`);
+    for (const u of allUrls) {
+      assert.doesNotMatch(u, /app\.aitherium\.com/i, `unexpected remote Veil URL opened: ${u}`);
+    }
   } finally {
     await sh.shutdown();
     try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
