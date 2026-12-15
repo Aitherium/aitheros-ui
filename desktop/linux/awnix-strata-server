@@ -379,12 +379,17 @@ def _count_local_objects(root: Path, limit: int = 5000) -> int:
     return count
 
 
-def _probe_strata_service(timeout: float = 0.65) -> Tuple[bool, str, Dict[str, Any], List[str]]:
+def _probe_strata_service(timeout: float = 4.5) -> Tuple[bool, str, Dict[str, Any], List[str]]:
     probed = _strata_probe_urls()
     for base in probed:
-        for suffix in ("/api/tiers", "/v1/tiers", "/health"):
+        for suffix in ("/health", "/api/tiers"):
             res = _http_get_json(f"{base}{suffix}", timeout=timeout)
             if res is not None:
+                # If /health succeeded, opportunistically fetch /api/tiers for live tier stats
+                if suffix == "/health":
+                    tiers_res = _http_get_json(f"{base}/api/tiers", timeout=timeout)
+                    if tiers_res is not None:
+                        res = tiers_res
                 return True, base, res, probed
     return False, "", {}, probed
 
@@ -395,7 +400,7 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
         if not force and _TIERS_CACHE["data"] is not None and (now - _TIERS_CACHE["ts"]) < 10.0:
             return _TIERS_CACHE["data"]
 
-    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "0.65"))
+    timeout = float(os.environ.get("AWNIX_STRATA_PROBE_TIMEOUT", "4.5"))
     strata_online, strata_url, remote_data, probed = _probe_strata_service(timeout=timeout)
 
     try:
