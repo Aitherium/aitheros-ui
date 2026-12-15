@@ -668,6 +668,50 @@ def test_p14_floating_window_keyboard_focus_and_fairy_card_delivery():
     assert ok is True
     assert "d-local" in ids and "d-cloud-1" in ids, f"Expected both local & cloud merged, got {ids}"
 
+    # 5. Live Fairy Action Card must NEVER vanish mid-reading:
+    #    - _reconcile_live_bubble refuses to kill while hovered, engaged, or browsing_history
+    #    - _should_defer_bubble_preemption defers burst arrivals rather than SIGTERMing the active card
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="awnix-fairy-reg-") as td:
+        sf = Path(td) / "bubble-state.json"
+        sf.write_text(
+            json.dumps({
+                "pid": 424242,
+                "card_id": "d-reading",
+                "shown_at": 1000.0,
+                "hovered": True,
+                "engaged": False,
+                "browsing_history": False,
+            }),
+            encoding="utf-8",
+        )
+        killed = []
+        misses: dict[str, int] = {}
+        for _ in range(6):
+            res = fv._reconcile_live_bubble(
+                [], True, misses, now=2000.0, state_file=sf, kill_fn=lambda p, s: killed.append((p, s))
+            )
+            assert res is None
+        assert not killed, f"Hovered card must never be auto-dismissed: {killed}"
+
+        # Burst arrival of another card while user is reading must defer (not SIGTERM!)
+        assert fv._should_defer_bubble_preemption(
+            {"kind": "decision_card", "card_id": "d-burst-2"},
+            now=1005.0,
+            state_file=sf,
+            pid_alive_fn=lambda _p: True,
+        ) is True
+        # Explicit user voice reply still preempts immediately
+        assert fv._should_defer_bubble_preemption(
+            {"kind": "voice_reply", "card_id": ""},
+            now=1005.0,
+            state_file=sf,
+            pid_alive_fn=lambda _p: True,
+        ) is False
+
+    fv_src = (LINUX_DIR / "awnix-fairy-voice").read_text(encoding="utf-8")
+    assert "limit=100" in fv_src, "Cloud decision fetch must not clip at limit=20"
+
 
 # ── Pillar 12: awnix-doctor Live Regression Gate Contracts ────────────────────
 

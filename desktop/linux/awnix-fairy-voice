@@ -3469,6 +3469,7 @@ def _execute_voice_desktop_intent(intent: Dict[str, Any]) -> Tuple[bool, str]:
 
 BUBBLE_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble.pid"
 BUBBLE_STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-state.json"
+BUBBLE_QUEUE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-fairy-bubble-queue.json"
 BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
 BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 BUBBLE_ANNOUNCED_FILE = Path.home() / ".local/state/awnix/fairy-announced-cards.json"
@@ -3513,10 +3514,14 @@ def _reconcile_live_bubble(
     now: Optional[float] = None,
     state_file: Path = BUBBLE_STATE_FILE,
     kill_fn=os.kill,
-    required_misses: int = 2,
-    grace_s: float = 3.0,
+    required_misses: int = 4,
+    grace_s: float = 15.0,
 ) -> Optional[str]:
-    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere."""
+    """Auto-dismiss the pinned GTK card bubble once a clean inbox poll confirms its card resolved elsewhere.
+
+    NEVER yanks the bubble off screen while the user is actively hovering, engaged,
+    or browsing history (↺).
+    """
     if not fetch_ok:
         return None
     if not state_file.is_file():
@@ -3527,6 +3532,9 @@ def _reconcile_live_bubble(
     except Exception:
         return None
     if not isinstance(st, dict):
+        return None
+    # Never auto-dismiss while the user is actively reading / hovering / browsing history!
+    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
         return None
     cid = str(st.get("card_id") or "").strip()
     pid = int(st.get("pid") or 0)
@@ -3550,17 +3558,97 @@ def _reconcile_live_bubble(
     try:
         kill_fn(pid, sig)
     except ProcessLookupError:
-        pass
+        try:
+            state_file.unlink(missing_ok=True)
+        except Exception:
+            pass
     except Exception:
         try:
             kill_fn(pid, signal.SIGTERM)
         except Exception:
             pass
+    return cid
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
     try:
-        state_file.unlink(missing_ok=True)
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _should_defer_bubble_preemption(
+    incoming_payload: Dict[str, Any],
+    *,
+    now: Optional[float] = None,
+    state_file: Path = BUBBLE_STATE_FILE,
+    pid_alive_fn=_pid_is_alive,
+    min_reading_s: float = 25.0,
+) -> bool:
+    """Return True if an active decision-card bubble is being read and must NOT be killed by a burst arrival."""
+    inc_kind = str((incoming_payload or {}).get("kind") or "").strip().lower()
+    # Explicit user voice interactions always surface immediately
+    if inc_kind in ("voice_thinking", "voice_reply", "voice_action", "cli_say"):
+        return False
+    if not state_file.is_file():
+        return False
+    try:
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(st, dict):
+        return False
+    cur_cid = str(st.get("card_id") or "").strip()
+    cur_pid = int(st.get("pid") or 0)
+    if not cur_cid or cur_pid <= 1 or not pid_alive_fn(cur_pid):
+        return False
+    inc_cid = str((incoming_payload or {}).get("card_id") or "").strip()
+    if inc_cid and inc_cid == cur_cid:
+        return False
+    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
+        return True
+    shown_at = float(st.get("shown_at") or 0.0)
+    ts = time.time() if now is None else float(now)
+    if shown_at and (ts - shown_at) < min_reading_s:
+        return True
+    return False
+
+
+def _enqueue_deferred_bubble(payload: Dict[str, Any], queue_file: Path = BUBBLE_QUEUE_FILE) -> None:
+    try:
+        items: List[Dict[str, Any]] = []
+        if queue_file.is_file():
+            raw = json.loads(queue_file.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = [x for x in raw if isinstance(x, dict)]
+        cid = str(payload.get("card_id") or "").strip()
+        if cid:
+            items = [x for x in items if str(x.get("card_id") or "").strip() != cid]
+        items.append(dict(payload))
+        queue_file.write_text(json.dumps(items[-12:]), encoding="utf-8")
     except Exception:
         pass
-    return cid
+
+
+def _pop_next_deferred_bubble(queue_file: Path = BUBBLE_QUEUE_FILE) -> Optional[Dict[str, Any]]:
+    try:
+        if not queue_file.is_file():
+            return None
+        raw = json.loads(queue_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not raw:
+            queue_file.unlink(missing_ok=True)
+            return None
+        nxt = raw.pop(0)
+        if raw:
+            queue_file.write_text(json.dumps(raw), encoding="utf-8")
+        else:
+            queue_file.unlink(missing_ok=True)
+        return nxt if isinstance(nxt, dict) else None
+    except Exception:
+        return None
 
 
 def _extract_card_provenance(card: Optional[Dict[str, Any]], fallback_source: str = "decision-card") -> Dict[str, Any]:
@@ -3871,16 +3959,28 @@ def _run_streaming_bubble(
     except Exception:
         pass
     eff_state_cid = str((payload or {}).get("card_id") or card_id or "").strip()
-    try:
-        if eff_state_cid:
-            BUBBLE_STATE_FILE.write_text(
-                json.dumps({"pid": os.getpid(), "card_id": eff_state_cid, "shown_at": time.time()}),
-                encoding="utf-8",
-            )
-        else:
-            BUBBLE_STATE_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
+    shown_at_ts = time.time()
+
+    def _write_bubble_state(hovered: bool = False, engaged: bool = False, browsing_history: bool = False) -> None:
+        try:
+            if eff_state_cid:
+                BUBBLE_STATE_FILE.write_text(
+                    json.dumps({
+                        "pid": os.getpid(),
+                        "card_id": eff_state_cid,
+                        "shown_at": shown_at_ts,
+                        "hovered": bool(hovered),
+                        "engaged": bool(engaged),
+                        "browsing_history": bool(browsing_history),
+                    }),
+                    encoding="utf-8",
+                )
+            else:
+                BUBBLE_STATE_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    _write_bubble_state()
 
     p: Dict[str, Any] = dict(payload or {})
     agent = str(p.get("agent") or agent or "aither").strip().lower() or "aither"
@@ -4104,6 +4204,8 @@ def _run_streaming_bubble(
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
 
+    user_dismissed = {"flag": False}
+
     def _on_activate(a):
         prov = Gtk.CssProvider()
         prov.load_from_data(css)
@@ -4256,6 +4358,7 @@ def _run_streaming_bubble(
         close_btn.add_css_class("close")
         close_btn.set_tooltip_text("Dismiss bubble (Esc)")
         def _on_dismiss(*_):
+            user_dismissed["flag"] = True
             if card_id:
                 _mark_cards_announced([card_id])
             _fly_out_and_quit(force=True)
@@ -4539,6 +4642,10 @@ def _run_streaming_bubble(
 
         # Wire History recall (↺)
         def _on_hist(*_):
+            # Reload fresh history so burst-queued cards that arrived while reading appear immediately
+            fresh = _load_bubble_history()
+            if fresh:
+                st["hist_items"] = fresh
             items = st["hist_items"]
             if not items:
                 status_l.set_text("no earlier fairy messages")
@@ -4552,6 +4659,7 @@ def _run_streaming_bubble(
                 st["hist_pos"] = max(0, len(items) - 2)
             else:
                 st["hist_pos"] = (st["hist_pos"] - 1) % len(items)
+            _write_bubble_state(hovered=st["hovered"], engaged=True, browsing_history=True)
             prev = items[st["hist_pos"]]
             p_src = str(prev.get("source") or "awnix-fairy")
             p_host = str(prev.get("host") or NODE_ID)
@@ -4656,6 +4764,7 @@ def _run_streaming_bubble(
         key_ctrl = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _keycode, _state):
             if keyval == Gdk.KEY_Escape:
+                user_dismissed["flag"] = True
                 if card_id:
                     _mark_cards_announced([card_id])
                 _fly_out_and_quit(force=True)
@@ -4765,11 +4874,15 @@ def _run_streaming_bubble(
 
         mot = Gtk.EventControllerMotion.new()
         def _hold_hover(*_):
+            was_hov = st["hovered"]
             st["hovered"] = True
+            if not was_hov:
+                _write_bubble_state(hovered=True, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if not (st.get("answered") and not st["pinned"]):
                 _cancel_close()
         def _leave(*_):
             st["hovered"] = False
+            _write_bubble_state(hovered=False, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if st.get("answered") and not st["pinned"] and not st["busy"]:
                 if not st["close_id"]:
                     _schedule_close(1200, after_answer=True)
@@ -4806,7 +4919,8 @@ def _run_streaming_bubble(
             return False
 
         def _on_remote_resolved(*_):
-            if st["busy"]:
+            if st["busy"] or st["hovered"] or st["engaged"] or st["hist_pos"] >= 0:
+                status_l.set_text("✓ Card resolved elsewhere · paused while reading (× to close)")
                 return GLib.SOURCE_CONTINUE
             st["answered"] = True
             st["engaged"] = False
@@ -4837,9 +4951,11 @@ def _run_streaming_bubble(
     try:
         app.run([])
     finally:
+        was_owner = False
         try:
             if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
                 BUBBLE_PID_FILE.unlink(missing_ok=True)
+                was_owner = True
         except Exception:
             pass
         try:
@@ -4849,6 +4965,21 @@ def _run_streaming_bubble(
                     BUBBLE_STATE_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+        # If another decision card arrived in a burst while this card was being read,
+        # surface the next queued card cleanly now that the user finished this one!
+        if was_owner and not user_dismissed["flag"]:
+            nxt = _pop_next_deferred_bubble()
+            if nxt:
+                try:
+                    _surface_visual_fairy_bubble(
+                        str(nxt.get("text") or ""),
+                        agent=str(nxt.get("agent") or "aither"),
+                        card_id=str(nxt.get("card_id") or ""),
+                        duration_s=float(nxt.get("duration_s") or 10.0),
+                        meta=nxt,
+                    )
+                except Exception:
+                    pass
     return 0
 
 
@@ -4871,6 +5002,9 @@ def _surface_visual_fairy_bubble(
     payload["persistent"] = _should_persist_bubble(payload)
     payload["ts"] = int(time.time())
     _record_bubble_history(payload)
+    if _should_defer_bubble_preemption(payload):
+        _enqueue_deferred_bubble(payload)
+        return
     payload_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"awnix-fairy-bubble-payload-{os.getpid()}-{int(time.time()*1000)}.json"
     bubble_log = Path.home() / ".local/state/awnix/fairy-bubble.log"
     try:
@@ -5147,7 +5281,7 @@ def _fetch_cloud_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
         out: List[Dict[str, Any]] = []
         try:
             req = urllib.request.Request(
-                f"{CLOUD_DECISIONS_URL}?status=open&order=queue&limit=20",
+                f"{CLOUD_DECISIONS_URL}?status=open&order=queue&limit=100",
                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "User-Agent": CLOUD_UA},
             )
             with urllib.request.urlopen(req, timeout=4.0) as r:
@@ -5233,16 +5367,23 @@ def _fetch_open_cards_with_status() -> Tuple[List[Dict[str, Any]], bool]:
         any_ok = True
 
     # 4) Local Mission Control (:9446/api/decisions) fallback/supplement (e.g. tenant/Garg cards)
+    mc_ok = False
     if not cloud_ok or not by_id:
         try:
             with urllib.request.urlopen("http://127.0.0.1:9446/api/decisions", timeout=2.0) as r:
                 d = json.loads(r.read().decode("utf-8", errors="replace"))
                 _add(d.get("decisions") if isinstance(d, dict) else d)
                 any_ok = True
+                mc_ok = True
         except Exception:
             pass
 
-    return list(by_id.values()), any_ok
+    # If cloud auth tokens exist and BOTH cloud AND :9446 failed, do NOT claim fetch_ok=True
+    # from local :47931 alone — otherwise _reconcile_live_bubble would falsely auto-dismiss
+    # live cloud cards during a brief cloud timeout!
+    has_cloud_tokens = bool(_read_cloud_tokens())
+    reconcile_ok = (cloud_ok or mc_ok) if has_cloud_tokens else any_ok
+    return list(by_id.values()), reconcile_ok
 
 
 def _fetch_open_cards() -> List[Dict[str, Any]]:
