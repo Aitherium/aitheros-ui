@@ -17,12 +17,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -711,6 +713,193 @@ def ask_aither_fix(
         return {"ok": False, "error": str(exc), "endpoint": url, "prompt": prompt}
 
 
+def capture_desktop_visual_audit(
+    *,
+    home: Optional[Path] = None,
+    llm_url: str = "",
+    run_fn: Callable[..., Tuple[int, str]] = _run_cmd,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Capture live desktop screenshot via awnix-capture and audit UI/UX defects with local RTX 5070 Vision (:10000)."""
+    _ensure_wayland_hypr_env()
+    h = home or Path.home()
+    base_url = (llm_url or os.environ.get("AITHER_LOCAL_VISION_URL") or "http://127.0.0.1:10000").rstrip("/")
+    v1_url = base_url if base_url.endswith("/v1") else f"{base_url}/v1"
+
+    shot_path: Optional[Path] = None
+    cap_bin = h / ".local" / "bin" / "awnix-capture"
+    tmp_shot = Path(tempfile.gettempdir()) / f"awnix-doctor-visual-{os.getpid()}.png"
+    try:
+        if cap_bin.is_file() or shutil.which("awnix-capture"):
+            cmd = [str(cap_bin) if cap_bin.is_file() else "awnix-capture", "--output", str(tmp_shot)]
+            rc, _ = run_fn(cmd, timeout=8.0)
+            if rc == 0 and tmp_shot.is_file() and tmp_shot.stat().st_size > 100:
+                shot_path = tmp_shot
+        if shot_path is None and shutil.which("grim"):
+            rc, _ = run_fn(["grim", str(tmp_shot)], timeout=6.0)
+            if rc == 0 and tmp_shot.is_file() and tmp_shot.stat().st_size > 100:
+                shot_path = tmp_shot
+    except Exception:
+        shot_path = None
+
+    if shot_path is None:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "No Wayland display or capture tool (awnix-capture/grim) available",
+            "findings": [],
+        }
+
+    try:
+        b64_img = base64.b64encode(shot_path.read_bytes()).decode("ascii")
+    finally:
+        try:
+            shot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    prompt = (
+        "You are inspecting a live AitherOS / awnix Wayland desktop screenshot on an RTX 5070 laptop. "
+        "List ONLY concrete visual or UX defects you can actually observe (e.g., overlapping Waybar pills, "
+        "blank/missing Tailscale/AitherMesh or status icons, clipped text, broken borders, black windows, "
+        "rendering artifacts). If the desktop looks clean, respond with 'UI_CLEAN'."
+    )
+    payload = {
+        "model": os.environ.get("AITHER_LOCAL_VISION_MODEL", "aitherzeal-35b"),
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
+                ],
+            }
+        ],
+    }
+
+    def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=45.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    try:
+        res = (post_fn or _default_post)(
+            f"{v1_url}/chat/completions",
+            payload,
+            {"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        choices = res.get("choices") if isinstance(res, dict) else None
+        msg = (choices[0].get("message") or {}) if isinstance(choices, list) and choices else {}
+        content = str(msg.get("content") or res.get("reply") or "").strip()
+        clean = "UI_CLEAN" in content.upper()
+        findings = [] if clean or not content else [ln.strip("- •* ") for ln in content.splitlines() if ln.strip()]
+        return {
+            "ok": True,
+            "endpoint": f"{v1_url}/chat/completions",
+            "clean": clean,
+            "summary": content,
+            "findings": findings[:12],
+        }
+    except Exception as exc:
+        return {"ok": False, "endpoint": f"{v1_url}/chat/completions", "error": str(exc), "findings": []}
+
+
+def _read_aither_auth_bearer(home: Optional[Path] = None) -> str:
+    h = home or Path.home()
+    try:
+        p = h / ".aither" / "auth.json"
+        if p.is_file():
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                for k in ("access_token", "token", "bearer"):
+                    v = str(doc.get(k) or "").strip()
+                    if v:
+                        return v
+    except Exception:
+        pass
+    return os.environ.get("AITHER_AUTH_TOKEN", "").strip()
+
+
+def fix_with_hermes_fusion(
+    report: Dict[str, Any],
+    *,
+    visual_audit: Optional[Dict[str, Any]] = None,
+    repo_dir: str = "",
+    preset: str = "sovereign",
+    home: Optional[Path] = None,
+    post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Send structured diagnostics + RTX 5070 Vision UI/UX findings to Hermes x Copilot Fusion (sovereign $0)."""
+    h = home or Path.home()
+    failing = [c for c in (report.get("checks") or []) if c.get("status") != "pass"]
+    visual_findings = (visual_audit or {}).get("findings") or []
+    task = (
+        "Self-diagnose and fix AitherOS / awnix desktop & UI/UX issues found on this RTX 5070 host. "
+        "Keep every fix portable (~ paths, zero hardcoded usernames), follow Aitherium Obsidian UI rules, "
+        "and verify with pytest / --self-test.\n"
+        f"System Diagnostics:\n{json.dumps({'counts': report.get('counts'), 'issues': failing}, indent=2)}\n"
+        f"Local RTX 5070 Vision UI/UX Audit:\n{json.dumps(visual_findings, indent=2)}"
+    )
+    bearer = _read_aither_auth_bearer(h)
+    fusion_urls = [
+        os.environ.get("AITHER_FUSION_URL", "").strip(),
+        "https://127.0.0.1:8150/v1/fusion/run",
+        "https://100.64.0.2:8150/v1/fusion/run",
+        "https://fusion.a30.services/v1/fusion/run",
+    ]
+    payload: Dict[str, Any] = {
+        "task": task,
+        "preset": preset or "sovereign",
+        "mode": "build" if repo_dir else "qa",
+        "budget_seconds": 120,
+    }
+    if repo_dir:
+        payload["workspace"] = repo_dir
+
+    def _default_post(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+        ctx = ssl.create_default_context()
+        if any(host in u for host in ("127.0.0.1", "localhost", "100.64.")):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(u, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=130.0, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    last_err = ""
+    for url in [u for u in fusion_urls if u]:
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        }
+        if bearer:
+            hdrs["Authorization"] = f"Bearer {bearer}"
+        try:
+            res = (post_fn or _default_post)(url, payload, hdrs)
+            reply = str(
+                res.get("answer") or res.get("summary") or res.get("result") or res.get("reply") or json.dumps(res)
+            ).strip()
+            return {
+                "ok": True,
+                "backend": "copilot_fusion",
+                "preset": payload["preset"],
+                "endpoint": url,
+                "reply": reply,
+            }
+        except Exception as exc:
+            last_err = f"{url}: {exc}"
+            continue
+
+    # Fallback cleanly to persistent local awsh-agent (:10001/chat)
+    fb = ask_aither_fix(report, home=h, post_fn=post_fn)
+    fb["fusion_error"] = last_err
+    fb["backend"] = "awsh_agent_fallback"
+    return fb
+
+
 def _run_gui() -> int:
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
@@ -923,6 +1112,22 @@ def self_test() -> int:
         ai_res = ask_aither_fix(rep, home=home, post_fn=_fake_post)
         assert ai_res["ok"] is True and seen_hdrs["X-Aither-Local-Token"] == "tok-123"
 
+        (home / ".aither/auth.json").write_text(json.dumps({"access_token": "jwt-fusion-ok"}), encoding="utf-8")
+        fus_seen: Dict[str, Any] = {}
+        def _fake_fusion(u: str, body: Dict[str, Any], hdrs: Dict[str, str]) -> Dict[str, Any]:
+            fus_seen["url"] = u
+            fus_seen["preset"] = body.get("preset")
+            fus_seen["auth"] = hdrs.get("Authorization")
+            return {"answer": "Patched waybar pill & verified pytest green."}
+        fus_res = fix_with_hermes_fusion(
+            rep,
+            visual_audit={"ok": True, "findings": ["Missing Tailscale pill in top bar"]},
+            home=home,
+            post_fn=_fake_fusion,
+        )
+        assert fus_res["ok"] is True and fus_res["backend"] == "copilot_fusion"
+        assert fus_seen["preset"] == "sovereign" and fus_seen["auth"] == "Bearer jwt-fusion-ok"
+
     print("awnix-doctor self-test: PASS")
     return 0
 
@@ -934,6 +1139,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fix", action="store_true", help="apply deterministic local repairs")
     ap.add_argument("--regression", action="store_true", help="run full live OS non-regression gate")
     ap.add_argument("--ask-aither", action="store_true", help="send unresolved diagnostics to awsh-agent (:10001)")
+    ap.add_argument("--visual-audit", action="store_true", help="capture desktop and audit UI/UX via local RTX 5070 Vision (:10000)")
+    ap.add_argument("--fix-with-fusion", action="store_true", help="run RTX 5070 Vision UI/UX audit + Hermes x Copilot Fusion sovereign repair")
+    ap.add_argument("--repo", default="", help="optional workspace repo path for Copilot Fusion build mode")
     ap.add_argument("--self-test", action="store_true")
     ns = ap.parse_args(argv)
 
@@ -948,26 +1156,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fixes = apply_deterministic_fixes(report)
         report = run_regression_suite() if ns.regression else run_all_checks()
 
+    visual_audit: Optional[Dict[str, Any]] = None
+    if ns.visual_audit or ns.fix_with_fusion:
+        visual_audit = capture_desktop_visual_audit()
+
     aither_resp: Optional[Dict[str, Any]] = None
-    if ns.ask_aither:
+    if ns.fix_with_fusion:
+        aither_resp = fix_with_hermes_fusion(report, visual_audit=visual_audit, repo_dir=ns.repo)
+    elif ns.ask_aither:
         aither_resp = ask_aither_fix(report)
 
     if ns.json:
         out: Dict[str, Any] = dict(report)
         if fixes:
             out["fixes"] = fixes
+        if visual_audit is not None:
+            out["visual_audit"] = visual_audit
         if aither_resp is not None:
             out["ask_aither"] = aither_resp
         print(json.dumps(out, indent=2))
     else:
         for c in report["checks"]:
             print(f"[{c['status'].upper():4}] {c['title']}: {c['summary']}")
+        if visual_audit is not None:
+            print("\nLocal RTX 5070 Vision UI/UX Audit:")
+            if visual_audit.get("ok"):
+                print(" ", visual_audit.get("summary") or "UI_CLEAN")
+            else:
+                print("  skipped/unavailable:", visual_audit.get("reason") or visual_audit.get("error"))
         if fixes:
             print("\nApplied fixes:")
             for f in fixes:
                 print(f"  - {f}")
         if aither_resp is not None:
-            print("\nAither response:")
+            print("\nHermes x Copilot Fusion / Aither response:")
             print(aither_resp.get("reply") or aither_resp.get("error"))
     return 0 if report["counts"].get("fail", 0) == 0 else 1
 

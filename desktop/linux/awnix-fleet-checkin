@@ -78,6 +78,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-fleet-checkin",
     "awnix-gestures",
     "awnix-gobbonet",
+    "awnix-harness-tailnet",
     "awnix-install",
     "awnix-keyhud",
     "awnix-kids-draw",
@@ -153,6 +154,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-taskbar-top.service",
     "awnix-waybar-top.service",
     "awnix-window-fx.service",
+    "awsh-harness-tailnet.service",
     "awzeal-v2-5070.service",
 )
 WAYBAR_FILES: Tuple[str, ...] = (
@@ -223,6 +225,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py"})),
+    ("awsh-harness-tailnet.service", frozenset({"awnix-harness-tailnet", "awsh-harness-tailnet.service"})),
     (
         "awnix-waybar-top.service",
         frozenset(
@@ -1901,6 +1904,53 @@ def check_bootc_lane(
     }
 
 
+def sync_antigravity_mcp_config(home: Path, *, dry_run: bool = False) -> Tuple[bool, Path]:
+    """Ensure Antigravity (`agy`) has sovereign AitherOS MCP servers configured without clobbering user entries."""
+    cfg_path = home / ".gemini" / "antigravity" / "mcp_config.json"
+    existing: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        except Exception:
+            existing = {}
+    servers = existing.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        existing["mcpServers"] = servers
+
+    py_bin = shutil.which("python3.11") or shutil.which("python3") or "/usr/bin/python3"
+    adk_bin = str(home / ".local" / "bin" / "adk") if (home / ".local" / "bin" / "adk").is_file() else (shutil.which("adk") or "adk")
+    desired: Dict[str, Dict[str, Any]] = {
+        "aither-fusion-copilot": {
+            "command": py_bin,
+            "args": ["-m", "adk.harnesses.fusion_mcp"],
+            "env": {"AITHER_FUSION_PRESET": "sovereign"},
+        },
+        "aither-router": {
+            "command": py_bin,
+            "args": ["-m", "adk.harnesses.router_mcp"],
+        },
+        "aitheros-awsh": {
+            "command": adk_bin,
+            "args": ["mcp", "--awsh"],
+        },
+        "aither-local": {
+            "command": py_bin,
+            "args": ["-m", "adk.harnesses.local_mcp"],
+        },
+    }
+    changed = False
+    for name, spec in desired.items():
+        if name not in servers:
+            servers[name] = spec
+            changed = True
+    if changed and not dry_run:
+        _atomic_write_json(cfg_path, existing)
+    return changed, cfg_path
+
+
 def run_checkin(
     *,
     trigger: str = "timer",
@@ -2188,6 +2238,18 @@ def run_checkin(
                     if rc_az_en == 0:
                         reloaded_units.append("awzeal-v2-5070.service(started)")
 
+        # Auto-enable & start awsh-harness-tailnet.service whenever tailscale + socat are installed
+        if (
+            shutil.which("tailscale")
+            and shutil.which("socat")
+            and (h / ".config" / "systemd" / "user" / "awsh-harness-tailnet.service").is_file()
+        ):
+            rc_ht, out_ht, _ = run_cmd(["systemctl", "--user", "is-active", "awsh-harness-tailnet.service"], timeout=10, env=s_env)
+            if rc_ht != 0 or out_ht.strip() != "active":
+                rc_ht_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awsh-harness-tailnet.service"], timeout=15, env=s_env)
+                if rc_ht_en == 0:
+                    reloaded_units.append("awsh-harness-tailnet.service(started)")
+
         if wake_changed and trigger != "wake":
             rc_wa, out_wa, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
             if rc_wa == 0 and out_wa.strip() == "active":
@@ -2296,6 +2358,12 @@ def run_checkin(
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
+
+    # Sync Antigravity (`agy`) MCP config non-destructively when agy is installed or ~/.gemini/antigravity exists
+    if (h / ".gemini" / "antigravity").is_dir() or (h / ".local" / "bin" / "agy").is_file() or shutil.which("agy"):
+        agy_changed, _ = sync_antigravity_mcp_config(h, dry_run=dry_run)
+        if agy_changed:
+            changed_files.append("antigravity/mcp_config.json")
 
     awzeal_cfg = cfg.get("awzeal_cfg") if isinstance(cfg.get("awzeal_cfg"), dict) else {}
     loras_spec = awzeal_cfg.get("loras") if isinstance(awzeal_cfg.get("loras"), list) else None

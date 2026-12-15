@@ -5799,6 +5799,28 @@ def _probe_pulse_health() -> Tuple[bool, str]:
     return (False, "Offline")
 
 
+def _read_tailscale_summary() -> Tuple[bool, bool, str, int, int]:
+    """Return (installed, connected, self_ip, online_peers, total_peers) for Tailscale / AitherMesh."""
+    ts = shutil.which("tailscale")
+    if not ts:
+        return (False, False, "", 0, 0)
+    try:
+        raw = subprocess.check_output([ts, "status", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=0.9)
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return (True, False, "", 0, 0)
+        running = str(doc.get("BackendState") or "").strip().lower() == "running"
+        self_obj = doc.get("Self") if isinstance(doc.get("Self"), dict) else {}
+        ips = self_obj.get("TailscaleIPs") if isinstance(self_obj.get("TailscaleIPs"), list) else []
+        ip4 = next((str(x).strip() for x in ips if isinstance(x, str) and "." in x), "")
+        peers = doc.get("Peer") if isinstance(doc.get("Peer"), dict) else {}
+        total = len(peers)
+        online = sum(1 for p in peers.values() if isinstance(p, dict) and p.get("Online"))
+        return (True, running and bool(ip4), ip4, online, total)
+    except Exception:
+        return (True, False, "", 0, 0)
+
+
 def sysops_pill_payload() -> Dict[str, str]:
     """Unified Model Posture + Agent Stack + HW + Pulse pill."""
     used, tot, pct, temp_c = _read_hw_telemetry()
@@ -5808,6 +5830,7 @@ def sysops_pill_payload() -> Dict[str, str]:
     h_up, h_port = _probe_local_harness()
     mcp_up = _probe_tcp_port(10003)
     pulse_ok, pulse_lbl = _probe_pulse_health()
+    ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
 
     hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
     heart = "♡" if pulse_ok else "♥"
@@ -5818,9 +5841,15 @@ def sysops_pill_payload() -> Dict[str, str]:
     else:
         cls = "ok"
     h_lbl = f":{h_port}" if h_port else ":8362/:10002"
+    ts_line = (
+        f"AitherMesh (Tailscale): {ts_ip} ({ts_on}/{ts_tot} peers online)\n"
+        if ts_up
+        else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
+    )
     tip = (
         f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
+        f"{ts_line}"
         f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
         f"Harness ({h_lbl}): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
         "Left: Fleet & System Menu | Right: Open Mission Control"
@@ -5877,11 +5906,13 @@ def _read_bt_summary() -> Tuple[bool, int]:
 
 
 def device_pill_payload() -> Dict[str, str]:
-    """Unified Device & Power pill: Wi-Fi + Bluetooth + Battery/Power + Theme/Settings (Notifications stays separate)."""
+    """Unified Device & Power pill: Wi-Fi + Tailscale/AitherMesh + Bluetooth + Battery/Power."""
     net_ico, net_lbl, net_ok = _read_net_summary()
+    ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
     bt_on, bt_cnt = _read_bt_summary()
     cap, st = _read_battery_info()
 
+    mesh_seg = f"◈ {ts_ip.split('.')[-1]}" if ts_up else ("◈ Off" if ts_inst else "")
     bt_seg = f"{(' ' + str(bt_cnt)) if bt_cnt else ''}" if bt_on else ""
     if cap >= 0:
         if st.lower() in ("charging", "full"):
@@ -5893,7 +5924,7 @@ def device_pill_payload() -> Dict[str, str]:
     else:
         bat_seg = " AC"
 
-    segs = [s for s in (net_ico, bt_seg, bat_seg) if s]
+    segs = [s for s in (net_ico, mesh_seg, bt_seg, bat_seg) if s]
     if cap >= 0 and cap <= 10 and st.lower() == "discharging":
         cls = "crit"
     elif (cap >= 0 and cap <= 25 and st.lower() == "discharging") or not net_ok:
@@ -5905,11 +5936,17 @@ def device_pill_payload() -> Dict[str, str]:
 
     bt_tip = (f"ON ({bt_cnt} connected)" if bt_cnt else "ON") if bt_on else "OFF"
     bat_tip = f"{cap}% ({st})" if cap >= 0 else "AC Power"
+    mesh_tip = (
+        f"AitherMesh (Tailscale): Connected · {ts_ip} ({ts_on}/{ts_tot} peers)\n"
+        if ts_up
+        else ("AitherMesh (Tailscale): Disconnected (click AitherMesh to reconnect)\n" if ts_inst else "")
+    )
     return {
         "text": "  ".join(segs),
         "class": cls,
         "tooltip": _pango_escape(
             f"Device & Power · Network: {net_lbl} · Bluetooth: {bt_tip} · Battery: {bat_tip}\n"
+            f"{mesh_tip}"
             "Left: Device & Power Menu | Right: Control Center | Middle: User Hub"
         ),
     }
@@ -6200,13 +6237,22 @@ def _run_topbar_pulldown(kind: str) -> int:
             # Compact Quick-Launch strip (zero broken NerdFont glyphs)
             dqrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             dqrow.set_homogeneous(True)
+            ts_inst_d, ts_up_d, ts_ip_d, ts_on_d, ts_tot_d = _read_tailscale_summary()
+            mesh_lbl_d = f"◈ {ts_ip_d.split('.')[-1]}" if ts_up_d else "AitherMesh"
             for dlbl, dcmd in (
+                (mesh_lbl_d, f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/mesh"),
                 ("Control Center", _lbin("awnix-control-center")),
                 ("Theme Studio", _lbin("awnix-theme-studio")),
                 ("Account", f"{_lbin('awnix-shell-mode')} user-hub"),
             ):
                 db = Gtk.Button(label=dlbl)
-                db.add_css_class("user-action-btn")
+                db.add_css_class("primary-pill" if (dlbl == mesh_lbl_d and ts_up_d) else "user-action-btn")
+                if dlbl == mesh_lbl_d:
+                    db.set_tooltip_text(
+                        f"Tailscale / AitherMesh: {ts_ip_d} ({ts_on_d}/{ts_tot_d} peers online) — click to manage mesh"
+                        if ts_up_d
+                        else "Open AitherMesh & Tailscale Network Manager"
+                    )
                 db.connect("clicked", lambda *_, _c=dcmd: (_launch(_c), a.quit()))
                 dqrow.append(db)
             card.append(dqrow)

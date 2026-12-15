@@ -1,0 +1,104 @@
+"""Unit tests for Onyx Zero parity, Tailscale/AitherMesh Waybar visibility, agy MCP sync, and harness tailnet."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+from unittest import mock
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_device_and_sysops_pills_show_live_tailscale_status():
+    sm = _load("awnix_shell_mode_ts_test", LINUX_DIR / "awnix-shell-mode")
+
+    with mock.patch.object(sm, "_read_net_summary", return_value=("\uf1eb", "SpectrumSetup-27", True)), \
+         mock.patch.object(sm, "_read_tailscale_summary", return_value=(True, True, "100.64.0.3", 6, 7)), \
+         mock.patch.object(sm, "_read_bt_summary", return_value=(True, 0)), \
+         mock.patch.object(sm, "_read_battery_info", return_value=(93, "Discharging")):
+        dev = sm.device_pill_payload()
+    assert "◈ 3" in dev["text"], dev
+    assert "100.64.0.3" in dev["tooltip"] and "6/7 peers" in dev["tooltip"], dev
+
+    with mock.patch.object(sm, "_read_net_summary", return_value=("\uf1eb", "Wi-Fi", True)), \
+         mock.patch.object(sm, "_read_tailscale_summary", return_value=(True, False, "", 0, 0)), \
+         mock.patch.object(sm, "_read_bt_summary", return_value=(False, 0)), \
+         mock.patch.object(sm, "_read_battery_info", return_value=(80, "Charging")):
+        dev_off = sm.device_pill_payload()
+    assert "◈ Off" in dev_off["text"] and "Disconnected" in dev_off["tooltip"], dev_off
+
+    with mock.patch.object(sm, "_read_hw_telemetry", return_value=(12.0, 32.0, 37, 48)), \
+         mock.patch.object(sm, "_read_active_posture", return_value="creator"), \
+         mock.patch.object(sm, "_probe_tcp_port", return_value=True), \
+         mock.patch.object(sm, "_probe_local_harness", return_value=(True, 8362)), \
+         mock.patch.object(sm, "_probe_pulse_health", return_value=(True, "Live")), \
+         mock.patch.object(sm, "_read_tailscale_summary", return_value=(True, True, "100.64.0.3", 6, 7)):
+        sysops = sm.sysops_pill_payload()
+    assert "100.64.0.3" in sysops["tooltip"] and "6/7 peers" in sysops["tooltip"], sysops
+
+
+def test_harness_tailnet_socat_argv_builder():
+    ht = _load("awnix_harness_tailnet_test", LINUX_DIR / "awnix-harness-tailnet")
+    argv = ht.build_socat_argv("100.64.0.3", 8362, 10002, socat_bin="/usr/bin/socat")
+    assert argv == [
+        "/usr/bin/socat",
+        "TCP-LISTEN:8362,bind=100.64.0.3,reuseaddr,fork",
+        "TCP:127.0.0.1:10002",
+    ]
+
+
+def test_aither_tui_seeds_copilot_fusion_and_fleet_nodes(tmp_path: Path):
+    tui = _load("aither_tui_parity_test", LINUX_DIR / "aither-tui")
+    home = tmp_path / "home"
+    home.mkdir()
+    tenant = {"tenant_id": "tnt_aitherium", "skin": "aither", "plugins": ["aitheros", "wesyn"]}
+    ep = {
+        "label": "Local AitherZeal (Laptop)",
+        "base_url": "http://127.0.0.1:10000/v1",
+        "root_url": "http://127.0.0.1:10000",
+        "model": "aitherzeal-35b",
+        "ssl_verify": True,
+        "live": True,
+    }
+    cfg = tui.ensure_config(home=home, tenant=tenant, endpoint=ep)
+    raw = cfg.read_text(encoding="utf-8")
+    assert "https://fusion.a30.services/v1" in raw
+    assert "aither-fusion-sovereign" in raw
+
+    fn = tui.ensure_fleet_nodes_config(home)
+    doc = json.loads(fn.read_text(encoding="utf-8"))
+    urls = {n["url"] for n in doc["nodes"]}
+    assert "http://100.64.0.8:8363" in urls
+    assert "http://100.64.0.2:8362" in urls
+    assert "http://100.64.0.3:8362" in urls
+    assert "http://100.64.0.1:8362" in urls
+
+
+def test_fleet_checkin_antigravity_mcp_sync_is_non_destructive(tmp_path: Path):
+    fc = _load("awnix_fc_agy_test", LINUX_DIR / "awnix-fleet-checkin")
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "antigravity"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "mcp_config.json"
+    cfg_file.write_text(json.dumps({"mcpServers": {"custom-user": {"command": "my-mcp"}}}), encoding="utf-8")
+
+    changed1, out_path = fc.sync_antigravity_mcp_config(home, dry_run=False)
+    assert changed1 is True and out_path == cfg_file
+    doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+    servers = doc["mcpServers"]
+    assert "custom-user" in servers
+    for req in ("aither-fusion-copilot", "aither-router", "aitheros-awsh", "aither-local"):
+        assert req in servers
+
+    changed2, _ = fc.sync_antigravity_mcp_config(home, dry_run=False)
+    assert changed2 is False
