@@ -111,6 +111,32 @@ INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
+    """Read active OS skin/brand from darkglass-live.json so Dynamic AI Windows inherit AitherOS / UprizeOS / GargBot cleanly."""
+    h = home or Path.home()
+    brand = "AitherOS"
+    accent = "#00E5FF"
+    glyph = "◈"
+    skin = "aitheros"
+    try:
+        dg_p = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        if dg_p.is_file():
+            d = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                ui_s = str(d.get("ui_shell") or d.get("preset") or "").strip().lower()
+                kb = str(d.get("kicker_brand") or "").strip()
+                if ui_s == "uprizeos" or kb.lower() == "uprizeos":
+                    brand, accent, glyph, skin = "UprizeOS", "#10B981", "▲", "uprizeos"
+                elif ui_s == "gargbot" or kb.lower() == "gargbot":
+                    brand, accent, glyph, skin = "GargBot", "#F4B740", "◈", "gargbot"
+                raw_a = str(d.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    accent = raw_a.upper()
+    except Exception:
+        pass
+    return {"brand": brand, "accent": accent, "glyph": glyph, "skin": skin}
+
+
 def _read_local_token(home: Optional[Path] = None) -> str:
     h = home or Path.home()
     for rel in (".aither/local-token", ".config/awnix/local-token"):
@@ -225,8 +251,9 @@ def query_local_ai_backend(
     # 3. Clean offline deterministic synthesizer (zero failure when daemons are offline)
     kind = _infer_window_kind(prompt)
     clean_p = " ".join(str(prompt or "").split())[:240]
+    skin = _read_active_brand_skin()
     offline_lines = [
-        f"Native UprizeOS {kind.upper()} window ready (offline local synthesis).",
+        f"Native {skin['brand']} {kind.upper()} window ready (offline local synthesis).",
         f"Prompt: {clean_p}",
         "Local AI backends (:10001/chat, :8150) are currently offline — window stays live and editable locally.",
         "Use the follow-up bar below once local inference is online to refresh this window in place.",
@@ -240,14 +267,16 @@ def build_window_spec(
     title: str = "",
     kind: str = "auto",
     app: str = "",
+    home: Optional[Path] = None,
     chat_url: str = AWSH_CHAT_URL,
     router_url: str = ROUTER_CHAT_URL,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     timeout: float = 2.0,
 ) -> Dict[str, Any]:
-    """Synthesize a complete native Dynamic AI Window specification dict."""
+    """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/GargBot)."""
     wid = f"a2ui-{uuid.uuid4().hex[:8]}"
     now = time.time()
+    skin = _read_active_brand_skin(home=home)
     app_key = str(app or "").strip().lower()
     if app_key and app_key in INTEGRATION_PRESETS:
         preset = INTEGRATION_PRESETS[app_key]
@@ -257,6 +286,8 @@ def build_window_spec(
             "subtitle": preset["subtitle"],
             "kind": preset["kind"],
             "app": app_key,
+            "skin": skin["skin"],
+            "brand": skin["brand"],
             "accent": preset["accent"],
             "prompt": prompt.strip() or f"Launch native {app_key}",
             "summary": preset["summary"],
@@ -268,7 +299,7 @@ def build_window_spec(
             "status": "ready",
         }
 
-    eff_prompt = str(prompt or "").strip() or "New UprizeOS Dynamic AI Window"
+    eff_prompt = str(prompt or "").strip() or f"New {skin['brand']} Dynamic AI Window"
     eff_kind = _infer_window_kind(eff_prompt, kind)
     reply, backend = query_local_ai_backend(
         eff_prompt,
@@ -281,18 +312,20 @@ def build_window_spec(
     eff_title = title.strip() or (eff_prompt[:46] + ("…" if len(eff_prompt) > 46 else ""))
     return {
         "id": wid,
-        "title": f"▲ {eff_title}",
-        "subtitle": f"UprizeOS Dynamic AI Window · {eff_kind.upper()} · {backend}",
+        "title": f"{skin['glyph']} {eff_title}",
+        "subtitle": f"{skin['brand']} Dynamic AI Window · {eff_kind.upper()} · {backend}",
         "kind": eff_kind,
         "app": app_key,
-        "accent": "#10B981",
+        "skin": skin["skin"],
+        "brand": skin["brand"],
+        "accent": skin["accent"],
         "prompt": eff_prompt,
         "summary": lines[0] if lines else reply,
         "sections": [
             {"heading": "Generated Content", "items": lines or [reply]},
         ],
         "actions": [
-            {"label": "Open Terminal", "cmd": "foot --app-id=aither-tui --title='Aither Terminal'"},
+            {"label": "Open Terminal", "cmd": "foot --app-id=aither-tui --title='Terminal'"},
             {"label": "Open Files", "cmd": "~/.local/bin/awnix-strata-files"},
         ],
         "backend": backend,

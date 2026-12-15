@@ -110,7 +110,7 @@
 
 <div class="hud-top">
   <div class="hud-box">
-    <div class="title"><span class="pulse" id="titlePulse"></span> AitherOS × UprizeOS × BeadSpace &amp; Planet Earth</div>
+    <div class="title"><span class="pulse" id="titlePulse"></span> <span id="surfaceBrandTitle">AitherOS · BeadSpace &amp; Planet Earth</span></div>
     <div class="meta" id="gpuStats">Initializing WebGPU…</div>
     <div class="meta" id="muxStats">Polling :8150 · :8126 · :8362 · :8240 ShadowBroker…</div>
   </div>
@@ -154,6 +154,29 @@
 </div>
 
 <script>
+function applySurfaceSkin(skinRaw) {
+  const skin = String(skinRaw || "").trim().toLowerCase();
+  const titleEl = document.getElementById("surfaceBrandTitle");
+  if (skin === "uprizeos" || skin === "uprize") {
+    document.documentElement.style.setProperty("--cyan", "#10B981");
+    document.documentElement.style.setProperty("--border", "rgba(16, 185, 129, 0.34)");
+    if (titleEl) titleEl.textContent = "UprizeOS · BeadSpace & Planet Earth";
+    document.title = "UprizeOS · BeadSpace & Planet Earth";
+  } else if (skin === "gargbot" || skin === "garg") {
+    document.documentElement.style.setProperty("--cyan", "#F4B740");
+    document.documentElement.style.setProperty("--border", "rgba(244, 183, 64, 0.34)");
+    if (titleEl) titleEl.textContent = "GargBot · BeadSpace & Planet Earth";
+    document.title = "GargBot · BeadSpace & Planet Earth";
+  }
+}
+try {
+  const qpSkin = new URLSearchParams(window.location.search).get("skin");
+  if (qpSkin) applySurfaceSkin(qpSkin);
+  window.aitherShell?.getTheme?.().then((t) => {
+    if (t && (t.ui_shell || t.preset)) applySurfaceSkin(t.ui_shell || t.preset);
+  }).catch(() => {});
+} catch {}
+
 const SCENE_NAMES = [
   "0 · BeadSpace",
   "1 · Galaxy",

@@ -3251,22 +3251,35 @@ def _resolve_native_bin(name: str, lbin: Path, script_dir: Optional[Path] = None
     return cand
 
 
-def build_uprize_native_stack_commands(
+def build_native_shell_stack_commands(
     lbin: Path,
     *,
+    profile: str = "aitheros",
     script_dir: Optional[Path] = None,
 ) -> List[Tuple[str, List[str], str]]:
-    """Build the native local UprizeOS shell stack commands (zero remote Chromium tabs)."""
+    """Shared AitherOS native desktop shell stack builder parameterized purely by skin/profile (aitheros|uprizeos|gargbot)."""
+    prof = str(profile or "aitheros").strip().lower()
+    if prof not in ("aitheros", "uprizeos", "gargbot"):
+        prof = "aitheros"
     canvas_bin = _resolve_native_bin("awnix-desktop-canvas", lbin, script_dir)
     hotbar_bin = _resolve_native_bin("awnix-mmo-hotbar", lbin, script_dir)
     radial_bin = _resolve_native_bin("awnix-radial", lbin, script_dir)
     a2ui_bin = _resolve_native_bin("awnix-a2ui-host", lbin, script_dir)
     return [
-        ("awnix-desktop-canvas", [str(canvas_bin), "--mode", "uprizeos"], "/tmp/awnix-desktop-canvas.log"),
+        ("awnix-desktop-canvas", [str(canvas_bin), "--mode", prof], "/tmp/awnix-desktop-canvas.log"),
         ("awnix-mmo-hotbar", [str(hotbar_bin), "--adaptive"], "/tmp/awnix-mmo-hotbar.log"),
         ("awnix-radial", [str(radial_bin), "--rings"], "/tmp/awnix-radial.log"),
         ("awnix-a2ui-host", [str(a2ui_bin)], "/tmp/awnix-a2ui-host.log"),
     ]
+
+
+def build_uprize_native_stack_commands(
+    lbin: Path,
+    *,
+    script_dir: Optional[Path] = None,
+) -> List[Tuple[str, List[str], str]]:
+    """Build the native local shell stack commands for the UprizeOS skin preset (shared AitherOS core)."""
+    return build_native_shell_stack_commands(lbin, profile="uprizeos", script_dir=script_dir)
 
 
 def launch_uprize_native_stack(

@@ -369,10 +369,22 @@ def test_a2ui_host_loopback_daemon_and_backend_fallback_chain(tmp_path: Path):
     reply3, be3 = a2.query_local_ai_backend("Build a checklist", poster=lambda _u, _p, **_kw: None)
     assert be3 == "offline-fallback" and "CHECKLIST" in reply3
 
-    # Integration presets spawn cleanly
-    zero_spec = a2.build_window_spec("", app="zeroauthy", poster=lambda _u, _p, **_kw: None)
+    # Integration presets spawn cleanly and inherit active OS skin (AitherOS dev vs UprizeOS reskin)
+    aither_home = tmp_path / "home-aither"
+    uprize_home = tmp_path / "home-uprize"
+    dg_up = uprize_home / ".config" / "awnix" / "theme" / "darkglass-live.json"
+    dg_up.parent.mkdir(parents=True)
+    dg_up.write_text(json.dumps({"ui_shell": "uprizeos", "kicker_brand": "UPRIZEOS", "accent": "#10b981"}), encoding="utf-8")
+
+    spec_dev = a2.build_window_spec("Fleet health summary", home=aither_home, poster=lambda _u, _p, **_kw: None)
+    assert spec_dev["skin"] == "aitheros" and spec_dev["brand"] == "AitherOS" and spec_dev["accent"] == "#00E5FF"
+    spec_up = a2.build_window_spec("Fleet health summary", home=uprize_home, poster=lambda _u, _p, **_kw: None)
+    assert spec_up["skin"] == "uprizeos" and spec_up["brand"] == "UprizeOS" and spec_up["accent"] == "#10B981"
+    assert "Aither" not in spec_up["title"] and "Aitherium" not in spec_up["subtitle"]
+
+    zero_spec = a2.build_window_spec("", app="zeroauthy", home=uprize_home, poster=lambda _u, _p, **_kw: None)
     assert "ZeroAuthy" in zero_spec["title"] and zero_spec["native_window"] is True
-    sales_spec = a2.build_window_spec("", app="salescompel", poster=lambda _u, _p, **_kw: None)
+    sales_spec = a2.build_window_spec("", app="salescompel", home=uprize_home, poster=lambda _u, _p, **_kw: None)
     assert "SalesCompel" in sales_spec["title"]
 
     # Live loopback HTTP daemon on ephemeral port (testing /health, /spawn, /windows, DELETE /windows/<id>)

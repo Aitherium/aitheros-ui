@@ -303,6 +303,9 @@ UPRIZE_CONCENTRIC_RINGS: List[Dict[str, Any]] = [
 ]
 
 
+CONCENTRIC_RINGS = UPRIZE_CONCENTRIC_RINGS
+
+
 class ConcentricRingController:
     """Pure-Python state & polar hit-testing engine for the 3-ring expanding UprizeOS radial menu."""
 
@@ -1056,19 +1059,21 @@ def _run_radial(
                             max_w=112,
                         )
 
-                # Center UprizeOS Emerald Core Orb
+                # Center Core Orb dynamically skinned by live OS brand/accent (AitherOS / UprizeOS / GargBot)
+                live_brand, live_rgb = _load_live_theme_brand()
+                glyph = "▲" if live_brand == "UPRIZEOS" else "◈"
                 cr.arc(cx, cy, R_CENTER, 0, math.tau)
                 cgrad = cairo.RadialGradient(cx, cy, 6.0, cx, cy, R_CENTER)
-                cgrad.add_color_stop_rgba(0.0, 0.06, 0.73, 0.51, 0.34 * oa)
+                cgrad.add_color_stop_rgba(0.0, live_rgb[0], live_rgb[1], live_rgb[2], 0.34 * oa)
                 cgrad.add_color_stop_rgba(1.0, 0.04, 0.06, 0.08, 0.96 * oa)
                 cr.set_source(cgrad)
                 cr.fill_preserve()
-                cr.set_source_rgba(0.06, 0.73, 0.51, 0.85 * oa)
+                cr.set_source_rgba(live_rgb[0], live_rgb[1], live_rgb[2], 0.85 * oa)
                 cr.set_line_width(2.0)
                 cr.stroke()
                 active_r = rctrl.rings[rctrl.active_ring]
                 cur_it = rctrl.current_item()
-                _draw_text_centered(cr, "▲ UPRIZEOS", cx, cy - 12.0, "JetBrains Mono Bold 9", (0.06, 0.73, 0.51, 0.96 * oa), max_w=108)
+                _draw_text_centered(cr, f"{glyph} {live_brand}", cx, cy - 12.0, "JetBrains Mono Bold 9", (live_rgb[0], live_rgb[1], live_rgb[2], 0.96 * oa), max_w=108)
                 _draw_text_centered(cr, f"RING {active_r['ring']}/3", cx, cy + 4.0, "Inter Bold 9", (0.95, 0.98, 1.0, 0.92 * oa), max_w=108)
                 _draw_text_centered(cr, active_r["label"][:16], cx, cy + 19.0, "JetBrains Mono 7.2", (0.65, 0.75, 0.85, 0.85 * oa), max_w=108)
 

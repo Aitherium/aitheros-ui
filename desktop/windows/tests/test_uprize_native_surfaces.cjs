@@ -68,6 +68,8 @@ test("uprizeos-shell.html provides native Windows UprizeOS shell parity alongsid
 
   const html = canonical.toString("utf8");
   assert.equal(html.includes(FORBIDDEN_BRAND), false, "uprizeos-shell.html must contain zero forbidden spelling");
+  assert.equal(html.includes("Aitherium"), false, "uprizeos-shell.html reskin must have zero Aitherium branding");
+  assert.equal(html.includes("AitherOS"), false, "uprizeos-shell.html reskin must have zero AitherOS branding");
   assert.equal(html.includes("uprize.aitherium.com"), false, "uprizeos-shell.html must not wrap remote uprize.aitherium.com");
   assert.equal(html.includes("app.aitherium.com"), false, "uprizeos-shell.html must not wrap remote app.aitherium.com");
 

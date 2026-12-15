@@ -1324,11 +1324,12 @@ class DesktopCanvasApp(_GtkAppBase):
         if self.globe_enabled:
             self._draw_planet_earth(cr, w, h)
 
-        # 4. Subtle watermark
+        # 4. Subtle watermark (dynamically reskinned: UprizeOS / GargBot / Aitherium)
         cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(10.5)
         cr.set_source_rgba(0.85, 0.90, 0.96, 0.22 if self.draw_mode else 0.14)
-        label = "AITHERIUM CANVAS  ·  INK MODE ACTIVE" if self.draw_mode else "AITHERIUM CANVAS  ·  DOUBLE-CLICK FOR NOTE  ·  FLING CARDS WITH PHYSICS"
+        skin_hdr = "UPRIZEOS CANVAS" if self.mode == "uprizeos" else (f"{self._brand_name().upper()} CANVAS" if self._brand_name() else "AITHERIUM CANVAS")
+        label = f"{skin_hdr}  ·  INK MODE ACTIVE" if self.draw_mode else f"{skin_hdr}  ·  DOUBLE-CLICK FOR NOTE  ·  FLING CARDS WITH PHYSICS"
         ext = cr.text_extents(label)
         cr.move_to(w - ext.width - 26, 94)
         cr.show_text(label)
