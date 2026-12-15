@@ -1251,7 +1251,7 @@ def load_desktop_apps(app_dirs: Optional[Sequence[Path]] = None) -> List[Dict[st
     return apps
 
 
-ROLODEX_SCHEMA_VERSION = 21
+ROLODEX_SCHEMA_VERSION = 20
 ROLODEX_DECKS = ("Play", "Create", "Ops", "Custom")
 
 _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium", "tnt_aitherium", "default", "local"})
@@ -1347,7 +1347,6 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "aither-deck", "title": "Aither Deck", "subtitle": "Obsidian audio player, Web Audio visualizer, ACE Music V1 Flash & Share Vault", "kind": "app", "target": "music", "deck": "Play", "favorite": True, "openMode": "window", "order": 29},
     {"id": "vlc", "title": "VLC Media Player", "subtitle": "Native local audio & video player (MP3, FLAC, MKV, MP4, streams)", "kind": "app", "target": "vlc", "deck": "Play", "favorite": True, "openMode": "window", "order": 30},
     {"id": "support-bug-report", "title": "Support & Bug Report", "subtitle": "File bugs, send feedback, attach screenshots/recordings & 15-min Live Support Assist", "kind": "app", "target": "support", "deck": "Ops", "favorite": True, "openMode": "window", "order": 31},
-    {"id": "aitheros-shell-next", "title": "AitherOS Shell Next", "subtitle": "Opt-in SolidJS + Blitz/Tauri 2 companion shell alongside AitherOS Desk", "kind": "app", "target": "aitheros-shell", "deck": "Ops", "favorite": False, "openMode": "window", "order": 32},
 ]
 
 
@@ -1431,24 +1430,6 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "support": str(_bin / "awnix-support") if (_bin / "awnix-support").exists() else "awnix-support",
         "uprizeos": f"{_bin / 'aither-desktop'} set-ui uprizeos --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui uprizeos --open",
         "certtracker": _open_web_cmd("http://127.0.0.1:8792/"),
-        "aitheros-shell": (
-            str(_bin / "awnix-shell-next")
-            if (_bin / "awnix-shell-next").exists()
-            else (
-                str(_bin / "aitheros-shell")
-                if (_bin / "aitheros-shell").exists()
-                else (shutil.which("awnix-shell-next") or shutil.which("aitheros-shell") or "awnix-shell-next")
-            )
-        ),
-        "aitheros-shell-next": (
-            str(_bin / "awnix-shell-next")
-            if (_bin / "awnix-shell-next").exists()
-            else (
-                str(_bin / "aitheros-shell")
-                if (_bin / "aitheros-shell").exists()
-                else (shutil.which("awnix-shell-next") or shutil.which("aitheros-shell") or "awnix-shell-next")
-            )
-        ),
     }
     return app_map.get(t) or _open_web_cmd(f"https://aitherium.com/?app={t}")
 

@@ -105,7 +105,6 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-resolve-llm-env",
     "awnix-screenshot",
     "awnix-shell-mode",
-    "awnix-shell-next",
     "awnix-snapshot",
     "awnix-stage",
     "awnix-strata-files",
@@ -129,12 +128,6 @@ BIN_FILES: Tuple[str, ...] = (
     "media-hub-gpu-lease",
     "voice_room/a2a_mesh.py",
     "voice_room/cognitive_console.py",
-)
-# Optional compiled AitherOS Shell Next binaries synced only when already downloaded/built locally.
-OPTIONAL_BIN_FILES: Tuple[str, ...] = (
-    "aitheros-shell",
-    "aitheros-shell-blitz",
-    "aitheros-shell-webview",
 )
 SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "aither-desktop.service",
@@ -1182,19 +1175,6 @@ def _collect_artifact_plan(
         if src.is_file():
             plan.append((src, bin_dir / name, 0o755, "bin", f"bin/{name}"))
 
-    shell_next_lib_dir = home / ".local" / "lib" / "aitheros-shell"
-    shell_next_stage_dirs = (
-        source_linux_dir,
-        source_linux_dir.parent.parent / "apps" / "shell-next" / "target" / "release",
-        home / ".local" / "share" / "aitheros-shell" / "downloads",
-    )
-    for name in OPTIONAL_BIN_FILES:
-        for cand_dir in shell_next_stage_dirs:
-            src = cand_dir / name
-            if src.is_file():
-                plan.append((src, shell_next_lib_dir / name, 0o755, "bin", f"lib/aitheros-shell/{name}"))
-                break
-
     fastpath_src = source_linux_dir / "awsh_fast_runner.py"
     if fastpath_src.is_file():
         plan.append((
@@ -1374,35 +1354,6 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         cur["custom/mode"] = uni["custom/mode"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
-
-
-def inspect_shell_next(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Inspect opt-in AitherOS Shell Next launcher, desktop entry, and optional compiled binary status."""
-    h = _home(home)
-    launcher = h / ".local" / "bin" / "awnix-shell-next"
-    desktop_entry = h / ".local" / "share" / "applications" / "aitheros-shell.desktop"
-    candidates = [
-        h / ".local" / "lib" / "aitheros-shell" / name
-        for name in OPTIONAL_BIN_FILES
-    ] + [
-        h / ".local" / "share" / "aitheros-shell" / name
-        for name in OPTIONAL_BIN_FILES
-    ] + [
-        h / ".local" / "bin" / name
-        for name in OPTIONAL_BIN_FILES
-    ]
-    found_bin = ""
-    for cand in candidates:
-        if cand.is_file():
-            found_bin = str(cand)
-            break
-    return {
-        "status": "ready" if found_bin else "skipped_not_downloaded",
-        "binary_installed": bool(found_bin),
-        "binary_path": found_bin,
-        "launcher_installed": launcher.is_file(),
-        "desktop_entry_installed": desktop_entry.is_file(),
-    }
 
 
 DEFAULT_PACK_API_BASE = "https://api.aitherium.com"
@@ -2352,7 +2303,6 @@ def run_checkin(
     lora_sync = sync_awzeal_loras(h, dry_run=dry_run, loras_spec=loras_spec, model_file=cfg_model_file)
     for lname in lora_sync.get("synced") or []:
         changed_files.append(f"loras/{lname}")
-    shell_next_info = inspect_shell_next(h)
 
     packs_sync, skills_sync = sync_tenant_packs_and_skills(
         h,
@@ -2411,7 +2361,6 @@ def run_checkin(
         "awzeal": awzeal_posture,
         "bootc": bootc_lane,
         "awzeal_loras": lora_sync,
-        "shell_next": shell_next_info,
         "awsettings_pull": awsettings_pull,
     }
 
@@ -2564,7 +2513,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             "receipt_path": str(receipt_path()),
             "last_receipt": _read_json_dict(receipt_path()) or None,
             "openaw_pack": inspect_openaw_pack(),
-            "shell_next": inspect_shell_next(),
         }
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0

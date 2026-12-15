@@ -15,12 +15,6 @@ Consolidated directly into `aitheros-ui` (superseding standalone `Aitherium/awde
 - **Windows 11 Shell Menu** (`apps/desk/native/shell-menu/`) — Native `IExplorerCommand` COM DLL + sparse MSIX identity package built by `.github/workflows/shell-menu.yml`.
 - **Single-Source `awkit-shell` Sync** — `npm run awkit:check` (`node ../../packages/awkit-shell/sync-awkit-shell.cjs --check`) enforces byte-identical parity across `packages/awkit-shell/`, `desktop/windows/`, `apps/desk/vendor/awkit-shell/`, and `apps/desk/electron/`.
 
-### `apps/shell-next/` — Next-Gen SolidJS + PathScale Blitz / Tauri 2 Shell (Apache-2.0, Experimental)
-Non-Electron companion shell built on **SolidJS 2**, **`@pathscale/ui`**, **`solid-layouts`**, and **`rsbuild`** inside a dual-feature Tauri 2 Rust host (`crates/shell-core` + `apps/shell`):
-- **`--features blitz-runtime`** — Native 2D PathScale Blitz (`izumo` + `ps-blitz` + `ps-taffy` + `ps-vello` + public `ps-boa-engine`) with live `blitz-control-protocol` MCP UI control and zero Chromium/Three.js bundle overhead.
-- **`--features webview-runtime`** — Tauri 2 native webview (`tauri/wry`) preserving WebGL2 / 3D VRM avatar rendering.
-- See [`apps/shell-next/README.md`](apps/shell-next/README.md) for frontend build and dual-runtime Cargo test instructions.
-
 ### `desktop/linux/` — `awnix` Hyprland + Waybar Desktop Shell
 Canonical Linux desktop runtime and user-space services for `awnix` laptops and sovereign appliances:
 - **Waybar & Workspace Switcher** (`waybar.jsonc`, `waybar-unified.jsonc`, `waybar.css`, `waybar-unified.css`) — includes the `custom/workspace` switcher for toggling between tenants and sovereign appliances.

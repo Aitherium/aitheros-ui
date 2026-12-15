@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   aither-windows-fleet-checkin.ps1 — Windows parity counterpart to Linux awnix-fleet-checkin.
   Pulls Aitherium/aitheros-ui on schedule (15m timer + logon), runs sync-awkit-shell.cjs,
@@ -173,23 +173,6 @@ if ($changed -and -not $NoRestart -and -not $DryRun) {
   }
 }
 
-# Opt-in AitherOS Shell Next (aitheros-shell.exe) detection — never replaces apps\desk defaults
-$shellNextPath = ""
-$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME "AppData\Local" }
-$shellNextCandidates = @(
-  (Join-Path $localAppData "AitherOS\shell-next\aitheros-shell.exe"),
-  (Join-Path $localAppData "AitherOS\bin\aitheros-shell.exe"),
-  (Join-Path $HOME ".aither\bin\aitheros-shell.exe"),
-  (Join-Path $RepoDir "apps\shell-next\target\x86_64-pc-windows-msvc\release\aitheros-shell.exe"),
-  (Join-Path $RepoDir "apps\shell-next\target\release\aitheros-shell.exe")
-)
-foreach ($cand in $shellNextCandidates) {
-  if ($cand -and (Test-Path $cand -PathType Leaf)) {
-    $shellNextPath = $cand
-    break
-  }
-}
-
 Write-Receipt @{
   ok = $true
   status = $(if ($changed) { "updated" } else { "up_to_date" })
@@ -198,8 +181,6 @@ Write-Receipt @{
   remote_head = $remoteHead
   changed = $changed
   restarted_desk = $restarted
-  shell_next_present = [bool]$shellNextPath
-  shell_next_path = $shellNextPath
   awsettings_pull = $awsettingsSync
 }
-Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted shell_next=$([bool]$shellNextPath) awsettings=$awsettingsSync"
+Write-Output "fleet-checkin: $(if ($changed) { "updated $commitBefore -> $commitAfter" } else { "up_to_date ($commitAfter)" }) restarted=$restarted awsettings=$awsettingsSync"

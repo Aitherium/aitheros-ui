@@ -12,7 +12,6 @@
 const assert = require("assert");
 const fs = require("fs");
 const http = require("http");
-const os = require("os");
 const path = require("path");
 const { execFile, execFileSync } = require("child_process");
 
@@ -21,7 +20,6 @@ const AITHERONE_FILE = path.join(WIN_DIR, "aitherone-desktop.cjs");
 const STRATA_FILE = path.join(WIN_DIR, "strata-desktop.cjs");
 const MISSION_CONTROL_FILE = path.join(WIN_DIR, "mission-control-desktop.cjs");
 const NEXUS_FILE = path.join(WIN_DIR, "nexus-desktop.cjs");
-const SHELL_NEXT_FILE = path.join(WIN_DIR, "shell-next-desktop.cjs");
 const SELF_FILE = __filename;
 const OFFLINE = process.env.AITHER_TEST_OFFLINE === "1";
 
@@ -71,7 +69,7 @@ async function run() {
   }
 
   // 1. Syntax checks via `node --check`
-  for (const file of [AITHERONE_FILE, STRATA_FILE, MISSION_CONTROL_FILE, NEXUS_FILE, SHELL_NEXT_FILE, SELF_FILE]) {
+  for (const file of [AITHERONE_FILE, STRATA_FILE, MISSION_CONTROL_FILE, NEXUS_FILE, SELF_FILE]) {
     execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
     ok(`node --check ${path.basename(file)}`);
   }
@@ -81,7 +79,6 @@ async function run() {
   const strata = require(STRATA_FILE);
   const missionControl = require(MISSION_CONTROL_FILE);
   const nexus = require(NEXUS_FILE);
-  const shellNext = require(SHELL_NEXT_FILE);
 
   assert.strictEqual(aitherone.AITHERONE_PORT, Number(process.env.AITHERONE_PORT || process.env.AITHER_ONE_PORT || 8224));
   assert.strictEqual(aitherone.AITHERONE_LOCAL_URL, `http://127.0.0.1:${aitherone.AITHERONE_PORT}/`);
@@ -120,129 +117,6 @@ async function run() {
   assert.strictEqual(typeof nexus.ensureNexusUrl, "function");
   assert.ok(nexus.resolveServerScript(), "resolveServerScript() must find awnix-nexus-server");
   ok("nexus-desktop.cjs exports & script resolution");
-
-  // 2b. Opt-in AitherOS Shell Next (aitheros-shell.exe) launcher contract & discovery
-  assert.strictEqual(shellNext.SHELL_NEXT_BINARY_WIN, "aitheros-shell.exe");
-  assert.strictEqual(shellNext.SHELL_NEXT_BINARY_UNIX, "aitheros-shell");
-  assert.deepStrictEqual(Array.from(shellNext.SHELL_NEXT_RUNTIMES), ["auto", "blitz", "webview"]);
-  assert.strictEqual(typeof shellNext.isShellNextOptIn, "function");
-  assert.strictEqual(typeof shellNext.resolveShellNextBinary, "function");
-  assert.strictEqual(typeof shellNext.buildShellNextLaunchSpec, "function");
-  assert.strictEqual(typeof shellNext.launchShellNext, "function");
-  assert.strictEqual(typeof shellNext.launchShellNextIfOptIn, "function");
-
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "aither-shell-next-win-"));
-  try {
-    // Default opt-in must be false so apps/desk remains the default companion shell
-    assert.strictEqual(shellNext.isShellNextOptIn({ env: {}, homeDir: tmpHome }), false);
-    assert.strictEqual(shellNext.isShellNextOptIn({ env: { AITHEROS_SHELL_NEXT: "1" }, homeDir: tmpHome }), true);
-    assert.strictEqual(shellNext.isShellNextOptIn({ env: { AITHER_COMPANION_SHELL: "shell-next" }, homeDir: tmpHome }), true);
-    assert.strictEqual(shellNext.isShellNextOptIn({ env: { AITHEROS_SHELL_NEXT: "0", AITHER_COMPANION_SHELL: "shell-next" }, homeDir: tmpHome }), false);
-
-    // Settings-based opt-in (~/.aither/settings.json)
-    fs.mkdirSync(path.join(tmpHome, ".aither"), { recursive: true });
-    fs.writeFileSync(
-      path.join(tmpHome, ".aither", "settings.json"),
-      JSON.stringify({ desktop: { companion_shell: "shell-next" } }),
-      "utf8",
-    );
-    assert.strictEqual(shellNext.isShellNextOptIn({ env: {}, homeDir: tmpHome }), true);
-    fs.unlinkSync(path.join(tmpHome, ".aither", "settings.json"));
-
-    // Missing binary skips gracefully with fallback="apps/desk"
-    const missingSpec = shellNext.buildShellNextLaunchSpec({
-      platform: "win32",
-      env: { PATH: "", LOCALAPPDATA: path.join(tmpHome, "AppData", "Local") },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-    });
-    assert.strictEqual(missingSpec.ok, false);
-    assert.strictEqual(missingSpec.reason, "binary_not_found");
-    assert.strictEqual(missingSpec.fallback, "apps/desk");
-
-    const skippedOptIn = shellNext.launchShellNextIfOptIn({
-      platform: "win32",
-      env: { PATH: "" },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-    });
-    assert.strictEqual(skippedOptIn.launched, false);
-    assert.strictEqual(skippedOptIn.skipped, true);
-    assert.strictEqual(skippedOptIn.reason, "opt_in_disabled");
-    assert.strictEqual(skippedOptIn.fallback, "apps/desk");
-
-    // Stage fake Windows aitheros-shell.exe & runtime binaries in portable %LOCALAPPDATA%\AitherOS\shell-next
-    const localAppData = path.join(tmpHome, "AppData", "Local");
-    const installDir = path.join(localAppData, "AitherOS", "shell-next");
-    fs.mkdirSync(installDir, { recursive: true });
-    const winDefaultBin = path.join(installDir, "aitheros-shell.exe");
-    const winBlitzBin = path.join(installDir, "aitheros-shell-blitz.exe");
-    const winWebviewBin = path.join(installDir, "aitheros-shell-webview.exe");
-    fs.writeFileSync(winDefaultBin, "MZ-stub", "utf8");
-    fs.writeFileSync(winBlitzBin, "MZ-blitz", "utf8");
-    fs.writeFileSync(winWebviewBin, "MZ-webview", "utf8");
-
-    const resAuto = shellNext.resolveShellNextBinary({
-      platform: "win32",
-      env: { PATH: "", LOCALAPPDATA: localAppData },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-    });
-    assert.strictEqual(resAuto.found, true);
-    assert.strictEqual(resAuto.binPath, winDefaultBin);
-
-    const resBlitz = shellNext.resolveShellNextBinary({
-      runtime: "blitz",
-      platform: "win32",
-      env: { PATH: "", LOCALAPPDATA: localAppData },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-    });
-    assert.strictEqual(resBlitz.found, true);
-    assert.strictEqual(resBlitz.binPath, winBlitzBin);
-
-    const resWebview = shellNext.resolveShellNextBinary({
-      runtime: "webview",
-      platform: "win32",
-      env: { PATH: "", LOCALAPPDATA: localAppData },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-    });
-    assert.strictEqual(resWebview.found, true);
-    assert.strictEqual(resWebview.binPath, winWebviewBin);
-
-    // Mock spawn via launchShellNextIfOptIn when opted in
-    const spawnCalls = [];
-    const launched = shellNext.launchShellNextIfOptIn({
-      runtime: "blitz",
-      blitzControl: true,
-      extraArgs: ["--workspace", "tnt_aitherium"],
-      platform: "win32",
-      env: { PATH: "", LOCALAPPDATA: localAppData, AITHEROS_SHELL_NEXT: "1" },
-      homeDir: tmpHome,
-      repoRoot: tmpHome,
-      spawnFn: (bin, args, opts) => {
-        spawnCalls.push({ bin, args, opts });
-        return { pid: 4242, on: () => {}, unref: () => {} };
-      },
-    });
-    assert.strictEqual(launched.launched, true);
-    assert.strictEqual(launched.pid, 4242);
-    assert.strictEqual(launched.binPath, winBlitzBin);
-    assert.deepStrictEqual(launched.args, ["--blitz-control", "--workspace", "tnt_aitherium"]);
-    assert.strictEqual(spawnCalls.length, 1);
-    assert.strictEqual(spawnCalls[0].opts.detached, true);
-    assert.strictEqual(spawnCalls[0].opts.env.AITHEROS_SHELL_RUNTIME, "blitz");
-
-    // Verify Windows fleet-checkin script includes opt-in aitheros-shell.exe detection alongside apps\desk
-    const winCheckinPs1 = fs.readFileSync(path.join(WIN_DIR, "aither-windows-fleet-checkin.ps1"), "utf8");
-    assert.ok(winCheckinPs1.includes("aitheros-shell.exe"), "aither-windows-fleet-checkin.ps1 must check for opt-in aitheros-shell.exe");
-    assert.ok(winCheckinPs1.includes("shell_next_present"), "aither-windows-fleet-checkin.ps1 receipt must include shell_next_present");
-    assert.ok(winCheckinPs1.includes("apps\\desk"), "aither-windows-fleet-checkin.ps1 must preserve apps\\desk restart flow");
-  } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-  }
-  ok("shell-next-desktop.cjs opt-in gating, Windows aitheros-shell.exe discovery, mock spawn & fleet-checkin hook");
 
   // 3. URL tab formatting unit tests
   assert.strictEqual(
