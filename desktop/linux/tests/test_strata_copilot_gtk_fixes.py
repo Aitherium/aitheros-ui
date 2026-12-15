@@ -207,4 +207,18 @@ def test_topbar_window_strip_action_bar_labels_and_safe_super_3f():
     assert 'hypr_dispatch("killactive"' not in gest_src
 
 
+def test_stage_strip_hides_over_maximized_fullscreen_and_full_width_windows():
+    st = _load_script("awnix_stage_hide_fs_test", "awnix-stage")
+    # Maximized (fullscreen=1), true fullscreen (fullscreen=2), and Wayland fullscreenClient=2 must ALL hide the strip
+    assert st.should_hide_stage_strip([{"fullscreen": 1, "at": [8, 40], "size": [1904, 1092]}]) is True
+    assert st.should_hide_stage_strip([{"fullscreen": 2, "at": [0, 0], "size": [1920, 1200]}]) is True
+    assert st.should_hide_stage_strip([{"fullscreen": 0, "fullscreenClient": 2, "at": [0, 0], "size": [1920, 1200]}]) is True
+    # Wide tiled/floating window covering the left edge hides the strip (unless explicitly peeking)
+    assert st.should_hide_stage_strip([{"fullscreen": 0, "at": [8, 40], "size": [1888, 1088]}], peek_active=False) is True
+    assert st.should_hide_stage_strip([{"fullscreen": 0, "at": [8, 40], "size": [1888, 1088]}], peek_active=True) is False
+    # Properly staged window offset right of the strip (x=240) allows the strip to stay visible
+    assert st.should_hide_stage_strip([{"fullscreen": 0, "at": [240, 42], "size": [1666, 1086]}]) is False
+
+
+
 

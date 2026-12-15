@@ -545,6 +545,30 @@ def capture_window_thumbnail(win: Dict[str, Any]) -> Optional[Path]:
     return out_path if out_path.is_file() else None
 
 
+def should_hide_stage_strip(
+    active_wins: List[Dict[str, Any]],
+    *,
+    strip_right_x: int = STRIP_MARGIN_L + STRIP_W,
+    peek_active: bool = False,
+) -> bool:
+    """Never cover fullscreen (`fullscreen > 0` or `fullscreenClient > 0`) or full-width/left-edge windows."""
+    for c in (active_wins or []):
+        if not isinstance(c, dict):
+            continue
+        # Any fullscreen or maximized window (fullscreen 1, fullscreen 2, or Wayland client fullscreenClient)
+        if int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
+            return True
+        if not peek_active:
+            at = c.get("at") or [0, 0]
+            sz = c.get("size") or [0, 0]
+            ax = int(at[0] or 0) if len(at) >= 1 else 0
+            aw = int(sz[0] or 0) if len(sz) >= 1 else 0
+            # Hide when a wide/tiled window extends into the left Stage Strip zone so we never cover its sidebar
+            if ax < (strip_right_x - 24) and aw >= 900:
+                return True
+    return False
+
+
 def _unfullscreen_cmds(c: Dict[str, Any]) -> List[str]:
     """Always clear maximized/fullscreen AND Wayland fullscreenClient state before floating/moving/resizing in Hyprland 0.45+."""
     if int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
@@ -1305,11 +1329,18 @@ def _run_daemon() -> int:
             clients = hypr_json(["clients"]) or []
             active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
 
-            # Hide completely when an active window is true fullscreen (fullscreen == 2)
-            has_true_fs = any(int(c.get("fullscreen") or 0) == 2 for c in active_wins)
+            # Hide completely when any active window is fullscreen/maximized (fullscreen 1/2 or fullscreenClient)
+            # OR overlaps the left Stage Strip zone (unless actively edge-peeking).
             now = time.monotonic()
-            should_show = (not has_true_fs) and (
-                (not autohide and len(staged_wins) > 0) or (now < state["peek_until"])
+            peek_active = now < state["peek_until"]
+            strip_right = STRIP_MARGIN_L + int(cfg.get("strip_width") or STRIP_W)
+            hide_for_window = should_hide_stage_strip(
+                active_wins,
+                strip_right_x=strip_right,
+                peek_active=peek_active,
+            )
+            should_show = (not hide_for_window) and (
+                (not autohide and len(staged_wins) > 0) or peek_active
             )
 
             state["ws_id"] = ws_id
