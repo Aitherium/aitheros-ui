@@ -7566,6 +7566,168 @@ setInterval(loadStatus, 20000);
 _COPILOT_SESSION_NONCE = secrets.token_urlsafe(32)
 _COPILOT_ALLOWED_HOSTS = frozenset({"127.0.0.1:9446", "localhost:9446"})
 
+_COPILOT_CHROME_SHIM_TAG = """<script id="awnix-copilot-chrome-shim">
+(function(){
+  if (typeof window === "undefined") return;
+  var c = window.chrome = window.chrome || {};
+  function mkEvent(){
+    var ls = [];
+    return {
+      addListener: function(fn){ if (typeof fn === "function" && ls.indexOf(fn) < 0) ls.push(fn); },
+      removeListener: function(fn){ var i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); },
+      hasListener: function(fn){ return ls.indexOf(fn) >= 0; },
+      _emit: function(){ var a = arguments; ls.slice().forEach(function(fn){ try { fn.apply(null, a); } catch(_){} }); }
+    };
+  }
+  function mkArea(storeObj, prefix, areaName, onChanged){
+    function readKey(k){
+      try {
+        var raw = storeObj.getItem(prefix + k);
+        return raw === null ? undefined : JSON.parse(raw);
+      } catch(_) { return undefined; }
+    }
+    return {
+      get: function(keys, cb){
+        var out = {};
+        try {
+          if (keys === null || keys === undefined) {
+            for (var i = 0; i < storeObj.length; i++) {
+              var fk = storeObj.key(i);
+              if (fk && fk.indexOf(prefix) === 0) {
+                var sk = fk.slice(prefix.length);
+                var val = readKey(sk);
+                if (val !== undefined) out[sk] = val;
+              }
+            }
+          } else if (typeof keys === "string") {
+            var v = readKey(keys);
+            if (v !== undefined) out[keys] = v;
+          } else if (Array.isArray(keys)) {
+            keys.forEach(function(k){ var v = readKey(k); if (v !== undefined) out[k] = v; });
+          } else if (typeof keys === "object") {
+            Object.keys(keys).forEach(function(k){ var v = readKey(k); out[k] = v !== undefined ? v : keys[k]; });
+          }
+        } catch(_) {}
+        if (typeof cb === "function") { try { cb(out); } catch(_) {} }
+        return Promise.resolve(out);
+      },
+      set: function(items, cb){
+        var changes = {};
+        try {
+          Object.keys(items || {}).forEach(function(k){
+            var oldV = readKey(k);
+            var newV = items[k];
+            storeObj.setItem(prefix + k, JSON.stringify(newV));
+            changes[k] = { oldValue: oldV, newValue: newV };
+          });
+        } catch(_) {}
+        if (onChanged && Object.keys(changes).length) onChanged._emit(changes, areaName);
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      },
+      remove: function(keys, cb){
+        var arr = Array.isArray(keys) ? keys : [keys];
+        var changes = {};
+        try {
+          arr.forEach(function(k){
+            var oldV = readKey(k);
+            storeObj.removeItem(prefix + k);
+            if (oldV !== undefined) changes[k] = { oldValue: oldV };
+          });
+        } catch(_) {}
+        if (onChanged && Object.keys(changes).length) onChanged._emit(changes, areaName);
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      },
+      clear: function(cb){
+        try {
+          var rm = [];
+          for (var i = 0; i < storeObj.length; i++) {
+            var fk = storeObj.key(i);
+            if (fk && fk.indexOf(prefix) === 0) rm.push(fk);
+          }
+          rm.forEach(function(fk){ storeObj.removeItem(fk); });
+        } catch(_) {}
+        if (typeof cb === "function") { try { cb(); } catch(_) {} }
+        return Promise.resolve();
+      }
+    };
+  }
+  if (!c.storage || !c.storage.local) {
+    var onChanged = mkEvent();
+    var localArea = mkArea(window.localStorage, "awnix_copilot_local:", "local", onChanged);
+    var sessArea = mkArea(window.sessionStorage, "awnix_copilot_session:", "session", onChanged);
+    c.storage = c.storage || {};
+    if (!c.storage.local) c.storage.local = localArea;
+    if (!c.storage.session) c.storage.session = sessArea;
+    if (!c.storage.sync) c.storage.sync = localArea;
+    if (!c.storage.onChanged) c.storage.onChanged = onChanged;
+  }
+  if (!c.runtime) c.runtime = {};
+  if (!c.runtime.id) c.runtime.id = "awnix-local-copilot";
+  if (!c.runtime.getURL) c.runtime.getURL = function(p){ return "/copilot/" + String(p || "").replace(/^\\/+/, ""); };
+  if (!c.runtime.getManifest) c.runtime.getManifest = function(){ return { name: "awcopilot", version: "5.2.0", manifest_version: 3 }; };
+  if (!c.runtime.onMessage) c.runtime.onMessage = mkEvent();
+  if (!c.runtime.sendMessage) c.runtime.sendMessage = function(_msg, cb){
+    var res = { ok: false, standalone: true };
+    if (typeof cb === "function") { try { cb(res); } catch(_) {} }
+    return Promise.resolve(res);
+  };
+  if (!c.runtime.reload) c.runtime.reload = function(){ window.location.reload(); };
+  if (!c.tabs) c.tabs = {
+    query: function(_q, cb){ if (typeof cb === "function") cb([]); return Promise.resolve([]); },
+    create: function(opts, cb){
+      try { if (opts && opts.url) window.open(opts.url, "_blank", "noopener"); } catch(_) {}
+      var t = { id: 1, url: (opts && opts.url) || "" };
+      if (typeof cb === "function") cb(t);
+      return Promise.resolve(t);
+    },
+    remove: function(_id, cb){ if (typeof cb === "function") cb(); return Promise.resolve(); },
+    captureVisibleTab: function(){ return Promise.reject(new Error("standalone-app")); },
+    onUpdated: mkEvent(), onActivated: mkEvent(), onRemoved: mkEvent()
+  };
+  if (!c.scripting) c.scripting = {
+    getRegisteredContentScripts: function(){ return Promise.resolve([]); },
+    registerContentScripts: function(){ return Promise.resolve(); },
+    unregisterContentScripts: function(){ return Promise.resolve(); },
+    executeScript: function(){ return Promise.resolve([]); }
+  };
+  if (!c.permissions) c.permissions = {
+    contains: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    request: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    remove: function(_p, cb){ if (typeof cb === "function") cb(false); return Promise.resolve(false); },
+    onAdded: mkEvent(), onRemoved: mkEvent()
+  };
+  if (!c.windows) c.windows = {
+    getCurrent: function(cb){ var w = { id: 1, focused: true }; if (typeof cb === "function") cb(w); return Promise.resolve(w); },
+    getAll: function(cb){ if (typeof cb === "function") cb([]); return Promise.resolve([]); },
+    onFocusChanged: mkEvent()
+  };
+  if (!c.identity) c.identity = {
+    getRedirectURL: function(p){ return window.location.origin + "/copilot/" + String(p || "").replace(/^\\/+/, ""); },
+    launchWebAuthFlow: function(){ return Promise.reject(new Error("standalone-app")); }
+  };
+  if (!c.alarms) c.alarms = { create: function(){}, clear: function(){ return Promise.resolve(true); }, onAlarm: mkEvent() };
+  if (!c.cookies) c.cookies = { get: function(){ return Promise.resolve(null); }, getAll: function(){ return Promise.resolve([]); } };
+  if (!c.management) c.management = { getSelf: function(){ return Promise.resolve({ id: "awnix-local-copilot", installType: "normal" }); } };
+})();
+</script>"""
+
+
+def _inject_copilot_chrome_shim(body: bytes) -> bytes:
+    """Inject standalone chrome.storage/runtime/tabs shim into /copilot/*.html so awconnect renders outside chrome-extension://."""
+    try:
+        txt = body.decode("utf-8")
+    except Exception:
+        return body
+    if 'id="awnix-copilot-chrome-shim"' in txt:
+        return body
+    idx = txt.lower().find("<head>")
+    if idx >= 0:
+        ins = idx + len("<head>")
+        return (txt[:ins] + "\n" + _COPILOT_CHROME_SHIM_TAG + txt[ins:]).encode("utf-8")
+    return (_COPILOT_CHROME_SHIM_TAG + "\n" + txt).encode("utf-8")
+
 
 def _read_copilot_auth(auth_path: Optional[Path] = None) -> Dict[str, Any]:
     """Read active device-flow auth record from ~/.aither/auth.json."""
@@ -8096,11 +8258,14 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 return
             ctype, _ = mimetypes.guess_type(str(target))
             extra = None
+            raw = target.read_bytes()
+            if target.suffix.lower() in (".html", ".htm"):
+                raw = _inject_copilot_chrome_shim(raw)
             if rel in ("", "sidepanel.html", "index.html") or p in ("/copilot", "/copilot/"):
                 extra = {
                     "Set-Cookie": f"awnix_copilot_nonce={_COPILOT_SESSION_NONCE}; SameSite=Strict; HttpOnly; Path=/"
                 }
-            self._send(200, target.read_bytes(), ctype or "application/octet-stream", extra_headers=extra)
+            self._send(200, raw, ctype or "application/octet-stream", extra_headers=extra)
             return
         if p == "/api/decisions":
             self._json(200, {"ok": True, "decisions": _fetch_all_open_decisions()})

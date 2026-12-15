@@ -1757,10 +1757,12 @@ def _sync_system_gtk_css(
 ) -> bool:
     """Update gtk-3.0 (scoped portal dark CSS) & gtk-4.0 (@define-color tokens ONLY, preserving transparent overlays)."""
     changed = False
+    # Use built-in 'Adwaita' + gtk-application-prefer-dark-theme=1 (NEVER 'Adwaita-dark', which does
+    # not exist on Fedora 42 and causes GTK3 & Chromium "Device" mode to fall back to light rgb(246,245,244)).
     settings_txt = (
         "[Settings]\n"
         f"gtk-application-prefer-dark-theme={'0' if is_light else '1'}\n"
-        f"gtk-theme-name={'Adwaita' if is_light else 'Adwaita-dark'}\n"
+        "gtk-theme-name=Adwaita\n"
     )
     css_by_sub = {
         "gtk-3.0": gtk3_css_text if gtk3_css_text is not None else gtk_css_text,
@@ -1804,7 +1806,7 @@ def _sync_system_gtk_css(
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
             subprocess.run(
-                ["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita" if is_light else "Adwaita-dark"],
+                ["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", "Adwaita"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
         if shutil.which("systemctl"):

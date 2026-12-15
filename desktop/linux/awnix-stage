@@ -365,6 +365,51 @@ def work_area(mons: Optional[List[Dict[str, Any]]] = None, *, include_strip: boo
     return (wx, wy, ww, wh)
 
 
+_FILE_CHOOSER_PREFIXES = (
+    "open file",
+    "open files",
+    "open folder",
+    "select file",
+    "select files",
+    "save file",
+    "save as",
+    "choose file",
+    "choose files",
+    "file upload",
+    "all files",
+)
+
+
+def plan_portal_dialog_geometry(
+    cls: str,
+    title: str,
+    area: Tuple[int, int, int, int],
+) -> Tuple[int, int, int, int]:
+    """Compute centered, work-area-clamped (x, y, w, h) for file pickers vs compact modal popups.
+
+    Prevents tiny GTK3 confirmation dialogs (e.g. 'Replace existing file?' with empty/short title)
+    from being stretched to 960x660 or positioned below the bottom hotbar.
+    """
+    wx, wy, ww, wh = area
+    tlow = str(title or "").strip().lower()
+    is_file_chooser = any(tlow.startswith(p) for p in _FILE_CHOOSER_PREFIXES)
+    if is_file_chooser:
+        tw = min(920, max(520, ww - 120))
+        th = min(600, max(360, wh - 120))
+    else:
+        # Compact modal / Replace? / Confirm / Question dialog — never blow up to file-chooser height
+        tw = min(520, max(360, ww - 160))
+        th = min(220, max(160, wh - 240))
+    tw = min(tw, max(300, ww - 24))
+    th = min(th, max(150, wh - 24))
+    tx = wx + max(0, (ww - tw) // 2)
+    ty = wy + max(0, (wh - th) // 2)
+    # Hard bottom clamp: bottom edge MUST remain strictly inside work_area (above bottom hotbar)
+    if ty + th > wy + wh:
+        ty = max(wy, wy + wh - th)
+    return (tx, ty, tw, th)
+
+
 def is_portal_or_modal(c: Dict[str, Any]) -> bool:
     cls = str(c.get("class") or "").strip().lower()
     if (
@@ -1492,17 +1537,53 @@ def _run_daemon() -> int:
                                     is_dialog = (
                                         ocls.lower().startswith("xdg-desktop-portal")
                                         or ocls in ("zenity", "kdialog")
-                                        or any(otitle.startswith(p) for p in ("open file", "open folder", "select file", "save file", "save as", "choose file", "file upload"))
+                                        or any(otitle.startswith(p) for p in _FILE_CHOOSER_PREFIXES)
                                     )
                                     if is_dialog and oaddr_raw:
                                         _touch_self()
+                                        area = work_area(include_strip=False)
+                                        dx, dy, dw, dh = plan_portal_dialog_geometry(ocls, otitle, area)
                                         hypr_batch([
                                             f"dispatch setfloating address:{oaddr}",
-                                            f"dispatch resizewindowpixel exact 960 660,address:{oaddr}",
-                                            "dispatch centerwindow",
+                                            f"dispatch resizewindowpixel exact {dw} {dh},address:{oaddr}",
+                                            f"dispatch movewindowpixel exact {dx} {dy},address:{oaddr}",
                                             f"dispatch alterzorder top,address:{oaddr}",
                                             f"dispatch focuswindow address:{oaddr}",
                                         ])
+                                        def _reclamp_dialog(a: str = oaddr, c_cls: str = ocls, c_title: str = otitle) -> None:
+                                            # Re-clamp after GTK3 applies saved dconf window-position/window-size
+                                            for delay in (0.08, 0.22):
+                                                time.sleep(delay)
+                                                try:
+                                                    cls_list = hypr_json(["clients"]) or []
+                                                    cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                    if not cur:
+                                                        return
+                                                    cur_title = str(cur.get("title") or c_title or "")
+                                                    ax, ay, aw, ah = work_area(include_strip=False)
+                                                    rx, ry, rw, rh = plan_portal_dialog_geometry(c_cls, cur_title, (ax, ay, aw, ah))
+                                                    at = cur.get("at") or [0, 0]
+                                                    sz = cur.get("size") or [rw, rh]
+                                                    cw, ch = int(sz[0] or rw), int(sz[1] or rh)
+                                                    cx, cy = int(at[0] or rx), int(at[1] or ry)
+                                                    # Clamp oversized or offscreen/under-hotbar dialogs cleanly back to center
+                                                    too_big = cw > rw + 40 or ch > rh + 40
+                                                    off_bot = (cy + ch) > (ay + ah) or cy < ay
+                                                    off_side = (cx + cw) > (ax + aw) or cx < ax
+                                                    if too_big or off_bot or off_side:
+                                                        _touch_self()
+                                                        fw = min(cw, rw) if not too_big else rw
+                                                        fh = min(ch, rh) if not too_big else rh
+                                                        fx = ax + max(0, (aw - fw) // 2)
+                                                        fy = ay + max(0, (ah - fh) // 2)
+                                                        hypr_batch([
+                                                            f"dispatch resizewindowpixel exact {fw} {fh},address:{a}",
+                                                            f"dispatch movewindowpixel exact {fx} {fy},address:{a}",
+                                                            f"dispatch alterzorder top,address:{a}",
+                                                        ])
+                                                except Exception:
+                                                    return
+                                        threading.Thread(target=_reclamp_dialog, daemon=True).start()
                                     elif load_layout_mode() == "cascade" and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
