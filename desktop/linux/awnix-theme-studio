@@ -1470,9 +1470,32 @@ def run_self_test() -> int:
     return 0
 
 
+def should_backdrop_dismiss(
+    x: float,
+    y: float,
+    card_bounds: Optional[Tuple[float, float, float, float]],
+) -> bool:
+    """Return True iff a backdrop click at (x, y) lies outside the Studio card."""
+    if card_bounds is None:
+        return False
+    cx, cy, cw, ch = card_bounds
+    if cw <= 0 or ch <= 0:
+        return False
+    return not (cx <= x <= cx + cw and cy <= y <= cy + ch)
+
+
 def run_studio_ui() -> int:
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
+    import ctypes
+
+    for _lib in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+        try:
+            ctypes.CDLL(_lib, mode=ctypes.RTLD_GLOBAL)
+            break
+        except OSError:
+            continue
+
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -1518,6 +1541,7 @@ def run_studio_ui() -> int:
     state: Dict[str, Any] = {
         "selected_idx": next((i for i, t in enumerate(themes) if t["id"] == initial_id), 0),
         "committed": False,
+        "closing": False,
         "preview_timer": 0,
     }
 
@@ -1647,6 +1671,8 @@ def run_studio_ui() -> int:
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=11)
         card.add_css_class("studio-card")
+        card.set_hexpand(True)
+        card.set_vexpand(True)
         card.set_halign(Gtk.Align.CENTER)
         card.set_valign(Gtk.Align.CENTER)
         card.set_size_request(760, -1)
@@ -1695,6 +1721,8 @@ def run_studio_ui() -> int:
                     btn.remove_css_class("active")
 
         def _schedule_preview(idx: int) -> None:
+            if state["closing"]:
+                return
             state["selected_idx"] = idx
             _refresh_active_classes()
             if state["preview_timer"]:
@@ -1703,6 +1731,8 @@ def run_studio_ui() -> int:
 
             def _do_preview() -> bool:
                 state["preview_timer"] = 0
+                if state["closing"]:
+                    return False
                 th = themes[state["selected_idx"]]
                 res = apply_theme(th["id"], preview_only=True)
                 status_lbl.set_text(f"Preview: {th['id']} ({res['elapsed_ms']}ms)")
@@ -1710,22 +1740,44 @@ def run_studio_ui() -> int:
 
             state["preview_timer"] = GLib.timeout_add(50, _do_preview)
 
-        def _commit_and_close() -> None:
-            if state["preview_timer"]:
-                GLib.source_remove(state["preview_timer"])
-                state["preview_timer"] = 0
-            th = themes[state["selected_idx"]]
-            apply_theme(th["id"], preview_only=False)
-            state["committed"] = True
+        def _finish_close() -> None:
+            try:
+                if LayerShell is not None and LayerShell.is_supported():
+                    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+            except Exception:
+                pass
+            try:
+                win.close()
+            except Exception:
+                pass
             a.quit()
 
-        def _cancel_and_close() -> None:
+        def _commit_and_close() -> None:
+            if state["closing"]:
+                return
+            state["closing"] = True
             if state["preview_timer"]:
                 GLib.source_remove(state["preview_timer"])
                 state["preview_timer"] = 0
-            if not state["committed"]:
-                restore_initial_theme(initial_raw_theme, initial_id)
-            a.quit()
+            try:
+                th = themes[state["selected_idx"]]
+                apply_theme(th["id"], preview_only=False)
+                state["committed"] = True
+            finally:
+                _finish_close()
+
+        def _cancel_and_close() -> None:
+            if state["closing"]:
+                return
+            state["closing"] = True
+            if state["preview_timer"]:
+                GLib.source_remove(state["preview_timer"])
+                state["preview_timer"] = 0
+            try:
+                if not state["committed"]:
+                    restore_initial_theme(initial_raw_theme, initial_id)
+            finally:
+                _finish_close()
 
         for idx, th in enumerate(themes):
             btn = Gtk.Button()
@@ -1789,17 +1841,34 @@ def run_studio_ui() -> int:
         ftr.append(btn_apply)
         card.append(ftr)
 
-        card_click = Gtk.GestureClick.new()
-        card_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
-        card_click.connect("pressed", lambda g, _n, _x, _y: g.set_state(Gtk.EventSequenceState.CLAIMED))
-        card.add_controller(card_click)
+        def _on_bg_press(_g: Any, _n: int, x: float, y: float) -> None:
+            picked = backdrop.pick(x, y, Gtk.PickFlags.DEFAULT)
+            if picked is not None and (picked is card or picked.is_ancestor(card)):
+                return
+            ok, rect = card.compute_bounds(backdrop)
+            bounds = (
+                (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+                if ok
+                else None
+            )
+            if should_backdrop_dismiss(x, y, bounds):
+                _cancel_and_close()
 
         bg_click = Gtk.GestureClick.new()
-        bg_click.connect("pressed", lambda *_: _cancel_and_close())
+        bg_click.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        bg_click.connect("pressed", _on_bg_press)
         backdrop.add_controller(bg_click)
         backdrop.append(card)
 
+        def _on_close_request(_w: Any) -> bool:
+            if not state["closing"]:
+                _cancel_and_close()
+            return False
+
+        win.connect("close-request", _on_close_request)
+
         keys = Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
         def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
             cur = state["selected_idx"]

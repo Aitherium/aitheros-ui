@@ -227,3 +227,40 @@ def test_preview_does_not_mutate_desktop_json_and_gargbot_preserved():
         assert shim_reloaded == [True]
         assert json.loads((cfg_dir / "desktop.json").read_text(encoding="utf-8"))["theme"] == "gargbot"
 
+
+def test_theme_studio_gtk4_close_and_layershell_invariants():
+    """Prevent GTK4 regressions that make Theme Studio impossible to click or close."""
+    mod = _load("awnix_theme_studio_ui_guards", STUDIO_BIN)
+    assert mod.should_backdrop_dismiss(10.0, 10.0, (100.0, 100.0, 760.0, 520.0)) is True
+    assert mod.should_backdrop_dismiss(250.0, 250.0, (100.0, 100.0, 760.0, 520.0)) is False
+    assert mod.should_backdrop_dismiss(10.0, 10.0, None) is False
+    assert mod.should_backdrop_dismiss(10.0, 10.0, (0.0, 0.0, 0.0, 0.0)) is False
+
+    src = STUDIO_BIN.read_text(encoding="utf-8")
+    # 1. Must preload libgtk4-layer-shell before importing gi so LayerShell.is_supported() is True
+    preload_idx = src.find('ctypes.CDLL(_lib, mode=ctypes.RTLD_GLOBAL)')
+    gi_idx = src.find("import gi")
+    assert preload_idx != -1 and gi_idx != -1 and preload_idx < gi_idx
+    assert "libgtk4-layer-shell.so.0" in src
+
+    # 2. Must NEVER claim click sequences on the card container (cancels x_btn/Cancel/Apply/tiles)
+    assert "EventSequenceState.CLAIMED" not in src
+    assert "card_click" not in src
+    assert "should_backdrop_dismiss(" in src
+    assert "Gtk.PropagationPhase.CAPTURE" in src
+    assert 'win.connect("close-request"' in src
+    assert "_finish_close()" in src
+
+
+def test_all_layershell_overlays_preload_library_and_avoid_card_claim():
+    """Every Gtk4LayerShell overlay in desktop/linux/ must preload libgtk4-layer-shell and never claim parent card clicks."""
+    for p in sorted(LINUX_DIR.iterdir()):
+        if not p.is_file() or p.suffix in {".json", ".md", ".css", ".conf", ".service", ".timer", ".desktop", ".png"}:
+            continue
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        if "Gtk4LayerShell" not in txt:
+            continue
+        assert "libgtk4-layer-shell" in txt, f"{p.name} uses Gtk4LayerShell without ctypes preload"
+        assert "EventSequenceState.CLAIMED" not in txt, f"{p.name} uses EventSequenceState.CLAIMED (breaks child GTK4 buttons)"
+
+
