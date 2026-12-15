@@ -50,6 +50,15 @@ STT_URL = f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audi
 DESK_BASE = os.environ.get("AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
 DESK_DECISIONS_URL = f"{DESK_BASE}/decisions"
 CLONER_URL = os.environ.get("AWVOICE_CLONER_URL", "http://127.0.0.1:8768").rstrip("/")
+AWZEAL_TTS_URL = (
+    os.environ.get("AWNIX_AWZEAL_URL")
+    or os.environ.get("AITHER_AWZEAL_AUDIO_URL")
+    or "http://100.64.0.2:8098"
+).strip().rstrip("/")
+if AWZEAL_TTS_URL.lower() in ("0", "off", "none", "false", "disabled"):
+    AWZEAL_TTS_URL = ""
+AWZEAL_TTS_TIMEOUT_S = float(os.environ.get("AWNIX_AWZEAL_TIMEOUT_S", "25.0"))
+_AWZEAL_TTS_DOWN_UNTIL = 0.0
 MESH_CLONER_URLS: Tuple[str, ...] = (
     "https://100.64.0.2:8768",
     "http://100.64.0.2:8768",
@@ -3012,14 +3021,66 @@ def _try_cloner_url(base_url: str, payload: bytes, hdrs: Dict[str, str], timeout
     return None
 
 
+def _try_awzeal_plane1_tts(text: str, agent: str = "aither", timeout: float = AWZEAL_TTS_TIMEOUT_S) -> Optional[bytes]:
+    """Synthesize native TRT Chatterbox-Turbo WAV via AitherMesh awzeal Plane-1 (:8098 /v1/audio/speech)."""
+    global _AWZEAL_TTS_DOWN_UNTIL
+    if not AWZEAL_TTS_URL:
+        return None
+    now = time.monotonic()
+    if now < _AWZEAL_TTS_DOWN_UNTIL:
+        return None
+    voice_tag = f"chatterbox:{(agent or 'aither').strip().lower() or 'aither'}"
+    payload = json.dumps({
+        "model": "chatterbox-turbo",
+        "input": text,
+        "voice": voice_tag,
+        "speed": 1.0,
+        "response_format": "wav",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{AWZEAL_TTS_URL}/v1/audio/speech",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "X-Priority": "critical",
+            "X-Caller-Priority": "0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read()
+        if ("audio/" in ctype or raw[:4] == b"RIFF") and len(raw) > 44 and raw[:4] == b"RIFF":
+            _AWZEAL_TTS_DOWN_UNTIL = 0.0
+            return raw
+        d = json.loads(raw.decode("utf-8"))
+        b64 = d.get("audio_b64") or d.get("audio_base64") or d.get("audio") or ""
+        if b64:
+            wav = base64.b64decode(b64.split(",", 1)[-1])
+            if len(wav) > 44 and wav[:4] == b"RIFF":
+                _AWZEAL_TTS_DOWN_UNTIL = 0.0
+                return wav
+    except Exception as exc:
+        print(f"[awnix-fairy-voice] awzeal plane1 {AWZEAL_TTS_URL} synth error: {exc}", flush=True)
+        _AWZEAL_TTS_DOWN_UNTIL = time.monotonic() + 30.0
+    return None
+
+
 def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
-    """Synthesize real Chatterbox-Turbo WAV from local CUDA VoiceCloner (:8768) or AitherMesh peers before :10004."""
+    """Synthesize real Chatterbox-Turbo WAV from AitherMesh Plane-1 (:8098), local VoiceCloner (:8768), or peers before :10004."""
+    tts_text = _apply_tts_phonetics(text)
+
+    # 1. Native CUDA/TRT Chatterbox-Turbo on AitherMesh Plane-1 (:8098) FIRST — zero local laptop VRAM contention.
+    wav_p1 = _try_awzeal_plane1_tts(tts_text, agent=agent)
+    if wav_p1:
+        return wav_p1
+
     sec = _read_cloner_secret()
     hdrs = {"Content-Type": "application/json"}
     if sec:
         hdrs["X-Internal-Key"] = sec
     voice_id = _resolve_cloner_voice_id(agent)
-    tts_text = _apply_tts_phonetics(text)
     payload = json.dumps({
         "text": tts_text,
         "voice": voice_id,
@@ -3042,7 +3103,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
         if mesh_url.rstrip("/") == CLONER_URL:
             continue
         try:
-            wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=2.5)
+            wav_m = _try_cloner_url(mesh_url, payload, hdrs, timeout=12.0)
             if wav_m:
                 print(f"[awnix-fairy-voice] chatterbox mesh fallback ok ({mesh_url})", flush=True)
                 return wav_m
@@ -3057,7 +3118,7 @@ def _synthesize_chatterbox(text: str, agent: str = "aither") -> Optional[bytes]:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req2, timeout=6.0) as r2:
+        with urllib.request.urlopen(req2, timeout=26.0) as r2:
             raw2 = r2.read()
         if raw2[:4] == b"RIFF":
             return raw2
@@ -6162,6 +6223,9 @@ def _transcribe_pcm(pcm_frames: List[bytes], *, snr_db: float = 20.0) -> str:
         out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=16)
         data = json.loads(out or "{}")
         if not isinstance(data, dict):
+            return ""
+        if data.get("error"):
+            print(f"[awnix-fairy-voice] STT backend error (snr={snr_db:.1f}dB): {data.get('error')}", flush=True)
             return ""
         txt = str(data.get("text") or "").strip()
         segments = data.get("segments")
