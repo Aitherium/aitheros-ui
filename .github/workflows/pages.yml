@@ -25,17 +25,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: "npm"
-          cache-dependency-path: apps/shell-next/frontend/package-lock.json
 
-      - name: Build Shell Next interactive demo into docs/shell-next
-        working-directory: apps/shell-next/frontend
-        run: |
-          npm ci
-          npm run build
-          rm -rf ../../../docs/shell-next
-          mkdir -p ../../../docs/shell-next
-          cp -r ../apps/shell/dist/. ../../../docs/shell-next/
+      - name: Build zero-rewrite 3-ring Encasing Shell into docs/shell-next
+        run: node apps/shell-next/shell-host/build-shell-host.mjs docs/shell-next
 
       - name: Refresh README section in docs/index.html
         env:
