@@ -5929,7 +5929,9 @@ def sysops_pill_payload() -> Dict[str, str]:
     m_up = _probe_tcp_port(10000)
     a_up = _probe_tcp_port(10001)
     h_up, h_port = _probe_local_harness()
-    mcp_up = _probe_tcp_port(10003)
+    dive_up = _probe_tcp_port(9452)
+    stt_up = _probe_tcp_port(10004)
+    mc_up = _probe_tcp_port(9446)
     pulse_ok, pulse_lbl = _probe_pulse_health()
     ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
 
@@ -5948,12 +5950,14 @@ def sysops_pill_payload() -> Dict[str, str]:
         else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
     )
     tip = (
-        f"System & Fleet · Posture: {posture} · Pulse: {pulse_lbl}\n"
+        f"aw* Living OS Spine · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
         f"{ts_line}"
-        f"Local Model (:10000): {'UP' if m_up else 'DOWN'} · Agent (:10001): {'UP' if a_up else 'DOWN'} · "
-        f"Harness ({h_lbl}): {'UP' if h_up else 'DOWN'} · MCP (:10003): {'UP' if mcp_up else 'DOWN'}\n"
-        "Left: Fleet & System Menu | Right: Open Mission Control"
+        f"awzeal (:10000): {'UP' if m_up else 'DOWN'} · awdk/Agent (:10001): {'UP' if a_up else 'DOWN'} · "
+        f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
+        f"awdive (:9452): {'UP' if dive_up else 'DOWN'} · Voice STT/TTS (:10004): {'UP' if stt_up else 'DOWN'} · "
+        f"Mission Control (:9446): {'UP' if mc_up else 'DOWN'}\n"
+        "Left: aw* Spine & Launchers | Right: Open Mission Control"
     )
     return {
         "text": f"󰚩 {hw_s} · {heart}",
@@ -7173,15 +7177,20 @@ def _run_topbar_pulldown(kind: str) -> int:
             def _stab_sub(box, text: str):
                 _sub(text, box=box)
 
-            # --- TAB 1: STACK & HW ---
+            # --- TAB 1: STACK & HW (Composed aw* Living OS Spine) ---
             p_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             _stab_sub(p_stack, f"HARDWARE · RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · {temp_c}°C")
-            _stab_sub(p_stack, "LOCAL AGENT STACK")
+            _stab_sub(p_stack, "AW* LIVING OS SPINE")
+            dive_up = _probe_tcp_port(9452)
+            stt_up = _probe_tcp_port(10004)
+            mc_up = _probe_tcp_port(9446)
             for svc_lbl, port, is_up in (
-                ("Local Model (:10000)", 10000, m_up),
-                ("Agent Daemon (:10001)", 10001, a_up),
-                (f"Harness Daemon (:{h_port})" if h_port else "Harness Daemon (:8362/:10002)", h_port or 8362, h_up),
-                ("MCP Hub (:10003)", 10003, mcp_up),
+                ("awzeal Local GPU (:10000)", 10000, m_up),
+                ("awdk / awsh-agent (:10001)", 10001, a_up),
+                (f"awharness / awsh (:{h_port})" if h_port else "awharness / awsh (:8362)", h_port or 8362, h_up),
+                ("awdive Screen Agent (:9452)", 9452, dive_up),
+                ("Voice STT / TTS (:10004)", 10004, stt_up),
+                ("Mission Control (:9446)", 9446, mc_up),
             ):
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 sl = Gtk.Label()
@@ -7196,6 +7205,19 @@ def _run_topbar_pulldown(kind: str) -> int:
                 srow.append(sr)
                 p_stack.append(srow)
 
+            open_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            open_row.set_homogeneous(True)
+            for olbl, ocmd in (
+                (">_ aither-tui", f"foot --app-id=aither-tui --title='Aither TUI (awsh)' -e {shlex.quote(_lbin('aither-tui'))}"),
+                ("◎ awdive", f"{_lbin('awnix-shell-mode')} awdive-toggle"),
+                ("⚡ Mission Ctrl", _lbin("awnix-mission-control")),
+            ):
+                ob = Gtk.Button(label=olbl)
+                ob.add_css_class("primary-pill" if "aither-tui" in olbl else "user-action-btn")
+                ob.connect("clicked", lambda *_, _c=ocmd: (_launch(_c), a.quit()))
+                open_row.append(ob)
+            p_stack.append(open_row)
+
             act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
             act_row.set_homogeneous(True)
             b_rmod = Gtk.Button(label="Start Model" if not m_up else "Restart Model")
@@ -7207,12 +7229,12 @@ def _run_topbar_pulldown(kind: str) -> int:
                     a.quit(),
                 ),
             )
-            b_rstack = Gtk.Button(label="Restart Agent")
+            b_rstack = Gtk.Button(label="Restart aw* Spine")
             b_rstack.add_css_class("user-action-btn")
             b_rstack.connect(
                 "clicked",
                 lambda *_: (
-                    _launch("systemctl --user restart awsh-agent.service awnix-fairy-voice.service; pkill -RTMIN+9 waybar"),
+                    _launch("systemctl --user restart awsh-agent.service awsh-harness.service awdive.service awnix-fairy-voice.service; pkill -RTMIN+9 waybar; pkill -RTMIN+12 waybar"),
                     a.quit(),
                 ),
             )

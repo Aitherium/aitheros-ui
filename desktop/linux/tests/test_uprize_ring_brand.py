@@ -324,3 +324,27 @@ def test_awdive_shared_across_all_three_uis_and_fleet_checkin():
         assert r2["changed"] == []
 
 
+def test_gtk3_portal_dark_glass_and_composed_aw_spine():
+    ad = _load("aither_desktop_gtk_dark_test", DESKTOP_BIN)
+    css = ad.render_gtk_css(ad.PRESETS["uprizeos"])
+    for sel in ("filechooser", "placessidebar", "headerbar", "treeview.view", "button.suggested-action", "#10b981"):
+        assert sel in css, f"render_gtk_css missing {sel}"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-gtk-dark-") as td:
+        h = Path(td)
+        ad._sync_system_gtk_css(h, css, is_light=False, live=False)
+        for sub in ("gtk-3.0", "gtk-4.0"):
+            ini = (h / ".config" / sub / "settings.ini").read_text(encoding="utf-8")
+            assert "gtk-application-prefer-dark-theme=1" in ini
+            assert "gtk-theme-name=Adwaita-dark" in ini
+            assert "filechooser" in (h / ".config" / sub / "gtk.css").read_text(encoding="utf-8")
+
+    env_conf = (ROOT / "environment.d" / "60-awnix.conf").read_text(encoding="utf-8")
+    assert "GTK_THEME=Adwaita:dark" in env_conf
+
+    sm_src = (ROOT / "awnix-shell-mode").read_text(encoding="utf-8")
+    for token in ("AW* LIVING OS SPINE", "awdive Screen Agent (:9452)", ">_ aither-tui", "Restart aw* Spine"):
+        assert token in sm_src, f"awnix-shell-mode missing {token}"
+
+
+
