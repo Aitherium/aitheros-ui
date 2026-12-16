@@ -59,6 +59,7 @@ BIN_FILES: Tuple[str, ...] = (
     "aither",
     "aither-desktop",
     "aither-tui",
+    "awnix-a2ui-host",
     "awnix-agent-do",
     "awnix-aitherone",
     "awnix-aitherone-server",
@@ -2374,15 +2375,44 @@ def run_checkin(
     if cfg["manage_services"] and not dry_run and shutil.which("systemctl"):
         s_env = _systemd_env()
         if (legacy_env_removed or "60-awnix.conf" in changed_names) and canonical_env.is_file():
+            cors_origins_val = ""
             for line in canonical_env.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.startswith("CHROMIUM_USER_FLAGS="):
                     val = line.split("=", 1)[1].replace("$HOME", str(h))
                     run_cmd(["systemctl", "--user", "set-environment", f"CHROMIUM_USER_FLAGS={val}"], timeout=10, env=s_env)
-                elif line.startswith(("GDK_DISABLE=", "AWDESK_DISABLE_ORB=", "AWDESK_DISABLE_CARD_TOASTS=")):
+                elif line.startswith(("GDK_DISABLE=", "AWDESK_DISABLE_ORB=", "AWDESK_DISABLE_CARD_TOASTS=", "AITHER_HARNESS_ALLOWED_ORIGINS=")):
                     k, v = line.split("=", 1)
                     v = v.strip()
                     if v:
                         run_cmd(["systemctl", "--user", "set-environment", f"{k}={v}"], timeout=10, env=s_env)
+                        if k == "AITHER_HARNESS_ALLOWED_ORIGINS":
+                            cors_origins_val = v
+            if cors_origins_val:
+                for legacy_cors in (
+                    env_d_dir / "60-aitherium-cors.conf",
+                    h / ".config" / "systemd" / "user" / "awsh-harness.service.d" / "50-aitherium-cors.conf",
+                ):
+                    if legacy_cors.is_file():
+                        try:
+                            txt = legacy_cors.read_text(encoding="utf-8", errors="ignore")
+                            if "127.0.0.1:9446" not in txt and "AITHER_HARNESS_ALLOWED_ORIGINS=" in txt:
+                                updated_lines = []
+                                for ln in txt.splitlines():
+                                    if ln.startswith("Environment=AITHER_HARNESS_ALLOWED_ORIGINS="):
+                                        updated_lines.append(f"Environment=AITHER_HARNESS_ALLOWED_ORIGINS={cors_origins_val}")
+                                    elif ln.startswith("AITHER_HARNESS_ALLOWED_ORIGINS="):
+                                        updated_lines.append(f"AITHER_HARNESS_ALLOWED_ORIGINS={cors_origins_val}")
+                                    else:
+                                        updated_lines.append(ln)
+                                _atomic_write_bytes(legacy_cors, ("\n".join(updated_lines) + "\n").encode("utf-8"), mode=0o644)
+                                systemd_changed = True
+                        except Exception:
+                            pass
+                for h_unit in ("awsh-agent.service", "adk-harness.service", "awsh-harness.service"):
+                    rc_hu, out_hu, _ = run_cmd(["systemctl", "--user", "is-active", h_unit], timeout=10, env=s_env)
+                    if rc_hu == 0 and out_hu.strip() == "active":
+                        run_cmd(["systemctl", "--user", "restart", h_unit], timeout=15, env=s_env)
+                        reloaded_units.append(h_unit)
         if systemd_changed:
             rc_dr, _, _ = run_cmd(["systemctl", "--user", "daemon-reload"], timeout=15, env=s_env)
             if rc_dr == 0:
@@ -2453,6 +2483,13 @@ def run_checkin(
             if rc_u == 0 and out_u.strip() == "active":
                 run_cmd(["systemctl", "--user", "restart", unit_name], timeout=15, env=s_env)
                 reloaded_units.append(unit_name)
+
+        if "awnix-mission-control-server" in changed_names and shutil.which("hyprctl"):
+            run_cmd(
+                ["hyprctl", "dispatch", "closewindow", r"class:^chrome-127\.0\.0\.1__copilot_sidepanel\.html-Default$"],
+                timeout=5,
+                env=s_env,
+            )
 
         if (
             (changed_names & TASKBAR_RESTART_TRIGGERS)

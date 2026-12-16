@@ -882,6 +882,7 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
     clients = hypr_json(["clients"]) or []
     restored: List[str] = []
     cmds: List[str] = []
+    seen_addrs: set[str] = set()
     for c in clients:
         ws_name = str((c.get("workspace") or {}).get("name") or "")
         home_ws = parse_stage_ws_id(ws_name)
@@ -893,13 +894,18 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
         cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
         if retile:
             cmds.append(f"dispatch settiled address:{addr}")
+            seen_addrs.add(addr)
         restored.append(addr)
     if retile:
-        aw_ws = hypr_json(["activeworkspace"]) or {}
-        cur_ws = int(aw_ws.get("id") or 1)
+        # Retile floating stageable windows across ALL normal workspaces (ws_id > 0),
+        # not only the active workspace, so leaving Stage Manager / entering Zen Mode
+        # never leaves apps like Strata or Terminal stuck floating over tiled windows.
         for c in clients:
-            if is_stageable_window(c) and int((c.get("workspace") or {}).get("id") or 0) == cur_ws and c.get("floating"):
-                cmds.append(f"dispatch settiled address:{c['address']}")
+            addr = str(c.get("address") or "")
+            ws_id = int((c.get("workspace") or {}).get("id") or 0)
+            if addr and addr not in seen_addrs and ws_id > 0 and is_stageable_window(c) and c.get("floating"):
+                cmds.append(f"dispatch settiled address:{addr}")
+                seen_addrs.add(addr)
     hypr_batch(cmds)
     _touch_self()
     _save_manifest([])
@@ -923,22 +929,31 @@ def auto_raise_window(addr: str) -> None:
     if target.get("floating"):
         hypr_batch([f"dispatch alterzorder top,address:{addr}"])
         return
-    # Tiled window clicked while an overlapping floating window covers it -> raise cleanly
+    # Tiled window clicked while an overlapping floating normal window covers it:
+    # In tile mode (Stage Manager OFF), retile the stray overlapping app window instead of
+    # floating the clicked window too, so apps like Strata never stay plastered over tiled apps.
     ax, ay = target.get("at") or [0, 0]
     aw, ah = target.get("size") or [0, 0]
+    overlapping_floats: List[str] = []
     for other in wins:
         if str(other["address"]) == addr or not other.get("floating"):
             continue
         bx, by = other.get("at") or [0, 0]
         bw, bh = other.get("size") or [0, 0]
         if not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay):
+            overlapping_floats.append(str(other["address"]))
+    if overlapping_floats:
+        if load_layout_mode() != "cascade":
+            cmds = [f"dispatch settiled address:{fa}" for fa in overlapping_floats]
+            cmds.append(f"dispatch focuswindow address:{addr}")
+            hypr_batch(cmds)
+        else:
             hypr_batch([
                 f"dispatch setfloating address:{addr}",
                 f"dispatch resizewindowpixel exact {int(aw)} {int(ah)},address:{addr}",
                 f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{addr}",
                 f"dispatch alterzorder top,address:{addr}",
             ])
-            return
 
 
 def send_ipc(payload: Dict[str, Any], timeout: float = 0.4) -> Optional[Dict[str, Any]]:

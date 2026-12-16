@@ -220,5 +220,97 @@ def test_stage_strip_hides_over_maximized_fullscreen_and_full_width_windows():
     assert st.should_hide_stage_strip([{"fullscreen": 0, "at": [240, 42], "size": [1666, 1086]}]) is False
 
 
+def test_copilot_cors_and_terminal_inputrc_paste_guard(tmp_path):
+    env_conf = (LINUX_DIR / "environment.d" / "60-awnix.conf").read_text(encoding="utf-8")
+    assert "http://127.0.0.1:9446" in env_conf
+    assert "http://localhost:9446" in env_conf
+
+    ad = _load_script("aither_desktop_inputrc_test", "aither-desktop")
+    tdir = tmp_path / ".config" / "awnix" / "theme"
+    ad.apply_theme(
+        ad.PRESETS["uprizeos"],
+        sync_live_file=True,
+        reload_waybar=False,
+        theme_dir=tdir,
+        home=tmp_path,
+        force_reload=False,
+    )
+    rc_txt = (tmp_path / ".inputrc").read_text(encoding="utf-8")
+    assert "set enable-bracketed-paste on" in rc_txt
+    assert '"\\C-v": ""' in rc_txt
+    assert '"\\e[201~": ""' in rc_txt
+
+
+def test_stage_retiles_all_workspaces_and_auto_raise_retiles_in_tile_mode(monkeypatch):
+    st = _load_script("awnix_stage_all_ws_test", "awnix-stage")
+    dispatched: list[str] = []
+
+    def fake_hypr_json(cmd):
+        if cmd == ["activeworkspace"]:
+            return {"id": 3}
+        if cmd == ["clients"]:
+            return [
+                {"address": "0xstrata", "class": "chrome-127.0.0.1__strata-Default", "mapped": True, "floating": True, "workspace": {"id": 1, "name": "1"}, "at": [240, 42], "size": [1666, 1086]},
+                {"address": "0xchrome", "class": "chromium-browser", "mapped": True, "floating": True, "workspace": {"id": 2, "name": "2"}, "at": [300, 206], "size": [1328, 765]},
+                {"address": "0xide", "class": "antigravity", "mapped": True, "floating": False, "workspace": {"id": -93, "name": "special:stage-3"}, "at": [12, 44], "size": [1896, 1144]},
+            ]
+        return []
+
+    monkeypatch.setattr(st, "hypr_json", fake_hypr_json)
+    monkeypatch.setattr(st, "hypr_batch", lambda cmds: dispatched.extend(cmds))
+
+    res = st.restore_all_staged_windows(retile=True)
+    assert res["restored"] == 1
+    assert "dispatch movetoworkspacesilent 3,address:0xide" in dispatched
+    assert "dispatch settiled address:0xstrata" in dispatched
+    assert "dispatch settiled address:0xchrome" in dispatched
+    assert "dispatch settiled address:0xide" in dispatched
+
+    # In tile mode, clicking a tiled window covered by floating Strata must retile Strata (NOT float IDE too)
+    dispatched.clear()
+    monkeypatch.setattr(st, "load_layout_mode", lambda: "tile")
+
+    def fake_overlap_json(cmd):
+        if cmd == ["activeworkspace"]:
+            return {"id": 1}
+        if cmd == ["clients"]:
+            return [
+                {"address": "0xstrata", "class": "chrome-127.0.0.1__strata-Default", "mapped": True, "floating": True, "workspace": {"id": 1, "name": "1"}, "at": [240, 42], "size": [1666, 1086]},
+                {"address": "0xide", "class": "antigravity", "mapped": True, "floating": False, "workspace": {"id": 1, "name": "1"}, "at": [8, 40], "size": [1904, 1092]},
+            ]
+        return []
+
+    monkeypatch.setattr(st, "hypr_json", fake_overlap_json)
+    st.auto_raise_window("0xide")
+    assert "dispatch settiled address:0xstrata" in dispatched
+    assert not any("setfloating address:0xide" in c for c in dispatched)
+
+
+def test_window_strip_filters_fairy_and_scopes_unified_to_active_desktop(monkeypatch):
+    ws = _load_script("awnix_window_strip_scope_test", "awnix-window-strip")
+    fake_clients = [
+        {"address": "0xdesk", "class": "Desk", "title": "Aither", "pinned": True, "mapped": True, "workspace": {"id": 2, "name": "2"}, "at": [1582, 702], "size": [320, 480]},
+        {"address": "0xstrata", "class": "chrome-127.0.0.1__strata-Default", "title": "AitherStrata", "pinned": False, "mapped": True, "floating": True, "workspace": {"id": 1, "name": "1"}, "at": [240, 42], "size": [1666, 1086]},
+        {"address": "0xchrome", "class": "chromium-browser", "title": "Google Antigravity - Chromium", "pinned": False, "mapped": True, "floating": False, "workspace": {"id": 2, "name": "2"}, "at": [0, 32], "size": [1920, 1100]},
+        {"address": "0xstage2", "class": "foot", "title": "foot", "pinned": False, "mapped": True, "floating": True, "workspace": {"id": -92, "name": "special:stage-2"}, "at": [240, 42], "size": [1666, 1086]},
+    ]
+    monkeypatch.setattr(ws, "_hypr_json", lambda cmd: fake_clients if cmd == "clients" else {"id": 2})
+
+    # Unified mode on desktop 2 must show ONLY desktop 2 + special:stage-2 (zero Desk fairy, zero desktop 1 Strata bleed)
+    wins = ws._sorted_windows(active_ws=2, scope_active_ws=True)
+    addrs = [w["address"] for w in wins]
+    assert addrs == ["0xchrome", "0xstage2"]
+
+
+def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
+    ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    assert "launch_uprize_native_stack" in ad_src
+    assert '[str(stage_bin), "off"]' in ad_src
+    fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix-a2ui-host"' in fc_src
+    assert "AITHER_HARNESS_ALLOWED_ORIGINS=" in fc_src
+
+
+
 
 

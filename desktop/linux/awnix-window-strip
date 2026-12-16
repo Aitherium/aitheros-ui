@@ -20,6 +20,7 @@ VISIBLE_SLOTS_NORMAL = 6
 VISIBLE_SLOTS_COMPACT = 10
 
 IGNORE_TITLES = {
+    "Aither",
     "Aither spirit",
     "Aither spirit trail",
     "Aither taskbar",
@@ -28,6 +29,20 @@ IGNORE_TITLES = {
     "Aither swarm",
     "Aither nudge",
     "awconnect",
+}
+
+IGNORE_CLASSES = {
+    "desk",
+    "awnix-stage",
+    "awnix-radial",
+    "awnix-palette",
+    "awnix-draw-type",
+    "awnix-desktop-scrubber",
+    "awnix-control-center",
+    "awnix-keyhud",
+    "xdg-desktop-portal-gtk",
+    "org.freedesktop.impl.portal.desktop.gtk",
+    "xdg-desktop-portal-hyprland",
 }
 
 ICON_MAP = (
@@ -131,30 +146,60 @@ def _icon_for(cls: str, title: str) -> str:
     return "󰖯"
 
 
-def _sorted_windows() -> List[Dict[str, Any]]:
+def _stage_mode_active() -> bool:
+    try:
+        p = Path.home() / ".config/awnix/layout-mode.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict) and str(d.get("mode") or "").strip().lower() in ("cascade", "stage"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _sorted_windows(*, active_ws: int = 0, scope_active_ws: bool = False) -> List[Dict[str, Any]]:
     clients = _hypr_json("clients") or []
     visible: List[Dict[str, Any]] = []
+    stage_ws_for_active = f"special:stage-{active_ws}" if active_ws > 0 else ""
     for c in clients:
         if not isinstance(c, dict):
             continue
         title = str(c.get("title") or "").strip()
         cls = str(c.get("class") or "").strip()
+        cls_low = cls.lower()
         ws = c.get("workspace") or {}
         ws_name = str(ws.get("name") or "")
         ws_id = int(ws.get("id") or 0)
-        if title in IGNORE_TITLES or cls in IGNORE_TITLES or "copilot_sidepanel" in cls.lower() or "embed_taskbar" in cls.lower():
+        if (
+            c.get("pinned") is True
+            or cls_low in IGNORE_CLASSES
+            or title in IGNORE_TITLES
+            or cls in IGNORE_TITLES
+            or "copilot_sidepanel" in cls_low
+            or "embed_taskbar" in cls_low
+        ):
             continue
         if ws_name in ("special:minimized", "special:desk-nudge-muted", "special:awnix-right", "special:awnix-left") or c.get("mapped") is False:
             continue
+        if scope_active_ws and active_ws > 0:
+            if ws_id != active_ws and ws_name != stage_ws_for_active:
+                continue
         at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
         x = int(at[0]) if len(at) > 0 else 0
         y = int(at[1]) if len(at) > 1 else 0
+        w_px = int(sz[0]) if len(sz) > 0 else 0
+        h_px = int(sz[1]) if len(sz) > 1 else 0
         visible.append({
             "address": str(c.get("address") or ""),
             "ws_id": ws_id,
             "ws_name": ws_name,
             "x": x,
             "y": y,
+            "w": w_px,
+            "h": h_px,
+            "floating": bool(c.get("floating")),
             "class": cls,
             "title": title,
             "sort_key": (ws_id if ws_id > 0 else 999, x, y, str(c.get("address") or "")),
@@ -228,7 +273,9 @@ def main(argv: List[str]) -> int:
         return 0
     action = clean_argv[1]
     st = _load_state()
-    wins = _sorted_windows()
+    aws = _hypr_json("activeworkspace") or {}
+    cur_ws = int(aws.get("id") or 0)
+    wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
     max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
     sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
@@ -284,29 +331,44 @@ def main(argv: List[str]) -> int:
 
     if action == "slot":
         aw = _hypr_json("activewindow") or {}
-        aws = _hypr_json("activeworkspace") or {}
         payload = format_slot_payload(
             w,
             n_vis=len(sliced),
             compact=st["compact"],
             unified=unified,
             active_addr=str(aw.get("address") or ""),
-            active_ws=int(aws.get("id") or 0),
+            active_ws=cur_ws,
         )
         print(json.dumps(payload))
         return 0
 
     if action == "focus" and addr:
+        stage_on = _stage_mode_active()
+        batch_cmds: List[str] = []
         if w["ws_id"] < 0:
-            aws = _hypr_json("activeworkspace") or {}
-            cur_ws = int(aws.get("id") or 1)
-            subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{cur_ws},address:{addr}"], check=False)
-        elif w["ws_id"] > 0:
+            target_ws = cur_ws if cur_ws > 0 else 1
+            if stage_on and w["ws_name"].startswith("special:stage-") and (Path.home() / ".local/bin/awnix-stage").exists():
+                subprocess.run([str(Path.home() / ".local/bin/awnix-stage"), "promote", addr], check=False)
+                return 0
+            batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
+            if not stage_on and w.get("floating"):
+                batch_cmds.append(f"dispatch settiled address:{addr}")
+        elif w["ws_id"] > 0 and w["ws_id"] != cur_ws:
             subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
-        subprocess.run(
-            ["hyprctl", "--batch", f"dispatch alterzorder top,address:{addr} ; dispatch focuswindow address:{addr}"],
-            check=False,
-        )
+        # If focusing a tiled window while Stage Manager is OFF and a stray floating app overlaps it,
+        # retile the covering floating window so it cannot stay plastered over the clicked app.
+        if not stage_on and not w.get("floating"):
+            ax, ay, aw_px, ah_px = w.get("x", 0), w.get("y", 0), w.get("w", 0), w.get("h", 0)
+            target_ws_id = w["ws_id"] if w["ws_id"] > 0 else cur_ws
+            for other in wins:
+                if other["address"] == addr or not other.get("floating") or other["ws_id"] != target_ws_id:
+                    continue
+                bx, by, bw_px, bh_px = other.get("x", 0), other.get("y", 0), other.get("w", 0), other.get("h", 0)
+                if aw_px <= 0 or bw_px <= 0 or not (ax + aw_px <= bx or bx + bw_px <= ax or ay + ah_px <= by or by + bh_px <= ay):
+                    batch_cmds.append(f"dispatch settiled address:{other['address']}")
+        batch_cmds.append(f"dispatch alterzorder top,address:{addr}")
+        batch_cmds.append(f"dispatch focuswindow address:{addr}")
+        subprocess.run(["hyprctl", "--batch", " ; ".join(batch_cmds)], check=False)
     elif action == "minimize" and addr:
         subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,address:{addr}"], check=False)
     elif action == "close" and addr:

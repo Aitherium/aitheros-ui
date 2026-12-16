@@ -1993,16 +1993,24 @@ def apply_theme(
                 render_hyprland_theme_override_conf(theme, is_uprize=is_uprize),
             )
         _atomic_write(tdir / "foot.ini", render_foot_ini(theme))
-        # Ensure GNU Readline (bash) handles bracketed paste (\e[200~..\e[201~) natively so foot pastes never leak ^[[200~
+        # Ensure GNU Readline (bash) handles bracketed paste (\e[200~..\e[201~) cleanly AND
+        # disable readline's silent Ctrl+V (quoted-insert) trap so accidental Ctrl+V followed by
+        # Ctrl+Shift+V never injects literal ^[[200~ ... ~ into pasted terminal commands.
         try:
             inputrc = h / ".inputrc"
             cur_rc = inputrc.read_text(encoding="utf-8", errors="replace") if inputrc.is_file() else ""
-            if "enable-bracketed-paste" not in cur_rc:
-                if not cur_rc.strip():
-                    new_rc = "$include /etc/inputrc\nset enable-bracketed-paste on\n"
-                else:
-                    new_rc = cur_rc.rstrip("\n") + "\nset enable-bracketed-paste on\n"
-                _atomic_write(inputrc, new_rc)
+            lines_rc = cur_rc.splitlines() if cur_rc.strip() else ["$include /etc/inputrc"]
+            changed_rc = not cur_rc.strip()
+            for req_line, marker in (
+                ("set enable-bracketed-paste on", "enable-bracketed-paste"),
+                ('"\\C-v": ""', '"\\C-v":'),
+                ('"\\e[201~": ""', '"\\e[201~":'),
+            ):
+                if marker not in "\n".join(lines_rc):
+                    lines_rc.append(req_line)
+                    changed_rc = True
+            if changed_rc:
+                _atomic_write(inputrc, "\n".join(lines_rc).rstrip("\n") + "\n")
         except Exception:
             pass
         _atomic_write(tdir / "mako.conf", render_mako_conf(theme))
@@ -3083,6 +3091,14 @@ def apply_layout_command(
             wb_action = "restart" if wb_changed else "start"
             subprocess.run(["systemctl", "--user", wb_action, "awnix-waybar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if zen:
+            # Cleanly turn off Stage Manager FIRST so parked special:stage-* windows return home
+            # and Stage-floated windows (Strata, Terminal, etc.) retile across ALL workspaces.
+            stage_bin = HOME / ".local/bin/awnix-stage"
+            if stage_bin.exists():
+                subprocess.run(
+                    [str(stage_bin), "off"],
+                    env=_hypr_env(), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+                )
             if shutil.which("systemctl"):
                 subprocess.run(
                     [
@@ -3120,6 +3136,7 @@ def apply_layout_command(
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
             cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
@@ -3563,6 +3580,13 @@ def apply_ui_shell(
                     env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
         elif open_surface and target == "uprizeos":
+            # Ensure Stage Manager is cleanly off so stray floating windows never obscure the UprizeOS canvas
+            stage_bin = lbin / "awnix-stage"
+            if stage_bin.exists():
+                subprocess.run(
+                    [str(stage_bin), "off"],
+                    env=_hypr_env(), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+                )
             # Launch the REAL native local UprizeOS shell stack (zero Chromium/web tab!)
             native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
         if shutil.which("notify-send"):
