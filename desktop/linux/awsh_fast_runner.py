@@ -718,6 +718,38 @@ def _install_patches() -> None:
     AitherAgent.stream_react = _fast_stream_react
     threading.Thread(target=_warm_fast_prefix_bg, daemon=True, name="awsh-prefix-warm").start()
 
+    # Keep adk.crystal.Crystal.crystallize off the synchronous /chat critical path:
+    # serial remote /v1/embeddings calls during compaction otherwise add 15-30s+ and
+    # trip desktop fairy/UI client timeouts.
+    if os.environ.get("AWNIX_SYNC_CRYSTALLIZE", "").strip() != "1":
+        try:
+            import adk.crystal as _adk_crystal
+            _orig_crystallize = getattr(_adk_crystal.Crystal, "crystallize", None)
+            if callable(_orig_crystallize) and not getattr(_orig_crystallize, "_awnix_bg_patched", False):
+                _bg_crystal_tasks: set[asyncio.Task] = set()
+
+                async def _bg_crystallize(self, summary: str) -> int:
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        return await _orig_crystallize(self, summary)
+
+                    async def _run() -> None:
+                        try:
+                            await _orig_crystallize(self, summary)
+                        except Exception as exc:
+                            logger.debug("[awsh-fastpath] background crystallize failed: %s", exc)
+
+                    task = loop.create_task(_run())
+                    _bg_crystal_tasks.add(task)
+                    task.add_done_callback(_bg_crystal_tasks.discard)
+                    return 0
+
+                _bg_crystallize._awnix_bg_patched = True  # type: ignore[attr-defined]
+                _adk_crystal.Crystal.crystallize = _bg_crystallize
+        except Exception as exc:
+            logger.debug("[awsh-fastpath] async crystallize patch skipped: %s", exc)
+
     try:
         import adk.extension_id as _ext_id
         _orig_allowed_ext_origins = _ext_id.allowed_extension_origins

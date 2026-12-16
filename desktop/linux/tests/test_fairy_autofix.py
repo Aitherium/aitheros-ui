@@ -656,6 +656,49 @@ def test_pw_dump_call_and_camera_detection_and_speech_dnd_gate(tmp_path):
     assert f_call["class"] == "call-dnd" and f_call["text"] == "\U000f050b" and "Zoom" in f_call["tooltip"]
 
 
+def test_clean_for_speech_preserves_decimal_numbers_and_strips_hex_hashes():
+    mod = _load_fairy_module()
+    raw = "Snapshot xray-1797424455 at timestamp 1797424455.82603 commit deadbeef1234"
+    cleaned = mod.clean_for_speech(raw, max_chars=240)
+    assert "1797424455" in cleaned, cleaned
+    assert "1797424455.82603" in cleaned, cleaned
+    assert "deadbeef1234" not in cleaned, cleaned
+
+
+def test_waybar_inbox_never_polls_unauthenticated_10001_decisions():
+    mod = _load_fairy_module()
+    seen_urls = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b'{"decisions": [{"id": "d-1"}, {"id": "d-2"}]}'
+
+    def _fake_urlopen(req, timeout=1.0):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
+        return _FakeResp()
+
+    with mock.patch.object(mod.urllib.request, "urlopen", side_effect=_fake_urlopen):
+        p = mod._waybar_inbox_payload(alerts_enabled=True, call_busy=(False, ""))
+    assert all(":10001/decisions" not in u for u in seen_urls), seen_urls
+    assert "2" in p["text"]
+
+
+def test_agent_chat_fallback_reports_timeout_truthfully():
+    mod = _load_fairy_module()
+    mod._LAST_AGENT_CHAT_ERROR["msg"] = "TimeoutError: timed out"
+    msg = mod._format_agent_chat_fallback("Could not reach local agent (:10001/chat) — try Chat.")
+    assert "timed out" in msg.lower(), msg
+    mod._LAST_AGENT_CHAT_ERROR["msg"] = ""
+    msg2 = mod._format_agent_chat_fallback("Could not reach local agent (:10001/chat) — try Chat.")
+    assert msg2 == "Could not reach local agent (:10001/chat) — try Chat."
+
+
+
 
 
 
