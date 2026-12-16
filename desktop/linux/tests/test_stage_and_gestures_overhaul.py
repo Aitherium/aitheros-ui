@@ -411,7 +411,8 @@ def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
     assert "disabled useless stage manager" not in user_conf
     assert "awnix-stage toggle" in user_conf
     assert "awnix-stage" in user_conf and "layerrule = blur" in user_conf
-    assert "Restart=on-failure" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
+    assert "Restart=always" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
+    assert 'os.environ.get("INVOCATION_ID")' in stage_src
 
 
 def test_swipe_down_minimizer_force_directed_rubber_band_and_spring_back():
