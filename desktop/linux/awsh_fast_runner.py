@@ -653,9 +653,15 @@ def _install_patches() -> None:
         decision=None,
         effort=None,
         max_tokens=None,
+        **kwargs,
     ):
+        has_multimodal = (
+            kwargs.get("input_audio") is not None
+            or kwargs.get("multimodal_content") is not None
+        )
         is_fast = (
-            effort is None
+            not has_multimodal
+            and effort is None
             and not system_additions
             and _is_trivial_turn(message)
             and (not history or len(history) <= 4)
@@ -673,6 +679,7 @@ def _install_patches() -> None:
                 decision=decision,
                 effort=effort,
                 max_tokens=max_tokens,
+                **kwargs,
             )
             try:
                 resp.model = _display_model(getattr(resp, "model", ""))
@@ -721,6 +728,7 @@ def _install_patches() -> None:
                 decision=decision,
                 effort=effort,
                 max_tokens=max_tokens,
+                **kwargs,
             )
             try:
                 resp.model = _display_model(getattr(resp, "model", ""))

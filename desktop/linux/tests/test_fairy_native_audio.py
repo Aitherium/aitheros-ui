@@ -282,3 +282,11 @@ def test_fast_runner_is_voice_turn_handles_multimodal_list_content():
     ])
     assert is_v3 is False
     assert q3 == "regular text prompt"
+
+    import ast
+    tree = ast.parse((LINUX_DIR / "awsh_fast_runner.py").read_text(encoding="utf-8"))
+    fast_fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_fast_stream_react"
+    )
+    assert fast_fn.args.kwarg is not None, "_fast_stream_react must accept **kwargs for input_audio/multimodal_content"
