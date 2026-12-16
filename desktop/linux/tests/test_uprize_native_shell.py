@@ -33,34 +33,31 @@ def _load(name: str, filename: str):
     return mod
 
 
-# ── 1. aither-desktop & uprizeos.desktop: Native stack (zero Chromium tab) ───
+# ── 1. aither-desktop & uprizeos.desktop: Real UprizeOS Spatial UI + native bar/radial ─
 
-def test_aither_desktop_set_ui_uprizeos_launches_native_stack_not_browser():
+def test_aither_desktop_set_ui_uprizeos_restores_spatial_ui_without_whiteboard_hijack():
     ad = _load("aither_desktop_native_uprize_test", "aither-desktop")
 
-    # Verify apply_ui_shell source never launches a browser tab to uprize.aitherium.com or app.aitherium.com/uprize
+    # Verify apply_ui_shell restores the real UprizeOS Spatial Desktop UI and NEVER spawns the whiteboard canvas over the desktop
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     apply_body = ad_src.split("def apply_ui_shell(")[1].split("def main(")[0]
-    assert "https://uprize.aitherium.com" not in apply_body
-    assert "https://app.aitherium.com/uprize" not in apply_body
-    assert "awnix-open-app" not in apply_body
+    assert "https://uprize.aitherium.com/" in apply_body
     assert "launch_uprize_native_stack" in apply_body
 
-    # Verify build_uprize_native_stack_commands returns exact native stack
+    # Verify build_uprize_native_stack_commands excludes awnix-desktop-canvas (never hijacks desktop with Cairo whiteboard)
     with tempfile.TemporaryDirectory(prefix="awnix-uprize-stack-") as td:
         home = Path(td)
         lbin = home / ".local" / "bin"
         lbin.mkdir(parents=True)
         cmds = ad.build_uprize_native_stack_commands(lbin, script_dir=LINUX_DIR)
         names = [n for n, _argv, _log in cmds]
-        assert names == ["awnix-desktop-canvas", "awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
+        assert "awnix-desktop-canvas" not in names
+        assert names == ["awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
         argv_map = {n: argv for n, argv, _log in cmds}
-        assert argv_map["awnix-desktop-canvas"][1:] == ["--mode", "uprizeos"]
         assert argv_map["awnix-mmo-hotbar"][1:] == ["--adaptive"]
         assert argv_map["awnix-radial"][1:] == ["--rings"]
         assert len(argv_map["awnix-a2ui-host"]) == 1
 
-        # Verify launch_uprize_native_stack invokes our spawner for all 4 native binaries
         spawned: List[List[str]] = []
         launched = ad.launch_uprize_native_stack(
             lbin,
@@ -68,11 +65,9 @@ def test_aither_desktop_set_ui_uprizeos_launches_native_stack_not_browser():
             env={"WAYLAND_DISPLAY": "wayland-1"},
             spawner=lambda argv, _log, _env: spawned.append(argv),
         )
-        assert launched == ["awnix-desktop-canvas", "awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
-        assert len(spawned) == 4
-        assert not any("uprize.aitherium.com" in " ".join(a) or "app.aitherium.com" in " ".join(a) for a in spawned)
+        assert launched == ["awnix-mmo-hotbar", "awnix-radial", "awnix-a2ui-host"]
+        assert len(spawned) == 3
 
-        # Verify apply_ui_shell("uprizeos", open_surface=True, live=False) keeps gargbot/aitheros intact and plans native stack
         cfg_p = home / ".config/awnix/desktop.json"
         tdir = home / ".config/awnix/theme"
         wdir = home / ".config/waybar"
@@ -91,8 +86,8 @@ def test_aither_desktop_set_ui_uprizeos_launches_native_stack_not_browser():
         )
         assert res["ok"] is True
         assert res["ui_shell"] == "uprizeos"
-        assert len(res["native_stack_plan"]) == 4
-        assert any("--mode" in a and "uprizeos" in a for a in res["native_stack_plan"])
+        assert len(res["native_stack_plan"]) == 3
+        assert not any("awnix-desktop-canvas" in a[0] for a in res["native_stack_plan"])
         assert any("--adaptive" in a for a in res["native_stack_plan"])
         assert any("--rings" in a for a in res["native_stack_plan"])
         assert any("awnix-a2ui-host" in a[0] for a in res["native_stack_plan"])
@@ -114,10 +109,10 @@ def test_aither_desktop_set_ui_uprizeos_launches_native_stack_not_browser():
         assert garg_binfo["brand"] == "GargBot"
         assert garg_binfo["accent"].lower() == "#f4b740"
 
-    # uprizeos.desktop keeps canonical entrypoint and advertises native stack
+    # uprizeos.desktop keeps canonical entrypoint and clean branding
     desk_txt = (LINUX_DIR / "uprizeos.desktop").read_text(encoding="utf-8")
     assert "set-ui uprizeos --open" in desk_txt
-    assert "Native" in desk_txt
+    assert "UprizeOS Spatial Desktop UI" in desk_txt
     assert "Aether" not in desk_txt
 
 

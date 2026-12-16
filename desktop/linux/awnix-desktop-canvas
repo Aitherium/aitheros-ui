@@ -533,8 +533,8 @@ class DesktopCanvasApp(_GtkAppBase):
         self.view: str = str(view or "both").strip().lower()
         self.state: Dict[str, Any] = _load_state()
         self.draw_mode: bool = False
-        self.bead_space: bool = (self.view in ("both", "beadspace")) and bool(self.state.get("bead_space", True) or self.mode == "uprizeos")
-        self.globe_enabled: bool = (self.view in ("both", "globe")) and bool(self.state.get("globe_enabled", self.mode == "uprizeos") or self.mode == "uprizeos" or self.view == "globe")
+        self.bead_space: bool = (self.view in ("both", "beadspace")) and bool(self.state.get("bead_space", False))
+        self.globe_enabled: bool = (self.view == "globe") or (self.view == "both" and bool(self.state.get("globe_enabled", False)))
         self.globe: PlanetEarthGlobe = PlanetEarthGlobe()
         self._globe_dragging: bool = False
         self._globe_drag_last: Tuple[float, float] = (0.0, 0.0)
