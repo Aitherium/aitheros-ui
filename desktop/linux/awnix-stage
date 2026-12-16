@@ -756,15 +756,18 @@ def stage_workspace(
             capture_window_thumbnail(c)
 
     sw_name = stage_ws_name(ws_id)
-    cmds: List[str] = []
+    phase1: List[str] = []
+    phase2: List[str] = []
 
-    # 1. Park unfocused windows cleanly into special:stage-<ws> (clearing fullscreen first)
+    # Phase 1: Park unfocused windows cleanly into special:stage-<ws> (clearing fullscreen first),
+    # move active window(s) onto ws_id, clear fullscreen, and setfloating BEFORE resizing/moving
+    # (Hyprland 0.45+ ignores resize/move sent in the same frame as setfloating/movetoworkspacesilent).
     for c in to_park:
         addr = str(c["address"])
-        cmds.extend(_unfullscreen_cmds(c))
-        cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{addr}")
+        phase1.extend(_unfullscreen_cmds(c))
+        phase1.append(f"dispatch movetoworkspacesilent {sw_name},address:{addr}")
 
-    # 2. Place active window(s) into the crisp Stage Frame beside the Stage Strip
+    # Phase 2: Place active window(s) into the crisp Stage Frame beside the Stage Strip
     wa = work_area(include_strip=(total_staged > 0))
     wx, wy, ww, wh = wa
     gap = 10
@@ -772,19 +775,20 @@ def stage_workspace(
         c = target_active[0]
         addr = str(c["address"])
         if str((c.get("workspace") or {}).get("name") or "") == sw_name:
-            cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
-        cmds.extend(_unfullscreen_cmds(c))
+            phase1.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+        phase1.extend(_unfullscreen_cmds(c))
+        if not c.get("floating"):
+            phase1.append(f"dispatch setfloating address:{addr}")
         # Subtle breathing room on 1-window stage (still >96% of frame)
         pad_x = 6 if total_staged > 0 else 10
         sw = max(480, ww - pad_x * 2)
         sh = max(320, wh - 6)
         sx = wx + pad_x
         sy = wy + 2
-        cmds.append(f"dispatch setfloating address:{addr}")
-        cmds.append(f"dispatch resizewindowpixel exact {sw} {sh},address:{addr}")
-        cmds.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
-        cmds.append(f"dispatch alterzorder top,address:{addr}")
-        cmds.append(f"dispatch focuswindow address:{addr}")
+        phase2.append(f"dispatch resizewindowpixel exact {sw} {sh},address:{addr}")
+        phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
+        phase2.append(f"dispatch alterzorder top,address:{addr}")
+        phase2.append(f"dispatch focuswindow address:{addr}")
     else:
         # 2-up Side-by-Side Active Stage!
         pair_w = max(400, (ww - gap - 8) // 2)
@@ -792,17 +796,22 @@ def stage_workspace(
         for idx, c in enumerate(target_active[:2]):
             addr = str(c["address"])
             if str((c.get("workspace") or {}).get("name") or "") == sw_name:
-                cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
-            cmds.extend(_unfullscreen_cmds(c))
+                phase1.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+            phase1.extend(_unfullscreen_cmds(c))
+            if not c.get("floating"):
+                phase1.append(f"dispatch setfloating address:{addr}")
             sx = wx + 4 + idx * (pair_w + gap)
             sy = wy + 2
-            cmds.append(f"dispatch setfloating address:{addr}")
-            cmds.append(f"dispatch resizewindowpixel exact {pair_w} {pair_h},address:{addr}")
-            cmds.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
-            cmds.append(f"dispatch alterzorder top,address:{addr}")
-        cmds.append(f"dispatch focuswindow address:{target_active[-1]['address']}")
+            phase2.append(f"dispatch resizewindowpixel exact {pair_w} {pair_h},address:{addr}")
+            phase2.append(f"dispatch movewindowpixel exact {sx} {sy},address:{addr}")
+            phase2.append(f"dispatch alterzorder top,address:{addr}")
+        phase2.append(f"dispatch focuswindow address:{target_active[-1]['address']}")
 
-    hypr_batch(cmds)
+    if phase1:
+        hypr_batch(phase1)
+        time.sleep(0.05)
+    if phase2:
+        hypr_batch(phase2)
     _touch_self()
     post_clients = hypr_json(["clients"]) or clients
     _save_manifest(post_clients)
@@ -877,11 +886,14 @@ def cycle_staged_window(direction: int = 1) -> Dict[str, Any]:
 
 
 def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
-    """Restore EVERY window parked in any `special:stage-<ws>` back to its home workspace `<ws>`."""
+    """Restore EVERY window parked in any `special:stage-<ws>` back to its home workspace `<ws>`.
+    Uses two-phase Hyprland batching so `settiled` reliably lands after `movetoworkspacesilent`.
+    """
     _touch_self()
     clients = hypr_json(["clients"]) or []
     restored: List[str] = []
-    cmds: List[str] = []
+    move_cmds: List[str] = []
+    retile_cmds: List[str] = []
     seen_addrs: set[str] = set()
     for c in clients:
         ws_name = str((c.get("workspace") or {}).get("name") or "")
@@ -891,9 +903,9 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
         addr = str(c.get("address") or "")
         if not addr:
             continue
-        cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
+        move_cmds.append(f"dispatch movetoworkspacesilent {home_ws},address:{addr}")
         if retile:
-            cmds.append(f"dispatch settiled address:{addr}")
+            retile_cmds.append(f"dispatch settiled address:{addr}")
             seen_addrs.add(addr)
         restored.append(addr)
     if retile:
@@ -904,9 +916,14 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
             addr = str(c.get("address") or "")
             ws_id = int((c.get("workspace") or {}).get("id") or 0)
             if addr and addr not in seen_addrs and ws_id > 0 and is_stageable_window(c) and c.get("floating"):
-                cmds.append(f"dispatch settiled address:{addr}")
+                retile_cmds.append(f"dispatch settiled address:{addr}")
                 seen_addrs.add(addr)
-    hypr_batch(cmds)
+    if move_cmds:
+        hypr_batch(move_cmds)
+        if retile_cmds:
+            time.sleep(0.05)
+    if retile_cmds:
+        hypr_batch(retile_cmds)
     _touch_self()
     _save_manifest([])
     return {"ok": True, "restored": len(restored), "addresses": restored}
@@ -985,6 +1002,24 @@ def daemon_alive() -> bool:
 def _ensure_daemon_running() -> bool:
     if daemon_alive():
         return True
+    # Prefer systemd user unit so we never spawn unmanaged orphans that lock out awnix-stage.service
+    if shutil.which("systemctl"):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", "awnix-stage.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=2.0,
+            )
+            r = subprocess.run(
+                ["systemctl", "--user", "start", "awnix-stage.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=3.0,
+            )
+            if r.returncode == 0:
+                for _ in range(30):
+                    if daemon_alive():
+                        return True
+                    time.sleep(0.05)
+        except Exception:
+            pass
     try:
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "daemon"],
@@ -1146,14 +1181,39 @@ window, .background {
 def _run_daemon() -> int:
     _configure_gtk_renderer_env()
 
-    # Singleton lock so `awnix-stage daemon` and legacy `awnix-layout-mode watch` never race
+    # Singleton lock so `awnix-stage daemon` and legacy `awnix-layout-mode watch` never race.
+    # If launched by systemd (INVOCATION_ID set) and an unmanaged orphan holds the lock,
+    # replace the stale orphan cleanly instead of exiting 0 into a systemd restart loop.
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fh = open(LOCK_PATH, "w", encoding="utf-8")
+    lock_fh = open(LOCK_PATH, "a+", encoding="utf-8")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        if daemon_alive():
+        if os.environ.get("INVOCATION_ID"):
+            try:
+                lock_fh.seek(0)
+                old_pid = int((lock_fh.read() or "0").strip().splitlines()[0])
+                if old_pid > 1 and old_pid != os.getpid():
+                    os.kill(old_pid, signal.SIGTERM)
+                    for _ in range(20):
+                        time.sleep(0.05)
+                        try:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError:
+                            pass
+                    else:
+                        if daemon_alive():
+                            return 0
+                elif daemon_alive():
+                    return 0
+            except Exception:
+                if daemon_alive():
+                    return 0
+        elif daemon_alive():
             return 0
+    lock_fh.seek(0)
+    lock_fh.truncate()
     lock_fh.write(f"{os.getpid()}\n")
     lock_fh.flush()
 
@@ -1574,6 +1634,27 @@ def _run_daemon() -> int:
                             line, buf = buf.split("\n", 1)
                             if line.startswith(("workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>", "closewindow>>", "movewindow>>", "movewindowv2>>")):
                                 GLib.idle_add(lambda: (_schedule_refresh(delay_ms=55), False)[1])
+                                if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
+                                    def _stage_visited_ws() -> None:
+                                        time.sleep(0.10)
+                                        try:
+                                            aws_j = hypr_json(["activeworkspace"]) or {}
+                                            ws_now = int(aws_j.get("id") or 0)
+                                            if ws_now <= 0:
+                                                return
+                                            cls_now = hypr_json(["clients"]) or []
+                                            if _has_open_modal_on_ws(ws_now, cls_now):
+                                                return
+                                            act_w, stg_w = collect_workspace_stage_state(ws_now, cls_now)
+                                            # If this workspace has un-staged/tiled windows while Stage Manager is active,
+                                            # stage it cleanly so the left strip and Stage Frame work on every workspace.
+                                            has_tiled = any(not c.get("floating") for c in act_w)
+                                            if len(act_w) >= 2 and (len(stg_w) == 0 or len(act_w) > 2 or has_tiled):
+                                                stage_workspace(ws_now)
+                                                GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
+                                        except Exception:
+                                            pass
+                                    threading.Thread(target=_stage_visited_ws, daemon=True).start()
                                 if line.startswith(("closewindow>>", "movewindowv2>>")) and load_layout_mode() == "cascade":
                                     def _refit_when_strip_empty() -> None:
                                         time.sleep(0.14)

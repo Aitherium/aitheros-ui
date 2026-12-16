@@ -411,3 +411,69 @@ def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
     assert "disabled useless stage manager" not in user_conf
     assert "awnix-stage toggle" in user_conf
     assert "awnix-stage" in user_conf and "layerrule = blur" in user_conf
+    assert "Restart=on-failure" in (LINUX_DIR / "awnix-stage.service").read_text(encoding="utf-8")
+
+
+def test_swipe_down_minimizer_force_directed_rubber_band_and_spring_back():
+    g = _load("awnix_gestures_drag_test", "awnix-gestures")
+
+    # 1. Accidental short 3F brush (dy=45) NEVER commits; mid-drag pull-back NEVER commits
+    assert g.should_commit_swipe_down(45.0, 5.0, 2.0) is False
+    assert g.should_commit_swipe_down(135.0, 12.0, -3.0) is False
+    assert g.should_commit_swipe_down(140.0, 12.0, 4.0, cancelled=True) is False
+    # Deliberate downward pull (>=125) OR deliberate fast flick (>=78 with strong downward velocity) commits
+    assert g.should_commit_swipe_down(132.0, 10.0, 4.0) is True
+    assert g.should_commit_swipe_down(88.0, 22.0, 9.0) is True
+
+    # 2. Live rubber-band frame planner monotonically drags downward, scales down, and dims opacity
+    orig = (20, 42, 1880, 1080)
+    wa = (8, 40, 1904, 1092)
+    f1 = g.plan_swipe_down_frame(orig, wa, 45.0)
+    f2 = g.plan_swipe_down_frame(orig, wa, 130.0)
+    assert f1[1] > orig[1] and f2[1] > f1[1], "window must visually drag downward"
+    assert f1[2] < orig[2] and f2[2] < f1[2], "window must scale down as pulled toward dock"
+    assert f1[4] < 1.0 and f2[4] < f1[4], "opacity cue must dim smoothly past threshold"
+
+    # 3. End-to-end SwipeDownMinimizer: short accidental swipe springs back and retiles tiled window
+    batches = []
+    dispatches = []
+    with mock.patch.object(g, "_scrubber_is_visible", return_value=False), \
+         mock.patch.object(g, "_has_workspace_fullscreen", return_value=False), \
+         mock.patch.object(g, "_resolve_active_user_window", return_value={
+             "address": "0xabc", "class": "chromium-browser", "floating": False,
+             "fullscreen": 0, "fullscreenClient": 0, "at": [20, 42], "size": [1880, 1080],
+             "workspace": {"id": 4, "name": "4"},
+         }), \
+         mock.patch.object(g, "_work_area", return_value=wa), \
+         mock.patch.object(g, "_hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))), \
+         mock.patch.object(g, "hypr_dispatch", side_effect=lambda *a: dispatches.append(a)), \
+         mock.patch.object(g.time, "sleep", lambda _s: None):
+        sm = g.SwipeDownMinimizer()
+        sm.begin()
+        assert sm.update(2.0, 46.0, 4.0) is True
+        assert sm.engaged is True
+        assert sm.end(cancelled=False) is True
+        # Must NOT have sent to hotbar; must have retiled back cleanly!
+        assert not any("send-active" in " ".join(d) for d in dispatches)
+        assert any("dispatch settiled address:0xabc" in c for b in batches for c in b)
+
+
+def test_stage_manager_two_phase_batching_and_restore_retile():
+    st = _load("awnix_stage_twophase_test", "awnix-stage")
+    batches = []
+    fake_clients = [
+        {"address": "0x1", "class": "chromium-browser", "title": "Browser", "workspace": {"id": 4, "name": "4"}, "floating": False, "fullscreen": 0, "fullscreenClient": 0, "mapped": True, "at": [10, 40], "size": [940, 1080]},
+        {"address": "0x2", "class": "foot", "title": "Term", "workspace": {"id": 4, "name": "4"}, "floating": False, "fullscreen": 0, "fullscreenClient": 0, "mapped": True, "at": [960, 40], "size": [940, 1080]},
+    ]
+    with mock.patch.object(st, "hypr_json", side_effect=lambda cmd: {"id": 4} if cmd == ["activeworkspace"] else ({"address": "0x1"} if cmd == ["activewindow"] else fake_clients)), \
+         mock.patch.object(st, "work_area", return_value=(240, 40, 1660, 1090)), \
+         mock.patch.object(st, "hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))), \
+         mock.patch.object(st, "_save_manifest", lambda _c: None), \
+         mock.patch.object(st, "capture_window_thumbnail", lambda _c: None), \
+         mock.patch.object(st.time, "sleep", lambda _s: None):
+        res = st.stage_workspace(4, focus_addr="0x1", capture_thumbs=False)
+        assert res["ok"] is True
+        assert len(batches) == 2, f"expected 2-phase batch (float then resize/move), got {len(batches)}"
+        assert any("setfloating address:0x1" in c for c in batches[0])
+        assert any("resizewindowpixel exact" in c and "address:0x1" in c for c in batches[1])
+        assert any("movewindowpixel exact" in c and "address:0x1" in c for c in batches[1])
