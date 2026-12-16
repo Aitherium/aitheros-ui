@@ -246,6 +246,11 @@ def test_support_hud_systemd_unit_is_clean_and_portable():
     assert "Restart=always" in unit
     assert "/home/wzns" not in unit
 
+    hud_src = HUD_BIN.read_text(encoding="utf-8")
+    assert 'app.connect("activate", _on_activate)' in hud_src
+    assert "ls.KeyboardMode.NONE" in hud_src
+    assert "ls.Layer.OVERLAY" in hud_src
+
 
 def test_control_center_support_state_and_buttons_wired(tmp_path: Path):
     cc_mod = _load_module("awnix_control_center_support_mod", CC_BIN)

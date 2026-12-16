@@ -529,6 +529,13 @@ def build_render_snapshot(
 
 
 def _load_gtk_and_layershell() -> Tuple[Any, Any, Any, Any, Any]:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ.setdefault("XDG_RUNTIME_DIR", rt)
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        for cand in sorted(Path(rt).glob("wayland-*")):
+            if not cand.name.endswith(".lock"):
+                os.environ["WAYLAND_DISPLAY"] = cand.name
+                break
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
     for libname in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
@@ -705,6 +712,7 @@ def run_hud_daemon(
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
+    app.connect("activate", _on_activate)
     return int(app.run([]))
 
 
