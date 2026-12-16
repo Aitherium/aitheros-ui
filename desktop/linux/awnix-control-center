@@ -29,8 +29,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+from datetime import datetime, timezone as _dt_timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+try:
+    from zoneinfo import ZoneInfo, available_timezones as _available_timezones
+except Exception:
+    ZoneInfo = None  # type: ignore[assignment]
+    _available_timezones = None
 
 
 VALID_TABS = ("wifi", "bluetooth", "audio", "display")
@@ -44,6 +51,10 @@ DOMAIN_TAB_MAP = {
     "ai": "audio",
     "system": "display",
     "input": "display",
+    "time": "display",
+    "timezone": "display",
+    "clock": "display",
+    "date": "display",
 }
 TAB_DOMAIN_MAP = {
     "wifi": "fleet",
@@ -175,6 +186,353 @@ def _run_cmd(cmd: List[str], timeout: float = 2.0) -> Tuple[int, str]:
         return res.returncode, (res.stdout or "")
     except Exception as exc:
         return 1, str(exc)
+
+
+# ---------------------------------------------------------------------------
+# System Timezone & Auto-Updating Geolocation Timezone Engine
+# ---------------------------------------------------------------------------
+
+COMMON_TIMEZONES: Tuple[str, ...] = (
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Phoenix",
+    "America/Los_Angeles",
+    "America/Anchorage",
+    "Pacific/Honolulu",
+    "America/Toronto",
+    "America/Vancouver",
+    "America/Mexico_City",
+    "America/Sao_Paulo",
+    "Europe/London",
+    "Europe/Dublin",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Europe/Amsterdam",
+    "Europe/Zurich",
+    "Europe/Madrid",
+    "Europe/Warsaw",
+    "Asia/Dubai",
+    "Asia/Kolkata",
+    "Asia/Singapore",
+    "Asia/Shanghai",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Australia/Sydney",
+    "Pacific/Auckland",
+    "UTC",
+)
+
+
+def _timezone_cfg_path(home: Optional[Path] = None) -> Path:
+    return (home or Path.home()) / ".config/awnix/timezone.json"
+
+
+def load_timezone_config(home: Optional[Path] = None) -> Dict[str, Any]:
+    p = _timezone_cfg_path(home)
+    cfg: Dict[str, Any] = {
+        "auto_timezone": True,
+        "last_tz": "",
+        "last_city": "",
+        "source": "",
+        "updated_at": "",
+    }
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception:
+            pass
+    cfg["auto_timezone"] = bool(cfg.get("auto_timezone", True))
+    return cfg
+
+
+def save_timezone_config(cfg: Dict[str, Any], home: Optional[Path] = None) -> Dict[str, Any]:
+    p = _timezone_cfg_path(home)
+    out = load_timezone_config(home)
+    out.update(cfg)
+    out["auto_timezone"] = bool(out.get("auto_timezone", True))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return out
+
+
+def list_available_timezones() -> List[str]:
+    avail: set[str] = set()
+    if _available_timezones is not None:
+        try:
+            avail = {
+                z for z in _available_timezones()
+                if "/" in z or z == "UTC"
+            }
+            avail = {
+                z for z in avail
+                if not z.startswith(("Etc/", "posix/", "right/", "SystemV/"))
+            }
+        except Exception:
+            avail = set()
+    if not avail:
+        return list(COMMON_TIMEZONES)
+    ordered = [z for z in COMMON_TIMEZONES if z in avail]
+    seen = set(ordered)
+    rest = sorted(z for z in avail if z not in seen)
+    return ordered + rest
+
+
+def is_valid_iana_timezone(tz: str) -> bool:
+    s = str(tz or "").strip()
+    if not s or len(s) > 64 or ".." in s or not re.match(r"^[A-Za-z0-9_+\-/]+$", s):
+        return False
+    if s in COMMON_TIMEZONES:
+        return True
+    if _available_timezones is not None:
+        try:
+            if s in _available_timezones():
+                return True
+        except Exception:
+            pass
+    return Path("/usr/share/zoneinfo", s).is_file()
+
+
+def get_timezone_status(
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    cfg = load_timezone_config(home)
+    tz = ""
+    ntp_enabled = True
+    ntp_synced = False
+    if shutil.which("timedatectl") or runner is not _run_cmd:
+        rc, out = runner(["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized", "--value"], 2.0)
+        if rc == 0:
+            lines = [ln.strip() for ln in out.splitlines()]
+            if len(lines) >= 1 and lines[0]:
+                tz = lines[0]
+            if len(lines) >= 2:
+                ntp_enabled = lines[1].lower() in ("yes", "true", "1")
+            if len(lines) >= 3:
+                ntp_synced = lines[2].lower() in ("yes", "true", "1")
+    if not tz:
+        try:
+            lp = os.path.realpath("/etc/localtime")
+            if "/zoneinfo/" in lp:
+                tz = lp.split("/zoneinfo/", 1)[1].strip()
+        except Exception:
+            pass
+    if not tz:
+        tz = str(os.environ.get("TZ") or cfg.get("last_tz") or "UTC").strip() or "UTC"
+
+    now_utc = datetime.now(_dt_timezone.utc)
+    local_time = ""
+    local_date = ""
+    abbr = ""
+    utc_offset = ""
+    if ZoneInfo is not None and is_valid_iana_timezone(tz):
+        try:
+            dt = now_utc.astimezone(ZoneInfo(tz))
+            local_time = dt.strftime("%H:%M")
+            local_date = dt.strftime("%a %d %b %Y")
+            abbr = dt.strftime("%Z")
+            off = dt.strftime("%z")
+            utc_offset = f"{off[:3]}:{off[3:]}" if len(off) == 5 else off
+        except Exception:
+            pass
+    if not local_time:
+        dt = now_utc.astimezone()
+        local_time = dt.strftime("%H:%M")
+        local_date = dt.strftime("%a %d %b %Y")
+        abbr = dt.strftime("%Z")
+        off = dt.strftime("%z")
+        utc_offset = f"{off[:3]}:{off[3:]}" if len(off) == 5 else off
+
+    return {
+        "ok": True,
+        "timezone": tz,
+        "abbr": abbr,
+        "utc_offset": utc_offset,
+        "local_time": local_time,
+        "local_date": local_date,
+        "ntp": ntp_enabled,
+        "ntp_synced": ntp_synced,
+        "auto_timezone": bool(cfg.get("auto_timezone", True)),
+        "last_city": str(cfg.get("last_city") or ""),
+        "source": str(cfg.get("source") or ""),
+        "updated_at": str(cfg.get("updated_at") or ""),
+    }
+
+
+def detect_network_timezone(
+    timeout: float = 4.0,
+    opener: Optional[Callable[[str, float], Tuple[int, str]]] = None,
+) -> Dict[str, Any]:
+    """Detect current IANA timezone via resilient HTTPS geolocation providers."""
+    def _default_fetch(url: str, to: float) -> Tuple[int, str]:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "awnix-control-center/1.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=to) as resp:
+            return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="ignore")
+
+    fetch = opener or _default_fetch
+    providers = (
+        ("ipapi.co", "https://ipapi.co/json/"),
+        ("ipwho.is", "https://ipwho.is/"),
+        ("ip-api.com", "http://ip-api.com/json/?fields=status,timezone,city,regionName,country"),
+    )
+    errors: List[str] = []
+    for name, url in providers:
+        try:
+            code, raw = fetch(url, timeout)
+            if code != 200 or not raw.strip():
+                errors.append(f"{name}:http_{code}")
+                continue
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                errors.append(f"{name}:bad_json")
+                continue
+            tz_val = doc.get("timezone")
+            if isinstance(tz_val, dict):
+                tz_val = tz_val.get("id") or ""
+            tz_str = str(tz_val or "").strip()
+            if not is_valid_iana_timezone(tz_str):
+                errors.append(f"{name}:invalid_tz:{tz_str}")
+                continue
+            city = str(doc.get("city") or "").strip()
+            region = str(doc.get("region") or doc.get("regionName") or "").strip()
+            loc = ", ".join(p for p in (city, region) if p)
+            return {"ok": True, "timezone": tz_str, "city": loc, "source": name}
+        except Exception as exc:
+            errors.append(f"{name}:{type(exc).__name__}")
+    return {"ok": False, "timezone": "", "city": "", "source": "", "error": "; ".join(errors) or "network unavailable"}
+
+
+def _propagate_live_timezone(tz: str, runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd) -> None:
+    """Propagate TZ into systemd user manager & restart Waybar so the desktop clock flips immediately."""
+    os.environ["TZ"] = tz
+    try:
+        time.tzset()
+    except Exception:
+        pass
+    if shutil.which("systemctl") or runner is not _run_cmd:
+        runner(["systemctl", "--user", "set-environment", f"TZ={tz}"], 4.0)
+        rc_wb, out_wb = runner(["systemctl", "--user", "is-active", "awnix-waybar-top.service"], 3.0)
+        if rc_wb == 0 and out_wb.strip() == "active":
+            runner(["systemctl", "--user", "restart", "awnix-waybar-top.service"], 6.0)
+        rc_tb, out_tb = runner(["systemctl", "--user", "is-active", "awnix-taskbar-top.service"], 3.0)
+        if rc_tb == 0 and out_tb.strip() == "active":
+            runner(["systemctl", "--user", "restart", "awnix-taskbar-top.service"], 6.0)
+
+
+def set_system_timezone(
+    tz: str,
+    *,
+    disable_auto: bool = False,
+    city: Optional[str] = None,
+    source: str = "manual",
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    clean_tz = str(tz or "").strip()
+    if not is_valid_iana_timezone(clean_tz):
+        return {"ok": False, "error": f"Invalid IANA timezone: {clean_tz!r}"}
+
+    rc, out = runner(["timedatectl", "set-timezone", clean_tz], 6.0)
+    if rc != 0:
+        rc2, out2 = runner(["sudo", "-n", "timedatectl", "set-timezone", clean_tz], 6.0)
+        if rc2 != 0:
+            return {"ok": False, "error": (out2 or out or "timedatectl set-timezone failed").strip()}
+    # Ensure NTP stays active so wall-clock time is always accurate
+    rc_ntp, _ = runner(["timedatectl", "set-ntp", "true"], 4.0)
+    if rc_ntp != 0:
+        runner(["sudo", "-n", "timedatectl", "set-ntp", "true"], 4.0)
+
+    _propagate_live_timezone(clean_tz, runner=runner)
+    patch: Dict[str, Any] = {
+        "last_tz": clean_tz,
+        "source": source,
+        "updated_at": datetime.now(_dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if disable_auto:
+        patch["auto_timezone"] = False
+    if city is not None:
+        patch["last_city"] = city
+    save_timezone_config(patch, home=home)
+    status = get_timezone_status(home=home, runner=runner)
+    status["changed"] = True
+    return status
+
+
+def sync_auto_timezone(
+    *,
+    force: bool = False,
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+    detector: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    cfg = load_timezone_config(home)
+    if not force and not cfg.get("auto_timezone", True):
+        st = get_timezone_status(home=home, runner=runner)
+        st["skipped"] = True
+        st["reason"] = "auto_timezone_disabled"
+        return st
+
+    det = detector() if detector is not None else detect_network_timezone()
+    if not det.get("ok") or not det.get("timezone"):
+        st = get_timezone_status(home=home, runner=runner)
+        st["ok"] = False
+        st["error"] = str(det.get("error") or "Unable to detect timezone from network")
+        return st
+
+    target_tz = str(det["timezone"]).strip()
+    city = str(det.get("city") or "").strip()
+    src = str(det.get("source") or "geoip").strip()
+    cur = get_timezone_status(home=home, runner=runner)
+    if cur.get("timezone") == target_tz:
+        save_timezone_config(
+            {
+                "last_tz": target_tz,
+                "last_city": city or cur.get("last_city", ""),
+                "source": src,
+                "updated_at": datetime.now(_dt_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            home=home,
+        )
+        out = get_timezone_status(home=home, runner=runner)
+        out["changed"] = False
+        return out
+
+    return set_system_timezone(
+        target_tz,
+        disable_auto=False,
+        city=city,
+        source=src,
+        home=home,
+        runner=runner,
+    )
+
+
+def set_auto_timezone(
+    enabled: bool,
+    *,
+    sync_now: bool = True,
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+    detector: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    save_timezone_config({"auto_timezone": bool(enabled)}, home=home)
+    if shutil.which("systemctl") or runner is not _run_cmd:
+        unit_p = (home or Path.home()) / ".config/systemd/user/awnix-timezone-sync.timer"
+        if enabled and (unit_p.is_file() or runner is not _run_cmd):
+            runner(["systemctl", "--user", "enable", "--now", "awnix-timezone-sync.timer"], 5.0)
+        elif not enabled:
+            runner(["systemctl", "--user", "disable", "--now", "awnix-timezone-sync.timer"], 5.0)
+    if enabled and sync_now:
+        return sync_auto_timezone(force=True, home=home, runner=runner, detector=detector)
+    return get_timezone_status(home=home, runner=runner)
 
 
 # ---------------------------------------------------------------------------
@@ -1901,6 +2259,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "monitors": monitors,
             "top_bar_mode": top_bar_mode,
             "kbd_backlight": kbd_backlight,
+            "timezone": get_timezone_status(),
         },
         "hardware": {
             "battery": battery,
@@ -1923,7 +2282,7 @@ def _default_telemetry() -> Dict[str, Any]:
         },
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
-        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}},
+        "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}, "timezone": get_timezone_status()},
         "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}, "microsec": read_microsec_shield_fast()},
         "mdm": {
             "policy": read_device_policy(),
@@ -2799,6 +3158,10 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "hidden_sec": "WPA2/WPA3",
         "last_auto_rescan": 0.0,
         "search_entry": None,
+        "tz_filter": "",
+        "tz_status": "",
+        "tz_busy": False,
+        "tz_list": list_available_timezones(),
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -3226,6 +3589,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             )
                             if res.get("ok"):
                                 _launch_detached(["pkill", "-RTMIN+14", "waybar"])
+                                # Auto-sync timezone on new network connection when enabled
+                                threading.Thread(target=lambda: sync_auto_timezone(force=False), daemon=True).start()
                             cache.refresh_wifi_only(rescan=False)
                         except Exception as exc:
                             res = {"ok": False, "needs_password": False, "detail": str(exc)[:120]}
@@ -3895,6 +4260,119 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         krow.append(kb)
                     body_box.append(krow)
 
+                _section_lbl("DATE & TIME · TIMEZONE")
+                tz_info = dp.get("timezone") or get_timezone_status()
+                tz_cur = str(tz_info.get("timezone") or "UTC")
+                tz_auto = bool(tz_info.get("auto_timezone", True))
+                tz_city = str(tz_info.get("last_city") or "")
+                tz_meta = (
+                    f"{tz_info.get('local_time', '--:--')} {tz_info.get('abbr', '')} ({tz_info.get('utc_offset', '')}) · {tz_cur}"
+                    + (f" · {tz_city}" if tz_city else "")
+                    + (" · NTP synced" if tz_info.get("ntp_synced") else "")
+                )
+                tz_lbl = Gtk.Label(label=tz_meta)
+                tz_lbl.set_xalign(0.0)
+                tz_lbl.add_css_class("cc-sub")
+                body_box.append(tz_lbl)
+
+                tz_ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                tz_auto_btn = Gtk.Button(label=f"Auto Timezone: {'ON' if tz_auto else 'OFF'}")
+                tz_auto_btn.add_css_class("cc-pill")
+                if tz_auto:
+                    tz_auto_btn.add_css_class("accent")
+                tz_auto_btn.set_hexpand(True)
+                tz_auto_btn.set_sensitive(not bool(state.get("tz_busy")))
+
+                def _run_tz_bg(fn: Callable[[], Dict[str, Any]], label_busy: str) -> None:
+                    state["tz_busy"] = True
+                    state["tz_status"] = label_busy
+                    _render_tab()
+
+                    def _w() -> None:
+                        try:
+                            r = fn()
+                            if r.get("ok"):
+                                msg = f"Timezone: {r.get('timezone')} ({r.get('local_time')} {r.get('abbr')})"
+                                if r.get("last_city"):
+                                    msg += f" · {r['last_city']}"
+                            else:
+                                msg = f"Timezone error: {r.get('error') or 'failed'}"
+                        except Exception as exc:
+                            msg = f"Timezone error: {exc}"
+
+                        def _done() -> bool:
+                            state["tz_busy"] = False
+                            state["tz_status"] = msg
+                            cache.refresh_async()
+                            _render_tab()
+                            return False
+
+                        GLib.idle_add(_done)
+
+                    threading.Thread(target=_w, daemon=True).start()
+
+                tz_auto_btn.connect(
+                    "clicked",
+                    lambda *_: _run_tz_bg(
+                        lambda: set_auto_timezone(not tz_auto, sync_now=True),
+                        "Detecting & syncing timezone..." if not tz_auto else "Updating auto-timezone...",
+                    ),
+                )
+                tz_sync_btn = Gtk.Button(label="Detect & Sync")
+                tz_sync_btn.add_css_class("cc-pill")
+                tz_sync_btn.set_sensitive(not bool(state.get("tz_busy")))
+                tz_sync_btn.connect(
+                    "clicked",
+                    lambda *_: _run_tz_bg(lambda: sync_auto_timezone(force=True), "Detecting timezone from network..."),
+                )
+                tz_ctrl_row.append(tz_auto_btn)
+                tz_ctrl_row.append(tz_sync_btn)
+                body_box.append(tz_ctrl_row)
+
+                tz_pick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                tz_filter_ent = Gtk.Entry()
+                tz_filter_ent.set_placeholder_text("Filter timezone (e.g. New_York, Chicago, London, Tokyo)...")
+                tz_filter_ent.set_text(str(state.get("tz_filter") or ""))
+                tz_filter_ent.set_hexpand(True)
+                tz_filter_ent.add_css_class("cc-entry")
+                tz_q = str(state.get("tz_filter") or "").strip().lower()
+                all_tzs: List[str] = list(state.get("tz_list") or COMMON_TIMEZONES)
+                matched_tzs = [z for z in all_tzs if not tz_q or tz_q in z.lower()][:24]
+                if not matched_tzs:
+                    matched_tzs = [tz_cur]
+
+                tz_dd = Gtk.DropDown.new_from_strings(matched_tzs)
+                if tz_cur in matched_tzs:
+                    tz_dd.set_selected(matched_tzs.index(tz_cur))
+                tz_dd.set_hexpand(True)
+
+                def _on_tz_filter_changed(ent: Gtk.Entry) -> None:
+                    state["tz_filter"] = ent.get_text()
+                    _render_tab()
+
+                tz_filter_ent.connect("activate", _on_tz_filter_changed)
+                tz_apply_btn = Gtk.Button(label="Set TZ")
+                tz_apply_btn.add_css_class("cc-pill")
+                tz_apply_btn.add_css_class("accent")
+                tz_apply_btn.set_sensitive(not bool(state.get("tz_busy")))
+
+                def _apply_selected_tz(*_a: Any) -> None:
+                    idx = int(tz_dd.get_selected())
+                    chosen = matched_tzs[idx] if 0 <= idx < len(matched_tzs) else tz_cur
+                    _run_tz_bg(lambda: set_system_timezone(chosen, disable_auto=True, source="manual"), f"Setting timezone to {chosen}...")
+
+                tz_apply_btn.connect("clicked", _apply_selected_tz)
+                body_box.append(tz_filter_ent)
+                tz_pick_row.append(tz_dd)
+                tz_pick_row.append(tz_apply_btn)
+                body_box.append(tz_pick_row)
+
+                if state.get("tz_status"):
+                    tz_st_lbl = Gtk.Label(label=str(state["tz_status"]))
+                    tz_st_lbl.set_xalign(0.0)
+                    tz_st_lbl.add_css_class("cc-sub")
+                    body_box.append(tz_st_lbl)
+
                 _section_lbl("TOP BAR MODE")
                 tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 tb_row.set_homogeneous(True)
@@ -4315,11 +4793,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--hide", action="store_true", help="Hide control center")
     ap.add_argument("--bench", action="store_true", help="Benchmark daemon summon latency (<20ms target)")
     ap.add_argument("--kbd-backlight", choices=("status", "up", "down", "off", "toggle", "0", "1", "2", "3"), default=None, help="Control keyboard backlight (sysfs *kbd_backlight* or ASUS HID 0x5A)")
+    ap.add_argument("--tz-status", action="store_true", help="Print current system timezone & auto-sync status JSON")
+    ap.add_argument("--tz-set", metavar="IANA_TZ", default=None, help="Set system timezone manually (disables auto-timezone)")
+    ap.add_argument("--tz-auto", choices=("on", "off"), default=None, help="Enable or disable automatic geolocation timezone updates")
+    ap.add_argument("--tz-sync", action="store_true", help="Detect and apply timezone from network when auto-timezone is enabled")
+    ap.add_argument("--force", action="store_true", help="Force sync even if auto-timezone is disabled")
+    ap.add_argument("--quiet", action="store_true", help="Suppress JSON stdout for background timer runs")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.tz_status:
+        res = get_timezone_status()
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0
+    if args.tz_set is not None:
+        res = set_system_timezone(args.tz_set, disable_auto=True, source="cli")
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.tz_auto is not None:
+        res = set_auto_timezone(args.tz_auto == "on", sync_now=True)
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.tz_sync:
+        res = sync_auto_timezone(force=bool(args.force))
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") or res.get("skipped") else 1
     if args.kbd_backlight is not None:
         res = step_kbd_backlight(args.kbd_backlight)
         print(json.dumps(res))

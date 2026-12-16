@@ -311,6 +311,86 @@ def test_uprizeos_native_stack_in_fleet_checkin_and_stage_off_on_zen():
     assert "AITHER_HARNESS_ALLOWED_ORIGINS=" in fc_src
 
 
+def test_timezone_engine_manual_auto_sync_and_waybar_calendar_wiring(tmp_path):
+    import json
+    cc = _load_script("awnix_cc_tz_test", "awnix-control-center")
+    assert cc.VALID_TABS == ("wifi", "bluetooth", "audio", "display")
+    assert cc.normalize_tab_or_domain("time") == "display"
+    assert cc.normalize_tab_or_domain("timezone") == "display"
+    assert cc.is_valid_iana_timezone("America/New_York") is True
+    assert cc.is_valid_iana_timezone("America/Los_Angeles") is True
+    assert cc.is_valid_iana_timezone("../../etc/passwd") is False
+    assert cc.is_valid_iana_timezone("Mars/Olympus") is False
+
+    # 1. GeoIP detection falls back cleanly across providers and validates IANA TZ
+    def fake_opener(url, _timeout):
+        if "ipapi.co" in url:
+            return 429, "{}"
+        if "ipwho.is" in url:
+            return 200, json.dumps({"city": "Mansfield", "region": "Ohio", "timezone": {"id": "America/New_York"}})
+        return 500, ""
+
+    det = cc.detect_network_timezone(opener=fake_opener)
+    assert det["ok"] is True
+    assert det["timezone"] == "America/New_York"
+    assert det["city"] == "Mansfield, Ohio"
+    assert det["source"] == "ipwho.is"
+
+    # 2. Auto-sync applies detected TZ when different from current and propagates TZ + Waybar restart
+    cmds: list[list[str]] = []
+    cur_tz = ["America/Los_Angeles"]
+
+    def fake_runner(argv, _timeout=5.0):
+        cmds.append(list(argv))
+        if argv[:2] == ["timedatectl", "show"]:
+            return 0, f"{cur_tz[0]}\nyes\nyes\n"
+        if argv[:2] == ["timedatectl", "set-timezone"]:
+            return 1, "Interactive authentication required."
+        if argv[:4] == ["sudo", "-n", "timedatectl", "set-timezone"]:
+            cur_tz[0] = argv[4]
+            return 0, ""
+        if argv[:3] == ["systemctl", "--user", "is-active"]:
+            return 0, "active"
+        return 0, ""
+
+    res_sync = cc.sync_auto_timezone(force=False, home=tmp_path, runner=fake_runner, detector=lambda: det)
+    assert res_sync["ok"] is True
+    assert res_sync["timezone"] == "America/New_York"
+    assert cur_tz[0] == "America/New_York"
+    assert ["systemctl", "--user", "set-environment", "TZ=America/New_York"] in cmds
+    assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in cmds
+
+    # 3. Manual TZ set disables auto-timezone so subsequent non-forced sync respects manual choice
+    res_man = cc.set_system_timezone("Europe/London", disable_auto=True, home=tmp_path, runner=fake_runner)
+    assert res_man["ok"] is True
+    assert res_man["timezone"] == "Europe/London"
+    assert res_man["auto_timezone"] is False
+    res_skip = cc.sync_auto_timezone(force=False, home=tmp_path, runner=fake_runner, detector=lambda: det)
+    assert res_skip.get("skipped") is True
+    assert cur_tz[0] == "Europe/London"
+
+    # 4. Re-enabling auto-timezone immediately syncs back to live network TZ
+    res_on = cc.set_auto_timezone(True, sync_now=True, home=tmp_path, runner=fake_runner, detector=lambda: det)
+    assert res_on["ok"] is True
+    assert res_on["auto_timezone"] is True
+    assert res_on["timezone"] == "America/New_York"
+
+    # 5. Waybar, Mission Control Calendar, systemd units & fleet-checkin manifest all wired
+    for wb_name in ("waybar.jsonc", "waybar-unified.jsonc"):
+        wb = json.loads((LINUX_DIR / wb_name).read_text(encoding="utf-8"))
+        assert "awnix-control-center --tab time" in wb["clock"]["on-click-right"]
+        assert "&amp;" in wb["clock"]["tooltip-format"]
+    mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    assert 'if p == "/api/system/timezone":' in mc_src
+    assert 'id="btnAutoTz"' in mc_src
+    assert (LINUX_DIR / "awnix-timezone-sync.service").is_file()
+    assert (LINUX_DIR / "awnix-timezone-sync.timer").is_file()
+    fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix-timezone-sync.service"' in fc_src
+    assert '"awnix-timezone-sync.timer"' in fc_src
+
+
+
 
 
 

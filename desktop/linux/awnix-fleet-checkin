@@ -157,6 +157,8 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-snapshot.service",
     "awnix-stage.service",
     "awnix-taskbar-top.service",
+    "awnix-timezone-sync.service",
+    "awnix-timezone-sync.timer",
     "awnix-waybar-top.service",
     "awnix-window-fx.service",
     "awsh-harness-tailnet.service",
@@ -2457,6 +2459,22 @@ def run_checkin(
                     rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-v2-5070.service"], timeout=15, env=s_env)
                     if rc_az_en == 0:
                         reloaded_units.append("awzeal-v2-5070.service(started)")
+
+        # Auto-enable awnix-timezone-sync.timer so traveling laptops keep local timezone synced automatically
+        if (h / ".config" / "systemd" / "user" / "awnix-timezone-sync.timer").is_file():
+            tz_cfg_p = h / ".config" / "awnix" / "timezone.json"
+            auto_tz_on = True
+            if tz_cfg_p.is_file():
+                try:
+                    auto_tz_on = bool(json.loads(tz_cfg_p.read_text(encoding="utf-8", errors="ignore")).get("auto_timezone", True))
+                except Exception:
+                    auto_tz_on = True
+            if auto_tz_on:
+                rc_tz, out_tz, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-timezone-sync.timer"], timeout=10, env=s_env)
+                if rc_tz != 0 or out_tz.strip() != "active":
+                    rc_tz_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awnix-timezone-sync.timer"], timeout=15, env=s_env)
+                    if rc_tz_en == 0:
+                        reloaded_units.append("awnix-timezone-sync.timer(started)")
 
         # Auto-enable & start awsh-harness-tailnet.service whenever tailscale + socat are installed
         if (

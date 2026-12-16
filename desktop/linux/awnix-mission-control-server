@@ -6609,6 +6609,23 @@ CALENDAR_HTML = r"""<!doctype html>
     background: rgba(0,229,255,0.18); border-color: var(--cyan);
     color: var(--cyan); font-weight: 800; box-shadow: 0 0 10px rgba(0,229,255,0.28);
   }
+  .tz-box {
+    border-top: 1px solid var(--line); padding: 10px 14px 12px;
+    background: linear-gradient(180deg, rgba(13,19,34,0.86) 0%, #080C15 100%);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .tz-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tz-cur { font-size: 11px; color: var(--cyan); font-weight: 700; letter-spacing: 0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tz-sub { font-size: 10px; color: var(--muted); }
+  .tz-row { display: flex; align-items: center; gap: 6px; }
+  .tz-select {
+    flex: 1; min-width: 0; background: #0B101D; color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px;
+    font: 11.5px/1.2 "JetBrains Mono", ui-monospace, monospace; outline: none;
+  }
+  .tz-select:focus { border-color: var(--line-hi); }
+  .btn.active { color: #051014; background: var(--cyan); border-color: var(--cyan); font-weight: 750; }
+  .tz-msg { font-size: 10px; color: var(--muted); min-height: 13px; }
 </style>
 </head>
 <body>
@@ -6632,17 +6649,107 @@ CALENDAR_HTML = r"""<!doctype html>
     <div class="dow mono"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
     <div class="days mono" id="daysGrid"></div>
   </div>
+  <div class="tz-box">
+    <div class="tz-top">
+      <div class="tz-cur mono" id="tzCur">Detecting timezone...</div>
+      <div class="tz-sub mono" id="tzNtp">NTP</div>
+    </div>
+    <div class="tz-row">
+      <button class="btn" id="btnAutoTz" style="flex:1">Auto TZ: ...</button>
+      <button class="btn" id="btnSyncTz" title="Detect & apply timezone from network">Sync Now</button>
+    </div>
+    <div class="tz-row">
+      <input class="tz-select" id="tzInput" list="tzOptions" placeholder="Timezone (e.g. America/New_York)" />
+      <datalist id="tzOptions"></datalist>
+      <button class="btn today" id="btnSetTz">Set</button>
+    </div>
+    <div class="tz-msg mono" id="tzMsg"></div>
+  </div>
 </div>
 <script>
 (() => {
   let viewYear = new Date().getFullYear();
   let viewMonth = new Date().getMonth();
+  let activeTz = "";
+  let autoTz = true;
 
   function tickClock() {
     const now = new Date();
-    document.getElementById("clockTime").textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    document.getElementById("clockDate").textContent = now.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+    const tOpts = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
+    const dOpts = { weekday: "long", month: "long", day: "numeric", year: "numeric" };
+    if (activeTz) { tOpts.timeZone = activeTz; dOpts.timeZone = activeTz; }
+    try {
+      document.getElementById("clockTime").textContent = now.toLocaleTimeString([], tOpts);
+      document.getElementById("clockDate").textContent = now.toLocaleDateString([], dOpts);
+    } catch (_) {
+      document.getElementById("clockTime").textContent = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      document.getElementById("clockDate").textContent = now.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+    }
   }
+
+  function applyTzState(d) {
+    if (!d || typeof d !== "object") return;
+    if (d.timezone) {
+      activeTz = d.timezone;
+      document.getElementById("tzInput").value = d.timezone;
+      const city = d.last_city ? (" · " + d.last_city) : "";
+      const off = d.utc_offset ? (" (" + d.utc_offset + ")") : "";
+      document.getElementById("tzCur").textContent = d.timezone + off + city;
+    }
+    autoTz = !!d.auto_timezone;
+    const ab = document.getElementById("btnAutoTz");
+    ab.textContent = "Auto TZ: " + (autoTz ? "ON" : "OFF");
+    ab.classList.toggle("active", autoTz);
+    document.getElementById("tzNtp").textContent = d.ntp_synced ? "NTP ●" : (d.ntp ? "NTP" : "MANUAL");
+    if (Array.isArray(d.timezones) && d.timezones.length) {
+      const dl = document.getElementById("tzOptions");
+      if (!dl.children.length) {
+        dl.innerHTML = d.timezones.map(z => `<option value="${z.replace(/"/g, '&quot;')}"></option>`).join("");
+      }
+    }
+    tickClock();
+  }
+
+  async function loadTz() {
+    try {
+      const r = await fetch("/api/system/timezone");
+      const d = await r.json();
+      applyTzState(d);
+    } catch (_) {}
+  }
+
+  async function postTz(payload, busyText) {
+    const msgEl = document.getElementById("tzMsg");
+    msgEl.textContent = busyText;
+    try {
+      const r = await fetch("/api/system/timezone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      applyTzState(d);
+      msgEl.textContent = d.ok ? ("Synced: " + (d.timezone || activeTz)) : ("Error: " + (d.error || "failed"));
+    } catch (e) {
+      msgEl.textContent = "Error: " + e;
+    }
+  }
+
+  document.getElementById("btnAutoTz").addEventListener("click", () => {
+    postTz({ action: "auto", enabled: !autoTz }, autoTz ? "Disabling auto-timezone..." : "Enabling & syncing timezone...");
+  });
+  document.getElementById("btnSyncTz").addEventListener("click", () => {
+    postTz({ action: "sync", force: true }, "Detecting timezone from network...");
+  });
+  document.getElementById("btnSetTz").addEventListener("click", () => {
+    const tz = (document.getElementById("tzInput").value || "").trim();
+    if (!tz) return;
+    postTz({ action: "set", timezone: tz }, "Applying " + tz + "...");
+  });
+  document.getElementById("tzInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") document.getElementById("btnSetTz").click();
+  });
+  loadTz();
 
   function renderGrid() {
     const now = new Date();
@@ -8856,6 +8963,31 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             ws = _load_workspace_record()
             self._json(200, {"ok": True, "workspace": ws, **ws})
             return
+        if p == "/api/system/timezone":
+            cc_bin = _mc_lbin("awnix-control-center")
+            out_tz: Dict[str, Any] = {"ok": False, "error": "awnix-control-center unavailable"}
+            try:
+                raw_tz = subprocess.check_output([cc_bin, "--tz-status"], text=True, stderr=subprocess.DEVNULL, timeout=5.0)
+                out_tz = json.loads(raw_tz or "{}")
+            except Exception as exc:
+                out_tz = {"ok": False, "error": str(exc)}
+            try:
+                from zoneinfo import available_timezones as _av_tz
+                common = [
+                    "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix",
+                    "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu",
+                    "America/Toronto", "America/Vancouver", "Europe/London", "Europe/Paris",
+                    "Europe/Berlin", "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore",
+                    "Asia/Tokyo", "Asia/Seoul", "Australia/Sydney", "UTC",
+                ]
+                av = {z for z in _av_tz() if ("/" in z or z == "UTC") and not z.startswith(("Etc/", "posix/", "right/", "SystemV/"))}
+                ordered = [z for z in common if z in av]
+                seen = set(ordered)
+                out_tz["timezones"] = ordered + sorted(z for z in av if z not in seen)
+            except Exception:
+                out_tz["timezones"] = ["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Europe/London", "Asia/Tokyo", "UTC"]
+            self._json(200 if out_tz.get("ok") else 500, out_tz)
+            return
         if p == "/expeditions":
             self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -9250,6 +9382,25 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             tgt = data.get("workspace") if isinstance(data, dict) and data.get("workspace") is not None else data
             ws = _save_workspace_record(tgt)
             self._json(200, {"ok": True, "workspace": ws, **ws})
+            return
+        if p == "/api/system/timezone":
+            cc_bin = _mc_lbin("awnix-control-center")
+            act = str((data or {}).get("action") or "status").strip().lower()
+            cmd = [cc_bin, "--tz-status"]
+            if act == "set":
+                tz_val = str((data or {}).get("timezone") or "").strip()
+                cmd = [cc_bin, "--tz-set", tz_val]
+            elif act == "auto":
+                en = bool((data or {}).get("enabled", True))
+                cmd = [cc_bin, "--tz-auto", "on" if en else "off"]
+            elif act == "sync":
+                cmd = [cc_bin, "--tz-sync"] + (["--force"] if (data or {}).get("force", True) else [])
+            try:
+                proc = subprocess.run(cmd, text=True, capture_output=True, timeout=12.0, check=False)
+                parsed = json.loads(proc.stdout or "{}") if (proc.stdout or "").strip() else {"ok": proc.returncode == 0, "error": (proc.stderr or "").strip()}
+                self._json(200 if parsed.get("ok") else 400, parsed)
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
             return
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
