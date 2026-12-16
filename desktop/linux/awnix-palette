@@ -214,9 +214,10 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-install", "title": "Install App / Runtime (awnix-install)", "subtitle": "Non-root Flatpak, mise, uv, brew, adk pack, Web App & Podman Quadlet installer", "group": "Quick Controls", "kind": "action", "cmd": "awnix-install --gui"},
     {"id": "ctrl-manual", "title": "Living Manual", "subtitle": "Searchable AitherOS & awnix manual synced with awm across all planes & workflows (Super+Shift+H)", "group": "Quick Controls", "kind": "action", "cmd": "awnix-manual"},
     {"id": "ctrl-doctor", "title": "Fix with Aither / Doctor", "subtitle": "Health diagnostics & 1-click self-healing for Hyprland, Voice, awsh, AitherMesh & Snapshots", "group": "Quick Controls", "kind": "action", "cmd": "awnix-doctor --gui"},
-    {"id": "ctrl-remote-stream", "title": "Remote Desktop — Stream Home PC (Moonlight)", "subtitle": "Connect to your home Windows/Linux RTX PC over AitherMesh via Sunshine + Moonlight (remote, rdp, sunshine, moonlight, windows)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream connect"},
-    {"id": "ctrl-remote-pair", "title": "Remote Desktop — Zero-Touch Auto-Pair Sunshine", "subtitle": "Automatically pair Moonlight with your AitherMesh Sunshine PC off-LAN (sunshine, moonlight, pair)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream pair"},
-    {"id": "ctrl-remote-fleet", "title": "Remote Desktop — Fleet & Mesh Hosts (Control Center)", "subtitle": "Open Control Center Fleet tab with 1-click Stream / Pair / Web UI cards (remote, sunshine, moonlight, mesh)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-control-center --tab wifi"},
+    {"id": "ctrl-remote-stream", "title": "awbeam — Remote Desktop (Home PC)", "subtitle": "Beam into your home Windows/Linux RTX PC over AitherMesh via awbeam + awcast (awbeam, awcast, remote, rdp, sunshine, moonlight, windows)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream connect"},
+    {"id": "ctrl-awcast-webui", "title": "awcast — Host Console & Guest Shares", "subtitle": "Open awcast host Web UI and manage awnboard/awiam/awshare remote access grants (awcast, awbeam, share, sunshine)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream connect --webui"},
+    {"id": "ctrl-remote-pair", "title": "awbeam — Zero-Touch Auto-Pair awcast Host", "subtitle": "Automatically pair awbeam with your AitherMesh awcast PC off-LAN (awbeam, awcast, sunshine, moonlight, pair)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/adk mesh stream pair"},
+    {"id": "ctrl-remote-fleet", "title": "Remote Desktop — Fleet & Mesh Hosts (Control Center)", "subtitle": "Open Control Center Fleet tab with 1-click Stream / Pair / Web UI cards (awbeam, awcast, remote, sunshine, moonlight, mesh)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-control-center --tab wifi"},
 ]
 
 
@@ -1353,7 +1354,9 @@ DEFAULT_AWNIX_ROLODEX: List[Dict[str, Any]] = [
     {"id": "vlc", "title": "VLC Media Player", "subtitle": "Native local audio & video player (MP3, FLAC, MKV, MP4, streams)", "kind": "app", "target": "vlc", "deck": "Play", "favorite": True, "openMode": "window", "order": 30},
     {"id": "support-bug-report", "title": "Support & Bug Report", "subtitle": "File bugs, send feedback, attach screenshots/recordings & 15-min Live Support Assist", "kind": "app", "target": "support", "deck": "Ops", "favorite": True, "openMode": "window", "order": 31},
     {"id": "microsec", "title": "Aither MicroSec", "subtitle": "Mission Control → Security (:9446/security) — awseal signed rules, enforcement mode & fleet patch posture", "kind": "app", "target": "microsec", "deck": "Ops", "favorite": True, "openMode": "window", "order": 32},
-    {"id": "remote-desktop", "title": "Remote Desktop (Home PC)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh (Sunshine + Moonlight)", "kind": "app", "target": "remote-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 34},
+    {"id": "awbeam", "title": "awbeam (Remote Desktop)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh — GPL-3.0 client brick (DESKTOP-EG38V5F)", "kind": "app", "target": "awbeam", "deck": "Ops", "favorite": True, "openMode": "window", "order": 33},
+    {"id": "awcast", "title": "awcast (Host & Guest Share)", "subtitle": "awcast host console + awnboard/awiam/awbac/awshare gated remote access", "kind": "app", "target": "awcast", "deck": "Ops", "favorite": True, "openMode": "window", "order": 34},
+    {"id": "remote-desktop", "title": "Remote Desktop (Home PC)", "subtitle": "1-click RTX 5090 Windows desktop over AitherMesh (awcast + awbeam)", "kind": "app", "target": "remote-desktop", "deck": "Ops", "favorite": True, "openMode": "window", "order": 35},
 ]
 
 
@@ -1442,6 +1445,8 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "support": str(_bin / "awnix-support") if (_bin / "awnix-support").exists() else "awnix-support",
         "uprizeos": f"{_bin / 'aither-desktop'} set-ui uprizeos --open" if (_bin / "aither-desktop").exists() else "aither-desktop set-ui uprizeos --open",
         "certtracker": _open_web_cmd("http://127.0.0.1:8792/"),
+        "awbeam": f"{_bin / 'adk'} mesh stream connect" if (_bin / "adk").exists() else "adk mesh stream connect",
+        "awcast": f"{_bin / 'adk'} mesh stream connect --webui" if (_bin / "adk").exists() else "adk mesh stream connect --webui",
         "remote-desktop": f"{_bin / 'adk'} mesh stream connect" if (_bin / "adk").exists() else "adk mesh stream connect",
     }
     return app_map.get(t) or _open_web_cmd(f"https://aitherium.com/?app={t}")
