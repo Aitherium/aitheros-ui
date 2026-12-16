@@ -266,7 +266,7 @@ def check_aithermesh(
 ) -> Dict[str, Any]:
     ts_ok = False
     ts_self = "unknown"
-    if shutil.which("tailscale"):
+    if run_fn is not _run_cmd or shutil.which("tailscale"):
         rc, out = run_fn(["tailscale", "status", "--json"], timeout=1.5)
         if rc == 0 and out.strip():
             try:
