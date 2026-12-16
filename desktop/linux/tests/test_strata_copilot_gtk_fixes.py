@@ -390,6 +390,74 @@ def test_timezone_engine_manual_auto_sync_and_waybar_calendar_wiring(tmp_path):
     assert '"awnix-timezone-sync.timer"' in fc_src
 
 
+def test_calendar_store_events_tasks_alarms_timers_chime_and_ics(tmp_path):
+    from datetime import datetime, timezone as dt_tz
+    cs = _load_script("awnix_cal_store_test", "awnix_calendar_store.py")
+    store = cs.CalendarStore(db_path=tmp_path / "calendar.sqlite")
+
+    # 1. Events + reminder fire + .ics export
+    ev = store.create_event("Demo Dry Run", "2026-12-16", start_time="10:00", end_time="10:30", notes="Check HDMI", remind_min=10)
+    assert ev["id"].startswith("ev_")
+    assert len(store.list_events(date="2026-12-16")) == 1
+    ics = store.export_ics()
+    assert "BEGIN:VCALENDAR" in ics and "SUMMARY:Demo Dry Run" in ics and "DTSTART:20261216T100000" in ics
+
+    fired_log: list[tuple[str, str]] = []
+    dt_rem = datetime(2026, 12, 16, 9, 50, tzinfo=dt_tz.utc)
+    fired = store.tick(now_dt=dt_rem, notify_fn=lambda t, b: fired_log.append((t, b)))
+    assert any(a["kind"] == "event" and "Demo Dry Run" in a["title"] for a in fired)
+    assert len(fired_log) == 1
+    # Second tick does not double-fire
+    assert store.tick(now_dt=dt_rem, notify_fn=lambda t, b: fired_log.append((t, b))) == []
+
+    # 2. Tasks CRUD + toggle + clear completed
+    t_low = store.create_task("Low task", priority="low")
+    t_hi = store.create_task("Urgent fix", due_date="2026-12-16", priority="high")
+    tasks = store.list_tasks()
+    assert tasks[0]["id"] == t_hi["id"]
+    toggled = store.toggle_task(t_low["id"])
+    assert toggled and toggled["done"] is True
+    assert store.clear_completed_tasks() == 1
+    assert len(store.list_tasks()) == 1
+
+    # 3. Alarms (one-shot fire + snooze + re-fire)
+    alm = store.create_alarm("08:30", label="Wake up", days=[])
+    assert alm["enabled"] is True
+    dt_alm = datetime(2026, 12, 16, 8, 30, tzinfo=dt_tz.utc)
+    f_alm = store.tick(now_dt=dt_alm, notify_fn=lambda t, b: fired_log.append((t, b)))
+    assert any(a["kind"] == "alarm" and a["id"] == alm["id"] for a in f_alm)
+    # One-shot auto-disabled after ringing
+    assert store.list_alarms(dt_alm)[0]["enabled"] is False
+    # Snooze re-enables and fires 5 min later
+    snz = store.snooze_alarm(alm["id"], minutes=5, now_ts=dt_alm.timestamp())
+    assert snz and snz["enabled"] is True and snz["snoozed"] is True
+    f_snz = store.tick(now_ts=dt_alm.timestamp() + 305, notify_fn=lambda t, b: fired_log.append((t, b)))
+    assert any(a["kind"] == "alarm" and a["id"] == alm["id"] for a in f_snz)
+
+    # 4. Timers (create, pause, resume, +60s, expire & dismiss)
+    t0 = 1797400000.0
+    tmr = store.create_timer(120, label="Coffee", start=True, now_ts=t0)
+    paused = store.control_timer(tmr["id"], "pause", now_ts=t0 + 30)
+    assert paused and paused["state"] == "paused" and abs(paused["remaining_sec"] - 90.0) < 0.2
+    added = store.control_timer(tmr["id"], "add", add_sec=60, now_ts=t0 + 40)
+    assert added and added["state"] == "running" and abs(added["remaining_sec"] - 150.0) < 0.2
+    f_tmr = store.tick(now_ts=t0 + 200, notify_fn=lambda t, b: fired_log.append((t, b)))
+    assert any(a["kind"] == "timer" and a["id"] == tmr["id"] for a in f_tmr)
+    assert store.dismiss_alert(tmr["id"]) == 1
+    assert store.list_timers(now_ts=t0 + 201)[0]["state"] == "done"
+
+    # 5. Synthesized chime WAV + UI & fleet manifest wiring
+    wav_p = cs.ensure_chime_wav(tmp_path / "chime.wav")
+    raw_wav = wav_p.read_bytes()
+    assert raw_wav[:4] == b"RIFF" and raw_wav[8:12] == b"WAVE" and len(raw_wav) > 10000
+    for tab_id in ("pane-cal", "pane-tasks", "pane-alarms", "pane-timers", "pane-tz"):
+        assert tab_id in cs.CALENDAR_HTML
+    assert (LINUX_DIR / "awnix-calendar.desktop").is_file()
+    fc_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix_calendar_store.py"' in fc_src
+
+
+
 
 
 

@@ -6811,6 +6811,31 @@ CALENDAR_HTML = r"""<!doctype html>
 """
 
 
+_CALENDAR_STORE = None
+_CALENDAR_DAEMON = None
+
+
+def _get_calendar_store():
+    global _CALENDAR_STORE, _CALENDAR_DAEMON
+    if _CALENDAR_STORE is not None:
+        return _CALENDAR_STORE
+    import awnix_calendar_store as _cs
+    _CALENDAR_STORE = _cs.CalendarStore()
+    _CALENDAR_DAEMON = _cs.CalendarAlertDaemon(_CALENDAR_STORE)
+    _CALENDAR_DAEMON.start()
+    return _CALENDAR_STORE
+
+
+def _calendar_html_text() -> str:
+    try:
+        import awnix_calendar_store as _cs
+        if getattr(_cs, "CALENDAR_HTML", ""):
+            return str(_cs.CALENDAR_HTML)
+    except Exception:
+        pass
+    return CALENDAR_HTML
+
+
 DM_STORE_PATH = Path.home() / ".local/state/awnix/command-center-dms.json"
 DM_AGENTS = [
     {"id": "aither", "name": "Aither", "role": "Prime Orchestrator", "kind": "agent", "color": "#00E5FF"},
@@ -8992,7 +9017,21 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, EXPEDITIONS_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if p == "/calendar":
-            self._send(200, CALENDAR_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, _calendar_html_text().encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if p == "/api/calendar/state":
+            try:
+                st = _get_calendar_store().snapshot()
+                self._json(200, st)
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/calendar/export.ics":
+            try:
+                ics = _get_calendar_store().export_ics()
+                self._send(200, ics.encode("utf-8"), "text/calendar; charset=utf-8")
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
             return
         if p == "/draw":
             self._send(200, KIDS_DRAW_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -9402,6 +9441,110 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 self._json(500, {"ok": False, "error": str(exc)})
             return
+        if p == "/api/calendar/events":
+            try:
+                store = _get_calendar_store()
+                act = str((data or {}).get("action") or "create").strip().lower()
+                item = None
+                if act == "create":
+                    item = store.create_event(
+                        str(data.get("title") or ""),
+                        str(data.get("date") or ""),
+                        start_time=str(data.get("start_time") or ""),
+                        end_time=str(data.get("end_time") or ""),
+                        notes=str(data.get("notes") or ""),
+                        color=str(data.get("color") or "#00E5FF"),
+                        remind_min=int(data.get("remind_min", 10)),
+                    )
+                elif act == "delete":
+                    store.delete_event(str(data.get("id") or ""))
+                self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/calendar/tasks":
+            try:
+                store = _get_calendar_store()
+                act = str((data or {}).get("action") or "create").strip().lower()
+                item = None
+                if act == "create":
+                    item = store.create_task(
+                        str(data.get("title") or ""),
+                        due_date=str(data.get("due_date") or ""),
+                        priority=str(data.get("priority") or "med"),
+                        notes=str(data.get("notes") or ""),
+                    )
+                elif act == "toggle":
+                    item = store.toggle_task(str(data.get("id") or ""), done=data.get("done") if "done" in data else None)
+                elif act == "delete":
+                    store.delete_task(str(data.get("id") or ""))
+                elif act == "clear_done":
+                    store.clear_completed_tasks()
+                self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/calendar/alarms":
+            try:
+                store = _get_calendar_store()
+                act = str((data or {}).get("action") or "create").strip().lower()
+                item = None
+                if act == "create":
+                    item = store.create_alarm(
+                        str(data.get("time_hm") or ""),
+                        label=str(data.get("label") or "Alarm"),
+                        days=data.get("days") if isinstance(data.get("days"), list) else [],
+                    )
+                elif act == "toggle":
+                    item = store.toggle_alarm(str(data.get("id") or ""), enabled=data.get("enabled") if "enabled" in data else None)
+                elif act == "snooze":
+                    item = store.snooze_alarm(str(data.get("id") or ""), minutes=int(data.get("minutes", 5)))
+                elif act == "delete":
+                    store.delete_alarm(str(data.get("id") or ""))
+                self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/calendar/timers":
+            try:
+                store = _get_calendar_store()
+                act = str((data or {}).get("action") or "create").strip().lower()
+                item = None
+                if act == "create":
+                    item = store.create_timer(
+                        int(data.get("duration_sec") or 0),
+                        label=str(data.get("label") or "Timer"),
+                        start=bool(data.get("start", True)),
+                    )
+                elif act == "delete":
+                    store.delete_timer(str(data.get("id") or ""))
+                else:
+                    item = store.control_timer(str(data.get("id") or ""), act, add_sec=int(data.get("add_sec", 60)))
+                self._json(200, {"ok": True, "item": item, "state": store.snapshot()})
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/calendar/alerts":
+            try:
+                store = _get_calendar_store()
+                act = str((data or {}).get("action") or "dismiss").strip().lower()
+                aid = str(data.get("id") or "")
+                if act == "snooze" and aid:
+                    store.snooze_alarm(aid, minutes=int(data.get("minutes", 5)))
+                else:
+                    store.dismiss_alert(aid)
+                self._json(200, {"ok": True, "state": store.snapshot()})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)})
+            return
         if p == "/api/decisions/read":
             cid = str(data.get("id") or "").strip()
             fv = _mc_lbin("awnix-fairy-voice")
@@ -9731,6 +9874,10 @@ def _detect_sana_bridge_ips() -> List[str]:
 
 
 def main() -> None:
+    try:
+        _get_calendar_store()
+    except Exception as exc:
+        print(f"[awnix-mission-control] Calendar alert daemon init skipped: {exc}", flush=True)
     for bridge_ip in _detect_sana_bridge_ips():
         if bridge_ip and bridge_ip != HOST:
             try:
