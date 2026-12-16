@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""awnix-support-hud — Zero-focus-stealing GTK4 + LayerShell Live Support HUD.
+
+Displays a lightweight top-center pill whenever an AitherOS or GargBot Live
+Support Assist session is active (`~/.local/state/awnix/support-assist-active.json`):
+
+    ◈ GargBot Live Support · 14:22 left · VIEW-ONLY [End]
+
+- Automatically hides when the state file is absent, malformed, `active=false`,
+  or expired (`expires_at <= now`).
+- Switches border & badge to amber-red when `role == "control"` or
+  `input_allowed == true` so elevated remote control is unmistakable.
+- Respects DarkGlass (`#00E5FF` / AitherOS) and GargBot (`#F4B740` / `tnt_garg`)
+  themes, with session `tenant` taking precedence when active.
+- Uses `KeyboardMode.NONE`, `Layer.OVERLAY`, `Edge.TOP` (top-center), and
+  `exclusive_zone = 0` so it NEVER steals keyboard focus or shifts windows.
+- Clicking `[End]` runs `adk mesh stream assist-end` immediately.
+
+CLI:
+  awnix-support-hud [--daemon] [--state-file PATH] [--home PATH]
+  awnix-support-hud --status [--state-file PATH] [--home PATH]
+  awnix-support-hud --once [--state-file PATH] [--home PATH]
+  awnix-support-hud --test-render [--state-file PATH] [--home PATH]
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+DEFAULT_STATE_REL = Path(".local") / "state" / "awnix" / "support-assist-active.json"
+CONTROL_BORDER_HEX = "#F97316"
+CONTROL_DANGER_HEX = "#EF4444"
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _hex_to_rgb(value: str, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    cleaned = str(value or "").strip().lstrip("#")
+    if len(cleaned) == 6:
+        try:
+            return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def resolve_state_file(
+    state_file: Optional[str | Path] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Path:
+    """Resolve active live-support state file path."""
+    if state_file is not None and str(state_file).strip():
+        return Path(state_file).expanduser()
+    env_override = str(os.environ.get("AWNIX_SUPPORT_STATE_FILE") or "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    base = (home or Path.home()).expanduser()
+    return base / DEFAULT_STATE_REL
+
+
+def resolve_adk_bin(home: Optional[Path] = None) -> str:
+    """Locate the `adk` CLI executable cleanly without assuming hardcoded usernames."""
+    base = (home or Path.home()).expanduser()
+    cand = base / ".local" / "bin" / "adk"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    found = shutil.which("adk")
+    if found:
+        return found
+    return str(cand)
+
+
+def parse_expires_at(raw: Any) -> Optional[float]:
+    """Parse `expires_at` from Unix epoch seconds/ms or ISO-8601 UTC/offset string."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return 0.0
+        return val / 1000.0 if val > 1e12 else val
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        if val <= 0:
+            return 0.0
+        return val / 1000.0 if val > 1e12 else val
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = _dt.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def format_countdown(remaining_seconds: Optional[float]) -> str:
+    """Format remaining seconds into `MM:SS` (or `H:MM:SS` when >= 1 hour)."""
+    if remaining_seconds is None:
+        return "--:--"
+    total = int(max(0.0, float(remaining_seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _inactive_state(*, exists: bool = False, raw_active: bool = False, expired: bool = False) -> Dict[str, Any]:
+    return {
+        "exists": exists,
+        "active": False,
+        "raw_active": raw_active,
+        "expired": expired,
+        "visible": False,
+        "grant_id": "",
+        "tenant": "",
+        "role": "view",
+        "input_allowed": False,
+        "is_control": False,
+        "mode_label": "VIEW-ONLY",
+        "recipient": "",
+        "issue": "",
+        "host_ip": "",
+        "expires_at": None,
+        "expires_ts": None,
+        "remaining_seconds": 0.0 if expired else None,
+        "countdown": "00:00" if expired else "--:--",
+    }
+
+
+def parse_support_state(
+    raw: Any,
+    *,
+    now: Optional[float] = None,
+    exists: bool = True,
+) -> Dict[str, Any]:
+    """Normalize `support-assist-active.json` payload with fail-closed expiry checks."""
+    if not isinstance(raw, dict):
+        return _inactive_state(exists=exists)
+
+    now_ts = time.time() if now is None else float(now)
+    raw_active = bool(raw.get("active", False))
+    expires_raw = raw.get("expires_at")
+    expires_ts = parse_expires_at(expires_raw)
+
+    remaining_s: Optional[float] = None
+    expired = False
+    if expires_ts is not None:
+        remaining_s = max(0.0, expires_ts - now_ts)
+        expired = expires_ts <= now_ts
+
+    active = raw_active and not expired
+    role_raw = str(raw.get("role") or "view").strip().lower()
+    input_allowed = bool(raw.get("input_allowed", role_raw == "control"))
+    is_control = (role_raw == "control") or input_allowed
+    role = "control" if is_control else "view"
+    mode_label = "CONTROL" if is_control else "VIEW-ONLY"
+
+    return {
+        "exists": exists,
+        "active": active,
+        "raw_active": raw_active,
+        "expired": expired,
+        "visible": active,
+        "grant_id": str(raw.get("grant_id") or "").strip(),
+        "tenant": str(raw.get("tenant") or "").strip(),
+        "role": role,
+        "input_allowed": input_allowed,
+        "is_control": is_control,
+        "mode_label": mode_label,
+        "recipient": str(raw.get("recipient") or "").strip(),
+        "issue": str(raw.get("issue") or "").strip(),
+        "host_ip": str(raw.get("host_ip") or "").strip(),
+        "expires_at": expires_raw,
+        "expires_ts": expires_ts,
+        "remaining_seconds": remaining_s,
+        "countdown": format_countdown(remaining_s),
+    }
+
+
+def load_support_state(
+    state_file: Optional[str | Path] = None,
+    *,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Read and parse `support-assist-active.json`; absent/corrupt fails closed (hidden)."""
+    path = resolve_state_file(state_file, home=home)
+    if not path.is_file():
+        return _inactive_state(exists=False)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return _inactive_state(exists=True)
+    return parse_support_state(raw, now=now, exists=True)
+
+
+def resolve_theme_tokens(
+    home: Optional[Path] = None,
+    *,
+    session_tenant: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve DarkGlass vs GargBot (`#F4B740`, `◈`, `tnt_garg`) HUD theme tokens."""
+    h = (home or Path.home()).expanduser()
+    live = _read_json_dict(h / ".config" / "awnix" / "theme" / "darkglass-live.json")
+    desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
+    desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
+
+    tenant_slug = "aitherium"
+    sess_low = str(session_tenant or "").strip().lower()
+    if sess_low and ("garg" in sess_low or sess_low == "tnt_garg"):
+        tenant_slug = "gargbot"
+    elif sess_low and "uprize" in sess_low:
+        tenant_slug = "uprizeos"
+    else:
+        for fname in ("workspace.json", "tenant.json", "desk-tenant.json"):
+            doc = _read_json_dict(h / ".aither" / fname)
+            for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url", "brand"):
+                val = str(doc.get(key) or "").strip().lower()
+                if not val:
+                    continue
+                if "garg" in val:
+                    tenant_slug = "gargbot"
+                    break
+                if "uprize" in val:
+                    tenant_slug = "uprizeos"
+                    break
+            if tenant_slug != "aitherium":
+                break
+
+        raw_brand = str(desk.get("brand") or "").strip()
+        if raw_brand.lower() == "gargbot" or str(desk.get("tenant") or "").strip().lower() == "tnt_garg":
+            tenant_slug = "gargbot"
+        ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
+        preset = str(
+            live.get("preset")
+            or desk_theme.get("preset")
+            or (desk.get("theme") if isinstance(desk.get("theme"), str) else "")
+            or "aitherium-obsidian"
+        ).strip().lower()
+        if preset == "gargbot":
+            tenant_slug = "gargbot"
+        elif tenant_slug != "gargbot" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
+            tenant_slug = "uprizeos"
+
+    if tenant_slug == "gargbot":
+        defaults: Dict[str, Any] = {
+            "tenant": "tnt_garg",
+            "theme_id": "gargbot",
+            "brand_name": "GargBot",
+            "glyph": "◈",
+            "bg_deep": "#0D1117",
+            "bg_surface": "#111827",
+            "fg": "#F8FAFC",
+            "fg_dim": "#CBD5E1",
+            "muted": "#94A3B8",
+            "accent": "#F4B740",
+            "control_border": CONTROL_BORDER_HEX,
+            "control_danger": CONTROL_DANGER_HEX,
+            "is_garg": True,
+        }
+    elif tenant_slug == "uprizeos":
+        defaults = {
+            "tenant": "uprizeos",
+            "theme_id": "uprizeos",
+            "brand_name": "UprizeOS",
+            "glyph": "◈",
+            "bg_deep": "#080A0C",
+            "bg_surface": "#141920",
+            "fg": "#F3F6F9",
+            "fg_dim": "#CBD5E1",
+            "muted": "#7B8794",
+            "accent": "#10B981",
+            "control_border": CONTROL_BORDER_HEX,
+            "control_danger": CONTROL_DANGER_HEX,
+            "is_garg": False,
+        }
+    else:
+        raw_brand = str(desk.get("brand") or "").strip()
+        brand_name = raw_brand if (raw_brand and raw_brand.lower() not in ("aither", "aitheros", "aitherium")) else "AitherOS"
+        defaults = {
+            "tenant": "aitherium",
+            "theme_id": "darkglass",
+            "brand_name": brand_name,
+            "glyph": "◈",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "fg": "#F1F5F9",
+            "fg_dim": "#CBD5E1",
+            "muted": "#64748B",
+            "accent": "#00E5FF",
+            "control_border": CONTROL_BORDER_HEX,
+            "control_danger": CONTROL_DANGER_HEX,
+            "is_garg": False,
+        }
+
+    merged = dict(defaults)
+    if tenant_slug != "gargbot" and not bool(live.get("is_light", False)):
+        for k in ("bg_deep", "bg_surface", "fg", "fg_dim", "muted", "accent"):
+            v = live.get(k) or desk_theme.get(k)
+            if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):
+                merged[k] = v.strip().upper()
+
+    merged["accent"] = str(merged["accent"]).upper()
+    return merged
+
+
+def format_pill_text(state: Dict[str, Any], theme: Dict[str, Any]) -> str:
+    """Format primary pill text: `◈ GargBot Live Support · 14:22 left · VIEW-ONLY`."""
+    glyph = str(theme.get("glyph") or "◈")
+    brand = str(theme.get("brand_name") or "AitherOS")
+    mode = str(state.get("mode_label") or ("CONTROL" if state.get("is_control") else "VIEW-ONLY"))
+    if state.get("remaining_seconds") is not None:
+        timer = f"{state.get('countdown') or '00:00'} left"
+    else:
+        timer = "active"
+    return f"{glyph} {brand} Live Support · {timer} · {mode}"
+
+
+def format_pill_tooltip(state: Dict[str, Any], theme: Dict[str, Any]) -> str:
+    parts = [f"{theme.get('brand_name', 'AitherOS')} Live Support Assist ({state.get('mode_label', 'VIEW-ONLY')})"]
+    if state.get("recipient"):
+        parts.append(f"Helper: {state['recipient']}")
+    if state.get("issue"):
+        parts.append(f"Issue: {state['issue']}")
+    if state.get("host_ip"):
+        parts.append(f"Host: {state['host_ip']}")
+    if state.get("grant_id"):
+        parts.append(f"Grant: {state['grant_id']}")
+    return "\n".join(parts)
+
+
+def build_hud_css(theme: Dict[str, Any]) -> bytes:
+    """Generate GTK4 DarkGlass / GargBot stylesheet with amber-red control-active alert border."""
+    accent = str(theme.get("accent") or "#00E5FF")
+    fg = str(theme.get("fg") or "#F8FAFC")
+    muted = str(theme.get("muted") or "#94A3B8")
+    ctrl_border = str(theme.get("control_border") or CONTROL_BORDER_HEX)
+    ctrl_danger = str(theme.get("control_danger") or CONTROL_DANGER_HEX)
+
+    dr, dg, db = _hex_to_rgb(str(theme.get("bg_deep") or "#07080B"), (7, 8, 11))
+    ar, ag, ab = _hex_to_rgb(accent, (0, 229, 255))
+    cr, cg, cb = _hex_to_rgb(ctrl_danger, (239, 68, 68))
+
+    css = f"""
+window.awnix-support-hud,
+window.awnix-support-hud * {{
+    outline: none;
+    outline-width: 0px;
+    background-image: none;
+}}
+window.awnix-support-hud {{
+    background-color: transparent;
+}}
+.sh-pill {{
+    background-color: rgba({dr}, {dg}, {db}, 0.94);
+    border: 1.5px solid {accent};
+    border-radius: 999px;
+    padding: 5px 8px 5px 14px;
+    color: {fg};
+    font-family: "Inter", "Noto Sans", sans-serif;
+    box-shadow: 0 0 0 1px rgba({ar}, {ag}, {ab}, 0.24), 0 10px 28px rgba(0, 0, 0, 0.72);
+}}
+.sh-pill.control-active {{
+    background-color: rgba(34, 14, 12, 0.96);
+    border: 2px solid {ctrl_border};
+    box-shadow: 0 0 0 1px rgba({cr}, {cg}, {cb}, 0.65), 0 10px 30px rgba({cr}, {cg}, {cb}, 0.34);
+}}
+.sh-glyph {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 13px;
+    font-weight: 800;
+    color: {accent};
+}}
+.sh-pill.control-active .sh-glyph {{
+    color: {ctrl_border};
+}}
+.sh-text {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 12px;
+    font-weight: 700;
+    color: {fg};
+    letter-spacing: 0.1px;
+}}
+.sh-timer {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: {accent};
+}}
+.sh-pill.control-active .sh-timer {{
+    color: #FDBA74;
+}}
+.sh-sep {{
+    color: {muted};
+    font-size: 11px;
+}}
+.sh-mode {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    border-radius: 999px;
+    padding: 2px 8px;
+}}
+.sh-mode.view-only {{
+    color: {accent};
+    background-color: rgba({ar}, {ag}, {ab}, 0.14);
+    border: 1px solid rgba({ar}, {ag}, {ab}, 0.42);
+}}
+.sh-mode.control-active {{
+    color: #FEE2E2;
+    background-color: rgba({cr}, {cg}, {cb}, 0.28);
+    border: 1px solid {ctrl_border};
+}}
+button.sh-end {{
+    background-color: rgba({cr}, {cg}, {cb}, 0.18);
+    background-image: none;
+    border: 1px solid rgba({cr}, {cg}, {cb}, 0.55);
+    border-radius: 999px;
+    color: #FECACA;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 10px;
+    min-height: 22px;
+}}
+button.sh-end:hover {{
+    background-color: rgba({cr}, {cg}, {cb}, 0.36);
+    border-color: {ctrl_danger};
+    color: #FFFFFF;
+}}
+button.sh-end:active {{
+    background-color: rgba({cr}, {cg}, {cb}, 0.52);
+}}
+"""
+    return css.encode("utf-8")
+
+
+def end_support_session(
+    *,
+    adk_bin: Optional[str] = None,
+    home: Optional[Path] = None,
+    timeout: float = 12.0,
+) -> Tuple[int, str]:
+    """Terminate the active Live Support session immediately via `adk mesh stream assist-end`."""
+    exe = adk_bin or resolve_adk_bin(home=home)
+    cmd = [exe, "mesh", "stream", "assist-end"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()
+        return proc.returncode, out
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def build_render_snapshot(
+    state_file: Optional[str | Path] = None,
+    *,
+    home: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build a complete headless render & status payload (no display required)."""
+    path = resolve_state_file(state_file, home=home)
+    state = load_support_state(path, home=home, now=now)
+    theme = resolve_theme_tokens(home=home, session_tenant=state.get("tenant") or None)
+    pill_text = format_pill_text(state, theme)
+    css_bytes = build_hud_css(theme)
+    css_classes = ["sh-pill", "control-active" if state["is_control"] else "view-only"]
+    border_color = theme["control_border"] if state["is_control"] else theme["accent"]
+
+    return {
+        "state_file": str(path),
+        "visible": state["visible"],
+        "active": state["active"],
+        "state": state,
+        "theme": theme,
+        "pill_text": pill_text,
+        "full_pill_preview": f"{pill_text} [End]" if state["visible"] else "",
+        "tooltip": format_pill_tooltip(state, theme) if state["visible"] else "",
+        "css_classes": css_classes,
+        "border_color": border_color,
+        "css_bytes": len(css_bytes),
+        "end_command": [resolve_adk_bin(home=home), "mesh", "stream", "assist-end"],
+        "layer_shell": {
+            "layer": "OVERLAY",
+            "anchor": "TOP",
+            "keyboard_mode": "NONE",
+            "exclusive_zone": 0,
+            "namespace": "awnix-support-hud",
+            "top_margin": 44,
+        },
+    }
+
+
+def _load_gtk_and_layershell() -> Tuple[Any, Any, Any, Any, Any]:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    for libname in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+        try:
+            ctypes.CDLL(libname, mode=ctypes.RTLD_GLOBAL)
+            break
+        except OSError:
+            continue
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    return Gtk, Gdk, Gio, GLib, layer_shell
+
+
+def run_hud_daemon(
+    *,
+    state_file: Optional[str | Path] = None,
+    home: Optional[Path] = None,
+    once: bool = False,
+) -> int:
+    """Run the zero-focus-stealing GTK4 + gtk4-layer-shell Live Support HUD."""
+    Gtk, Gdk, Gio, GLib, ls = _load_gtk_and_layershell()
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.support_hud",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    state_box: Dict[str, Any] = {
+        "css_provider": None,
+        "theme_key": "",
+        "ending": False,
+    }
+
+    def _on_activate(a: Any) -> None:
+        a.hold()
+        display = Gdk.Display.get_default()
+        if display is None:
+            a.quit()
+            return
+
+        prov = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 140
+        )
+        state_box["css_provider"] = prov
+
+        win = Gtk.ApplicationWindow(application=a, title="AitherOS Live Support HUD")
+        win.add_css_class("awnix-support-hud")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_focusable(False)
+        win.set_can_focus(False)
+        win.set_hide_on_close(True)
+
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-support-hud")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_margin(win, ls.Edge.TOP, 44)
+            ls.set_exclusive_zone(win, 0)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        pill.add_css_class("sh-pill")
+        pill.add_css_class("view-only")
+        pill.set_focusable(False)
+        pill.set_can_focus(False)
+
+        glyph_lbl = Gtk.Label(label="◈")
+        glyph_lbl.add_css_class("sh-glyph")
+        brand_lbl = Gtk.Label(label="AitherOS Live Support")
+        brand_lbl.add_css_class("sh-text")
+        sep1 = Gtk.Label(label="·")
+        sep1.add_css_class("sh-sep")
+        timer_lbl = Gtk.Label(label="--:-- left")
+        timer_lbl.add_css_class("sh-timer")
+        sep2 = Gtk.Label(label="·")
+        sep2.add_css_class("sh-sep")
+        mode_lbl = Gtk.Label(label="VIEW-ONLY")
+        mode_lbl.add_css_class("sh-mode")
+        mode_lbl.add_css_class("view-only")
+
+        end_btn = Gtk.Button(label="End")
+        end_btn.add_css_class("sh-end")
+        end_btn.set_focusable(False)
+        end_btn.set_can_focus(False)
+        end_btn.set_tooltip_text("End Live Support Assist session immediately (adk mesh stream assist-end)")
+
+        for child in (glyph_lbl, brand_lbl, sep1, timer_lbl, sep2, mode_lbl, end_btn):
+            pill.append(child)
+        win.set_child(pill)
+
+        def _apply_snapshot() -> bool:
+            snap = build_render_snapshot(state_file=state_file, home=home)
+            st = snap["state"]
+            th = snap["theme"]
+
+            tkey = f"{th['theme_id']}:{th['accent']}:{th['bg_deep']}:{th['brand_name']}"
+            if tkey != state_box["theme_key"]:
+                prov.load_from_data(build_hud_css(th))
+                state_box["theme_key"] = tkey
+
+            if not st["visible"]:
+                if win.get_visible():
+                    win.set_visible(False)
+                if state_box["ending"]:
+                    state_box["ending"] = False
+                    end_btn.set_label("End")
+                    end_btn.set_sensitive(True)
+                return True
+
+            glyph_lbl.set_text(str(th.get("glyph") or "◈"))
+            brand_lbl.set_text(f"{th.get('brand_name') or 'AitherOS'} Live Support")
+            if st["remaining_seconds"] is not None:
+                timer_lbl.set_text(f"{st['countdown']} left")
+            else:
+                timer_lbl.set_text("active")
+            mode_lbl.set_text(st["mode_label"])
+
+            if st["is_control"]:
+                pill.remove_css_class("view-only")
+                pill.add_css_class("control-active")
+                mode_lbl.remove_css_class("view-only")
+                mode_lbl.add_css_class("control-active")
+            else:
+                pill.remove_css_class("control-active")
+                pill.add_css_class("view-only")
+                mode_lbl.remove_css_class("control-active")
+                mode_lbl.add_css_class("view-only")
+
+            pill.set_tooltip_text(snap["tooltip"])
+            if not win.get_visible():
+                win.set_visible(True)
+            return True
+
+        def _on_end_clicked(_btn: Any) -> None:
+            if state_box["ending"]:
+                return
+            state_box["ending"] = True
+            end_btn.set_label("Ending…")
+            end_btn.set_sensitive(False)
+
+            def _bg_end() -> None:
+                end_support_session(home=home)
+                GLib.idle_add(lambda: (_apply_snapshot(), False)[1])
+
+            threading.Thread(target=_bg_end, daemon=True).start()
+
+        end_btn.connect("clicked", _on_end_clicked)
+        _apply_snapshot()
+
+        if once:
+            GLib.timeout_add(150, lambda: (a.quit(), False)[1])
+        else:
+            GLib.timeout_add_seconds(1, _apply_snapshot)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        try:
+            GLib.idle_add(lambda: (app.quit(), False)[1])
+        except Exception:
+            sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    return int(app.run([]))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="awnix-support-hud",
+        description="AitherOS & GargBot zero-focus-stealing Live Support Assist HUD.",
+    )
+    p.add_argument("--daemon", action="store_true", help="Run persistent GTK4 LayerShell HUD daemon")
+    p.add_argument("--status", action="store_true", help="Print live support session & HUD status JSON headlessly")
+    p.add_argument("--once", action="store_true", help="Evaluate once and print HUD render state (headless-safe)")
+    p.add_argument("--test-render", action="store_true", help="Headless render self-test without requiring a display")
+    p.add_argument("--state-file", default=None, help="Override path to support-assist-active.json")
+    p.add_argument("--home", default=None, help="Override home directory for theme/state resolution")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    home_p = Path(args.home).expanduser() if args.home else None
+
+    if args.status or args.test_render or args.once:
+        snap = build_render_snapshot(state_file=args.state_file, home=home_p)
+        if args.test_render:
+            snap["mode"] = "test-render"
+        elif args.once:
+            snap["mode"] = "once"
+        else:
+            snap["mode"] = "status"
+        print(json.dumps(snap, indent=2, sort_keys=True))
+        return 0
+
+    return run_hud_daemon(state_file=args.state_file, home=home_p, once=False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

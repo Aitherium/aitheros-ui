@@ -1117,6 +1117,108 @@ def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -
     return dict(data)
 
 
+def read_live_support_state(
+    home: Optional[Path] = None,
+    *,
+    state_file: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Read `~/.local/state/awnix/support-assist-active.json` with fail-closed expiry checks."""
+    if state_file is not None:
+        path = Path(state_file).expanduser()
+    else:
+        env_p = str(os.environ.get("AWNIX_SUPPORT_STATE_FILE") or "").strip()
+        if env_p:
+            path = Path(env_p).expanduser()
+        else:
+            path = (home or Path.home()).expanduser() / ".local" / "state" / "awnix" / "support-assist-active.json"
+
+    inactive: Dict[str, Any] = {
+        "active": False,
+        "expired": False,
+        "grant_id": "",
+        "tenant": "",
+        "role": "view",
+        "input_allowed": False,
+        "is_control": False,
+        "mode_label": "VIEW-ONLY",
+        "recipient": "",
+        "issue": "",
+        "host_ip": "",
+        "expires_at": None,
+        "remaining_seconds": None,
+        "countdown": "--:--",
+    }
+    if not path.is_file():
+        return inactive
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return inactive
+    if not isinstance(raw, dict):
+        return inactive
+
+    now_ts = time.time() if now is None else float(now)
+    raw_active = bool(raw.get("active", False))
+    expires_raw = raw.get("expires_at")
+    expires_ts: Optional[float] = None
+    if isinstance(expires_raw, (int, float)) and not isinstance(expires_raw, bool):
+        val = float(expires_raw)
+        expires_ts = (val / 1000.0) if val > 1e12 else val
+    elif isinstance(expires_raw, str) and expires_raw.strip():
+        txt = expires_raw.strip()
+        try:
+            val = float(txt)
+            expires_ts = (val / 1000.0) if val > 1e12 else val
+        except ValueError:
+            try:
+                iso = txt[:-1] + "+00:00" if txt.endswith(("Z", "z")) else txt
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=_dt_timezone.utc)
+                expires_ts = dt.timestamp()
+            except ValueError:
+                expires_ts = None
+
+    remaining_s: Optional[float] = None
+    expired = False
+    if expires_ts is not None:
+        remaining_s = max(0.0, expires_ts - now_ts)
+        expired = expires_ts <= now_ts
+
+    active = raw_active and not expired
+    role_raw = str(raw.get("role") or "view").strip().lower()
+    input_allowed = bool(raw.get("input_allowed", role_raw == "control"))
+    is_control = (role_raw == "control") or input_allowed
+    role = "control" if is_control else "view"
+    mode_label = "CONTROL" if is_control else "VIEW-ONLY"
+
+    if remaining_s is None:
+        countdown = "--:--"
+    else:
+        total = int(max(0.0, remaining_s))
+        hrs, rem = divmod(total, 3600)
+        mins, secs = divmod(rem, 60)
+        countdown = f"{hrs}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+
+    return {
+        "active": active,
+        "expired": expired,
+        "grant_id": str(raw.get("grant_id") or "").strip(),
+        "tenant": str(raw.get("tenant") or "").strip(),
+        "role": role,
+        "input_allowed": input_allowed,
+        "is_control": is_control,
+        "mode_label": mode_label,
+        "recipient": str(raw.get("recipient") or "").strip(),
+        "issue": str(raw.get("issue") or "").strip(),
+        "host_ip": str(raw.get("host_ip") or "").strip(),
+        "expires_at": expires_raw,
+        "remaining_seconds": remaining_s,
+        "countdown": countdown,
+    }
+
+
 def parse_bt_battery_from_info(info_text: str) -> Optional[int]:
     m = re.search(r"Battery Percentage:\s*0x[0-9a-fA-F]+\s*\((\d+)\)", info_text or "")
     if m:
@@ -2334,7 +2436,14 @@ def collect_live_telemetry() -> Dict[str, Any]:
 
     return {
         "updated_at": time.time(),
-        "wifi": {"enabled": wifi_on, "networks": wifi_nets, "active": wifi_active, "tailscale": tailscale, "remote_desktop": remote_desktop},
+        "wifi": {
+            "enabled": wifi_on,
+            "networks": wifi_nets,
+            "active": wifi_active,
+            "tailscale": tailscale,
+            "remote_desktop": remote_desktop,
+            "support_assist": read_live_support_state(),
+        },
         "bluetooth": {"enabled": bt_on, "devices": bt_devs},
         "audio": {
             "sink_vol": sink_vol,
@@ -2372,6 +2481,7 @@ def _default_telemetry() -> Dict[str, Any]:
             "active": {"iface": "", "ipv4": "", "gateway": "", "active_con": "", "connectivity": "unknown", "portal": False},
             "tailscale": {"installed": False, "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0},
             "remote_desktop": {"hosts": [], "moonlight_installed": False},
+            "support_assist": read_live_support_state(),
         },
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
@@ -3114,10 +3224,19 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         border-color: {accent};
         color: #FFFFFF;
     }}
-    .cc-pill.danger:hover {{
-        background-color: rgba({ur}, {ug}, {ub}, 0.14);
-        border-color: rgba({ur}, {ug}, {ub}, 0.48);
+    .cc-pill.danger {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.12);
+        border-color: rgba({ur}, {ug}, {ub}, 0.42);
         color: {urgent};
+    }}
+    .cc-pill.danger:hover {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.24);
+        border-color: rgba({ur}, {ug}, {ub}, 0.68);
+        color: #FFFFFF;
+    }}
+    .cc-row.support-control {{
+        background-color: rgba(42, 16, 12, 0.88);
+        border-color: #F97316;
     }}
     .cc-entry {{
         background-color: rgba({dr}, {dg}, {db}, 0.94);
@@ -4020,6 +4139,42 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 rd_hlbl.add_css_class("cc-sec")
                 rd_hlbl.set_xalign(0.0)
                 rd_hlbl.set_hexpand(True)
+
+                sup_state = read_live_support_state()
+                rd_support_btn = Gtk.Button(label="Support")
+                rd_support_btn.add_css_class("cc-pill")
+                if not sup_state.get("active"):
+                    rd_support_btn.add_css_class("accent")
+                rd_support_btn.set_tooltip_text("Request 15-Min Live Support Assist (adk mesh stream assist-request --ttl 15m)")
+
+                def _on_request_support(_b: Any) -> None:
+                    state["wifi_status"] = "Requesting 15-Min Live Support Assist…"
+                    state["wifi_status_kind"] = "info"
+                    _render_tab()
+
+                    def _bg_sup_req() -> None:
+                        rc_s, out_s = _run_cmd(
+                            [_resolve_bin("adk"), "mesh", "stream", "assist-request", "--ttl", "15m"],
+                            timeout=30.0,
+                        )
+                        msg = (
+                            "15-Min Live Support session active (VIEW-ONLY)"
+                            if rc_s == 0
+                            else (out_s.strip().splitlines()[-1][:110] if out_s.strip() else "Live Support request failed")
+                        )
+                        cache.refresh_async()
+                        GLib.idle_add(
+                            lambda: (
+                                state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_s == 0 else "err"}),
+                                _render_tab(),
+                                False,
+                            )[2]
+                        )
+
+                    threading.Thread(target=_bg_sup_req, daemon=True).start()
+
+                rd_support_btn.connect("clicked", _on_request_support)
+
                 rd_scan_btn = Gtk.Button(label="Scan")
                 rd_scan_btn.add_css_class("cc-pill")
                 rd_scan_btn.connect(
@@ -4034,8 +4189,76 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     ).start(),
                 )
                 rd_hdr.append(rd_hlbl)
+                rd_hdr.append(rd_support_btn)
                 rd_hdr.append(rd_scan_btn)
                 body_box.append(rd_hdr)
+
+                if sup_state.get("active"):
+                    sup_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    sup_row.add_css_class("cc-row")
+                    sup_row.add_css_class("support-control" if sup_state.get("is_control") else "active")
+
+                    sup_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    sup_info.set_hexpand(True)
+                    sup_brand = (
+                        "GargBot"
+                        if "garg" in str(sup_state.get("tenant") or "").lower()
+                        else str(theme.get("brand_name") or "AitherOS")
+                    )
+                    sup_timer = f"{sup_state['countdown']} left" if sup_state.get("remaining_seconds") is not None else "active"
+                    sup_title = Gtk.Label(label=f"◈ {sup_brand} Live Support · {sup_timer} · {sup_state['mode_label']}")
+                    sup_title.add_css_class("cc-net-title")
+                    sup_title.set_xalign(0.0)
+                    sup_title.set_ellipsize(Pango.EllipsizeMode.END)
+                    state["support_title_lbl"] = sup_title
+                    state["support_active_rendered"] = True
+                    sup_meta_parts = [p for p in (sup_state.get("recipient"), sup_state.get("issue"), sup_state.get("host_ip")) if p]
+                    sup_sub = Gtk.Label(label=" · ".join(sup_meta_parts) if sup_meta_parts else "Live Support Assist active")
+                    sup_sub.add_css_class("cc-net-meta")
+                    sup_sub.set_xalign(0.0)
+                    sup_sub.set_ellipsize(Pango.EllipsizeMode.END)
+                    sup_info.append(sup_title)
+                    sup_info.append(sup_sub)
+                    sup_row.append(sup_info)
+
+                    end_sup_btn = Gtk.Button(label="End Support")
+                    end_sup_btn.add_css_class("cc-pill")
+                    end_sup_btn.add_css_class("danger")
+                    end_sup_btn.set_valign(Gtk.Align.CENTER)
+                    end_sup_btn.set_tooltip_text("End active Live Support Assist session (adk mesh stream assist-end)")
+
+                    def _on_end_support(_b: Any) -> None:
+                        state["wifi_status"] = "Ending Live Support session…"
+                        state["wifi_status_kind"] = "info"
+                        _render_tab()
+
+                        def _bg_sup_end() -> None:
+                            rc_e, out_e = _run_cmd(
+                                [_resolve_bin("adk"), "mesh", "stream", "assist-end"],
+                                timeout=15.0,
+                            )
+                            msg = (
+                                "Live Support session ended"
+                                if rc_e == 0
+                                else (out_e.strip().splitlines()[-1][:110] if out_e.strip() else "Failed to end support session")
+                            )
+                            cache.refresh_async()
+                            GLib.idle_add(
+                                lambda: (
+                                    state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_e == 0 else "err"}),
+                                    _render_tab(),
+                                    False,
+                                )[2]
+                            )
+
+                        threading.Thread(target=_bg_sup_end, daemon=True).start()
+
+                    end_sup_btn.connect("clicked", _on_end_support)
+                    sup_row.append(end_sup_btn)
+                    body_box.append(sup_row)
+                else:
+                    state["support_title_lbl"] = None
+                    state["support_active_rendered"] = False
 
                 if rd_hosts:
                     for rh in rd_hosts:
@@ -4908,6 +5131,27 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         cache = TelemetryCache(interval_s=5.0, on_update=_on_cache_update)
         state["cache"] = cache
         cache.start()
+
+        def _tick_support_countdown() -> bool:
+            if not win.get_visible() or state.get("active_tab") != "wifi":
+                return True
+            sup_now = read_live_support_state()
+            was_rendered = bool(state.get("support_active_rendered"))
+            if bool(sup_now.get("active")) != was_rendered:
+                _render_tab()
+                return True
+            lbl = state.get("support_title_lbl")
+            if sup_now.get("active") and lbl is not None:
+                sup_brand = (
+                    "GargBot"
+                    if "garg" in str(sup_now.get("tenant") or "").lower()
+                    else str(theme.get("brand_name") or "AitherOS")
+                )
+                sup_timer = f"{sup_now['countdown']} left" if sup_now.get("remaining_seconds") is not None else "active"
+                lbl.set_text(f"◈ {sup_brand} Live Support · {sup_timer} · {sup_now['mode_label']}")
+            return True
+
+        GLib.timeout_add_seconds(1, _tick_support_countdown)
 
         def _show_tab(tab: str) -> None:
             if tab in VALID_TABS:
