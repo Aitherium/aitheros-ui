@@ -1026,6 +1026,97 @@ def parse_tailscale_status(raw: str) -> Dict[str, Any]:
     return out
 
 
+_REMOTE_DESKTOP_CACHE: Dict[str, Any] = {"ts": 0.0, "data": {"hosts": [], "moonlight_installed": False}}
+_REMOTE_DESKTOP_TTL_S = 15.0
+
+
+def _probe_tcp_fast(host: str, port: int, timeout: float = 0.8) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        return sock.connect_ex((host, int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def collect_remote_desktop_telemetry(ts_raw: str = "", *, force: bool = False) -> Dict[str, Any]:
+    """Cached background probe for Sunshine remote desktop hosts across AitherMesh."""
+    now = time.time()
+    if not force and (now - float(_REMOTE_DESKTOP_CACHE.get("ts") or 0.0)) < _REMOTE_DESKTOP_TTL_S:
+        return dict(_REMOTE_DESKTOP_CACHE["data"])
+
+    moonlight_ok = False
+    if shutil.which("moonlight") or shutil.which("moonlight-qt"):
+        moonlight_ok = True
+    elif shutil.which("flatpak"):
+        rc_fp, _ = _run_cmd(["flatpak", "info", "com.moonlight_stream.Moonlight"], timeout=1.2)
+        moonlight_ok = rc_fp == 0
+
+    peers_to_probe: List[Dict[str, str]] = []
+    if ts_raw and ts_raw.strip():
+        try:
+            doc = json.loads(ts_raw)
+            for raw_p in (doc.get("Peer") or {}).values():
+                if not isinstance(raw_p, dict) or not raw_p.get("Online"):
+                    continue
+                ips = [str(ip) for ip in (raw_p.get("TailscaleIPs") or []) if ":" not in str(ip)]
+                if not ips:
+                    continue
+                peers_to_probe.append({
+                    "mesh_hostname": str(raw_p.get("HostName") or ips[0]),
+                    "ip": ips[0],
+                    "os": str(raw_p.get("OS") or ""),
+                })
+        except Exception:
+            pass
+
+    hosts: List[Dict[str, Any]] = []
+    if peers_to_probe:
+        import concurrent.futures
+        import urllib.request
+        import xml.etree.ElementTree as ET
+
+        def _probe_one(p: Dict[str, str]) -> Optional[Dict[str, Any]]:
+            ip = p["ip"]
+            ok_http = _probe_tcp_fast(ip, 47989, timeout=0.9)
+            ok_ui = _probe_tcp_fast(ip, 47990, timeout=0.9)
+            if not (ok_http or ok_ui):
+                return None
+            display_name = p["mesh_hostname"]
+            if ok_http:
+                try:
+                    with urllib.request.urlopen(f"http://{ip}:47989/serverinfo", timeout=1.0) as resp:
+                        if resp.status == 200:
+                            root = ET.fromstring(resp.read(4096).decode("utf-8", "ignore"))
+                            hn = root.find("hostname")
+                            if hn is not None and hn.text and hn.text.strip():
+                                display_name = hn.text.strip()
+                except Exception:
+                    pass
+            return {
+                "name": display_name,
+                "mesh_hostname": p["mesh_hostname"],
+                "ip": ip,
+                "os": p["os"],
+                "http_open": ok_http,
+                "webui_open": ok_ui,
+                "webui_url": f"https://{ip}:47990/",
+            }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(peers_to_probe))) as pool:
+            for res in pool.map(_probe_one, peers_to_probe):
+                if res is not None:
+                    hosts.append(res)
+        hosts.sort(key=lambda h: (h["name"].lower(), h["ip"]))
+
+    data = {"hosts": hosts, "moonlight_installed": moonlight_ok}
+    _REMOTE_DESKTOP_CACHE["ts"] = now
+    _REMOTE_DESKTOP_CACHE["data"] = data
+    return dict(data)
+
+
 def parse_bt_battery_from_info(info_text: str) -> Optional[int]:
     m = re.search(r"Battery Percentage:\s*0x[0-9a-fA-F]+\s*\((\d+)\)", info_text or "")
     if m:
@@ -2125,6 +2216,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
     if shutil.which("tailscale"):
         _, ts_raw = _run_cmd(["tailscale", "status", "--json"], timeout=1.5)
     tailscale = parse_tailscale_status(ts_raw)
+    remote_desktop = collect_remote_desktop_telemetry(ts_raw)
 
     # Bluetooth
     bt_on = False
@@ -2242,7 +2334,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
 
     return {
         "updated_at": time.time(),
-        "wifi": {"enabled": wifi_on, "networks": wifi_nets, "active": wifi_active, "tailscale": tailscale},
+        "wifi": {"enabled": wifi_on, "networks": wifi_nets, "active": wifi_active, "tailscale": tailscale, "remote_desktop": remote_desktop},
         "bluetooth": {"enabled": bt_on, "devices": bt_devs},
         "audio": {
             "sink_vol": sink_vol,
@@ -2279,6 +2371,7 @@ def _default_telemetry() -> Dict[str, Any]:
             "networks": [],
             "active": {"iface": "", "ipv4": "", "gateway": "", "active_con": "", "connectivity": "unknown", "portal": False},
             "tailscale": {"installed": False, "running": False, "backend_state": "Stopped", "self_ip": "", "peers": 0},
+            "remote_desktop": {"hosts": [], "moonlight_installed": False},
         },
         "bluetooth": {"enabled": False, "devices": []},
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
@@ -3155,6 +3248,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "wifi_scanning": False,
         "wifi_connecting": False,
         "hidden_open": False,
+        "wifi_expanded": False,
         "hidden_sec": "WPA2/WPA3",
         "last_auto_rescan": 0.0,
         "search_entry": None,
@@ -3676,13 +3770,32 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     body_box.append(hbox)
                     GLib.idle_add(lambda _e=hs_e: (_e.grab_focus(), False)[1])
 
-                # 5. WI-FI NETWORKS FIRST (always immediately visible above the fold — never buried under MDM!)
+                # 5. WI-FI NETWORKS (compact collapsible bar when already connected so Remote Desktop & Fleet sit above the fold!)
+                wifi_open = bool(
+                    state.get("wifi_expanded")
+                    or active_wifi is None
+                    or state["hidden_open"]
+                    or state["pw_ssid"]
+                    or bool(state["wifi_filter"].strip())
+                )
                 sec_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 w_sec_lbl = Gtk.Label(label=f"WI-FI NETWORKS ({len(all_nets)})")
                 w_sec_lbl.add_css_class("cc-sec")
                 w_sec_lbl.set_xalign(0.0)
                 w_sec_lbl.set_hexpand(True)
+                w_exp_btn = Gtk.Button(label="Hide ▴" if wifi_open else f"Show ({len(all_nets)}) ▾")
+                w_exp_btn.add_css_class("cc-pill")
+                if wifi_open:
+                    w_exp_btn.add_css_class("accent")
+                w_exp_btn.connect(
+                    "clicked",
+                    lambda *_: (
+                        state.update({"wifi_expanded": not wifi_open, "pw_ssid": None, "wifi_filter": ""}),
+                        _render_tab(),
+                    ),
+                )
                 sec_hdr.append(w_sec_lbl)
+                sec_hdr.append(w_exp_btn)
                 body_box.append(sec_hdr)
 
                 # Instant live filter bar (never rebuilds Entry on keystroke — zero focus loss!)
@@ -3701,11 +3814,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 search_row.append(fentry)
                 search_row.append(match_lbl)
                 state["search_entry"] = fentry
-                if len(all_nets) > 4 or state["wifi_filter"]:
+                if wifi_open and (len(all_nets) > 4 or state["wifi_filter"]):
                     body_box.append(search_row)
 
                 # Flat in-place Wi-Fi network list (NO nested Gtk.ScrolledWindow!)
                 wifi_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                wifi_list_box.set_visible(wifi_open)
                 body_box.append(wifi_list_box)
 
                 def _render_wifi_rows(query_str: str = "") -> None:
@@ -3895,6 +4009,134 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                 fentry.connect("changed", _on_filter_changed)
                 _render_wifi_rows(state["wifi_filter"])
+
+                _add_divider()
+                # Remote Desktop (Sunshine + Moonlight over AitherMesh) — above the fold!
+                rd = w.get("remote_desktop") or {"hosts": [], "moonlight_installed": False}
+                rd_hosts = list(rd.get("hosts") or [])
+                rd_ml = bool(rd.get("moonlight_installed"))
+                rd_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                rd_hlbl = Gtk.Label(label=f"REMOTE DESKTOP ({len(rd_hosts)})")
+                rd_hlbl.add_css_class("cc-sec")
+                rd_hlbl.set_xalign(0.0)
+                rd_hlbl.set_hexpand(True)
+                rd_scan_btn = Gtk.Button(label="Scan")
+                rd_scan_btn.add_css_class("cc-pill")
+                rd_scan_btn.connect(
+                    "clicked",
+                    lambda *_: threading.Thread(
+                        target=lambda: (
+                            _REMOTE_DESKTOP_CACHE.update({"ts": 0.0}),
+                            cache.refresh_once(),
+                            GLib.idle_add(lambda: (_render_tab(), False)[1]),
+                        ),
+                        daemon=True,
+                    ).start(),
+                )
+                rd_hdr.append(rd_hlbl)
+                rd_hdr.append(rd_scan_btn)
+                body_box.append(rd_hdr)
+
+                if rd_hosts:
+                    for rh in rd_hosts:
+                        rh_ip = str(rh.get("ip") or "")
+                        rh_name = str(rh.get("name") or rh_ip)
+                        rh_os = str(rh.get("os") or "mesh")
+                        rh_ui = str(rh.get("webui_url") or f"https://{rh_ip}:47990/")
+
+                        rd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        rd_row.add_css_class("cc-row")
+                        rd_row.add_css_class("active")
+
+                        rd_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                        rd_info.set_hexpand(True)
+                        rd_title = Gtk.Label(label=f"● {rh_name}")
+                        rd_title.add_css_class("cc-net-title")
+                        rd_title.set_xalign(0.0)
+                        rd_title.set_ellipsize(Pango.EllipsizeMode.END)
+                        rd_sub = Gtk.Label(label=f"{rh_ip} · {rh_os} · Sunshine Live")
+                        rd_sub.add_css_class("cc-net-meta")
+                        rd_sub.set_xalign(0.0)
+                        rd_info.append(rd_title)
+                        rd_info.append(rd_sub)
+                        rd_row.append(rd_info)
+
+                        stream_btn = Gtk.Button(label="Stream")
+                        stream_btn.add_css_class("cc-pill")
+                        stream_btn.add_css_class("accent")
+                        stream_btn.set_valign(Gtk.Align.CENTER)
+                        stream_btn.set_tooltip_text(f"Stream {rh_name} Desktop via Moonlight")
+
+                        def _on_stream(_b: Any, _ip: str = rh_ip) -> None:
+                            adk_bin = _resolve_bin("adk")
+                            if rd_ml:
+                                _launch_detached([adk_bin, "mesh", "stream", "connect", _ip])
+                                _hide_window()
+                            else:
+                                state["wifi_status"] = "Installing Moonlight client…"
+                                state["wifi_status_kind"] = "info"
+                                _render_tab()
+                                threading.Thread(
+                                    target=lambda: (
+                                        _run_cmd([adk_bin, "mesh", "stream", "client", "install", "--yes"], timeout=180.0),
+                                        _launch_detached([adk_bin, "mesh", "stream", "connect", _ip]),
+                                        collect_remote_desktop_telemetry("", force=True),
+                                        cache.refresh_async(),
+                                    ),
+                                    daemon=True,
+                                ).start()
+                                _hide_window()
+
+                        stream_btn.connect("clicked", _on_stream)
+
+                        rpair_btn = Gtk.Button(label="Pair")
+                        rpair_btn.add_css_class("cc-pill")
+                        rpair_btn.set_valign(Gtk.Align.CENTER)
+                        rpair_btn.set_tooltip_text(f"Zero-touch off-LAN Sunshine pairing with {rh_name}")
+
+                        def _on_auto_pair(_b: Any, _ip: str = rh_ip, _nm: str = rh_name) -> None:
+                            state["wifi_status"] = f"Auto-pairing with {_nm} ({_ip})…"
+                            state["wifi_status_kind"] = "info"
+                            _render_tab()
+
+                            def _bg_pair() -> None:
+                                rc_p, out_p = _run_cmd([_resolve_bin("adk"), "mesh", "stream", "pair", _ip], timeout=45.0)
+                                msg = (
+                                    f"Paired with {_nm} — click Stream!"
+                                    if rc_p == 0
+                                    else (out_p.strip().splitlines()[-1][:110] if out_p.strip() else "Pairing failed")
+                                )
+                                GLib.idle_add(
+                                    lambda: (
+                                        state.update({"wifi_status": msg, "wifi_status_kind": "good" if rc_p == 0 else "err"}),
+                                        _render_tab(),
+                                        False,
+                                    )[2]
+                                )
+
+                            threading.Thread(target=_bg_pair, daemon=True).start()
+
+                        rpair_btn.connect("clicked", _on_auto_pair)
+
+                        ui_btn = Gtk.Button(label="UI")
+                        ui_btn.add_css_class("cc-pill")
+                        ui_btn.set_valign(Gtk.Align.CENTER)
+                        ui_btn.set_tooltip_text(f"Open Sunshine Web UI ({rh_ui})")
+                        ui_btn.connect("clicked", lambda _b, _u=rh_ui: (_launch_detached([_resolve_bin("awnix-open-app"), _u]), _hide_window()))
+
+                        rd_row.append(stream_btn)
+                        rd_row.append(rpair_btn)
+                        rd_row.append(ui_btn)
+                        body_box.append(rd_row)
+                else:
+                    rd_empty = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    rd_empty.add_css_class("cc-row")
+                    el = Gtk.Label(label="No Sunshine hosts found on AitherMesh yet — click Scan")
+                    el.add_css_class("cc-net-meta")
+                    el.set_xalign(0.0)
+                    el.set_hexpand(True)
+                    rd_empty.append(el)
+                    body_box.append(rd_empty)
 
                 _add_divider()
                 ts = w["tailscale"]
