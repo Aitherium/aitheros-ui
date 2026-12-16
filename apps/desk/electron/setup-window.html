@@ -109,6 +109,17 @@
   <section data-s="inference">
     <h2>Where your agent thinks</h2>
     <label class="opt" id="inf-local"><input type="radio" name="inf" value="local" checked /><span>On this machine<small id="inf-local-sub"></small></span></label>
+    <div id="local-brain-box" style="margin:6px 0 14px 22px">
+      <p class="note" style="margin:0 0 8px">Brain preset (sized automatically to your GPU, RAM and disk):</p>
+      <label class="opt"><input type="radio" name="preset" value="flagship" checked /><span>Aither Flagship (Recommended)<small>Best overall local cartridge for this hardware (AitherZeal-35B v2, Loyal 6GB, or AitherBits-4B v2).</small></span></label>
+      <label class="opt"><input type="radio" name="preset" value="assistant" /><span>Personal Assistant (Loyal 6GB)<small>Fast 27B assistant in 5.8 GiB VRAM — leaves room for Vision, Voice and Image Studio.</small></span></label>
+      <label class="opt"><input type="radio" name="preset" value="engineer" /><span>Engineer &amp; Coding Powerhouse<small>Highest-precision AitherZeal-35B MoTE coding cartridge for 16–32 GB GPUs and DGX Spark.</small></span></label>
+      <label class="opt"><input type="radio" name="preset" value="private" /><span>Private Uncensored Local<small>100% local, zero-cloud abliterated cartridge.</small></span></label>
+      <p class="note" style="margin:12px 0 6px">Local companions:</p>
+      <label class="opt"><input type="checkbox" id="comp-vision" value="vision" checked /><span>Vision projector (mmproj)<small>Read screenshots, PDFs and images locally.</small></span></label>
+      <label class="opt"><input type="checkbox" id="comp-voice" value="voice" checked /><span>Local Voice (STT + Aither TTS)<small>Hands-free offline speech (~139 MB).</small></span></label>
+      <label class="opt"><input type="checkbox" id="comp-image" value="image" /><span>SANA Image Studio<small>On-device 1024px image generation.</small></span></label>
+    </div>
     <label class="opt"><input type="radio" name="inf" value="mesh" /><span>DGX / mesh<small>An OpenAI-compatible endpoint on your network.</small></span></label>
     <div class="field" id="mesh-row" hidden><span>Mesh URL</span><input type="url" id="mesh-url" placeholder="https://dgx.local:8000/v1" /></div>
     <label class="opt"><input type="radio" name="inf" value="cloud" /><span>Cloud<small>Used only if your vault holds a provider key. Otherwise the setup keeps local and says so. Add a key in Vault to enable.</small></span></label>
@@ -265,6 +276,7 @@ function fillPacks() {
 function fillInference() {
   $("inf-local-sub").textContent = state.pre.gpu ? "A GPU was found on this machine." : "No GPU seen; small local models only.";
   if (state.pre.mesh_url) $("mesh-url").value = state.pre.mesh_url;
+  $("local-brain-box").hidden = sel("inf") !== "local";
 }
 
 let answers = null;
@@ -272,8 +284,19 @@ async function apply() {
   const acct = readAccount();
   const packs = [...$("packs").querySelectorAll("input:checked")].map((i) => i.value);
   const backend = sel("inf");
+  let inference;
+  if (backend === "mesh") {
+    inference = { backend, url: $("mesh-url").value.trim() };
+  } else if (backend === "local") {
+    const companions = ["comp-vision", "comp-voice", "comp-image"]
+      .filter((id) => $(id) && $(id).checked)
+      .map((id) => $(id).value);
+    inference = { backend, preset: sel("preset") || "flagship", companions };
+  } else {
+    inference = { backend };
+  }
   answers = { ...acct, packs, daemon: $("daemon").checked, awsh: $("awsh").checked, restore: $("restore").checked,
-    inference: backend === "mesh" ? { backend, url: $("mesh-url").value.trim() } : { backend } };
+    inference };
   // The password leaves the page with this call and is cleared from the fields now.
   $("pw").value = ""; $("pw2").value = "";
   show("apply");
@@ -323,7 +346,10 @@ api.onProgress((ev) => {
 
 document.addEventListener("change", (e) => {
   if (e.target.name === "sudo" || e.target.id === "locked") syncSudo();
-  if (e.target.name === "inf") $("mesh-row").hidden = sel("inf") !== "mesh";
+  if (e.target.name === "inf") {
+    $("mesh-row").hidden = sel("inf") !== "mesh";
+    $("local-brain-box").hidden = sel("inf") !== "local";
+  }
   if (e.target.name === "mode") $("name").value = sel("mode") === "adopt" ? state.pre.suggestion.name : ((state.who && state.who.suggestedName) || "");
 });
 

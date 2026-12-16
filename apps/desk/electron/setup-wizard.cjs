@@ -30,6 +30,9 @@ const { Provisioner, ProvisionError, USER_RE } = require("./awnix-provision.cjs"
 
 const MAINT_LOCK = path.join(os.homedir(), ".aither", "wsl-maintenance.lock");
 const RENEW_BEFORE_MS = 7 * 24 * 3600 * 1000;
+const BRAIN_PRESETS = ["flagship", "assistant", "engineer", "private"];
+const COMPANION_IDS = ["vision", "voice", "image"];
+const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 class WizardError extends Error {
   constructor(message, code = "wizard") {
@@ -87,6 +90,22 @@ function buildSeed(answers, { passwordHash = null, hostname = "" } = {}) {
   if (inference.backend === "mesh" && a.inference.url) {
     if (!/^https?:\/\/[^\s'"]+$/.test(a.inference.url)) throw new WizardError("the mesh URL must be http(s)", "bad_url");
     inference.url = a.inference.url;
+  }
+  if (inference.backend === "local" && a.inference) {
+    if (a.inference.preset !== undefined && a.inference.preset !== "") {
+      const preset = String(a.inference.preset).trim();
+      if (!BRAIN_PRESETS.includes(preset)) throw new WizardError(`unknown brain preset: ${preset}`, "bad_preset");
+      inference.preset = preset;
+    }
+    if (a.inference.model !== undefined && a.inference.model !== "") {
+      const model = String(a.inference.model).trim();
+      if (!MODEL_ID_RE.test(model)) throw new WizardError(`invalid model id: ${model}`, "bad_model");
+      inference.model = model;
+    }
+    if (Array.isArray(a.inference.companions)) {
+      const clean = [...new Set(a.inference.companions.map((c) => String(c).trim()).filter((c) => COMPANION_IDS.includes(c)))];
+      inference.companions = clean;
+    }
   }
   const seed = {
     user, login: { mode: "skip" }, restore: a.restore !== false,
@@ -300,4 +319,7 @@ function maintenanceLock({ file = MAINT_LOCK, fsImpl = fs, now = Date.now } = {}
   };
 }
 
-module.exports = { SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, maintenanceLock, MAINT_LOCK };
+module.exports = {
+  SetupWizard, WizardError, ProvisionError, buildSeed, mergeAuthStore, maintenanceLock,
+  MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS,
+};

@@ -507,3 +507,25 @@ test("a failed apply keeps desk-present (the [oobe] terminal must not start its 
   assert.equal(rms.some((c) => c.includes(DESK_PRESENT)), false, "desk-present removed by a failed apply");
   assert.ok(rms.some((c) => c.includes(TOKEN_PATH)), "the one-shot token must be removed");
 });
+
+test("buildSeed carries validated local brain preset, model id, and companions", () => {
+  const s = buildSeed({
+    name: "david", sudo: "nopasswd", locked: true,
+    inference: { backend: "local", preset: "assistant", model: "loyal-6gb", companions: ["vision", "voice", "vision", "bogus"] },
+  });
+  assert.deepEqual(s.inference, {
+    backend: "local", preset: "assistant", model: "loyal-6gb", companions: ["vision", "voice"],
+  });
+  // Omitted preset/companions keeps legacy shape intact
+  const legacy = buildSeed({ name: "david", sudo: "nopasswd", locked: true, inference: { backend: "local" } });
+  assert.deepEqual(legacy.inference, { backend: "local" });
+  // Unknown preset or malformed model id throws WizardError
+  assert.throws(() => buildSeed({ name: "david", sudo: "nopasswd", locked: true, inference: { backend: "local", preset: "galaxy-brain" } }), /unknown brain preset/);
+  assert.throws(() => buildSeed({ name: "david", sudo: "nopasswd", locked: true, inference: { backend: "local", model: "../bad" } }), /invalid model id/);
+  // setup-window.html carries the preset picker without innerHTML
+  const html = fs.readFileSync(path.join(__dirname, "setup-window.html"), "utf8");
+  assert.match(html, /local-brain-box/);
+  assert.match(html, /value="flagship"/);
+  assert.match(html, /value="assistant"/);
+  assert.doesNotMatch(html, /innerHTML/);
+});
