@@ -96,14 +96,39 @@ def _extract_voice_utterance(message: str) -> str:
     return lines[-1]
 
 
+def _content_to_text_and_audio_flag(content) -> tuple[str, bool]:
+    """Extract display/prompt text and whether an audio part is present from str or list content."""
+    if isinstance(content, str):
+        return content, False
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        has_audio = False
+        for part in content:
+            if isinstance(part, str):
+                if part:
+                    text_parts.append(part)
+            elif isinstance(part, dict):
+                ptype = str(part.get("type") or "").strip().lower()
+                if ptype in ("input_audio", "audio"):
+                    has_audio = True
+                elif ptype in ("text", "input_text", ""):
+                    t = part.get("text")
+                    if isinstance(t, str) and t:
+                        text_parts.append(t)
+        return "\n".join(text_parts), has_audio
+    return str(content or ""), False
+
+
 def _is_voice_turn(messages: list) -> tuple[bool, str]:
     for m in reversed(messages or []):
         role = getattr(m, "role", None) if not isinstance(m, dict) else m.get("role")
         if role == "user":
             content = getattr(m, "content", "") if not isinstance(m, dict) else m.get("content", "")
-            text = str(content or "")
+            text, has_audio = _content_to_text_and_audio_flag(content)
             if text.lstrip().startswith("[Voice mode on "):
                 return True, _extract_voice_utterance(text)
+            if has_audio:
+                return True, text.strip()
             return False, text
     return False, ""
 
@@ -339,7 +364,16 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
         tot = 0
         for x in ms:
             c = getattr(x, "content", "") if not isinstance(x, dict) else x.get("content", "")
-            tot += len(c) if isinstance(c, str) else len(json.dumps(c, default=str))
+            if isinstance(c, str):
+                tot += len(c)
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and str(part.get("type") or "").lower() in ("input_audio", "audio", "image_url", "image"):
+                        tot += 1500
+                    else:
+                        tot += len(json.dumps(part, default=str))
+            else:
+                tot += len(json.dumps(c, default=str))
             tcs = getattr(x, "tool_calls", None) if not isinstance(x, dict) else x.get("tool_calls")
             if tcs:
                 tot += len(json.dumps(tcs, default=str))

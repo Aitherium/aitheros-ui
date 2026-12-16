@@ -779,14 +779,18 @@ def _probe_local_audio_ready(timeout: float = 0.6, *, force: bool = False) -> Op
         with urllib.request.urlopen(f"{base}/health", timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8", errors="replace"))
         if isinstance(d, dict):
-            if "audio_ready" in d:
-                ready = bool(d["audio_ready"])
+            if "audio_ready" in d or "audio" in d:
+                ready = bool(d.get("audio_ready") if "audio_ready" in d else d.get("audio"))
             elif (
                 isinstance(d.get("scheduler"), dict)
                 and isinstance(d["scheduler"].get("engine_features"), dict)
-                and "audio_ready" in d["scheduler"]["engine_features"]
+                and (
+                    "audio_ready" in d["scheduler"]["engine_features"]
+                    or "audio" in d["scheduler"]["engine_features"]
+                )
             ):
-                ready = bool(d["scheduler"]["engine_features"]["audio_ready"])
+                ef = d["scheduler"]["engine_features"]
+                ready = bool(ef.get("audio_ready") if "audio_ready" in ef else ef.get("audio"))
             elif any(k in d for k in ("engine", "runtime", "status")):
                 ready = False
     except Exception:
@@ -7760,9 +7764,13 @@ def main(argv: List[str]) -> int:
         consec_ignores = 0
         is_native_only = (txt == "[native_audio]")
         norm_txt = "" if is_native_only else _normalize_aither_brand(txt)
-        disp_txt = norm_txt or "[audio]"
+        disp_txt = "Voice turn (native audio)" if (is_native_only or not norm_txt) else norm_txt
+        heard_label = "Voice turn (native audio)" if (is_native_only or not norm_txt) else f'You said: "{norm_txt[:140]}"'
+        bubble_title = "Voice turn (native audio)" if (is_native_only or not norm_txt) else f'Heard: "{norm_txt[:140]}"'
+        hud_heard = "Voice turn (native audio)" if (is_native_only or not norm_txt) else f"You said: “{disp_txt}”"
+        hud_thinking = "Voice turn (native audio)" if (is_native_only or not norm_txt) else f"You said: {disp_txt}"
         print(f"[awnix-fairy-voice] free-convo heard (won room-ear): {disp_txt!r}", flush=True)
-        _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", f"You said: “{disp_txt}”")
+        _fairy_hud("heard", f"✦ Aither heard you ({ROOM_NODE_NAME})", hud_heard)
         try:
             _surface_visual_fairy_bubble(
                 f"Thinking…",
@@ -7772,14 +7780,14 @@ def main(argv: List[str]) -> int:
                     "kind": "voice_thinking",
                     "source": "awnix-fairy-voice",
                     "host": ROOM_NODE_NAME,
-                    "title": f'Heard: "{disp_txt[:140]}"',
+                    "title": bubble_title,
                     "heard": disp_txt,
                 },
             )
         except Exception:
             pass
         recalled = _awm_recall_snippet(norm_txt) if norm_txt else ""
-        _fairy_hud("acting", "⚡ Aither thinking…", f"You said: {disp_txt}")
+        _fairy_hud("acting", "⚡ Aither thinking…", hud_thinking)
         pcm_payload = raw_pcm if raw_pcm is not None else (_LAST_ACOUSTIC.get("raw_pcm") or None)
         agent_res = _ask_aither_agent(
             norm_txt,
@@ -7793,8 +7801,8 @@ def main(argv: List[str]) -> int:
             "kind": "voice_reply",
             "source": "awnix-fairy-voice",
             "host": ROOM_NODE_NAME,
-            "title": f'You said: "{norm_txt[:140]}"',
-            "heard": norm_txt,
+            "title": heard_label,
+            "heard": norm_txt or disp_txt,
         }
         if agent_res and agent_res.get("reply"):
             reply = _normalize_aither_brand(clean_for_speech(agent_res["reply"], max_chars=480))
