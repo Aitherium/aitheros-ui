@@ -165,6 +165,8 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-waybar-top.service",
     "awnix-window-fx.service",
     "awsh-harness-tailnet.service",
+    "awzeal-aitherbits-4b-omni.service",
+    "awzeal-35b-128e-omni.service",
     "awzeal-v2-5070.service",
 )
 WAYBAR_FILES: Tuple[str, ...] = (
@@ -2447,23 +2449,50 @@ def run_checkin(
         else:
             aither_one_active = was_active
 
-        # Auto-enable & start local AitherZeal GPU model on boot/checkin whenever weights exist (unless posture=quiet)
-        awzeal_gguf = h / ".local" / "share" / "awnix" / "models" / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
-        if awzeal_gguf.is_file() and (h / ".config" / "systemd" / "user" / "awzeal-v2-5070.service").is_file():
-            posture_quiet = False
+        # Auto-enable & start local GPU model on boot/checkin while strictly respecting active-posture.json
+        # (never revert skydive-4b-omni, zeal-35b-128e-omni, full-27b/llama-server, creator, or quiet back to v2-5070).
+        def _resolve_local_llm_unit(home_dir: Path) -> str:
+            u_dir = home_dir / ".config" / "systemd" / "user"
+            m_dir = home_dir / ".local" / "share" / "awnix" / "models"
+            posture_name = ""
+            awzeal_posture = ""
+            engine_name = ""
             try:
-                pp = h / ".config" / "aither" / "active-posture.json"
+                pp = home_dir / ".config" / "aither" / "active-posture.json"
                 if pp.is_file():
                     pdoc = json.loads(pp.read_text(encoding="utf-8", errors="replace"))
-                    posture_quiet = str(pdoc.get("posture") or "").lower() == "quiet"
+                    posture_name = str(pdoc.get("posture") or "").strip().lower()
+                    awzeal_posture = str(pdoc.get("awzeal_posture") or "").strip().lower()
+                    engine_name = str(pdoc.get("awzeal_engine") or "").strip().lower()
             except Exception:
-                posture_quiet = False
-            if not posture_quiet:
-                rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", "awzeal-v2-5070.service"], timeout=10, env=s_env)
-                if rc_az != 0 or out_az.strip() != "active":
-                    rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awzeal-v2-5070.service"], timeout=15, env=s_env)
-                    if rc_az_en == 0:
-                        reloaded_units.append("awzeal-v2-5070.service(started)")
+                pass
+            if posture_name in ("quiet", "mesh-only") or awzeal_posture == "mesh-only":
+                return ""
+            if awzeal_posture == "media-orchestrator-4b" or posture_name == "creator":
+                return ""
+            if awzeal_posture == "skydive-4b-omni" or posture_name == "skydive-4b-omni":
+                if (m_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").is_file() and (u_dir / "awzeal-aitherbits-4b-omni.service").is_file():
+                    return "awzeal-aitherbits-4b-omni.service"
+                return ""
+            if awzeal_posture == "zeal-35b-128e-omni" or posture_name == "zeal-35b-128e-omni":
+                if (m_dir / "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf").is_file() and (u_dir / "awzeal-35b-128e-omni.service").is_file():
+                    return "awzeal-35b-128e-omni.service"
+                return ""
+            if awzeal_posture == "full-27b" or engine_name == "llama-server" or posture_name == "dual-spirit":
+                # Respect explicit llama-server / Bonsai 27B posture on :10000; do not stomp with awzeal-v2-5070
+                return ""
+            # Default fallback when no explicit alternate posture is active
+            if (m_dir / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf").is_file() and (u_dir / "awzeal-v2-5070.service").is_file():
+                return "awzeal-v2-5070.service"
+            return ""
+
+        desired_llm_unit = _resolve_local_llm_unit(h)
+        if desired_llm_unit:
+            rc_az, out_az, _ = run_cmd(["systemctl", "--user", "is-active", desired_llm_unit], timeout=10, env=s_env)
+            if rc_az != 0 or out_az.strip() != "active":
+                rc_az_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", desired_llm_unit], timeout=15, env=s_env)
+                if rc_az_en == 0:
+                    reloaded_units.append(f"{desired_llm_unit}(started)")
 
         # Auto-enable awnix-timezone-sync.timer so traveling laptops keep local timezone synced automatically
         if (h / ".config" / "systemd" / "user" / "awnix-timezone-sync.timer").is_file():

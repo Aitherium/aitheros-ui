@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      echo "Usage: awzeal-model-posture <status | set <media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
+      echo "Usage: awzeal-model-posture <status | set <skydive-4b-omni|zeal-35b-128e-omni|awzeal-35b-5070|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -47,6 +47,8 @@ done
 map_awnix_posture() {
   case "$1" in
     media-orchestrator-4b) echo "creator" ;;
+    skydive-4b-omni)       echo "skydive-4b-omni" ;;
+    zeal-35b-128e-omni)    echo "zeal-35b-128e-omni" ;;
     awzeal-35b-5070)       echo "local" ;;
     full-27b)              echo "dual-spirit" ;;
     unified-192g-app)      echo "fleet-multi" ;;
@@ -226,10 +228,50 @@ case "$CMD" in
           echo "awzeal-model-posture: configured media-orchestrator-4b (masked & stopped 27B GPU model; stage Ternary-Bonsai-2-4B-PTQ1_0.gguf + awzeal-serve/llama-server to activate local 4B orchestrator)"
         fi
         ;;
+      skydive-4b-omni)
+        write_posture "skydive-4b-omni" "awzeal-d" "aitherbits-4b-v3-omni" \
+          "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf" 2600 "--kv-fp16 --prefix-kv --audio-proj --mmproj"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora4="${MODEL_DIR}/AitherBits-4B-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          if [[ -s "$lora4" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4" > "${AITHER_HOME}/awzeal-omni-4b.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-4b.env"
+          fi
+        fi
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd restart "awzeal-aitherbits-4b-omni.service"
+        echo "awzeal-model-posture: switched to skydive-4b-omni (AitherBits-4B v3 Omni: ~2.6 GiB VRAM, Blackwell TC prefill, PrefixKV, native audio+vision)"
+        ;;
+      zeal-35b-128e-omni)
+        write_posture "zeal-35b-128e-omni" "awzeal-d" "aitherzeal-35b-128e-omni" \
+          "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf" 9200 "--ple-mode mmap --no-ple-ram --prefix-kv --audio-proj --mmproj"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora35="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          if [[ -s "$lora35" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          else
+            printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          fi
+        fi
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd mask --now "$MODEL_UNIT"
+        apply_systemd enable --now "awzeal-35b-128e-omni.service"
+        apply_systemd restart "awzeal-35b-128e-omni.service"
+        echo "awzeal-model-posture: switched to zeal-35b-128e-omni (AitherZeal-35B-128E v3 Omni: ~9.2 GiB VRAM + host-mmap PLE, 3B-active MoE)"
+        ;;
       awzeal-35b-5070)
         write_posture "awzeal-35b-5070" "awzeal-qwen4-v2" "aitherzeal-35b-5070" \
           "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf" 10600 "--ple-mode ssd-lru --ple-cache-mb 256"
         apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
         apply_systemd mask --now "$MODEL_UNIT"
         apply_systemd enable --now "awzeal-v2-5070.service"
         apply_systemd restart "awzeal-v2-5070.service"
@@ -258,7 +300,7 @@ case "$CMD" in
         echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
         ;;
       *)
-        echo "Unknown posture: '${POSTURE}'. Expected: awzeal-35b-5070 | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        echo "Unknown posture: '${POSTURE}'. Expected: skydive-4b-omni | zeal-35b-128e-omni | awzeal-35b-5070 | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
         exit 2
         ;;
     esac
