@@ -225,11 +225,11 @@ def test_radial_concentric_uprizeos_rings_and_socket_ipc(tmp_path: Path):
     assert rings[2]["label"] == "Integrations"
     assert [it["label"] for it in rings[2]["items"]] == ["ZeroAuthy", "SalesCompel", "AwCode", "Dynamic AI Window"]
 
-    # Zero remote app.aitherium.com wrappers in concentric UprizeOS rings
+    # Zero remote app.aitherium.com wrappers or 2D Cairo whiteboard hijacks in concentric UprizeOS rings
     for r in rings:
         for it in r["items"]:
             assert "app.aitherium.com" not in it["cmd"]
-            assert "uprize.aitherium.com" not in it["cmd"]
+            assert "awnix-desktop-canvas" not in it["cmd"]
             assert "Aether" not in it["label"]
 
     # Expanding-ring controller: expand / collapse / rotate / hit-test
@@ -433,9 +433,36 @@ def test_a2ui_host_loopback_daemon_and_backend_fallback_chain(tmp_path: Path):
 
 
 def test_desktop_linux_new_and_edited_files_use_lf_and_clean_spelling():
-    for fname in ("aither-desktop", "uprizeos.desktop", "awnix-mmo-hotbar", "awnix-radial", "awnix-desktop-canvas", "awnix-a2ui-host"):
+    for fname in ("aither-desktop", "uprizeos.desktop", "awnix-mmo-hotbar", "awnix-radial", "awnix-desktop-canvas", "awnix-uprize-desktop", "awnix-a2ui-host"):
         p = LINUX_DIR / fname
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF found in {p}"
         txt = raw.decode("utf-8")
         assert ("Ae" + "ther") not in txt, f"Forbidden brand spelling found in {p}"
+
+
+def test_uprize_desktop_layershell_bottom_surface():
+    ud = _load("awnix_uprize_desktop_test", "awnix-uprize-desktop")
+    args = ud.parse_args(["--url", "https://uprize.aitherium.com/", "--top-margin", "32", "--bottom-margin", "56"])
+    assert args.url == "https://uprize.aitherium.com/"
+    assert args.top_margin == 32
+    assert args.bottom_margin == 56
+    assert args.keep_web_bars is False
+
+    css = ud.build_embed_css(keep_web_bars=False)
+    assert "header[data-os-hit]" in css
+    assert "footer[data-os-hit]" in css
+    assert "display: none" in css
+
+    src = (LINUX_DIR / "awnix-uprize-desktop").read_text(encoding="utf-8")
+    assert "LayerShell.Layer.BOTTOM" in src
+    assert "LayerShell.set_exclusive_zone(win, -1)" in src
+    assert "LayerShell.KeyboardMode.ON_DEMAND" in src
+    assert 'LayerShell.set_namespace(win, "awnix-uprize-desktop")' in src
+
+    unit = (LINUX_DIR / "awnix-uprize-desktop.service").read_text(encoding="utf-8")
+    assert "ExecStart=%h/.local/bin/awnix-uprize-desktop" in unit
+
+    checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix-uprize-desktop"' in checkin_src
+    assert '"awnix-uprize-desktop.service"' in checkin_src

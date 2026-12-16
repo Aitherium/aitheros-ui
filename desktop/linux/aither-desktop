@@ -2569,8 +2569,14 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                 subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         apply_monitor_reserved_for_cfg(cfg)
 
-    # 1. Desktop canvas (systemd user unit)
-    if mods.get("canvas", True):
+    # 1. Desktop background surface (systemd user unit)
+    #   - UprizeOS: real GPU WebKitGTK LayerShell.BOTTOM Spatial Desktop (awnix-uprize-desktop.service)
+    #   - Classic AitherOS / GargBot: interactive Living Desktop Canvas (awnix-desktop-canvas.service)
+    cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+    is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity")
+    want_canvas = bool(mods.get("canvas", True)) and not is_uprize_shell
+    want_uprize_bg = bool(mods.get("canvas", True)) and is_uprize_shell
+    if want_canvas:
         if not _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
         st["canvas"] = _unit_active("awnix-desktop-canvas.service")
@@ -2578,6 +2584,14 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
         if _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
         st["canvas"] = False
+    if want_uprize_bg and (HOME / ".local/bin/awnix-uprize-desktop").exists():
+        if not _unit_active("awnix-uprize-desktop.service"):
+            subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
+        st["uprize_desktop"] = _unit_active("awnix-uprize-desktop.service")
+    else:
+        if _unit_active("awnix-uprize-desktop.service"):
+            subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service"], stderr=subprocess.DEVNULL, check=False)
+        st["uprize_desktop"] = False
 
     # 2. Port 9001 local-node bridge
     if mods.get("port9001", True):
@@ -3130,16 +3144,21 @@ def apply_layout_command(
             if shutil.which("notify-send"):
                 subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean fullscreen + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
+            cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
             if shutil.which("systemctl"):
                 if top_bar_mode == "single":
                     subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if cur_shell in ("uprizeos", "uprize", "activity"):
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
-            cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
             want_act = (cur_shell in ("uprizeos", "uprize", "activity")) or bool(cfg.get("activity_verbs_in_aitheros", False))
             _sync_activity_hotbar_state(want_act, home=HOME, lbin=lbin)
             has_hotbar = (lbin / "awnix-mmo-hotbar").exists()
@@ -3361,6 +3380,12 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
             "awnix-window-fx.service",
         )
         for unit in units:
+            if ui_shell == "uprizeos" and unit == "awnix-desktop-canvas.service":
+                subprocess.run(
+                    ["systemctl", "--user", "stop", unit],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                continue
             chk = subprocess.run(
                 ["systemctl", "--user", "is-active", "--quiet", unit],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -3575,13 +3600,18 @@ def apply_ui_shell(
         _sync_awdive_theme()
         restarted_services = _restart_live_theme_surfaces(lbin, ui_shell=target)
         if target == "aitheros" and shutil.which("hyprctl"):
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "stop", "awnix-uprize-desktop.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
             for cls_re in (r"class:^chrome-uprize\.aitherium\.com", r"title:^UprizeOS"):
                 subprocess.run(
                     ["hyprctl", "dispatch", "closewindow", cls_re],
                     env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
         elif open_surface and target == "uprizeos":
-            # Stop any stale auto-spawned whiteboard overlay so the real desktop + UprizeOS UI/UX stay unobstructed
+            # Stop the 2D Cairo whiteboard so the real UprizeOS Spatial Desktop OWNS LayerShell.BOTTOM
             if shutil.which("systemctl"):
                 subprocess.run(
                     ["systemctl", "--user", "stop", "awnix-desktop-canvas.service"],
@@ -3594,37 +3624,39 @@ def apply_ui_shell(
                         os.kill(stale_canvas, signal.SIGTERM)
                     except OSError:
                         pass
+            # Close any stale tiled Chromium UprizeOS window so it never splits 50/50 next to normal apps
+            if shutil.which("hyprctl"):
+                for cls_re in (r"class:^chrome-uprize\.aitherium\.com",):
+                    subprocess.run(
+                        ["hyprctl", "dispatch", "closewindow", cls_re],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
             # Ensure native adaptive hotbar / rings radial / a2ui helper stack are ready
             native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
-            # Open the real UprizeOS Spatial Desktop UI/UX (3D particle galaxy, Rolodex, Radial, Planet Earth, Voice/AI)
-            if (lbin / "awnix-open-app").exists():
+            # Launch the real LayerShell.BOTTOM UprizeOS Spatial Desktop behind ALL windows
+            uprize_bg_bin = lbin / "awnix-uprize-desktop"
+            uprize_layer_ok = False
+            if uprize_bg_bin.exists():
+                chk_rt = subprocess.run(
+                    [str(uprize_bg_bin), "--check-runtime"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                if chk_rt.returncode == 0 and shutil.which("systemctl"):
+                    subprocess.run(
+                        ["systemctl", "--user", "daemon-reload"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+                    subprocess.run(
+                        ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+                    uprize_layer_ok = True
+            # Only fall back to standalone app window if WebKitGTK 6.0 is not yet installed on this host
+            if not uprize_layer_ok and (lbin / "awnix-open-app").exists():
                 subprocess.Popen(
                     [str(lbin / "awnix-open-app"), "https://uprize.aitherium.com/", "uprizeos"],
                     env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-                # Maximize UprizeOS Spatial Desktop (fullscreen 1 keeps Waybar + hotbar visible, avoids 50/50 squishing)
-                if shutil.which("hyprctl"):
-                    def _maximize_uprize_surface() -> None:
-                        env_h = _hypr_env()
-                        for _ in range(25):
-                            time.sleep(0.2)
-                            try:
-                                out_c = subprocess.check_output(["hyprctl", "clients", "-j"], env=env_h, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-                                for c in json.loads(out_c or "[]"):
-                                    cls_c = str(c.get("class") or "").lower()
-                                    ttl_c = str(c.get("title") or "").lower()
-                                    if "uprize.aitherium.com" in cls_c or "uprizeos" in ttl_c:
-                                        addr_c = str(c.get("address") or "")
-                                        if addr_c:
-                                            if int(c.get("fullscreen") or 0) == 0:
-                                                subprocess.run(
-                                                    ["hyprctl", "--batch", f"dispatch focuswindow address:{addr_c}; dispatch fullscreen 1"],
-                                                    env=env_h, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                                                )
-                                            return
-                            except Exception:
-                                pass
-                    threading.Thread(target=_maximize_uprize_surface, daemon=True).start()
         if shutil.which("notify-send"):
             title = "▲ UprizeOS Desktop Theme Active" if target == "uprizeos" else "◈ AitherOS Classic Theme Restored"
             body = (

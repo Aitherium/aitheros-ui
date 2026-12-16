@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""
+awnix-uprize-desktop — True LayerShell.BOTTOM UprizeOS Spatial Desktop Surface.
+
+Renders the live GPU-accelerated UprizeOS Spatial Desktop (524K–1M WebGL BeadSpace
+particle galaxy, Activity Ring, Center Voice/AI Prompt, Orbital App Nodes, 3D Planet
+Earth Globe, Rolodex, and Copilot drawer) directly on Hyprland's LayerShell.BOTTOM
+layer behind ALL tiled and floating windows across EVERY workspace.
+
+Native Waybar (top) and native MMO Hotbar (bottom) frame it cleanly, so duplicate
+web top/bottom bars are hidden via an injected WebKit UserStyleSheet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import Any, List, Optional
+
+# Preload gtk4-layer-shell BEFORE importing Gtk so Wayland layer-shell hooks attach.
+try:
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+except OSError:
+    pass
+
+DEFAULT_UPRIZE_URL = os.environ.get("UPRIZE_DESKTOP_URL", "https://uprize.aitherium.com/")
+DATA_DIR = Path.home() / ".local/share/awnix/uprize-desktop-webkit"
+CACHE_DIR = Path.home() / ".cache/awnix/uprize-desktop-webkit"
+
+# Hide the web shell's duplicate top Waybar + bottom AdaptiveActionBar because
+# awnix renders the native OS Waybar (top 32px) and native MMO Hotbar (bottom 56px).
+EMBED_HIDE_DUPLICATE_BARS_CSS = """
+/* Hide duplicate web top Waybar and duplicate web bottom AdaptiveActionBar */
+header[data-os-hit],
+footer[data-os-hit] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Keep base background pitch-obsidian during load so there is zero white flash */
+html, body, [data-uprize-os] {
+  background-color: #030508 !important;
+  overflow: hidden !important;
+}
+
+/* Clear native top Waybar (32px) and native bottom MMO Hotbar (56px) for floating HUD pills */
+[data-uprize-os] > div {
+  box-sizing: border-box !important;
+}
+"""
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell, WebKit  # noqa: E402
+
+    _RUNTIME_AVAILABLE = True
+    _RUNTIME_IMPORT_ERROR = ""
+except Exception as _exc:  # pragma: no cover - headless CI without GTK4/WebKit6
+    Gdk = GLib = Gtk = LayerShell = WebKit = None  # type: ignore[assignment]
+    _RUNTIME_AVAILABLE = False
+    _RUNTIME_IMPORT_ERROR = str(_exc)
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        prog="awnix-uprize-desktop",
+        description="UprizeOS LayerShell.BOTTOM Spatial Desktop (WebKitGTK 6.0 + Gtk4LayerShell)",
+    )
+    ap.add_argument(
+        "--url",
+        default=DEFAULT_UPRIZE_URL,
+        help=f"UprizeOS Spatial Desktop URL (default: {DEFAULT_UPRIZE_URL})",
+    )
+    ap.add_argument(
+        "--keep-web-bars",
+        action="store_true",
+        help="Keep the embedded web top/bottom bars instead of deferring to native Waybar + Hotbar",
+    )
+    ap.add_argument(
+        "--top-margin",
+        type=int,
+        default=32,
+        help="Top margin in px to sit cleanly below native Waybar (default: 32)",
+    )
+    ap.add_argument(
+        "--bottom-margin",
+        type=int,
+        default=56,
+        help="Bottom margin in px to sit cleanly above native MMO Hotbar (default: 56)",
+    )
+    ap.add_argument(
+        "--check-runtime",
+        action="store_true",
+        help="Verify GTK4 + Gtk4LayerShell + WebKit 6.0 availability and exit",
+    )
+    return ap.parse_args(argv)
+
+
+def is_runtime_available() -> bool:
+    return bool(_RUNTIME_AVAILABLE)
+
+
+def build_embed_css(keep_web_bars: bool = False) -> str:
+    if keep_web_bars:
+        return "html, body { background-color: #030508 !important; overflow: hidden !important; }\n"
+    return EMBED_HIDE_DUPLICATE_BARS_CSS
+
+
+if _RUNTIME_AVAILABLE:
+
+    class UprizeDesktopApp(Gtk.Application):
+        def __init__(self, args: argparse.Namespace) -> None:
+            super().__init__(application_id="org.uprizeos.desktop.layer")
+            self.args = args
+            self.win: Optional[Gtk.Window] = None
+            self.webview: Optional[WebKit.WebView] = None
+            self._retry_source_id: int = 0
+
+        def do_activate(self) -> None:
+            if self.win is not None:
+                self.win.present()
+                return
+
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+            win = Gtk.ApplicationWindow(application=self)
+            win.set_title("UprizeOS Spatial Desktop")
+            win.set_decorated(False)
+
+            # Attach to Hyprland LayerShell BOTTOM so this IS the real desktop behind every window.
+            # exclusive_zone = -1 ignores sibling bars' exclusive zones so top_margin/bottom_margin
+            # place the surface pixel-flush between Waybar (32px) and MMO Hotbar (56px) at full width.
+            LayerShell.init_for_window(win)
+            LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
+            LayerShell.set_namespace(win, "awnix-uprize-desktop")
+            LayerShell.set_exclusive_zone(win, -1)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            for edge in (
+                LayerShell.Edge.TOP,
+                LayerShell.Edge.BOTTOM,
+                LayerShell.Edge.LEFT,
+                LayerShell.Edge.RIGHT,
+            ):
+                LayerShell.set_anchor(win, edge, True)
+            if self.args.top_margin > 0:
+                LayerShell.set_margin(win, LayerShell.Edge.TOP, int(self.args.top_margin))
+            if self.args.bottom_margin > 0:
+                LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, int(self.args.bottom_margin))
+
+            # Persistent network session (cookies + localStorage survive restarts)
+            session = WebKit.NetworkSession.new(str(DATA_DIR), str(CACHE_DIR))
+            cookie_mgr = session.get_cookie_manager()
+            cookie_mgr.set_persistent_storage(
+                str(DATA_DIR / "cookies.sqlite"),
+                WebKit.CookiePersistentStorage.SQLITE,
+            )
+
+            ucm = WebKit.UserContentManager()
+            css_text = build_embed_css(keep_web_bars=bool(self.args.keep_web_bars))
+            sheet = WebKit.UserStyleSheet(
+                css_text,
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserStyleLevel.USER,
+                None,
+                None,
+            )
+            ucm.add_style_sheet(sheet)
+
+            settings = WebKit.Settings()
+            settings.set_enable_javascript(True)
+            settings.set_enable_webgl(True)
+            settings.set_enable_webaudio(True)
+            settings.set_enable_media_stream(True)
+            settings.set_enable_media_capabilities(True)
+            settings.set_enable_smooth_scrolling(True)
+            settings.set_hardware_acceleration_policy(
+                WebKit.HardwareAccelerationPolicy.ALWAYS
+            )
+            settings.set_javascript_can_access_clipboard(True)
+
+            webview = WebKit.WebView(
+                network_session=session,
+                user_content_manager=ucm,
+                settings=settings,
+            )
+            rgba = Gdk.RGBA()
+            rgba.parse("#030508")
+            webview.set_background_color(rgba)
+            webview.set_hexpand(True)
+            webview.set_vexpand(True)
+
+            # Allow microphone for Voice (Alt+V) on trusted UprizeOS origin
+            def _on_permission(_wv: Any, req: Any) -> bool:
+                if isinstance(req, WebKit.UserMediaPermissionRequest):
+                    req.allow()
+                    return True
+                return False
+
+            webview.connect("permission-request", _on_permission)
+
+            # Auto-retry load if network/tunnel comes up slightly after login
+            def _on_load_failed(_wv: Any, _event: Any, _uri: str, _err: Any) -> bool:
+                if self._retry_source_id == 0:
+                    def _retry() -> bool:
+                        self._retry_source_id = 0
+                        if self.webview is not None:
+                            self.webview.load_uri(self.args.url)
+                        return False
+                    self._retry_source_id = GLib.timeout_add_seconds(5, _retry)
+                return False
+
+            webview.connect("load-failed", _on_load_failed)
+
+            # Auto-recover WebProcess if GPU reset restarts it
+            def _on_terminated(_wv: Any, _reason: Any) -> None:
+                GLib.timeout_add_seconds(2, lambda: (self.webview.load_uri(self.args.url), False)[1])
+
+            webview.connect("web-process-terminated", _on_terminated)
+
+            win.set_child(webview)
+            self.win = win
+            self.webview = webview
+
+            webview.load_uri(self.args.url)
+            win.present()
+
+        def reload_page(self) -> None:
+            if self.webview is not None:
+                self.webview.reload_bypass_cache()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.check_runtime:
+        if _RUNTIME_AVAILABLE:
+            print(f"OK: WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + Gtk4LayerShell")
+            return 0
+        print(f"UNAVAILABLE: {_RUNTIME_IMPORT_ERROR}", file=sys.stderr)
+        return 1
+
+    if not _RUNTIME_AVAILABLE:
+        print(
+            f"awnix-uprize-desktop requires GTK4 + Gtk4LayerShell + WebKit 6.0: {_RUNTIME_IMPORT_ERROR}",
+            file=sys.stderr,
+        )
+        return 2
+
+    app = UprizeDesktopApp(args)
+
+    def _handle_usr1(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(app.reload_page)
+
+    try:
+        signal.signal(signal.SIGUSR1, _handle_usr1)
+    except Exception:
+        pass
+
+    return int(app.run([]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
