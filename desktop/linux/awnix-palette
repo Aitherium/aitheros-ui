@@ -109,7 +109,7 @@ RADIAL_RINGS: List[Dict[str, Any]] = [
             {"id": "files", "short": "Strata", "label": "AitherStrata Mesh Files", "glyph": "\U000f024b", "cmd": "~/.local/bin/awnix-strata-files"},
             {"id": "bash", "short": "Bash", "label": "Terminal (bash)", "glyph": "\U000f018d", "cmd": "foot"},
             {"id": "pwsh", "short": "pwsh", "label": "Terminal (PowerShell 7)", "glyph": "\U000f0a0a", "cmd": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"},
-            {"id": "ask", "short": "Ask", "label": "Ask Aither (awsh)", "glyph": "\U000f0b79", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
+            {"id": "ask", "short": "Ask", "label": "Ask Aither (awsh)", "glyph": "\U000f0b79", "cmd": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"},
             {"id": "browser", "short": "Browser", "label": "AitherBrowser", "glyph": "\U000f059f", "cmd": "awnix-browser"},
             {"id": "clipboard", "short": "Clip", "label": "Clipboard History (Super+V)", "glyph": "\U000f014c", "cmd": "awnix-palette --clipboard"},
             {"id": "notes", "short": "Notes", "label": "Scratchpad & Notes", "glyph": "\U000f03eb", "cmd": "awnix-palette --notes"},
@@ -166,7 +166,7 @@ QUICK_CONTROLS: List[Dict[str, str]] = [
     {"id": "ctrl-files", "title": "AitherStrata Mesh File Manager", "subtitle": "Browse local files, AitherMesh peers & Strata cloud (Super+E)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-strata-files"},
     {"id": "ctrl-bash", "title": "Terminal (bash)", "subtitle": "Open foot terminal running bash (Super+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot"},
     {"id": "ctrl-pwsh", "title": "Terminal (PowerShell 7 pwsh)", "subtitle": "Open foot terminal running pwsh (Super+Shift+Enter)", "group": "Quick Controls", "kind": "action", "cmd": "foot --app-id=awnix-pwsh --title=pwsh -e pwsh"},
-    {"id": "ctrl-ask", "title": "Ask Aither (awsh)", "subtitle": "Interactive local agent shell (Super+A)", "group": "Quick Controls", "kind": "agent", "cmd": "foot --app-id=awnix-awsh --title=awsh -e awsh"},
+    {"id": "ctrl-ask", "title": "Ask Aither (awsh)", "subtitle": "Interactive local agent shell (Super+A)", "group": "Quick Controls", "kind": "agent", "cmd": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"},
     {"id": "ctrl-aitherone", "title": "AitherOne — Sovereign Office Suite (Local :8224)", "subtitle": "Microsoft Office replacement: Docs (Word), Sheets (Excel + formulas), Slides (PowerPoint), Notebooks & openAW Sync", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone"},
     {"id": "ctrl-aitherone-sheets", "title": "AitherOne Sheets (Excel Replacement)", "subtitle": "Local-first spreadsheets with live formulas (=SUM, =AVERAGE, =IF), CSV & .xls export (:8224/#sheets)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone '#sheets'"},
     {"id": "ctrl-aitherone-slides", "title": "AitherOne Slides (PowerPoint Replacement)", "subtitle": "Obsidian presentations with full-screen Presenter Mode & HTML/PDF export (:8224/#slides)", "group": "Quick Controls", "kind": "action", "cmd": "~/.local/bin/awnix-aitherone '#slides'"},
@@ -1415,7 +1415,7 @@ def rolodex_cmd_for_item(item: Dict[str, Any]) -> str:
         "studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "image-studio": _open_web_cmd("http://127.0.0.1:9446/studio"),
         "ide": "antigravity" if shutil.which("antigravity") or (_bin / "antigravity").exists() else _open_web_cmd("https://aitherium.com/?app=ide"),
-        "terminal": "foot --app-id=awnix-awsh --title=awsh -e awsh",
+        "terminal": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh",
         "aither-tui": f"foot --app-id=awnix-aither-tui --title='Aither TUI' -e {shlex.quote(str(_bin / 'aither-tui'))}" if (_bin / "aither-tui").exists() else "foot --app-id=awnix-aither-tui --title='Aither TUI' -e aither-tui",
         "swarm": _open_web_cmd("http://127.0.0.1:9446/swarm"),
         "fusion-center": _open_web_cmd("http://127.0.0.1:9446/fusion"),
@@ -3652,7 +3652,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     run_item({"dispatch": "exec", "cmd": f"foot -e awnix-desktop-run {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "spirit":
-                    run_item({"dispatch": "exec", "cmd": f"foot --app-id=awnix-awsh --title=awsh -e awsh {shlex.quote(term)}"})
+                    run_item({"dispatch": "exec", "cmd": f"foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "ask":
                     output_lbl.set_text("Asking local model…")

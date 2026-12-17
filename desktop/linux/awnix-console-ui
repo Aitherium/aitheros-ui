@@ -343,6 +343,9 @@ def _hypr_env() -> Dict[str, str]:
             if not sock.name.endswith(".lock"):
                 env["WAYLAND_DISPLAY"] = sock.name
                 break
+    lb = str(Path.home() / ".local/bin")
+    parts = [p for p in env.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":") if p and p != lb]
+    env["PATH"] = ":".join([lb, *parts])
     return env
 
 
@@ -1268,7 +1271,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "shell-toggle": f"{local_bin}/awnix-shell-mode toggle",
                 "power": f"{local_bin}/awnix-power settings",
                 "posture": "awnix-posture pick",
-                "awsh": "foot --app-id=awnix-awsh --title=awsh -e awsh",
+                "awsh": "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh",
                 "voice-remote-qr": "foot --app-id=awnix-float --title=awnix-voice-phone -e awnix-desktop-run 'awnix-voice-remote --qr; echo; read -r -p \"Press Enter to close \" _'",
             }
             cmd = cmd_map.get(act)

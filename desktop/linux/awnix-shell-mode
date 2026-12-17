@@ -2128,6 +2128,9 @@ def _hypr_env() -> Dict[str, str]:
             entries = sorted(hypr_dir.iterdir())
             if entries:
                 env["HYPRLAND_INSTANCE_SIGNATURE"] = entries[0].name
+    lb = str(Path.home() / ".local/bin")
+    parts = [p for p in env.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":") if p and p != lb]
+    env["PATH"] = ":".join([lb, *parts])
     return env
 
 
@@ -3780,7 +3783,7 @@ def _run_left_rail() -> int:
             b.connect("clicked", lambda *_, c=cmd: _launch(c))
             return b, s, None
 
-        b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "foot --app-id=awnix-awsh --title=awsh -e awsh", "tile-awsh")
+        b_awsh, lbl_awsh, _ = _make_tile("<span foreground='#4ADE80'>●</span> <b>awsh</b>", "ready", "foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh", "tile-awsh")
         b_desk, _, _ = _make_tile("<b>⇄ Minimal</b>", "Sup+Sh+A", "aither-desktop toggle-layout", "tile-switch")
 
         grid.attach(b_awsh, 0, 0, 1, 1)
@@ -5840,7 +5843,7 @@ def _open_harness_cockpit(mode: str = "harness") -> int:
     if _probe_tcp_port(9446, timeout=0.25):
         _launch(f"{_lbin('awnix-open-app')} {shlex.quote(url)}")
         return 0
-    _launch("foot --app-id=awnix-awsh --title='awsh Harness' -e awsh")
+    _launch("foot --app-id=awnix-awsh --title='awsh Harness' -e $HOME/.local/bin/awsh")
     return 0
 
 
@@ -8139,7 +8142,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             arow.set_homogeneous(True)
             b1 = Gtk.Button(label="Open awsh")
             b1.add_css_class("primary-pill")
-            b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e awsh"), a.quit()))
+            b1.connect("clicked", lambda *_: (_launch("foot --app-id=awnix-awsh --title=awsh -e $HOME/.local/bin/awsh"), a.quit()))
             b2 = Gtk.Button(label="Control Center")
             b2.add_css_class("user-action-btn")
             b2.connect("clicked", lambda *_: (_launch(_lbin("awnix-console-app")), a.quit()))
