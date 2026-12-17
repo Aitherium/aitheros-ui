@@ -7066,7 +7066,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             _dtab_sub(p_bt, f"BLUETOOTH · {'ON' if bt_on else 'OFF'}")
             bttog = Gtk.Button(label="● Bluetooth: ON" if bt_on else "○ Bluetooth: OFF")
             bttog.add_css_class("primary-pill" if bt_on else "user-action-btn")
-            bttog.connect("clicked", lambda *_: (_launch(f"bluetoothctl power {'off' if bt_on else 'on'} && pkill -RTMIN+14 waybar"), a.quit()))
+            bttog.connect("clicked", lambda *_: (_launch(("bluetoothctl power off" if bt_on else "rfkill unblock bluetooth 2>/dev/null; sleep 0.25; bluetoothctl power on") + " && pkill -RTMIN+14 waybar"), a.quit()))
             p_bt.append(bttog)
             if bt_on:
                 try:
@@ -8198,7 +8198,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             _hdr("Bluetooth", f"<span foreground='{'#34D399' if bt_on else '#64748B'}' size='small'>{'ON' if bt_on else 'OFF'}</span>")
             tbtn = Gtk.Button(label="Turn Bluetooth OFF" if bt_on else "Turn Bluetooth ON")
             tbtn.add_css_class("user-action-btn")
-            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["bluetoothctl", "power", "off" if bt_on else "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
+            tbtn.connect("clicked", lambda *_: (subprocess.Popen(["sh", "-c", "bluetoothctl power off" if bt_on else "rfkill unblock bluetooth 2>/dev/null; sleep 0.25; bluetoothctl power on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), a.quit()))
             card.append(tbtn)
             if bt_on:
                 _sub("PAIRED DEVICES")
