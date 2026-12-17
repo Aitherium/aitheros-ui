@@ -830,15 +830,29 @@ def _should_pinch_resize(fingers: int) -> bool:
     return fingers == 3 and bool(load_config().get("pinch_3f_resize", True))
 
 
+def classify_pinch_axis(drx: float, dry: float, ratio: float = 1.9) -> str:
+    """Classify a multi-touch pinch as horizontal-only ('x'), vertical-only ('y'), or proportional ('both')."""
+    ax = abs(float(drx))
+    ay = abs(float(dry))
+    if ax <= 1e-6 and ay <= 1e-6:
+        return "both"
+    if ax >= max(ay * ratio, 18.0):
+        return "x"
+    if ay >= max(ax * ratio, 18.0):
+        return "y"
+    return "both"
+
+
 class PinchResizer:
-    """Silky 60Hz direct-socket 3-finger touchpad pinch resizing for the active Hyprland window.
+    """Silky 60Hz direct-socket touchpad pinch resizing (horizontal 'x', vertical 'y', or proportional 'both').
 
     Fixes:
       - Resolves top real user window even if Desk/overlay briefly held focus.
       - Automatically clears fullscreenstate (0 0) before resizing so maximized apps
         (e.g. Antigravity, Chromium) smoothly shrink 1:1 with your fingers.
+      - Axis-locked resize: horizontal pinch shrinks/widens ONLY width (↔), vertical pinch
+        shrinks/grows ONLY height (↕), diagonal pinch resizes both proportionally (⤢).
       - Never hijacks layout-mode into cascade on release.
-      - Clean snap detents: pinch out >= 1.48 snaps full stage; pinch in <= 0.58 parks to Stage Strip (if Stage ON).
     """
 
     def __init__(self) -> None:
@@ -847,6 +861,8 @@ class PinchResizer:
     def reset(self) -> None:
         self.active = False
         self.addr = ""
+        self.orig_x = 0
+        self.orig_y = 0
         self.orig_w = 0
         self.orig_h = 0
         self.orig_cx = 0
@@ -859,6 +875,7 @@ class PinchResizer:
         self.resized = False
         self.last_w = 0
         self.last_h = 0
+        self.axis = "both"
 
     def begin(self) -> None:
         self.reset()
@@ -871,10 +888,12 @@ class PinchResizer:
             return
         self.active = True
         self.addr = str(win["address"])
+        self.orig_x = int(at[0])
+        self.orig_y = int(at[1])
         self.orig_w = int(sz[0])
         self.orig_h = int(sz[1])
-        self.orig_cx = int(at[0]) + self.orig_w // 2
-        self.orig_cy = int(at[1]) + self.orig_h // 2
+        self.orig_cx = self.orig_x + self.orig_w // 2
+        self.orig_cy = self.orig_y + self.orig_h // 2
         self.orig_floating = bool(win.get("floating"))
         self.now_floating = self.orig_floating
         self.was_fullscreen = _is_win_fullscreen(win)
@@ -882,39 +901,66 @@ class PinchResizer:
         self.last_w = self.orig_w
         self.last_h = self.orig_h
 
-    def update(self, scale: float, angle: float) -> None:
+    def update(
+        self,
+        scale: float,
+        angle: float,
+        *,
+        axis: str = "both",
+        scale_x: float | None = None,
+        scale_y: float | None = None,
+    ) -> None:
         if not self.active:
             return
-        if not self.resized and abs(angle) >= 18.0 and 0.90 <= scale <= 1.10:
+        ax = axis if axis in ("x", "y", "both") else "both"
+        sx = float(scale if scale_x is None else scale_x)
+        sy = float(scale if scale_y is None else scale_y)
+        dom_scale = sx if ax == "x" else (sy if ax == "y" else float(scale))
+        if not self.resized and abs(angle) >= 18.0 and 0.90 <= dom_scale <= 1.10:
             return
-        if not self.resized and abs(scale - 1.0) < 0.035:
+        if not self.resized and abs(dom_scale - 1.0) < 0.035:
             return
         now = time.monotonic()
         if (now - self.last_apply) < 0.016:
             return
         self.last_apply = now
+        self.axis = ax
 
         wx, wy, ww, wh = self.work
         cmds: list[str] = []
 
-        # Always clear fullscreen first so maximized windows smoothly respond to 3F pinch!
+        # Always clear fullscreen first so maximized windows smoothly respond to pinch!
         if self.was_fullscreen:
             cmds.append(f"dispatch focuswindow address:{self.addr}")
             cmds.append("dispatch fullscreenstate 0 0")
             self.was_fullscreen = False
 
         if not self.now_floating:
-            if scale <= 0.95 or scale >= 1.06:
+            if dom_scale <= 0.95 or dom_scale >= 1.06:
                 cmds.append(f"dispatch setfloating address:{self.addr}")
                 self.now_floating = True
             else:
                 return
 
-        eff_scale = (scale ** 1.25) if scale > 0.05 else 0.25
-        new_w = max(420, min(ww, int(round(self.orig_w * eff_scale))))
-        new_h = max(280, min(wh, int(round(self.orig_h * eff_scale))))
-        new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
-        new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_cy - new_h // 2))
+        if ax == "x":
+            eff_sx = (sx ** 1.25) if sx > 0.05 else 0.25
+            new_w = max(420, min(ww, int(round(self.orig_w * eff_sx))))
+            new_h = max(280, min(wh, self.orig_h))
+            new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
+            new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_y))
+        elif ax == "y":
+            eff_sy = (sy ** 1.25) if sy > 0.05 else 0.25
+            new_w = max(420, min(ww, self.orig_w))
+            new_h = max(280, min(wh, int(round(self.orig_h * eff_sy))))
+            new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_x))
+            new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_cy - new_h // 2))
+        else:
+            eff_scale = (scale ** 1.25) if scale > 0.05 else 0.25
+            new_w = max(420, min(ww, int(round(self.orig_w * eff_scale))))
+            new_h = max(280, min(wh, int(round(self.orig_h * eff_scale))))
+            new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
+            new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_cy - new_h // 2))
+
         cmds.append(f"dispatch resizewindowpixel exact {new_w} {new_h},address:{self.addr}")
         cmds.append(f"dispatch movewindowpixel exact {new_x} {new_y},address:{self.addr}")
         _touch_layout_self()
@@ -930,7 +976,7 @@ class PinchResizer:
             max_detent = float(cfg.get("pinch_3f_snap_max_scale", 1.55))
             _, _, ww, wh = self.work
             near_full = (self.last_w >= int(ww * 0.94) and self.last_h >= int(wh * 0.94))
-            if scale >= max_detent or (scale > 1.15 and near_full):
+            if self.axis == "both" and (scale >= max_detent or (scale > 1.15 and near_full)):
                 if not _stage_ipc({"cmd": "snap", "pos": "max"}):
                     hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
             else:
@@ -941,7 +987,8 @@ class PinchResizer:
                         f"dispatch alterzorder top,address:{self.addr}",
                         f"dispatch focuswindow address:{self.addr}",
                     ])
-                _osd(f"⤢ {self.last_w}×{self.last_h}")
+                icon = "↔" if self.axis == "x" else ("↕" if self.axis == "y" else "⤢")
+                _osd(f"{icon} {self.last_w}×{self.last_h}")
         self.reset()
         return was_resized
 
@@ -1256,6 +1303,16 @@ def _mt_centroid_and_radius(pts: list[tuple[float, float]]) -> tuple[float, floa
     return (cx, cy, r)
 
 
+def _mt_axis_spreads(pts: list[tuple[float, float]], cx: float, cy: float) -> tuple[float, float]:
+    """Compute mean horizontal (rx) and vertical (ry) finger spread around (cx, cy)."""
+    n = len(pts)
+    if n == 0:
+        return (0.0, 0.0)
+    rx = sum(abs(p[0] - cx) for p in pts) / n
+    ry = sum(abs(p[1] - cy) for p in pts) / n
+    return (rx, ry)
+
+
 def _is_mt_pinch_suppressed() -> bool:
     with _MT_PINCH_LOCK:
         return _MT_PINCH_ACTIVE or (time.monotonic() < _MT_PINCH_SUPPRESS_UNTIL)
@@ -1282,6 +1339,9 @@ class MultiTouchPinchTracker:
         self.base_cx = 0.0
         self.base_cy = 0.0
         self.base_r = 0.0
+        self.base_rx = 0.0
+        self.base_ry = 0.0
+        self.axis = "both"
         self.settled = False
         self.latched = False
         self.last_scale = 1.0
@@ -1312,6 +1372,7 @@ class MultiTouchPinchTracker:
             return None
 
         cx, cy, r = _mt_centroid_and_radius(pts)
+        rx, ry = _mt_axis_spreads(pts, cx, cy)
         self.last_seen_t = t
 
         # Start tracking when finger count enters 3 or 4 (don't clobber an active 3F pinch on brief 4th finger brush)
@@ -1321,6 +1382,9 @@ class MultiTouchPinchTracker:
             self.base_cx = cx
             self.base_cy = cy
             self.base_r = r
+            self.base_rx = rx
+            self.base_ry = ry
+            self.axis = "both"
             self.settled = False
             self.latched = False
             self.last_scale = 1.0
@@ -1332,13 +1396,19 @@ class MultiTouchPinchTracker:
                 self.base_cx = cx
                 self.base_cy = cy
                 self.base_r = r
+                self.base_rx = rx
+                self.base_ry = ry
                 return None
             self.settled = True
             if self.base_r < 110.0:
                 self.base_r = max(r, 110.0)
+            self.base_rx = max(self.base_rx, rx, 60.0)
+            self.base_ry = max(self.base_ry, ry, 45.0)
 
         scale = r / max(1.0, self.base_r)
         dr = abs(r - self.base_r)
+        drx = abs(rx - self.base_rx)
+        dry = abs(ry - self.base_ry)
         dx_c = cx - self.base_cx
         dy_c = cy - self.base_cy
         dc = math.hypot(dx_c, dy_c)
@@ -1353,23 +1423,30 @@ class MultiTouchPinchTracker:
                 if self.fingers == 3 and not _should_pinch_resize(3):
                     return None
                 self.latched = True
-                self.last_scale = scale
+                self.axis = classify_pinch_axis(drx, dry) if self.fingers == 3 else "both"
+                ax_scale = (rx / max(1.0, self.base_rx)) if self.axis == "x" else (
+                    (ry / max(1.0, self.base_ry)) if self.axis == "y" else scale
+                )
+                self.last_scale = ax_scale
                 self._set_global_latch(True, suppress_s=0.80)
                 print(
-                    f"[gesture] mt_pinch_latch {self.fingers}F scale={scale:.2f} dr={dr:.0f} dc={dc:.0f} r0={self.base_r:.0f}",
+                    f"[gesture] mt_pinch_latch {self.fingers}F axis={self.axis} scale={ax_scale:.2f} dr={dr:.0f} drx={drx:.0f} dry={dry:.0f} dc={dc:.0f}",
                     flush=True,
                 )
                 if self.fingers == 3:
                     self.resizer.begin()
-                    self.resizer.update(scale, 0.0)
+                    self.resizer.update(ax_scale, 0.0, axis=self.axis)
                     return "3f_update"
             return None
 
         # Already latched!
-        self.last_scale = scale
+        ax_scale = (rx / max(1.0, self.base_rx)) if self.axis == "x" else (
+            (ry / max(1.0, self.base_ry)) if self.axis == "y" else scale
+        )
+        self.last_scale = ax_scale
         self._set_global_latch(True, suppress_s=0.65)
         if self.fingers == 3:
-            self.resizer.update(scale, 0.0)
+            self.resizer.update(ax_scale, 0.0, axis=self.axis)
             return "3f_update"
         return None
 
@@ -1779,6 +1856,8 @@ def _super_touchpad_watcher(dev: str) -> None:
             mode_2f = ""
             pair_keys: tuple[int, int] = (-1, -1)
             start_dist = 0.0
+            start_sep_x = 0.0
+            start_sep_y = 0.0
             start_mx = 0.0
             start_my = 0.0
             start_ang = 0.0
@@ -1788,13 +1867,21 @@ def _super_touchpad_watcher(dev: str) -> None:
             opacity_start = 1.0
             last_opacity_t = 0.0
             last_fire = 0.0
+            pinch_2f_resizer = PinchResizer()
+            pinch_2f_axis = "both"
+            pinch_2f_last_scale = 1.0
 
             def _end_2f() -> None:
-                nonlocal armed_2f, mode_2f, last_fire
-                if mode_2f in ("BRIGHTNESS", "VOLUME", "OPACITY", "SWIPE_DONE"):
+                nonlocal armed_2f, mode_2f, last_fire, pinch_2f_axis, pinch_2f_last_scale
+                if mode_2f == "PINCH_RESIZE":
+                    pinch_2f_resizer.end(pinch_2f_last_scale, 0.0)
+                    last_fire = time.monotonic()
+                elif mode_2f in ("BRIGHTNESS", "VOLUME", "OPACITY", "SWIPE_DONE"):
                     last_fire = time.monotonic()
                 armed_2f = False
                 mode_2f = ""
+                pinch_2f_axis = "both"
+                pinch_2f_last_scale = 1.0
 
             while True:
                 r, _, _ = select.select([fd], [], [], 0.08)
@@ -1930,7 +2017,9 @@ def _super_touchpad_watcher(dev: str) -> None:
                             (k0, p0), (k1, p1) = active_items[0], active_items[1]
                             mx = 0.5 * (p0[0] + p1[0])
                             my = 0.5 * (p0[1] + p1[1])
-                            dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                            sep_x = abs(p1[0] - p0[0])
+                            sep_y = abs(p1[1] - p0[1])
+                            dist = math.hypot(sep_x, sep_y)
                             ang = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
 
                             if not armed_2f or pair_keys != (k0, k1):
@@ -1939,6 +2028,8 @@ def _super_touchpad_watcher(dev: str) -> None:
                                     mode_2f = ""
                                     pair_keys = (k0, k1)
                                     start_dist = dist
+                                    start_sep_x = max(sep_x, 60.0)
+                                    start_sep_y = max(sep_y, 45.0)
                                     start_mx = mx
                                     start_my = my
                                     start_ang = ang
@@ -1949,6 +2040,8 @@ def _super_touchpad_watcher(dev: str) -> None:
                             dy = my - start_my
                             d_mid = math.hypot(dx, dy)
                             d_sep = abs(dist - start_dist)
+                            d_sep_x = abs(sep_x - start_sep_x)
+                            d_sep_y = abs(sep_y - start_sep_y)
                             scale = dist / max(1.0, start_dist)
                             d_ang = ((ang - start_ang + 180.0) % 360.0) - 180.0
                             now = time.monotonic()
@@ -1960,6 +2053,10 @@ def _super_touchpad_watcher(dev: str) -> None:
                                 elif start_mx > right_edge_x and abs(dy) >= 50.0 and abs(dy) > abs(dx) * 1.25:
                                     mode_2f = "VOLUME"
                                     edge_anchor_y = start_my
+                                elif d_sep >= 70.0 and abs(scale - 1.0) >= 0.14 and abs(d_ang) < 18.0 and d_sep >= (d_mid * 0.60):
+                                    mode_2f = "PINCH_RESIZE"
+                                    pinch_2f_axis = classify_pinch_axis(d_sep_x, d_sep_y)
+                                    pinch_2f_resizer.begin()
                                 elif abs(d_ang) >= 14.0 and 0.78 <= scale <= 1.24 and d_mid < 180.0:
                                     aw = _resolve_active_user_window()
                                     if aw and aw.get("address"):
@@ -1999,6 +2096,12 @@ def _super_touchpad_watcher(dev: str) -> None:
                                     _step_volume(-4)
                                     edge_anchor_y += step_y_px
                                     last_step_t = now
+                            elif mode_2f == "PINCH_RESIZE":
+                                ax_sc = (sep_x / max(1.0, start_sep_x)) if pinch_2f_axis == "x" else (
+                                    (sep_y / max(1.0, start_sep_y)) if pinch_2f_axis == "y" else scale
+                                )
+                                pinch_2f_last_scale = ax_sc
+                                pinch_2f_resizer.update(ax_sc, 0.0, axis=pinch_2f_axis)
                             elif mode_2f == "OPACITY" and (now - last_opacity_t) >= 0.040:
                                 target_alpha = max(0.35, min(1.0, opacity_start + d_ang * 0.008))
                                 _set_window_opacity(opacity_addr, target_alpha)

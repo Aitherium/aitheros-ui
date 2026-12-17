@@ -1490,8 +1490,7 @@ class DesktopCanvasApp(_GtkAppBase):
             origin = [body["x"], body["y"]]
             hist: List[Tuple[float, float, float]] = []
 
-            def on_b(g, _x, _y, _origin=origin, _hist=hist):
-                g.set_state(Gtk.EventSequenceState.CLAIMED)
+            def on_b(_g, _x, _y, _origin=origin, _hist=hist):
                 self._raise_card(card)
                 body["dragging"] = True
                 body["vx"] = 0.0
@@ -1608,9 +1607,7 @@ class DesktopCanvasApp(_GtkAppBase):
         ph_lbl.set_valign(Gtk.Align.START)
         ph_lbl.set_can_target(False)
 
-        def _focus_note_tv(gesture=None, *_a) -> None:
-            if gesture is not None and hasattr(gesture, "set_state"):
-                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        def _focus_note_tv(_gesture=None, *_a) -> None:
             self._raise_card(card)
             if self._active_note_card is not None and self._active_note_card is not card:
                 self._active_note_card.remove_css_class("editing")
@@ -1828,8 +1825,7 @@ class DesktopCanvasApp(_GtkAppBase):
             pic.set_vexpand(True)
             pic.set_size_request(w - 4, h - 36)
             pic_click = Gtk.GestureClick()
-            def _on_pic_click(g, n_press, _x, _y):
-                g.set_state(Gtk.EventSequenceState.CLAIMED)
+            def _on_pic_click(_g, n_press, _x, _y):
                 self._raise_card(card)
                 if n_press == 2:
                     _toggle_zoom()
@@ -1844,8 +1840,7 @@ class DesktopCanvasApp(_GtkAppBase):
             body_lbl.set_xalign(0.0)
             body_lbl.set_max_width_chars(30)
             lbl_click = Gtk.GestureClick()
-            def _on_lbl_click(g, n_press, _x, _y):
-                g.set_state(Gtk.EventSequenceState.CLAIMED)
+            def _on_lbl_click(_g, n_press, _x, _y):
                 self._raise_card(card)
                 if n_press == 2 and kind == "link":
                     _spawn(["xdg-open", str(pin.get("target") or "")])

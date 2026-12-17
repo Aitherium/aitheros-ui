@@ -62,7 +62,7 @@ def test_note_prearms_wayland_keyboard_on_hover_and_claims_click():
     # Must pre-arm ON_DEMAND on pointer hover over note card so Wayland grants wl_keyboard on first click
     note_fn = src.split("def _mount_note(")[1].split("\n    def ")[0]
     assert "EventControllerMotion" in note_fn, "_mount_note must pre-arm ON_DEMAND on pointer enter for Hyprland Wayland"
-    assert "EventSequenceState.CLAIMED" in note_fn, "_mount_note click must claim sequence so fixed_click never steals focus"
+    assert "PropagationPhase.CAPTURE" in note_fn, "_mount_note click must focus in CAPTURE phase without blocking child buttons"
 
 
 def test_pin_card_supports_body_drag_zoom_and_clipboard_copy():
@@ -81,5 +81,5 @@ def test_pin_card_supports_body_drag_zoom_and_clipboard_copy():
     # Verify drag attaches to image/body as well as header
     assert "pic" in pin_fn and "drag" in pin_fn
     drag_fn = src.split("def _attach_physics_drag(")[1].split("\n    def ")[0]
-    assert "EventSequenceState.CLAIMED" in drag_fn, "Card drag must claim gesture so globe/ink never steals it"
+    assert "_raise_card(" in drag_fn, "Card drag must raise card to front"
     assert "min_x" not in drag_fn or "240.0" not in drag_fn, "Cards should be freely draggable across the canvas"
