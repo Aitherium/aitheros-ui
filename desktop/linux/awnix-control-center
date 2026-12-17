@@ -819,6 +819,20 @@ def toggle_wifi_radio(
     return {"ok": False, "enabled": not enable, "detail": msg}
 
 
+def toggle_bluetooth_radio(
+    enable: bool,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Enable or disable Bluetooth radio, unblocking rfkill soft-blocks when turning ON."""
+    if enable and shutil.which("rfkill"):
+        runner(["rfkill", "unblock", "bluetooth"], 2.0)
+    rc, out = runner(["bluetoothctl", "power", "on" if enable else "off"], 4.0)
+    if rc == 0 or (enable and "busy" in (out or "").lower()):
+        return {"ok": True, "enabled": enable, "detail": "Bluetooth turned ON." if enable else "Bluetooth turned OFF."}
+    msg = (out or "Failed to toggle Bluetooth radio").strip().splitlines()[-1][:120]
+    return {"ok": False, "enabled": not enable, "detail": msg}
+
+
 def _classify_wifi_error(raw_out: str, *, password_given: bool) -> Tuple[bool, bool, str]:
     """Return (needs_password, needs_enterprise, human_detail) from nmcli error text."""
     txt = (raw_out or "").strip()
@@ -4498,7 +4512,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 if bt["enabled"]:
                     tbtn.add_css_class("accent")
                 tbtn.set_hexpand(True)
-                tbtn.connect("clicked", lambda *_: (_launch_detached(["bluetoothctl", "power", "off" if bt["enabled"] else "on"]), GLib.timeout_add(500, lambda: (cache.refresh_async(), False)[1])))
+                tbtn.connect(
+                    "clicked",
+                    lambda *_, _en=(not bt["enabled"]): threading.Thread(
+                        target=lambda: (toggle_bluetooth_radio(_en), time.sleep(0.35), cache.refresh_async()),
+                        daemon=True,
+                    ).start(),
+                )
                 sbtn = Gtk.Button(label="Scan (8s)")
                 sbtn.add_css_class("cc-pill")
                 sbtn.connect("clicked", lambda *_: (threading.Thread(target=lambda: (_run_cmd(["bluetoothctl", "--timeout", "8", "scan", "on"], timeout=10.0), cache.refresh_async()), daemon=True).start()))
