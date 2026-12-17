@@ -41,11 +41,17 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
+import zlib
 
 DEFAULT_REPO_URL = "https://github.com/Aitherium/aitheros-ui.git"
 DEFAULT_BRANCH = "main"
 DEFAULT_AWDIVE_REPO_URL = "https://github.com/Aitherium/awdive.git"
 DEFAULT_AWDIVE_BRANCH = "main"
+DEFAULT_UPRIZEOS_WEB_TAR_URL = (
+    "https://github.com/Aitherium/uprizeos/releases/download/uprizeos-web-latest/uprizeos-web.tar.gz"
+)
+DEFAULT_UPRIZEOS_WEB_SHA_URL = f"{DEFAULT_UPRIZEOS_WEB_TAR_URL}.sha256"
+UPRIZEOS_WEB_DIR_NAME = "uprizeos-web"
 EXIT_OFFLINE = 2
 RING_DEFAULT_BRANCHES: Dict[str, str] = {
     "anchor": "main",
@@ -224,7 +230,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         ),
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
-    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service"})),
+    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service"})),
     ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
     ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
@@ -976,6 +982,10 @@ def load_config(
         "git_timeout_s": 45,
         "manage_services": True,
         "bootc_auto_switch": False,
+        "uprizeos_web_enabled": True,
+        "uprizeos_web_url": DEFAULT_UPRIZEOS_WEB_TAR_URL,
+        "uprizeos_web_sha_url": "",
+        "uprizeos_web_local_dir": "",
         "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
     }
 
@@ -1002,6 +1012,10 @@ def load_config(
             "git_timeout_s",
             "manage_services",
             "bootc_auto_switch",
+            "uprizeos_web_enabled",
+            "uprizeos_web_url",
+            "uprizeos_web_sha_url",
+            "uprizeos_web_local_dir",
         ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
@@ -1024,6 +1038,10 @@ def load_config(
         "git_timeout_s",
         "manage_services",
         "bootc_auto_switch",
+        "uprizeos_web_enabled",
+        "uprizeos_web_url",
+        "uprizeos_web_sha_url",
+        "uprizeos_web_local_dir",
     ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
@@ -1036,6 +1054,12 @@ def load_config(
         cfg["enabled"] = False
     elif env_en in ("1", "true", "yes", "on"):
         cfg["enabled"] = True
+
+    env_uweb = (os.environ.get("AITHER_UPRIZEOS_WEB_ENABLED") or "").strip().lower()
+    if env_uweb in ("0", "false", "no", "off"):
+        cfg["uprizeos_web_enabled"] = False
+    elif env_uweb in ("1", "true", "yes", "on"):
+        cfg["uprizeos_web_enabled"] = True
 
     if os.environ.get("AITHER_UI_REPO"):
         cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
@@ -1056,6 +1080,12 @@ def load_config(
         cfg["repo_cache_dir"] = str(Path(os.environ["AITHER_UI_CACHE_DIR"]).expanduser())
     if os.environ.get("AITHER_FLEET_HEARTBEAT_URL"):
         cfg["heartbeat_url"] = os.environ["AITHER_FLEET_HEARTBEAT_URL"].strip()
+    if os.environ.get("AITHER_UPRIZEOS_WEB_URL"):
+        cfg["uprizeos_web_url"] = os.environ["AITHER_UPRIZEOS_WEB_URL"].strip()
+    if os.environ.get("AITHER_UPRIZEOS_WEB_SHA_URL"):
+        cfg["uprizeos_web_sha_url"] = os.environ["AITHER_UPRIZEOS_WEB_SHA_URL"].strip()
+    if os.environ.get("AITHER_UPRIZEOS_WEB_DIR"):
+        cfg["uprizeos_web_local_dir"] = os.environ["AITHER_UPRIZEOS_WEB_DIR"].strip()
 
     if monorepo_dir is not None:
         cfg["monorepo_dir"] = str(Path(monorepo_dir).expanduser())
@@ -1166,6 +1196,7 @@ def load_config(
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["manage_services"] = bool(cfg["manage_services"])
     cfg["bootc_auto_switch"] = bool(cfg["bootc_auto_switch"])
+    cfg["uprizeos_web_enabled"] = bool(cfg["uprizeos_web_enabled"])
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
     cfg["tenant"] = tenant_slug
     cfg["tenant_id"] = tenant_id
@@ -1539,22 +1570,17 @@ def _resolve_pack_api_base(cfg: Dict[str, Any]) -> str:
     return raw.rstrip("/")
 
 
-def _safe_extract_tar_gz_strip_top(
+def _read_safe_tar_gz_strip_top(
     tar_bytes: bytes,
-    dest_dir: Path,
     *,
-    dry_run: bool = False,
-) -> Tuple[List[str], int]:
-    """Safely extract a gzipped tarball stripping a single top-level directory prefix.
+    normalize: bool = True,
+) -> List[Tuple[str, bytes]]:
+    """Safely read gzipped tarball entries, stripping a single top-level directory prefix.
 
     Rejects symlinks, hardlinks, device nodes, absolute paths, and ``..`` traversal.
-    Returns ``(changed_rel_paths, unchanged_count)``.
     """
-    changed: List[str] = []
-    unchanged = 0
-    dest_resolved = dest_dir.resolve() if dest_dir.exists() else dest_dir.parent.resolve() / dest_dir.name
     entries: List[Tuple[str, bytes]] = []
-
+    virtual_root = Path("/_tar_safe_root")
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
         members = tf.getmembers()
         raw_parts: List[List[str]] = []
@@ -1577,18 +1603,41 @@ def _safe_extract_tar_gz_strip_top(
             parts = [p for p in m.name.replace("\\", "/").split("/") if p and p != "."]
             if strip_top:
                 parts = parts[1:]
-            if not parts:
+            if not parts or any(p in (".", "..") for p in parts):
                 continue
             rel = "/".join(parts)
-            target = (dest_dir / rel).resolve()
-            try:
-                target.relative_to(dest_resolved)
-            except ValueError as exc:
-                raise ValueError(f"Escaped target dir in tar: {m.name}") from exc
+            # Validate relative containment without requiring dest_dir to pre-exist.
+            if not (virtual_root / rel).as_posix().startswith(virtual_root.as_posix() + "/"):
+                raise ValueError(f"Escaped target dir in tar: {m.name}")
             fobj = tf.extractfile(m)
             data = fobj.read() if fobj is not None else b""
-            data = _normalize_bytes(data, Path(rel))
+            if normalize:
+                data = _normalize_bytes(data, Path(rel))
             entries.append((rel, data))
+    return entries
+
+
+def _safe_extract_tar_gz_strip_top(
+    tar_bytes: bytes,
+    dest_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> Tuple[List[str], int]:
+    """Safely extract a gzipped tarball stripping a single top-level directory prefix.
+
+    Rejects symlinks, hardlinks, device nodes, absolute paths, and ``..`` traversal.
+    Returns ``(changed_rel_paths, unchanged_count)``.
+    """
+    changed: List[str] = []
+    unchanged = 0
+    dest_resolved = dest_dir.resolve() if dest_dir.exists() else dest_dir.parent.resolve() / dest_dir.name
+    entries = _read_safe_tar_gz_strip_top(tar_bytes, normalize=True)
+    for rel, _data in entries:
+        target = (dest_dir / rel).resolve()
+        try:
+            target.relative_to(dest_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Escaped target dir in tar: {rel}") from exc
 
     for rel, data in entries:
         dst = dest_dir / rel
@@ -1603,6 +1652,509 @@ def _safe_extract_tar_gz_strip_top(
         if not dry_run:
             _atomic_write_bytes(dst, data, mode=0o644)
     return changed, unchanged
+
+
+def _parse_sha256_text(text: str) -> str:
+    """Parse a 64-hex SHA-256 digest from sha256sum output or raw hex text."""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        tok = s.split()[0]
+        if re.fullmatch(r"[0-9a-fA-F]{64}", tok):
+            return tok.lower()
+    return ""
+
+
+def _collect_plain_dir_map(src_root: Path, *, skip_hidden_ds: bool = True) -> Dict[str, bytes]:
+    """Collect plain non-symlink files from *src_root* keyed by POSIX relative path."""
+    out: Dict[str, bytes] = {}
+    if not src_root.is_dir() or src_root.is_symlink():
+        return out
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_PACK_DIRS and not (Path(dirpath) / d).is_symlink())
+        for name in sorted(filenames):
+            if skip_hidden_ds and name == ".DS_Store":
+                continue
+            src = Path(dirpath) / name
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(src_root).as_posix()
+            out[rel] = src.read_bytes()
+    return out
+
+
+def _snapshot_digest(files_map: Dict[str, bytes]) -> str:
+    """Return a deterministic SHA-256 digest representing all relative paths and contents."""
+    h = hashlib.sha256()
+    for rel in sorted(files_map):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(_sha256(files_map[rel]).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _diff_dir_against_map(files_map: Dict[str, bytes], dst_root: Path) -> Tuple[List[str], List[str], int]:
+    """Compare desired *files_map* against *dst_root*; return ``(changed_rels, removed_rels, unchanged_count)``."""
+    existing_hashes: Dict[str, str] = {}
+    removed_rels: List[str] = []
+    if dst_root.is_dir() and not dst_root.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(dst_root):
+            kept_dirs: List[str] = []
+            for d in sorted(dirnames):
+                dp = Path(dirpath) / d
+                if dp.is_symlink():
+                    removed_rels.append(dp.relative_to(dst_root).as_posix())
+                else:
+                    kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+            for name in sorted(filenames):
+                fp = Path(dirpath) / name
+                rel = fp.relative_to(dst_root).as_posix()
+                if fp.is_symlink() or not fp.is_file():
+                    removed_rels.append(rel)
+                    continue
+                try:
+                    existing_hashes[rel] = _sha256(fp.read_bytes())
+                except OSError:
+                    existing_hashes[rel] = ""
+    elif dst_root.exists() or dst_root.is_symlink():
+        removed_rels.append(".")
+
+    changed_rels: List[str] = []
+    unchanged_count = 0
+    for rel in sorted(files_map):
+        if existing_hashes.get(rel) == _sha256(files_map[rel]):
+            unchanged_count += 1
+        else:
+            changed_rels.append(rel)
+    for rel in sorted(existing_hashes):
+        if rel not in files_map:
+            removed_rels.append(rel)
+    return changed_rels, removed_rels, unchanged_count
+
+
+def _atomic_swap_dir_from_map(files_map: Dict[str, bytes], dst_dir: Path) -> None:
+    """Populate a staging dir in ``dst_dir.parent`` and atomically swap it into ``dst_dir``."""
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{dst_dir.name}.", suffix=".staging", dir=str(dst_dir.parent)))
+    backup: Optional[Path] = None
+    try:
+        staging_resolved = staging.resolve()
+        for rel, data in sorted(files_map.items()):
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            resolved = target.resolve()
+            resolved.relative_to(staging_resolved)
+            target.write_bytes(data)
+            os.chmod(target, 0o644)
+        if not (staging / "index.html").is_file():
+            raise ValueError("Refusing atomic swap: staging bundle missing index.html")
+        os.chmod(staging, 0o755)
+
+        if dst_dir.is_symlink():
+            dst_dir.unlink()
+            os.replace(staging, dst_dir)
+        elif dst_dir.exists():
+            backup = dst_dir.parent / f".{dst_dir.name}.bak.{os.getpid()}.{time.monotonic_ns()}"
+            os.replace(dst_dir, backup)
+            try:
+                os.replace(staging, dst_dir)
+            except Exception:
+                if backup.exists() and not dst_dir.exists():
+                    os.replace(backup, dst_dir)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+        else:
+            os.replace(staging, dst_dir)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def sync_uprizeos_web(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    local_out_dir: Optional[Path] = None,
+    allow_remote: bool = True,
+    tar_url: str = DEFAULT_UPRIZEOS_WEB_TAR_URL,
+    sha_url: Optional[str] = None,
+    timeout_s: int = 30,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically converge ``~/.local/share/awnix/uprizeos-web/`` from local ``out/`` or remote release tarball.
+
+    Prefers local ``~/dev/uprizeos/out/index.html`` when present. Otherwise, when ``allow_remote`` is True,
+    downloads ``uprizeos-web.tar.gz`` (+ optional ``.sha256`` sidecar verification) and swaps atomically.
+    Never modifies or deletes an existing bundle on network errors, verification mismatches, or invalid archives.
+    """
+    h = _home(home)
+    dst_dir = h / ".local" / "share" / "awnix" / UPRIZEOS_WEB_DIR_NAME
+    meta_path = dst_dir.parent / ".uprizeos-web-state.json"
+    preserved_existing = (dst_dir / "index.html").is_file()
+
+    env_local = (os.environ.get("AITHER_UPRIZEOS_WEB_DIR") or "").strip()
+    local_candidates: List[Path] = []
+    if local_out_dir is not None:
+        local_candidates.append(Path(local_out_dir).expanduser())
+    elif env_local:
+        local_candidates.append(Path(env_local).expanduser())
+    else:
+        local_candidates.extend([
+            h / "dev" / "uprizeos" / "out",
+            h / "occupysaas-dev" / "uprizeos" / "out",
+        ])
+
+    local_src: Optional[Path] = None
+    for cand in local_candidates:
+        try:
+            if cand.is_dir() and (cand / "index.html").is_file():
+                local_src = cand.resolve()
+                break
+        except OSError:
+            continue
+
+    if local_src is not None:
+        files_map = _collect_plain_dir_map(local_src)
+        if "index.html" not in files_map:
+            return {
+                "mode": "local",
+                "status": "error",
+                "source": str(local_src),
+                "dest": str(dst_dir),
+                "changed": False,
+                "changed_files": [],
+                "removed_files": [],
+                "preserved_existing": preserved_existing,
+                "error": "missing_index_html",
+            }
+        changed_rels, removed_rels, unchanged_count = _diff_dir_against_map(files_map, dst_dir)
+        digest = _snapshot_digest(files_map)
+        if not changed_rels and not removed_rels:
+            return {
+                "mode": "local",
+                "status": "up_to_date",
+                "source": str(local_src),
+                "dest": str(dst_dir),
+                "changed": False,
+                "changed_files": [],
+                "removed_files": [],
+                "unchanged_count": unchanged_count,
+                "file_count": len(files_map),
+                "bundle_digest": digest,
+                "preserved_existing": True,
+            }
+        if dry_run:
+            return {
+                "mode": "local",
+                "status": "would_converge",
+                "source": str(local_src),
+                "dest": str(dst_dir),
+                "changed": True,
+                "changed_files": changed_rels,
+                "removed_files": removed_rels,
+                "unchanged_count": unchanged_count,
+                "file_count": len(files_map),
+                "bundle_digest": digest,
+                "preserved_existing": preserved_existing,
+            }
+        _atomic_swap_dir_from_map(files_map, dst_dir)
+        _atomic_write_json(
+            meta_path,
+            {
+                "mode": "local",
+                "source": str(local_src),
+                "bundle_digest": digest,
+                "file_count": len(files_map),
+                "updated_at": now_iso(),
+            },
+        )
+        return {
+            "mode": "local",
+            "status": "converged",
+            "source": str(local_src),
+            "dest": str(dst_dir),
+            "changed": True,
+            "changed_files": changed_rels,
+            "removed_files": removed_rels,
+            "unchanged_count": unchanged_count,
+            "file_count": len(files_map),
+            "bundle_digest": digest,
+            "preserved_existing": True,
+        }
+
+    tar_url_clean = (tar_url or "").strip()
+    if not allow_remote or not tar_url_clean:
+        return {
+            "mode": "skipped",
+            "status": "skipped_local_only" if not allow_remote else "unconfigured",
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+        }
+
+    if http_opener is None and os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return {
+            "mode": "remote",
+            "status": "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": "AITHER_TEST_OFFLINE=1",
+        }
+
+    opener = http_opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+    effective_sha_url = (f"{tar_url_clean}.sha256" if sha_url is None else sha_url).strip()
+
+    def _download(url: str, req_timeout: float) -> Tuple[int, bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-fleet-checkin/1.0"})
+        with opener(req, req_timeout) as resp:
+            return int(getattr(resp, "status", 200)), resp.read()
+
+    expected_sha = ""
+    if effective_sha_url:
+        try:
+            sha_status, sha_raw = _download(effective_sha_url, min(float(timeout_s), 15.0))
+            if 200 <= sha_status < 300:
+                expected_sha = _parse_sha256_text(sha_raw.decode("utf-8", errors="replace"))
+                if not expected_sha:
+                    return {
+                        "mode": "remote",
+                        "status": "error",
+                        "url": tar_url_clean,
+                        "sha_url": effective_sha_url,
+                        "dest": str(dst_dir),
+                        "changed": False,
+                        "changed_files": [],
+                        "removed_files": [],
+                        "preserved_existing": preserved_existing,
+                        "error": "invalid_sha256_sidecar",
+                    }
+            elif sha_status != 404:
+                return {
+                    "mode": "remote",
+                    "status": "offline",
+                    "url": tar_url_clean,
+                    "sha_url": effective_sha_url,
+                    "dest": str(dst_dir),
+                    "changed": False,
+                    "changed_files": [],
+                    "removed_files": [],
+                    "preserved_existing": preserved_existing,
+                    "error": f"sha256_http_{sha_status}",
+                }
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return {
+                    "mode": "remote",
+                    "status": "offline",
+                    "url": tar_url_clean,
+                    "sha_url": effective_sha_url,
+                    "dest": str(dst_dir),
+                    "changed": False,
+                    "changed_files": [],
+                    "removed_files": [],
+                    "preserved_existing": preserved_existing,
+                    "error": f"sha256_http_{exc.code}",
+                }
+        except Exception as exc:
+            return {
+                "mode": "remote",
+                "status": "offline",
+                "url": tar_url_clean,
+                "sha_url": effective_sha_url,
+                "dest": str(dst_dir),
+                "changed": False,
+                "changed_files": [],
+                "removed_files": [],
+                "preserved_existing": preserved_existing,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    if expected_sha and preserved_existing:
+        meta = _read_json_dict(meta_path)
+        if meta.get("tar_sha256") == expected_sha:
+            cur_map = _collect_plain_dir_map(dst_dir)
+            cur_digest = _snapshot_digest(cur_map)
+            if cur_digest == meta.get("bundle_digest"):
+                return {
+                    "mode": "remote",
+                    "status": "up_to_date",
+                    "url": tar_url_clean,
+                    "sha256": expected_sha,
+                    "dest": str(dst_dir),
+                    "changed": False,
+                    "changed_files": [],
+                    "removed_files": [],
+                    "unchanged_count": len(cur_map),
+                    "file_count": len(cur_map),
+                    "bundle_digest": cur_digest,
+                    "preserved_existing": True,
+                }
+
+    try:
+        tar_status, tar_bytes = _download(tar_url_clean, float(timeout_s))
+    except urllib.error.HTTPError as exc:
+        return {
+            "mode": "remote",
+            "status": "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": f"http_{exc.code}",
+        }
+    except Exception as exc:
+        return {
+            "mode": "remote",
+            "status": "offline",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if not (200 <= tar_status < 300):
+        return {
+            "mode": "remote",
+            "status": "offline" if tar_status >= 500 or tar_status == 404 else "error",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": f"http_{tar_status}",
+        }
+
+    got_sha = _sha256(tar_bytes)
+    if expected_sha and got_sha != expected_sha:
+        return {
+            "mode": "remote",
+            "status": "error",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": f"sha256_mismatch expected={expected_sha[:12]} got={got_sha[:12]}",
+        }
+
+    try:
+        entries = _read_safe_tar_gz_strip_top(tar_bytes, normalize=False)
+    except (ValueError, tarfile.TarError, EOFError, OSError, zlib.error) as exc:
+        return {
+            "mode": "remote",
+            "status": "error",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": f"invalid_archive: {exc}",
+        }
+
+    files_map = dict(entries)
+    if "index.html" not in files_map:
+        return {
+            "mode": "remote",
+            "status": "error",
+            "url": tar_url_clean,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "preserved_existing": preserved_existing,
+            "error": "missing_index_html",
+        }
+
+    changed_rels, removed_rels, unchanged_count = _diff_dir_against_map(files_map, dst_dir)
+    digest = _snapshot_digest(files_map)
+    if not changed_rels and not removed_rels:
+        if not dry_run:
+            _atomic_write_json(
+                meta_path,
+                {
+                    "mode": "remote",
+                    "url": tar_url_clean,
+                    "tar_sha256": got_sha,
+                    "bundle_digest": digest,
+                    "file_count": len(files_map),
+                    "updated_at": now_iso(),
+                },
+            )
+        return {
+            "mode": "remote",
+            "status": "up_to_date",
+            "url": tar_url_clean,
+            "sha256": got_sha,
+            "dest": str(dst_dir),
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+            "unchanged_count": unchanged_count,
+            "file_count": len(files_map),
+            "bundle_digest": digest,
+            "preserved_existing": True,
+        }
+
+    if dry_run:
+        return {
+            "mode": "remote",
+            "status": "would_converge",
+            "url": tar_url_clean,
+            "sha256": got_sha,
+            "dest": str(dst_dir),
+            "changed": True,
+            "changed_files": changed_rels,
+            "removed_files": removed_rels,
+            "unchanged_count": unchanged_count,
+            "file_count": len(files_map),
+            "bundle_digest": digest,
+            "preserved_existing": preserved_existing,
+        }
+
+    _atomic_swap_dir_from_map(files_map, dst_dir)
+    _atomic_write_json(
+        meta_path,
+        {
+            "mode": "remote",
+            "url": tar_url_clean,
+            "tar_sha256": got_sha,
+            "bundle_digest": digest,
+            "file_count": len(files_map),
+            "updated_at": now_iso(),
+        },
+    )
+    return {
+        "mode": "remote",
+        "status": "converged",
+        "url": tar_url_clean,
+        "sha256": got_sha,
+        "dest": str(dst_dir),
+        "changed": True,
+        "changed_files": changed_rels,
+        "removed_files": removed_rels,
+        "unchanged_count": unchanged_count,
+        "file_count": len(files_map),
+        "bundle_digest": digest,
+        "preserved_existing": True,
+    }
 
 
 def _sync_dir_atomic(src_root: Path, dst_root: Path, *, dry_run: bool = False) -> Tuple[List[str], int]:
@@ -2166,6 +2718,7 @@ def run_checkin(
     run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
     heartbeat_fn: Callable[[str, Dict[str, Any], float], Tuple[bool, str]] = _default_send_heartbeat,
     http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one idempotent pull-and-converge checkin pass.
@@ -2209,6 +2762,7 @@ def run_checkin(
         awzeal_snap = check_awzeal_posture(h, cfg, dry_run=True, probe_fn=awzeal_probe_fn)
         bootc_snap = check_bootc_lane(cfg, dry_run=True, converge_os=False, approved=False, run_cmd=run_cmd)
         packs_snap, skills_snap = sync_tenant_packs_and_skills(h, cfg, dry_run=True, http_opener=http_opener)
+        uprizeos_web_snap = sync_uprizeos_web(h, dry_run=True, allow_remote=False)
         receipt = {
             "ok": True,
             "status": "approval_required",
@@ -2229,6 +2783,7 @@ def run_checkin(
             "unchanged_count": 0,
             "reloaded_units": [],
             "openaw_pack": pack_info,
+            "uprizeos_web": uprizeos_web_snap,
             "packs": packs_snap,
             "skills": skills_snap,
             "awzeal": awzeal_snap,
@@ -2380,6 +2935,44 @@ def run_checkin(
             legacy_env_removed = True
             changed_files.append("environment.d/awconnect.conf(would-remove)")
 
+    is_remote_checkin = str(cfg.get("repo_url") or "").startswith(("http://", "https://", "git@"))
+    allow_remote_uprize_web = bool(
+        cfg.get("uprizeos_web_enabled", True)
+        and (
+            (source_dir is None and is_remote_checkin)
+            or bool(os.environ.get("AITHER_UPRIZEOS_WEB_URL"))
+            or uprizeos_web_opener is not None
+        )
+    )
+    local_web_override = (
+        Path(str(cfg["uprizeos_web_local_dir"])).expanduser()
+        if str(cfg.get("uprizeos_web_local_dir") or "").strip()
+        else None
+    )
+    if cfg.get("uprizeos_web_enabled", True):
+        uprizeos_web_sync = sync_uprizeos_web(
+            h,
+            dry_run=dry_run,
+            local_out_dir=local_web_override,
+            allow_remote=allow_remote_uprize_web,
+            tar_url=str(cfg.get("uprizeos_web_url") or DEFAULT_UPRIZEOS_WEB_TAR_URL),
+            sha_url=(
+                str(cfg["uprizeos_web_sha_url"]).strip()
+                if str(cfg.get("uprizeos_web_sha_url") or "").strip()
+                else None
+            ),
+            timeout_s=int(cfg.get("git_timeout_s") or 45),
+            http_opener=uprizeos_web_opener,
+        )
+    else:
+        uprizeos_web_sync = {
+            "mode": "disabled",
+            "status": "disabled",
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+        }
+
     reloaded_units: List[str] = []
     aither_one_active: Optional[bool] = None
 
@@ -2530,8 +3123,12 @@ def run_checkin(
                 run_cmd(["systemctl", "--user", "restart", "awnix-fleet-checkin-wake.service"], timeout=10, env=s_env)
                 reloaded_units.append("awnix-fleet-checkin-wake.service")
 
+        restart_triggers = set(changed_names)
+        if uprizeos_web_sync.get("changed"):
+            restart_triggers.add("uprizeos-web")
+
         for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
-            if not (changed_names & triggers):
+            if not (restart_triggers & triggers):
                 continue
             rc_u, out_u, _ = run_cmd(["systemctl", "--user", "is-active", unit_name], timeout=10, env=s_env)
             if rc_u == 0 and out_u.strip() == "active":
@@ -2655,7 +3252,6 @@ def run_checkin(
         changed_files.append(f"loras/{lname}")
 
     awdive_repo_cfg = str(cfg.get("awdive_repo_url") or "").strip()
-    is_remote_checkin = str(cfg.get("repo_url") or "").startswith(("http://", "https://", "git@"))
     if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin):
         awdive_sync = sync_awdive(
             h,
@@ -2690,6 +3286,7 @@ def run_checkin(
 
     any_plane_changed = bool(
         changed_files
+        or uprizeos_web_sync.get("changed")
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
         or bootc_lane.get("switched")
@@ -2720,6 +3317,7 @@ def run_checkin(
         "reloaded_units": reloaded_units,
         "aither_one_active": aither_one_active,
         "openaw_pack": pack_info,
+        "uprizeos_web": uprizeos_web_sync,
         "packs": packs_sync,
         "skills": skills_sync,
         "awzeal": awzeal_posture,

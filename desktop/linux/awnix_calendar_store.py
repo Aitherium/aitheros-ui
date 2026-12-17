@@ -369,7 +369,7 @@ class CalendarStore:
             days = []
         d["days"] = days
         d["enabled"] = bool(d["enabled"])
-        d["snoozed"] = float(d.get("snooze_until") or 0) > time.time()
+        d["snoozed"] = float(d.get("snooze_until") or 0) > now_dt.timestamp()
         d["next_in_sec"] = self._alarm_next_seconds(d, now_dt) if d["enabled"] else -1
         return d
 

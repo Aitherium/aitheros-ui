@@ -557,8 +557,14 @@ def test_uprize_desktop_local_first_server_and_pages_fallback(tmp_path: Path, mo
     monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
     ud = _load("awnix_uprize_local_srv_test", "awnix-uprize-desktop")
     assert ud.DEFAULT_UPRIZE_URL == "" or "uprize.aitherium.com" not in ud.DEFAULT_UPRIZE_URL
-    assert ud.GITHUB_PAGES_UPRIZE_URL == "https://aitherium.github.io/uprizeos/"
+    assert ud.GITHUB_PAGES_UPRIZE_URL == "https://uprize.aitherium.com/"
+    assert ud.GITHUB_PAGES_FALLBACK_URL == "https://aitherium.github.io/uprizeos/"
     assert ud.GITHUB_PAGES_MIRROR_URL == "https://aitherium.com/uprize/"
+    assert ud.GITHUB_PAGES_URLS == (
+        "https://uprize.aitherium.com/",
+        "https://aitherium.github.io/uprizeos/",
+        "https://aitherium.com/uprize/",
+    )
     assert ud._is_maintenance_text("Aitherium\nthis service is restarting...") is True
     assert ud._is_maintenance_text("UprizeOS Spatial AI Desktop") is False
 
@@ -577,8 +583,14 @@ def test_uprize_desktop_local_first_server_and_pages_fallback(tmp_path: Path, mo
         mode, url = ud.resolve_uprize_target("", web_dir=web_dir, local_server_url=base, remote_probe_fn=lambda _u: False)
         assert mode == "local" and url == base
 
-        mode_p, url_p = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda u: "github.io" in u)
+        mode_p, url_p = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda u: "uprize.aitherium.com" in u)
         assert mode_p == "pages" and url_p == ud.GITHUB_PAGES_UPRIZE_URL
+
+        mode_fb, url_fb = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda u: "github.io" in u)
+        assert mode_fb == "pages" and url_fb == "https://aitherium.github.io/uprizeos/"
+
+        mode_m, url_m = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda u: "aitherium.com/uprize" in u)
+        assert mode_m == "pages" and url_m == ud.GITHUB_PAGES_MIRROR_URL
 
         mode_n, url_n = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda _u: False)
         assert mode_n == "native" and url_n == ""
@@ -608,3 +620,313 @@ def test_uprize_desktop_local_first_server_and_pages_fallback(tmp_path: Path, mo
             assert len(gen["actions"]) >= 1
     finally:
         srv.stop()
+
+
+def _make_uprizeos_tar_gz(files: Dict[str, bytes], *, symlink_name: str = "") -> bytes:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+        if symlink_name:
+            sinfo = tarfile.TarInfo(name=symlink_name)
+            sinfo.type = tarfile.SYMTYPE
+            sinfo.linkname = "/etc/passwd"
+            tf.addfile(sinfo)
+    return buf.getvalue()
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, body: bytes, headers: Dict[str, str] | None = None):
+        self.status = status
+        self._body = body
+        self.headers = headers or {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+def test_fleet_checkin_syncs_uprizeos_web_from_local_out_atomically(tmp_path: Path):
+    fc = _load("awnix_fc_uprize_local_test", "awnix-fleet-checkin")
+    fake_home = tmp_path / "home"
+    out_dir = fake_home / "dev" / "uprizeos" / "out"
+    (out_dir / "_next" / "static" / "chunks").mkdir(parents=True)
+    (out_dir / "index.html").write_text("<html>v1</html>", encoding="utf-8")
+    (out_dir / "_next" / "static" / "chunks" / "chunk-v1.js").write_text("console.log('v1');", encoding="utf-8")
+    (out_dir / ".nojekyll").write_bytes(b"")
+
+    res1 = fc.sync_uprizeos_web(fake_home, allow_remote=False)
+    dst_dir = fake_home / ".local" / "share" / "awnix" / "uprizeos-web"
+    assert res1["mode"] == "local"
+    assert res1["status"] == "converged"
+    assert res1["changed"] is True
+    assert (dst_dir / "index.html").read_text(encoding="utf-8") == "<html>v1</html>"
+    assert (dst_dir / "_next" / "static" / "chunks" / "chunk-v1.js").is_file()
+    assert (dst_dir / ".nojekyll").is_file()
+
+    # Idempotent second pass makes zero changes
+    res2 = fc.sync_uprizeos_web(fake_home, allow_remote=False)
+    assert res2["status"] == "up_to_date"
+    assert res2["changed"] is False
+    assert res2["changed_files"] == []
+
+    # Rebuilding out/ replaces chunk hash and prunes stale v1 chunk atomically
+    (out_dir / "_next" / "static" / "chunks" / "chunk-v1.js").unlink()
+    (out_dir / "_next" / "static" / "chunks" / "chunk-v2.js").write_text("console.log('v2');", encoding="utf-8")
+    (out_dir / "index.html").write_text("<html>v2</html>", encoding="utf-8")
+    res3 = fc.sync_uprizeos_web(fake_home, allow_remote=False)
+    assert res3["status"] == "converged"
+    assert res3["changed"] is True
+    assert "index.html" in res3["changed_files"]
+    assert "_next/static/chunks/chunk-v1.js" in res3["removed_files"]
+    assert (dst_dir / "index.html").read_text(encoding="utf-8") == "<html>v2</html>"
+    assert (dst_dir / "_next" / "static" / "chunks" / "chunk-v2.js").is_file()
+    assert not (dst_dir / "_next" / "static" / "chunks" / "chunk-v1.js").exists()
+
+
+def test_fleet_checkin_syncs_uprizeos_web_from_release_tarball_and_offline_resilience(tmp_path: Path):
+    import hashlib
+    import urllib.error
+
+    fc = _load("awnix_fc_uprize_remote_test", "awnix-fleet-checkin")
+    fake_home = tmp_path / "home"
+    dst_dir = fake_home / ".local" / "share" / "awnix" / "uprizeos-web"
+
+    tar_v1 = _make_uprizeos_tar_gz(
+        {
+            "uprizeos-web/index.html": b"<html>remote-v1</html>",
+            "uprizeos-web/_next/static/chunks/app-v1.js": b"window.__V=1;",
+        }
+    )
+    sha_v1 = hashlib.sha256(tar_v1).hexdigest()
+    requested_urls: List[str] = []
+
+    def opener_v1(req, _timeout):
+        url = req.full_url
+        requested_urls.append(url)
+        if url == fc.DEFAULT_UPRIZEOS_WEB_SHA_URL:
+            return _FakeHttpResponse(200, f"{sha_v1}  uprizeos-web.tar.gz\n".encode("utf-8"))
+        if url == fc.DEFAULT_UPRIZEOS_WEB_TAR_URL:
+            return _FakeHttpResponse(200, tar_v1)
+        raise AssertionError(f"unexpected url: {url}")
+
+    # 1. Remote tarball + .sha256 verification converges atomically (stripping top dir)
+    r1 = fc.sync_uprizeos_web(fake_home, http_opener=opener_v1)
+    assert r1["mode"] == "remote"
+    assert r1["status"] == "converged"
+    assert r1["changed"] is True
+    assert r1["sha256"] == sha_v1
+    assert (dst_dir / "index.html").read_bytes() == b"<html>remote-v1</html>"
+    assert (dst_dir / "_next" / "static" / "chunks" / "app-v1.js").read_bytes() == b"window.__V=1;"
+
+    # 2. Second pass sees matching .sha256 and skips tarball download completely
+    requested_urls.clear()
+    r2 = fc.sync_uprizeos_web(fake_home, http_opener=opener_v1)
+    assert r2["status"] == "up_to_date"
+    assert r2["changed"] is False
+    assert requested_urls == [fc.DEFAULT_UPRIZEOS_WEB_SHA_URL]
+
+    # 3. SHA-256 mismatch fails closed and preserves existing bundle untouched
+    bad_tar = _make_uprizeos_tar_gz({"./index.html": b"<html>tampered</html>"})
+
+    def opener_bad_sha(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            return _FakeHttpResponse(200, f"{'0' * 64}  uprizeos-web.tar.gz\n".encode("utf-8"))
+        return _FakeHttpResponse(200, bad_tar)
+
+    r_bad_sha = fc.sync_uprizeos_web(fake_home, http_opener=opener_bad_sha)
+    assert r_bad_sha["status"] == "error"
+    assert r_bad_sha["changed"] is False
+    assert r_bad_sha["preserved_existing"] is True
+    assert "sha256_mismatch" in r_bad_sha["error"]
+    assert (dst_dir / "index.html").read_bytes() == b"<html>remote-v1</html>"
+
+    # 4. Unsafe archive (symlink / traversal / missing index.html) fails closed & preserves existing bundle
+    evil_tar = _make_uprizeos_tar_gz({"./index.html": b"<html>ok</html>"}, symlink_name="./leak")
+
+    def opener_evil(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        return _FakeHttpResponse(200, evil_tar)
+
+    r_evil = fc.sync_uprizeos_web(fake_home, http_opener=opener_evil)
+    assert r_evil["status"] == "error"
+    assert r_evil["changed"] is False
+    assert (dst_dir / "index.html").read_bytes() == b"<html>remote-v1</html>"
+
+    # 5. Offline / network error preserves existing bundle untouched
+    def opener_offline(req, _timeout):
+        raise urllib.error.URLError("network unreachable")
+
+    r_off = fc.sync_uprizeos_web(fake_home, http_opener=opener_offline)
+    assert r_off["status"] == "offline"
+    assert r_off["changed"] is False
+    assert r_off["preserved_existing"] is True
+    assert (dst_dir / "index.html").read_bytes() == b"<html>remote-v1</html>"
+
+    # 6. Flat tarball layout without .sha256 sidecar (HTTP 404) still converges cleanly & prunes old chunks
+    tar_v2 = _make_uprizeos_tar_gz(
+        {
+            "./index.html": b"<html>remote-v2</html>",
+            "./_next/static/chunks/app-v2.js": b"window.__V=2;",
+        }
+    )
+
+    def opener_v2_no_sha(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        return _FakeHttpResponse(200, tar_v2)
+
+    r_v2 = fc.sync_uprizeos_web(fake_home, http_opener=opener_v2_no_sha)
+    assert r_v2["status"] == "converged"
+    assert r_v2["changed"] is True
+    assert (dst_dir / "index.html").read_bytes() == b"<html>remote-v2</html>"
+    assert (dst_dir / "_next" / "static" / "chunks" / "app-v2.js").is_file()
+    assert not (dst_dir / "_next" / "static" / "chunks" / "app-v1.js").exists()
+
+
+def test_fleet_checkin_restarts_uprize_desktop_only_when_active_and_web_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import hashlib
+    import urllib.error
+
+    fc = _load("awnix_fc_uprize_restart_test", "awnix-fleet-checkin")
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "awnix").mkdir(parents=True)
+    desktop_cfg = fake_home / ".config" / "awnix" / "desktop.json"
+    desktop_cfg.write_text(json.dumps({"layout_mode": "command", "top_bar_mode": "single"}), encoding="utf-8")
+
+    src_repo = tmp_path / "src-aitheros-ui"
+    (src_repo / "desktop" / "linux").mkdir(parents=True)
+    (src_repo / "desktop" / "linux" / "awnix-uprize-desktop").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (src_repo / "desktop" / "linux" / "awnix-uprize-desktop.service").write_text("[Unit]\nDescription=Uprize\n", encoding="utf-8")
+
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    monkeypatch.delenv("AITHER_FLEET_RING", raising=False)
+    monkeypatch.setenv("AITHER_UPRIZEOS_WEB_ENABLED", "1")
+    monkeypatch.setattr(fc.shutil, "which", lambda cmd: "/usr/bin/systemctl" if cmd == "systemctl" else None)
+
+    uprize_active = {"value": True}
+    restarted_units: List[str] = []
+
+    def fake_run_cmd(argv, timeout=45, env=None):
+        if argv and argv[0] == "systemctl":
+            if "is-active" in argv:
+                unit = argv[-1]
+                if unit == "awnix-uprize-desktop.service":
+                    return (0, "active", "") if uprize_active["value"] else (3, "inactive", "")
+                return (3, "inactive", "")
+            if "restart" in argv:
+                restarted_units.append(argv[-1])
+            return (0, "", "")
+        return fc._default_run_cmd(argv, timeout=timeout, env=env)
+
+    tar_v1 = _make_uprizeos_tar_gz({"uprizeos-web/index.html": b"<html>v1</html>"})
+    sha_v1 = hashlib.sha256(tar_v1).hexdigest()
+
+    def opener_ok(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            return _FakeHttpResponse(200, f"{sha_v1}\n".encode("utf-8"))
+        return _FakeHttpResponse(200, tar_v1)
+
+    # 1. Active awnix-uprize-desktop.service + changed bundle -> restarts once, preserves layout_mode
+    rc1, rec1 = fc.run_checkin(
+        trigger="manual",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        uprizeos_web_opener=opener_ok,
+        heartbeat_fn=lambda _u, _r, _t: (True, "http_200"),
+    )
+    assert rc1 == 0
+    assert rec1["uprizeos_web"]["status"] == "converged"
+    assert restarted_units.count("awnix-uprize-desktop.service") == 1
+    assert "awnix-uprize-desktop.service" in rec1["reloaded_units"]
+    assert json.loads(desktop_cfg.read_text(encoding="utf-8"))["layout_mode"] == "command"
+
+    # 2. Second run with unchanged bundle -> zero restart of awnix-uprize-desktop.service
+    restarted_units.clear()
+    rc2, rec2 = fc.run_checkin(
+        trigger="timer",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        uprizeos_web_opener=opener_ok,
+        heartbeat_fn=lambda _u, _r, _t: (True, "http_200"),
+    )
+    assert rc2 == 0
+    assert rec2["uprizeos_web"]["status"] == "up_to_date"
+    assert "awnix-uprize-desktop.service" not in restarted_units
+
+    # 3. Bundle changes while awnix-uprize-desktop.service is inactive -> NO restart
+    uprize_active["value"] = False
+    tar_v2 = _make_uprizeos_tar_gz({"uprizeos-web/index.html": b"<html>v2</html>"})
+    sha_v2 = hashlib.sha256(tar_v2).hexdigest()
+
+    def opener_v2(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            return _FakeHttpResponse(200, f"{sha_v2}\n".encode("utf-8"))
+        return _FakeHttpResponse(200, tar_v2)
+
+    restarted_units.clear()
+    rc3, rec3 = fc.run_checkin(
+        trigger="manual",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        uprizeos_web_opener=opener_v2,
+        heartbeat_fn=lambda _u, _r, _t: (True, "http_200"),
+    )
+    assert rc3 == 0
+    assert rec3["uprizeos_web"]["status"] == "converged"
+    assert "awnix-uprize-desktop.service" not in restarted_units
+
+    # 4. When service IS active and ONLY uprizeos-web changes, service restarts once
+    uprize_active["value"] = True
+    tar_v3 = _make_uprizeos_tar_gz({"uprizeos-web/index.html": b"<html>v3</html>"})
+    sha_v3 = hashlib.sha256(tar_v3).hexdigest()
+
+    def opener_v3(req, _timeout):
+        if req.full_url.endswith(".sha256"):
+            return _FakeHttpResponse(200, f"{sha_v3}\n".encode("utf-8"))
+        return _FakeHttpResponse(200, tar_v3)
+
+    restarted_units.clear()
+    rc4, rec4 = fc.run_checkin(
+        trigger="timer",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        uprizeos_web_opener=opener_v3,
+        heartbeat_fn=lambda _u, _r, _t: (True, "http_200"),
+    )
+    assert rc4 == 0
+    assert rec4["uprizeos_web"]["status"] == "converged"
+    assert restarted_units == ["awnix-uprize-desktop.service"]
+
+    # 5. Offline tarball failure leaves v3 bundle intact and skips restart even if service is active
+    def opener_fail(req, _timeout):
+        raise urllib.error.URLError("offline")
+
+    restarted_units.clear()
+    rc5, rec5 = fc.run_checkin(
+        trigger="timer",
+        source_dir=src_repo,
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        uprizeos_web_opener=opener_fail,
+        heartbeat_fn=lambda _u, _r, _t: (True, "http_200"),
+    )
+    assert rc5 == 0
+    assert rec5["uprizeos_web"]["status"] == "offline"
+    assert "awnix-uprize-desktop.service" not in restarted_units
+    assert (fake_home / ".local" / "share" / "awnix" / "uprizeos-web" / "index.html").read_bytes() == b"<html>v3</html>"
