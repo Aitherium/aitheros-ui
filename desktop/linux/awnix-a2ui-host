@@ -248,7 +248,7 @@ def query_local_ai_backend(
     router_url: str = ROUTER_CHAT_URL,
     token: Optional[str] = None,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
-    timeout: float = 2.0,
+    timeout: float = 12.0,
 ) -> Tuple[str, str]:
     """Query local :10001/chat then :8150/v1/chat/completions, returning (reply_text, backend_name)."""
     do_post = poster or _post_json
@@ -320,7 +320,7 @@ def build_window_spec(
     chat_url: str = AWSH_CHAT_URL,
     router_url: str = ROUTER_CHAT_URL,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
-    timeout: float = 2.0,
+    timeout: float = 12.0,
 ) -> Dict[str, Any]:
     """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/GargBot)."""
     wid = f"a2ui-{uuid.uuid4().hex[:8]}"
@@ -959,7 +959,7 @@ def _run_native_prompt_launcher(port: int = DEFAULT_PORT) -> int:
     return int(app.run([]))
 
 
-def _daemon_request(method: str, path: str, payload: Optional[Dict[str, Any]] = None, *, port: int = DEFAULT_PORT) -> Optional[Dict[str, Any]]:
+def _daemon_request(method: str, path: str, payload: Optional[Dict[str, Any]] = None, *, port: int = DEFAULT_PORT, timeout: float = 15.0) -> Optional[Dict[str, Any]]:
     url = f"http://{HOST}:{int(port)}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
@@ -969,7 +969,7 @@ def _daemon_request(method: str, path: str, payload: Optional[Dict[str, Any]] = 
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
