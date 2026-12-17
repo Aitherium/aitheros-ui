@@ -344,12 +344,24 @@ def main(argv: List[str]) -> int:
 
     if action == "focus" and addr:
         stage_on = _stage_mode_active()
+        stage_bin = Path.home() / ".local/bin/awnix-stage"
+        cls_low = str(w.get("class") or "").strip().lower()
+        is_stage_exempt = (
+            cls_low.startswith("xdg-desktop-portal")
+            or cls_low.startswith("org.freedesktop.impl.portal.")
+            or cls_low in ("zenity", "kdialog", "com.moonlight_stream.moonlight", "moonlight", "awbeam")
+        )
         batch_cmds: List[str] = []
+        if stage_on and not is_stage_exempt and stage_bin.exists():
+            if w["ws_id"] > 0 and w["ws_id"] != cur_ws:
+                subprocess.run(["hyprctl", "dispatch", "workspace", str(w["ws_id"])], check=False)
+            elif w["ws_id"] < 0 and not w["ws_name"].startswith("special:stage-"):
+                target_ws = cur_ws if cur_ws > 0 else 1
+                subprocess.run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{target_ws},address:{addr}"], check=False)
+            subprocess.run([str(stage_bin), "promote", addr], check=False)
+            return 0
         if w["ws_id"] < 0:
             target_ws = cur_ws if cur_ws > 0 else 1
-            if stage_on and w["ws_name"].startswith("special:stage-") and (Path.home() / ".local/bin/awnix-stage").exists():
-                subprocess.run([str(Path.home() / ".local/bin/awnix-stage"), "promote", addr], check=False)
-                return 0
             batch_cmds.append(f"dispatch movetoworkspacesilent {target_ws},address:{addr}")
             if not stage_on and w.get("floating"):
                 batch_cmds.append(f"dispatch settiled address:{addr}")

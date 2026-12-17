@@ -114,14 +114,26 @@ window, .background {
 .cd-swatch.active { border: 2px solid #FFFFFF; }
 .sticky-card {
     background: rgba(11, 13, 18, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 10px;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
+}
+.sticky-card:hover {
+    border-color: rgba(255, 255, 255, 0.28);
+}
+.sticky-card.editing {
+    border-color: rgba(56, 189, 248, 0.78);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35), 0 12px 32px rgba(0, 0, 0, 0.72);
 }
 .sticky-card.ice     { border-top: 2px solid rgba(56, 189, 248, 0.55); }
 .sticky-card.pink    { border-top: 2px solid rgba(244, 114, 182, 0.55); }
 .sticky-card.amber   { border-top: 2px solid rgba(251, 191, 36, 0.55); }
 .sticky-card.emerald { border-top: 2px solid rgba(52, 211, 153, 0.55); }
+.sticky-placeholder {
+    color: rgba(148, 163, 184, 0.55);
+    font-size: 11.5px;
+    padding: 8px 10px;
+}
 .sticky-hdr {
     background: rgba(255, 255, 255, 0.035);
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
@@ -226,6 +238,69 @@ def _read_clipboard() -> str:
         return subprocess.check_output(["wl-paste", "-n"], text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
     except Exception:
         return ""
+
+
+def copy_text_to_clipboard(text: str) -> bool:
+    try:
+        p = subprocess.Popen(
+            ["wl-copy"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if p.stdin is not None:
+            p.stdin.write(str(text or "").encode("utf-8"))
+            p.stdin.close()
+        return True
+    except OSError:
+        return False
+
+
+def copy_image_to_clipboard(path: str) -> bool:
+    p = Path(str(path or ""))
+    if not p.is_file():
+        return False
+    mime = "image/png"
+    suf = p.suffix.lower()
+    if suf in (".jpg", ".jpeg"):
+        mime = "image/jpeg"
+    elif suf == ".webp":
+        mime = "image/webp"
+    try:
+        raw = p.read_bytes()
+        proc = subprocess.Popen(
+            ["wl-copy", "--type", mime],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if proc.stdin is not None:
+            proc.stdin.write(raw)
+            proc.stdin.close()
+        return True
+    except OSError:
+        return False
+
+
+def pin_card_dimensions(pin: Dict[str, Any]) -> Tuple[int, int]:
+    kind = str(pin.get("kind") or "image")
+    if kind == "image":
+        return (620, 440) if bool(pin.get("zoomed")) else (280, 210)
+    return (270, 105)
+
+
+def point_hits_body(bodies: Dict[str, Dict[str, Any]], x: float, y: float) -> Optional[str]:
+    """Return body id if (x, y) lies inside any mounted sticky note or pinned card."""
+    for bid, b in list(bodies.items()):
+        bx = float(b.get("x", 0.0))
+        by = float(b.get("y", 0.0))
+        bw = float(b.get("w", 0.0))
+        bh = float(b.get("h", 0.0))
+        if bx <= x <= (bx + bw) and by <= y <= (by + bh):
+            return bid
+    return None
 
 
 def _spawn(cmd: List[str]) -> None:
@@ -544,6 +619,8 @@ class DesktopCanvasApp(_GtkAppBase):
         self.active_stroke: Optional[Dict[str, Any]] = None
         self.note_widgets: Dict[str, Any] = {}
         self.pin_widgets: Dict[str, Any] = {}
+        self._active_note_tv: Optional[Any] = None
+        self._active_note_card: Optional[Any] = None
         # 2D physics bodies: id -> {kind, item, widget, x, y, vx, vy, w, h, dragging}
         self.bodies: Dict[str, Dict[str, Any]] = {}
         self._save_timer: int = 0
@@ -858,18 +935,42 @@ class DesktopCanvasApp(_GtkAppBase):
         self._clear_all_notes()
 
     def _set_canvas_keyboard_mode(self, interactive: bool) -> None:
-        """Toggle LayerShell keyboard interactivity only while editing a sticky note."""
+        """Toggle LayerShell keyboard interactivity only while hovering/editing a sticky note."""
         try:
             LayerShell.set_keyboard_mode(
                 self.win,
                 LayerShell.KeyboardMode.ON_DEMAND if interactive else LayerShell.KeyboardMode.NONE,
             )
             if not interactive:
+                if self._active_note_card is not None:
+                    self._active_note_card.remove_css_class("editing")
+                self._active_note_tv = None
+                self._active_note_card = None
                 self.win.set_focus(None)
         except Exception:
             pass
 
+    def _is_point_on_card(self, x: float, y: float) -> bool:
+        if point_hits_body(self.bodies, x, y) is not None:
+            return True
+        try:
+            picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
+            if picked is not None and picked is not self.fixed:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _raise_card(self, card: Any) -> None:
+        try:
+            card.insert_before(self.fixed, None)
+        except Exception:
+            pass
+
     def _on_canvas_click(self, gesture: Any, n_press: int, x: float, y: float) -> None:
+        # Never steal focus/clicks or fire globe hit-tests when clicking inside a Note or Pin card!
+        if self._is_point_on_card(x, y):
+            return
         if n_press == 1:
             self._set_canvas_keyboard_mode(False)
             if self.globe_enabled and not self.draw_mode:
@@ -880,16 +981,12 @@ class DesktopCanvasApp(_GtkAppBase):
             return
         if self.draw_mode or n_press != 2:
             return
-        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
-        if picked is not None and picked is not self.fixed:
-            return
-        # Only spawn a new note when double-clicking empty canvas (not inside an existing note/pin)
-        for b in self.bodies.values():
-            if b["x"] <= x <= (b["x"] + b["w"]) and b["y"] <= y <= (b["y"] + b["h"]):
-                return
         self._add_note(int(x) - 120, int(y) - 30, pop=True)
 
     def _on_ink_begin(self, _g: Any, x: float, y: float) -> None:
+        # Always check card bounds FIRST so neither globe rotation nor ink drawing steals pin/note drags!
+        if self._is_point_on_card(x, y):
+            return
         if not self.draw_mode:
             if self.globe_enabled:
                 gcx, gcy, gr = self._globe_geometry(self._canvas_w, self._canvas_h)
@@ -897,9 +994,6 @@ class DesktopCanvasApp(_GtkAppBase):
                     self._globe_dragging = True
                     self._globe_drag_last = (0.0, 0.0)
                     self.globe.auto_spin = False
-            return
-        picked = self.fixed.pick(x, y, Gtk.PickFlags.DEFAULT)
-        if picked is not None and picked is not self.fixed:
             return
         _, _, rgb = INK_COLORS[self.ink_idx]
         self.active_stroke = {"rgb": list(rgb), "w": 2.8, "pts": [[round(x, 1), round(y, 1)]]}
@@ -947,8 +1041,8 @@ class DesktopCanvasApp(_GtkAppBase):
 
     def _physics_and_bead_tick(self) -> bool:
         # 1. Step 2D inertia + elastic wall bounce + soft card repulsion for sticky notes & pins
-        min_x, max_x = 240.0, max(600.0, float(self._canvas_w - 30))
-        min_y, max_y = 66.0, max(400.0, float(self._canvas_h - 115))
+        min_x, max_x = 16.0, max(600.0, float(self._canvas_w - 16))
+        min_y, max_y = 42.0, max(400.0, float(self._canvas_h - 68))
         any_moved = False
         b_list = list(self.bodies.values())
 
@@ -1271,10 +1365,19 @@ class DesktopCanvasApp(_GtkAppBase):
             cr.move_to(sx + 8, sy + 3)
             cr.show_text(str(m["label"])[:24])
 
-        # Selected marker HUD card under the globe
+        # Selected marker HUD card under the globe (auto-sized so text never overflows the box)
         sel = self.globe.selected_marker()
         if sel is not None:
-            cw, ch = 310.0, 56.0
+            line1 = f"PLANET EARTH · {sel['label'][:28]} ({sel['lat']:+.1f}, {sel['lon']:+.1f})"
+            line2 = f"[{self.globe.source}] {sel['summary'][:52]}"
+            cr.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(9.8)
+            w1 = cr.text_extents(line1).width
+            cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(10.2)
+            w2 = cr.text_extents(line2).width
+            cw = min(float(w - 64), max(340.0, max(w1, w2) + 28.0))
+            ch = 56.0
             x0, y0 = cx - cw * 0.5, cy + r + 14.0
             self._draw_rounded_rect(cr, x0, y0, cw, ch, 9.0)
             cr.set_source_rgba(0.05, 0.07, 0.09, 0.88)
@@ -1286,12 +1389,12 @@ class DesktopCanvasApp(_GtkAppBase):
             cr.set_font_size(9.8)
             cr.set_source_rgba(0.06, 0.73, 0.51, 0.95)
             cr.move_to(x0 + 12, y0 + 20)
-            cr.show_text(f"PLANET EARTH · {sel['label'][:24]} ({sel['lat']:+.1f}, {sel['lon']:+.1f})")
+            cr.show_text(line1)
             cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
             cr.set_font_size(10.2)
             cr.set_source_rgba(0.80, 0.86, 0.94, 0.88)
             cr.move_to(x0 + 12, y0 + 40)
-            cr.show_text(f"[{self.globe.source}] {sel['summary'][:38]}")
+            cr.show_text(line2)
 
     def _on_draw(self, _da: Any, cr: Any, w: int, h: int) -> None:
         self._canvas_w, self._canvas_h = w, h
@@ -1358,7 +1461,16 @@ class DesktopCanvasApp(_GtkAppBase):
                 cr.line_to(px, py)
             cr.stroke()
 
-    def _attach_physics_drag(self, bid: str, handle: Gtk.Widget, card: Gtk.Widget, item: Dict[str, Any], w: int, h: int, pop: bool = False) -> None:
+    def _attach_physics_drag(
+        self,
+        bid: str,
+        handles: Any,
+        card: Gtk.Widget,
+        item: Dict[str, Any],
+        w: int,
+        h: int,
+        pop: bool = False,
+    ) -> None:
         body = {
             "item": item,
             "widget": card,
@@ -1372,50 +1484,56 @@ class DesktopCanvasApp(_GtkAppBase):
         }
         self.bodies[bid] = body
 
-        drag = Gtk.GestureDrag()
-        origin = [body["x"], body["y"]]
-        hist: List[Tuple[float, float, float]] = []
+        handle_list = handles if isinstance(handles, (list, tuple)) else [handles]
+        for handle in handle_list:
+            drag = Gtk.GestureDrag()
+            origin = [body["x"], body["y"]]
+            hist: List[Tuple[float, float, float]] = []
 
-        def on_b(_g, _x, _y):
-            body["dragging"] = True
-            body["vx"] = 0.0
-            body["vy"] = 0.0
-            origin[0], origin[1] = body["x"], body["y"]
-            hist.clear()
-            hist.append((time.monotonic(), origin[0], origin[1]))
+            def on_b(g, _x, _y, _origin=origin, _hist=hist):
+                g.set_state(Gtk.EventSequenceState.CLAIMED)
+                self._raise_card(card)
+                body["dragging"] = True
+                body["vx"] = 0.0
+                body["vy"] = 0.0
+                _origin[0], _origin[1] = body["x"], body["y"]
+                _hist.clear()
+                _hist.append((time.monotonic(), _origin[0], _origin[1]))
 
-        def on_u(_g, ox, oy):
-            nx = max(240.0, min(float(self._canvas_w - w - 20), origin[0] + ox))
-            ny = max(66.0, min(float(self._canvas_h - h - 100), origin[1] + oy))
-            body["x"], body["y"] = nx, ny
-            item["x"], item["y"] = int(round(nx)), int(round(ny))
-            self.fixed.move(card, item["x"], item["y"])
-            now = time.monotonic()
-            hist.append((now, nx, ny))
-            if len(hist) > 6:
-                del hist[:-6]
+            def on_u(_g, ox, oy, _origin=origin, _hist=hist):
+                bw = max(80.0, float(body.get("w", w)))
+                bh = max(60.0, float(body.get("h", h)))
+                nx = max(16.0, min(float(self._canvas_w) - bw - 16.0, _origin[0] + ox))
+                ny = max(42.0, min(float(self._canvas_h) - bh - 68.0, _origin[1] + oy))
+                body["x"], body["y"] = nx, ny
+                item["x"], item["y"] = int(round(nx)), int(round(ny))
+                self.fixed.move(card, item["x"], item["y"])
+                now = time.monotonic()
+                _hist.append((now, nx, ny))
+                if len(_hist) > 6:
+                    del _hist[:-6]
 
-        def on_e(_g, _ox, _oy):
-            body["dragging"] = False
-            if len(hist) >= 2:
-                t0, x0, y0 = hist[0]
-                t1, x1, y1 = hist[-1]
-                dt = max(0.02, t1 - t0)
-                # Convert pointer velocity (px/s) into smooth per-frame (33ms) fling velocity
-                body["vx"] = max(-38.0, min(38.0, (x1 - x0) / dt * 0.033))
-                body["vy"] = max(-38.0, min(38.0, (y1 - y0) / dt * 0.033))
-            self._schedule_save()
+            def on_e(_g, _ox, _oy, _hist=hist):
+                body["dragging"] = False
+                if len(_hist) >= 2:
+                    t0, x0, y0 = _hist[0]
+                    t1, x1, y1 = _hist[-1]
+                    dt = max(0.02, t1 - t0)
+                    # Convert pointer velocity (px/s) into smooth per-frame (33ms) fling velocity
+                    body["vx"] = max(-38.0, min(38.0, (x1 - x0) / dt * 0.033))
+                    body["vy"] = max(-38.0, min(38.0, (y1 - y0) / dt * 0.033))
+                self._schedule_save()
 
-        drag.connect("drag-begin", on_b)
-        drag.connect("drag-update", on_u)
-        drag.connect("drag-end", on_e)
-        handle.add_controller(drag)
+            drag.connect("drag-begin", on_b)
+            drag.connect("drag-update", on_u)
+            drag.connect("drag-end", on_e)
+            handle.add_controller(drag)
 
     def _add_note(self, x: int, y: int, pop: bool = False) -> None:
         note = {
             "id": uuid.uuid4().hex[:8],
-            "x": max(250, min(1520, x)),
-            "y": max(70, min(860, y)),
+            "x": max(24, min(1520, x)),
+            "y": max(48, min(860, y)),
             "w": 270,
             "h": 165,
             "accent": INK_COLORS[self.ink_idx][0],
@@ -1423,10 +1541,10 @@ class DesktopCanvasApp(_GtkAppBase):
             "text": "",
         }
         self.state.setdefault("notes", []).append(note)
-        self._mount_note(note, pop=pop)
+        self._mount_note(note, pop=pop, auto_focus=True)
         self._schedule_save()
 
-    def _mount_note(self, note: Dict[str, Any], pop: bool = False) -> None:
+    def _mount_note(self, note: Dict[str, Any], pop: bool = False, auto_focus: bool = False) -> None:
         w, h = int(note.get("w", 270)), int(note.get("h", 165))
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         card.add_css_class("sticky-card")
@@ -1435,7 +1553,7 @@ class DesktopCanvasApp(_GtkAppBase):
             card.add_css_class(acc)
         card.set_size_request(w, h)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         hdr.add_css_class("sticky-hdr")
         drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         drag_zone.set_hexpand(True)
@@ -1446,6 +1564,16 @@ class DesktopCanvasApp(_GtkAppBase):
         drag_zone.append(lbl)
         hdr.append(drag_zone)
 
+        btn_copy = Gtk.Button(label="Copy")
+        btn_copy.add_css_class("sticky-mini")
+        btn_copy.set_tooltip_text("Copy note text")
+        def _copy_note(_b):
+            if copy_text_to_clipboard(str(note.get("text") or "")):
+                btn_copy.set_label("✓")
+                GLib.timeout_add(900, lambda: (btn_copy.set_label("Copy"), False)[1])
+        btn_copy.connect("clicked", _copy_note)
+        hdr.append(btn_copy)
+
         btn_del = Gtk.Button(label="x")
         btn_del.add_css_class("sticky-mini")
         btn_del.set_tooltip_text("Delete note")
@@ -1453,9 +1581,14 @@ class DesktopCanvasApp(_GtkAppBase):
         hdr.append(btn_del)
         card.append(hdr)
 
+        body_ov = Gtk.Overlay()
+        body_ov.set_vexpand(True)
+        body_ov.set_hexpand(True)
+
         sc = Gtk.ScrolledWindow()
         sc.add_css_class("sticky-sc")
         sc.set_vexpand(True)
+        sc.set_hexpand(True)
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         tv = Gtk.TextView()
         tv.add_css_class("sticky-tv")
@@ -1468,18 +1601,59 @@ class DesktopCanvasApp(_GtkAppBase):
         tv.set_right_margin(10)
         tv.set_top_margin(8)
         tv.set_bottom_margin(8)
-        def _focus_note_tv(*_a) -> None:
+
+        ph_lbl = Gtk.Label(label="Click to type a note…")
+        ph_lbl.add_css_class("sticky-placeholder")
+        ph_lbl.set_halign(Gtk.Align.START)
+        ph_lbl.set_valign(Gtk.Align.START)
+        ph_lbl.set_can_target(False)
+
+        def _focus_note_tv(gesture=None, *_a) -> None:
+            if gesture is not None and hasattr(gesture, "set_state"):
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._raise_card(card)
+            if self._active_note_card is not None and self._active_note_card is not card:
+                self._active_note_card.remove_css_class("editing")
+            self._active_note_tv = tv
+            self._active_note_card = card
+            card.add_css_class("editing")
             self._set_canvas_keyboard_mode(True)
             self.win.present()
             tv.grab_focus()
 
+        # Pre-arm LayerShell KeyboardMode.ON_DEMAND on pointer hover BEFORE click so Hyprland
+        # grants wl_keyboard focus on the VERY FIRST click inside the sticky note!
+        card_motion = Gtk.EventControllerMotion()
+        card_motion.connect("enter", lambda *_: self._set_canvas_keyboard_mode(True))
+        def _on_note_hover_leave(*_a) -> None:
+            if self._active_note_tv is None:
+                self._set_canvas_keyboard_mode(False)
+        card_motion.connect("leave", _on_note_hover_leave)
+        card.add_controller(card_motion)
+
         tv_click = Gtk.GestureClick()
+        tv_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         tv_click.connect("pressed", _focus_note_tv)
         tv.add_controller(tv_click)
 
+        sc_click = Gtk.GestureClick()
+        sc_click.connect("pressed", _focus_note_tv)
+        sc.add_controller(sc_click)
+
         tv_focus = Gtk.EventControllerFocus()
-        tv_focus.connect("enter", lambda *_: self._set_canvas_keyboard_mode(True))
-        tv_focus.connect("leave", lambda *_: self._set_canvas_keyboard_mode(False))
+        def _on_tv_enter(*_a):
+            self._active_note_tv = tv
+            self._active_note_card = card
+            card.add_css_class("editing")
+            self._set_canvas_keyboard_mode(True)
+        def _on_tv_leave(*_a):
+            card.remove_css_class("editing")
+            if self._active_note_tv is tv:
+                self._active_note_tv = None
+                self._active_note_card = None
+                self._set_canvas_keyboard_mode(False)
+        tv_focus.connect("enter", _on_tv_enter)
+        tv_focus.connect("leave", _on_tv_leave)
         tv.add_controller(tv_focus)
 
         tv_keys = Gtk.EventControllerKey()
@@ -1490,25 +1664,36 @@ class DesktopCanvasApp(_GtkAppBase):
             return False
         tv_keys.connect("key-pressed", _on_tv_key)
         tv.add_controller(tv_keys)
+
         buf = tv.get_buffer()
-        buf.set_text(note.get("text") or "")
+        init_txt = note.get("text") or ""
+        buf.set_text(init_txt)
         buf.place_cursor(buf.get_end_iter())
+        ph_lbl.set_visible(len(init_txt) == 0)
 
         def on_changed(b):
-            note["text"] = b.get_text(b.get_start_iter(), b.get_end_iter(), True)
+            txt = b.get_text(b.get_start_iter(), b.get_end_iter(), True)
+            note["text"] = txt
+            ph_lbl.set_visible(len(txt) == 0)
             self._schedule_save()
 
         buf.connect("changed", on_changed)
         sc.set_child(tv)
-        card.append(sc)
+        body_ov.set_child(sc)
+        body_ov.add_overlay(ph_lbl)
+        card.append(body_ov)
 
         self.fixed.put(card, int(note["x"]), int(note["y"]))
         self.note_widgets[note["id"]] = card
         self._attach_physics_drag(f"note:{note['id']}", drag_zone, card, note, w, h, pop=pop)
+        if auto_focus:
+            GLib.idle_add(lambda: (_focus_note_tv(), False)[1])
 
     def _delete_note(self, nid: str) -> None:
         w = self.note_widgets.pop(nid, None)
         self.bodies.pop(f"note:{nid}", None)
+        if w is self._active_note_card:
+            self._set_canvas_keyboard_mode(False)
         if w:
             self.fixed.remove(w)
         self.state["notes"] = [n for n in (self.state.get("notes") or []) if n.get("id") != nid]
@@ -1544,6 +1729,7 @@ class DesktopCanvasApp(_GtkAppBase):
             "y": random.randint(140, 360),
             "path": str(p),
             "name": p.name,
+            "zoomed": False,
         }
         self.state.setdefault("pins", []).append(pin)
         self._mount_pin(pin, pop=True)
@@ -1551,27 +1737,76 @@ class DesktopCanvasApp(_GtkAppBase):
 
     def _mount_pin(self, pin: Dict[str, Any], pop: bool = False) -> None:
         kind = pin.get("kind") or "image"
-        w, h = (280, 210) if kind == "image" else (270, 105)
+        w, h = pin_card_dimensions(pin)
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         card.add_css_class("sticky-card")
         card.add_css_class("ice" if kind == "link" else "pink")
         card.set_size_request(w, h)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         hdr.add_css_class("sticky-hdr")
         drag_zone = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         drag_zone.set_hexpand(True)
-        lbl = Gtk.Label(label=f"PIN · {pin.get('name', 'Item')[:22]}")
+        lbl = Gtk.Label(label=f"PIN · {pin.get('name', 'Item')[:20]}")
         lbl.add_css_class("sticky-title")
         lbl.set_halign(Gtk.Align.START)
         lbl.set_hexpand(True)
         drag_zone.append(lbl)
         hdr.append(drag_zone)
 
+        pic: Optional[Any] = None
+        body_w: Any = None
+        bid = f"pin:{pin['id']}"
+
+        def _toggle_zoom(*_a) -> None:
+            if kind != "image":
+                return
+            pin["zoomed"] = not bool(pin.get("zoomed"))
+            nw, nh = pin_card_dimensions(pin)
+            card.set_size_request(nw, nh)
+            if pic is not None:
+                pic.set_size_request(nw - 4, nh - 36)
+            b_zoom.set_label("⤡" if pin["zoomed"] else "Zoom")
+            body = self.bodies.get(bid)
+            if body is not None:
+                body["w"] = float(nw)
+                body["h"] = float(nh)
+                nx = max(16.0, min(float(self._canvas_w) - nw - 16.0, float(body["x"])))
+                ny = max(42.0, min(float(self._canvas_h) - nh - 68.0, float(body["y"])))
+                body["x"], body["y"] = nx, ny
+                pin["x"], pin["y"] = int(round(nx)), int(round(ny))
+                self.fixed.move(card, pin["x"], pin["y"])
+            self._raise_card(card)
+            self._schedule_save()
+
+        b_copy = Gtk.Button(label="Copy")
+        b_copy.add_css_class("sticky-mini")
+        b_copy.set_tooltip_text("Copy screenshot or text to clipboard")
+        def _do_copy(_b):
+            ok = copy_image_to_clipboard(str(pin.get("path") or "")) if kind == "image" else copy_text_to_clipboard(str(pin.get("target") or pin.get("name") or ""))
+            if ok:
+                b_copy.set_label("✓")
+                GLib.timeout_add(900, lambda: (b_copy.set_label("Copy"), False)[1])
+        b_copy.connect("clicked", _do_copy)
+        hdr.append(b_copy)
+
         if kind == "image":
+            b_zoom = Gtk.Button(label="⤡" if pin.get("zoomed") else "Zoom")
+            b_zoom.add_css_class("sticky-mini")
+            b_zoom.set_tooltip_text("Toggle compact / zoomed preview (or double-click image)")
+            b_zoom.connect("clicked", _toggle_zoom)
+            hdr.append(b_zoom)
+
             b_open = Gtk.Button(label="Iris")
             b_open.add_css_class("sticky-mini")
-            b_open.connect("clicked", lambda *_: _spawn([str(Path.home() / ".local/bin/awnix-media-director"), pin["path"]]))
+            b_open.set_tooltip_text("Open screenshot in Iris Media Director")
+            def _open_img(*_a):
+                md = Path.home() / ".local/bin/awnix-media-director"
+                if md.is_file():
+                    _spawn([str(md), pin["path"]])
+                else:
+                    _spawn(["xdg-open", pin["path"]])
+            b_open.connect("clicked", _open_img)
             hdr.append(b_open)
         elif kind == "link":
             b_open = Gtk.Button(label="Open")
@@ -1581,6 +1816,7 @@ class DesktopCanvasApp(_GtkAppBase):
 
         b_del = Gtk.Button(label="x")
         b_del.add_css_class("sticky-mini")
+        b_del.set_tooltip_text("Remove pin")
         b_del.connect("clicked", lambda *_: self._delete_pin(pin["id"]))
         hdr.append(b_del)
         card.append(hdr)
@@ -1590,19 +1826,38 @@ class DesktopCanvasApp(_GtkAppBase):
             pic.set_content_fit(Gtk.ContentFit.CONTAIN)
             pic.set_hexpand(True)
             pic.set_vexpand(True)
-            pic.set_size_request(276, 174)
+            pic.set_size_request(w - 4, h - 36)
+            pic_click = Gtk.GestureClick()
+            def _on_pic_click(g, n_press, _x, _y):
+                g.set_state(Gtk.EventSequenceState.CLAIMED)
+                self._raise_card(card)
+                if n_press == 2:
+                    _toggle_zoom()
+            pic_click.connect("pressed", _on_pic_click)
+            pic.add_controller(pic_click)
+            body_w = pic
             card.append(pic)
         else:
-            body_lbl = Gtk.Label(label=str(pin.get("target") or pin.get("name") or "")[:120])
+            body_lbl = Gtk.Label(label=str(pin.get("target") or pin.get("name") or "")[:140])
             body_lbl.add_css_class("pin-body")
             body_lbl.set_wrap(True)
             body_lbl.set_xalign(0.0)
             body_lbl.set_max_width_chars(30)
+            lbl_click = Gtk.GestureClick()
+            def _on_lbl_click(g, n_press, _x, _y):
+                g.set_state(Gtk.EventSequenceState.CLAIMED)
+                self._raise_card(card)
+                if n_press == 2 and kind == "link":
+                    _spawn(["xdg-open", str(pin.get("target") or "")])
+            lbl_click.connect("pressed", _on_lbl_click)
+            body_lbl.add_controller(lbl_click)
+            body_w = body_lbl
             card.append(body_lbl)
 
         self.fixed.put(card, int(pin["x"]), int(pin["y"]))
         self.pin_widgets[pin["id"]] = card
-        self._attach_physics_drag(f"pin:{pin['id']}", drag_zone, card, pin, w, h, pop=pop)
+        # Drag pinned screenshot/card from BOTH its header AND its image/body!
+        self._attach_physics_drag(bid, [drag_zone, body_w], card, pin, w, h, pop=pop)
 
     def _delete_pin(self, pid: str) -> None:
         w = self.pin_widgets.pop(pid, None)

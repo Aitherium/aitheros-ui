@@ -933,48 +933,215 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
     return {"ok": True, "restored": len(restored), "addresses": restored}
 
 
+def _is_shell_overlay_chrome(c: Dict[str, Any]) -> bool:
+    """True only for true shell chrome/HUD windows — NOT portals/modals and NOT awbeam/Moonlight."""
+    cls = str(c.get("class") or "").strip()
+    cl = cls.lower()
+    return (
+        cl in (
+            "desk",
+            "awnix-radial",
+            "awnix-draw-type",
+            "awnix-stage",
+            "awnix-desktop-scrubber",
+            "awnix-palette",
+        )
+        or cl.startswith("com.aitherium.awnix.osd")
+        or "__embed_taskbar" in cl
+        or "__copilot_sidepanel" in cl
+        or "__sidepanel.html" in cl
+    )
+
+
+def _rects_overlap(a: Dict[str, Any], b: Dict[str, Any], *, min_overlap_px: int = 24) -> bool:
+    ax, ay = a.get("at") or [0, 0]
+    aw, ah = a.get("size") or [0, 0]
+    bx, by = b.get("at") or [0, 0]
+    bw, bh = b.get("size") or [0, 0]
+    ox = min(int(ax) + int(aw), int(bx) + int(bw)) - max(int(ax), int(bx))
+    oy = min(int(ay) + int(ah), int(by) + int(bh)) - max(int(ay), int(by))
+    return ox >= min_overlap_px and oy >= min_overlap_px
+
+
+def _clamp_floating_window_cmds(c: Dict[str, Any], wa: Tuple[int, int, int, int]) -> List[str]:
+    """Clamp an off-screen or under-hotbar floating window strictly inside work_area (wx, wy, ww, wh)."""
+    if not c.get("floating") or int(c.get("fullscreen") or 0) > 0 or int(c.get("fullscreenClient") or 0) > 0:
+        return []
+    addr = str(c.get("address") or "")
+    if not addr:
+        return []
+    at = c.get("at") or [0, 0]
+    sz = c.get("size") or [0, 0]
+    if len(at) < 2 or len(sz) < 2:
+        return []
+    cx, cy = int(at[0] or 0), int(at[1] or 0)
+    cw, ch = int(sz[0] or 0), int(sz[1] or 0)
+    if cw <= 0 or ch <= 0:
+        return []
+    wx, wy, ww, wh = wa
+    nw = min(cw, ww)
+    nh = min(ch, wh)
+    nx = max(wx, min(cx, wx + ww - nw))
+    ny = max(wy, min(cy, wy + wh - nh))
+    cmds: List[str] = []
+    if nw != cw or nh != ch:
+        cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+    if nx != cx or ny != cy or nw != cw or nh != ch:
+        cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+    return cmds
+
+
 def auto_raise_window(addr: str) -> None:
-    """Single source of truth for click-to-raise in tile/mixed mode (replaces awnix-win-zorder subprocess fork)."""
+    """Single source of truth for click-to-raise, off-screen clamping, and portal/awbeam z-order."""
     if not addr:
         return
     aw_ws = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    wins = [
+    ws_clients = [
         c for c in clients
-        if is_stageable_window(c) and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and not c.get("pinned")
+        and not _is_shell_overlay_chrome(c)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("address")
     ]
-    target = next((c for c in wins if str(c["address"]) == addr), None)
+    target = next((c for c in ws_clients if str(c["address"]) == addr), None)
     if not target:
         return
-    if target.get("floating"):
-        hypr_batch([f"dispatch alterzorder top,address:{addr}"])
+
+    open_portals = [c for c in ws_clients if is_portal_or_modal(c) and str(c["address"]) != addr]
+    wa = work_area(include_strip=False)
+
+    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS raise + clamp!
+    if is_portal_or_modal(target):
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
         return
-    # Tiled window clicked while an overlapping floating normal window covers it:
-    # In tile mode (Stage Manager OFF), retile the stray overlapping app window instead of
-    # floating the clicked window too, so apps like Strata never stay plastered over tiled apps.
-    ax, ay = target.get("at") or [0, 0]
-    aw, ah = target.get("size") or [0, 0]
+
+    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open portal on TOP!
+    if target.get("floating"):
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        for p in open_portals:
+            cmds.extend(_clamp_floating_window_cmds(p, wa))
+            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        hypr_batch(cmds)
+        return
+
+    # 3. Clicked a tiled window (including awbeam/Moonlight!) while an overlapping floating app covers it:
+    #    In tile mode (Stage Manager OFF), retile the stray overlapping floating stageable app(s)
+    #    instead of letting them stay plastered over the clicked tiled window!
     overlapping_floats: List[str] = []
-    for other in wins:
-        if str(other["address"]) == addr or not other.get("floating"):
+    for other in ws_clients:
+        if str(other["address"]) == addr or not other.get("floating") or not is_stageable_window(other):
             continue
-        bx, by = other.get("at") or [0, 0]
-        bw, bh = other.get("size") or [0, 0]
-        if not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay):
+        if _rects_overlap(target, other, min_overlap_px=1):
             overlapping_floats.append(str(other["address"]))
     if overlapping_floats:
         if load_layout_mode() != "cascade":
             cmds = [f"dispatch settiled address:{fa}" for fa in overlapping_floats]
             cmds.append(f"dispatch focuswindow address:{addr}")
+            for p in open_portals:
+                cmds.append(f"dispatch alterzorder top,address:{p['address']}")
             hypr_batch(cmds)
         else:
-            hypr_batch([
+            ax, ay = target.get("at") or [0, 0]
+            aw, ah = target.get("size") or [0, 0]
+            cmds = [
                 f"dispatch setfloating address:{addr}",
                 f"dispatch resizewindowpixel exact {int(aw)} {int(ah)},address:{addr}",
                 f"dispatch movewindowpixel exact {int(ax)} {int(ay)},address:{addr}",
                 f"dispatch alterzorder top,address:{addr}",
-            ])
+            ]
+            for p in open_portals:
+                cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+            hypr_batch(cmds)
+    elif open_portals:
+        cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in open_portals]
+        hypr_batch(cmds)
+
+
+def enforce_stage_on_focus(addr: str) -> None:
+    """Enforce Stage Manager discipline whenever focus changes in `cascade` mode.
+
+    - Portal/modal dialogs stay raised & clamped on top (never park their parent!).
+    - Focusing a staged window or one of >=2 overlapping unpaired stageable windows parks background
+      windows cleanly into `special:stage-<ws>` via `stage_workspace`.
+    - Clean non-overlapping 2-window side-by-side pairs stay paired without being broken apart.
+    """
+    if not addr or load_layout_mode() != "cascade":
+        return
+    aw_ws = hypr_json(["activeworkspace"]) or {}
+    ws_id = int(aw_ws.get("id") or 1)
+    clients = hypr_json(["clients"]) or []
+    target = next((c for c in clients if isinstance(c, dict) and str(c.get("address") or "") == addr), None)
+    if not target or _is_shell_overlay_chrome(target):
+        return
+
+    wa_no_strip = work_area(include_strip=False)
+    if is_portal_or_modal(target):
+        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
+        return
+
+    open_portals = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and is_portal_or_modal(c)
+        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+        and c.get("address")
+    ]
+    if open_portals:
+        # Never park windows while a modal/file-chooser is open, but clamp & keep portal on top!
+        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        for p in open_portals:
+            cmds.extend(_clamp_floating_window_cmds(p, wa_no_strip))
+            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        hypr_batch(cmds)
+        return
+
+    active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    if is_stageable_window(target):
+        t_ws_name = str((target.get("workspace") or {}).get("name") or "")
+        # Promote cleanly if target was in special:stage-<ws>
+        if t_ws_name == stage_ws_name(ws_id):
+            stage_workspace(ws_id, focus_addr=addr)
+            return
+        # Enforce stage if >2 active windows, or >=2 overlapping/tiled unpaired windows collide
+        if len(active_wins) > 2:
+            stage_workspace(ws_id, focus_addr=addr)
+            return
+        if len(active_wins) == 2:
+            w0, w1 = active_wins[0], active_wins[1]
+            if _rects_overlap(w0, w1, min_overlap_px=24) or (not w0.get("floating")) or (not w1.get("floating")):
+                stage_workspace(ws_id, focus_addr=addr)
+                return
+        wa = work_area(include_strip=(len(staged_wins) > 0))
+        cmds = _clamp_floating_window_cmds(target, wa)
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        hypr_batch(cmds)
+        return
+
+    # Non-stageable user window (e.g. awbeam/Moonlight): park any floating stageable app overlapping it
+    overlapping_stageable = [c for c in active_wins if c.get("floating") and _rects_overlap(target, c, min_overlap_px=24)]
+    if overlapping_stageable:
+        sw_name = stage_ws_name(ws_id)
+        cmds: List[str] = []
+        for c in overlapping_stageable:
+            caddr = str(c["address"])
+            cmds.extend(_unfullscreen_cmds(c))
+            cmds.append(f"dispatch movetoworkspacesilent {sw_name},address:{caddr}")
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        hypr_batch(cmds)
+        _save_manifest(hypr_json(["clients"]) or clients)
+    else:
+        hypr_batch([f"dispatch alterzorder top,address:{addr}"])
 
 
 def send_ipc(payload: Dict[str, Any], timeout: float = 0.4) -> Optional[Dict[str, Any]]:
@@ -1775,7 +1942,7 @@ def _run_daemon() -> int:
                                 if mode == "tile":
                                     auto_raise_window(addr)
                                 elif mode == "cascade":
-                                    hypr_batch([f"dispatch alterzorder top,address:{addr}"])
+                                    enforce_stage_on_focus(addr)
                                     GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
                 except OSError:
                     time.sleep(1.5)
