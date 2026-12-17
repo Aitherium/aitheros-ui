@@ -2477,6 +2477,7 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
       <button class="btn pri" onclick="readTop()">🔊 Read Top Aloud</button>
       <button class="btn warn" onclick="parkStale()">✓ Clear Stale Watchdogs</button>
       <button class="btn" onclick="loadCards()">↻ Refresh</button>
+      <button id="btnClose" class="btn" style="border-color:rgba(248,113,113,.45);color:var(--red)" onclick="closeDecisionsWindow()" title="Close Decision Center (Esc)">✕ Close</button>
     </div>
   </div>
   <div class="wrap">
@@ -2687,6 +2688,20 @@ async function loadSessions() {
     });
   } catch (_) {}
 }
+function closeDecisionsWindow() {
+  try { fetch("/api/decisions/close", { method: "POST" }).catch(() => {}); } catch (_) {}
+  try { window.close(); } catch (_) {}
+}
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const f = document.getElementById("filterInput");
+  if (f && document.activeElement === f && f.value.trim()) {
+    f.value = "";
+    render();
+    return;
+  }
+  closeDecisionsWindow();
+});
 loadCards();
 loadSessions();
 syncLayoutBtn();
@@ -9550,6 +9565,17 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             fv = _mc_lbin("awnix-fairy-voice")
             cmd = [fv, "--read-card", cid] if cid else [fv, "--read-now"]
             _spawn(cmd)
+            self._json(200, {"ok": True})
+            return
+
+        if p == "/api/decisions/close":
+            try:
+                subprocess.run(
+                    ["hyprctl", "dispatch", "closewindow", r"class:^chrome-127\.0\.0\.1__decisions-Default$"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False,
+                )
+            except OSError:
+                pass
             self._json(200, {"ok": True})
             return
 

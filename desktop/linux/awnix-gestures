@@ -99,23 +99,24 @@ _LAST_MIN_TS: float = 0.0
 _MT_PINCH_LOCK = threading.Lock()
 _MT_PINCH_ACTIVE: bool = False
 _MT_PINCH_SUPPRESS_UNTIL: float = 0.0
+_EVDEV_MT_ACTIVE: bool = False
 SWIPE_NATIVE_SETTLE_S: float = 0.06
 SWIPE_FALLBACK_MIN_DIST: float = 115.0
 SWIPE_DOWN_ENGAGE_DY: float = 18.0
-SWIPE_DOWN_COMMIT_DIST: float = 125.0
-SWIPE_DOWN_FLICK_MIN_DIST: float = 78.0
+SWIPE_DOWN_COMMIT_DIST: float = 62.0
+SWIPE_DOWN_FLICK_MIN_DIST: float = 50.0
 SWIPE_DOWN_FLICK_PEAK_VY: float = 16.0
 SWIPE_DOWN_FLICK_END_VY: float = 6.0
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_min_dist": 38.0,
     "swipe_3f_fallback_min_dist": 115.0,
-    "swipe_3f_down_commit_dist": 125.0,
+    "swipe_3f_down_commit_dist": 62.0,
     "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
     "allow_diagonals": False,           # False eliminates accidental diagonal fires during 3F/4F swipes
     "pinch_3f_resize": True,
     "pinch_3f_snap_max_scale": 1.55,
-    "pinch_3f_min_delta_r": 55.0,
+    "pinch_3f_min_delta_r": 42.0,
     "hold_min_duration_s": 0.42,
     "hold_3f_voice": False,             # Never fire Voice Dictate from accidental bare 3F touchpad rests; require Super+3F Hold unless opted in
     "rune_double_tap_enabled": False,   # Disabled by default to prevent false Rune arming on Super+<key>
@@ -830,6 +831,13 @@ def _should_pinch_resize(fingers: int) -> bool:
     return fingers == 3 and bool(load_config().get("pinch_3f_resize", True))
 
 
+def _should_libinput_pinch_resize(fingers: int) -> bool:
+    """Yield 3F pinch to evdev MultiTouchPinchTracker when live so two PinchResizer engines never collide."""
+    if fingers == 3 and _EVDEV_MT_ACTIVE:
+        return False
+    return _should_pinch_resize(fingers)
+
+
 def classify_pinch_axis(drx: float, dry: float, ratio: float = 1.9) -> str:
     """Classify a multi-touch pinch as horizontal-only ('x'), vertical-only ('y'), or proportional ('both')."""
     ax = abs(float(drx))
@@ -1400,12 +1408,14 @@ class MultiTouchPinchTracker:
                 self.base_ry = ry
                 return None
             self.settled = True
-            if self.base_r < 110.0:
-                self.base_r = max(r, 110.0)
-            self.base_rx = max(self.base_rx, rx, 60.0)
-            self.base_ry = max(self.base_ry, ry, 45.0)
+            self.base_r = max(self.base_r, r, 1.0)
+            self.base_rx = rx
+            self.base_ry = ry
+            return None
 
-        scale = r / max(1.0, self.base_r)
+        scale = 1.0 + (r - self.base_r) / max(110.0, self.base_r)
+        rx_scale = 1.0 + (rx - self.base_rx) / max(60.0, self.base_rx)
+        ry_scale = 1.0 + (ry - self.base_ry) / max(45.0, self.base_ry)
         dr = abs(r - self.base_r)
         drx = abs(rx - self.base_rx)
         dry = abs(ry - self.base_ry)
@@ -1414,19 +1424,21 @@ class MultiTouchPinchTracker:
         dc = math.hypot(dx_c, dy_c)
 
         if not self.latched:
-            min_dr = float(load_config().get("pinch_3f_min_delta_r", 55.0))
-            # Never steal a clear 3F horizontal workspace swipe!
-            if self.fingers == 3 and abs(dx_c) > abs(dy_c) * 1.65 and abs(dx_c) > dr * 1.45:
+            min_dr = float(load_config().get("pinch_3f_min_delta_r", 42.0))
+            ax_max = max(drx, dry)
+            ax_scale_delta = max(abs(rx_scale - 1.0), abs(ry_scale - 1.0))
+            # Never steal a clear parallel 3F horizontal workspace swipe (where drx ≈ 0 and dx_c dominates)
+            if self.fingers == 3 and abs(dx_c) > abs(dy_c) * 1.65 and abs(dx_c) > max(dr, drx) * 1.65:
                 return None
-            # True pinch signature: noticeable spread change AND spread dominates or rivals centroid shift
-            if abs(scale - 1.0) >= 0.13 and dr >= min_dr and dr >= (dc * 0.34):
+            # True pinch signature (supports proportional AND single-axis horizontal/vertical pinches)
+            spread_delta = max(dr, ax_max)
+            scale_delta = max(abs(scale - 1.0), ax_scale_delta)
+            if scale_delta >= 0.11 and spread_delta >= min_dr and spread_delta >= (dc * 0.34):
                 if self.fingers == 3 and not _should_pinch_resize(3):
                     return None
                 self.latched = True
                 self.axis = classify_pinch_axis(drx, dry) if self.fingers == 3 else "both"
-                ax_scale = (rx / max(1.0, self.base_rx)) if self.axis == "x" else (
-                    (ry / max(1.0, self.base_ry)) if self.axis == "y" else scale
-                )
+                ax_scale = rx_scale if self.axis == "x" else (ry_scale if self.axis == "y" else scale)
                 self.last_scale = ax_scale
                 self._set_global_latch(True, suppress_s=0.80)
                 print(
@@ -1440,9 +1452,7 @@ class MultiTouchPinchTracker:
             return None
 
         # Already latched!
-        ax_scale = (rx / max(1.0, self.base_rx)) if self.axis == "x" else (
-            (ry / max(1.0, self.base_ry)) if self.axis == "y" else scale
-        )
+        ax_scale = rx_scale if self.axis == "x" else (ry_scale if self.axis == "y" else scale)
         self.last_scale = ax_scale
         self._set_global_latch(True, suppress_s=0.65)
         if self.fingers == 3:
@@ -1677,11 +1687,20 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             if _scrubber_is_visible():
                 _scrubber_ipc({"cmd": "cancel"})
                 return
+            # 2) If ANY special:* workspace overlay (e.g. special:hotbar / Decision Center overlay) is open on any monitor,
+            #    dismiss it IMMEDIATELY (before high commit-distance or stage checks) so an overlay can NEVER get stuck!
+            mons = _hypr_json(["monitors"]) or []
+            for m in mons if isinstance(mons, list) else []:
+                sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+                if sp.startswith("special:"):
+                    hypr_dispatch("togglespecialworkspace", sp.split(":", 1)[1])
+                    _osd("↓ Dismissed Overlay")
+                    return
             # Force-directed guard: never minimize/unfullscreen on a tiny accidental 3F brush
             down_commit = float(cfg.get("swipe_3f_down_commit_dist", SWIPE_DOWN_COMMIT_DIST))
             if dist < down_commit:
                 return
-            # 2) ALWAYS exit fullscreen FIRST if any window on the active workspace has fullscreen or fullscreenClient > 0!
+            # 3) ALWAYS exit fullscreen FIRST if any window on the active workspace has fullscreen or fullscreenClient > 0!
             if _has_workspace_fullscreen():
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
@@ -1811,7 +1830,8 @@ def trigger_hold(fingers: int, duration_s: float) -> None:
 # ---------------------------------------------------------------------------
 
 def _super_touchpad_watcher(dev: str) -> None:
-    """Passive raw MT touchpad watcher dedicated strictly to the Super + 1F/2F layer."""
+    """Passive raw MT touchpad watcher dedicated strictly to the Super + 1F/2F layer and axis-locked 3F/4F pinch."""
+    global _EVDEV_MT_ACTIVE
     EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
     BTN_LEFT, BTN_RIGHT = 0x110, 0x111
     ABS_MT_SLOT, ABS_MT_POS_X, ABS_MT_POS_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
@@ -1822,8 +1842,10 @@ def _super_touchpad_watcher(dev: str) -> None:
         try:
             fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
+            _EVDEV_MT_ACTIVE = False
             time.sleep(2.0)
             continue
+        _EVDEV_MT_ACTIVE = True
         try:
             tp_max_x, tp_max_y = query_touchpad_abs_bounds(fd)
             left_edge_x = tp_max_x * TP_LEFT_EDGE_RATIO
@@ -2112,6 +2134,7 @@ def _super_touchpad_watcher(dev: str) -> None:
         except OSError:
             time.sleep(1.0)
         finally:
+            _EVDEV_MT_ACTIVE = False
             try:
                 os.close(fd)
             except OSError:
@@ -2312,7 +2335,7 @@ def main() -> int:
             pinch_fingers = int(m.group(1))
             pinch_scale = 1.0
             pinch_angle = 0.0
-            pinch_resizing = _should_pinch_resize(pinch_fingers) and not _is_mt_pinch_suppressed()
+            pinch_resizing = _should_libinput_pinch_resize(pinch_fingers) and not _is_mt_pinch_suppressed()
             print(f"[gesture] pinch_begin {pinch_fingers}F resizing={pinch_resizing}", flush=True)
             if pinch_resizing:
                 pinch_resizer.begin()

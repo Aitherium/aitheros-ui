@@ -165,3 +165,86 @@ def test_multitouch_pinch_tracker_detects_horizontal_and_vertical_3f_pinches_and
     # 3. Super + 2F Pinch resize mode is wired in _super_touchpad_watcher
     src = (LINUX_DIR / "awnix-gestures").read_text(encoding="utf-8")
     assert 'mode_2f = "PINCH_RESIZE"' in src, "Super+2F layer must support axis-locked 2-finger pinch resize"
+
+
+def test_libinput_3f_pinch_yields_when_evdev_mt_active_and_thumb_anchored_horizontal_pinch_latches():
+    g = _load("awnix_gestures_no_collision_test", "awnix-gestures")
+    assert hasattr(g, "_should_libinput_pinch_resize"), "Must gate libinput 3F pinch when evdev MT tracker is live"
+
+    with mock.patch.object(g, "_EVDEV_MT_ACTIVE", True):
+        assert g._should_libinput_pinch_resize(3) is False, "libinput 3F pinch must yield to evdev MultiTouchPinchTracker"
+    with mock.patch.object(g, "_EVDEV_MT_ACTIVE", False):
+        assert g._should_libinput_pinch_resize(3) is True, "libinput 3F pinch should still work as fallback when evdev is off"
+
+    # Thumb-anchored horizontal 3F pinch (left finger stays anchored, right two pull inward horizontally)
+    class _StubResizer:
+        def __init__(self) -> None:
+            self.calls: List[tuple[Any, ...]] = []
+        def begin(self) -> None:
+            self.calls.append(("begin",))
+        def update(self, scale: float, angle: float, **kwargs: Any) -> None:
+            self.calls.append(("update", round(scale, 2), kwargs.get("axis", "both")))
+        def end(self, scale: float, angle: float) -> bool:
+            self.calls.append(("end", round(scale, 2)))
+            return True
+
+    stub = _StubResizer()
+    tr = g.MultiTouchPinchTracker(resizer=stub)
+    base = [(300.0, 500.0), (850.0, 500.0), (1150.0, 500.0)]
+    tr.feed(base, now=1.00)
+    tr.feed(base, now=1.04)
+    # Left thumb anchored at 300; fingers 2 & 3 pull left by 160px -> drx large, slight centroid shift dx_c
+    pinched = [(300.0, 500.0), (700.0, 502.0), (960.0, 498.0)]
+    ev = tr.feed(pinched, now=1.08)
+    assert ev == "3f_update", f"Thumb-anchored horizontal 3F pinch must latch, got {ev}"
+    upd = [c for c in stub.calls if c[0] == "update"]
+    assert upd and upd[-1][2] == "x", f"Expected axis='x' on thumb-anchored horizontal pinch, got {stub.calls}"
+
+    # Parallel 3F horizontal workspace swipe (all 3 fingers translate +220px together, drx=0) must NOT latch!
+    stub2 = _StubResizer()
+    tr2 = g.MultiTouchPinchTracker(resizer=stub2)
+    tr2.feed(base, now=2.00)
+    tr2.feed(base, now=2.04)
+    swiped = [(520.0, 500.0), (1070.0, 500.0), (1370.0, 500.0)]
+    assert tr2.feed(swiped, now=2.08) is None, "Parallel 3F workspace swipe must NEVER trigger pinch"
+
+
+def test_3f_swipe_down_dismisses_open_special_overlay_and_commits_natural_swipes():
+    g = _load("awnix_gestures_special_dismiss_test", "awnix-gestures")
+
+    # Natural deliberate 66px downward swipe should commit (while tiny 45px accidental brush still returns False)
+    assert g.should_commit_swipe_down(45.0, 5.0, 2.0) is False
+    assert g.should_commit_swipe_down(66.0, 10.0, 4.0) is True, "Natural 66px 3F swipe down must commit"
+
+    dispatches: List[tuple[Any, ...]] = []
+    osds: List[str] = []
+
+    def fake_hypr_json(args: List[str]) -> Any:
+        if args == ["monitors"]:
+            return [{"name": "eDP-1", "focused": True, "specialWorkspace": {"id": -96, "name": "special:hotbar"}}]
+        if args == ["activewindow"]:
+            return {"address": "0x55aebdbeb980", "class": "chrome-127.0.0.1__decisions-Default", "workspace": {"id": -96, "name": "special:hotbar"}}
+        return []
+
+    with mock.patch.object(g, "_scrubber_is_visible", return_value=False), \
+         mock.patch.object(g, "_is_super_held", return_value=False), \
+         mock.patch.object(g, "_has_workspace_fullscreen", return_value=False), \
+         mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \
+         mock.patch.object(g, "hypr_dispatch", side_effect=lambda *a: dispatches.append(a)), \
+         mock.patch.object(g, "_osd", side_effect=lambda msg: osds.append(msg)), \
+         mock.patch.object(g, "load_config", return_value={}):
+        # Even a modest 52px downward 3F swipe MUST dismiss an open special:hotbar overlay immediately!
+        g.trigger_swipe(3, -10.0, 52.0)
+
+    assert ("togglespecialworkspace", "hotbar") in dispatches, (
+        f"3F swipe down must dismiss open special:hotbar overlay immediately, got {dispatches}"
+    )
+
+
+def test_decision_center_has_close_button_escape_key_and_close_api():
+    src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
+    dec_block = src.split("<title>AitherOS — Decision Center</title>")[1].split("</html>")[0]
+    assert 'id="btnClose"' in dec_block, "Decision Center header must have an explicit ✕ Close button"
+    assert "closeDecisionsWindow" in dec_block or "window.close()" in dec_block, "Decision Center must implement close action"
+    assert "Escape" in dec_block, "Decision Center must close on Escape key"
+    assert '"/api/decisions/close"' in src, "awnix-mission-control-server must expose POST /api/decisions/close fallback"
