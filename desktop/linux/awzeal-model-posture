@@ -232,9 +232,12 @@ case "$CMD" in
         write_posture "skydive-4b-omni" "awzeal-d" "aitherbits-4b-v3-omni" \
           "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf" 2600 "--kv-fp16 --prefix-kv --audio-proj --mmproj"
         if [[ "$DRY_RUN" -eq 0 ]]; then
-          lora4="${MODEL_DIR}/AitherBits-4B-v3-Omni-GUI-AudioVision-LoRA.gguf"
-          if [[ -s "$lora4" ]]; then
-            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4" > "${AITHER_HOME}/awzeal-omni-4b.env"
+          lora4_gui="${MODEL_DIR}/AitherBits-4B-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          lora4_av="${MODEL_DIR}/AitherBits-4B-v3-Omni-AudioVision-LoRA.gguf"
+          if [[ -s "$lora4_gui" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4_gui" > "${AITHER_HOME}/awzeal-omni-4b.env"
+          elif [[ -s "$lora4_av" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora4_av" > "${AITHER_HOME}/awzeal-omni-4b.env"
           else
             printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-4b.env"
           fi
@@ -251,9 +254,12 @@ case "$CMD" in
         write_posture "zeal-35b-128e-omni" "awzeal-d" "aitherzeal-35b-128e-omni" \
           "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf" 9200 "--ple-mode mmap --no-ple-ram --prefix-kv --audio-proj --mmproj"
         if [[ "$DRY_RUN" -eq 0 ]]; then
-          lora35="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-GUI-AudioVision-LoRA.gguf"
-          if [[ -s "$lora35" ]]; then
-            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          lora35_gui="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-GUI-AudioVision-LoRA.gguf"
+          lora35_av="${MODEL_DIR}/AitherZeal-35B-128E-v3-Omni-AudioVision-LoRA.gguf"
+          if [[ -s "$lora35_gui" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35_gui" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
+          elif [[ -s "$lora35_av" ]]; then
+            printf 'AWZEAL_OMNI_EXTRA_ARGS="--lora %s"\n' "$lora35_av" > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
           else
             printf 'AWZEAL_OMNI_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-omni-35b-128e.env"
           fi
