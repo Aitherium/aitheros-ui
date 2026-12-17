@@ -635,6 +635,49 @@ const loaderBusy = new WeakSet(); // pages loadInView is loading right now
 const lastBounds = new WeakMap();
 const lastVisible = new WeakMap();
 let lastLayoutKey = "";
+let chromeViewport = null;
+let showLayoutTimers = [];
+
+/** Reconcile Electron's getContentBounds() with the rendered chrome viewport.
+ *  Under Hyprland/XWayland with force_zero_scaling, BrowserWindow.getContentBounds()
+ *  can briefly or persistently report minWidth x minHeight (e.g. 720x480) after map
+ *  while browser-chrome.html already fills the full mapped window. */
+function reconcileContentBounds(bounds, viewport = null) {
+  const b = bounds && typeof bounds === "object"
+    ? { x: Number(bounds.x) || 0, y: Number(bounds.y) || 0, width: Math.max(0, Math.floor(Number(bounds.width) || 0)), height: Math.max(0, Math.floor(Number(bounds.height) || 0)) }
+    : { x: 0, y: 0, width: 0, height: 0 };
+  if (!viewport || typeof viewport !== "object") return b;
+  const vw = Math.max(0, Math.floor(Number(viewport.width) || 0));
+  const vh = Math.max(0, Math.floor(Number(viewport.height) || 0));
+  if (vw > 0 && vh > 0 && (vw > b.width || vh > b.height)) {
+    return { x: b.x, y: b.y, width: Math.max(b.width, vw), height: Math.max(b.height, vh) };
+  }
+  return b;
+}
+
+function effectiveContentBounds() {
+  if (!win || win.isDestroyed()) return { x: 0, y: 0, width: 0, height: 0 };
+  return reconcileContentBounds(win.getContentBounds(), chromeViewport);
+}
+
+function clearShowLayoutTimers() {
+  for (const t of showLayoutTimers) clearTimeout(t);
+  showLayoutTimers = [];
+}
+
+function schedulePostShowLayout() {
+  clearShowLayoutTimers();
+  for (const delay of [80, 300]) {
+    const t = setTimeout(() => {
+      if (win && !win.isDestroyed()) {
+        layout();
+        pushState();
+      }
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    showLayoutTimers.push(t);
+  }
+}
 function placeView(view, visible, rect) {
   if (lastVisible.get(view) !== visible) {
     lastVisible.set(view, visible);
@@ -678,7 +721,8 @@ function layout() {
   // own left column; page views and the panel sit to its right (browser-rail.cjs).
   // A page in full screen (a video) takes the whole window instead (browser-fullscreen.cjs).
   endStaleFullscreen();
-  const rects = htmlFullscreen.rects(currentRects(), win.getContentBounds(), tabs.active);
+  const contentBounds = effectiveContentBounds();
+  const rects = htmlFullscreen.rects(currentRects(), contentBounds, tabs.active);
   // Rooms takes the left of the page area; a page in full screen takes it all back.
   const pageFullscreen = htmlFullscreen.tab() != null && htmlFullscreen.tab() === tabs.active;
   const roomsCut = rail.roomsRects(rects.page, {
@@ -1061,7 +1105,7 @@ function createPageView(kind, target, hostedPartition, webPartition = PARTITION)
 }
 
 function currentRects() {
-  return currentRectsFor(win.getContentBounds(), hostDocked());
+  return currentRectsFor(effectiveContentBounds(), hostDocked());
 }
 
 /** The rail's avatar slot in screen DIP, or null (no window, rail collapsed, avatar floating). */
@@ -4912,10 +4956,19 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   panelView = createAssistantPanel(WebContentsView);
   win.contentView.addChildView(panelView);
   win.on("resize", layout);
+  win.on("resized", layout);
   // A docked avatar is an owned window: it follows the browser, so every geometry
-  // change re-seats it (main listens through onGeometry).
+  // change re-seats it (main listens through onGeometry). Surface-size transitions
+  // also re-run layout() so Hyprland/XWayland never traps WebContentsViews at minSize.
+  const relayoutEvents = new Set(["restore", "show", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]);
   for (const evt of ["move", "minimize", "restore", "show", "hide", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
-    win.on(evt, () => notifyGeometry(evt));
+    win.on(evt, () => {
+      if (relayoutEvents.has(evt)) {
+        layout();
+        if (evt === "show") schedulePostShowLayout();
+      }
+      notifyGeometry(evt);
+    });
   }
   win.once("ready-to-show", () => {
     ensureDock();
@@ -4926,9 +4979,10 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
       const was = getPrefs().desk.detached[pane];
       if (was && was.open) detachPane(pane);
     }
-    layout();
     win.show();
     win.focus();
+    layout();
+    schedulePostShowLayout();
     setInboxBadge(inbox);
   });
   if (discardTimer) clearInterval(discardTimer);
@@ -4954,6 +5008,8 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     hideFullscreenHint();
     mediaTabs.clear();
     lastLayoutKey = "";
+    chromeViewport = null;
+    clearShowLayoutTimers();
     for (const view of [...views.values(), panelView, taskbarView, dockView, splitView, roomsView]) {
       if (alive(view)) view.webContents.close();
     }
@@ -5399,6 +5455,16 @@ function wireIpc() {
   // Every handler checks its sender: only OUR chrome/panel pages may drive
   // these, never the page view (which has no preload anyway) or another window.
   ipcMain.handle("desk:browser-state", (event) => (fromChrome(event) || fromPanel(event) ? state() : null));
+  ipcMain.on("desk:browser-chrome-viewport", (event, width, height) => {
+    if (!fromChrome(event)) return;
+    const w = Math.max(0, Math.floor(Number(width) || 0));
+    const h = Math.max(0, Math.floor(Number(height) || 0));
+    if (w < 200 || h < 200) return;
+    if (chromeViewport && chromeViewport.width === w && chromeViewport.height === h) return;
+    chromeViewport = { width: w, height: h };
+    layout();
+    pushState();
+  });
   // The rail: open an Aither page, run an allowlisted command, pop THE menu, collapse.
   ipcMain.handle("desk:browser-tab-popout", (event, id) => (fromChrome(event) ? popOutTab(Number(id)) : { ok: false }));
   // The taskbar strip's terminal button: its own webContents only, its one command only.
@@ -6902,4 +6968,5 @@ module.exports = {
     geometryListeners.add(listener);
     return () => geometryListeners.delete(listener);
   },
+  reconcileContentBounds,
 };

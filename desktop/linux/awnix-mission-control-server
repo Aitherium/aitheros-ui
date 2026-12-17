@@ -2462,6 +2462,15 @@ DECISIONS_HTML = r"""<!DOCTYPE html>
   .opt { padding:8px 13px; border-radius:9px; border:1px solid #2A3348; background:#0B0F19; color:var(--ink); font-size:12.5px; font-weight:600; cursor:pointer; }
   .opt.rec { background:#E6ECF8; color:#07080B; border-color:#E6ECF8; }
   .opt:hover { border-color:var(--cyan); }
+  .cred-box { background:#090D16; border:1px solid rgba(245,158,11,.35); border-radius:10px; padding:11px 13px; display:flex; flex-direction:column; gap:8px; }
+  .cred-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11.5px; color:var(--amber); font-weight:700; }
+  .cred-desc { font-size:12px; color:var(--muted); line-height:1.4; }
+  .cred-form { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .cred-in { flex:1; min-width:220px; background:#05070C; color:#F8FAFC; border:1px solid #2A3348; border-radius:8px; padding:8px 11px; font-size:13px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; outline:none; }
+  .cred-in:focus { border-color:var(--cyan); }
+  .cred-note { font-size:11.5px; color:var(--muted); }
+  .cred-note.err { color:var(--red); }
+  .cred-note.ok { color:#34D399; }
   details { font-size:11.5px; color:var(--muted); border-top:1px solid rgba(255,255,255,.06); padding-top:8px; }
   summary { cursor:pointer; user-select:none; }
   .raw { margin-top:6px; white-space:pre-wrap; word-break:break-word; font-size:11px; color:#94A3B8; background:#070A10; padding:8px; border-radius:8px; border:1px solid var(--line); }
@@ -2608,17 +2617,87 @@ function render() {
     d.querySelector(".raw").textContent = [c.title, c.summary && c.summary !== c.title ? c.summary : "", ...(c.facts || [])].filter(Boolean).join("\n\n");
     d.querySelector("[data-read]").onclick = () => readCard(c.id);
     const optsEl = d.querySelector(".opts");
-    const defKey = c.default_key || "";
-    (c.options || []).forEach(o => {
-      const b = document.createElement("button");
-      const isRec = !!o.recommended || (defKey && o.key === defKey);
-      b.className = "opt" + (isRec ? " rec" : "");
-      const lbl = cleanOptLabel(o);
-      b.textContent = lbl + (isRec ? " ★" : "");
-      b.title = o.consequence || o.label || o.key;
-      b.onclick = () => answerCard(c.id, o.key, lbl);
-      optsEl.appendChild(b);
-    });
+    const isCred = String(c.kind || "").toLowerCase() === "credential";
+    if (isCred) {
+      const secretName = c.secret_name || c.secretName || "SECRET";
+      const scope = c.credential_scope || c.credentialScope || "platform";
+      const desc = c.credential_description || c.credentialDescription || "Stored directly in the AitherOS vault via stdin (never echoed or logged).";
+      const box = document.createElement("div");
+      box.className = "cred-box";
+      box.innerHTML = `
+        <div class="cred-head mono"><span>🔐 SECRET · ${secretName}</span><span class="pill">${scope} vault</span></div>
+        <div class="cred-desc"></div>
+        <form class="cred-form">
+          <input class="cred-in" type="password" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn cred-eye" title="Show / hide value">Show</button>
+          <button type="submit" class="btn pri cred-save">Store in Vault</button>
+        </form>
+        <div class="cred-note mono"></div>
+      `;
+      box.querySelector(".cred-desc").textContent = desc;
+      const inp = box.querySelector(".cred-in");
+      const eye = box.querySelector(".cred-eye");
+      const saveBtn = box.querySelector(".cred-save");
+      const noteEl = box.querySelector(".cred-note");
+      inp.placeholder = `Enter ${secretName}…`;
+      eye.onclick = () => {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        eye.textContent = show ? "Hide" : "Show";
+      };
+      box.querySelector("form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const val = inp.value;
+        if (!val || !val.trim()) {
+          noteEl.className = "cred-note mono err";
+          noteEl.textContent = `Enter a value for ${secretName} first.`;
+          inp.focus();
+          return;
+        }
+        saveBtn.disabled = true;
+        inp.disabled = true;
+        noteEl.className = "cred-note mono";
+        noteEl.textContent = "Writing to vault and closing card…";
+        try {
+          const res = await fetch("/api/decisions/secret", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: c.id, value: val }),
+          }).then(x => x.json());
+          inp.value = "";
+          if (res && res.ok) {
+            noteEl.className = "cred-note mono ok";
+            noteEl.textContent = res.receipt || `Stored ${secretName} — card closed.`;
+            toast(`Stored ${secretName} in vault`);
+            setTimeout(() => loadCards(), 350);
+          } else {
+            noteEl.className = "cred-note mono err";
+            noteEl.textContent = (res && (res.error || res.detail)) || "Failed to store secret in vault.";
+            saveBtn.disabled = false;
+            inp.disabled = false;
+          }
+        } catch (err) {
+          noteEl.className = "cred-note mono err";
+          noteEl.textContent = "Request failed: " + String(err);
+          saveBtn.disabled = false;
+          inp.disabled = false;
+        }
+      };
+      optsEl.replaceWith(box);
+      if (isFocused) setTimeout(() => { try { inp.focus(); } catch (_) {} }, 120);
+    } else {
+      const defKey = c.default_key || "";
+      (c.options || []).forEach(o => {
+        const b = document.createElement("button");
+        const isRec = !!o.recommended || (defKey && o.key === defKey);
+        b.className = "opt" + (isRec ? " rec" : "");
+        const lbl = cleanOptLabel(o);
+        b.textContent = lbl + (isRec ? " ★" : "");
+        b.title = o.consequence || o.label || o.key;
+        b.onclick = () => answerCard(c.id, o.key, lbl);
+        optsEl.appendChild(b);
+      });
+    }
     el.appendChild(d);
     if (isFocused && !scrolledFocus) {
       scrolledFocus = true;
@@ -5365,13 +5444,28 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
     global _DECISIONS_LAST_GOOD
     by_id: Dict[str, Dict[str, Any]] = {}
     cloud_ok = False
+    # 0. Local filesystem decision store (~/.aither/decisions/*.json — includes credential cards!)
+    try:
+        dec_dir = Path(os.environ.get("AITHER_DECISIONS_DIR") or (Path.home() / ".aither" / "decisions"))
+        if dec_dir.is_dir():
+            for fp in sorted(dec_dir.glob("*.json")):
+                if fp.name.startswith("."):
+                    continue
+                try:
+                    raw = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if isinstance(raw, dict) and str(raw.get("status") or "open") == "open" and raw.get("id"):
+                    by_id[str(raw["id"])] = raw
+    except Exception:
+        pass
     # 1. Local awdesk (:47931)
     try:
         with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=1.5) as r:
             d = json.loads(r.read().decode("utf-8", "ignore"))
         for c in (d.get("decisions") or []):
-            if isinstance(c, dict) and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
-                by_id[str(c["id"])] = c
+            if isinstance(c, dict) and c.get("id"):
+                by_id.setdefault(str(c["id"]), c)
     except Exception:
         pass
     # 2. Cloud API (app.aitherium.com/api/decisions with awdk/1.0 UA — prefers api.aitherium.com profile token!)
@@ -5387,7 +5481,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
             items = d.get("decisions") if isinstance(d, dict) else (d if isinstance(d, list) else [])
             cloud_ok = True
             for c in (items or []):
-                if isinstance(c, dict) and str(c.get("status") or "open") == "open" and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
+                if isinstance(c, dict) and str(c.get("status") or "open") == "open" and c.get("id"):
                     by_id.setdefault(str(c["id"]), c)
         except Exception:
             pass
@@ -5481,7 +5575,7 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
                 if isinstance(items, dict):
                     items = items.get("decisions") or items.get("items") or []
                 for c in (items or []):
-                    if isinstance(c, dict) and str(c.get("status") or "open") == "open" and str(c.get("kind") or "").lower() != "credential" and c.get("id"):
+                    if isinstance(c, dict) and str(c.get("status") or "open") == "open" and c.get("id"):
                         by_id.setdefault(str(c["id"]), c)
         except Exception:
             pass
@@ -5493,6 +5587,119 @@ def _fetch_all_open_decisions() -> List[Dict[str, Any]]:
     for c in out:
         c["human_summary"] = _humanize_card_fast(c)
     return out
+
+
+_SECRET_CARD_ID_RE = re.compile(r"^d-[A-Za-z0-9_-]{1,80}$")
+_DESK_DOOR_PROTO_RE = re.compile(r"^DESK_DOOR_PROTOCOL\s*(?::\s*int\s*)?=\s*(\d+)\s*$", re.M)
+
+
+def _resolve_secret_prompt_script() -> tuple[Optional[Path], bool]:
+    """Locate AitherOS/scripts/secret_prompt.py speaking DESK_DOOR_PROTOCOL >= 2."""
+    env_override = str(os.environ.get("AWDESK_SECRET_PROMPT_SCRIPT") or "").strip()
+    cands: List[Path] = []
+    if env_override:
+        cands.append(Path(env_override))
+    cands.extend([
+        Path.home() / "dev" / "AitherOS" / "AitherOS" / "scripts" / "secret_prompt.py",
+        Path.home() / "AitherOS" / "AitherOS" / "scripts" / "secret_prompt.py",
+        Path("/opt/aitheros/AitherOS/scripts/secret_prompt.py"),
+    ])
+    first_existing: Optional[Path] = None
+    for cand in cands:
+        if not cand.is_file():
+            continue
+        try:
+            m = _DESK_DOOR_PROTO_RE.search(cand.read_text(encoding="utf-8", errors="ignore"))
+            proto = int(m.group(1)) if m else 0
+        except Exception:
+            proto = 0
+        if proto >= 2:
+            return cand, False
+        if first_existing is None:
+            first_existing = cand
+    if first_existing is not None:
+        return first_existing, True
+    return None, False
+
+
+def _scrub_secret_text(text: str, value: str) -> str:
+    out = str(text or "")
+    if value and len(value) >= 3:
+        out = out.replace(value, "[redacted]")
+    return out
+
+
+def _store_decision_secret(card_id: str, value: str) -> tuple[int, Dict[str, Any]]:
+    """Pipe a masked secret into secret_prompt.py --card <id> --value-stdin and verify card close."""
+    cid = str(card_id or "").strip()
+    if not _SECRET_CARD_ID_RE.match(cid):
+        return 400, {"ok": False, "error": "invalid card id"}
+    if not isinstance(value, str) or not value.strip():
+        return 400, {"ok": False, "error": "secret value required"}
+    dec_dir = Path(os.environ.get("AITHER_DECISIONS_DIR") or (Path.home() / ".aither" / "decisions"))
+    card_path = dec_dir / f"{cid}.json"
+    if not card_path.is_file():
+        return 404, {"ok": False, "error": f"card {cid} not found in local decision store"}
+    try:
+        card = json.loads(card_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return 500, {"ok": False, "error": f"unreadable card {cid}: {exc}"}
+    if str(card.get("kind") or "").lower() != "credential":
+        return 400, {"ok": False, "error": f"card {cid} is not a credential card"}
+    if str(card.get("status") or "open") != "open":
+        return 200, {"ok": True, "status": str(card.get("status")), "receipt": "card already closed"}
+
+    script, stale = _resolve_secret_prompt_script()
+    if script is None:
+        return 500, {"ok": False, "error": "secret_prompt.py not found (set AWDESK_SECRET_PROMPT_SCRIPT)"}
+    if stale:
+        return 500, {"ok": False, "error": f"secret_prompt.py at {script} lacks DESK_DOOR_PROTOCOL >= 2"}
+
+    py_cand = Path.home() / ".local" / "share" / "uv" / "tools" / "awdk" / "bin" / "python"
+    py_exe = str(py_cand) if (py_cand.is_file() and os.access(py_cand, os.X_OK)) else sys.executable
+    args = [py_exe, str(script), "--card", cid, "--value-stdin"]
+    secret_name = str(card.get("secret_name") or "").strip()
+    scope = str(card.get("credential_scope") or "").strip()
+    fmt = str(card.get("credential_format") or "").strip().lower()
+    if secret_name:
+        args.extend(["--name", secret_name])
+    if scope:
+        args.extend(["--scope", scope])
+    if fmt == "totp_seed":
+        args.append("--totp")
+
+    try:
+        proc = subprocess.run(
+            args,
+            input=value + "\n",
+            text=True,
+            capture_output=True,
+            timeout=120.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 504, {"ok": False, "error": "vault write timed out"}
+    except Exception as exc:
+        return 500, {"ok": False, "error": _scrub_secret_text(str(exc), value)}
+
+    stdout_clean = _scrub_secret_text((proc.stdout or "").strip(), value)
+    stderr_clean = _scrub_secret_text((proc.stderr or "").strip(), value)
+    status = "open"
+    for _ in range(4):
+        try:
+            refreshed = json.loads(card_path.read_text(encoding="utf-8"))
+            status = str(refreshed.get("status") or "open")
+            if status != "open":
+                break
+        except Exception:
+            pass
+        time.sleep(0.25)
+
+    if proc.returncode == 0 and status != "open":
+        receipt = stdout_clean.splitlines()[-1] if stdout_clean else f"Stored {secret_name or 'secret'} and closed {cid}."
+        return 200, {"ok": True, "status": status, "receipt": receipt}
+    err_tail = (stderr_clean or stdout_clean or f"secret_prompt.py exited {proc.returncode} (card status={status})")[-400:]
+    return 502, {"ok": False, "code": proc.returncode, "status": status, "error": err_tail}
 
 
 def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
@@ -9430,6 +9637,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
                 return
             ok, msg = _answer_decision(cid, choice)
             self._json(200 if ok else 502, {"ok": ok, "msg": msg, "error": "" if ok else msg})
+            return
+
+        if p == "/api/decisions/secret":
+            cid = str(data.get("id") or "").strip()
+            val = str(data.get("value") or "")
+            code, res = _store_decision_secret(cid, val)
+            self._json(code, res)
             return
 
         if p == "/api/workspace":

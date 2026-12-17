@@ -1653,6 +1653,29 @@
   }
   api.onState(render);
   api.state().then(render);
+  // Keep main's WebContentsView layout synced with the actual rendered chrome viewport
+  // (guards Hyprland/XWayland initial map & scale resizes where BrowserWindow "resize" can lag).
+  if (typeof api.reportViewport === "function") {
+    let vpRaf = 0;
+    let lastVpW = 0;
+    let lastVpH = 0;
+    const sendViewport = () => {
+      vpRaf = 0;
+      const w = Math.round(window.innerWidth || document.documentElement.clientWidth || 0);
+      const h = Math.round(window.innerHeight || document.documentElement.clientHeight || 0);
+      if (w > 0 && h > 0 && (w !== lastVpW || h !== lastVpH)) {
+        lastVpW = w;
+        lastVpH = h;
+        api.reportViewport(w, h);
+      }
+    };
+    const scheduleViewport = () => { if (!vpRaf) vpRaf = requestAnimationFrame(sendViewport); };
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(scheduleViewport).observe(document.documentElement);
+    }
+    window.addEventListener("resize", scheduleViewport);
+    scheduleViewport();
+  }
 </script>
 </body>
 </html>

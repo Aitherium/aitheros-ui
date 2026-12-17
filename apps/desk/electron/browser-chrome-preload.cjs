@@ -103,4 +103,5 @@ contextBridge.exposeInMainWorld("aitherBrowser", {
     ipcRenderer.on("desk:browser-state", handler);
     return () => ipcRenderer.off("desk:browser-state", handler);
   },
+  reportViewport: (width, height) => ipcRenderer.send("desk:browser-chrome-viewport", Number(width) || 0, Number(height) || 0),
 });

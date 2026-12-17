@@ -2292,6 +2292,31 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     return changed
 
 
+def _resolve_awdesk_bin(home: Optional[Path] = None) -> Optional[Path]:
+    """Resolve the active awdesk binary, preferring user-writable overlay over RO OSTree /opt/awdesk."""
+    h = home or HOME
+    candidates = [
+        h / ".local" / "share" / "awdesk" / "current" / "aitheros",
+        h / ".local" / "share" / "awdesk" / "current" / "desk",
+        Path("/opt/awdesk/desk"),
+        Path("/opt/awdesk/AppRun"),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _is_awdesk_main_exe(exe: str, home: Optional[Path] = None) -> bool:
+    h = home or HOME
+    known = {
+        str(h / ".local" / "share" / "awdesk" / "current" / "aitheros"),
+        str(h / ".local" / "share" / "awdesk" / "current" / "desk"),
+        "/opt/awdesk/desk",
+    }
+    return exe in known
+
+
 def _find_awdesk_main_pid() -> Optional[int]:
     """Return the PID of the main Electron awdesk process, if running."""
     try:
@@ -2308,7 +2333,7 @@ def _find_awdesk_main_pid() -> Optional[int]:
             args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
             if any(a.startswith("--type=") for a in args):
                 continue
-            if exe == "/opt/awdesk/desk":
+            if _is_awdesk_main_exe(exe):
                 return int(entry.name)
     except Exception:
         return None
@@ -2316,33 +2341,48 @@ def _find_awdesk_main_pid() -> Optional[int]:
 
 
 def _ensure_headless_awdesk_bridge() -> bool:
-    """Keep `/opt/awdesk/desk` running in clean headless `:47931` bridge mode on native awnix.
+    """Keep awdesk running in clean headless `:47931` bridge mode on native awnix.
 
-    Note: `/opt/awdesk/desk` is built with Electron fuses `OnlyLoadAppFromAsar=1`
-    and `EnableEmbeddedAsarIntegrityValidation=1`, so unpacked `resources/app`
-    overlays cannot boot it — instead we converge `orb.json`, `cast.json`
-    (`overlay.doNotDisturb=true`), and `browser-layout.json` (`taskbar=false`)
-    and export `AWDESK_DISABLE_ORB=1` + `AWDESK_DISABLE_CARD_TOASTS=1`.
+    Prefers the user-writable `~/.local/share/awdesk/current/` build (with modern
+    0.1.50+ fixes) over read-only OSTree `/opt/awdesk/desk`, converges `orb.json`,
+    `cast.json` (`overlay.doNotDisturb=true`), and `browser-layout.json`
+    (`taskbar=false`), and cleanly reaps child zygotes on restart.
     """
     global _LAST_AWDESK_CONVERGED_PID
     changed = converge_desk_headless_config()
-    desk_bin = Path("/opt/awdesk/desk")
-    if not (desk_bin.is_file() and os.access(desk_bin, os.X_OK)):
+    desk_bin = _resolve_awdesk_bin()
+    if desk_bin is None:
         return False
 
     desk_pid = _find_awdesk_main_pid()
-    need_restart = bool(changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
+    # If a stale /opt/awdesk/desk is running while a newer user overlay exists, upgrade it.
+    stale_exe = False
+    if desk_pid is not None:
+        try:
+            running_exe = (Path(f"/proc/{desk_pid}/cmdline").read_bytes().split(b"\x00")[0]).decode("utf-8", "ignore")
+            stale_exe = bool(running_exe and running_exe != str(desk_bin))
+        except OSError:
+            pass
+
+    need_restart = bool(stale_exe or changed.get("orb_json") or changed.get("cast_json") or changed.get("companion_json"))
     if desk_pid is not None and not need_restart:
         return False
-    if desk_pid is not None and desk_pid == _LAST_AWDESK_CONVERGED_PID:
+    if desk_pid is not None and not stale_exe and desk_pid == _LAST_AWDESK_CONVERGED_PID:
         return False
 
     if desk_pid is not None:
         _LAST_AWDESK_CONVERGED_PID = desk_pid
         try:
-            os.kill(desk_pid, signal.SIGTERM)
+            pgid = os.getpgid(desk_pid)
+            if pgid == desk_pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(desk_pid, signal.SIGTERM)
         except OSError:
-            pass
+            try:
+                os.kill(desk_pid, signal.SIGTERM)
+            except OSError:
+                pass
         time.sleep(0.8)
 
     env = _hypr_env()
@@ -2371,9 +2411,9 @@ def _enforce_fairy_pins() -> int:
     muted_titles = {"Aither swarm", "Aither nudge"}
     visible_desk_titles = set()
     if want_avatar:
-        visible_desk_titles.add("Aither")
+        visible_desk_titles.update({"Aither", "AitherOS"})
     elif not is_unified_shell_enabled():
-        muted_titles.add("Aither")
+        muted_titles.update({"Aither", "AitherOS"})
     if want_fairy:
         visible_desk_titles.add("Aither spirit")
     elif not is_unified_shell_enabled():

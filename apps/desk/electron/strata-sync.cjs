@@ -47,7 +47,7 @@ const BACKOFF_MAX_MS = 10 * 60_000;
 /** A spool bigger than this drops its OLDEST jobs: a week offline must not fill a disk. */
 const SPOOL_MAX_JOBS = 500;
 /** Statuses that will never succeed by retrying the same bytes. */
-const PERMANENT = new Set([400, 404, 409, 413, 415, 422]);
+const PERMANENT = new Set([400, 404, 405, 409, 413, 415, 422]);
 
 function isLoopback(hostname) {
   const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");

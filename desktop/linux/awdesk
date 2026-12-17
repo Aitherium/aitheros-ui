@@ -1,0 +1,37 @@
+#!/bin/sh
+# awdesk -- launch native Linux AitherDesktop, preferring user-writable overlay over /opt/awdesk.
+set -u
+
+if [ -r /etc/profile.d/awnix-user-ports.sh ]; then
+    set +u
+    . /etc/profile.d/awnix-user-ports.sh
+    set -u
+fi
+
+export AWDESK_NO_UPDATE=1
+if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/awnix/unified-shell" ]; then
+    export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-1}"
+else
+    export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-0}"
+    export AWDESK_DISABLE_ORB="${AWDESK_DISABLE_ORB:-1}"
+    export AWDESK_DISABLE_CARD_TOASTS="${AWDESK_DISABLE_CARD_TOASTS:-1}"
+fi
+
+desk_bin=""
+for cand in \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/aitheros" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/desk" \
+    /opt/awdesk/desk \
+    /opt/awdesk/AppRun; do
+    if [ -x "$cand" ]; then
+        desk_bin="$cand"
+        break
+    fi
+done
+
+if [ -z "$desk_bin" ]; then
+    echo "awdesk: no executable found under ~/.local/share/awdesk/current or /opt/awdesk" >&2
+    exit 1
+fi
+
+exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"

@@ -20,6 +20,7 @@
  */
 
 const nodeFs = require("node:fs");
+const nodeOs = require("node:os");
 const nodePath = require("node:path");
 
 const DEFAULT_SCRIPT = "C:\\AitherOS-Fresh\\AitherOS\\scripts\\secret_prompt.py";
@@ -41,7 +42,8 @@ function speaksStdin(file, fs = nodeFs) {
 }
 
 function resolveSecretPromptScript({
-  startDir, env = process.env, fs = nodeFs, path = nodePath, fallback = DEFAULT_SCRIPT,
+  startDir, env = process.env, fs = nodeFs, path = nodePath, os = nodeOs, fallback = DEFAULT_SCRIPT,
+  platform = process.platform,
 } = {}) {
   const override = String((env && env.AWDESK_SECRET_PROMPT_SCRIPT) || "").trim();
   if (override) return { path: override, stale: false };
@@ -52,6 +54,14 @@ function resolveSecretPromptScript({
     const up = path.dirname(dir);
     if (up === dir) break;
     dir = up;
+  }
+  if (platform !== "win32" && fallback === DEFAULT_SCRIPT) {
+    const home = (env && env.HOME) || (os && typeof os.homedir === "function" ? os.homedir() : "");
+    if (home) {
+      candidates.push(path.join(home, "dev", "AitherOS", ...REL));
+      candidates.push(path.join(home, "AitherOS", ...REL));
+    }
+    candidates.push(path.join("/opt", "aitheros", ...REL));
   }
   candidates.push(fallback);
   let firstExisting = "";
