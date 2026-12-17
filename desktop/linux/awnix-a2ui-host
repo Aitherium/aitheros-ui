@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""awnix-a2ui-host — Local-first Native Dynamic AI Window Spawner Daemon & Launcher (:9452).
+"""awnix-a2ui-host — Local-first Native Dynamic AI Window Spawner Daemon & Launcher (:9454).
 
 Replaces web-tab <div> mockups with REAL native OS windows spawned from voice or keyboard
 prompts, backed by local AitherOS inference endpoints:
@@ -7,7 +7,7 @@ prompts, backed by local AitherOS inference endpoints:
   2. Fallback: http://127.0.0.1:8150/v1/chat/completions (Aither Router / Fusion)
   3. Offline:  Deterministic local A2UI window synthesizer (zero network dependency)
 
-Loopback HTTP API (default 127.0.0.1:9452, override with AWNIX_A2UI_PORT / --port):
+Loopback HTTP API (default 127.0.0.1:9454, override with AWNIX_A2UI_PORT / --port):
   - GET    /health              -> service health, tracked window count, backend URLs
   - GET    /windows             -> list active native Dynamic AI Windows
   - GET    /windows/<id>        -> inspect a spawned window spec
@@ -16,8 +16,8 @@ Loopback HTTP API (default 127.0.0.1:9452, override with AWNIX_A2UI_PORT / --por
   - POST   /windows/<id>/close  -> close & remove window
 
 CLI usage:
-  awnix-a2ui-host                              # run loopback daemon on 127.0.0.1:9452
-  awnix-a2ui-host daemon [--port 9452]         # run loopback daemon
+  awnix-a2ui-host                              # run loopback daemon on 127.0.0.1:9454
+  awnix-a2ui-host daemon [--port 9454]         # run loopback daemon
   awnix-a2ui-host spawn "<prompt>" [--no-gui]  # synthesize & spawn a real native OS window
   awnix-a2ui-host launch --app zeroauthy       # spawn a native integration window
   awnix-a2ui-host prompt                       # open native GTK4 prompt bar (voice/keyboard)
@@ -46,10 +46,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 HOST = os.environ.get("AWNIX_A2UI_HOST", "127.0.0.1")
-DEFAULT_PORT = int(os.environ.get("AWNIX_A2UI_PORT", "9452"))
+DEFAULT_PORT = int(os.environ.get("AWNIX_A2UI_PORT", "9454"))
 AWSH_CHAT_URL = os.environ.get("AWNIX_A2UI_CHAT_URL", "http://127.0.0.1:10001/chat")
 ROUTER_CHAT_URL = os.environ.get("AWNIX_A2UI_ROUTER_URL", "http://127.0.0.1:8150/v1/chat/completions")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui"
+ACTIVE_PROJECTION_FILE = RUNTIME_DIR / "active-actions.json"
 
 INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
     "zeroauthy": {
@@ -139,7 +140,7 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
 
 def _read_local_token(home: Optional[Path] = None) -> str:
     h = home or Path.home()
-    for rel in (".aither/local-token", ".config/awnix/local-token"):
+    for rel in (".aither/daemon-token", ".aither/local-token", ".config/awnix/local-token"):
         p = h / rel
         if p.is_file():
             try:
@@ -147,8 +148,56 @@ def _read_local_token(home: Optional[Path] = None) -> str:
                 if tok:
                     return tok
             except OSError:
-                pass
+                continue
     return os.environ.get("AITHER_LOCAL_TOKEN", "").strip()
+
+
+def write_active_window_projection(
+    spec: Dict[str, Any],
+    *,
+    path: Optional[Path] = None,
+) -> Path:
+    """Publish focused Dynamic AI Window actions for live F1-F10 projection on awnix-mmo-hotbar."""
+    target = path if path is not None else ACTIVE_PROJECTION_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw_actions = [a for a in (spec.get("actions") or []) if isinstance(a, dict) and str(a.get("label") or "").strip()]
+    projected: List[Dict[str, str]] = []
+    for idx, act in enumerate(raw_actions[:8]):
+        projected.append({
+            "key": f"F{idx + 1}",
+            "label": str(act.get("label") or f"Action {idx + 1}").strip()[:24],
+            "desc": str(act.get("desc") or act.get("label") or "").strip()[:120],
+            "cmd": str(act.get("cmd") or "").strip(),
+        })
+    payload = {
+        "window_id": str(spec.get("id") or ""),
+        "title": str(spec.get("title") or "Dynamic AI Window"),
+        "kind": str(spec.get("kind") or "note"),
+        "accent": str(spec.get("accent") or "#10B981"),
+        "updated_at": time.time(),
+        "actions": projected,
+    }
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def clear_active_window_projection(
+    window_id: str,
+    *,
+    path: Optional[Path] = None,
+) -> None:
+    """Remove active-actions.json when the owning Dynamic AI Window closes."""
+    target = path if path is not None else ACTIVE_PROJECTION_FILE
+    if not target.is_file():
+        return
+    try:
+        cur = json.loads(target.read_text(encoding="utf-8", errors="ignore"))
+        if not window_id or str(cur.get("window_id") or "") == str(window_id):
+            target.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        target.unlink(missing_ok=True)
 
 
 def _infer_window_kind(prompt: str, requested_kind: str = "auto") -> str:
@@ -561,7 +610,7 @@ def create_http_server(
 
 
 def _render_native_gtk_window(spec_path: Path) -> int:
-    """Render an A2UI window spec as a REAL native GTK4 OS window (zero browser tabs!)."""
+    """Render an A2UI window spec as a REAL native GTK4 OS window (zero browser tabs!) with F1-F10 projection."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
@@ -569,18 +618,18 @@ def _render_native_gtk_window(spec_path: Path) -> int:
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
-    from gi.repository import Gdk, Gio, Gtk
+    from gi.repository import Gdk, Gio, GLib, Gtk
 
     accent = str(spec.get("accent") or "#10B981")
     css = f"""
     window {{
-        background-color: #080A0C;
+        background-color: #080B10;
         color: #F1F5F9;
         font-family: "Inter", sans-serif;
     }}
     .a2ui-root {{
         padding: 16px;
-        background: #080A0C;
+        background-color: #080B10;
     }}
     .a2ui-title {{
         font-size: 16px;
@@ -593,34 +642,67 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         font-family: "JetBrains Mono", monospace;
     }}
     .a2ui-card {{
-        background: #0D1117;
-        border: 1px solid rgba(255,255,255,0.10);
-        border-top: 2px solid {accent};
+        background-color: #0E131C;
+        background-image: none;
+        border: 1px solid #1E293B;
+        border-left: 2px solid {accent};
         border-radius: 10px;
         padding: 12px;
     }}
     .a2ui-heading {{
-        font-size: 11px;
+        font-size: 10.5px;
         font-weight: 700;
         color: {accent};
-        letter-spacing: 0.06em;
+        letter-spacing: 0.08em;
+        font-family: "JetBrains Mono", monospace;
     }}
     .a2ui-item {{
         font-size: 13px;
         color: #E2E8F0;
     }}
-    .a2ui-btn {{
-        background: rgba(16, 185, 129, 0.14);
-        color: #F8FAFC;
+    button.a2ui-btn {{
+        background-color: #102620;
+        background-image: none;
+        box-shadow: none;
+        text-shadow: none;
+        color: #ECFDF5;
         border: 1px solid {accent};
         border-radius: 8px;
         padding: 6px 12px;
         font-weight: 600;
     }}
+    button.a2ui-btn:hover {{
+        background-color: #15382E;
+        color: #FFFFFF;
+    }}
+    button.a2ui-btn-muted {{
+        background-color: #131A26;
+        background-image: none;
+        box-shadow: none;
+        color: #CBD5E1;
+        border: 1px solid #26344B;
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-weight: 600;
+    }}
+    entry.a2ui-refine {{
+        background-color: #0D121B;
+        background-image: none;
+        box-shadow: none;
+        color: #F8FAFC;
+        border: 1px solid #24324A;
+        border-radius: 8px;
+        padding: 6px 10px;
+        min-height: 32px;
+    }}
+    entry.a2ui-refine:focus-within {{
+        border-color: {accent};
+    }}
     """.encode("utf-8")
 
+    # Stable class org.aitheros.a2ui lets Hyprland float/style and awnix-mmo-hotbar project F1-F10 live
     app = Gtk.Application(
-        application_id=f"com.aitherium.uprize.a2ui.{spec['id'].replace('-', '')}",
+        application_id="org.aitheros.a2ui",
         flags=Gio.ApplicationFlags.NON_UNIQUE,
     )
 
@@ -628,11 +710,11 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         prov = Gtk.CssProvider()
         prov.load_from_data(css)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 80
         )
         win = Gtk.ApplicationWindow(application=a)
         win.set_title(str(spec.get("title") or "UprizeOS Dynamic AI Window"))
-        win.set_default_size(560, 440)
+        win.set_default_size(580, 480)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         root.add_css_class("a2ui-root")
@@ -648,19 +730,89 @@ def _render_native_gtk_window(spec_path: Path) -> int:
         sc = Gtk.ScrolledWindow()
         sc.set_vexpand(True)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        for sec in spec.get("sections") or []:
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            card.add_css_class("a2ui-card")
-            hl = Gtk.Label(label=str(sec.get("heading") or "DETAILS").upper(), xalign=0.0)
-            hl.add_css_class("a2ui-heading")
-            card.append(hl)
-            for item in sec.get("items") or []:
-                il = Gtk.Label(label=f"• {item}", xalign=0.0, wrap=True)
-                il.add_css_class("a2ui-item")
-                card.append(il)
-            body_box.append(card)
+
+        def _populate_sections() -> None:
+            child = body_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                body_box.remove(child)
+                child = nxt
+            checked_map = spec.setdefault("checked", {})
+            is_check = str(spec.get("kind") or "").lower() == "checklist"
+            for sec_i, sec in enumerate(spec.get("sections") or []):
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                card.add_css_class("a2ui-card")
+                hl = Gtk.Label(label=str(sec.get("heading") or "DETAILS").upper(), xalign=0.0)
+                hl.add_css_class("a2ui-heading")
+                card.append(hl)
+                for it_i, item in enumerate(sec.get("items") or []):
+                    item_txt = str(item)
+                    if is_check:
+                        key_c = f"{sec_i}:{it_i}"
+                        cb = Gtk.CheckButton(label=item_txt)
+                        cb.add_css_class("a2ui-item")
+                        cb.set_active(bool(checked_map.get(key_c)))
+                        def _on_chk(btn: Gtk.CheckButton, k: str = key_c) -> None:
+                            checked_map[k] = bool(btn.get_active())
+                            try:
+                                spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                            except OSError:
+                                pass
+                        cb.connect("toggled", _on_chk)
+                        card.append(cb)
+                    else:
+                        il = Gtk.Label(label=f"• {item_txt}", xalign=0.0, wrap=True)
+                        il.set_selectable(True)
+                        il.add_css_class("a2ui-item")
+                        card.append(il)
+                body_box.append(card)
+
+        _populate_sections()
         sc.set_child(body_box)
         root.append(sc)
+
+        # Inline iterative refinement bar
+        ref_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ref_entry = Gtk.Entry()
+        ref_entry.add_css_class("a2ui-refine")
+        ref_entry.set_hexpand(True)
+        ref_entry.set_placeholder_text("Refine or add to this window with Aither… (Enter)")
+        ref_btn = Gtk.Button(label="Refine")
+        ref_btn.add_css_class("a2ui-btn")
+        ref_row.append(ref_entry)
+        ref_row.append(ref_btn)
+        root.append(ref_row)
+
+        def _do_refine(*_a: Any) -> None:
+            q = ref_entry.get_text().strip()
+            if not q:
+                return
+            ref_entry.set_text("")
+            ref_entry.set_sensitive(False)
+            ref_btn.set_sensitive(False)
+            s_lbl.set_text(f"Refining via local Aither…")
+            def _worker() -> None:
+                reply, backend = query_local_ai_backend(
+                    f"Existing window '{spec.get('title')}': {spec.get('summary')}\nUser refinement: {q}",
+                    timeout=12.0,
+                )
+                new_lines = [ln.strip(" •-*") for ln in reply.splitlines() if ln.strip()] or [reply]
+                def _apply() -> bool:
+                    spec.setdefault("sections", []).append({"heading": f"Update · {q[:32]}", "items": new_lines})
+                    try:
+                        spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                    except OSError:
+                        pass
+                    _populate_sections()
+                    s_lbl.set_text(f"{spec.get('brand', 'UprizeOS')} · Updated ({backend})")
+                    ref_entry.set_sensitive(True)
+                    ref_btn.set_sensitive(True)
+                    return False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_worker, daemon=True).start()
+
+        ref_entry.connect("activate", _do_refine)
+        ref_btn.connect("clicked", _do_refine)
 
         act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for act in spec.get("actions") or []:
@@ -670,13 +822,138 @@ def _render_native_gtk_window(spec_path: Path) -> int:
             if cmd_str:
                 b.connect("clicked", lambda _b, c=cmd_str: subprocess.Popen(["/bin/sh", "-c", c], start_new_session=True))
             act_row.append(b)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        act_row.append(spacer)
         b_close = Gtk.Button(label="Close")
+        b_close.add_css_class("a2ui-btn-muted")
         b_close.connect("clicked", lambda *_: win.close())
         act_row.append(b_close)
         root.append(act_row)
 
+        def _on_active(w: Gtk.ApplicationWindow, _pspec: Any) -> None:
+            if w.is_active():
+                write_active_window_projection(spec)
+
+        def _on_close(_w: Gtk.ApplicationWindow) -> bool:
+            clear_active_window_projection(str(spec.get("id") or ""))
+            return False
+
+        win.connect("notify::is-active", _on_active)
+        win.connect("close-request", _on_close)
+        write_active_window_projection(spec)
+
         win.set_child(root)
         win.present()
+
+    app.connect("activate", _on_activate)
+    return int(app.run([]))
+
+
+def _run_native_prompt_launcher(port: int = DEFAULT_PORT) -> int:
+    """Floating GTK4 prompt bar to synthesize & spawn a real Dynamic AI Window from keyboard/voice."""
+    if not _can_spawn_gtk_window():
+        return 1
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    import ctypes
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, Gtk
+    ls = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as ls
+    except Exception:
+        ls = None
+
+    skin = _read_active_brand_skin()
+    accent = skin["accent"]
+    css = f"""
+    window, .background {{ background-color: transparent; background-image: none; }}
+    .a2p-box {{
+      background-color: #090D14;
+      border: 1px solid {accent};
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.85);
+    }}
+    .a2p-hdr {{
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11px; font-weight: 700; color: {accent}; letter-spacing: 0.8px;
+    }}
+    entry.a2p-in {{
+      background-color: #0E1420; background-image: none; box-shadow: none;
+      color: #F8FAFC; border: 1px solid #26344B; border-radius: 9px;
+      padding: 8px 12px; font-family: "Inter", sans-serif; font-size: 14px; min-height: 36px;
+    }}
+    entry.a2p-in:focus-within {{ border-color: {accent}; }}
+    button.a2p-go {{
+      background-color: {accent}; background-image: none; box-shadow: none;
+      color: #05090E; border: 1px solid {accent}; border-radius: 9px;
+      padding: 8px 16px; font-family: "Inter", sans-serif; font-weight: 700; font-size: 13px;
+    }}
+    """.encode("utf-8")
+
+    app = Gtk.Application(application_id="org.aitheros.a2ui.prompt", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def _on_activate(a: Gtk.Application) -> None:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 90)
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("Spawn Dynamic AI Window")
+        win.set_decorated(False)
+        win.set_default_size(560, -1)
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-a2ui-prompt")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.EXCLUSIVE)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.add_css_class("a2p-box")
+        hdr = Gtk.Label(label=f"{skin['glyph']} {skin['brand'].upper()} · SPAWN DYNAMIC AI WINDOW", xalign=0.0)
+        hdr.add_css_class("a2p-hdr")
+        box.append(hdr)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        entry = Gtk.Entry()
+        entry.add_css_class("a2p-in")
+        entry.set_hexpand(True)
+        entry.set_placeholder_text("Describe a checklist, dashboard, tool, or note… (Enter to spawn, Esc to close)")
+        btn = Gtk.Button(label="Spawn")
+        btn.add_css_class("a2p-go")
+        row.append(entry)
+        row.append(btn)
+        box.append(row)
+
+        def _submit(*_a: Any) -> None:
+            txt = entry.get_text().strip()
+            if not txt:
+                win.close()
+                return
+            win.close()
+            res = _daemon_request("POST", "/spawn", {"prompt": txt, "spawn_os_window": True}, port=port)
+            if res is None:
+                mgr = A2UIWindowManager()
+                mgr.spawn(txt, spawn_os_window=True)
+
+        entry.connect("activate", _submit)
+        btn.connect("clicked", _submit)
+
+        kc = Gtk.EventControllerKey.new()
+        kc.connect("key-pressed", lambda _c, kv, _k, _s: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        win.set_child(box)
+        win.present()
+        entry.grab_focus()
 
     app.connect("activate", _on_activate)
     return int(app.run([]))
@@ -700,8 +977,8 @@ def _daemon_request(method: str, path: str, payload: Optional[Dict[str, Any]] = 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    ap = argparse.ArgumentParser(prog="awnix-a2ui-host", description="UprizeOS Native Dynamic AI Window Spawner (:9452)")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="Loopback HTTP port (default: 9452)")
+    ap = argparse.ArgumentParser(prog="awnix-a2ui-host", description="UprizeOS Native Dynamic AI Window Spawner (:9454)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="Loopback HTTP port (default: 9454)")
     ap.add_argument("--render-window", dest="render_window", help="Render an A2UI JSON spec file as a native GTK4 window")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("daemon", help="Run the loopback HTTP daemon")
@@ -780,6 +1057,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "prompt":
+        if _can_spawn_gtk_window():
+            return _run_native_prompt_launcher(port=args.port)
         prompt_text = "UprizeOS Live Workspace Summary"
         res = _daemon_request("POST", "/spawn", {"prompt": prompt_text, "spawn_os_window": True}, port=args.port)
         if res is None:

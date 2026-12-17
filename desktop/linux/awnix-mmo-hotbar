@@ -397,12 +397,82 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
 }
 
 
+A2UI_PROJECTION_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui" / "active-actions.json"
+
+
+def load_a2ui_projected_deck(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Load the focused Dynamic AI Window's projected F1-F10 actions written by awnix-a2ui-host."""
+    p = path if path is not None else A2UI_PROJECTION_FILE
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    accent = str(doc.get("accent") or "#10B981")
+    title = str(doc.get("title") or "AI Window").strip()
+    raw_actions = [a for a in (doc.get("actions") or []) if isinstance(a, dict) and str(a.get("label") or "").strip()]
+    slots: List[Dict[str, str]] = []
+    for idx, act in enumerate(raw_actions[:8]):
+        slots.append({
+            "key": f"F{idx + 1}",
+            "id": f"a2ui_act_{idx}",
+            "icon": "\uf0e7",
+            "color": accent,
+            "label": str(act.get("label") or f"Action {idx + 1}")[:24],
+            "desc": str(act.get("desc") or act.get("label") or ""),
+            "cmd": str(act.get("cmd") or ""),
+        })
+    while len(slots) < 8:
+        slots.append({
+            "key": f"F{len(slots) + 1}",
+            "id": f"a2ui_noop_{len(slots)}",
+            "icon": "\u00b7",
+            "color": "#475569",
+            "label": "—",
+            "desc": "Unused slot",
+            "cmd": "",
+        })
+    slots.append({
+        "key": "F9",
+        "id": "a2ui_prompt",
+        "icon": "\uf192",
+        "color": "#C084FC",
+        "label": "New AI Win",
+        "desc": "Spawn another Dynamic AI Window",
+        "cmd": "~/.local/bin/awnix-a2ui-host prompt",
+    })
+    slots.append({
+        "key": "F10",
+        "id": "a2ui_close",
+        "icon": "\uf00d",
+        "color": "#FB7185",
+        "label": "Close Win",
+        "desc": "Close active Dynamic AI Window",
+        "cmd": "hyprctl dispatch closewindow activewindow",
+    })
+    short_t = re.sub(r"^[^\w]+", "", title)[:10].upper() or "A2UI"
+    return {
+        "context": "a2ui",
+        "label": f"Dynamic AI · {title[:26]}",
+        "code": f"✦ AI·{short_t}",
+        "color": accent,
+        "page": 0,
+        "page_count": 1,
+        "slots": slots,
+    }
+
+
 def classify_focused_app_context(win_class: str, win_title: str = "") -> str:
-    """Classify a focused native Hyprland window into one of the 7 UprizeOS Adaptive Action Bar contexts."""
+    """Classify a focused native Hyprland window into one of the UprizeOS Adaptive Action Bar contexts."""
     cls = str(win_class or "").strip().lower()
     title = str(win_title or "").strip().lower()
     hay = f"{cls} {title}".strip()
-    if not hay or any(k in cls for k in ("desktop-canvas", "awnix-desktop-canvas", "hyprpaper", "swww", "waybar")):
+    if any(k in cls for k in ("org.aitheros.a2ui", "awnix-a2ui", "com.aitherium.uprize.a2ui")):
+        return "a2ui"
+    if not hay or any(k in cls for k in ("desktop-canvas", "awnix-desktop-canvas", "awnix-uprize-desktop", "hyprpaper", "swww", "waybar")):
         return "desktop"
     if any(k in hay for k in ("code", "vscodium", "antigravity", "cursor", "zed", "neovim", "nvim", "jetbrains", "pycharm", "intellij", "clion", "goland", "sublime", "emacs", "kate", "awcode", "forgeide")):
         return "code"
@@ -3530,6 +3600,12 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     hint_cust = "Middle-click or Shift+Right-click to customize" if wit.get("rclick_cmd") else "Right-click or Middle-click to customize"
                     wb.set_tooltip_text(f"[{dom_now_w}] {wit.get('label', '')} — {wit.get('desc', '')}\n{shortcut_line}{hint_cust}")
 
+            a2ui_deck = (
+                load_a2ui_projected_deck()
+                if (not mag_deck_active and classify_focused_app_context(str(state.get("active_win_class") or ""), str(state.get("active_win_title") or "")) == "a2ui")
+                else None
+            )
+            state["a2ui_projected_deck"] = a2ui_deck
             if mag_deck_active:
                 mag_slots = build_magnify_deck_slots(mag_st)
                 for i, sw in enumerate(slot_widgets):
@@ -3549,6 +3625,47 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
                     sw["lbl"].set_text(ms["label"])
                     b.set_tooltip_text(f"F{i + 1} · {ms['label']} — {ms['desc']}")
+            elif a2ui_deck is not None:
+                layer_lbl.set_text(a2ui_deck["code"])
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = a2ui_deck["slots"][i]
+                    if not asl.get("cmd"):
+                        b.add_css_class("empty-slot")
+                        sw["lbl"].add_css_class("muted")
+                    elif i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"][:11])
+                    b.set_tooltip_text(f"[{a2ui_deck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}")
+            elif bool(state.get("adaptive_context_deck")):
+                adeck = state["adaptive_deck_ctrl"].current_deck()
+                layer_lbl.set_text(adeck["code"])
+                for i, sw in enumerate(slot_widgets):
+                    b = sw["btn"]
+                    b.remove_css_class("docked")
+                    b.remove_css_class("running")
+                    b.remove_css_class("selected")
+                    b.remove_css_class("empty-slot")
+                    sw["lbl"].remove_css_class("muted")
+                    asl = adeck["slots"][i]
+                    if i == state["selected"]:
+                        b.add_css_class("selected")
+                    ico = GLib.markup_escape_text(asl["icon"])
+                    col = asl["color"]
+                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
+                    sw["lbl"].set_text(asl["label"][:11])
+                    b.set_tooltip_text(
+                        f"[{adeck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}\n"
+                        "←→ Cycle App Contexts · ⇅ Flip Deck Page"
+                    )
             elif act_deck_active:
                 act_slots = build_activity_deck_slots(act_st)
                 for i, sw in enumerate(slot_widgets):
@@ -3571,27 +3688,6 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
                     sw["lbl"].set_text(asl["label"])
                     b.set_tooltip_text(f"F{i + 1} · {asl['label']} — {asl['desc']}\n←→ Switch Activity · ⇅ Flip Ring/Tasks/Apps")
-            elif bool(state.get("adaptive_context_deck")):
-                adeck = state["adaptive_deck_ctrl"].current_deck()
-                layer_lbl.set_text(adeck["code"])
-                for i, sw in enumerate(slot_widgets):
-                    b = sw["btn"]
-                    b.remove_css_class("docked")
-                    b.remove_css_class("running")
-                    b.remove_css_class("selected")
-                    b.remove_css_class("empty-slot")
-                    sw["lbl"].remove_css_class("muted")
-                    asl = adeck["slots"][i]
-                    if i == state["selected"]:
-                        b.add_css_class("selected")
-                    ico = GLib.markup_escape_text(asl["icon"])
-                    col = asl["color"]
-                    sw["ico"].set_markup(f"<span foreground='{col}'>{ico}</span>")
-                    sw["lbl"].set_text(asl["label"][:11])
-                    b.set_tooltip_text(
-                        f"[{adeck['label']}] F{i + 1} · {asl['label']} — {asl['desc']}\n"
-                        "←→ Cycle App Contexts · ⇅ Flip Deck Page"
-                    )
             elif meta["kind"] in ("adaptive_skills", "skills_packs"):
                 ranked = state.get("adaptive_skills") or _ranked_adaptive_skills(state.get("active_domain", "web"))
                 chunk = ranked[:10] if meta["kind"] == "adaptive_skills" else ranked[10:20]
@@ -3796,6 +3892,13 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                         _commit_activity_nav(nav, active=True)
                 elif asl.get("cmd"):
                     _launch(str(asl["cmd"]))
+                return
+            a2ui_deck = state.get("a2ui_projected_deck")
+            if isinstance(a2ui_deck, dict):
+                a2_slots = a2ui_deck.get("slots") or []
+                if 0 <= idx < len(a2_slots) and a2_slots[idx].get("cmd"):
+                    _launch(str(a2_slots[idx]["cmd"]))
+                _render()
                 return
             if bool(state.get("adaptive_context_deck")):
                 asl = state["adaptive_deck_ctrl"].slot(idx)

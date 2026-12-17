@@ -466,3 +466,84 @@ def test_uprize_desktop_layershell_bottom_surface():
     checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-uprize-desktop"' in checkin_src
     assert '"awnix-uprize-desktop.service"' in checkin_src
+
+
+def test_a2ui_host_uses_dedicated_port_9454_not_awdive_9452():
+    a2 = _load("awnix_a2ui_port_test", "awnix-a2ui-host")
+    assert a2.DEFAULT_PORT == 9454
+    assert a2.DEFAULT_PORT != 9452  # 9452 is reserved for awdive daemon
+    unit_p = LINUX_DIR / "awnix-a2ui-host.service"
+    assert unit_p.is_file()
+    unit_txt = unit_p.read_text(encoding="utf-8")
+    assert "ExecStart=%h/.local/bin/awnix-a2ui-host daemon" in unit_txt
+
+
+def test_a2ui_window_projects_actions_to_adaptive_hotbar_f1_f10(tmp_path: Path):
+    a2 = _load("awnix_a2ui_proj_test", "awnix-a2ui-host")
+    hb = _load("awnix_hotbar_a2ui_proj_test", "awnix-mmo-hotbar")
+
+    spec = a2.build_window_spec("", app="zeroauthy", home=tmp_path, poster=lambda _u, _p, **_kw: None)
+    proj_file = tmp_path / "active-actions.json"
+    a2.write_active_window_projection(spec, path=proj_file)
+    assert proj_file.is_file()
+
+    assert hb.classify_focused_app_context("org.aitheros.a2ui", spec["title"]) == "a2ui"
+    deck = hb.load_a2ui_projected_deck(proj_file)
+    assert deck is not None
+    assert deck["context"] == "a2ui"
+    assert deck["slots"][0]["key"] == "F1"
+    assert deck["slots"][0]["label"] == "Open Aither Settings"
+    assert len(deck["slots"]) == 10
+
+    a2.clear_active_window_projection(spec["id"], path=proj_file)
+    assert not proj_file.exists()
+
+
+def test_radial_daemon_toggle_follows_live_ui_shell_and_supports_silent_set_mode(tmp_path: Path):
+    rad = _load("awnix_radial_shell_aware_test", "awnix-radial")
+    cfg = tmp_path / ".config" / "awnix" / "desktop.json"
+    cfg.parent.mkdir(parents=True)
+
+    cfg.write_text(json.dumps({"ui_shell": "uprizeos"}), encoding="utf-8")
+    assert rad.resolve_toggle_mode(home=tmp_path) == "rings"
+
+    cfg.write_text(json.dumps({"ui_shell": "aitheros"}), encoding="utf-8")
+    assert rad.resolve_toggle_mode(home=tmp_path) == "power"
+
+    ring2 = {it["id"]: it["cmd"] for it in rad.UPRIZE_CONCENTRIC_RINGS[1]["items"]}
+    assert "awnix-uprize-desktop" in ring2["ring2-beadspace"] and "beadspace" in ring2["ring2-beadspace"]
+    assert "awnix-uprize-desktop" in ring2["ring2-planet-earth"] and "globe" in ring2["ring2-planet-earth"]
+
+
+def test_uprize_desktop_native_bridge_allowlist_and_scene_ipc():
+    ud = _load("awnix_uprize_bridge_test", "awnix-uprize-desktop")
+
+    assert ud.is_trusted_bridge_origin("https://uprize.aitherium.com/") is True
+    assert ud.is_trusted_bridge_origin("http://127.0.0.1:3000/uprize") is True
+    assert ud.is_trusted_bridge_origin("https://evil.example.com/") is False
+
+    cmd_files = ud.resolve_bridge_action("app.open", {"app": "files"})
+    assert cmd_files is not None and "awnix-strata-files" in " ".join(cmd_files)
+    cmd_term = ud.resolve_bridge_action("app.open", {"app": "terminal"})
+    assert cmd_term is not None and "foot" in cmd_term[0]
+    cmd_ws = ud.resolve_bridge_action("workspace.switch", {"id": 3})
+    assert cmd_ws == ["hyprctl", "dispatch", "workspace", "3"]
+    cmd_a2ui = ud.resolve_bridge_action("a2ui.spawn", {"prompt": "GPU fleet monitor"})
+    assert cmd_a2ui is not None and "awnix-a2ui-host" in cmd_a2ui[0] and "spawn" in cmd_a2ui
+    assert ud.resolve_bridge_action("shell.exec", {"cmd": "rm -rf /"}) is None
+    assert ud.resolve_bridge_action("workspace.switch", {"id": "1; rm -rf /"}) is None
+
+    args = ud.parse_args(["--scene", "globe"])
+    assert args.scene == "globe"
+    args_fb = ud.parse_args(["--native-fallback"])
+    assert args_fb.native_fallback is True
+
+
+def test_apply_ui_shell_uprizeos_uses_layershell_never_browser_fallback():
+    ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    apply_body = ad_src.split("def apply_ui_shell(")[1].split("def main(")[0]
+    assert "awnix-uprize-desktop.service" in apply_body
+    assert "awnix-a2ui-host.service" in apply_body
+    assert 'awnix-open-app"), "https://uprize.aitherium.com/"' not in apply_body
+    checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
+    assert '"awnix-a2ui-host.service"' in checkin_src

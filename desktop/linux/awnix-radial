@@ -280,8 +280,8 @@ UPRIZE_CONCENTRIC_RINGS: List[Dict[str, Any]] = [
         "r_in": 154.0,
         "r_out": 220.0,
         "items": [
-            {"id": "ring2-beadspace",    "label": "BeadSpace",    "hint": "Live Agent Mesh",   "icon": "✦", "cmd": "hyprctl dispatch workspace empty"},
-            {"id": "ring2-planet-earth", "label": "Planet Earth", "hint": "3D OSINT Globe",    "icon": "🌐", "cmd": "hyprctl dispatch workspace empty"},
+            {"id": "ring2-beadspace",    "label": "BeadSpace",    "hint": "Live Agent Mesh",   "icon": "✦", "cmd": "~/.local/bin/awnix-uprize-desktop --scene beadspace"},
+            {"id": "ring2-planet-earth", "label": "Planet Earth", "hint": "3D OSINT Globe",    "icon": "🌐", "cmd": "~/.local/bin/awnix-uprize-desktop --scene globe"},
             {"id": "ring2-copilot",      "label": "Copilot",      "hint": "Local AI Rail",     "icon": "⚡", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
             {"id": "ring2-rolodex",      "label": "Rolodex",      "hint": "Synced App Deck",   "icon": "◈", "cmd": "~/.local/bin/awnix-palette --rolodex"},
         ],
@@ -543,13 +543,13 @@ class TelemetryCache:
 
 
 def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
-    """Parse Unix socket command: 'toggle', 'show [tier]', 'activity [verb]', 'rings [ring]', 'hide', or 'ping'."""
+    """Parse Unix socket command: 'toggle', 'show [tier]', 'activity [verb]', 'rings [ring]', 'set-mode <mode>', 'hide', or 'ping'."""
     parts = raw.strip().split(None, 1)
     if not parts:
         return ("toggle", None)
     action = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-    if action not in ("toggle", "show", "activity", "rings", "hide", "ping"):
+    if action not in ("toggle", "show", "activity", "rings", "set-mode", "hide", "ping"):
         return ("toggle", None)
     return (action, arg)
 
@@ -2107,17 +2107,21 @@ def _run_radial(
                 def _apply() -> bool:
                     if action == "hide":
                         _hide_window()
+                    elif action == "set-mode":
+                        new_m = (arg or "").strip().lower() or resolve_toggle_mode()
+                        state["default_mode"] = new_m
+                        state["mode"] = new_m
                     elif action == "rings":
                         _show_window(arg, mode_override="rings")
                     elif action == "activity":
                         _show_window(arg, mode_override="activity")
                     elif action == "show":
-                        _show_window(arg, mode_override="power")
+                        _show_window(arg, mode_override=resolve_toggle_mode())
                     else:  # toggle
                         if win.get_visible():
                             _hide_window()
                         else:
-                            _show_window(arg, mode_override="power")
+                            _show_window(arg, mode_override=resolve_toggle_mode())
                     return False
 
                 GLib.idle_add(_apply)
@@ -2195,6 +2199,24 @@ def _self_test() -> int:
     return 0
 
 
+def resolve_toggle_mode(home: Optional[Path] = None) -> str:
+    """Resolve the active radial mode from live ~/.config/awnix/desktop.json ui_shell."""
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "desktop.json"
+    if cfg_p.is_file():
+        try:
+            d = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                sh = str(d.get("ui_shell") or "").strip().lower()
+                if sh in ("uprizeos", "uprize", "new", "activity"):
+                    return "rings"
+                if sh in ("aitheros", "classic", "power"):
+                    return "power"
+        except (OSError, ValueError):
+            pass
+    return default_radial_mode(home=h)
+
+
 def default_radial_mode(home: Optional[Path] = None) -> str:
     """UprizeOS (Ring 1 upstream/staging) defaults to Activity Mode; AitherOS (Ring 0 dev) defaults to Power."""
     arm = _load_activity_rings_mod()
@@ -2210,11 +2232,14 @@ def main(argv: List[str]) -> int:
     tier = None
     mode = ""
     verb = None
+    set_mode_only = ""
     for i, a in enumerate(argv[1:], start=1):
         if a == "--tier" and i + 1 < len(argv):
             tier = argv[i + 1]
         elif a == "--mode" and i + 1 < len(argv):
             mode = argv[i + 1].strip().lower()
+        elif a == "--set-mode" and i + 1 < len(argv):
+            set_mode_only = argv[i + 1].strip().lower()
         elif a == "--verb" and i + 1 < len(argv):
             verb = argv[i + 1].strip().lower()
         elif a == "--rings":
@@ -2223,8 +2248,11 @@ def main(argv: List[str]) -> int:
             mode = "activity"
             if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
                 verb = argv[i + 1].strip().lower()
+    if set_mode_only:
+        _send_daemon_command(f"set-mode {set_mode_only}")
+        return 0
     if not mode:
-        mode = "power" if tier else default_radial_mode()
+        mode = "power" if tier else resolve_toggle_mode()
     if daemon:
         return _run_radial(initial_tier=tier, daemon=True, initial_mode=mode, initial_verb=verb)
 
