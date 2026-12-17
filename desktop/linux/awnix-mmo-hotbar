@@ -2611,14 +2611,19 @@ def _recover_hung_hotbar() -> None:
         pass
 
 
-def _direct_dock_action(act: str) -> Dict[str, Any]:
+def _direct_dock_action(act: str, *, target_addr: str = "") -> Dict[str, Any]:
     """Direct Hyprland fallback for dock/recall gestures when hotbar daemon is offline or recovering."""
     ignored = {AWCONNECT_CLASS, TASKBAR_CLASS, "Desk", "desk"}
     if act == "send-active":
-        try:
-            aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
-        except Exception:
-            aw = {}
+        aw: Dict[str, Any] = {}
+        wanted = str(target_addr or "").strip()
+        if wanted:
+            aw = next((c for c in _list_hypr_clients() if str(c.get("address") or "") == wanted), {})
+        if not aw:
+            try:
+                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+            except Exception:
+                aw = {}
         addr = str(aw.get("address") or "")
         cls = str(aw.get("class") or "")
         title = str(aw.get("title") or cls or "window")
@@ -4105,11 +4110,16 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             except OSError:
                 pass
 
-        def _send_active_to_dock() -> None:
-            try:
-                aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
-            except Exception:
-                aw = {}
+        def _send_active_to_dock(target_addr: str = "") -> None:
+            aw: Dict[str, Any] = {}
+            wanted = str(target_addr or "").strip()
+            if wanted:
+                aw = next((c for c in _list_hypr_clients() if str(c.get("address") or "") == wanted), {})
+            if not aw:
+                try:
+                    aw = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                except Exception:
+                    aw = {}
             addr = str(aw.get("address") or "")
             cls = str(aw.get("class") or "")
             title = str(aw.get("title") or cls or "window")
@@ -4558,7 +4568,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     cx = cx - target_mon_x
                 return _summon_hovered_or_selected(cx)
             elif act == "send-active":
-                _send_active_to_dock()
+                _send_active_to_dock(str(cmd.get("value") or ""))
             elif act == "send-all":
                 cnt = _send_all_to_dock()
                 return {"ok": True, "shelved": cnt, "layer": state["layer"], "levels": NUM_LEVELS, "docked_count": len(state["docked"])}
@@ -4825,10 +4835,11 @@ def main(argv: List[str]) -> int:
     if len(clean_argv) >= 3:
         payload["value"] = clean_argv[2]
     res = _send_ipc(payload)
+    target_addr = str(payload.get("value") or "").strip() if act == "send-active" else ""
     if res is not None and res.get("hung"):
         _recover_hung_hotbar()
         if act in ("send-active", "send-all", "recall", "recall-all"):
-            fb = _direct_dock_action(act)
+            fb = _direct_dock_action(act, target_addr=target_addr)
             fb["recovered_hung_daemon"] = True
             print(json.dumps(fb))
             return 0 if fb.get("ok") else 1
@@ -4836,7 +4847,7 @@ def main(argv: List[str]) -> int:
         return 1
     if res is None:
         if act in ("send-active", "send-all", "recall", "recall-all"):
-            fb = _direct_dock_action(act)
+            fb = _direct_dock_action(act, target_addr=target_addr)
             print(json.dumps(fb))
             return 0 if fb.get("ok") else 1
         print(json.dumps({"ok": False, "error": "awnix-mmo-hotbar daemon not running"}))

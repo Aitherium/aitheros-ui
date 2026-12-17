@@ -106,3 +106,103 @@ def test_desktop_scrubber_rescues_shelved_stage_cards_to_real_workspace_instead_
     assert "movetoworkspacesilent" in jump_block, (
         "Mission Overview must move docked windows onto a real workspace via movetoworkspacesilent"
     )
+
+
+def test_gesture_targets_window_under_cursor_on_follow_mouse_2_and_passes_locked_addr():
+    g = _load("awnix_gestures_cursor_target_test", "awnix-gestures")
+    clients = [
+        {
+            "address": "0x55aec14420b0", "class": "foot", "title": "foot",
+            "workspace": {"id": 2, "name": "2"}, "floating": False, "mapped": True,
+            "at": [11, 43], "size": [943, 1146], "focusHistoryID": 0,
+        },
+        {
+            "address": "0x55aec1419b70", "class": "chrome-127.0.0.1__fusion-Default",
+            "title": "AitherOS — Command Center",
+            "workspace": {"id": 2, "name": "2"}, "floating": False, "mapped": True,
+            "at": [966, 43], "size": [943, 1146], "focusHistoryID": 1,
+        },
+        {
+            "address": "0x55aefloat", "class": "antigravity", "title": "Floating Over Left",
+            "workspace": {"id": 2, "name": "2"}, "floating": True, "mapped": True,
+            "at": [100, 100], "size": [600, 500], "focusHistoryID": 2,
+        },
+    ]
+
+    def fake_hypr_json(args: List[str]) -> Any:
+        if args == ["activewindow"]:
+            return clients[0]  # foot has keyboard focus under follow_mouse=2
+        if args == ["activeworkspace"]:
+            return {"id": 2, "name": "2"}
+        if args == ["clients"]:
+            return clients
+        if args == ["monitors"]:
+            return [{"name": "eDP-1", "focused": True, "specialWorkspace": {"id": 0, "name": ""}}]
+        return []
+
+    # 1. Cursor hovering over Command Center (1399, 269) MUST target Command Center, NOT keyboard-focused foot!
+    with mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \
+         mock.patch.object(g, "_cursor_pos", return_value=(1399, 269)):
+        win = g._resolve_active_user_window()
+    assert win is not None and win["address"] == "0x55aec1419b70", (
+        f"Cursor over Command Center must target Command Center, got {win}"
+    )
+
+    # 2. Cursor over floating window overlapping tiled foot (250, 250) MUST target topmost floating window!
+    with mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \
+         mock.patch.object(g, "_cursor_pos", return_value=(250, 250)):
+        win2 = g._resolve_active_user_window()
+    assert win2 is not None and win2["address"] == "0x55aefloat", (
+        f"Floating window under cursor must beat tiled window beneath it, got {win2}"
+    )
+
+    # 3. Cursor on Waybar (500, 10) outside all windows falls back to keyboard-focused activewindow (foot)
+    with mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \
+         mock.patch.object(g, "_cursor_pos", return_value=(500, 10)):
+        win3 = g._resolve_active_user_window()
+    assert win3 is not None and win3["address"] == "0x55aec14420b0"
+
+    # 4. 3F swipe down hovering over Command Center MUST pass explicit locked addr to send-active!
+    dispatches: List[tuple[Any, ...]] = []
+    with mock.patch.object(g, "_scrubber_is_visible", return_value=False), \
+         mock.patch.object(g, "_is_super_held", return_value=False), \
+         mock.patch.object(g, "_has_workspace_fullscreen", return_value=False), \
+         mock.patch.object(g, "_load_layout_mode", return_value="tile"), \
+         mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \
+         mock.patch.object(g, "_cursor_pos", return_value=(1399, 269)), \
+         mock.patch.object(g, "hypr_dispatch", side_effect=lambda *a: dispatches.append(a)), \
+         mock.patch.object(g, "load_config", return_value={}):
+        g.trigger_swipe(3, 0.0, 95.0)
+    assert any("send-active 0x55aec1419b70" in " ".join(map(str, d)) for d in dispatches), (
+        f"3F swipe down must pass locked Command Center address to send-active, got {dispatches}"
+    )
+
+
+def test_mmo_hotbar_direct_send_active_respects_explicit_target_addr():
+    hb = _load("awnix_mmo_hotbar_addr_test", "awnix-mmo-hotbar")
+    clients = [
+        {"address": "0x55aec14420b0", "class": "foot", "title": "foot", "workspace": {"id": 2, "name": "2"}, "at": [11, 43], "size": [943, 1146]},
+        {"address": "0x55aec1419b70", "class": "chrome-127.0.0.1__fusion-Default", "title": "AitherOS — Command Center", "workspace": {"id": 2, "name": "2"}, "at": [966, 43], "size": [943, 1146]},
+    ]
+    hypr_calls: List[tuple[Any, ...]] = []
+
+    def fake_hyprctl(*args: str) -> str:
+        hypr_calls.append(args)
+        if args[:2] == ("activewindow", "-j"):
+            return json.dumps(clients[0])  # foot is focused!
+        if args[:2] == ("activeworkspace", "-j"):
+            return json.dumps({"id": 2, "name": "2"})
+        if args[:2] == ("monitors", "-j"):
+            return json.dumps([{"name": "eDP-1", "specialWorkspace": {"id": 0, "name": ""}}])
+        return ""
+
+    with mock.patch.object(hb, "_hyprctl", side_effect=fake_hyprctl), \
+         mock.patch.object(hb, "_list_hypr_clients", return_value=clients), \
+         mock.patch.object(hb, "_fire_window_fx_direct"), \
+         mock.patch.object(hb, "_osd"):
+        res = hb._direct_dock_action("send-active", target_addr="0x55aec1419b70")
+
+    assert res.get("address") == "0x55aec1419b70"
+    assert ("dispatch", "movetoworkspacesilent", "special:hotbar,address:0x55aec1419b70") in hypr_calls, (
+        f"send-active with explicit target_addr must dock Command Center, NOT foot! calls={hypr_calls}"
+    )

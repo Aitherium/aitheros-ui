@@ -655,15 +655,57 @@ def _is_cursor_on_bottom_hotbar(cy: int) -> bool:
     return cy >= (my + mh - max(64, bot_r + 16))
 
 
-def _resolve_active_user_window() -> dict[str, Any] | None:
-    """Resolve active real user window, falling back to top mapped window on the active workspace if Desk/overlay had focus."""
+def _window_under_cursor(clients: list[Any], ws_id: int) -> dict[str, Any] | None:
+    """Return the topmost visible real user window on ws_id directly under the mouse cursor (essential for follow_mouse=2)."""
+    cx, cy = _cursor_pos()
+    if cx <= 0 and cy <= 0:
+        return None
+    hits: list[dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped", True) or c.get("pinned"):
+            continue
+        if int((c.get("workspace") or {}).get("id") or 0) != ws_id:
+            continue
+        cls = str(c.get("class") or "")
+        if cls in PINCH_IGNORED_CLASSES or cls.startswith("com.aitherium.awnix.osd"):
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        if len(at) < 2 or len(sz) < 2:
+            continue
+        wx, wy, ww, wh = int(at[0] or 0), int(at[1] or 0), int(sz[0] or 0), int(sz[1] or 0)
+        if ww > 0 and wh > 0 and wx <= cx <= (wx + ww) and wy <= cy <= (wy + wh):
+            hits.append(c)
+    if not hits:
+        return None
+    # Topmost floating window under cursor wins over tiled windows beneath it; tie-break by most recent focusHistoryID.
+    hits.sort(
+        key=lambda c: (
+            0 if c.get("floating") else 1,
+            int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999),
+        )
+    )
+    return hits[0]
+
+
+def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any] | None:
+    """Resolve the user window targeted by a touchpad gesture.
+
+    Under Hyprland follow_mouse=2 (click-to-focus), hovering over a window and performing a
+    3F swipe/pinch expects the gesture to act on the window UNDER THE CURSOR rather than an
+    unrelated window across the screen that still holds keyboard focus.
+    """
+    clients = _hypr_json(["clients"]) or []
+    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+    if prefer_cursor and clients:
+        hovered = _window_under_cursor(clients, ws_id)
+        if hovered is not None:
+            return hovered
     aw = _hypr_json(["activewindow"]) or {}
     addr = str(aw.get("address") or "")
     cls = str(aw.get("class") or "")
     if addr and cls not in PINCH_IGNORED_CLASSES and not cls.startswith("com.aitherium.awnix.osd") and not aw.get("pinned"):
         return aw
-    clients = _hypr_json(["clients"]) or []
-    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
     cands = [
         c for c in clients
         if isinstance(c, dict)
@@ -1265,7 +1307,8 @@ class SwipeDownMinimizer:
             if resp and resp.get("ok"):
                 return
         _LAST_MIN_TS = time.monotonic()
-        hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
+        # Pass the EXACT locked window address so moving the window away from the cursor can NEVER minimize a different app!
+        hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
 
     def end(self, cancelled: bool = False) -> bool:
         with self._lock:
@@ -1707,7 +1750,8 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
             if STAGE_PID.exists():
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
                 return
-            aw = _hypr_json(["activewindow"]) or {}
+            cur_aw = _hypr_json(["activewindow"]) or {}
+            aw = _resolve_active_user_window(prefer_cursor=True) or cur_aw
             addr = str(aw.get("address") or "")
             cls = str(aw.get("class") or "")
             ws_name = str((aw.get("workspace") or {}).get("name") or "")
@@ -1716,13 +1760,9 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                 _osd("↓ Dismissed Overlay")
                 return
             if not addr or cls in PINCH_IGNORED_CLASSES:
-                real = _resolve_active_user_window()
-                if real and real.get("address"):
-                    hypr_dispatch("focuswindow", f"address:{real['address']}")
-                    aw = real
-                    addr = str(real["address"])
-                else:
-                    return
+                return
+            if addr != str(cur_aw.get("address") or ""):
+                hypr_dispatch("focuswindow", f"address:{addr}")
             if addr and _is_win_fullscreen(aw):
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
@@ -1731,9 +1771,9 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                 resp = _stage_ipc({"cmd": "park", "addr": addr})
                 if resp and resp.get("ok"):
                     return
-            # In Auto-Tile mode -> Dock active window to MMO Hotbar & remember for immediate 3F Up recall
+            # In Auto-Tile mode -> Dock THAT EXACT target window to MMO Hotbar & remember for immediate 3F Up recall
             _LAST_MIN_TS = time.monotonic()
-            hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active")
+            hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} send-active {addr}")
             return
 
         # Optional diagonal bindings (only reachable when allow_diagonals=True in gestures.json)
