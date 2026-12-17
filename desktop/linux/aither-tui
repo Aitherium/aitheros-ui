@@ -45,10 +45,17 @@ def _install_dir(home: Path) -> Path:
 
 
 def _hermes_home(home: Path) -> Path:
-    env_h = os.environ.get("HERMES_HOME", "").strip()
-    if env_h:
-        return Path(env_h).expanduser().resolve()
-    return home / ".hermes"
+    default_home = Path.home().expanduser().resolve()
+    if home.expanduser().resolve() == default_home:
+        for env_k in ("AITHER_TUI_HOME", "HERMES_HOME"):
+            env_h = os.environ.get(env_k, "").strip()
+            if env_h:
+                return Path(env_h).expanduser().resolve()
+    aither_tui = home / ".aither" / "tui"
+    legacy = home / ".hermes"
+    if (aither_tui / "config.yaml").is_file() or not (legacy / "config.yaml").is_file():
+        return aither_tui
+    return legacy
 
 
 def _read_json(path: Path) -> Dict[str, Any]:
@@ -365,13 +372,15 @@ def ensure_config(
                     for p in cprovs
                 )
                 if not has_local_10k:
-                    cprovs.insert(0, {
-                        "name": "Local AitherZeal-35B (RTX 5070 :10000)",
+                    local_entry: Dict[str, Any] = {
+                        "name": "Local awzeal-d (:10000)",
                         "base_url": "http://127.0.0.1:10000/v1",
                         "api_key": "local-sovereign",
                         "ssl_verify": False,
-                        "models": ["aitherzeal-35b-5070", "aitherzeal-35b", "default"],
-                    })
+                    }
+                    if "127.0.0.1:10000" in str(endpoint.get("base_url") or "") and endpoint.get("live") and endpoint.get("model"):
+                        local_entry["model"] = endpoint["model"]
+                    cprovs.insert(0, local_entry)
                     changed = True
                 has_spark_apex = any(
                     isinstance(p, dict) and "100.64.0.1:8131" in str(p.get("base_url") or "")
