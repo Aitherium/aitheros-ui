@@ -47,10 +47,10 @@ def test_foot_ini_typography_padding_leading_and_contrast_in_both_renderers():
         ("aither-desktop", ad.render_foot_ini(sample_theme)),
         ("awnix-theme-studio", ts.render_foot_ini(sample_theme)),
     ):
-        assert "font=JetBrains Mono:size=11.5" in rendered, f"{label} missing readable JetBrains Mono font"
-        assert "pad=16x14" in rendered, f"{label} missing generous terminal padding"
-        assert "line-height=20px" in rendered, f"{label} missing comfortable line-height"
-        assert "dpi-aware=yes" in rendered, f"{label} missing dpi-aware=yes"
+        assert "font=JetBrains Mono:size=10.5" in rendered, f"{label} missing readable JetBrains Mono font"
+        assert "pad=14x12" in rendered, f"{label} missing clean terminal padding"
+        assert "dpi-aware=no" in rendered, f"{label} must use Wayland compositor scaling (dpi-aware=no) to avoid HiDPI double-scaling"
+        assert "line-height=" not in rendered, f"{label} must NOT hardcode px line-height (clips descenders on HiDPI and Ctrl+= zoom)"
         assert "[scrollback]" in rendered and "lines=15000" in rendered, f"{label} missing scrollback config"
         assert "[cursor]" in rendered, f"{label} missing crisp cursor section"
         assert "00e5ff" in rendered, f"{label} must preserve theme accent"
