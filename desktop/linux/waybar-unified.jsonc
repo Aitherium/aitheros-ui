@@ -142,10 +142,11 @@
         "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right --unified"
     },
     "custom/minimized": {
-        "exec": "python3 -c 'import json,shutil,subprocess; cs=json.loads(subprocess.check_output([\"hyprctl\",\"clients\",\"-j\"],text=True,timeout=2)) if shutil.which(\"hyprctl\") else []; mins=[c for c in cs if isinstance(c,dict) and (c.get(\"workspace\") or {}).get(\"name\")==\"special:minimized\"]; print(json.dumps({\"text\":f\"\udb80\uddaf {len(mins)} min\" if mins else \"\",\"tooltip\":f\"{len(mins)} minimized window(s)\",\"class\":\"has-minimized\" if mins else \"empty\"}))' 2>/dev/null || printf '{\"text\":\"\",\"class\":\"empty\"}\\n'",
+        "exec": "$HOME/.local/bin/awnix-window-strip docked-pill",
         "return-type": "json",
-        "interval": 3,
-        "on-click": "hyprctl dispatch togglespecialworkspace minimized"
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip restore-docked",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip restore-docked --one"
     },
     "clock": {
         "format": "{:%a %d %b  %H:%M}",

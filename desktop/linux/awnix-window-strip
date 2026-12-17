@@ -158,6 +158,104 @@ def _stage_mode_active() -> bool:
     return False
 
 
+DOCKED_SPECIAL_NAMES = frozenset({"special:hotbar", "special:minimized"})
+
+
+def _docked_clients(clients: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return real user windows parked in special:hotbar or special:minimized."""
+    out: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        ws_name = str((c.get("workspace") or {}).get("name") or "")
+        if ws_name not in DOCKED_SPECIAL_NAMES:
+            continue
+        title = str(c.get("title") or "").strip()
+        cls = str(c.get("class") or "").strip()
+        cls_low = cls.lower()
+        if (
+            c.get("pinned") is True
+            or cls_low in IGNORE_CLASSES
+            or title in IGNORE_TITLES
+            or cls in IGNORE_TITLES
+            or "copilot_sidepanel" in cls_low
+            or "embed_taskbar" in cls_low
+        ):
+            continue
+        out.append(c)
+    return out
+
+
+def build_docked_pill_payload(
+    clients: List[Dict[str, Any]],
+    monitors: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    """Waybar custom/minimized payload showing ALL docked/minimized windows (hotbar + minimized)."""
+    docked = _docked_clients(clients)
+    special_open = False
+    for m in (monitors or []):
+        if isinstance(m, dict):
+            sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+            if sp in DOCKED_SPECIAL_NAMES:
+                special_open = True
+                break
+    if not docked:
+        return {"text": "", "tooltip": "", "class": "empty"}
+    labels = [_clean_title(str(c.get("class") or ""), str(c.get("title") or ""), 20) for c in docked[:5]]
+    more = f" +{len(docked) - 5} more" if len(docked) > 5 else ""
+    summary = " · ".join(labels) + more
+    n = len(docked)
+    if special_open:
+        return {
+            "text": f"⚠ {n} docked",
+            "tooltip": html.escape(
+                f"{n} app(s) inside Dock Overlay: {summary}\n"
+                "Left-click: Move all onto this real desktop · Right-click: Move last one",
+                quote=False,
+            ),
+            "class": ["has-minimized", "urgent"],
+        }
+    return {
+        "text": f"⬇ {n} docked",
+        "tooltip": html.escape(
+            f"{n} docked/minimized app(s): {summary}\n"
+            "Left-click: Restore all to this desktop · Right-click: Restore last one",
+            quote=False,
+        ),
+        "class": "has-minimized",
+    }
+
+
+def restore_docked_windows(*, one: bool = False) -> int:
+    """Move docked/minimized windows onto the current REAL workspace and close any open special dock overlay."""
+    clients = _hypr_json("clients") or []
+    docked = _docked_clients(clients)
+    mons = _hypr_json("monitors") or []
+    aws = _hypr_json("activeworkspace") or {}
+    cur_ws = int(aws.get("id") or 1)
+    if cur_ws <= 0:
+        cur_ws = 1
+    targets = docked[:1] if one else docked
+    cmds: List[str] = []
+    last_addr = ""
+    for c in targets:
+        addr = str(c.get("address") or "")
+        if not addr:
+            continue
+        last_addr = addr
+        cmds.append(f"dispatch movetoworkspacesilent {cur_ws},address:{addr}")
+    for m in mons if isinstance(mons, list) else []:
+        sp = str((m.get("specialWorkspace") or {}).get("name") or "")
+        if sp in DOCKED_SPECIAL_NAMES:
+            cmds.append(f"dispatch togglespecialworkspace {sp.split(':', 1)[1]}")
+    if last_addr:
+        cmds.append(f"dispatch alterzorder top,address:{last_addr}")
+        cmds.append(f"dispatch focuswindow address:{last_addr}")
+    if cmds:
+        subprocess.run(["hyprctl", "--batch", " ; ".join(cmds)], check=False)
+    return len(targets)
+
+
 def _sorted_windows(*, active_ws: int = 0, scope_active_ws: bool = False) -> List[Dict[str, Any]]:
     clients = _hypr_json("clients") or []
     visible: List[Dict[str, Any]] = []
@@ -272,6 +370,14 @@ def main(argv: List[str]) -> int:
         print(json.dumps({"text": "", "class": "empty"}))
         return 0
     action = clean_argv[1]
+    if action == "docked-pill":
+        clients = _hypr_json("clients") or []
+        mons = _hypr_json("monitors") or []
+        print(json.dumps(build_docked_pill_payload(clients, mons)))
+        return 0
+    if action == "restore-docked":
+        restore_docked_windows(one=("--one" in clean_argv))
+        return 0
     st = _load_state()
     aws = _hypr_json("activeworkspace") or {}
     cur_ws = int(aws.get("id") or 0)

@@ -40,10 +40,11 @@
     "custom/win-8": { "exec": "$HOME/.local/bin/awnix-window-strip slot 8", "return-type": "json", "interval": 1, "on-click": "$HOME/.local/bin/awnix-window-strip focus 8", "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 8", "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 8", "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left", "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right" },
     "custom/win-9": { "exec": "$HOME/.local/bin/awnix-window-strip slot 9", "return-type": "json", "interval": 1, "on-click": "$HOME/.local/bin/awnix-window-strip focus 9", "on-click-right": "$HOME/.local/bin/awnix-window-strip minimize 9", "on-click-middle": "$HOME/.local/bin/awnix-window-strip close 9", "on-scroll-up": "$HOME/.local/bin/awnix-window-strip scroll-left", "on-scroll-down": "$HOME/.local/bin/awnix-window-strip scroll-right" },
     "custom/minimized": {
-        "exec": "python3 -c 'import json,shutil,subprocess; cs=json.loads(subprocess.check_output([\"hyprctl\",\"clients\",\"-j\"],text=True,timeout=2)) if shutil.which(\"hyprctl\") else []; mins=[c for c in cs if isinstance(c,dict) and (c.get(\"workspace\") or {}).get(\"name\")==\"special:minimized\"]; print(json.dumps({\"text\":f\"\udb80\uddaf {len(mins)} min\" if mins else \"\",\"tooltip\":f\"{len(mins)} minimized window(s)\",\"class\":\"has-minimized\" if mins else \"empty\"}))' 2>/dev/null || printf '{\"text\":\"\",\"class\":\"empty\"}\n'",
+        "exec": "$HOME/.local/bin/awnix-window-strip docked-pill",
         "return-type": "json",
-        "interval": 3,
-        "on-click": "hyprctl dispatch togglespecialworkspace minimized"
+        "interval": 2,
+        "on-click": "$HOME/.local/bin/awnix-window-strip restore-docked",
+        "on-click-right": "$HOME/.local/bin/awnix-window-strip restore-docked --one"
     },
     "custom/win-compact": {
         "exec": "$HOME/.local/bin/awnix-window-strip compact-btn",

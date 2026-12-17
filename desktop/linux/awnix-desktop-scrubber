@@ -737,14 +737,36 @@ def _run_daemon() -> int:
             else:
                 btn_stage.remove_css_class("stage-on")
 
+        def _pick_real_restore_ws(prefer_empty: bool = False) -> int:
+            aws = hypr_json(["activeworkspace"]) or {}
+            cur_ws = int(aws.get("id") or 1) if isinstance(aws, dict) else 1
+            if cur_ws <= 0:
+                cur_ws = 1
+            if not prefer_empty:
+                return cur_ws
+            wss = hypr_json(["workspaces"]) or []
+            used = {int(w.get("id") or 0) for w in wss if isinstance(w, dict) and int(w.get("id") or 0) > 0 and int(w.get("windows") or 0) > 0}
+            if cur_ws not in used:
+                return cur_ws
+            for cand in range(1, 10):
+                if cand not in used:
+                    return cand
+            return cur_ws
+
         def _jump_to_card(card: Dict[str, Any]) -> None:
             _hide()
             if card["kind"] == "stage":
-                ws_name = ""
-                if card["windows"]:
-                    ws_name = str(card["windows"][0].get("workspace_name") or "")
-                sp = ws_name.split(":", 1)[1] if ":" in ws_name else "hotbar"
-                hypr_dispatch("togglespecialworkspace", sp)
+                # NEVER open special:hotbar as a phantom overlay — restore its windows onto a REAL numbered workspace!
+                target_ws = _pick_real_restore_ws(prefer_empty=(len(card.get("windows") or []) >= 2))
+                last_addr = ""
+                for w in (card.get("windows") or []):
+                    addr = str(w.get("address") or "")
+                    if addr:
+                        last_addr = addr
+                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                hypr_dispatch("workspace", str(target_ws))
+                if last_addr:
+                    hypr_dispatch("focuswindow", f"address:{last_addr}")
             else:
                 hypr_dispatch("workspace", str(card["id"]))
 
@@ -752,10 +774,10 @@ def _run_daemon() -> int:
             _hide()
             addr = str(w.get("address") or "")
             if card["kind"] == "stage":
-                ws_name = str(w.get("workspace_name") or "")
-                sp = ws_name.split(":", 1)[1] if ":" in ws_name else "hotbar"
-                hypr_dispatch("togglespecialworkspace", sp)
+                target_ws = _pick_real_restore_ws(prefer_empty=False)
                 if addr:
+                    hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
+                    hypr_dispatch("workspace", str(target_ws))
                     hypr_dispatch("focuswindow", f"address:{addr}")
                 return
             hypr_dispatch("workspace", str(card["id"]))
