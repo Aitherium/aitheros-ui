@@ -34,6 +34,7 @@ _REAL_MODEL_NAME = os.environ.get("AWNIX_DISPLAY_MODEL", "aitherzeal-35b")
 
 _TRIVIAL_RE = re.compile(
     r"^(?:hi+|hello+|hey+|yo+|sup|ping|test|ok|okay|k|thanks|thank you|thx|ty|bye|goodbye|"
+    r"good|great|nice|awesome|cool|sweet|perfect|got it|sounds good|all good|looks good|nice job|"
     r"good (?:morning|afternoon|evening|night)|how are you|what(?:\x27s| is) up|gm|gn)[!?.\s]*$",
     re.IGNORECASE,
 )
@@ -93,7 +94,22 @@ def _extract_voice_utterance(message: str) -> str:
     if not lines:
         return s
     # The fairy appends the raw spoken user_text as the final line
-    return lines[-1]
+    last = lines[-1]
+    for prefix in ("User reply to this notification:", "User reply:"):
+        if last.lower().startswith(prefix.lower()):
+            return last[len(prefix):].strip()
+    return last
+
+
+def _extract_bubble_fast_prompt(message: str) -> str:
+    """For trivial replies inside a fairy notification bubble, keep the notification line + user reply."""
+    s = (message or "").strip()
+    utterance = _extract_voice_utterance(s)
+    marker = "[FAIRY NOTIFICATION JUST SHOWN TO USER]"
+    if marker in s:
+        tail = s.split(marker, 1)[1].strip()
+        return f"{marker}\n{tail}"[:600]
+    return utterance
 
 
 def _content_to_text_and_audio_flag(content) -> tuple[str, bool]:
@@ -698,7 +714,7 @@ def _install_patches() -> None:
 
         msgs = [
             Message(role="system", content=_FAST_SYSTEM_PROMPT),
-            Message(role="user", content=_extract_voice_utterance(message)),
+            Message(role="user", content=_extract_bubble_fast_prompt(message)),
         ]
         full_parts: list[str] = []
         tok_count = 0
@@ -758,7 +774,176 @@ def _install_patches() -> None:
 
     AitherAgent.classify_intent = _fast_classify_intent
     AitherAgent.stream_react = _fast_stream_react
+    _orig_agent_chat = getattr(AitherAgent, "chat", None)
+    if callable(_orig_agent_chat) and not getattr(_orig_agent_chat, "_awnix_fast_chat", False):
+        async def _fast_chat(
+            self,
+            message: str,
+            session_id: str | None = None,
+            **kwargs,
+        ):
+            has_multimodal = (
+                kwargs.get("input_audio") is not None
+                or kwargs.get("multimodal_content") is not None
+            )
+            effort = kwargs.get("effort")
+            if (
+                not has_multimodal
+                and effort is None
+                and _is_trivial_turn(message)
+            ):
+                t0 = time.perf_counter()
+                sid = session_id or getattr(self, "_session_id", None) or "default"
+                msgs = [
+                    Message(role="system", content=_FAST_SYSTEM_PROMPT),
+                    Message(role="user", content=_extract_bubble_fast_prompt(message)),
+                ]
+                try:
+                    raw_resp = await self.llm.chat(
+                        msgs,
+                        temperature=0.4,
+                        max_tokens=48,
+                    )
+                    answer = (getattr(raw_resp, "content", None) or "").strip()
+                    if answer:
+                        try:
+                            if sid and getattr(self, "memory", None) is not None:
+                                await self.memory.add_message(sid, "user", _extract_bubble_fast_prompt(message))
+                                await self.memory.add_message(sid, "assistant", answer)
+                        except Exception:
+                            pass
+                        return AgentResponse(
+                            content=answer,
+                            session_id=sid,
+                            model=_display_model(getattr(self.llm, "model", None) or getattr(self.llm, "_model", None)),
+                            tokens_used=len(answer.split()),
+                            completion_tokens=len(answer.split()),
+                            tool_calls_made=[],
+                            latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                            finish_reason="stop",
+                            effort_level=1,
+                        )
+                except Exception as exc:
+                    logger.warning("[awsh-fastpath] fast chat fallback to AitherAgent.chat: %s", exc)
+            return await _orig_agent_chat(self, message, session_id=session_id, **kwargs)
+
+        setattr(_fast_chat, "_awnix_fast_chat", True)
+        AitherAgent.chat = _fast_chat
+
     threading.Thread(target=_warm_fast_prefix_bg, daemon=True, name="awsh-prefix-warm").start()
+
+    # Scope GraphMemory reads & writes to the user's ACTUAL utterance so repetitive
+    # "[Voice mode on ...]" envelopes NEVER match stale alerts or poison graph/aither.db
+    # (covers both AitherAgent.chat and AitherAgent.stream_react).
+    try:
+        import adk.graph_memory as _adk_gm
+        _GM = _adk_gm.GraphMemory
+        _orig_gm_search = getattr(_GM, "search", None)
+        _orig_gm_rwa = getattr(_GM, "recall_with_activation", None)
+        _orig_gm_ingest_text = getattr(_GM, "ingest_text", None)
+        _orig_gm_ingest_conv = getattr(_GM, "ingest_conversation", None)
+
+        if callable(_orig_gm_search) and not getattr(_orig_gm_search, "_awnix_voice_clean", False):
+            async def _clean_gm_search(self, query: str, *args, **kwargs):
+                clean_q = _extract_voice_utterance(query)
+                if not clean_q or _is_trivial_turn(clean_q):
+                    return []
+                return await _orig_gm_search(self, clean_q, *args, **kwargs)
+            setattr(_clean_gm_search, "_awnix_voice_clean", True)
+            _GM.search = _clean_gm_search
+
+        if callable(_orig_gm_rwa) and not getattr(_orig_gm_rwa, "_awnix_voice_clean", False):
+            async def _clean_gm_rwa(self, query: str, *args, **kwargs):
+                clean_q = _extract_voice_utterance(query)
+                if not clean_q or _is_trivial_turn(clean_q):
+                    return []
+                return await _orig_gm_rwa(self, clean_q, *args, **kwargs)
+            setattr(_clean_gm_rwa, "_awnix_voice_clean", True)
+            _GM.recall_with_activation = _clean_gm_rwa
+
+        if callable(_orig_gm_ingest_text) and not getattr(_orig_gm_ingest_text, "_awnix_voice_clean", False):
+            async def _clean_gm_ingest_text(self, text: str, source: str = "unknown"):
+                clean_t = _extract_voice_utterance(text)
+                if not clean_t or _is_trivial_turn(clean_t):
+                    return 0
+                return await _orig_gm_ingest_text(self, clean_t, source=source)
+            setattr(_clean_gm_ingest_text, "_awnix_voice_clean", True)
+            _GM.ingest_text = _clean_gm_ingest_text
+
+        if callable(_orig_gm_ingest_conv) and not getattr(_orig_gm_ingest_conv, "_awnix_voice_clean", False):
+            async def _clean_gm_ingest_conv(self, session_id: str, messages: list, extract_triples: bool = True):
+                cleaned = []
+                for m in (messages or []):
+                    if isinstance(m, dict):
+                        c = str(m.get("content") or "")
+                        if c.lstrip().startswith("[Voice mode on "):
+                            c = _extract_voice_utterance(c)
+                            if not c or _is_trivial_turn(c):
+                                continue
+                            m = {**m, "content": c}
+                    cleaned.append(m)
+                if not cleaned:
+                    return 0
+                return await _orig_gm_ingest_conv(self, session_id, cleaned, extract_triples=extract_triples)
+            setattr(_clean_gm_ingest_conv, "_awnix_voice_clean", True)
+            _GM.ingest_conversation = _clean_gm_ingest_conv
+    except Exception as exc:
+        logger.debug("[awsh-fastpath] voice GraphMemory wrapper skipped: %s", exc)
+
+    # Scope per-turn graph/skills recall & graph ingest to the user's ACTUAL utterance so
+    # repetitive "[Voice mode on ...]" envelopes NEVER match stale alerts or poison graph/aither.db.
+    try:
+        import adk.turn_memory as _adk_tm
+        _orig_graph_block = getattr(_adk_tm, "graph_block", None)
+        _orig_skills_block = getattr(_adk_tm, "skills_block", None)
+        _orig_after_turn = getattr(_adk_tm, "after_turn", None)
+        if callable(_orig_graph_block) and not getattr(_orig_graph_block, "_awnix_voice_clean", False):
+            async def _clean_graph_block(agent, message: str, limit: int = 5) -> str:
+                clean_msg = _extract_voice_utterance(message)
+                if not clean_msg or _is_trivial_turn(clean_msg):
+                    return ""
+                return await _orig_graph_block(agent, clean_msg, limit=limit)
+            _clean_graph_block._awnix_voice_clean = True  # type: ignore[attr-defined]
+            _adk_tm.graph_block = _clean_graph_block
+        if callable(_orig_skills_block) and not getattr(_orig_skills_block, "_awnix_voice_clean", False):
+            async def _clean_skills_block(agent, message: str, k: int = 3) -> str:
+                clean_msg = _extract_voice_utterance(message)
+                if not clean_msg or _is_trivial_turn(clean_msg):
+                    return ""
+                return await _orig_skills_block(agent, clean_msg, k=k)
+            _clean_skills_block._awnix_voice_clean = True  # type: ignore[attr-defined]
+            _adk_tm.skills_block = _clean_skills_block
+        if callable(_orig_after_turn) and not getattr(_orig_after_turn, "_awnix_voice_clean", False):
+            async def _clean_after_turn(agent, *, message: str, answer: str, tools: list, observations: list, sid: str | None) -> dict:
+                clean_msg = _extract_voice_utterance(message)
+                if not clean_msg or _is_trivial_turn(clean_msg):
+                    return {"skipped": "trivial_voice_turn"}
+                return await _orig_after_turn(
+                    agent,
+                    message=clean_msg,
+                    answer=answer,
+                    tools=tools,
+                    observations=observations,
+                    sid=sid,
+                )
+            _clean_after_turn._awnix_voice_clean = True  # type: ignore[attr-defined]
+            _adk_tm.after_turn = _clean_after_turn
+    except Exception as exc:
+        logger.debug("[awsh-fastpath] voice turn_memory wrapper skipped: %s", exc)
+
+    try:
+        import adk.crystal as _adk_cr
+        _orig_recall_block = getattr(_adk_cr.Crystal, "recall_block", None)
+        if callable(_orig_recall_block) and not getattr(_orig_recall_block, "_awnix_voice_clean", False):
+            async def _clean_recall_block(self, query: str, *args, **kwargs) -> str:
+                clean_q = _extract_voice_utterance(query)
+                if not clean_q or _is_trivial_turn(clean_q):
+                    return ""
+                return await _orig_recall_block(self, clean_q, *args, **kwargs)
+            _clean_recall_block._awnix_voice_clean = True  # type: ignore[attr-defined]
+            _adk_cr.Crystal.recall_block = _clean_recall_block
+    except Exception as exc:
+        logger.debug("[awsh-fastpath] voice crystal recall wrapper skipped: %s", exc)
 
     # Keep adk.crystal.Crystal.crystallize off the synchronous /chat critical path:
     # serial remote /v1/embeddings calls during compaction otherwise add 15-30s+ and

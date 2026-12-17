@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """awnix-fairy-voice — Chatterbox-Turbo Fairy Alert Narrator & Hands-Free Voice Responder.
 
 Overhauled integration between Aither's real Chatterbox-Turbo voice (:8768), the live
@@ -1696,35 +1696,49 @@ def _ask_aither_agent(
                     parts.append("[VISUAL & SCREEN CONTEXT]\n" + "\n".join(_vlines))
             except Exception:
                 pass
-        if card_ctx:
-            parts.append(f"Active card [{card_ctx.get('id', '')}]: {card_ctx.get('title', '')}")
-            if card_ctx.get("summary"):
-                parts.append(f"Summary: {str(card_ctx.get('summary'))[:420]}")
-            if card_ctx.get("detail"):
-                parts.append(f"Detail: {str(card_ctx.get('detail'))[:600]}")
-            facts_list = card_ctx.get("facts") or []
-            if facts_list:
-                parts.append("Facts: " + " | ".join(str(x)[:200] for x in facts_list[:6]))
         if utext and _ACTION_OR_DIAG_RE.search(utext):
             win_summary = _hypr_windows_summary(limit=8)
             if win_summary:
                 parts.append(f"Open desktop windows on {ROOM_NODE_NAME}: {win_summary}")
         if recalled:
             parts.append(f"Recalled memory: {recalled[:260]}")
-        thread_ctx = _fetch_primary_thread_hydration(limit=6, timeout=1.5)
-        if thread_ctx:
-            parts.append(thread_ctx)
-        session_ctx = _fetch_active_session_context(timeout=1.2)
-        if session_ctx:
-            parts.append(session_ctx)
+        wants_ambient_ctx = (not card_ctx) or bool(
+            utext and (is_deictic_context_query(utext) or _ACTION_OR_DIAG_RE.search(utext))
+        )
+        if wants_ambient_ctx:
+            thread_ctx = _fetch_primary_thread_hydration(limit=6, timeout=1.5)
+            if thread_ctx:
+                parts.append(thread_ctx)
+            session_ctx = _fetch_active_session_context(timeout=1.2)
+            if session_ctx:
+                parts.append(session_ctx)
         if utext and is_deictic_context_query(utext):
             fresh_peek = load_fresh_active_context(max_age_s=90.0)
             if fresh_peek:
                 peek_block = format_active_context_block(fresh_peek)
                 if peek_block:
                     parts.append(peek_block)
+        if card_ctx:
+            cid = str(card_ctx.get("id") or "").strip()
+            ctitle = str(card_ctx.get("title") or "").strip()
+            csum = str(card_ctx.get("summary") or "").strip()
+            parts.append("[FAIRY NOTIFICATION JUST SHOWN TO USER]")
+            if cid:
+                parts.append(f"Card ID: {cid}")
+            if ctitle:
+                parts.append(f"Message: {ctitle}")
+            if csum and csum != ctitle:
+                parts.append(f"Summary: {csum[:420]}")
+            if card_ctx.get("detail"):
+                parts.append(f"Detail: {str(card_ctx.get('detail'))[:600]}")
+            facts_list = card_ctx.get("facts") or []
+            if facts_list:
+                parts.append("Facts: " + " | ".join(str(x)[:200] for x in facts_list[:6]))
         if utext:
-            parts.append(utext)
+            if card_ctx:
+                parts.append(f"User reply to this notification: {utext}")
+            else:
+                parts.append(utext)
         return "\n".join(parts)
 
     chat_url = _resolve_agent_chat_url()
@@ -4949,6 +4963,12 @@ def _run_streaming_bubble(
         hist_btn.connect("clicked", _on_hist)
 
         # Wire Reply / Steer submit + 1-click Fix with Aither
+        bubble_session_id = (
+            f"fairy-card-{card_id[:24]}"
+            if card_id
+            else f"fairy-bubble-{os.getpid()}-{int(time.time())}"
+        )
+
         def _submit_reply_text(msg: str, force_autofix: bool = False) -> None:
             msg = (msg or "").strip()
             if not msg or st["busy"]:
@@ -5001,7 +5021,7 @@ def _run_streaming_bubble(
                         _submit_steer(card_id, msg)
                     res = _ask_aither_agent(
                         msg,
-                        session_id=f"fairy-card-{card_id[:24] or 'desktop'}",
+                        session_id=bubble_session_id,
                         card_ctx=c_ctx,
                         timeout=120.0,
                     )
@@ -6887,6 +6907,8 @@ def _self_test() -> int:
     _ia = build_input_audio_payload(b"\x01\x00" * 160, audio_format="wav")
     assert _ia["format"] == "wav" and _ia["sample_rate"] == 16000 and _ia["channels"] == 1
     assert base64.b64decode(_ia["data"]) == _wav_bytes
+    # Fairy bubble framing + shebang regression guard (prevents stale graph-memory bleed)
+    assert Path(__file__).read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip() == "#!/usr/bin/python3"
     print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio verified)")
     return 0
 
