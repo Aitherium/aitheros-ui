@@ -56,6 +56,7 @@ def test_foot_ini_typography_padding_leading_and_contrast_in_both_renderers():
         assert "00e5ff" in rendered, f"{label} must preserve theme accent"
         # bright3 must be distinct yellow/warn, NOT identical to cyan accent
         assert "bright3=00e5ff" not in rendered, f"{label} must not collapse bright3 yellow onto cyan accent"
+        assert "0.2px" not in rendered, f"{label} must not emit fractional px values rejected by foot --check-config"
 
 
 def test_classify_pinch_axis_horizontal_vertical_and_diagonal():
