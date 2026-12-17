@@ -24,19 +24,27 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import html
+import http.server
+import importlib.machinery
+import importlib.util
 import json
 import math
+import mimetypes
 import os
 import re
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
 
@@ -46,7 +54,12 @@ try:
 except OSError:
     pass
 
-DEFAULT_UPRIZE_URL = os.environ.get("UPRIZE_DESKTOP_URL", "https://uprize.aitherium.com/")
+DEFAULT_LOCAL_PORT = int(os.environ.get("UPRIZE_LOCAL_PORT", "47940"))
+LOCAL_WEB_DIR_NAME = "uprizeos-web"
+GITHUB_PAGES_UPRIZE_URL = "https://aitherium.github.io/uprizeos/"
+GITHUB_PAGES_MIRROR_URL = "https://aitherium.com/uprize/"
+GITHUB_PAGES_URLS = (GITHUB_PAGES_UPRIZE_URL, GITHUB_PAGES_MIRROR_URL)
+DEFAULT_UPRIZE_URL = os.environ.get("UPRIZE_DESKTOP_URL", "").strip()
 DATA_DIR = Path.home() / ".local/share/awnix/uprize-desktop-webkit"
 CACHE_DIR = Path.home() / ".cache/awnix/uprize-desktop-webkit"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -138,14 +151,100 @@ _VALID_SCENES = frozenset({"beadspace", "globe", "rolodex", "workspaces", "promp
 
 
 def is_trusted_bridge_origin(uri: str) -> bool:
-    """Allow native OS bridge actions strictly from trusted UprizeOS or loopback origins."""
+    """Allow native OS bridge actions strictly from trusted UprizeOS, GitHub Pages, or loopback origins."""
     parsed = urllib.parse.urlparse(str(uri or "").strip())
     host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and host == "uprize.aitherium.com":
-        return True
     if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
         return True
+    if parsed.scheme == "https" and host == "uprize.aitherium.com":
+        return True
+    if parsed.scheme == "https" and host == "aitherium.github.io" and (parsed.path or "").startswith("/uprizeos"):
+        return True
+    if parsed.scheme == "https" and host == "aitherium.com" and (parsed.path or "").startswith("/uprize"):
+        return True
     return False
+
+
+def resolve_local_web_dir(
+    explicit: Optional[Path] = None,
+    *,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate the compiled local UprizeOS static bundle containing index.html."""
+    h = home or Path.home()
+    sdir = script_dir or Path(__file__).resolve().parent
+    env_dir = os.environ.get("UPRIZE_WEB_DIR", "").strip()
+    candidates: List[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        h / ".local" / "share" / "awnix" / LOCAL_WEB_DIR_NAME,
+        sdir / LOCAL_WEB_DIR_NAME,
+        h / "dev" / "uprizeos" / "out",
+        h / "occupysaas-dev" / "uprizeos" / "out",
+    ])
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (cand / "index.html").is_file():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _is_maintenance_text(text: str) -> bool:
+    low = (text or "").lower()
+    return (
+        "this service is restarting" in low
+        or "briefly offline for maintenance" in low
+        or "application error: a client-side exception" in low
+    )
+
+
+def probe_http_ready(url: str, timeout: float = 2.0) -> bool:
+    """Return True iff url responds 200-399 without a maintenance/fallback page."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awnix-uprize-desktop/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", 200)
+            if code >= 400:
+                return False
+            if resp.headers.get("x-aither-fallback"):
+                return False
+            chunk = resp.read(4096).decode("utf-8", errors="ignore")
+            if _is_maintenance_text(chunk):
+                return False
+            return True
+    except Exception:
+        return False
+
+
+def resolve_uprize_target(
+    explicit_url: str = "",
+    *,
+    web_dir: Optional[Path] = None,
+    local_server_url: str = "",
+    remote_probe_fn: Optional[Callable[[str], bool]] = None,
+) -> Tuple[str, str]:
+    """Select the UprizeOS desktop URL: explicit -> local bundle -> GitHub Pages -> native GTK4."""
+    probe = remote_probe_fn or probe_http_ready
+    url = (explicit_url or "").strip()
+    if url:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost") or probe(url):
+            return ("web", url)
+        if web_dir is not None and local_server_url:
+            return ("local", local_server_url)
+    if web_dir is not None and local_server_url:
+        return ("local", local_server_url)
+    for pages_url in GITHUB_PAGES_URLS:
+        if probe(pages_url):
+            return ("pages", pages_url)
+    return ("native", "")
 
 
 def resolve_bridge_action(
@@ -386,12 +485,28 @@ class _ControlSocketServer:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="awnix-uprize-desktop",
-        description="UprizeOS LayerShell.BOTTOM Spatial Desktop (WebKitGTK 6.0 + Native GTK4 Fallback)",
+        description="UprizeOS LayerShell.BOTTOM Spatial Desktop (Local Loopback + GitHub Pages + Native GTK4 Fallback)",
     )
     ap.add_argument(
         "--url",
         default=DEFAULT_UPRIZE_URL,
-        help=f"UprizeOS Spatial Desktop URL (default: {DEFAULT_UPRIZE_URL})",
+        help="Optional explicit UprizeOS Spatial Desktop URL (default: auto local -> GitHub Pages -> native)",
+    )
+    ap.add_argument(
+        "--web-dir",
+        default="",
+        help=f"Local static UprizeOS bundle directory (default: ~/.local/share/awnix/{LOCAL_WEB_DIR_NAME})",
+    )
+    ap.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_LOCAL_PORT,
+        help=f"Loopback HTTP port for local UprizeOS server (default: {DEFAULT_LOCAL_PORT})",
+    )
+    ap.add_argument(
+        "--serve-only",
+        action="store_true",
+        help="Run only the local loopback HTTP + sovereign /api/uprize/* server and print its URL",
     )
     ap.add_argument(
         "--keep-web-bars",
@@ -426,6 +541,518 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Verify GTK4 + Gtk4LayerShell (+ optional WebKit 6.0) availability and exit",
     )
     return ap.parse_args(argv)
+
+
+_VERB_ACCENT: Dict[str, str] = {
+    "shop": "#34D399",
+    "create": "#F472B6",
+    "research": "#38BDF8",
+    "news": "#F97316",
+    "watch": "#10B981",
+    "listen": "#A78BFA",
+    "read": "#38BDF8",
+    "fix": "#F59E0B",
+    "locate": "#F97316",
+    "social": "#EC4899",
+    "finance": "#10B981",
+}
+
+
+def _infer_verb(prompt: str, explicit: str = "") -> str:
+    if explicit and explicit in _VERB_ACCENT:
+        return explicit
+    p = prompt.lower()
+    if re.search(r"budget|finance|money|runway|expense|tax|salary|invest|savings", p):
+        return "finance"
+    if re.search(r"buy|shop|compare|price|deal|laptop|monitor|cart", p):
+        return "shop"
+    if re.search(r"news|headline|briefing|world|alert|osint", p):
+        return "news"
+    if re.search(r"watch|video|stream|movie|show|youtube|twitch", p):
+        return "watch"
+    if re.search(r"listen|music|podcast|playlist|audio|focus|radio", p):
+        return "listen"
+    if re.search(r"read|book|article|paper|summary|digest|pdf", p):
+        return "read"
+    if re.search(r"fix|debug|bug|error|repair|troubleshoot|diagnose", p):
+        return "fix"
+    if re.search(r"map|locate|trip|travel|route|flight|hotel|weather", p):
+        return "locate"
+    if re.search(r"social|post|tweet|linkedin|thread|reply", p):
+        return "social"
+    if re.search(r"research|study|cite|dossier|fact|compare|benchmark", p):
+        return "research"
+    return "create"
+
+
+def _make_ui_title(prompt: str, verb: str) -> str:
+    cleaned = re.sub(
+        r"^(?:generate|build|create|make|open|show|give me|i need|can you)\s+(?:an?\s+)?(?:interactive\s+|dynamic\s+)?",
+        "",
+        prompt.strip(),
+        flags=re.I,
+    ).rstrip(".?!").strip()
+    if not cleaned:
+        return f"{verb.capitalize()} Studio"
+    short = cleaned if len(cleaned) <= 36 else f"{cleaned[:35]}..."
+    return short[0].upper() + short[1:]
+
+
+def extract_actions_from_html(doc: str) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for m in re.finditer(r"<button\b([^>]*)>([\s\S]*?)</button>", doc, flags=re.I):
+        if len(out) >= 8:
+            break
+        attrs, inner = m.group(1) or "", m.group(2) or ""
+        label = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", inner)).strip()
+        if not label or len(label) > 36:
+            continue
+        act_m = re.search(r'data-uprize-action=["\']([^"\']+)["\']', attrs, flags=re.I)
+        id_m = re.search(r'\bid=["\']([^"\']+)["\']', attrs, flags=re.I)
+        raw_slug = act_m.group(1) if act_m else (id_m.group(1) if id_m else re.sub(r"[^a-z0-9]+", "_", label.lower()))
+        action_name = raw_slug.strip("_")[:32]
+        if not action_name or action_name in seen:
+            continue
+        seen.add(action_name)
+        out.append({"id": f"btn_{len(out) + 1}", "label": label[:18], "actionName": action_name, "hint": f'Click "{label}"'})
+    return out
+
+
+def sanitize_and_wrap_html(raw: str, title: str, accent: str) -> Optional[str]:
+    cleaned = re.sub(r"^```(?:html|htm)?\s*", "", raw.strip(), flags=re.I)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    doc_m = re.search(r"<!doctype\s+html|<html[\s>]", cleaned, flags=re.I)
+    if doc_m and doc_m.start() > 0:
+        cleaned = cleaned[doc_m.start():]
+    end_m = re.search(r"</html>", cleaned, flags=re.I)
+    if end_m:
+        cleaned = cleaned[:end_m.end()]
+    cleaned = re.sub(r'<script\b[^>]*\bsrc\s*=\s*["\']https?://[^"\']+["\'][^>]*>[\s\S]*?</script>', "", cleaned, flags=re.I)
+    cleaned = re.sub(r'<link\b[^>]*\bhref\s*=\s*["\']https?://[^"\']+["\'][^>]*>', "", cleaned, flags=re.I)
+    if not re.search(r"<(?:div|main|section|canvas|svg|table|form|button|h1|h2)\b", cleaned, flags=re.I):
+        return None
+    bridge = (
+        "<script>window.addEventListener('message',function(e){if(!e||!e.data||e.data.type!=='uprize-invoke')return;"
+        "var act=String(e.data.action||'');if(!act)return;"
+        "var el=document.querySelector('[data-uprize-action=\"'+act.replace(/\"/g,'')+'\"]')||document.getElementById(act);"
+        "if(!el){var bs=document.querySelectorAll('button');for(var i=0;i<bs.length;i++){"
+        "if((bs[i].textContent||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_')===act){el=bs[i];break;}}}"
+        "if(el&&typeof el.click==='function')el.click();});</script>"
+    )
+    if not re.search(r"<html[\s>]", cleaned, flags=re.I):
+        return (
+            f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/><title>{html.escape(title)}</title>"
+            f"<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:14px;background:#070B12;color:#F1F5F9;font-family:system-ui,sans-serif}}:root{{--accent:{accent}}}</style>"
+            f"</head><body>{cleaned}{bridge}</body></html>"
+        )
+    if re.search(r"</body>", cleaned, flags=re.I):
+        return re.sub(r"</body>", bridge + "</body>", cleaned, count=1, flags=re.I)
+    return cleaned + bridge
+
+
+def build_local_fallback_html(prompt: str, verb: str, title: str, accent: str, app_ctx: str = "") -> str:
+    stitle = html.escape(title)
+    sprompt = html.escape(prompt)
+    sctx = html.escape(app_ctx or verb.upper())
+    jtitle = json.dumps(title)
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{stitle}</title>
+<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:0;background:#070B12;color:#F1F5F9;font-family:system-ui,sans-serif;min-height:100vh}}
+body{{padding:14px;display:flex;flex-direction:column;gap:12px}}
+.hdr{{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid rgba(255,255,255,.09);padding-bottom:10px}}
+.badge{{font:600 10px/1 monospace;text-transform:uppercase;color:{accent};background:{accent}18;border:1px solid {accent}44;padding:4px 8px;border-radius:999px}}
+h1{{margin:0;font-size:15px;font-weight:700}}.sub{{font:11px/1.4 monospace;color:#94A3B8;margin-top:2px}}
+.grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}}
+.card{{background:#0D1320;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:10px 12px}}
+.k{{font:600 9px/1 monospace;text-transform:uppercase;color:#94A3B8}}.v{{font:700 20px/1.2 monospace;color:#F8FAFC;margin-top:4px}}
+.bar{{display:flex;flex-wrap:wrap;gap:6px;align-items:center}}
+input{{background:#05080F;border:1px solid rgba(255,255,255,.12);color:#F1F5F9;border-radius:8px;padding:6px 9px;font-size:12px;outline:none}}
+button{{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:#E2E8F0;border-radius:8px;padding:6px 10px;font:600 11px/1 system-ui,sans-serif;cursor:pointer}}
+button.pri{{background:{accent};border-color:{accent};color:#04100C}}
+.list{{display:flex;flex-direction:column;gap:6px}}.row{{display:flex;align-items:center;gap:8px;background:#0D1320;border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:8px 10px;font-size:12px}}
+.row.done{{opacity:.55;text-decoration:line-through}}.pill{{font:600 9px/1 monospace;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.06);color:#94A3B8;margin-left:auto}}
+svg{{width:100%;height:74px;display:block}}</style></head>
+<body>
+<div class="hdr"><div><h1>{stitle}</h1><div class="sub">{sprompt}</div></div><span class="badge">{sctx} · SOVEREIGN</span></div>
+<div class="grid"><div class="card"><div class="k">Active Items</div><div class="v" id="m_open">3</div></div><div class="card"><div class="k">Completed</div><div class="v" id="m_done">1</div></div><div class="card"><div class="k">Local Signal</div><div class="v" id="m_score">86%</div></div></div>
+<div class="card"><div class="k" style="margin-bottom:6px">Live Local Telemetry</div><svg id="chart" viewBox="0 0 360 74" preserveAspectRatio="none"></svg></div>
+<div class="bar"><input id="inp" style="flex:1;min-width:160px" placeholder="Add item, filter, or note..." />
+<button class="pri" data-uprize-action="add_item" id="btn_add">+ Add</button>
+<button data-uprize-action="filter_open" id="btn_open">Open Only</button>
+<button data-uprize-action="boost_signal" id="btn_sim">Simulate Pulse</button>
+<button data-uprize-action="export_json" id="btn_exp">Copy JSON</button></div>
+<div class="list" id="list"></div>
+<script>
+var items=[{{id:1,text:"Primary objective: "+{jtitle},tag:"HIGH",done:false}},{{id:2,text:"Running 100% locally on sovereign loopback",tag:"LOCAL",done:false}},{{id:3,text:"Use Evolve bar below to iterate with local LLM",tag:"AI",done:false}},{{id:4,text:"Workspace initialized",tag:"DONE",done:true}}];
+var series=[42,56,49,71,66,82,78,90,86],onlyOpen=false;
+function renderChart(){{var s=document.getElementById('chart'),pts=series.map(function(v,i){{return(i*(360/(series.length-1))).toFixed(1)+','+(70-(v*0.62)).toFixed(1);}}).join(' ');
+s.innerHTML='<polyline fill="none" stroke="{accent}" stroke-width="2.2" points="'+pts+'"/>'+series.map(function(v,i){{return'<circle cx="'+(i*(360/(series.length-1))).toFixed(1)+'" cy="'+(70-(v*0.62)).toFixed(1)+'" r="2.8" fill="{accent}"/>';}}).join('');}}
+function render(){{var oc=items.filter(function(x){{return!x.done}}).length;document.getElementById('m_open').textContent=String(oc);document.getElementById('m_done').textContent=String(items.length-oc);document.getElementById('m_score').textContent=String(series[series.length-1])+'%';
+var el=document.getElementById('list');el.innerHTML='';items.filter(function(x){{return!onlyOpen||!x.done}}).forEach(function(it){{var r=document.createElement('div');r.className='row'+(it.done?' done':'');var cb=document.createElement('input');cb.type='checkbox';cb.checked=it.done;cb.onchange=function(){{it.done=cb.checked;render();}};var sp=document.createElement('span');sp.textContent=it.text;var tg=document.createElement('span');tg.className='pill';tg.textContent=it.tag;r.appendChild(cb);r.appendChild(sp);r.appendChild(tg);el.appendChild(r);}});renderChart();}}
+document.getElementById('btn_add').onclick=function(){{var inp=document.getElementById('inp'),t=(inp.value||'').trim()||'New item #'+(items.length+1);items.unshift({{id:Date.now(),text:t,tag:'NEW',done:false}});inp.value='';render();}};
+document.getElementById('inp').onkeydown=function(e){{if(e.key==='Enter')document.getElementById('btn_add').click();}};
+document.getElementById('btn_open').onclick=function(){{onlyOpen=!onlyOpen;document.getElementById('btn_open').textContent=onlyOpen?'Show All':'Open Only';render();}};
+document.getElementById('btn_sim').onclick=function(){{series.shift();series.push(Math.min(99,Math.max(25,Math.round(series[series.length-1]+(Math.random()*24-10)))));render();}};
+document.getElementById('btn_exp').onclick=function(){{try{{navigator.clipboard.writeText(JSON.stringify({{title:{jtitle},items:items}},null,2));}}catch(e){{}}document.getElementById('btn_exp').textContent='Copied!';setTimeout(function(){{document.getElementById('btn_exp').textContent='Copy JSON';}},1200);}};
+render();</script></body></html>"""
+    return sanitize_and_wrap_html(doc, title, accent) or doc
+
+
+def _try_local_llm_generate_ui(
+    prompt: str,
+    verb: str,
+    title: str,
+    accent: str,
+    previous_html: str = "",
+    app_ctx: str = "",
+) -> Optional[Dict[str, Any]]:
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1" or os.environ.get("UPRIZE_LOCAL_LLM_ENABLED", "1") == "0":
+        return None
+    sys_prompt = "\n".join([
+        "You are the UprizeOS Generative UI Engine. Output ONLY one complete, self-contained HTML5 document (<!DOCTYPE html><html>...</html>) with ZERO markdown fences.",
+        f"Obsidian dark UI: #070B12 background, #0D1320 cards, 1px rgba(255,255,255,0.09) border, #F1F5F9 text, accent {accent}.",
+        "Inline <style> and <script> ONLY. Never load external CDNs or fonts. Annotate 3-6 action buttons with data-uprize-action='slug'. Keep concise (<150 lines).",
+    ])
+    ctx_hint = f' (customizing "{app_ctx}")' if app_ctx else ""
+    if previous_html.strip():
+        user_msg = f'Customize this interactive HTML5 app{ctx_hint} for: "{prompt}". Output the updated <!DOCTYPE html> document.\n\nEXISTING HTML:\n{previous_html[:9000]}'
+    else:
+        user_msg = f'Build a genuinely interactive HTML5/CSS/JS app{ctx_hint} for: "{prompt}" (category: {verb}).'
+
+    candidates: List[Tuple[str, str, float]] = []
+    router_url = os.environ.get("AITHER_ROUTER_URL", "http://127.0.0.1:8150").rstrip("/")
+    if _probe_port(int(urllib.parse.urlparse(router_url).port or 8150), 0.12):
+        candidates.append((f"{router_url}/v1/chat/completions", os.environ.get("UPRIZE_A2UI_MODEL", "aitherzeal-35b"), 25.0))
+    awzeal_url = os.environ.get("AWZEAL_LOCAL_URL", "http://127.0.0.1:10000").rstrip("/")
+    if os.environ.get("UPRIZE_ALLOW_LOCAL_OMNI_HTML") == "1" and _probe_port(int(urllib.parse.urlparse(awzeal_url).port or 10000), 0.12):
+        model_id = os.environ.get("UPRIZE_LOCAL_MODEL", "")
+        if not model_id:
+            try:
+                with urllib.request.urlopen(f"{awzeal_url}/v1/models", timeout=0.6) as mr:
+                    mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
+                    model_id = str((mj.get("data") or [{}])[0].get("id") or "")
+            except Exception:
+                model_id = ""
+        if model_id:
+            candidates.append((f"{awzeal_url}/v1/chat/completions", model_id, 14.0))
+
+    for endpoint, model_id, timeout_s in candidates:
+        try:
+            payload = json.dumps({
+                "model": model_id,
+                "temperature": 0.35,
+                "max_tokens": 1400,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            raw = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            wrapped = sanitize_and_wrap_html(raw, title, accent) if raw else None
+            if not wrapped:
+                continue
+            tm = re.search(r"<title>([^<]{2,64})</title>", wrapped, flags=re.I)
+            parsed_title = tm.group(1).strip() if tm else title
+            return {
+                "html": wrapped,
+                "title": parsed_title,
+                "subtitle": f"Local AI ({model_id})",
+            }
+        except Exception:
+            continue
+    return None
+
+
+def handle_local_generate_ui(body: Dict[str, Any]) -> Dict[str, Any]:
+    prompt = str(body.get("prompt") or "").strip()[:600]
+    if not prompt:
+        return {"ok": False, "error": "prompt is required"}
+    verb = _infer_verb(prompt, str(body.get("verb") or ""))
+    accent = _VERB_ACCENT.get(verb, "#10B981")
+    title = _make_ui_title(prompt, verb)
+    surface_id = str(body.get("surfaceId") or f"up_{verb}_{int(time.time() * 1000) % 1000000}")
+    app_ctx = str(body.get("appContext") or "").strip()[:64]
+    prev_html = str(body.get("previousHtml") or "")
+
+    llm_res = _try_local_llm_generate_ui(prompt, verb, title, accent, prev_html, app_ctx)
+    if llm_res:
+        actions = extract_actions_from_html(llm_res["html"])
+        return {
+            "ok": True,
+            "engine": "local-html",
+            "title": llm_res["title"],
+            "subtitle": llm_res["subtitle"],
+            "verb": verb,
+            "accent": accent,
+            "surfaceId": surface_id,
+            "htmlSource": llm_res["html"],
+            "actions": actions,
+        }
+
+    fb_html = build_local_fallback_html(prompt, verb, title, accent, app_ctx)
+    return {
+        "ok": True,
+        "engine": "a2ui-compiler",
+        "title": title,
+        "subtitle": f"Customized {app_ctx}" if app_ctx else "Local Sovereign Workspace",
+        "verb": verb,
+        "accent": accent,
+        "surfaceId": surface_id,
+        "htmlSource": fb_html,
+        "actions": extract_actions_from_html(fb_html),
+    }
+
+
+def _collect_local_agents_graph() -> Dict[str, Any]:
+    svcs = {
+        "orchestrator": ("Coordinate Local Desktop & Agents", _probe_port(10001, 0.08)),
+        "builder": ("Local Inference Spine (:10000 / :8150)", _probe_port(10000, 0.08) or _probe_port(8150, 0.08)),
+        "monitor": ("Screen Agent & Vision (:9452)", _probe_port(9452, 0.08)),
+        "planner": ("A2UI Dynamic Window Host (:9454)", _probe_port(9454, 0.08)),
+        "researcher": ("Context & Knowledge Daemon (:9447)", _probe_port(9447, 0.08)),
+        "verifier": ("Harness & Shell Supervisor (:8362)", _probe_port(8362, 0.08)),
+    }
+    nodes = [
+        {
+            "id": f"local_{role}",
+            "title": desc,
+            "cluster": role,
+            "status": "in_progress" if up else "open",
+            "source": "local",
+        }
+        for role, (desc, up) in svcs.items()
+    ]
+    edges = [
+        {"from": "local_orchestrator", "to": "local_builder", "kind": "inference"},
+        {"from": "local_orchestrator", "to": "local_planner", "kind": "a2ui"},
+        {"from": "local_orchestrator", "to": "local_monitor", "kind": "vision"},
+        {"from": "local_planner", "to": "local_researcher", "kind": "context"},
+        {"from": "local_builder", "to": "local_verifier", "kind": "verify"},
+    ]
+    return {"nodes": nodes, "edges": edges, "live": True}
+
+
+def _probe_url_health(url: str, timeout: float = 0.8) -> Tuple[bool, int, str]:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json,text/html"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            st = getattr(resp, "status", 200)
+            return (200 <= st < 400, st, f"HTTP {st}")
+    except urllib.error.HTTPError as he:
+        return (False, he.code, f"HTTP {he.code}")
+    except Exception:
+        return (False, 0, "Not running locally")
+
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class UprizeLocalWebServer:
+    """Loopback HTTP server hosting the local UprizeOS static export + sovereign /api/* routes."""
+
+    def __init__(self, web_dir: Optional[Path] = None, port: int = DEFAULT_LOCAL_PORT) -> None:
+        self.web_dir = web_dir.resolve() if web_dir is not None else None
+        self.requested_port = int(port)
+        self.port: int = 0
+        self._srv: Optional[_ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/" if self.port else ""
+
+    def start(self) -> str:
+        if self._srv is not None:
+            return self.base_url
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
+                raw = text.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path_clean = parsed.path or "/"
+                if path_clean == "/health":
+                    self._send_json({
+                        "ok": True,
+                        "service": "awnix-uprize-desktop",
+                        "port": outer.port,
+                        "web_ready": bool(outer.web_dir and (outer.web_dir / "index.html").is_file()),
+                        "web_dir": str(outer.web_dir or ""),
+                    })
+                    return
+                if path_clean == "/api/platform-pulse":
+                    snap = collect_os_snapshot()
+                    svcs = snap.get("services") or {}
+                    up_cnt = sum(1 for v in svcs.values() if v)
+                    self._send_json({
+                        "ok": True,
+                        "agents": {"online": max(1, up_cnt)},
+                        "llm": {"in_flight": 1 if _probe_port(10000, 0.08) or _probe_port(8150, 0.08) else 0},
+                        "gpu": {"pools": [{"percent": 32 if _probe_port(10000, 0.08) else 8}]},
+                        "services": svcs,
+                    })
+                    return
+                if path_clean in ("/api/agents/graph", "/api/beadspace/graph"):
+                    self._send_json(_collect_local_agents_graph())
+                    return
+                if path_clean == "/api/activity-rings":
+                    self._send_json({
+                        "ok": True,
+                        "livePulseAvailable": True,
+                        "liveExtras": {},
+                        "shadowbroker": {"online": False, "headlines": [], "worlds": []},
+                    })
+                    return
+                if path_clean == "/api/uprize/integrations":
+                    za_url = os.environ.get("ZEROAUTHY_URL", "http://127.0.0.1:8443").rstrip("/")
+                    sc_url = os.environ.get("SALESCOMPEL_URL", "http://127.0.0.1:8080").rstrip("/")
+                    za_ok, za_st, za_det = _probe_url_health(f"{za_url}/healthz")
+                    sc_ok, sc_st, sc_det = _probe_url_health(f"{sc_url}/")
+                    self._send_json({
+                        "ok": True,
+                        "zeroauthy": {
+                            "configured": True,
+                            "healthy": za_ok,
+                            "status": za_st,
+                            "url": za_url,
+                            "repo": "https://github.com/occupysaas/zeroauthy",
+                            "detail": f"ZeroAuthy ({za_det})" if za_ok else f"ZeroAuthy local probe: {za_det}",
+                        },
+                        "salescompel": {
+                            "configured": True,
+                            "healthy": sc_ok,
+                            "status": sc_st,
+                            "url": sc_url,
+                            "repo": "https://github.com/occupysaas/salescompel",
+                            "detail": f"SalesCompel ({sc_det})" if sc_ok else f"SalesCompel local probe: {sc_det}",
+                        },
+                    })
+                    return
+                if path_clean == "/api/uprize/bootstrap":
+                    self._send_text(
+                        "#!/usr/bin/env sh\nset -eu\ngit clone --depth 1 https://github.com/Aitherium/uprizeos.git \"$HOME/occupysaas-dev/uprizeos\" || true\ncd \"$HOME/occupysaas-dev/uprizeos\" && npm install && npm run dev\n"
+                    )
+                    return
+
+                # Serve static files from web_dir
+                if outer.web_dir is None or not outer.web_dir.is_dir():
+                    self._send_text("UprizeOS local static bundle not installed", code=404)
+                    return
+                rel = urllib.parse.unquote(path_clean.lstrip("/"))
+                if rel.startswith("uprize/"):
+                    rel = rel[len("uprize/"):]
+                elif rel == "uprize":
+                    rel = ""
+                candidate = (outer.web_dir / rel).resolve()
+                try:
+                    candidate.relative_to(outer.web_dir)
+                except ValueError:
+                    self._send_text("Forbidden", code=403)
+                    return
+                if candidate.is_dir():
+                    candidate = candidate / "index.html"
+                if not candidate.is_file():
+                    if not Path(rel).suffix:
+                        alt = (outer.web_dir / f"{rel}.html").resolve()
+                        if alt.is_file():
+                            candidate = alt
+                        else:
+                            candidate = outer.web_dir / "index.html"
+                    else:
+                        self._send_text("Not Found", code=404)
+                        return
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                if candidate.suffix == ".js":
+                    ctype = "application/javascript; charset=utf-8"
+                elif candidate.suffix == ".css":
+                    ctype = "text/css; charset=utf-8"
+                elif candidate.suffix == ".html":
+                    ctype = "text/html; charset=utf-8"
+                raw = candidate.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype or "application/octet-stream")
+                self.send_header(
+                    "Cache-Control",
+                    "public, max-age=31536000, immutable" if "/_next/static/" in path_clean else "no-store",
+                )
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/api/uprize/generate-ui":
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(min(max(0, length), 131072)).decode("utf-8", errors="ignore")
+                try:
+                    body = json.loads(raw or "{}")
+                except ValueError:
+                    self._send_json({"ok": False, "error": "Invalid JSON"}, code=400)
+                    return
+                if not isinstance(body, dict):
+                    self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                    return
+                res = handle_local_generate_ui(body)
+                self._send_json(res, code=200 if res.get("ok") else 400)
+
+        try:
+            srv = _ThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)
+        except OSError:
+            srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._srv = srv
+        self.port = int(srv.server_address[1])
+        self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._srv is not None:
+            try:
+                self._srv.shutdown()
+                self._srv.server_close()
+            except Exception:
+                pass
+            self._srv = None
 
 
 def is_runtime_available() -> bool:
@@ -936,14 +1563,41 @@ if _GTK_AVAILABLE:
 if _WEBKIT_AVAILABLE:
 
     class UprizeDesktopApp(Gtk.Application):
-        def __init__(self, args: argparse.Namespace) -> None:
+        def __init__(self, args: argparse.Namespace, *, local_url: str = "") -> None:
             super().__init__(application_id="org.uprizeos.desktop.layer")
             self.args = args
+            self._local_url = local_url
+            self._current_url = str(args.url or "")
+            self._tried_urls: List[str] = [self._current_url] if self._current_url else []
+            self._need_native_fallback = False
             self.win: Optional[Gtk.Window] = None
             self.webview: Optional[WebKit.WebView] = None
             self._retry_source_id: int = 0
             self._fail_count: int = 0
             self.ctrl_srv: Optional[_ControlSocketServer] = None
+
+        def _next_fallback_url(self) -> str:
+            candidates: List[str] = []
+            if self._local_url:
+                candidates.append(self._local_url)
+            candidates.extend(GITHUB_PAGES_URLS)
+            for cand in candidates:
+                if cand and cand not in self._tried_urls:
+                    self._tried_urls.append(cand)
+                    return cand
+            return ""
+
+        def _trigger_fallback(self, reason: str) -> None:
+            nxt = self._next_fallback_url()
+            if nxt and self.webview is not None:
+                print(f"[awnix-uprize-desktop] fallback ({reason}) -> {nxt}", file=sys.stderr, flush=True)
+                self._current_url = nxt
+                self.webview.load_uri(nxt)
+                return
+            if not self._need_native_fallback:
+                print(f"[awnix-uprize-desktop] switching to native GTK4 spatial desktop ({reason})", file=sys.stderr, flush=True)
+                self._need_native_fallback = True
+                self.quit()
 
         def _dispatch_scene_js(self, scene: str) -> None:
             if self.webview is None:
@@ -1051,21 +1705,51 @@ if _WEBKIT_AVAILABLE:
 
             webview.connect("permission-request", _on_permission)
 
+            def _on_decide_policy(_wv: Any, decision: Any, decision_type: Any) -> bool:
+                if decision_type == WebKit.PolicyDecisionType.RESPONSE:
+                    try:
+                        if decision.is_main_frame():
+                            resp = decision.get_response()
+                            code = int(resp.get_status_code() or 200)
+                            hdrs = resp.get_http_headers()
+                            has_fb = bool(hdrs is not None and hdrs.get_one("x-aither-fallback"))
+                            if code >= 400 or has_fb:
+                                decision.ignore()
+                                GLib.idle_add(lambda: (self._trigger_fallback(f"HTTP {code}"), False)[1])
+                                return True
+                    except Exception:
+                        pass
+                return False
+
+            webview.connect("decide-policy", _on_decide_policy)
+
+            def _on_load_changed(wv: Any, load_event: Any) -> None:
+                if load_event != WebKit.LoadEvent.FINISHED:
+                    return
+                def _on_dom(src: Any, res: Any) -> None:
+                    try:
+                        val = src.evaluate_javascript_finish(res)
+                        txt = val.to_string() if val is not None else ""
+                        if _is_maintenance_text(txt):
+                            self._trigger_fallback("maintenance page detected")
+                    except Exception:
+                        pass
+                wv.evaluate_javascript(
+                    "document.body ? document.body.innerText.slice(0, 600) : ''",
+                    -1, None, None, None, _on_dom,
+                )
+
+            webview.connect("load-changed", _on_load_changed)
+
             def _on_load_failed(_wv: Any, _event: Any, _uri: str, _err: Any) -> bool:
                 self._fail_count += 1
-                if self._retry_source_id == 0:
-                    def _retry() -> bool:
-                        self._retry_source_id = 0
-                        if self.webview is not None:
-                            self.webview.load_uri(self.args.url)
-                        return False
-                    self._retry_source_id = GLib.timeout_add_seconds(5, _retry)
-                return False
+                GLib.idle_add(lambda: (self._trigger_fallback("load-failed"), False)[1])
+                return True
 
             webview.connect("load-failed", _on_load_failed)
 
             def _on_terminated(_wv: Any, _reason: Any) -> None:
-                GLib.timeout_add_seconds(2, lambda: (self.webview.load_uri(self.args.url), False)[1])
+                GLib.timeout_add_seconds(2, lambda: (self.webview.load_uri(self._current_url), False)[1])
 
             webview.connect("web-process-terminated", _on_terminated)
 
@@ -1088,7 +1772,7 @@ if _WEBKIT_AVAILABLE:
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
             GLib.timeout_add(1500, _push_os_state)
-            webview.load_uri(self.args.url)
+            webview.load_uri(self._current_url)
             win.present()
 
         def reload_page(self) -> None:
@@ -1120,26 +1804,75 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"UNAVAILABLE: {_GTK_IMPORT_ERROR}", file=sys.stderr)
         return 1
 
+    explicit_web_dir = Path(args.web_dir).expanduser() if getattr(args, "web_dir", "") else None
+    web_dir = resolve_local_web_dir(explicit_web_dir)
+
+    local_srv: Optional[UprizeLocalWebServer] = None
+    local_url = ""
+    if web_dir is not None or getattr(args, "serve_only", False):
+        local_srv = UprizeLocalWebServer(web_dir=web_dir, port=getattr(args, "port", DEFAULT_LOCAL_PORT))
+        local_url = local_srv.start()
+
+    if getattr(args, "serve_only", False):
+        print(json.dumps({
+            "ok": True,
+            "url": local_url,
+            "web_ready": bool(web_dir is not None),
+            "web_dir": str(web_dir or ""),
+        }), flush=True)
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if local_srv is not None:
+                local_srv.stop()
+        return 0
+
     if not _GTK_AVAILABLE:
+        if local_srv is not None:
+            local_srv.stop()
         print(
             f"awnix-uprize-desktop requires GTK4 + Gtk4LayerShell: {_GTK_IMPORT_ERROR}",
             file=sys.stderr,
         )
         return 2
 
-    use_webkit = _WEBKIT_AVAILABLE and not bool(args.native_fallback)
-    app = UprizeDesktopApp(args) if use_webkit else UprizeNativeSpatialApp(args)
-
-    def _handle_usr1(_signum: int, _frame: Any) -> None:
-        if hasattr(app, "reload_page"):
-            GLib.idle_add(app.reload_page)
-
     try:
-        signal.signal(signal.SIGUSR1, _handle_usr1)
-    except ValueError:
-        pass
+        if args.native_fallback or not _WEBKIT_AVAILABLE:
+            app = UprizeNativeSpatialApp(args)
+            return int(app.run([]))
 
-    return int(app.run([]))
+        mode, target_url = resolve_uprize_target(
+            args.url,
+            web_dir=web_dir,
+            local_server_url=local_url,
+        )
+        if mode == "native" or not target_url:
+            app = UprizeNativeSpatialApp(args)
+            return int(app.run([]))
+
+        args.url = target_url
+        app = UprizeDesktopApp(args, local_url=local_url if web_dir is not None else "")
+
+        def _handle_usr1(_signum: int, _frame: Any) -> None:
+            if hasattr(app, "reload_page"):
+                GLib.idle_add(app.reload_page)
+
+        try:
+            signal.signal(signal.SIGUSR1, _handle_usr1)
+        except ValueError:
+            pass
+
+        rc = int(app.run([]))
+        if getattr(app, "_need_native_fallback", False):
+            fb_app = UprizeNativeSpatialApp(args)
+            return int(fb_app.run([]))
+        return rc
+    finally:
+        if local_srv is not None:
+            local_srv.stop()
 
 
 if __name__ == "__main__":

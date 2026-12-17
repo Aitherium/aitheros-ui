@@ -41,7 +41,7 @@ def test_aither_desktop_set_ui_uprizeos_restores_spatial_ui_without_whiteboard_h
     # Verify apply_ui_shell restores the real UprizeOS Spatial Desktop UI and NEVER spawns the whiteboard canvas over the desktop
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     apply_body = ad_src.split("def apply_ui_shell(")[1].split("def main(")[0]
-    assert "https://uprize.aitherium.com/" in apply_body
+    assert "awnix-uprize-desktop" in apply_body
     assert "launch_uprize_native_stack" in apply_body
 
     # Verify build_uprize_native_stack_commands excludes awnix-desktop-canvas (never hijacks desktop with Cairo whiteboard)
@@ -519,7 +519,11 @@ def test_uprize_desktop_native_bridge_allowlist_and_scene_ipc():
     ud = _load("awnix_uprize_bridge_test", "awnix-uprize-desktop")
 
     assert ud.is_trusted_bridge_origin("https://uprize.aitherium.com/") is True
+    assert ud.is_trusted_bridge_origin("https://aitherium.github.io/uprizeos/") is True
+    assert ud.is_trusted_bridge_origin("https://aitherium.com/uprize/") is True
+    assert ud.is_trusted_bridge_origin("http://127.0.0.1:47940/") is True
     assert ud.is_trusted_bridge_origin("http://127.0.0.1:3000/uprize") is True
+    assert ud.is_trusted_bridge_origin("https://aitherium.github.io/unrelated/") is False
     assert ud.is_trusted_bridge_origin("https://evil.example.com/") is False
 
     cmd_files = ud.resolve_bridge_action("app.open", {"app": "files"})
@@ -547,3 +551,60 @@ def test_apply_ui_shell_uprizeos_uses_layershell_never_browser_fallback():
     assert 'awnix-open-app"), "https://uprize.aitherium.com/"' not in apply_body
     checkin_src = (LINUX_DIR / "awnix-fleet-checkin").read_text(encoding="utf-8")
     assert '"awnix-a2ui-host.service"' in checkin_src
+
+
+def test_uprize_desktop_local_first_server_and_pages_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    ud = _load("awnix_uprize_local_srv_test", "awnix-uprize-desktop")
+    assert ud.DEFAULT_UPRIZE_URL == "" or "uprize.aitherium.com" not in ud.DEFAULT_UPRIZE_URL
+    assert ud.GITHUB_PAGES_UPRIZE_URL == "https://aitherium.github.io/uprizeos/"
+    assert ud.GITHUB_PAGES_MIRROR_URL == "https://aitherium.com/uprize/"
+    assert ud._is_maintenance_text("Aitherium\nthis service is restarting...") is True
+    assert ud._is_maintenance_text("UprizeOS Spatial AI Desktop") is False
+
+    web_dir = tmp_path / "uprizeos-web"
+    (web_dir / "_next" / "static").mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html><body>UprizeOS Local Bundle</body></html>", encoding="utf-8")
+    (web_dir / "_next" / "static" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    found = ud.resolve_local_web_dir(web_dir)
+    assert found == web_dir.resolve()
+
+    srv = ud.UprizeLocalWebServer(web_dir=web_dir, port=0)
+    base = srv.start()
+    try:
+        assert base.startswith("http://127.0.0.1:")
+        mode, url = ud.resolve_uprize_target("", web_dir=web_dir, local_server_url=base, remote_probe_fn=lambda _u: False)
+        assert mode == "local" and url == base
+
+        mode_p, url_p = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda u: "github.io" in u)
+        assert mode_p == "pages" and url_p == ud.GITHUB_PAGES_UPRIZE_URL
+
+        mode_n, url_n = ud.resolve_uprize_target("", web_dir=None, local_server_url="", remote_probe_fn=lambda _u: False)
+        assert mode_n == "native" and url_n == ""
+
+        with urllib.request.urlopen(base, timeout=2.0) as r:
+            assert r.status == 200
+            assert "UprizeOS Local Bundle" in r.read().decode("utf-8")
+
+        with urllib.request.urlopen(base + "health", timeout=2.0) as r:
+            h = json.loads(r.read().decode("utf-8"))
+            assert h["ok"] is True and h["web_ready"] is True
+
+        with urllib.request.urlopen(base + "api/agents/graph", timeout=2.0) as r:
+            g = json.loads(r.read().decode("utf-8"))
+            assert g["live"] is True and len(g["nodes"]) >= 4
+
+        req = urllib.request.Request(
+            base + "api/uprize/generate-ui",
+            data=json.dumps({"prompt": "Build a personal budget tracker"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            gen = json.loads(r.read().decode("utf-8"))
+            assert gen["ok"] is True
+            assert "<html" in gen["htmlSource"].lower()
+            assert len(gen["actions"]) >= 1
+    finally:
+        srv.stop()
