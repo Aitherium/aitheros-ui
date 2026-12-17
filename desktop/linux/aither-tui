@@ -516,6 +516,20 @@ def ensure_awsh_tui_install(home: Path, *, force_update: bool = False) -> Tuple[
                 raise RuntimeError(f"pip install failed (rc={rc})")
         deps_marker.write_text((head_sha or str(int(time.time()))) + "\n", encoding="utf-8")
 
+    # Keep ~/.local/bin/awsh pinned to the live awsh-tui checkout venv so desktop launchers
+    # (Super+A, hotbar, palette) never fall back to legacy /usr/bin/awsh Node lite or stale uv wheels.
+    if venv_awsh.is_file():
+        local_bin = home / ".local" / "bin"
+        try:
+            local_bin.mkdir(parents=True, exist_ok=True)
+            awsh_link = local_bin / "awsh"
+            if not (awsh_link.is_symlink() and awsh_link.resolve() == venv_awsh.resolve()):
+                if awsh_link.exists() or awsh_link.is_symlink():
+                    awsh_link.unlink()
+                awsh_link.symlink_to(venv_awsh)
+        except OSError:
+            pass
+
     return repo_dir, (venv_awsh if venv_awsh.is_file() else venv_py)
 
 
