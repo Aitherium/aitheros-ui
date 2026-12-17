@@ -2381,18 +2381,10 @@ def _mesh_continuous_thread_worker(speech_q: "queue.Queue[Tuple[Any, ...]]", sto
                             seen_keys.add(dedupe)
                             if len(seen_keys) > 200:
                                 seen_keys.clear()
-                            spoken = ""
-                            if ev_name == "errand_done":
-                                summary = str(data.get("summary") or "").strip()
-                                spoken = clean_for_speech(f"Done — {summary}" if summary else "Your background task is done.", max_chars=240)
-                            elif ev_name == "thread_nudge":
-                                card = data.get("card") or {}
-                                spoken = clean_for_speech(f"{card.get('title') or 'Quick heads up'}. {card.get('body') or ''}", max_chars=220)
-                            elif ev_name == "thread_briefing":
-                                spoken = clean_for_speech(str(data.get("markdown") or "Your morning briefing is ready."), max_chars=260)
+                            spoken, nudge_meta = _build_mesh_nudge_bubble(ev_name, data, host)
                             if spoken:
                                 try:
-                                    speech_q.put_nowait(("aither", spoken, {"kind": ev_name, "source": "mesh-continuous-thread", "host": host}))
+                                    speech_q.put_nowait(("aither", spoken, nudge_meta))
                                 except queue.Full:
                                     pass
                 break
@@ -3100,6 +3092,134 @@ def _apply_tts_phonetics(text: str) -> str:
     return s
 
 
+def _clean_plural_and_punct(text: str) -> str:
+    """Fix raw template pluralization (`1 card(s)` -> `1 card`) and doubled punctuation (`?.` -> `?`)."""
+    s = str(text or "")
+    def _pl(m: re.Match) -> str:
+        n = int(m.group(1))
+        word = m.group(2)
+        return f"{n} {word}" if n == 1 else f"{n} {word}s"
+    s = re.sub(r"\b(\d+)\s+([A-Za-z]+)\(s\)", _pl, s)
+    s = re.sub(r"\?\s*\.", "?", s)
+    s = re.sub(r"!\s*\.", "!", s)
+    s = re.sub(r"\.{2,}", "…", s)
+    s = re.sub(r"\s+([,.;?!])", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _format_bubble_badge(source: str, host: str = "", card_id: str = "") -> str:
+    """Return a concise, human-readable provenance badge that never awkwardly truncates."""
+    raw_src = (source or "").strip()
+    low = raw_src.lower()
+    src_map = {
+        "mesh-continuous-thread": "Mesh",
+        "decision-card": "Decision",
+        "awnix-fairy": "Aither",
+        "aitheros-watch": "Watch",
+        "cli:awnix-fairy-voice": "Voice",
+        "mail": "Mail",
+    }
+    label = src_map.get(low)
+    if not label:
+        if low.startswith("cli:"):
+            label = raw_src.split(":", 1)[1].replace("awnix-", "").replace("-", " ").strip().title() or "Voice"
+        else:
+            label = raw_src.replace("aitheros-", "").replace("awnix-", "").replace("-", " ").strip().title() or "Aither"
+    if len(label) > 16:
+        label = label[:15].rstrip() + "…"
+    cid = (card_id or "").strip()
+    if cid:
+        return f"{label} · {cid}"
+    h = (host or "").strip()
+    if h and h.lower() not in label.lower() and h.lower() != "localhost":
+        return f"{label} · {h[:14]}"
+    return label
+
+
+_DECISION_ID_RE = re.compile(r"\b(d-[a-z0-9]{4,8})\b", re.I)
+
+
+def _dedupe_title_and_body(title: str, body: str) -> Tuple[str, str]:
+    """Strip duplicate title/template boilerplate from alert bodies so text is never shown twice."""
+    t = _clean_plural_and_punct(title)
+    b = _clean_plural_and_punct(body)
+    if not t:
+        return "", b
+    if not b:
+        return t, ""
+    # Strip verbose email wrapper prefixes that just echo the subject/decision title
+    b_clean = re.sub(r"(?i)^from\s+\S+@\S+:\s*", "", b).strip()
+    b_clean = re.sub(r"(?i)^next:\s*answer\s+d-[a-z0-9]{4,8}\s*[-–—:]\s*", "", b_clean).strip()
+    # Extract core question from title (strip "Urgent mail: decision d-xxxx " prefix)
+    t_core = re.sub(r"(?i)^(?:urgent\s+mail:\s*)?(?:decision\s+)?(?:d-[a-z0-9]{4,8}\s*[-–—:]?\s*)?", "", t).strip()
+    t_norm = re.sub(r"[^a-z0-9]+", " ", t_core.lower()).strip()
+    b_norm = re.sub(r"[^a-z0-9]+", " ", b_clean.lower()).strip()
+    if t_norm and len(t_norm) >= 12 and t_norm in b_norm:
+        # Remove the duplicated core substring from b_clean
+        pat = re.escape(t_core.rstrip("?!. "))
+        remainder = re.sub(pat + r"[?!.\s\-–—:]*", "", b_clean, count=1, flags=re.I).strip(" -–—:;,.")
+        # Also drop noisy "1 card waiting, 1 distinct ask" count-only tails when single-card
+        remainder = re.sub(r"(?i)^\d+\s+cards?\s+waiting(?:,\s*\d+\s+distinct\s+asks?)?\.?$", "", remainder).strip()
+        b_clean = remainder
+    if b_clean and b_clean.lower() == t.lower():
+        b_clean = ""
+    return t, b_clean
+
+
+def _build_mesh_nudge_bubble(
+    ev_name: str,
+    data: Dict[str, Any],
+    host: str,
+    open_cards: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Build clean spoken text + structured bubble payload for continuous-mesh events, hydrating Decision Cards."""
+    if ev_name == "errand_done":
+        summary = _clean_plural_and_punct(str(data.get("summary") or "").strip())
+        spoken = clean_for_speech(f"Done — {summary}" if summary else "Your background task is done.", max_chars=220)
+        return spoken, {"kind": ev_name, "source": "mesh-continuous-thread", "host": host, "title": "Task Complete", "summary": summary}
+    if ev_name == "thread_briefing":
+        md = str(data.get("markdown") or "Your morning briefing is ready.")
+        spoken = clean_for_speech(md, max_chars=240)
+        return spoken, {"kind": ev_name, "source": "mesh-continuous-thread", "host": host, "title": "Briefing"}
+    # thread_nudge
+    card = data.get("card") or {}
+    raw_title = str(card.get("title") or "").strip()
+    raw_body = str(card.get("body") or "").strip()
+    cid = str(card.get("card_id") or card.get("id") or data.get("card_id") or "").strip()
+    if not cid:
+        m_id = _DECISION_ID_RE.search(f"{raw_title} {raw_body}")
+        if m_id:
+            cid = m_id.group(1).lower()
+    # Hydrate full structured Decision Card (with 1-click options + facts) when this nudge refers to an open card
+    if cid:
+        cards_pool = open_cards if open_cards is not None else _fetch_open_cards()
+        matched = next((c for c in (cards_pool or []) if str(c.get("id") or "").strip().lower() == cid.lower()), None)
+        if matched is not None:
+            prov = _extract_card_provenance(matched, fallback_source="decision-card")
+            prov["kind"] = "decision_card"
+            spoken = clean_for_speech(prov.get("title") or raw_title or "Decision card waiting.", max_chars=200)
+            return spoken, prov
+    clean_title, clean_body = _dedupe_title_and_body(raw_title, raw_body)
+    # Clean "Urgent mail: decision d-xxxx " noise from display title when card_id is already shown in badge
+    disp_title = clean_title
+    if cid:
+        disp_title = re.sub(r"(?i)^(?:urgent\s+mail:\s*)?decision\s+" + re.escape(cid) + r"\s*[-–—:]?\s*", "", disp_title).strip() or clean_title
+    if clean_body:
+        sep = " " if disp_title.endswith(("?", "!", ".")) else ". "
+        spoken = clean_for_speech(f"{disp_title}{sep}{clean_body}", max_chars=210)
+    else:
+        spoken = clean_for_speech(disp_title or "Quick heads up.", max_chars=210)
+    payload_out: Dict[str, Any] = {
+        "kind": "decision_card" if cid else ev_name,
+        "source": "decision-card" if cid else "mesh-continuous-thread",
+        "host": host,
+        "card_id": cid,
+        "title": disp_title if clean_body else "",
+        "summary": clean_body,
+    }
+    return spoken, payload_out
+
+
 def clean_for_speech(text: str, max_chars: int = 210) -> str:
     """Turn raw card/alert text into crisp, natural display + spoken English (clean brand names, zero phonetics)."""
     s = str(text or "")
@@ -3118,10 +3238,15 @@ def clean_for_speech(text: str, max_chars: int = 210) -> str:
     s = re.sub(r"(?:/[A-Za-z0-9._-]+){2,}", " ", s)
     s = re.sub(r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{8,}\b", " ", s, flags=re.I)
     s = re.sub(r"[`*_#>~\[\]{}|]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = _clean_plural_and_punct(s)
     if len(s) > max_chars:
-        cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
-        s = cut + "."
+        cut = s[:max_chars].rsplit(" ", 1)[0]
+        # Strip dangling trailing numbers/clauses left by mid-clause truncation (e.g. ", 1" or " - 1")
+        cut = re.sub(r"[,;:\-–—]\s*\d+\s*$", "", cut).rstrip(" ,;:-–—")
+        if cut and cut[-1] not in ".?!…":
+            s = cut + "…"
+        else:
+            s = cut
     return s
 
 
@@ -4302,193 +4427,239 @@ def _run_streaming_bubble(
     sp_lbl = agent.capitalize()
     words = text.split()
 
-    avatar_surf = None
-    if FAIRY_AVATAR_PNG.is_file():
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(FAIRY_AVATAR_PNG), 64, 64, True)
-            avatar_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
-            c_ctx = cairo.Context(avatar_surf)
-            Gdk.cairo_set_source_pixbuf(c_ctx, pb, 0, 0)
-            c_ctx.paint()
-        except Exception:
-            avatar_surf = None
-
     css = f"""
     window, .background {{
       background-color: transparent;
       background-image: none;
     }}
     .fairy-bubble {{
-      background-color: #07080B;
+      background-color: #0A0E17;
       background-image: none;
-      border: 1.5px solid {accent};
-      border-radius: 12px;
-      padding: 12px 15px;
-      margin: 10px 6px 14px 12px;
-      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.72);
+      border: 1px solid rgba(0, 229, 255, 0.48);
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin: 6px 8px 14px 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(0, 229, 255, 0.12);
+    }}
+    flowbox, flowboxchild {{
+      padding: 0;
+      margin: 0;
+      background-color: transparent;
+      background-image: none;
     }}
     .fb-hdr {{
       font-family: "JetBrains Mono", "Inter", sans-serif;
       font-size: 11px;
       font-weight: 800;
-      letter-spacing: 0.6px;
+      letter-spacing: 0.8px;
       color: {accent};
     }}
     .fb-origin {{
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
-      color: #CBD5E1;
-      background-color: #131824;
-      border: 1px solid #2A344B;
-      border-radius: 6px;
-      padding: 2px 7px;
+      font-weight: 600;
+      color: #94A3B8;
+      background-color: #141B2A;
+      background-image: none;
+      border: 1px solid #2A364F;
+      border-radius: 999px;
+      padding: 2px 9px;
     }}
     .fb-sub {{
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
-      color: #94A3B8;
+      color: #7C8CA3;
     }}
     .fb-ctx-box {{
-      background-color: #0C0E13;
-      border: 1px solid #222B3E;
-      border-radius: 8px;
-      padding: 8px 10px;
+      background-color: #0F1524;
+      background-image: none;
+      border: none;
+      border-left: 2px solid rgba(0, 229, 255, 0.42);
+      border-radius: 6px;
+      padding: 8px 11px;
     }}
     .fb-ctx-title {{
       font-family: "Inter", sans-serif;
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 700;
-      color: #E2E8F0;
+      color: #F8FAFC;
     }}
     .fb-ctx-detail {{
-      font-family: "JetBrains Mono", "Inter", sans-serif;
-      font-size: 11px;
-      color: #94A3B8;
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      color: #B6C4D8;
     }}
     .fb-body {{
       font-family: "Inter", sans-serif;
       font-size: 13.5px;
-      line-height: 1.42;
-      color: #F8FAFC;
+      line-height: 1.45;
+      color: #F1F5F9;
     }}
     .fb-msg-me {{
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
       color: #ECFEFF;
-      background-color: #0D2229;
-      border: 1px solid rgba(0, 229, 255, 0.45);
-      border-radius: 8px;
-      padding: 6px 9px;
+      background-color: #0C2A35;
+      background-image: none;
+      border: 1px solid rgba(0, 229, 255, 0.38);
+      border-radius: 10px;
+      padding: 7px 11px;
     }}
     .fb-msg-ai {{
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
+      line-height: 1.44;
       color: #E2E8F0;
-      background-color: #0C0E13;
-      border: 1px solid #222B3E;
-      border-radius: 8px;
-      padding: 6px 9px;
+      background-color: #111827;
+      background-image: none;
+      border: 1px solid #26344D;
+      border-radius: 10px;
+      padding: 7px 11px;
     }}
-    .fb-hbtn {{
-      font-family: "JetBrains Mono", sans-serif;
-      font-size: 10.5px;
-      font-weight: 700;
+    .fb-msg-thinking {{
+      font-family: "Inter", sans-serif;
+      font-size: 12px;
+      font-style: italic;
+      color: #7DD3FC;
+      background-color: #0F172A;
+      background-image: none;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 10px;
+      padding: 7px 11px;
+    }}
+    button.fb-hbtn {{
+      font-family: "Inter", sans-serif;
+      font-size: 11px;
+      font-weight: 600;
       color: #CBD5E1;
-      background-color: #131824;
-      border: 1px solid #2A344B;
-      border-radius: 6px;
-      padding: 2px 7px;
+      background-color: #131A28;
+      background-image: none;
+      box-shadow: none;
+      text-shadow: none;
+      border: 1px solid #25324A;
+      border-radius: 7px;
+      padding: 2px 8px;
       min-height: 22px;
       min-width: 24px;
     }}
-    .fb-hbtn:hover {{
-      color: {accent};
-      border-color: {accent};
-      background-color: #0D2229;
+    button.fb-hbtn:hover {{
+      color: #F8FAFC;
+      border-color: rgba(0, 229, 255, 0.55);
+      background-color: #102530;
+      background-image: none;
     }}
-    .fb-hbtn.pinned {{
-      color: #07080B;
-      background-color: {accent};
-      border-color: {accent};
+    button.fb-hbtn.pinned {{
+      color: #7DD3FC;
+      background-color: #10222E;
+      background-image: none;
+      border-color: rgba(56, 189, 248, 0.42);
     }}
-    .fb-hbtn.close:hover {{
-      color: #FB7185;
+    button.fb-hbtn.pinned:hover {{
+      color: #E0F2FE;
+      background-color: #153040;
+      background-image: none;
+      border-color: rgba(56, 189, 248, 0.65);
+    }}
+    button.fb-hbtn.accent {{
+      color: #7DD3FC;
+      border-color: #27445C;
+      background-color: #0E1F2D;
+      background-image: none;
+    }}
+    button.fb-hbtn.accent:hover {{
+      color: #FFFFFF;
+      border-color: rgba(56, 189, 248, 0.70);
+      background-color: #142E42;
+      background-image: none;
+    }}
+    .fb-sub.live {{
+      color: #34D399;
+    }}
+    button.fb-hbtn.close:hover {{
+      color: #FFE4E6;
       border-color: #FB7185;
-      background-color: #2A1219;
+      background-color: #3F1522;
+      background-image: none;
     }}
-    .fb-opt {{
+    button.fb-hbtn:disabled {{
+      opacity: 0.42;
+    }}
+    button.fb-opt {{
       font-family: "Inter", sans-serif;
       font-size: 12px;
       font-weight: 600;
       color: #E2E8F0;
-      background-color: #131824;
-      border: 1px solid #334155;
-      border-radius: 8px;
-      padding: 5px 10px;
-      min-height: 28px;
+      background-color: #131A28;
+      background-image: none;
+      box-shadow: none;
+      text-shadow: none;
+      border: 1px solid #2D3C58;
+      border-radius: 9px;
+      padding: 7px 11px;
+      min-height: 32px;
     }}
-    .fb-opt:hover {{
+    button.fb-opt:hover {{
       border-color: {accent};
       color: #FFFFFF;
-      background-color: #0D2229;
+      background-color: #102E3A;
+      background-image: none;
     }}
-    .fb-opt.rec {{
+    button.fb-opt.rec {{
       border-color: {accent};
-      background-color: #0D2229;
+      background-color: #0E2B36;
+      background-image: none;
       color: #ECFEFF;
     }}
-    .fb-entry {{
-      background-color: #0C0E13;
+    button.fb-opt:disabled {{
+      opacity: 0.42;
+    }}
+    entry.fb-entry {{
+      background-color: #0E1422;
+      background-image: none;
+      box-shadow: none;
       color: #F8FAFC;
-      border: 1px solid #2E3A54;
-      border-radius: 8px;
-      padding: 5px 9px;
+      caret-color: {accent};
+      border: 1px solid #28354E;
+      border-radius: 9px;
+      padding: 6px 10px;
       font-family: "Inter", sans-serif;
       font-size: 12.5px;
-      min-height: 30px;
+      min-height: 32px;
     }}
-    .fb-entry:focus {{
+    entry.fb-entry:focus-within {{
       border-color: {accent};
     }}
-    .fb-send {{
+    entry.fb-entry:disabled {{
+      opacity: 0.48;
+      color: #94A3B8;
+    }}
+    button.fb-send {{
       font-family: "Inter", sans-serif;
       font-size: 12px;
       font-weight: 700;
-      color: {accent};
-      background-color: #0D2229;
+      color: #06090F;
+      background-color: {accent};
+      background-image: none;
+      box-shadow: none;
+      text-shadow: none;
       border: 1px solid {accent};
-      border-radius: 8px;
-      padding: 5px 11px;
-      min-height: 30px;
+      border-radius: 9px;
+      padding: 6px 13px;
+      min-height: 32px;
     }}
-    .fb-send:hover {{
-      background-color: #133845;
-      color: #FFFFFF;
+    button.fb-send:hover {{
+      background-color: #5CEFFF;
+      background-image: none;
+      border-color: #5CEFFF;
+      color: #06090F;
+    }}
+    button.fb-send:disabled {{
+      opacity: 0.38;
+      background-color: #1B2938;
+      border-color: #2A3A4F;
+      color: #64748B;
     }}
     """.encode("utf-8")
-
-    # Detect whether Desk's live Aither spirit orb is literally anchored within 160px of top-right.
-    desk_spirit_present = False
-    try:
-        mon_w = 1920.0
-        try:
-            m_out = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.8)
-            for _m in json.loads(m_out or "[]"):
-                if _m.get("focused"):
-                    mon_w = float(_m.get("width", 1920)) / max(0.5, float(_m.get("scale", 1.0)))
-                    break
-        except Exception:
-            pass
-        out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
-        for _c in json.loads(out or "[]"):
-            if str(_c.get("class") or "").lower() == "desk" and "spirit" in str(_c.get("title") or "").lower():
-                at = _c.get("at") or [0, 0]
-                sz = _c.get("size") or [0, 0]
-                if (float(at[0]) + float(sz[0])) >= (mon_w - 160.0) and float(at[1]) <= 160.0:
-                    desk_spirit_present = True
-                    break
-    except Exception:
-        desk_spirit_present = False
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.fairybubble.p{os.getpid()}",
@@ -4506,30 +4677,29 @@ def _run_streaming_bubble(
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("Aither Fairy Action Card")
         win.set_decorated(False)
-        win.set_default_size(492 if desk_spirit_present else 596, -1)
+        win.set_resizable(False)
+        win.set_default_size(476, -1)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-fairy-bubble")
             ls.set_layer(win, ls.Layer.OVERLAY)
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.RIGHT, True)
-            ls.set_margin(win, ls.Edge.TOP, 58)
-            ls.set_margin(win, ls.Edge.RIGHT, 86 if desk_spirit_present else 14)
+            # Clear Waybar + browser chrome cleanly with breathing room below URL bar
+            ls.set_margin(win, ls.Edge.TOP, 98)
+            ls.set_margin(win, ls.Edge.RIGHT, 18)
             ls.set_exclusive_zone(win, 0)
             # ON_DEMAND: never steals focus on pop-up, but accepts typing when clicked!
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         revealer = Gtk.Revealer()
         revealer.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
-        revealer.set_transition_duration(120)
+        revealer.set_transition_duration(140)
         revealer.set_reveal_child(False)
 
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0 if desk_spirit_present else 6)
-        row.set_valign(Gtk.Align.START)
-
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.add_css_class("fairy-bubble")
-        box.set_size_request(448, -1)
+        box.set_size_request(456, -1)
         box.set_valign(Gtk.Align.START)
 
         st = {
@@ -4540,9 +4710,11 @@ def _run_streaming_bubble(
             "pinned": must_persist,
             "busy": False,
             "close_id": 0,
+            "anim_id": 0,
             "hist_items": _load_bubble_history(),
             "hist_pos": -1,
         }
+        anim = {"phase": 0.0, "speaking": True}
 
         def _cancel_close():
             if st["close_id"]:
@@ -4573,31 +4745,53 @@ def _run_streaming_bubble(
                 return
             st["close_id"] = GLib.timeout_add(ms, _fly_out_and_quit)
 
-        # ── Row 1: Circular 36x36 Aither Portrait + Spirit + Provenance/Origin + Pin / History / Close ──
+        # ── Row 1: Crisp 40x40 HiDPI Aither Portrait + Spirit + Concise Badge + Controls ──
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.set_valign(Gtk.Align.CENTER)
         avatar_da = Gtk.DrawingArea()
-        avatar_da.set_content_width(36)
-        avatar_da.set_content_height(36)
+        avatar_da.set_content_width(40)
+        avatar_da.set_content_height(40)
         avatar_da.set_valign(Gtk.Align.CENTER)
         _avatar_surf = None
         try:
             if FAIRY_AVATAR_PNG.is_file():
-                _avatar_surf = cairo.ImageSurface.create_from_png(str(FAIRY_AVATAR_PNG))
+                # Multi-tap Lanczos/HYPER downscale to exact 2x HiDPI (80px) + tight portrait crop
+                _pb_raw = GdkPixbuf.Pixbuf.new_from_file(str(FAIRY_AVATAR_PNG))
+                _rw, _rh = _pb_raw.get_width(), _pb_raw.get_height()
+                # Center-square crop slightly biased toward upper head/face before high-quality downscale
+                _side = min(_rw, _rh)
+                _crop_s = max(64, int(_side * 0.82))
+                _cx0 = max(0, (_rw - _crop_s) // 2)
+                _cy0 = max(0, int((_rh - _crop_s) * 0.22))
+                _pb_crop = _pb_raw.new_subpixbuf(_cx0, _cy0, min(_crop_s, _rw - _cx0), min(_crop_s, _rh - _cy0))
+                _pb = _pb_crop.scale_simple(80, 80, GdkPixbuf.InterpType.HYPER)
+                _avatar_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, _pb.get_width(), _pb.get_height())
+                _ac = cairo.Context(_avatar_surf)
+                Gdk.cairo_set_source_pixbuf(_ac, _pb, 0, 0)
+                _ac.paint()
         except Exception:
             _avatar_surf = None
 
         def _draw_avatar(_da, cr, w, h):
-            cx, cy, rad = w / 2.0, h / 2.0, min(w, h) / 2.0 - 1.5
+            cx, cy = w / 2.0, h / 2.0
+            rad = min(w, h) / 2.0 - 2.5
             r, g, b = rgb
+            pulse = (0.5 + 0.5 * math.sin(anim["phase"] * 3.0)) if anim["speaking"] else 0.0
+            if pulse > 0.01:
+                cr.arc(cx, cy, rad + 1.8, 0, math.tau)
+                cr.set_source_rgba(r, g, b, 0.22 + 0.28 * pulse)
+                cr.set_line_width(2.4)
+                cr.stroke()
             cr.save()
             cr.arc(cx, cy, rad, 0, math.tau)
             cr.clip()
             if _avatar_surf is not None and _avatar_surf.get_width() > 0 and _avatar_surf.get_height() > 0:
                 sw, sh = float(_avatar_surf.get_width()), float(_avatar_surf.get_height())
-                sc = max(w / sw, h / sh)
+                sc = (rad * 2.04) / max(1.0, min(sw, sh))
                 cr.translate(cx - (sw * sc) / 2.0, cy - (sh * sc) / 2.0)
                 cr.scale(sc, sc)
                 cr.set_source_surface(_avatar_surf, 0, 0)
+                cr.get_source().set_filter(cairo.FILTER_BEST)
                 cr.paint()
             else:
                 grad = cairo.RadialGradient(cx, cy, 2, cx, cy, rad)
@@ -4607,7 +4801,7 @@ def _run_streaming_bubble(
                 cr.paint()
             cr.restore()
             cr.arc(cx, cy, rad, 0, math.tau)
-            cr.set_source_rgba(r, g, b, 0.85)
+            cr.set_source_rgba(r, g, b, 0.85 if anim["speaking"] else 0.55)
             cr.set_line_width(1.6)
             cr.stroke()
 
@@ -4619,25 +4813,27 @@ def _run_streaming_bubble(
         hl.set_xalign(0.0)
         hdr.append(hl)
 
-        origin_parts = [source]
-        if host and host.lower() not in source.lower():
-            origin_parts.append(host)
-        if card_id:
-            origin_parts.append(card_id)
-        origin_l = Gtk.Label(label=" · ".join(origin_parts))
+        origin_l = Gtk.Label(label=_format_bubble_badge(source, host, card_id))
         origin_l.add_css_class("fb-origin")
         origin_l.set_ellipsize(Pango.EllipsizeMode.END)
-        origin_l.set_max_width_chars(44)
-        origin_l.set_hexpand(True)
-        origin_l.set_xalign(0.0)
+        origin_l.set_max_width_chars(28)
+        origin_l.set_halign(Gtk.Align.START)
+        origin_l.set_valign(Gtk.Align.CENTER)
+        full_prov = " · ".join(x for x in (source, host, card_id) if x)
+        if full_prov:
+            origin_l.set_tooltip_text(full_prov)
         hdr.append(origin_l)
+
+        hdr_spacer = Gtk.Box()
+        hdr_spacer.set_hexpand(True)
+        hdr.append(hdr_spacer)
 
         hist_btn = Gtk.Button(label="↺")
         hist_btn.add_css_class("fb-hbtn")
         hist_btn.set_tooltip_text("Recall previous fairy message")
         hdr.append(hist_btn)
 
-        pin_btn = Gtk.Button(label="PIN" if st["pinned"] else "Pin")
+        pin_btn = Gtk.Button(label="Pinned" if st["pinned"] else "Pin")
         pin_btn.add_css_class("fb-hbtn")
         if st["pinned"]:
             pin_btn.add_css_class("pinned")
@@ -4657,11 +4853,14 @@ def _run_streaming_bubble(
         hdr.append(close_btn)
         box.append(hdr)
 
-        # ── Row 2: Untruncated Scrollable Context / Title / Facts Block ──
+        # ── Row 2: Untruncated Scrollable Context / Facts Block (never echoes body headline) ──
         ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         ctx_box.add_css_class("fb-ctx-box")
-        has_ctx = bool(title or (summary and summary != text) or facts or links)
-        if title:
+        _t_norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip() if title else ""
+        _txt_norm = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip() if text else ""
+        _title_echoed = bool(_t_norm and _txt_norm and (_txt_norm.startswith(_t_norm) or _t_norm in _txt_norm))
+        show_title = bool(title and not _title_echoed)
+        if show_title:
             tl = Gtk.Label(label=title)
             tl.add_css_class("fb-ctx-title")
             tl.set_xalign(0.0)
@@ -4683,40 +4882,51 @@ def _run_streaming_bubble(
             dl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             dl.set_selectable(True)
             ctx_box.append(dl)
-        if has_ctx:
-            ctx_scroll = Gtk.ScrolledWindow()
-            ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            ctx_scroll.set_propagate_natural_height(True)
-            ctx_scroll.set_max_content_height(220)
-            ctx_scroll.set_child(ctx_box)
-            box.append(ctx_scroll)
+        has_ctx = bool(show_title or detail_lines)
 
-        # ── Row 3: Scrollable Spoken Text + Live Conversation Thread ──
+        # ── Row 3: Spoken Headline + Live Conversation Thread (tight vertical rhythm, zero phantom gap) ──
         thread_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        thread_box.set_valign(Gtk.Align.START)
         body_l = Gtk.Label(label="")
         body_l.add_css_class("fb-body")
         body_l.set_xalign(0.0)
+        body_l.set_valign(Gtk.Align.START)
+        body_l.set_hexpand(True)
         body_l.set_wrap(True)
         body_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        body_l.set_max_width_chars(52)
         body_l.set_selectable(True)
         thread_box.append(body_l)
 
         scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        # EXTERNAL avoids GTK4's 48px vertical scrollbar min-height dead space on 1-2 line cards
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         scroll.set_propagate_natural_height(True)
-        scroll.set_max_content_height(240)
+        scroll.set_min_content_height(1)
+        scroll.set_max_content_height(220)
+        scroll.set_vexpand(False)
         scroll.set_child(thread_box)
         box.append(scroll)
 
-        # ── Row 4: 1-Click Decision Card Option Buttons ──
+        if has_ctx:
+            if len(detail_lines) > 4 or sum(len(x) for x in detail_lines) > 240:
+                ctx_scroll = Gtk.ScrolledWindow()
+                ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+                ctx_scroll.set_propagate_natural_height(True)
+                ctx_scroll.set_min_content_height(1)
+                ctx_scroll.set_max_content_height(180)
+                ctx_scroll.set_vexpand(False)
+                ctx_scroll.set_child(ctx_box)
+                box.append(ctx_scroll)
+            else:
+                box.append(ctx_box)
+
+        # ── Row 4: 1-Click Decision Card Option Buttons (flush 2-column grid) ──
         opt_buttons: List[Gtk.Button] = []
         if options:
-            opt_flow = Gtk.FlowBox()
-            opt_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-            opt_flow.set_row_spacing(6)
-            opt_flow.set_column_spacing(6)
-            opt_flow.set_max_children_per_line(2)
+            opt_grid = Gtk.Grid()
+            opt_grid.set_column_homogeneous(True)
+            opt_grid.set_column_spacing(8)
+            opt_grid.set_row_spacing(8)
 
             def _on_option_click(_btn, opt_obj):
                 st["engaged"] = True
@@ -4805,18 +5015,18 @@ def _run_streaming_bubble(
 
                 threading.Thread(target=_worker, daemon=True).start()
 
-            for o in options:
+            for _oi, o in enumerate(options):
                 lbl = str(o.get("label") or o.get("key") or "").strip()
                 if o.get("recommended") and not lbl.startswith("★"):
                     lbl = f"★ {lbl}"
                 ob = Gtk.Button()
+                ob.set_hexpand(True)
                 opt_l = Gtk.Label(label=lbl)
                 opt_l.set_xalign(0.0)
                 opt_l.set_wrap(True)
                 opt_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 opt_l.set_lines(2)
                 opt_l.set_ellipsize(Pango.EllipsizeMode.END)
-                opt_l.set_max_width_chars(32)
                 ob.set_child(opt_l)
                 ob.add_css_class("fb-opt")
                 if o.get("recommended"):
@@ -4825,8 +5035,8 @@ def _run_streaming_bubble(
                     ob.set_tooltip_text(str(o["consequence"]))
                 ob.connect("clicked", _on_option_click, o)
                 opt_buttons.append(ob)
-                opt_flow.append(ob)
-            box.append(opt_flow)
+                opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
+            box.append(opt_grid)
 
         # ── Row 5: Quick Reply / Steer Input ──
         reply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -4884,14 +5094,15 @@ def _run_streaming_bubble(
 
         fix_btn = None
         if card_id or title:
-            fix_btn = Gtk.Button(label="Fix with Aither")
+            fix_btn = Gtk.Button(label="Auto-Fix")
             fix_btn.add_css_class("fb-hbtn")
+            fix_btn.add_css_class("accent")
             fix_btn.set_tooltip_text("Dispatch autonomous Copilot Fusion fix session (Issue -> Code -> PR -> Review)")
             ftr.append(fix_btn)
 
         open_thread_btn = None
         if card_id:
-            open_thread_btn = Gtk.Button(label="Open Thread ↗")
+            open_thread_btn = Gtk.Button(label="Thread ↗")
             open_thread_btn.add_css_class("fb-hbtn")
             open_thread_btn.set_tooltip_text("Open live tracked work thread in Command Center")
             open_thread_btn.set_visible(False)
@@ -4905,8 +5116,9 @@ def _run_streaming_bubble(
             ftr.append(open_thread_btn)
 
         if card_id:
-            snooze_btn = Gtk.Button(label="Snooze 15m")
+            snooze_btn = Gtk.Button(label="Snooze")
             snooze_btn.add_css_class("fb-hbtn")
+            snooze_btn.set_tooltip_text("Snooze this card for 15 minutes")
             def _on_snooze(*_):
                 _snooze_card_local(card_id, minutes=15)
                 _fly_out_and_quit(force=True)
@@ -4922,12 +5134,12 @@ def _run_streaming_bubble(
                 st["answered"] = False
                 _cancel_close()
                 pin_btn.add_css_class("pinned")
-                pin_btn.set_label("PIN")
-                status_l.set_text("● pinned — stays until you dismiss")
+                pin_btn.set_label("Pinned")
+                status_l.set_text("● Pinned")
             else:
                 pin_btn.remove_css_class("pinned")
                 pin_btn.set_label("Pin")
-                status_l.set_text("● unpinned")
+                status_l.set_text("● Unpinned")
                 _schedule_close(5000)
         pin_btn.connect("clicked", _on_pin)
 
@@ -4945,7 +5157,7 @@ def _run_streaming_bubble(
             st["engaged"] = True
             _cancel_close()
             pin_btn.add_css_class("pinned")
-            pin_btn.set_label("PIN")
+            pin_btn.set_label("Pinned")
             if st["hist_pos"] < 0:
                 st["hist_pos"] = max(0, len(items) - 2)
             else:
@@ -4957,7 +5169,7 @@ def _run_streaming_bubble(
             p_cid = str(prev.get("card_id") or "")
             p_title = str(prev.get("title") or "")
             p_txt = str(prev.get("text") or "")
-            origin_l.set_text(" · ".join(x for x in (p_src, p_host, p_cid) if x))
+            origin_l.set_text(_format_bubble_badge(p_src, p_host, p_cid))
             body_l.set_text((f"[{p_title}]\n" if p_title else "") + p_txt)
             status_l.set_text(f"↺ history {st['hist_pos'] + 1}/{len(items)} · pinned")
         hist_btn.connect("clicked", _on_hist)
@@ -4979,8 +5191,9 @@ def _run_streaming_bubble(
             st["busy"] = True
             _cancel_close()
             pin_btn.add_css_class("pinned")
-            pin_btn.set_label("PIN")
+            pin_btn.set_label("Pinned")
             entry.set_text("")
+            entry.set_placeholder_text("Waiting for Aither…")
             entry.set_sensitive(False)
             send_btn.set_sensitive(False)
             if fix_btn is not None:
@@ -4995,50 +5208,102 @@ def _run_streaming_bubble(
 
             is_autofix = force_autofix or _is_autofix_directive(msg)
             ai_l = Gtk.Label(label="Dispatching autonomous fix…" if is_autofix else "Thinking…")
-            ai_l.add_css_class("fb-msg-ai")
+            ai_l.add_css_class("fb-msg-thinking")
             ai_l.set_xalign(0.0)
             ai_l.set_wrap(True)
             ai_l.set_selectable(True)
             thread_box.append(ai_l)
-            status_l.set_text("● dispatching autonomous fix…" if is_autofix else "● asking Aither…")
+            # Single clean waiting cue (avoid duplicating "asking Aither..." under "Thinking…")
+            status_l.set_text("● pinned · Esc to close")
 
             def _reply_worker():
+                eff_cid = card_id
+                if not eff_cid:
+                    m_cid = _DECISION_ID_RE.search(f"{title} {text}")
+                    if m_cid:
+                        eff_cid = m_cid.group(1).lower()
                 c_ctx = {
-                    "id": card_id,
+                    "id": eff_cid,
                     "title": title or text[:140],
                     "summary": summary or text,
                     "source": source,
                     "host": host,
                     "facts": facts,
                 }
-                if card_id:
-                    _notify_command_center_thread(c_ctx, reply_text=msg)
-                if is_autofix:
-                    res = _dispatch_autonomous_fix(msg, c_ctx)
-                    ans = str((res or {}).get("reply") or "").strip() or "Autonomous fix dispatch failed — try Chat."
-                else:
-                    if card_id:
-                        _submit_steer(card_id, msg)
-                    res = _ask_aither_agent(
-                        msg,
-                        session_id=bubble_session_id,
-                        card_ctx=c_ctx,
-                        timeout=120.0,
-                    )
-                    ans = str((res or {}).get("reply") or "").strip() or _format_agent_chat_fallback(
-                        "Could not reach local agent (:10001/chat) — try Chat."
-                    )
+                submitted_opt_ok = False
+                if not is_autofix and eff_cid:
+                    eff_opts = list(options)
+                    if not eff_opts:
+                        try:
+                            live_cards = _fetch_open_cards()
+                            live_match = next(
+                                (c for c in live_cards if str(c.get("id") or "").strip().lower() == eff_cid.lower()),
+                                None,
+                            )
+                            if live_match is not None:
+                                eff_opts = _extract_card_provenance(live_match).get("options") or []
+                        except Exception:
+                            eff_opts = []
+                    if eff_opts:
+                        act, matched_opt = match_voice_to_card(msg, {"id": eff_cid, "options": eff_opts})
+                        if act == "answer" and matched_opt is not None:
+                            opt_key = str(matched_opt.get("key") or "")
+                            opt_lbl = str(matched_opt.get("label") or opt_key)
+                            ok_sub, sub_detail = _submit_answer_detailed(eff_cid, opt_key, f"replied on fairy bubble: {msg}")
+                            if ok_sub:
+                                submitted_opt_ok = True
+                                _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Replied '{msg}' -> {opt_lbl}")
+                                _mark_cards_announced([eff_cid])
+                                ans = f"Submitted '{opt_lbl}' for {eff_cid}."
+                            else:
+                                ans = f"Couldn't submit '{opt_lbl}' for {eff_cid} ({sub_detail or 'error'}). Try clicking an option or opening Chat."
+                if not submitted_opt_ok:
+                    if eff_cid:
+                        _notify_command_center_thread(c_ctx, reply_text=msg)
+                    if is_autofix:
+                        res = _dispatch_autonomous_fix(msg, c_ctx)
+                        ans = str((res or {}).get("reply") or "").strip() or "Autonomous fix dispatch failed — try Chat."
+                    else:
+                        if eff_cid:
+                            _submit_steer(eff_cid, msg)
+                        res = _ask_aither_agent(
+                            msg,
+                            session_id=bubble_session_id,
+                            card_ctx=c_ctx,
+                            extra_context=(
+                                "[GROUNDING: This reply is a chat turn on a desktop alert — NEVER claim you merged, "
+                                "deployed, or submitted a decision unless an actual tool/card action ran.]"
+                            ),
+                            timeout=120.0,
+                        )
+                        ans = str((res or {}).get("reply") or "").strip() or _format_agent_chat_fallback(
+                            "Could not reach local agent (:10001/chat) — try Chat."
+                        )
                 def _finish():
+                    ai_l.remove_css_class("fb-msg-thinking")
+                    ai_l.add_css_class("fb-msg-ai")
                     ai_l.set_text(ans)
                     st["busy"] = False
+                    entry.set_placeholder_text("Reply, ask why, or steer… (Enter)")
                     entry.set_sensitive(True)
                     send_btn.set_sensitive(True)
                     if fix_btn is not None:
                         fix_btn.set_sensitive(True)
                     if open_thread_btn is not None:
                         open_thread_btn.set_visible(True)
-                    entry.grab_focus()
-                    status_l.set_text("✓ Tracking in Command Center · Pinned" if card_id else "● pinned · reply below or × to close")
+                    if submitted_opt_ok:
+                        for b in opt_buttons:
+                            b.set_sensitive(False)
+                        st["answered"] = True
+                        st["engaged"] = False
+                        st["pinned"] = False
+                        pin_btn.remove_css_class("pinned")
+                        pin_btn.set_label("Pin")
+                        status_l.set_text("✓ Submitted · Closing…")
+                        _schedule_close(2400, after_answer=True)
+                    else:
+                        entry.grab_focus()
+                        status_l.set_text("✓ Tracking in Command Center · Pinned" if eff_cid else "● pinned · Esc to close")
                     adj = scroll.get_vadjustment()
                     if adj is not None:
                         GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
@@ -5072,103 +5337,7 @@ def _run_streaming_bubble(
         key_ctrl.connect("key-pressed", _on_key)
         win.add_controller(key_ctrl)
 
-        # Animated Spirit Fairy sprite right beside the speech bubble.
-        # NEVER draw an orphaned cyan pointer triangle when Desk's spirit orb is beside us!
-        fairy_area = Gtk.DrawingArea()
-        if desk_spirit_present:
-            fairy_area.set_content_width(0)
-            fairy_area.set_content_height(0)
-            fairy_area.set_visible(False)
-        else:
-            fairy_area.set_content_width(116)
-            fairy_area.set_content_height(116)
-        fairy_area.set_valign(Gtk.Align.START)
-        anim = {"phase": 0.0, "speaking": True}
-
-        def _draw_fairy(_da, cr, w, h):
-            r, g, b = rgb
-            if desk_spirit_present:
-                return
-            ph = anim["phase"]
-            cx = w * 0.52
-            cy = h * 0.50 + math.sin(ph * 2.2) * 5.0
-            flap = math.sin(ph * (13.0 if anim["speaking"] else 5.5)) * 0.28
-
-            grad = cairo.RadialGradient(cx, cy, 8, cx, cy, 48)
-            grad.add_color_stop_rgba(0.0, r, g, b, 0.52 if anim["speaking"] else 0.30)
-            grad.add_color_stop_rgba(0.55, r, g, b, 0.16)
-            grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
-            cr.set_source(grad)
-            cr.arc(cx, cy, 48, 0, math.tau)
-            cr.fill()
-
-            for side in (-1.0, 1.0):
-                cr.save()
-                cr.translate(cx + side * 12, cy - 2)
-                cr.rotate(side * (0.28 + flap))
-                cr.set_source_rgba(r, g, b, 0.34)
-                cr.move_to(0, 0)
-                cr.curve_to(side * 22, -26, side * 44, -14, side * 34, 6)
-                cr.curve_to(side * 24, 14, side * 10, 8, 0, 0)
-                cr.fill_preserve()
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
-                cr.set_line_width(1.1)
-                cr.stroke()
-                cr.set_source_rgba(r, g, b, 0.24)
-                cr.move_to(0, 4)
-                cr.curve_to(side * 24, 8, side * 26, 26, side * 10, 22)
-                cr.curve_to(side * 4, 18, side * 2, 10, 0, 4)
-                cr.fill()
-                cr.restore()
-
-            cr.set_source_rgba(r, g, b, 0.85)
-            cr.move_to(4, cy - 6)
-            cr.line_to(14, cy)
-            cr.line_to(4, cy + 6)
-            cr.close_path()
-            cr.fill()
-
-            orb_r = 25.0 + (math.sin(ph * 8.0) * 1.6 if anim["speaking"] else 0.0)
-            cr.save()
-            cr.arc(cx, cy, orb_r, 0, math.tau)
-            cr.clip()
-            if avatar_surf is not None:
-                aw = avatar_surf.get_width()
-                ah = avatar_surf.get_height()
-                sc = (orb_r * 2.05) / max(1, min(aw, ah))
-                cr.translate(cx - aw * sc / 2.0, cy - ah * sc / 2.0)
-                cr.scale(sc, sc)
-                cr.set_source_surface(avatar_surf, 0, 0)
-                cr.paint()
-            else:
-                og = cairo.RadialGradient(cx - 5, cy - 6, 3, cx, cy, orb_r)
-                og.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98)
-                og.add_color_stop_rgba(0.5, r, g, b, 0.92)
-                og.add_color_stop_rgba(1.0, r * 0.3, g * 0.3, b * 0.4, 0.95)
-                cr.set_source(og)
-                cr.paint()
-            cr.restore()
-
-            cr.set_source_rgba(r, g, b, 0.95)
-            cr.set_line_width(2.2)
-            cr.arc(cx, cy, orb_r, 0, math.tau)
-            cr.stroke()
-
-            for idx in range(5):
-                ang = ph * 1.4 + idx * (math.tau / 5.0)
-                dist = 34.0 + math.sin(ph * 3.0 + idx) * 5.0
-                sx = cx + math.cos(ang) * dist
-                sy = cy + math.sin(ang) * dist * 0.72
-                sr = 1.6 + 0.9 * abs(math.sin(ph * 4.0 + idx * 1.3))
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75)
-                cr.arc(sx, sy, sr, 0, math.tau)
-                cr.fill()
-
-        fairy_area.set_draw_func(_draw_fairy)
-
-        row.append(box)
-        row.append(fairy_area)
-        revealer.set_child(row)
+        revealer.set_child(box)
         win.set_child(revealer)
 
         mot = Gtk.EventControllerMotion.new()
@@ -5194,8 +5363,12 @@ def _run_streaming_bubble(
         win.add_controller(mot)
 
         def _anim_tick() -> bool:
-            anim["phase"] += 0.08
-            fairy_area.queue_draw()
+            if not anim["speaking"]:
+                st["anim_id"] = 0
+                avatar_da.queue_draw()
+                return False
+            anim["phase"] += 0.10
+            avatar_da.queue_draw()
             return True
 
         step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(words)))))
@@ -5208,12 +5381,19 @@ def _run_streaming_bubble(
                 body_l.set_text(shown + cursor)
                 return True
             anim["speaking"] = False
-            if st["pinned"]:
-                status_l.set_text("🎙 Listening · Pinned" if options else "● Pinned · × close")
-            elif st["hovered"] or st["engaged"]:
-                status_l.set_text("🎙 Listening · Paused" if options else "● Paused")
+            avatar_da.queue_draw()
+            if options:
+                status_l.add_css_class("live")
+                status_l.set_text("● Listening")
             else:
-                status_l.set_text("🎙 Listening · 12s · Pin" if options else "● 12s · Pin")
+                status_l.remove_css_class("live")
+                if st["pinned"]:
+                    status_l.set_text("● Pinned")
+                elif st["hovered"] or st["engaged"]:
+                    status_l.set_text("● Paused")
+                else:
+                    status_l.set_text("● 12s")
+            if not (st["pinned"] or st["hovered"] or st["engaged"]):
                 _schedule_close(linger_ms)
             return False
 
@@ -5240,7 +5420,7 @@ def _run_streaming_bubble(
                     pass
 
         _tick()
-        GLib.timeout_add(33, _anim_tick)
+        st["anim_id"] = GLib.timeout_add(45, _anim_tick)
         GLib.timeout_add(step_ms, _tick)
         win.present()
         GLib.idle_add(lambda: (revealer.set_reveal_child(True), False)[1])
@@ -6907,9 +7087,37 @@ def _self_test() -> int:
     _ia = build_input_audio_payload(b"\x01\x00" * 160, audio_format="wav")
     assert _ia["format"] == "wav" and _ia["sample_rate"] == 16000 and _ia["channels"] == 1
     assert base64.b64decode(_ia["data"]) == _wav_bytes
-    # Fairy bubble framing + shebang regression guard (prevents stale graph-memory bleed)
-    assert Path(__file__).read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip() == "#!/usr/bin/python3"
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio verified)")
+    # Fairy bubble framing + UI polish + nudge dedup/hydration regression guards
+    _src_txt = Path(__file__).read_text(encoding="utf-8", errors="ignore")
+    assert _src_txt.splitlines()[0].strip() == "#!/usr/bin/python3"
+    assert "button.fb-hbtn.pinned" in _src_txt and "background-image: none;" in _src_txt
+    assert _format_bubble_badge("mesh-continuous-thread", "awnix0") == "Mesh · awnix0"
+    assert _format_bubble_badge("decision-card", "awnix0", "d-zme3") == "Decision · d-zme3"
+    assert clean_for_speech("add verify workers on dgx?. 1 card(s) waiting, 2 card(s)") == "add verify workers on dgx? 1 card waiting, 2 cards"
+    _sp_dup, _meta_dup = _build_mesh_nudge_bubble(
+        "thread_nudge",
+        {"card": {
+            "title": "Urgent mail: decision d-zme3 Merge backlog needs 391 h: add verify workers on dgx?",
+            "body": "From aither@aitherium.com: Next: answer d-zme3 - Merge backlog needs 391 h: add verify workers on dgx? - 1 card(s) waiting, 1 distinct ask(s)",
+        }},
+        "awnix0",
+        open_cards=[],
+    )
+    assert _meta_dup["card_id"] == "d-zme3", _meta_dup
+    assert _sp_dup.lower().count("391 h") == 1, _sp_dup
+    assert "?." not in _sp_dup and "card(s)" not in _sp_dup and not _sp_dup.endswith(", 1."), _sp_dup
+    _sp_hyd, _meta_hyd = _build_mesh_nudge_bubble(
+        "thread_nudge",
+        {"card": {"title": "Urgent mail: decision d-zme3 Merge backlog?", "body": "Next: answer d-zme3"}},
+        "awnix0",
+        open_cards=[{
+            "id": "d-zme3",
+            "title": "Merge backlog needs 391 h: add verify workers on dgx?",
+            "options": [{"key": "add_workers", "label": "Add verify workers on DGX", "recommended": True}],
+        }],
+    )
+    assert _meta_hyd["card_id"] == "d-zme3" and len(_meta_hyd["options"]) == 1 and _meta_hyd["options"][0]["key"] == "add_workers", _meta_hyd
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish verified)")
     return 0
 
 
