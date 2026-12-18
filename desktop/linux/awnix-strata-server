@@ -503,11 +503,58 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
     }
 
 
+def _strata_gui_env() -> Dict[str, str]:
+    """Build a subprocess env with live XDG_RUNTIME_DIR, WAYLAND_DISPLAY, and HYPRLAND_INSTANCE_SIGNATURE.
+
+    `awnix-strata-files.service` can start before Hyprland exports `WAYLAND_DISPLAY`
+    into systemd's user environment (or survive a compositor restart), so discover
+    the newest live `wayland-*` socket in `$XDG_RUNTIME_DIR` when unset or stale.
+    """
+    env = dict(os.environ)
+    uid = getattr(os, "getuid", lambda: 0)()
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = rt
+    rt_path = Path(rt)
+
+    cur_wd = (env.get("WAYLAND_DISPLAY") or "").strip()
+    cur_sock = rt_path / cur_wd if cur_wd else None
+    cur_ok = False
+    if cur_sock is not None:
+        try:
+            cur_ok = stat.S_ISSOCK(cur_sock.lstat().st_mode)
+        except OSError:
+            cur_ok = False
+    if not cur_ok and rt_path.is_dir():
+        socks: List[Path] = []
+        for cand in rt_path.glob("wayland-*"):
+            if cand.name.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(cand.lstat().st_mode):
+                    socks.append(cand)
+            except OSError:
+                continue
+        if socks:
+            socks.sort(key=lambda p: p.lstat().st_mtime, reverse=True)
+            env["WAYLAND_DISPLAY"] = socks[0].name
+
+    hd = rt_path / "hypr"
+    if hd.is_dir():
+        try:
+            cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+        except OSError:
+            pass
+    return env
+
+
 def _launch_detached(cmd: List[str], cwd: Optional[str] = None) -> None:
     kwargs: Dict[str, Any] = {
         "cwd": cwd,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
+        "env": _strata_gui_env(),
     }
     if os.name != "nt":
         kwargs["start_new_session"] = True
@@ -862,14 +909,85 @@ def tokengate_ask(raw_path: str, question: str) -> Tuple[int, Dict[str, Any]]:
     }
 
 
-def _wl_copy_file(p: Path) -> str:
+def _wl_copy_text(text: str) -> Tuple[bool, str]:
+    """Copy exact UTF-8 text to the Wayland (or X11 fallback) clipboard without blocking on wl-copy's fork."""
+    env = _strata_gui_env()
+    wl = shutil.which("wl-copy", path=env.get("PATH"))
+    if wl:
+        if not env.get("WAYLAND_DISPLAY"):
+            return False, "No active Wayland display socket found"
+        try:
+            with tempfile.TemporaryFile() as errf:
+                proc = subprocess.Popen(
+                    [wl, "--type", "text/plain;charset=utf-8"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errf,
+                    env=env,
+                    start_new_session=True,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+                rc = proc.wait(timeout=3.0)
+                errf.seek(0)
+                err_txt = errf.read().decode("utf-8", errors="replace").strip()
+            if rc == 0:
+                return True, ""
+            return False, err_txt or f"wl-copy exited with status {rc}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+    xclip = shutil.which("xclip", path=env.get("PATH"))
+    if xclip and env.get("DISPLAY"):
+        try:
+            res = subprocess.run(
+                [xclip, "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, res.stderr.decode("utf-8", errors="replace").strip() or f"xclip exited {res.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+    return False, "wl-copy is not installed"
+
+
+def _wl_copy_file(p: Path) -> Tuple[bool, str]:
     if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"} and p.is_file():
+        env = _strata_gui_env()
+        wl = shutil.which("wl-copy", path=env.get("PATH"))
+        if not wl or not env.get("WAYLAND_DISPLAY"):
+            return False, "No active Wayland clipboard available for image copy"
         mime = mimetypes.guess_type(str(p))[0] or "image/png"
-        with open(p, "rb") as fh:
-            subprocess.Popen(["wl-copy", "--type", mime], stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return f"Copied image {p.name} to clipboard"
-    subprocess.run(["wl-copy", str(p)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return f"Copied path {p} to clipboard"
+        try:
+            with open(p, "rb") as fh, tempfile.TemporaryFile() as errf:
+                proc = subprocess.Popen(
+                    [wl, "--type", mime],
+                    stdin=fh,
+                    stdout=subprocess.DEVNULL,
+                    stderr=errf,
+                    env=env,
+                    start_new_session=True,
+                )
+                rc = proc.wait(timeout=5.0)
+                errf.seek(0)
+                err_txt = errf.read().decode("utf-8", errors="replace").strip()
+            if rc == 0:
+                return True, f"Copied image {p.name} to clipboard"
+            return False, err_txt or f"wl-copy exited with status {rc}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+    ok, err = _wl_copy_text(str(p))
+    if ok:
+        return True, f"Copied path {p} to clipboard"
+    return False, f"Clipboard copy failed: {err}"
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -1913,6 +2031,9 @@ function showContextMenu(x, y, item) {
     });
     addBtn("📋", "Copy Full Path", "", "", async () => {
       const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: item.path})});
+      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(item.path); toast(`Copied path ${item.path}`); return; } catch (_) {}
+      }
       toast(r.msg || r.error);
     });
     addBtn("✎", "Rename…", "F2", "", () => document.getElementById("btn-rename").click());
@@ -1934,6 +2055,9 @@ function showContextMenu(x, y, item) {
     addBtn("·", state.hidden ? "Hide Dotfiles" : "Show Hidden Files", "", "", () => { state.hidden = !state.hidden; loadDir(state.path); });
     addBtn("📋", "Copy Current Path", "", "", async () => {
       const r = await api("/api/action", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"copy_path", path: state.path})});
+      if (!r.ok && navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(state.path); toast(`Copied path ${state.path}`); return; } catch (_) {}
+      }
       toast(r.msg || r.error);
     });
   }
@@ -2264,16 +2388,7 @@ _WIN_DRAG: Dict[str, Any] = {"addr": "", "ox": 0, "oy": 0, "cx": 0, "cy": 0}
 
 
 def _strata_hypr_env() -> Dict[str, str]:
-    env = dict(os.environ)
-    uid = getattr(os, "getuid", lambda: 0)()
-    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
-    env["XDG_RUNTIME_DIR"] = rt
-    hd = Path(rt) / "hypr"
-    if hd.is_dir():
-        cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        if cands:
-            env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
-    return env
+    return _strata_gui_env()
 
 
 def _strata_cursorpos(env: Dict[str, str]) -> Tuple[int, int]:
@@ -2510,13 +2625,19 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if act == "copy":
-                msg = _wl_copy_file(p)
-                self._send_json(200, {"ok": True, "msg": msg})
+                ok, msg = _wl_copy_file(p)
+                if ok:
+                    self._send_json(200, {"ok": True, "msg": msg, "path": str(p)})
+                else:
+                    self._send_json(500, {"ok": False, "error": msg})
                 return
 
             if act == "copy_path":
-                subprocess.run(["wl-copy", str(p)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self._send_json(200, {"ok": True, "msg": f"Copied path {p}"})
+                ok, err = _wl_copy_text(str(p))
+                if ok:
+                    self._send_json(200, {"ok": True, "msg": f"Copied path {p}", "path": str(p)})
+                else:
+                    self._send_json(500, {"ok": False, "error": f"Clipboard copy failed: {err}"})
                 return
 
             if act == "extract":

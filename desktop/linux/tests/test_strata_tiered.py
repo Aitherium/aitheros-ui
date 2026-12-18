@@ -279,3 +279,65 @@ def test_tokengate_live_agent_and_fusion(strata_server, tmp_path, monkeypatch):
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_copy_full_path_discovers_wayland_socket_and_never_lies(tmp_path, monkeypatch):
+    """Copy Full Path must resolve live wayland-* socket when WAYLAND_DISPLAY is unset/stale and fail honestly."""
+    import os
+    import socket as _sock
+
+    if not hasattr(_sock, "AF_UNIX"):
+        pytest.skip("AF_UNIX not available")
+
+    mod = _load_server_module("awnix_strata_copy_path_test_mod")
+    rt = tmp_path / "run"
+    rt.mkdir()
+    sock_path = rt / "wayland-1"
+    srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt))
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        env = mod._strata_gui_env()
+        assert env["WAYLAND_DISPLAY"] == "wayland-1"
+
+        # Stale WAYLAND_DISPLAY pointing to nonexistent wayland-0 must also recover to wayland-1
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        env2 = mod._strata_gui_env()
+        assert env2["WAYLAND_DISPLAY"] == "wayland-1"
+
+        # Stub wl-copy recording WAYLAND_DISPLAY and stdin payload without blocking
+        out_env = tmp_path / "got_env.txt"
+        out_data = tmp_path / "got_data.txt"
+        stub_dir = tmp_path / "bin"
+        stub_dir.mkdir()
+        stub = stub_dir / "wl-copy"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"open({str(out_env)!r}, 'w').write(os.environ.get('WAYLAND_DISPLAY', ''))\n"
+            f"open({str(out_data)!r}, 'wb').write(sys.stdin.buffer.read())\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{stub_dir}:{os.environ.get('PATH', '')}")
+
+        sample = tmp_path / "-leading-dash file.pdf"
+        sample.write_text("pdf", encoding="utf-8")
+        ok, err = mod._wl_copy_text(str(sample))
+        assert ok is True, err
+        assert out_env.read_text(encoding="utf-8") == "wayland-1"
+        assert out_data.read_text(encoding="utf-8") == str(sample)
+    finally:
+        srv.close()
+
+    # Without any Wayland socket, _wl_copy_text must fail honestly rather than reporting success
+    empty_rt = tmp_path / "empty_run"
+    empty_rt.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(empty_rt))
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    ok_bad, err_bad = mod._wl_copy_text("/tmp/anything")
+    assert ok_bad is False
+    assert "Wayland" in err_bad
