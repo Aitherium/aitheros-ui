@@ -34,12 +34,13 @@ aw() {
     fi
 }
 
-# Native bash tab-completion for aw, awsh, adk, awnode, awnix, and awnix-calm
+# Native bash tab-completion for aw, awsh, adk, awnode, awdesk, awnix, and awnix-calm
 if [ -n "${BASH_VERSION:-}" ]; then
-    complete -W "sh dk node m git rise find focus decide prism voice vision predict router storage settings pack seal run dive desk kno graph relay share toll tunnel brain browse delphi embed flow mine reason recurse repl research screen wall beam cast ask doctor status" aw
+    complete -W "sh dk node desk m git rise find focus decide prism voice vision predict router storage settings pack seal run dive kno graph relay share toll tunnel brain browse delphi embed flow mine reason recurse repl research screen wall beam cast ask doctor status" aw
     complete -W "doctor status login logout version --help --base-url --model --offline" awsh
     complete -W "run chat shell harness agent agents pack skills tools mcp bricks doctor status mesh node models voice vision memory graph decide login link setup onboard start" adk
     complete -W "start status connect login setup mcp sandbox mcp-config hub ext deploy service presence doctor" awnode
+    complete -W "status health open show app overlay decisions cards fleet speak start --background --help" awdesk
     complete -W "status update component awsh doctor calm security" awnix
     complete -W "status daemon toggle on off pause resume --waybar --json --self-test" awnix-calm
 fi
