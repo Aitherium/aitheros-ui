@@ -5560,6 +5560,11 @@ def speak_as_fairy(
             _log_history(f"{log_kind}_away_muted", spoken_text, agent=agent, card_id=eff_card_id)
             return False
     _log_history(log_kind, spoken_text, agent=agent, card_id=eff_card_id)
+    # Surface the visual Spirit Fairy + Obsidian Action Card IMMEDIATELY before TTS
+    # synthesis so cold-loading or slow/stalled VoiceCloner (:8768) NEVER delays or blocks
+    # the visual desktop notification (Decision Cards persist until answered anyway).
+    est_dur = max(3.5, min(25.0, len(spoken_text.split()) * 0.36))
+    _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=est_dur, meta=meta)
     _SPEAKING_EV.set()
     try:
         wav = _synthesize_chatterbox(spoken_text, agent=agent)
@@ -5573,13 +5578,10 @@ def speak_as_fairy(
                     dur_s = max(1.6, min(25.0, wf.getnframes() / float(fr)))
             except Exception:
                 pass
-            _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=dur_s, meta=meta)
             ok = _play_via_fairy_or_local(wav, agent=agent)
             _LAST_SPOKE_MONO = time.monotonic() + dur_s + 0.6
             return ok
         # Last resort: awnix-voice CLI
-        est_dur = max(2.2, len(spoken_text.split()) * 0.36)
-        _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=est_dur, meta=meta)
         vb = str(VOICE_BIN) if VOICE_BIN.exists() else "awnix-voice"
         try:
             subprocess.run(
@@ -7144,6 +7146,21 @@ def _self_test() -> int:
         assert _sp_ok is False, "call-active must suppress voice return"
         assert _synth_called is False, "call-active must not synthesize audio"
         assert len(_surfaced) == 1 and _surfaced[0][2] == "d-test1" and (_surfaced[0][3] or {}).get("muted_reason") == "call_active:Chromium input", f"silent bubble not surfaced: {_surfaced}"
+        # Normal path must surface the visual fairy bubble BEFORE _synthesize_chatterbox runs
+        _order: List[str] = []
+        globals()["_cached_external_call_busy"] = lambda force=False: (False, "")
+        globals()["_surface_visual_fairy_bubble"] = lambda *_a, **_kw: _order.append("bubble")
+        def _rec_synth(*_a, **_kw):
+            _order.append("synth")
+            return b"RIFF" + b"\x00" * 44
+        globals()["_synthesize_chatterbox"] = _rec_synth
+        _orig_play = globals()["_play_via_fairy_or_local"]
+        try:
+            globals()["_play_via_fairy_or_local"] = lambda *_a, **_kw: True
+            assert speak_as_fairy("Decision card ready.", agent="aither", log_kind="decision_card", card_id="d-test2", force=True) is True
+            assert _order == ["bubble", "synth"], f"expected bubble before synth, got {_order}"
+        finally:
+            globals()["_play_via_fairy_or_local"] = _orig_play
     finally:
         globals()["_alerts_enabled"] = _orig_alerts_en
         globals()["_cached_external_call_busy"] = _orig_ext_busy
