@@ -396,8 +396,13 @@ def _evdev_keys_held(keycodes: tuple[int, ...]) -> bool | None:
     return False if any_ok else None
 
 
-def _read_mod_state(path: Path, max_age_s: float = 0.65) -> bool:
-    """Read Hyprland non-consuming bindn/bindnr modifier state file with tight stale-hold safety timeout."""
+def _read_mod_state(path: Path, max_age_s: float = 8.0) -> bool:
+    """Read Hyprland non-consuming bindn/bindnr modifier state file with stale-hold safety timeout.
+
+    Hyprland writes ``0`` immediately via ``bindrn`` on key release, so ``max_age_s`` must be long
+    enough for a human to press Super, position 3 fingers, and finish a swipe (0.65s expired mid-gesture!),
+    while still auto-clearing an orphaned ``1`` if a release event is missed across VT switch/suspend.
+    """
     try:
         st = path.stat()
         if (time.time() - st.st_mtime) > max_age_s:
@@ -416,14 +421,14 @@ def _is_super_held() -> bool:
     hw = _evdev_keys_held((_KEY_LEFTMETA, _KEY_RIGHTMETA))
     if hw is not None:
         return hw
-    return _read_mod_state(SUPER_STATE_FILE, max_age_s=0.65)
+    return _read_mod_state(SUPER_STATE_FILE, max_age_s=8.0)
 
 
 def _is_shift_held() -> bool:
     hw = _evdev_keys_held((_KEY_LEFTSHIFT, _KEY_RIGHTSHIFT))
     if hw is not None:
         return hw and _is_super_held()
-    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=0.65) and _is_super_held()
+    return _read_mod_state(SHIFT_STATE_FILE, max_age_s=8.0) and _is_super_held()
 
 
 def query_touchpad_abs_bounds(fd: int) -> tuple[float, float]:
@@ -1596,7 +1601,32 @@ def _scrubber_is_visible() -> bool:
     return bool(res and res.get("visible"))
 
 
-def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> None:
+def _close_target_user_window() -> bool:
+    """Safely close the topmost real user window under cursor (or focused active window).
+
+    Uses targeted ``closewindow address:<addr>`` on a validated non-overlay user window so
+    desktop panels, Desk companion, and OSD surfaces can never be accidentally closed.
+    """
+    target = _resolve_active_user_window(prefer_cursor=True)
+    if not isinstance(target, dict):
+        return False
+    addr = str(target.get("address") or "").strip()
+    if not addr:
+        return False
+    title = str(target.get("title") or target.get("class") or "Window").strip()
+    short_title = (title[:26] + "…") if len(title) > 27 else title
+    _osd(f"✕ Close {short_title}")
+    hypr_dispatch("closewindow", f"address:{addr}")
+    return True
+
+
+def trigger_swipe(
+    fingers: int,
+    dx: float,
+    dy: float,
+    ws_before: int = 0,
+    super_held_override: bool | None = None,
+) -> None:
     global _LAST_MIN_TS
     cfg = load_config()
     dist = math.hypot(dx, dy)
@@ -1604,7 +1634,7 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
     if dist < min_dist:
         return
 
-    super_held = _is_super_held()
+    super_held = bool(super_held_override) if super_held_override is not None else _is_super_held()
     allow_diag = bool(cfg.get("allow_diagonals", False)) and not super_held
     d = _classify_swipe_dir(dx, dy, allow_diagonals=allow_diag)
     if len(d) == 2 and dist < 56.0:
@@ -1635,7 +1665,9 @@ def trigger_swipe(fingers: int, dx: float, dy: float, ws_before: int = 0) -> Non
                     "fi'",
                 )
             elif d == "D":
-                if _has_workspace_fullscreen():
+                if bool(cfg.get("super_3f_down_close", True)) and dy > 0 and dist >= 44.0:
+                    _close_target_user_window()
+                elif _has_workspace_fullscreen():
                     hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 else:
                     _osd("◫ Center Window")
@@ -2299,6 +2331,7 @@ def main() -> int:
     fingers = 0
     dx = dy = 0.0
     swipe_ws_begin = 0
+    swipe_super_held = False
     scrub_active = False
     scrub_accum = 0.0
     hold_3f_ts = 0.0
@@ -2318,11 +2351,14 @@ def main() -> int:
         if m:
             fingers = int(m.group(1))
             dx = dy = 0.0
+            swipe_super_held = _is_super_held()
             if fingers == 3:
                 aw0 = _hypr_json(["activeworkspace"]) or {}
                 swipe_ws_begin = int(aw0.get("id") or 0) if isinstance(aw0, dict) else 0
-                if not _is_super_held() and not _is_mt_pinch_suppressed():
+                if not swipe_super_held and not _is_mt_pinch_suppressed():
                     swipe_minimizer.begin()
+                else:
+                    swipe_minimizer.reset()
             else:
                 swipe_ws_begin = 0
                 swipe_minimizer.reset()
@@ -2337,7 +2373,10 @@ def main() -> int:
             step_dy = float(m.group(3))
             dx += step_dx
             dy += step_dy
-            if fingers == 3 and not _is_super_held():
+            if not swipe_super_held and _is_super_held():
+                swipe_super_held = True
+                swipe_minimizer.reset()
+            if fingers == 3 and not swipe_super_held:
                 now = time.monotonic()
                 dwell_ok = hold_3f_ts > 0 and 0.28 <= (now - hold_3f_ts) < 0.90
                 if not scrub_active and dwell_ok and abs(dx) >= 26.0 and abs(dx) > abs(dy) * 1.45:
@@ -2359,7 +2398,8 @@ def main() -> int:
         if m:
             cancelled = bool(m.group(2))
             now = time.monotonic()
-            if swipe_minimizer.engaged:
+            super_snap = swipe_super_held or _is_super_held()
+            if swipe_minimizer.engaged and not super_snap:
                 _c_snap = cancelled
                 _enqueue(lambda c=_c_snap: swipe_minimizer.end(cancelled=c))
                 last_fire = now
@@ -2374,13 +2414,18 @@ def main() -> int:
                 swipe_minimizer.reset()
                 if not _is_mt_pinch_suppressed():
                     f_snap, dx_snap, dy_snap, ws_snap = fingers, dx, dy, swipe_ws_begin
-                    _enqueue(lambda: trigger_swipe(f_snap, dx_snap, dy_snap, ws_before=ws_snap))
+                    _enqueue(
+                        lambda f=f_snap, x=dx_snap, y=dy_snap, w=ws_snap, sh=super_snap: trigger_swipe(
+                            f, x, y, ws_before=w, super_held_override=sh
+                        )
+                    )
                     last_fire = now
             else:
                 swipe_minimizer.reset()
             fingers = 0
             dx = dy = 0.0
             swipe_ws_begin = 0
+            swipe_super_held = False
             continue
 
         m = PINCH_BEGIN_RE.search(line)

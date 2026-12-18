@@ -223,3 +223,48 @@ def test_bare_3f_hold_does_not_accidentally_trigger_voice_dictate(monkeypatch):
         monkeypatch.setattr(g, "_is_super_held", lambda: True)
         g.trigger_hold(3, 0.85)
         assert any("awnix-dictate" in str(c) for c in m_disp.call_args_list)
+
+
+def test_super_3f_down_closes_targeted_user_window_and_respects_long_super_hold(tmp_path, monkeypatch):
+    import os
+    import time
+    from unittest import mock
+
+    g = _load_gestures()
+    # 1. Super hold lasting 2.5s must NOT prematurely expire at 0.65s
+    st = tmp_path / "awnix-super.state"
+    st.write_text("1", encoding="utf-8")
+    old_ts = time.time() - 2.5
+    os.utime(st, (old_ts, old_ts))
+    monkeypatch.setattr(g, "SUPER_STATE_FILE", st)
+    monkeypatch.setattr(g, "_evdev_keys_held", lambda _codes: None)
+    assert g._is_super_held() is True
+
+    # Stale orphaned Super (>9s old) still self-clears to 0 safely
+    stale_ts = time.time() - 9.5
+    os.utime(st, (stale_ts, stale_ts))
+    assert g._is_super_held() is False
+    assert st.read_text(encoding="utf-8").strip() == "0"
+
+    # 2. Super + 3F Down closes the targeted user window via safe closewindow address:<addr>
+    dispatches = []
+    monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
+    monkeypatch.setattr(g, "_osd", lambda _msg: None)
+    monkeypatch.setattr(
+        g,
+        "_resolve_active_user_window",
+        lambda prefer_cursor=True: {"address": "0xfeedface", "class": "foot", "title": "Terminal"},
+    )
+    with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
+        # Works even when Super was released right before SWIPE_END via super_held_override=True
+        g.trigger_swipe(3, 4.0, 120.0, super_held_override=True)
+    assert ("closewindow", "address:0xfeedface") in dispatches, dispatches
+
+    # 3. Bare 3F Down (without Super) must NEVER close windows
+    dispatches.clear()
+    monkeypatch.setattr(g, "_is_super_held", lambda: False)
+    monkeypatch.setattr(g, "_scrubber_is_visible", lambda: False)
+    monkeypatch.setattr(g, "_hypr_json", lambda _args: [])
+    with mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))):
+        g.trigger_swipe(3, 0.0, 120.0, super_held_override=False)
+    assert not any(cmd in ("closewindow", "killactive") for cmd, _ in dispatches), dispatches
