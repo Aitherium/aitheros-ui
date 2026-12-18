@@ -312,7 +312,7 @@ test("social-automation pipes payload over stdin JSON and parses pure or trailin
     setImmediate(() => cb(null, JSON.stringify({ ok: true, action: args[2] }), ""));
     return { stdin };
   };
-  const social = createSocialAutomation({ execFile: fakeExec });
+  const social = createSocialAutomation({ execFile: fakeExec, pyRoot: os.tmpdir() });
   const res = await social.engage({ max_actions: 2 });
   assert.equal(res.ok, true);
   assert.equal(res.action, "engage");

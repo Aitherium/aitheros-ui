@@ -9,7 +9,13 @@
 
 const path = require("path");
 const { spawn } = require("child_process");
-const { BrowserWindow, screen } = require("electron");
+let BrowserWindow = null;
+let screen = null;
+try {
+  ({ BrowserWindow, screen } = require("electron"));
+} catch {
+  // Pure-Node unit tests load encasing-shell without an Electron runtime.
+}
 
 let fxWin = null;
 let hookProc = null;

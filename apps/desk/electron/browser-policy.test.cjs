@@ -366,7 +366,7 @@ test("browser.open is a registry command main answers, and the MCP tools are wir
   assert.match(read("console-preload.cjs"), /launchers: \(\) => ipcRenderer\.invoke\("desk:console-launchers"\)/);
   const main = read("main.cjs");
   assert.match(main, /case "browser\.open":/);
-  assert.match(main, /onBrowser: \(action, args\) => browserWindow\.browserAgent/);
+  assert.match(main, /onBrowser: (?:async )?\(action, args\) =>[\s\S]{0,260}browserWindow\.browserAgent/);
   assert.match(main, /lane: "agent"/, "the ask path is forced onto the agent lane");
 });
 

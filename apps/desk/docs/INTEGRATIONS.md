@@ -94,6 +94,18 @@ Desk exposes these tools:
 | `desk_tools` | optional `query`, `limit` | Lists the Alt+Space bar's tools (every palette command plus `agent.ask`) with `effect` and argument `schema`, fuzzy-ranked |
 | `desk_tool_run` | `id`, optional `args`, `confirm` | Runs one bar tool; a `write` / `send` / `spend` tool needs `confirm: true` (the owner agreed) |
 | `desk_intent` | `text`, optional `run` | Plans a sentence as bar tools through MicroScheduler (local Bonsai only when the platform is down); `run` runs only the read/ui steps |
+| `chrome_export_session` | `domain`, optional `url` | Exports authenticated cookies and origin storage for `domain` from the paired Chrome extension (`awcopilot`) |
+| `obscura_status` | none | Reports local Obscura stealth browser bridge status and active session count |
+| `obscura_call` | `action`, optional `args` | Calls a local Obscura browser automation verb (`navigate`, `snapshot`, `click`, `type`, `extract`) |
+| `obscura_sync_from_chrome` | `domain`, optional `verify_url` | Exports cookies from Chrome and imports them into the local Obscura stealth session |
+| `x_status` | none | Reports local X / Twitter automation session and bridge readiness |
+| `x_engage_feed` | optional `max_actions`, `dry_run` | Runs local X feed engagement via `lib.social.x_automation_cli` (`dry_run: true` by default) |
+| `x_compose_post` | `topic`, optional `tone`, `context` | Drafts an X post using local social automation |
+| `x_post_now` | `text`, optional `dry_run` | Publishes an X post through local social automation (`dry_run: true` by default) |
+| `grok_status` | none | Reports local GrokBot bridge status |
+| `grok_research` | `query`, optional `depth` | Runs structured research via local GrokBot bridge |
+| `grok_ask` | `prompt` | Asks a direct prompt via local GrokBot bridge |
+| `grok_webhook_send` | `payload`, optional `channel` | Dispatches a JSON payload to the configured GrokBot webhook over stdin JSON |
 
 The roster, avatar, fleet, command and voice tools register only when the running Desk provides the matching
 capability (roster, fleet control, voice, and so on).

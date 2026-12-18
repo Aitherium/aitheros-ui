@@ -194,6 +194,7 @@ HYPR_USER_FILES: Tuple[str, ...] = ("awnix-user.conf",)
 HYPR_CONF_D_SUBDIR = "hypr-conf.d"
 ENV_D_SUBDIR = "environment.d"
 BASHRC_D_SUBDIR = "bashrc.d"
+PWSH_PROFILE_SUBDIR = "pwsh"
 SYSTEMD_DROPINS_SUBDIR = "systemd-dropins"
 TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
@@ -1341,6 +1342,7 @@ def _collect_artifact_plan(
     hypr_conf_d_dir = hypr_dir / "conf.d"
     env_d_dir = home / ".config" / "environment.d"
     bashrc_d_dir = home / ".bashrc.d"
+    pwsh_dir = home / ".config" / "powershell"
     tokens_dir = home / ".config" / "awnix" / "tokens"
 
     for name in BIN_FILES:
@@ -1424,6 +1426,7 @@ def _collect_artifact_plan(
         (HYPR_CONF_D_SUBDIR, hypr_conf_d_dir, "hypr-conf.d"),
         (ENV_D_SUBDIR, env_d_dir, "environment.d"),
         (BASHRC_D_SUBDIR, bashrc_d_dir, "bashrc.d"),
+        (PWSH_PROFILE_SUBDIR, pwsh_dir, "pwsh"),
         (TOKENS_SUBDIR, tokens_dir, "tokens"),
     ):
         src_sub = source_linux_dir / subdir
@@ -2382,6 +2385,12 @@ def sync_tenant_packs_and_skills(
                 {"mode": "http", "status": "degraded_no_auth", "entitled": entitled_packs, "synced": [], "in_sync": False, "auth_source": token_src},
                 {"mode": "http", "status": "degraded_no_auth", "entitled": entitled_skills, "synced": [], "in_sync": False, "auth_source": token_src},
             )
+        if exc.code == 404:
+            # Control-plane host does not expose /v1/packs/* yet; fail fast without 14 redundant 404 POSTs.
+            return (
+                {"mode": "http", "api_base": api_base, "status": "endpoint_unavailable", "error": "http_404", "entitled": entitled_packs, "synced": [], "in_sync": False},
+                {"mode": "http", "api_base": api_base, "status": "endpoint_unavailable", "error": "http_404", "entitled": entitled_skills, "synced": [], "in_sync": False},
+            )
         if exc.code >= 500:
             return (
                 {"mode": "http", "status": "offline", "error": f"http_{exc.code}", "entitled": entitled_packs, "synced": [], "in_sync": False},
@@ -2866,8 +2875,15 @@ def run_checkin(
         aw_bin = shutil.which("awsettings")
         awsettings_pull = "unavailable"
         if aw_bin:
-            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=12)
-            awsettings_pull = "ok" if rc_aw == 0 else f"error:{rc_aw}"
+            rc_aw, _, _ = run_cmd([aw_bin, "--quiet", "--domain", "desk", "pull"], timeout=6)
+            if rc_aw == 0:
+                awsettings_pull = "ok"
+            elif rc_aw == 2:
+                awsettings_pull = "remote_unavailable"
+            elif rc_aw == 124:
+                awsettings_pull = "timeout"
+            else:
+                awsettings_pull = f"error:{rc_aw}"
     else:
         awsettings_pull = "skipped"
 

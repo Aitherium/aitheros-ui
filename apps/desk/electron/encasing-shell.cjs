@@ -872,6 +872,15 @@ function createEncasingShell({
     { id: "microsec", title: "Aither MicroSec", subtitle: "Mission Control → Security (:9446/?view=security) — zero-libc SOC, awseal signed rules, enforcement mode & patch sync", kind: "app", target: "microsec", deck: "Ops", favorite: true, openMode: "window", order: 20 },
     { id: "aither-chat", title: "AitherChat", subtitle: "Local-first AitherChat powered by awsh-agent (:10001/chat)", kind: "app", target: "chat", deck: "Ops", favorite: true, openMode: "window", order: 21 },
     { id: "decisions", title: "Decisions Inbox", subtitle: "Local-first Decision Cards Queue backed by awdesk (:47931 / :9446/decisions)", kind: "app", target: "decisions", deck: "Ops", favorite: true, openMode: "window", order: 22 },
+    { id: "system-care", title: "System Care & Calm", subtitle: "Calm Mode cgroup softener, honest 3-state security posture & app orphans (:9443/#/care)", kind: "url", target: "http://127.0.0.1:9443/#/care", deck: "Ops", favorite: true, openMode: "window", order: 23 },
+    { id: "aithermail", title: "AitherMail", subtitle: "Sovereign local email & Proton Mail Bridge (:8205)", kind: "url", target: "https://127.0.0.1:8205/", deck: "Ops", favorite: true, openMode: "window", order: 24 },
+    { id: "awnode", title: "awnode & aw* Stack", subtitle: "Local hardware MCP gateway (:10003), adk, and native aw* bricks", kind: "app", target: "terminal", deck: "Ops", favorite: false, openMode: "window", order: 25 },
+    { id: "awdive", title: "awdive Spatial", subtitle: "3D spatial workspace, voice & ambient desktop (:9452)", kind: "url", target: "http://127.0.0.1:9452/", deck: "Play", favorite: false, openMode: "window", order: 26 },
+    { id: "awbeam", title: "awbeam Stream", subtitle: "Low-latency peer display streaming over AitherMesh", kind: "app", target: "terminal", deck: "Ops", favorite: false, openMode: "window", order: 27 },
+    { id: "awcast", title: "awcast WebUI", subtitle: "Browser-viewable mesh stream receiver & cast studio", kind: "app", target: "terminal", deck: "Ops", favorite: false, openMode: "window", order: 28 },
+    { id: "awcode", title: "AwCode IDE", subtitle: "Local-first agentic coding terminal backed by awcode / awsh", kind: "app", target: "ide", deck: "Ops", favorite: false, openMode: "window", order: 29 },
+    { id: "salescompel", title: "SalesCompel CRM", subtitle: "Open-source Apache-2.0 sovereign CRM workspace", kind: "app", target: "salescompel", deck: "Ops", favorite: false, openMode: "window", order: 30 },
+    { id: "zeroauthy", title: "ZeroAuthy IdP", subtitle: "Self-hosted Apache-2.0 OIDC, MFA & SSO identity provider", kind: "app", target: "zeroauthy", deck: "Ops", favorite: false, openMode: "window", order: 31 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {

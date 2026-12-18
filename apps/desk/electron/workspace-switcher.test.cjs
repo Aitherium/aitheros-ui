@@ -84,6 +84,9 @@ test("topbar and left rail expose live virtual desktops, workspace switcher pill
   const leftHtml = fs.readFileSync(path.join(__dirname, "encasing-shell-left.html"), "utf8");
   assert.ok(topHtml.includes('id="vdeskGrp"'), "topbar must have dynamic virtual desktop group");
   assert.ok(topHtml.includes('id="workspacePill"'), "topbar must have workspace switcher pill");
-  assert.ok(topHtml.includes('id="settingsBtn"'), "topbar must have Settings button");
+  assert.ok(
+    topHtml.includes('id="settingsBtn"') || topHtml.includes('data-cmd="settings.open"'),
+    "topbar must have Settings button",
+  );
   assert.ok(leftHtml.includes('id="settingsBtn"'), "left rail must have Settings button");
 });

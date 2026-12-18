@@ -79,13 +79,14 @@ function createSocialAutomation({
   home = os.homedir(),
   platform = process.platform,
   timeoutMs = 90_000,
+  pyRoot: injectedPyRoot = null,
 } = {}) {
   function run(action, payload = {}, customTimeoutMs = timeoutMs) {
     const act = String(action || "").trim().toLowerCase();
     if (!ALLOWED_ACTIONS.has(act)) {
       return Promise.resolve({ ok: false, error: `unknown social automation action: ${act}` });
     }
-    const pyRoot = resolveAitherOsPythonRoot({ env, home });
+    const pyRoot = injectedPyRoot || resolveAitherOsPythonRoot({ env, home });
     if (!pyRoot) {
       return Promise.resolve({
         ok: false,

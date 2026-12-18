@@ -42,6 +42,9 @@ function harness(saved) {
     const ensureAvatarOnScreen = () => {};
     const avatarDock = { isDocked: () => false };
     const orbWindow = injectedOrb;
+    let avatarRendererReady = true;
+    let avatarPendingShow = false;
+    let avatarPendingFocus = false;
     ${grab("readCompanionFile")}
     ${grab("avatarHiddenByOwner")}
     ${grab("setAvatarHiddenByOwner")}

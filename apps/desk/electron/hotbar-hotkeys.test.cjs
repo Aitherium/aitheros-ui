@@ -297,7 +297,7 @@ test("encasing-shell-left, encasing-shell-right, and radial-constellation route 
     notesBox: dummy,
   };
   vm.runInNewContext(rightScript, {
-    window: { aitherShell: { onTab: (cb) => { tabCb = cb; } } },
+    window: { aitherShell: { onTab: (cb) => { tabCb = cb; } }, addEventListener() {} },
     document: {
       querySelectorAll: (sel) => (sel === ".tab" ? [connectTab, spiritsTab] : sel === ".pane" ? [connectPane, spiritsPane] : []),
       getElementById: (id) => byId[id] || dummy,
