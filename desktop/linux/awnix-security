@@ -1,0 +1,333 @@
+#!/usr/bin/python3.11
+"""awnix-security -- honest 3-state OS security posture audit for awnix.
+
+Reports each control strictly as `enabled`, `disabled`, or `unknown`.
+A probe that is absent, unprivileged, or times out ALWAYS reports `unknown`
+with the exact reason -- never guessed green.
+
+CLI:
+  awnix-security [status] [--json]
+  awnix-security doctor [--json]     exit 0 ok, 1 disabled/risk found, 2 unknown
+  awnix-security --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+MAX_OUTPUT_BYTES = 65_536
+DEFAULT_TIMEOUT_S = 4.0
+
+HIGH_RISK_FLATPAK_GRANTS = (
+    "filesystem=host",
+    "filesystem=home",
+    "device=all",
+    "talk-name=org.freedesktop.Flatpak",
+)
+
+
+def _run_bounded(
+    argv: Sequence[str],
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+) -> Tuple[Optional[int], str, str, bool]:
+    """Run command with timeout and 64 KiB output cap. Returns (rc, stdout, stderr, timed_out)."""
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        out = proc.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
+        err = proc.stderr[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace").strip()
+        return proc.returncode, out, err, False
+    except FileNotFoundError:
+        return None, "", f"not installed: {argv[0]}", False
+    except subprocess.TimeoutExpired:
+        return None, "", f"timed out after {timeout:.0f}s", True
+    except OSError as exc:
+        return None, "", str(exc), False
+
+
+def check_selinux(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["getenforce"])
+    if timed_out or rc is None or rc != 0:
+        return {"id": "selinux", "label": "SELinux", "status": "unknown", "detail": err or "getenforce unavailable"}
+    val = out.strip().lower()
+    if val == "enforcing":
+        return {"id": "selinux", "label": "SELinux", "status": "enabled", "detail": "Enforcing"}
+    if val in ("permissive", "disabled"):
+        return {"id": "selinux", "label": "SELinux", "status": "disabled", "detail": out.strip()}
+    return {"id": "selinux", "label": "SELinux", "status": "unknown", "detail": out.strip() or "unrecognized output"}
+
+
+def check_secureboot(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+    *,
+    efivars_dir: Path = Path("/sys/firmware/efi/efivars"),
+) -> Dict[str, Any]:
+    rc, out, _err, timed_out = run_cmd(["/usr/libexec/awnix/awnix-secureboot", "status", "--json"])
+    if not timed_out and rc in (0, 1) and out:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                sb = data.get("secure_boot")
+                if sb is True:
+                    return {"id": "secureboot", "label": "Secure Boot", "status": "enabled", "detail": str(data.get("detail") or "Secure Boot enabled")}
+                if sb is False:
+                    return {"id": "secureboot", "label": "Secure Boot", "status": "disabled", "detail": str(data.get("detail") or "Secure Boot disabled")}
+        except ValueError:
+            pass
+    if efivars_dir.is_dir():
+        for p in efivars_dir.glob("SecureBoot-*"):
+            try:
+                raw = p.read_bytes()
+                if len(raw) >= 5:
+                    flag = raw[4]
+                    if flag == 1:
+                        return {"id": "secureboot", "label": "Secure Boot", "status": "enabled", "detail": "EFI SecureBoot=1"}
+                    if flag == 0:
+                        return {"id": "secureboot", "label": "Secure Boot", "status": "disabled", "detail": "EFI SecureBoot=0"}
+            except OSError as exc:
+                return {"id": "secureboot", "label": "Secure Boot", "status": "unknown", "detail": f"efivars unreadable: {exc}"}
+    return {"id": "secureboot", "label": "Secure Boot", "status": "unknown", "detail": "Secure Boot state unavailable"}
+
+
+def _has_crypt_ancestor(node: Dict[str, Any], in_crypt: bool = False) -> Tuple[bool, bool]:
+    """Return (saw_root_mount, root_is_encrypted) recursively over lsblk JSON."""
+    ntype = str(node.get("type") or "").lower()
+    fstype = str(node.get("fstype") or "").lower()
+    now_crypt = in_crypt or ntype == "crypt" or "luks" in fstype
+    mps: List[str] = []
+    if node.get("mountpoint"):
+        mps.append(str(node["mountpoint"]))
+    if isinstance(node.get("mountpoints"), list):
+        mps.extend(str(m) for m in node["mountpoints"] if m)
+    saw_root = any(mp in ("/", "/var", "/sysroot") for mp in mps)
+    root_enc = saw_root and now_crypt
+    for child in node.get("children") or []:
+        if isinstance(child, dict):
+            c_root, c_enc = _has_crypt_ancestor(child, now_crypt)
+            saw_root = saw_root or c_root
+            root_enc = root_enc or c_enc
+    return saw_root, root_enc
+
+
+def check_disk_encryption(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT,MOUNTPOINTS"])
+    if timed_out or rc is None or rc != 0 or not out:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": err or "lsblk unavailable"}
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": "unparseable lsblk output"}
+    saw_root = False
+    root_enc = False
+    for dev in parsed.get("blockdevices") or []:
+        if isinstance(dev, dict):
+            sr, re_ = _has_crypt_ancestor(dev, False)
+            saw_root = saw_root or sr
+            root_enc = root_enc or re_
+    if root_enc:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "enabled", "detail": "Root/var backed by LUKS crypt volume"}
+    if saw_root:
+        return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "disabled", "detail": "Root filesystem is not on a LUKS volume"}
+    return {"id": "disk_encryption", "label": "Disk Encryption (LUKS)", "status": "unknown", "detail": "Could not map root mountpoint"}
+
+
+def check_firewall(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, _err, timed_out = run_cmd(["firewall-cmd", "--state"])
+    if not timed_out and rc == 0 and "running" in out.lower():
+        return {"id": "firewall", "label": "Host Firewall", "status": "enabled", "detail": "firewalld running"}
+    if not timed_out and rc is not None and rc != 0 and "not running" in (out + " " + _err).lower():
+        return {"id": "firewall", "label": "Host Firewall", "status": "disabled", "detail": "firewalld not running"}
+
+    for unit in ("firewalld.service", "nftables.service"):
+        urc, uout, _uerr, uto = run_cmd(["systemctl", "is-active", unit])
+        if not uto and urc == 0 and uout.strip() == "active":
+            return {"id": "firewall", "label": "Host Firewall", "status": "enabled", "detail": f"{unit} active"}
+    urc, uout, _uerr, uto = run_cmd(["systemctl", "is-active", "firewalld.service", "nftables.service"])
+    if not uto and uout:
+        states = [s.strip() for s in uout.splitlines() if s.strip()]
+        if states and all(s in ("inactive", "failed", "dead") for s in states):
+            return {"id": "firewall", "label": "Host Firewall", "status": "disabled", "detail": "neither firewalld nor nftables service active"}
+    return {"id": "firewall", "label": "Host Firewall", "status": "unknown", "detail": "firewall-cmd absent and unit state inconclusive"}
+
+
+def check_immutable_os(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+) -> Dict[str, Any]:
+    rc, out, err, timed_out = run_cmd(["bootc", "status", "--json"])
+    if timed_out or rc is None or rc != 0 or not out:
+        detail = err or "bootc status unavailable"
+        if "root" in detail.lower() or "privilege" in detail.lower() or "permission" in detail.lower():
+            detail = "requires root privileges (run via awnix-console or sudo)"
+        return {"id": "immutable_os", "label": "Immutable OS (bootc)", "status": "unknown", "detail": detail, "rollbacks": []}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {"id": "immutable_os", "label": "Immutable OS (bootc)", "status": "unknown", "detail": "unparseable bootc JSON", "rollbacks": []}
+    status = data.get("status") or {}
+    booted = status.get("booted") or {}
+    img = (booted.get("image") or {}).get("image") or {}
+    image_ref = str(img.get("image") or "bootc image")
+    digest = str((booted.get("image") or {}).get("imageDigest") or "")
+    rollback = status.get("rollback")
+    staged = status.get("staged")
+    rollbacks: List[Dict[str, str]] = []
+    if isinstance(rollback, dict):
+        rb_img = ((rollback.get("image") or {}).get("image") or {}).get("image") or "rollback"
+        rb_dig = (rollback.get("image") or {}).get("imageDigest") or ""
+        rollbacks.append({"kind": "rollback", "image": str(rb_img), "digest": str(rb_dig)[:19]})
+    if isinstance(staged, dict):
+        st_img = ((staged.get("image") or {}).get("image") or {}).get("image") or "staged"
+        st_dig = (staged.get("image") or {}).get("imageDigest") or ""
+        rollbacks.append({"kind": "staged", "image": str(st_img), "digest": str(st_dig)[:19]})
+    detail = f"{image_ref} ({digest[:19]})" if digest else image_ref
+    return {
+        "id": "immutable_os",
+        "label": "Immutable OS (bootc)",
+        "status": "enabled",
+        "detail": detail,
+        "rollbacks": rollbacks,
+    }
+
+
+def check_flatpak_overrides(
+    *,
+    overrides_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    odir = overrides_dir or (Path.home() / ".local" / "share" / "flatpak" / "overrides")
+    if not odir.is_dir():
+        return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "enabled", "detail": "No high-risk user overrides"}
+    flagged: List[str] = []
+    try:
+        for entry in sorted(odir.iterdir()):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            hits = [g for g in HIGH_RISK_FLATPAK_GRANTS if g in text]
+            if hits:
+                flagged.append(f"{entry.name} ({', '.join(hits)})")
+    except OSError as exc:
+        return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "unknown", "detail": str(exc)}
+    if flagged:
+        return {
+            "id": "flatpak_overrides",
+            "label": "Flatpak Sandbox Overrides",
+            "status": "disabled",
+            "detail": f"{len(flagged)} high-risk override(s): {', '.join(flagged[:4])}",
+        }
+    return {"id": "flatpak_overrides", "label": "Flatpak Sandbox Overrides", "status": "enabled", "detail": "No high-risk user overrides"}
+
+
+def collect_audit(
+    run_cmd: Callable[..., Tuple[Optional[int], str, str, bool]] = _run_bounded,
+    *,
+    overrides_dir: Optional[Path] = None,
+    efivars_dir: Path = Path("/sys/firmware/efi/efivars"),
+) -> Dict[str, Any]:
+    findings = [
+        check_selinux(run_cmd),
+        check_secureboot(run_cmd, efivars_dir=efivars_dir),
+        check_disk_encryption(run_cmd),
+        check_firewall(run_cmd),
+        check_immutable_os(run_cmd),
+        check_flatpak_overrides(overrides_dir=overrides_dir),
+    ]
+    counts = {
+        "enabled": sum(1 for f in findings if f["status"] == "enabled"),
+        "disabled": sum(1 for f in findings if f["status"] == "disabled"),
+        "unknown": sum(1 for f in findings if f["status"] == "unknown"),
+    }
+    return {
+        "checked_at": time.time(),
+        "findings": findings,
+        "counts": counts,
+    }
+
+
+def self_test() -> int:
+    def fake_ok(argv: Sequence[str], **_kw: Any) -> Tuple[Optional[int], str, str, bool]:
+        if argv[0] == "getenforce":
+            return 0, "Enforcing", "", False
+        if "awnix-secureboot" in argv[0]:
+            return 0, json.dumps({"secure_boot": True, "detail": "MOK enrolled"}), "", False
+        if argv[0] == "lsblk":
+            return 0, json.dumps({"blockdevices": [{"name": "nvme0n1p3", "type": "part", "fstype": "crypto_LUKS", "children": [{"name": "luks-root", "type": "crypt", "mountpoint": "/"}]}]}), "", False
+        if argv[0] == "firewall-cmd":
+            return 0, "running", "", False
+        if argv[0] == "bootc":
+            return 0, json.dumps({"status": {"booted": {"image": {"image": {"image": "ghcr.io/aitherium/awnix-hypr:latest"}, "imageDigest": "sha256:1234567890abcdef"}}}}), "", False
+        return None, "", "absent", False
+
+    with tempfile.TemporaryDirectory(prefix="awnix-sec-test-") as td:
+        tmp = Path(td)
+        res = collect_audit(run_cmd=fake_ok, overrides_dir=tmp / "ov", efivars_dir=tmp / "efi")
+        assert res["counts"] == {"enabled": 6, "disabled": 0, "unknown": 0}, res
+
+        # Missing / failing probes MUST stay `unknown` (never fabricated green)
+        def fake_missing(_argv: Sequence[str], **_kw: Any) -> Tuple[Optional[int], str, str, bool]:
+            return None, "", "not installed", False
+
+        res_unk = collect_audit(run_cmd=fake_missing, overrides_dir=tmp / "ov", efivars_dir=tmp / "efi")
+        by_id = {f["id"]: f["status"] for f in res_unk["findings"]}
+        for k in ("selinux", "secureboot", "disk_encryption", "firewall", "immutable_os"):
+            assert by_id[k] == "unknown", (k, by_id)
+
+        # High-risk Flatpak override flagged as disabled
+        ov = tmp / "ov"
+        ov.mkdir()
+        (ov / "com.bad.App").write_text("[Context]\nfilesystems=host;\nfilesystem=host\n", encoding="utf-8")
+        res_ov = check_flatpak_overrides(overrides_dir=ov)
+        assert res_ov["status"] == "disabled" and "com.bad.App" in res_ov["detail"]
+
+    print("awnix-security self-test: PASS")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-security", description="3-state OS security posture audit for awnix")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("verb", nargs="?", default="status", choices=("status", "doctor"))
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    audit = collect_audit()
+    if args.json:
+        print(json.dumps(audit, indent=2))
+    else:
+        for f in audit["findings"]:
+            print(f"{f['label']:<28} {f['status']:<10} {f['detail']}")
+
+    if args.verb == "doctor":
+        if audit["counts"]["disabled"] > 0:
+            return 1
+        if audit["counts"]["unknown"] > 0:
+            return 2
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

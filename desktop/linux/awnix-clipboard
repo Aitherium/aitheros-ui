@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -20,14 +21,281 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 MAX_HISTORY = 200
 PREVIEW_LEN = 96
 IMAGE_PREFIX = "image:"
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+DEFAULT_CLIPBOARD_CONFIG: Dict[str, Any] = {
+    "secret_guard": True,
+    "secret_ttl_seconds": 60,
+    "strip_tracking_urls": False,
+}
+
+# Ordered (kind, regex) pairs for secret-shaped clipboard entries (never persisted in SQLite).
+_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("PEM private key", re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE KEY-----")),
+    ("Aither token", re.compile(r"\bAITHER1\.[A-Za-z0-9_=-]{8,}\.[A-Za-z0-9_=-]{8,}\b")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("GitHub PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("API key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b")),
+)
+
+_CHAT_MAIL_BROWSER_TOKENS: Tuple[str, ...] = (
+    "discord",
+    "slack",
+    "telegram",
+    "signal",
+    "element",
+    "thunderbird",
+    "geary",
+    "evolution",
+    "teams",
+    "zoom",
+    "chromium",
+    "chrome",
+    "firefox",
+    "brave",
+    "vivaldi",
+)
+
+_TRACKING_PARAM_EXACT: frozenset[str] = frozenset({
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "mc_eid",
+    "mc_cid",
+    "igsh",
+    "igshid",
+    "si",
+    "_hsenc",
+    "_hsmi",
+    "ref_src",
+    "ref_url",
+    "spm",
+    "yclid",
+    "wickedid",
+})
+
+
+def clipboard_config_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CLIPBOARD_CONFIG", "").strip()
+    if env:
+        return Path(env)
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "awnix" / "clipboard.json"
+
+
+def secret_marker_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env = os.environ.get("AWNIX_CLIPBOARD_SECRET_MARKER", "").strip()
+    if env:
+        return Path(env)
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and Path(rt).is_dir():
+        return Path(rt) / "awnix-clipboard-secret.json"
+    return Path(tempfile.gettempdir()) / f"awnix-clipboard-secret-{os.getuid()}.json"
+
+
+def load_clipboard_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CLIPBOARD_CONFIG)
+    p = clipboard_config_path(cfg_path)
+    if not p.is_file():
+        return cfg
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    if isinstance(raw.get("secret_guard"), bool):
+        cfg["secret_guard"] = raw["secret_guard"]
+    if isinstance(raw.get("strip_tracking_urls"), bool):
+        cfg["strip_tracking_urls"] = raw["strip_tracking_urls"]
+    ttl = raw.get("secret_ttl_seconds")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 5 <= ttl <= 600:
+        cfg["secret_ttl_seconds"] = ttl
+    return cfg
+
+
+def detect_secret(text: str) -> Optional[str]:
+    """Return a human-readable secret label if text looks like a credential/key, else None."""
+    if not text:
+        return None
+    for label, rx in _SECRET_PATTERNS:
+        if rx.search(text):
+            return label
+    return None
+
+
+def clean_tracking_url(text: str) -> Tuple[str, List[str]]:
+    """Strip tracking query params from a single HTTP(S) URL while preserving functional params."""
+    stripped = text.strip()
+    if not stripped or "\n" in stripped or " " in stripped:
+        return text, []
+    parsed = urllib.parse.urlsplit(stripped)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.query:
+        return text, []
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    kept: List[Tuple[str, str]] = []
+    removed: List[str] = []
+    for k, v in pairs:
+        kl = k.lower()
+        if kl.startswith("utm_") or kl in _TRACKING_PARAM_EXACT:
+            removed.append(k)
+        else:
+            kept.append((k, v))
+    if not removed:
+        return text, []
+    new_query = urllib.parse.urlencode(kept, doseq=True)
+    cleaned = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+    return cleaned, removed
+
+
+def _write_secret_marker(
+    digest: str,
+    kind: str,
+    ttl_seconds: int,
+    *,
+    marker_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Path:
+    mp = secret_marker_path(marker_path)
+    ts = time.time() if now is None else now
+    payload = {
+        "sha256": digest,
+        "kind": kind,
+        "created_at": ts,
+        "expires_at": ts + max(5, int(ttl_seconds)),
+        "warned_classes": [],
+    }
+    _atomic_write_text(mp, json.dumps(payload, indent=2) + "\n", label="secret-marker")
+    return mp
+
+
+def read_secret_marker(
+    *,
+    marker_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    mp = secret_marker_path(marker_path)
+    if not mp.is_file():
+        return None
+    try:
+        raw = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ts = time.time() if now is None else now
+    exp = _safe_float(raw.get("expires_at"), 0.0)
+    if exp <= ts:
+        try:
+            mp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return raw
+
+
+def check_focus_secret_warning(
+    window_class: str,
+    *,
+    marker_path: Optional[Path] = None,
+    notify_fn: Optional[Callable[[str, str], None]] = None,
+    now: Optional[float] = None,
+) -> Optional[str]:
+    """Warn if an active secret is on the clipboard when a chat/mail/browser window gains focus."""
+    wclass = (window_class or "").strip().lower()
+    if not wclass:
+        return None
+    if not any(tok in wclass for tok in _CHAT_MAIL_BROWSER_TOKENS):
+        return None
+    ts = time.time() if now is None else now
+    marker = read_secret_marker(marker_path=marker_path, now=ts)
+    if not marker:
+        return None
+    warned = marker.get("warned_classes")
+    warned_list = [str(x).lower() for x in warned] if isinstance(warned, list) else []
+    if wclass in warned_list:
+        return None
+    warned_list.append(wclass)
+    marker["warned_classes"] = warned_list
+    _atomic_write_text(
+        secret_marker_path(marker_path),
+        json.dumps(marker, indent=2) + "\n",
+        label="secret-marker",
+    )
+    remaining = max(1, int(round(_safe_float(marker.get("expires_at"), ts) - ts)))
+    kind = str(marker.get("kind") or "Secret")
+    title = "Secret on clipboard"
+    body = f"{kind} is active while focusing {window_class} — auto-clears in {remaining}s."
+    if notify_fn is not None:
+        notify_fn(title, body)
+    elif shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "awnix-clipboard", "-u", "normal", "-t", "5000", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    return body
+
+
+def expire_clipboard_secret(
+    expected_sha256: str,
+    *,
+    delay_seconds: float = 0.0,
+    marker_path: Optional[Path] = None,
+) -> bool:
+    """Clear the Wayland clipboard after delay_seconds ONLY if its SHA-256 still matches expected_sha256."""
+    if delay_seconds > 0:
+        time.sleep(delay_seconds)
+    cleared = False
+    wl_paste = shutil.which("wl-paste")
+    wl_copy = shutil.which("wl-copy")
+    if wl_paste and wl_copy and os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            proc = subprocess.run(
+                [wl_paste, "--no-newline"],
+                capture_output=True,
+                timeout=3.0,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0:
+                cur_digest = hashlib.sha256(proc.stdout).hexdigest()
+                if cur_digest == expected_sha256:
+                    subprocess.run([wl_copy, "--clear"], timeout=3.0, stdin=subprocess.DEVNULL, check=False)
+                    cleared = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    mp = secret_marker_path(marker_path)
+    try:
+        if mp.is_file():
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("sha256") == expected_sha256:
+                mp.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return cleared
+
 
 
 def resolve_data_dir(data_dir: Optional[Path] = None) -> Path:
@@ -178,12 +446,46 @@ def _prune_history(conn: sqlite3.Connection) -> None:
     )
 
 
-def store_text(text: str, data_dir: Optional[Path] = None) -> Optional[int]:
-    """Store clipboard text deduplicated by SHA-256; return row id or None if blank."""
+def store_text(
+    text: str,
+    data_dir: Optional[Path] = None,
+    *,
+    secret_guard: Optional[bool] = None,
+    secret_ttl: Optional[int] = None,
+    strip_tracking: Optional[bool] = None,
+    marker_path: Optional[Path] = None,
+    cfg_path: Optional[Path] = None,
+) -> Optional[int]:
+    """Store clipboard text deduplicated by SHA-256; return row id or None if blank/secret."""
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     if not text or not text.strip():
         return None
+    cfg = load_clipboard_config(cfg_path)
+    use_secret_guard = cfg["secret_guard"] if secret_guard is None else bool(secret_guard)
+    use_ttl = cfg["secret_ttl_seconds"] if secret_ttl is None else int(secret_ttl)
+    use_strip = cfg["strip_tracking_urls"] if strip_tracking is None else bool(strip_tracking)
+
     digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    if use_secret_guard:
+        secret_kind = detect_secret(text)
+        if secret_kind is not None:
+            _write_secret_marker(digest, secret_kind, use_ttl, marker_path=marker_path)
+            return None
+
+    # A non-secret copy supersedes any previous secret marker.
+    mp = secret_marker_path(marker_path)
+    if mp.is_file():
+        try:
+            mp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if use_strip:
+        cleaned, removed = clean_tracking_url(text)
+        if removed:
+            text = cleaned
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
     now = time.time()
     preview = _make_preview(text)
     conn = _connect(data_dir)
@@ -199,12 +501,23 @@ def store_text(text: str, data_dir: Optional[Path] = None) -> Optional[int]:
             """,
             (digest, text, preview, now, now),
         )
-        _prune_history(conn)
+        conn.execute(
+            """
+            DELETE FROM history
+            WHERE pinned = 0
+              AND id NOT IN (
+                  SELECT id FROM history WHERE pinned = 0
+                  ORDER BY updated_at DESC, id DESC LIMIT ?
+              )
+            """,
+            (MAX_HISTORY,),
+        )
         conn.commit()
         row = conn.execute("SELECT id FROM history WHERE sha256 = ?", (digest,)).fetchone()
         return int(row["id"]) if row else None
     finally:
         conn.close()
+
 
 
 def store_image_bytes(
@@ -714,6 +1027,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_clr = sub.add_parser("clear", help="clear unpinned clipboard history")
     p_clr.add_argument("--all", action="store_true", help="also delete pinned items")
 
+    p_cu = sub.add_parser("clean-url", help="strip tracking query params from a URL")
+    p_cu.add_argument("url", nargs="?", default=None)
+
+    p_cf = sub.add_parser("check-focus", help="warn if a secret is on clipboard when focusing a window class")
+    p_cf.add_argument("window_class")
+
+    p_ss = sub.add_parser("secret-status", help="report active ephemeral clipboard secret marker")
+    p_ss.add_argument("--json", action="store_true")
+
+    p_es = sub.add_parser("expire-secret", help="clear clipboard after delay if digest still matches")
+    p_es.add_argument("--sha256", required=True)
+    p_es.add_argument("--delay", type=float, default=60.0)
+
     p_notes = sub.add_parser("notes", help="manage persistent scratchpad and notes")
     nsub = p_notes.add_subparsers(dest="notes_cmd")
     pnl = nsub.add_parser("list")
@@ -777,6 +1103,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if delete_entry(args.id, data_dir=dd) else 1
     if args.cmd == "clear":
         clear_history(keep_pinned=not args.all, data_dir=dd)
+        return 0
+    if args.cmd == "clean-url":
+        raw_url = args.url if args.url is not None else sys.stdin.read().strip()
+        cleaned, _removed = clean_tracking_url(raw_url)
+        print(cleaned)
+        return 0
+    if args.cmd == "check-focus":
+        check_focus_secret_warning(args.window_class)
+        return 0
+    if args.cmd == "secret-status":
+        marker = read_secret_marker()
+        if args.json:
+            print(json.dumps(marker or {"active": False}, indent=2))
+        else:
+            print(marker["kind"] if marker else "none")
+        return 0
+    if args.cmd == "expire-secret":
+        expire_clipboard_secret(args.sha256, args.delay)
         return 0
     if args.cmd == "notes":
         if args.notes_cmd == "list":
