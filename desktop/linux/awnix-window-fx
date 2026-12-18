@@ -784,7 +784,13 @@ def handle_movewindowv2(
 
     if dest_special and not prev_special:
         if prev is not None:
-            engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
+            suppress_fx = (
+                str(ws_name or "").strip() == "special:desk-nudge-muted"
+                or prev.cls in IGNORED_CLASSES
+                or prev.title in IGNORED_TITLES
+            )
+            if not suppress_fx:
+                engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
             cache.upsert(
                 WindowBox(
                     address=prev.address,
@@ -798,7 +804,7 @@ def handle_movewindowv2(
                     workspace_name=ws_name,
                 )
             )
-            return "out"
+            return None if suppress_fx else "out"
         return None
 
     if not dest_special and prev_special:

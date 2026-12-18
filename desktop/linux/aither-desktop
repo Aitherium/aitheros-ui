@@ -2228,6 +2228,8 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
         try:
             raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
             want_avatar, want_fairy = _desk_display_prefs(h)
+            if _hypr_mutes_desk_avatar(h):
+                want_avatar = False
             target_hidden = not want_avatar
             target_comp = "both" if (want_avatar and want_fairy) else ("avatar" if want_avatar else "fairy")
             if isinstance(raw, dict) and (raw.get("avatarHidden") is not target_hidden or raw.get("companion") != target_comp):

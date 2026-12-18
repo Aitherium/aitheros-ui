@@ -1367,6 +1367,12 @@ function showOverlay({ focus = false } = {}) {
   // starts back up"). The hide is saved to desk-companion.json; only an explicit owner
   // action (focus:true) shows it again, and that clears the saved hide.
   if (!focus && avatarHiddenByOwner()) return;
+  // Never flash-open an avatar window that refreshTrayMenu() -> enforceActiveCharacterRating()
+  // will immediately hide 25 lines later (prevents a 6x/s openwindow/closewindow storm on Wayland).
+  if (!focus && typeof getActiveCharacter === "function" && typeof isHidden === "function") {
+    const activeChar = getActiveCharacter();
+    if (activeChar && isHidden(activeChar)) return;
+  }
   if (focus) setAvatarHiddenByOwner(false);
   if (!avatarRendererReady) {
     avatarPendingShow = true;
