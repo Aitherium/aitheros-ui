@@ -38,7 +38,11 @@ function awconnectDir({ env = process.env, home = os.homedir(), exists = fs.exis
   if (String((env && env.DESK_AWCONNECT) || "") === "0") return null;
   const candidates = [];
   if (env && env.DESK_AWCONNECT_DIR) candidates.push(String(env.DESK_AWCONNECT_DIR));
-  candidates.push(path.join(home, ".aither", "awconnect", "current"));
+  candidates.push(
+    path.join(home, ".aither", "awcopilot", "current"),
+    path.join(home, ".aither", "awconnect", "current"),
+    path.join(home, ".local", "share", "awconnect-awnix"),
+  );
   for (const dir of candidates) {
     if (dir && exists(path.join(dir, "manifest.json"))) return dir;
   }

@@ -10753,6 +10753,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // The same grant half backs files_ask, whose text goes to TokenGate
     // (TOKENGATE_URL overrides the default http://127.0.0.1:8172).
     const filesAgent = require("./files-access.cjs").createFilesAccess().agent;
+    const obscuraBridge = require("./obscura-bridge.cjs").createObscuraBridge();
+    const socialAutomation = require("./social-automation.cjs").createSocialAutomation();
     const mcpHandler = createDeskMcpHandler({
       filesAccess: filesAgent,
       systemInfo: sharedSystemMonitor().agent, // off Windows every system_* answers {ok:false, reason}
@@ -10819,9 +10821,22 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       onSpeak: ({ text, voice, speed }) => speakAloud(text, voice, speed, undefined, "mcp:speak"),
       swarm: (req) => swarmApi(req),
       onAsk: ({ question, timeoutMs }) => voiceAsk.ask(question, { timeoutMs }),
-      // The Aither Browser's agent tools: the take-over gate runs before any of them.
-      onBrowser: (action, args) => browserWindow.browserAgent({ askAgent: browserAskAgent })(action, args),
+      // The Aither Browser's agent tools: route to local Obscura stealth browser by default
+      // (owner 2026-12-04: retire Electron AitherBrowser), with graceful fallback to the
+      // legacy Electron browser window when explicitly enabled or when Obscura is offline.
+      onBrowser: async (action, args) => {
+        if (process.env.AITHER_USE_LEGACY_ELECTRON_BROWSER === "1" || action === "handoff") {
+          return browserWindow.browserAgent({ askAgent: browserAskAgent })(action, args);
+        }
+        const viaObscura = await obscuraBridge.browserFallback(action, args);
+        if (viaObscura && viaObscura.ok === false && /ECONNREFUSED|timeout/i.test(String(viaObscura.error || ""))) {
+          return browserWindow.browserAgent({ askAgent: browserAskAgent })(action, args);
+        }
+        return viaObscura;
+      },
       onChrome: (action, args) => chromeBridge.call(action, args),
+      onObscura: obscuraBridge,
+      onSocial: socialAutomation,
       // An agent asked (MCP desktop_open): a REQUEST trigger -- Do not disturb refuses it.
       // `app` (mcp-server.cjs validated it and refused the consent windows): the
       // desktop opens on that one window -- an agent brings the window to the owner.
@@ -10881,6 +10896,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       // awconnect's "Open in Aither Browser": a new tab of the OWNER's, never an
       // agent's -- sending a page here does not hand it to any agent.
       chromeBridge,
+      obscuraBridge,
+      socialAutomation,
       browserHandler: (url) => {
         const verdict = browserPolicy.sanitizeUrl(url);
         if (!verdict.ok) return { ok: false, error: verdict.reason };

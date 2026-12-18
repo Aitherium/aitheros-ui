@@ -208,6 +208,10 @@ function createDeskMcpServer({
   onBrowser = null,
   // The owner's OWN Chrome through awconnect (chrome-bridge.cjs call): (action, args) => verdict.
   onChrome = null,
+  // Native Obscura MCP bridge (obscura-bridge.cjs): { status, call, syncSession }.
+  onObscura = null,
+  // Local X engagement, posting, and GrokBot automation bridge (social-automation.cjs).
+  onSocial = null,
   // Test/override seam for cast_describe (see describeCast). Production never
   // sets this — cast-config resolves CAST_FILE() itself (app.getPath("userData"),
   // or DESK_CAST_FILE).
@@ -1064,6 +1068,139 @@ function createDeskMcpServer({
       inputSchema: { ...tabArg, ...target, checked: z.boolean() },
       annotations: ann(false),
     }, async ({ tab, ref, selector, checked }) => chromeResult(await onChrome("check", { tab, ref, selector, checked })));
+    server.registerTool("chrome_export_session", {
+      title: "Export a site's session from Chrome via awcopilot",
+      description: "Ask awcopilot to export session cookies for a single domain (e.g. x.com) to sync into local Obscura. " +
+        "Returns summary metadata only when used via obscura_sync_from_chrome.",
+      inputSchema: {
+        domain: z.string().min(3).max(253).describe("Target cookie domain, e.g. x.com or grok.com."),
+        reason: z.string().min(1).max(160).optional().describe("Short explanation shown to the owner."),
+      },
+      annotations: ann(false),
+    }, async ({ domain, reason }) => chromeResult(await onChrome("export_session", { domain, reason: reason || `Sync ${domain} session` })));
+  }
+
+  if (onObscura != null) {
+    const obscuraResult = (result) => ({
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      isError: result?.ok === false,
+    });
+    const oAnn = (readOnly) => ({ readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: true });
+    server.registerTool("obscura_status", {
+      title: "Local Obscura stealth browser status",
+      description: "Check local Obscura MCP reachability, open tabs, cookie domain counts, and X/Grok session availability (never leaks cookie values).",
+      annotations: oAnn(true),
+    }, async () => obscuraResult(await onObscura.status()));
+    server.registerTool("obscura_call", {
+      title: "Invoke an Obscura stealth browser tool",
+      description: "Call an allowlisted Obscura MCP tool (browser_navigate, browser_snapshot, browser_markdown, browser_click, browser_fill, browser_evaluate, browser_tab_list, etc.).",
+      inputSchema: {
+        tool: z.string().min(1).max(64).describe("Obscura MCP tool name, e.g. browser_navigate or browser_snapshot."),
+        args: z.record(z.string(), z.unknown()).optional().describe("Arguments object passed to the Obscura tool."),
+      },
+      annotations: oAnn(false),
+    }, async ({ tool, args }) => obscuraResult(await onObscura.call(tool, args || {})));
+    if (onChrome != null) {
+      server.registerTool("obscura_sync_from_chrome", {
+        title: "Sync a live Chrome session into Obscura via awcopilot",
+        description: "Exports cookies for one site (e.g. x.com or grok.com) from the owner's Chromium via awcopilot and imports them into local Obscura + local X session state.",
+        inputSchema: {
+          domain: z.string().min(3).max(253).default("x.com").describe("Site domain to sync, e.g. x.com."),
+          reason: z.string().max(160).optional().describe("Short explanation for the owner."),
+          verify_url: z.string().max(512).optional().describe("Optional URL (e.g. https://x.com/home) to verify the imported session."),
+        },
+        annotations: oAnn(false),
+      }, async ({ domain, reason, verify_url }) => {
+        const exported = await onChrome("export_session", {
+          domain,
+          reason: reason || `Sync ${domain} session into Obscura`,
+        });
+        if (!exported || exported.ok === false) return obscuraResult(exported || { ok: false, error: "chrome export failed" });
+        const state = exported.state || { cookies: exported.cookies || [], origins: exported.origins || [] };
+        return obscuraResult(await onObscura.syncSession(state, {
+          domainFilter: domain,
+          verifyUrl: verify_url || "",
+          persistLocal: true,
+        }));
+      });
+    }
+  }
+
+  if (onSocial != null) {
+    const socialResult = (result) => ({
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      isError: result?.ok === false,
+    });
+    const sAnn = (readOnly) => ({ readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: true });
+    server.registerTool("x_status", {
+      title: "X automation, Obscura, and GrokBot status",
+      description: "Inspect live X session health, Obscura stealth browser availability, GrokBot backends, and local outbox queue counts.",
+      annotations: sAnn(true),
+    }, async () => socialResult(await onSocial.status()));
+    server.registerTool("x_engage_feed", {
+      title: "Run bounded X home-feed engagement pass",
+      description: "Scrolls X home feed over local Obscura, scores candidates via local LLM / GrokBot, and runs bounded replies/likes/follows. Defaults to dry_run=true.",
+      inputSchema: {
+        dry_run: z.boolean().default(true).describe("Preview candidate scoring and drafted replies without clicking like/reply/follow."),
+        max_actions: z.number().int().min(1).max(25).optional().describe("Max actions for this pass."),
+        handle: z.string().max(64).optional().describe("Self X handle (without @) to avoid self-replies."),
+      },
+      annotations: sAnn(false),
+    }, async ({ dry_run, max_actions, handle }) => socialResult(await onSocial.engage({ dry_run, max_actions, handle })));
+    server.registerTool("x_compose_post", {
+      title: "Compose a guarded X post",
+      description: "Draft a concise X post using AitherZeal or GrokBot (optionally grounded in live Obscura X search) and run x_content_guard.",
+      inputSchema: {
+        topic: z.string().min(1).max(400).describe("Topic or idea for the post."),
+        use_grok: z.boolean().default(false).describe("Draft via GrokBot / xAI backend when available."),
+        research_query: z.string().max(200).optional().describe("Optional live X search query to ground the draft."),
+      },
+      annotations: sAnn(true),
+    }, async ({ topic, use_grok, research_query }) => socialResult(await onSocial.compose({ topic, use_grok, research_query })));
+    server.registerTool("x_post_now", {
+      title: "Publish or enqueue an X post",
+      description: "Guard and publish an X post via Obscura (or enqueue into the local outbox for awcopilot). Defaults to dry_run=true.",
+      inputSchema: {
+        text: z.string().min(1).max(4000).describe("Post text to guard and publish."),
+        dry_run: z.boolean().default(true).describe("Validate and preview without publishing."),
+        enqueue_only: z.boolean().default(false).describe("Save to the local outbox queue instead of posting immediately."),
+      },
+      annotations: sAnn(false),
+    }, async ({ text, dry_run, enqueue_only }) => socialResult(await onSocial.post({ text, dry_run, enqueue_only })));
+    server.registerTool("grok_status", {
+      title: "GrokBot bridge status",
+      description: "Check xAI API / OAuth, local LLM fallback, Obscura grok.com session, webhook config, and local outbox queue.",
+      annotations: sAnn(true),
+    }, async () => socialResult(await onSocial.grokStatus()));
+    server.registerTool("grok_research", {
+      title: "Live X topic research via Obscura + GrokBot",
+      description: "Search live X posts over Obscura stealth browser and return structured posts + synthesis.",
+      inputSchema: {
+        query: z.string().min(1).max(200).describe("X search query."),
+        limit: z.number().int().min(1).max(30).default(10).describe("Max posts to extract."),
+      },
+      annotations: sAnn(true),
+    }, async ({ query, limit }) => socialResult(await onSocial.grokResearch({ query, limit })));
+    server.registerTool("grok_ask", {
+      title: "Ask GrokBot (xAI / local LLM fallback)",
+      description: "Query Grok via xAI OAuth/API with automatic fallback to local AitherZeal inference.",
+      inputSchema: {
+        prompt: z.string().min(1).max(4000).describe("Prompt for GrokBot."),
+        system: z.string().max(1000).optional().describe("Optional system prompt."),
+        use_x_search: z.boolean().default(false).describe("Enable live X search grounding when on xAI API."),
+      },
+      annotations: sAnn(true),
+    }, async ({ prompt, system, use_x_search }) => socialResult(await onSocial.grokAsk({ prompt, system, use_x_search })));
+    server.registerTool("grok_webhook_send", {
+      title: "Send a signed outbound GrokBot webhook",
+      description: "Emit a signed JSON event to the configured GrokBot webhook URL (refuses non-global SSRF targets).",
+      inputSchema: {
+        event: z.string().min(1).max(80).describe("Event name, e.g. x.post.published or feed.digest."),
+        data: z.record(z.string(), z.unknown()).describe("Event payload object."),
+        url: z.string().max(512).optional().describe("Optional explicit https:// webhook URL override."),
+      },
+      annotations: sAnn(false),
+    }, async ({ event, data, url }) => socialResult(await onSocial.grokWebhook({ event, data, url })));
   }
 
   if (onBrowser != null) {

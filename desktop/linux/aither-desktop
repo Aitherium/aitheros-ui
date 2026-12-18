@@ -2355,12 +2355,21 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
     desk_pid = _find_awdesk_main_pid()
-    # If a stale /opt/awdesk/desk is running while a newer user overlay exists, upgrade it.
+    # If a stale /opt/awdesk/desk is running while a newer user overlay exists,
+    # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it.
     stale_exe = False
     if desk_pid is not None:
         try:
             running_exe = (Path(f"/proc/{desk_pid}/cmdline").read_bytes().split(b"\x00")[0]).decode("utf-8", "ignore")
-            stale_exe = bool(running_exe and running_exe != str(desk_bin))
+            real_exe = ""
+            try:
+                real_exe = os.readlink(f"/proc/{desk_pid}/exe")
+            except OSError:
+                pass
+            stale_exe = bool(
+                (running_exe and running_exe != str(desk_bin))
+                or real_exe.endswith(" (deleted)")
+            )
         except OSError:
             pass
 
@@ -2388,14 +2397,28 @@ def _ensure_headless_awdesk_bridge() -> bool:
     env = _hypr_env()
     env.setdefault("DISPLAY", ":0")
     env["AWDESK_NO_UPDATE"] = "1"
+    env.setdefault("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000")
     _wa_e, _wf_e = _desk_display_prefs()
     env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
+    launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
+    if shutil.which("systemd-run"):
+        # Place awdesk in its own transient user scope so restarting aither-desktop.service
+        # never logs leftover cgroup processes or kills an active :47931 bridge.
+        scope_cmd = [
+            "systemd-run", "--user", "--scope", "--quiet",
+            f"--unit=awdesk-headless-{int(time.time())}",
+            "--description=AitherOS awdesk headless bridge (:47931)",
+            "--",
+            *launch_cmd,
+        ]
+    else:
+        scope_cmd = launch_cmd
     try:
         with open("/tmp/awdesk-headless.log", "ab") as lf:
             proc = subprocess.Popen(
-                [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"],
+                scope_cmd,
                 env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
             )
             _LAST_AWDESK_CONVERGED_PID = proc.pid
@@ -3322,7 +3345,7 @@ def apply_customer_tenant_hygiene(binfo: Dict[str, Any], *, home: Optional[Path]
                                     it["match"] = portal_url.replace("https://", "").replace("http://", "").split("/")[0]
                                 else:
                                     it["label"] = f"{brand_name} Desk"
-                                    it["cmd"] = "/usr/bin/awdesk"
+                                    it["cmd"] = "~/.local/bin/awdesk"
                                     it["color"] = accent
                                     it["match"] = "Desk"
                                 changed = True

@@ -13,6 +13,7 @@ const path = require("node:path");
 // overrides; the aitheros launcher passes what pickPort() actually found free.
 const DEFAULT_PORT = 47931;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_SESSION_BODY_BYTES = 1024 * 1024;
 const TRUSTED_ORIGIN =
   /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|codex-app:\/\/[A-Za-z0-9._~-]*)$/i;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -623,14 +624,14 @@ function jsonRpcError(response, status, code, message) {
   );
 }
 
-function readJsonBody(request) {
+function readJsonBody(request, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let bytes = 0;
     const chunks = [];
 
     request.on("data", (chunk) => {
       bytes += chunk.length;
-      if (bytes > MAX_BODY_BYTES) {
+      if (bytes > maxBytes) {
         const error = new Error("Request body is too large");
         error.code = "BODY_TOO_LARGE";
         reject(error);
@@ -640,7 +641,7 @@ function readJsonBody(request) {
       chunks.push(chunk);
     });
     request.on("end", () => {
-      if (bytes > MAX_BODY_BYTES) return;
+      if (bytes > maxBytes) return;
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch {
@@ -700,6 +701,10 @@ function createBridgeServer({
   // (agents driving an owner-APPROVED Chrome tab). The pinned extension ONLY: a
   // local page or process answering here could feed an agent forged page content.
   chromeBridge = null,
+  // Native loopback bridge to local Obscura MCP (:3000) (obscura-bridge.cjs).
+  obscuraBridge = null,
+  // Local X feed engagement, posting, and GrokBot automation bridge (social-automation.cjs).
+  socialAutomation = null,
   commandsHandler = null,
   deskGatePath = undefined,
   grantVerifier = null,
@@ -1402,6 +1407,215 @@ function createBridgeServer({
           response.writeHead(status, { "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
         });
+      return;
+    }
+
+    if (request.url === "/chrome/status") {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      if (chromeBridge == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "chrome bridge unavailable" }));
+        return;
+      }
+      if (request.method !== "GET") {
+        response.writeHead(405, { ...cors, allow: "GET" });
+        response.end();
+        return;
+      }
+      response.writeHead(200, { ...cors, "content-type": "application/json" });
+      const chromeSt = typeof chromeBridge.status === "function"
+        ? chromeBridge.status()
+        : { connected: Boolean(typeof chromeBridge.connected === "function" && chromeBridge.connected()) };
+      response.end(JSON.stringify({ ok: true, ...chromeSt }));
+      return;
+    }
+
+    if (
+      request.url === "/obscura/status"
+      || request.url === "/obscura/call"
+      || request.url === "/obscura/sync-session"
+      || request.url === "/obscura/sync-from-chrome"
+    ) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization",
+        });
+        response.end();
+        return;
+      }
+      if (obscuraBridge == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "obscura bridge unavailable" }));
+        return;
+      }
+      const replyJson = (resObj) => {
+        if (response.headersSent) return;
+        const ok = !resObj || resObj.ok !== false;
+        response.writeHead(ok ? 200 : 400, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(resObj ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        if (response.headersSent) return;
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+      };
+      if (request.url === "/obscura/status") {
+        if (request.method !== "GET") {
+          response.writeHead(405, { ...cors, allow: "GET" });
+          response.end();
+          return;
+        }
+        Promise.resolve().then(() => obscuraBridge.status()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.method !== "POST") {
+        response.writeHead(405, { ...cors, allow: "POST" });
+        response.end();
+        return;
+      }
+      if (request.url === "/obscura/call") {
+        readJsonBody(request)
+          .then((body) => obscuraBridge.call(String(body?.tool || ""), body?.args && typeof body.args === "object" ? body.args : {}))
+          .then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/obscura/sync-session") {
+        readJsonBody(request, MAX_SESSION_BODY_BYTES)
+          .then((body) => {
+            const rawState = body?.state ?? body;
+            return obscuraBridge.syncSession(rawState, {
+              domainFilter: typeof body?.domainFilter === "string" ? body.domainFilter : "",
+              verifyUrl: typeof body?.verifyUrl === "string" ? body.verifyUrl : "",
+              persistLocal: body?.persistLocal !== false,
+            });
+          })
+          .then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/obscura/sync-from-chrome") {
+        if (chromeBridge == null) {
+          response.writeHead(404, { ...cors, "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: "chrome bridge unavailable" }));
+          return;
+        }
+        readJsonBody(request)
+          .then(async (body) => {
+            const domain = typeof body?.domain === "string" ? body.domain.trim() : "x.com";
+            const reason = typeof body?.reason === "string" && body.reason.trim()
+              ? body.reason.trim().slice(0, 160)
+              : `Sync ${domain || "browser"} session into local Obscura`;
+            const exported = await chromeBridge.call("export_session", { domain, reason });
+            if (!exported || exported.ok === false) return exported || { ok: false, error: "chrome export failed" };
+            const state = exported.state || { cookies: exported.cookies || [], origins: exported.origins || [] };
+            return obscuraBridge.syncSession(state, {
+              domainFilter: domain,
+              verifyUrl: typeof body?.verifyUrl === "string" ? body.verifyUrl : "",
+              persistLocal: body?.persistLocal !== false,
+            });
+          })
+          .then(replyJson, replyErr);
+        return;
+      }
+    }
+
+    if (request.url && request.url.startsWith("/social/")) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin ? { "access-control-allow-origin": origin, vary: "Origin" } : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type, authorization, x-grokbot-signature",
+        });
+        response.end();
+        return;
+      }
+      if (socialAutomation == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "social automation bridge unavailable" }));
+        return;
+      }
+      const replyJson = (resObj) => {
+        if (response.headersSent) return;
+        const statusCode = resObj && typeof resObj.status === "number"
+          ? resObj.status
+          : (!resObj || resObj.ok !== false ? 200 : 400);
+        response.writeHead(statusCode, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify(resObj ?? { ok: true }));
+      };
+      const replyErr = (error) => {
+        if (response.headersSent) return;
+        const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+        response.writeHead(status, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+      };
+      if (request.url === "/social/status") {
+        if (request.method !== "GET") {
+          response.writeHead(405, { ...cors, allow: "GET" });
+          response.end();
+          return;
+        }
+        Promise.resolve().then(() => socialAutomation.status()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.url === "/social/grok/status") {
+        if (request.method !== "GET") {
+          response.writeHead(405, { ...cors, allow: "GET" });
+          response.end();
+          return;
+        }
+        Promise.resolve().then(() => socialAutomation.grokStatus()).then(replyJson, replyErr);
+        return;
+      }
+      if (request.method !== "POST") {
+        response.writeHead(405, { ...cors, allow: "POST" });
+        response.end();
+        return;
+      }
+      const socialRoutes = {
+        "/social/engage": (b) => socialAutomation.engage(b),
+        "/social/compose": (b) => socialAutomation.compose(b),
+        "/social/post": (b) => socialAutomation.post(b),
+        "/social/grok/research": (b) => socialAutomation.grokResearch(b),
+        "/social/grok/ask": (b) => socialAutomation.grokAsk(b),
+        "/social/grok/webhook": (b) => socialAutomation.grokWebhook(b),
+        "/social/grok/inbound": (b) => socialAutomation.grokInbound(b, String(request.headers["x-grokbot-signature"] || "")),
+        "/social/grok/config": (b) => socialAutomation.grokConfig(b),
+      };
+      const handler = socialRoutes[request.url];
+      if (!handler) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: `unknown social route: ${request.url}` }));
+        return;
+      }
+      readJsonBody(request).then(handler).then(replyJson, replyErr);
       return;
     }
 
