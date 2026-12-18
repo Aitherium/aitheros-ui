@@ -1382,6 +1382,7 @@ class MultiTouchPinchTracker:
 
     def __init__(self, resizer: PinchResizer | None = None) -> None:
         self.resizer = resizer if resizer is not None else PinchResizer()
+        self._last_4f_ts = -1e9
         self.reset()
 
     def reset(self) -> None:
@@ -1516,12 +1517,18 @@ class MultiTouchPinchTracker:
             self.resizer.end(sc, 0.0)
             result = "3f_end"
         elif f >= 4:
+            ts = time.monotonic() if now is None else float(now)
             print(f"[gesture] mt_pinch_end 4F scale={sc:.2f}", flush=True)
+            if (ts - self._last_4f_ts) < 1.5:
+                self.reset()
+                return None
             if sc <= 0.78:
+                self._last_4f_ts = ts
                 if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
                     hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
                 result = "4f_in"
             elif sc >= 1.22:
+                self._last_4f_ts = ts
                 _osd("✦ Toggle Clean Desktop")
                 hypr_dispatch("exec", f"{_bin('aither-desktop')} toggle-layout")
                 result = "4f_out"

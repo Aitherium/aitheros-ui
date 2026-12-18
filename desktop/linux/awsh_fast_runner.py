@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import runpy
+import shutil
 import sys
 import threading
 import time
@@ -78,9 +79,24 @@ _VOICE_COMPACT_SYSTEM_PROMPT = (
     "Voice rules: reply in 1-3 crisp spoken sentences, zero markdown, zero filler, zero internal [INTENT]/[PLAN]/[CREATE] headers. "
     "Sight rule: NEVER claim you see David, a gesture, or his screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present. "
     "Tool rule: ONLY call tools when asked to check, inspect, run, search, or modify live system state; answer general, math, or conversational questions directly. "
-    "Order when tools ARE needed: (1) shell_exec / recall (for live camera or screen look, curl http://127.0.0.1:9447/vision/look; for apps, awnix-apps), (2) aither_find_tools + aither_call, (3) web_search / decide."
+    "Order when tools ARE needed: (1) shell_exec / recall (for live camera or screen look, curl http://127.0.0.1:9447/vision/look; for apps, awnix-apps; CLI binaries on PATH like awgit, git, gh, adk, awsh, awm, awrise, systemctl, podman MUST be run via shell_exec, NEVER called directly as tool names), (2) aither_find_tools + aither_call, (3) web_search / decide."
 )
 _VOICE_SPINE_TOOLS = ("shell_exec", "aither_find_tools", "aither_call", "web_search", "recall", "decide")
+_CLI_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+
+def _unknown_tool_cli_hint(name: str) -> str | None:
+    """When a model calls a CLI binary (e.g. 'awgit') directly as a tool name, tell it to use shell_exec."""
+    n = (name or "").strip()
+    if not n or not _CLI_TOOL_NAME_RE.match(n):
+        return None
+    resolved = shutil.which(n)
+    if not resolved:
+        return None
+    return (
+        f"Unknown tool: {n}. '{n}' IS installed at {resolved} — run it via "
+        f"shell_exec(command=\"{n} ...\") instead of calling '{n}' as a direct tool name."
+    )
 
 _N_CTX_CACHE: dict = {"n_ctx": 32768, "ts": 0.0, "model": _REAL_MODEL_NAME}
 
@@ -343,7 +359,7 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
                     text = text.rstrip() + (
                         "\nSOLVER DOCTRINE: Local-first progressive discovery. NEVER claim no visibility, "
                         "no access, or no memory without calling a tool first. Order: (1) shell_exec/read_file/recall "
-                        "(for desktop apps use `awnix-apps`; for live camera/screen look use `curl -s http://127.0.0.1:9447/vision/look -H 'Content-Type: application/json' -d '{\"source\":\"camera\",\"prompt\":\"...\"}'`), "
+                        "(for desktop apps use `awnix-apps`; CLI binaries on PATH like `awgit`, `git`, `gh`, `adk`, `awsh`, `awm`, `awrise` MUST be run via `shell_exec`, never as standalone tool names; for live camera/screen look use `curl -s http://127.0.0.1:9447/vision/look -H 'Content-Type: application/json' -d '{\"source\":\"camera\",\"prompt\":\"...\"}'`), "
                         "(2) aither_find_tools + aither_call across 2,000+ platform tools, (3) web_search/delegate. "
                         "Verify live facts and answer concisely."
                     )
@@ -976,6 +992,28 @@ def _install_patches() -> None:
                 _adk_crystal.Crystal.crystallize = _bg_crystallize
         except Exception as exc:
             logger.debug("[awsh-fastpath] async crystallize patch skipped: %s", exc)
+
+    # If a local model hallucinates a direct tool call for an installed CLI binary
+    # (e.g. tool="awgit"), return an explicit shell_exec self-correction hint instead of
+    # bare "Unknown tool: awgit" so the model runs it via shell_exec instead of falsely
+    # claiming the CLI is not installed on awnix.
+    try:
+        import adk.tools as _adk_tools
+        _TR = getattr(_adk_tools, "ToolRegistry", None)
+        _orig_tr_exec = getattr(_TR, "_execute", None) if _TR is not None else None
+        if callable(_orig_tr_exec) and not getattr(_orig_tr_exec, "_awnix_cli_hint_patched", False):
+            async def _hinted_tr_execute(self, name: str, arguments: dict, auth):
+                text, error_kind = await _orig_tr_exec(self, name, arguments, auth)
+                if error_kind == "unknown_tool":
+                    hint = _unknown_tool_cli_hint(name)
+                    if hint:
+                        return json.dumps({"error": hint, "installed_cli": shutil.which(name), "use_tool": "shell_exec"}), error_kind
+                return text, error_kind
+
+            _hinted_tr_execute._awnix_cli_hint_patched = True  # type: ignore[attr-defined]
+            _TR._execute = _hinted_tr_execute
+    except Exception as exc:
+        logger.debug("[awsh-fastpath] unknown-tool CLI hint wrapper skipped: %s", exc)
 
     try:
         import adk.extension_id as _ext_id
