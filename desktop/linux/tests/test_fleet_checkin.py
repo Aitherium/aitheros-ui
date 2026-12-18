@@ -78,6 +78,9 @@ def test_pull_converge_idempotent_and_selective_reload(tmp_path: Path, monkeypat
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
 
     systemctl_calls: List[List[str]] = []
     service_active = {"aither-one.service": False}
@@ -106,7 +109,7 @@ def test_pull_converge_idempotent_and_selective_reload(tmp_path: Path, monkeypat
     )
     assert rc1 == 0
     assert rec1["status"] == "converged"
-    assert len(rec1["changed_files"]) == 11
+    assert len(rec1["changed_files"]) == 10
     assert rec1["openaw_pack"]["version"] == "0.3.1"
     assert "daemon-reload" in rec1["reloaded_units"]
     assert "aither-one.service" in rec1["reloaded_units"]
@@ -219,6 +222,9 @@ def test_checkin_converges_fairy_voice_and_hypr_rules(tmp_path: Path, monkeypatc
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
 
     restarted: List[str] = []
 
@@ -653,6 +659,9 @@ def test_waybar_jsonc_syncs_config_jsonc_in_dual_mode_only(tmp_path: Path, monke
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
     monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "systemctl" else None)
 
     # 1. Dual-bar mode: syncs BOTH waybar.jsonc and config.jsonc (pure LF) and restarts awnix-waybar-top.service
@@ -749,6 +758,9 @@ def test_single_bar_legacy_config_migrates_to_omni_pills(tmp_path: Path, monkeyp
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
     monkeypatch.setattr(mod.shutil, "which", lambda cmd: None)
 
     rc, rec = mod.run_checkin(trigger="manual", home=fake_home, heartbeat_fn=lambda u, r, t: (True, "http_200"))
@@ -983,6 +995,9 @@ def test_remote_https_pack_fetch_auth_degradation_and_tar_safety(tmp_path: Path,
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
     monkeypatch.delenv("AITHER_API_TOKEN", raising=False)
 
     # 1. Missing auth.json degrades packs cleanly to degraded_no_auth while UI still converges!
@@ -1245,6 +1260,9 @@ def test_checkin_converges_voice_remote_and_mesh_pill(tmp_path: Path, monkeypatc
     monkeypatch.setenv("AITHER_UI_REPO", str(bare))
     monkeypatch.setenv("AITHER_UI_BRANCH", "main")
     monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    # Isolate from host-installed `agy` binary so changed_files count matches CI runners regardless of host PATH.
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
     monkeypatch.setattr(mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "systemctl" else None)
 
     rc, rec = mod.run_checkin(
