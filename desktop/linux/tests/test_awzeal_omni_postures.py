@@ -88,3 +88,121 @@ def test_fleet_checkin_includes_omni_units_and_respects_postures() -> None:
     assert 'awzeal_posture == "skydive-4b-omni"' in src
     assert 'awzeal_posture == "zeal-35b-128e-omni"' in src
     assert 'engine_name == "llama-server"' in src
+
+
+def test_posture_switch_syncs_awsh_configs_and_evicts_stale_cache(tmp_path: Path) -> None:
+    import yaml
+
+    script = LINUX_DIR / "awzeal-model-posture"
+    local_copy = tmp_path / "awzeal-model-posture"
+    local_copy.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
+    local_copy.chmod(0o755)
+
+    aither_home = tmp_path / ".aither"
+    tui_dir = aither_home / "tui"
+    tui_dir.mkdir(parents=True)
+    (aither_home / "config.json").write_text(json.dumps({"model": "aitherzeal-35b-5070"}), encoding="utf-8")
+    (aither_home / "awsh-llm-resolved.env").write_text(
+        "AITHER_LLM_URL=http://127.0.0.1:10000/v1\n"
+        "AITHER_LLM_MODEL=aitherzeal-35b-5070\n"
+        "AWNIX_DISPLAY_MODEL=aitherzeal-35b-5070\n"
+        "AWVISION_MODEL=aitherzeal-35b-5070\n",
+        encoding="utf-8",
+    )
+    (tui_dir / "config.yaml").write_text(
+        yaml.safe_dump({
+            "model": {"provider": "custom:local-awzeal-10000", "base_url": "http://127.0.0.1:10000/v1", "default": "aitherzeal-35b-5070"},
+            "custom_providers": [{
+                "name": "Local awzeal-d (:10000)",
+                "base_url": "http://127.0.0.1:10000/v1",
+                "model": "aitherzeal-35b-5070",
+                "models": {"aitherzeal-35b-5070": {}, "aitherzeal-35b": {}},
+            }],
+        }, sort_keys=False),
+        encoding="utf-8",
+    )
+    (tui_dir / "provider_models_cache.json").write_text(
+        json.dumps({
+            "custom:http://127.0.0.1:10000/v1#abc": {"models": ["aitherzeal-35b-5070"]},
+            "google-ai-ultra": {"models": ["gemini-4-hydrogen"]},
+        }),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(tmp_path),
+        "AITHER_HOME": str(aither_home),
+        "AWZEAL_MODEL_DIR": str(tmp_path / "models"),
+        "AWPOOL_STATE_FILE": str(tmp_path / ".config" / "aither" / "active-posture.json"),
+        "AWZEAL_SKIP_SYSTEMCTL": "1",
+        "AWZEAL_SKIP_WAYBAR_SIGNAL": "1",
+    })
+    subprocess.run([str(local_copy), "set", "skydive-4b-omni"], env=env, capture_output=True, text=True, check=True)
+
+    assert json.loads((aither_home / "config.json").read_text(encoding="utf-8"))["model"] == "aitherbits-4b-v3-omni"
+    renv = (aither_home / "awsh-llm-resolved.env").read_text(encoding="utf-8")
+    assert "AITHER_LLM_MODEL=aitherbits-4b-v3-omni" in renv
+    assert "AWNIX_DISPLAY_MODEL=aitherbits-4b-v3-omni" in renv
+    assert "AWVISION_MODEL=aitherbits-4b-v3-omni" in renv
+    tcfg = yaml.safe_load((tui_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert tcfg["model"]["default"] == "aitherbits-4b-v3-omni"
+    assert tcfg["custom_providers"][0]["model"] == "aitherbits-4b-v3-omni"
+    assert list(tcfg["custom_providers"][0]["models"].keys()) == ["aitherbits-4b-v3-omni"]
+    pcache = json.loads((tui_dir / "provider_models_cache.json").read_text(encoding="utf-8"))
+    assert not any("127.0.0.1:10000" in k for k in pcache)
+    assert "google-ai-ultra" in pcache
+
+
+def test_aither_tui_and_resolve_llm_env_never_hardcode_unavailable_aitherzeal(tmp_path: Path) -> None:
+    import importlib.machinery
+    import importlib.util
+    import sys
+    import yaml
+
+    resolve_src = (LINUX_DIR / "awnix-resolve-llm-env").read_text(encoding="utf-8")
+    assert 'LLM_MODEL="aitherzeal-35b"' not in resolve_src
+    assert 'LLM_MODEL="aitherzeal-35b-dgx"' not in resolve_src
+    assert "aitherzeal-35b-5070" not in resolve_src
+
+    loader = importlib.machinery.SourceFileLoader("aither_tui_reconcile_test", str(LINUX_DIR / "aither-tui"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+
+    tui_dir = tmp_path / ".aither" / "tui"
+    tui_dir.mkdir(parents=True)
+    cfg_path = tui_dir / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({
+            "model": {
+                "provider": "custom:local-awzeal-10000",
+                "base_url": "http://127.0.0.1:10000/v1",
+                "default": "aitherzeal-35b-5070",
+            },
+            "custom_providers": [{
+                "name": "Local awzeal-d (:10000)",
+                "base_url": "http://127.0.0.1:10000/v1",
+                "model": "aitherzeal-35b-5070",
+                "models": {"aitherzeal-35b-5070": {}, "aitherzeal-35b": {}},
+            }],
+        }, sort_keys=False),
+        encoding="utf-8",
+    )
+    tenant = {"skin": "aither", "plugins": ["aitheros", "wesyn"]}
+    endpoint = {
+        "label": "Local awzeal-d (:10000)",
+        "base_url": "http://127.0.0.1:10000/v1",
+        "root_url": "http://127.0.0.1:10000",
+        "model": "aitherbits-4b-v3-omni",
+        "models": ["aitherbits-4b-v3-omni"],
+        "ssl_verify": True,
+        "live": True,
+    }
+    mod.ensure_config(home=tmp_path, tenant=tenant, endpoint=endpoint)
+    reconciled = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert reconciled["model"]["default"] == "aitherbits-4b-v3-omni"
+    assert reconciled["custom_providers"][0]["model"] == "aitherbits-4b-v3-omni"
+    assert list(reconciled["custom_providers"][0]["models"].keys()) == ["aitherbits-4b-v3-omni"]

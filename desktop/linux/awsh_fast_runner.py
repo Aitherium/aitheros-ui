@@ -31,7 +31,24 @@ import urllib.request
 
 logger = logging.getLogger("awsh.fastpath")
 
-_REAL_MODEL_NAME = os.environ.get("AWNIX_DISPLAY_MODEL", "aitherzeal-35b")
+def _resolve_default_display_model() -> str:
+    for k in ("AWNIX_DISPLAY_MODEL", "AITHER_LLM_MODEL"):
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            return v
+    try:
+        mp = os.path.expanduser("~/.aither/model-posture.json")
+        if os.path.isfile(mp):
+            with open(mp, encoding="utf-8") as fh:
+                mid = str((json.load(fh) or {}).get("model_id") or "").strip()
+                if mid:
+                    return mid
+    except Exception:
+        pass
+    return "default"
+
+
+_REAL_MODEL_NAME = _resolve_default_display_model()
 
 _TRIVIAL_RE = re.compile(
     r"^(?:hi+|hello+|hey+|yo+|sup|ping|test|ok|okay|k|thanks|thank you|thx|ty|bye|goodbye|"

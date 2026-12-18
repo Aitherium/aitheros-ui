@@ -48,26 +48,53 @@ LOCAL_OK="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f1)"
 LOCAL_MODEL="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f2)"
 LOCAL_HAS_VISION="$(printf '%s' "$LOCAL_INFO" | cut -d'|' -f3)"
 
+probe_remote_model() {
+  python3 - "$1" << 'PY' 2>/dev/null || true
+import json, sys, urllib.request
+base = sys.argv[1].rstrip("/")
+try:
+    with urllib.request.urlopen(f"{base}/v1/models", timeout=1.5) as r:
+        doc = json.loads(r.read().decode("utf-8", errors="replace"))
+    data = doc.get("data") if isinstance(doc, dict) else []
+    fallback = ""
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or "embed" in mid.lower():
+            continue
+        if mid.lower() != "default":
+            print(mid)
+            raise SystemExit(0)
+        if not fallback:
+            fallback = mid
+    if fallback:
+        print(fallback)
+except Exception:
+    pass
+PY
+}
+
 if [ "$LOCAL_OK" = "1" ]; then
   LLM_URL="http://127.0.0.1:10000/v1"
   LLM_BASE="http://127.0.0.1:10000/v1"
   LOCAL_URL="http://127.0.0.1:10000"
-  LLM_MODEL="${LOCAL_MODEL:-aitherzeal-35b-5070}"
-  DISPLAY_MODEL="${LOCAL_MODEL:-aitherzeal-35b-5070}"
+  LLM_MODEL="${LOCAL_MODEL}"
+  DISPLAY_MODEL="${LOCAL_MODEL}"
   OFFLINE="0"
-elif curl -sf --max-time 1.5 http://100.64.0.2:8126/v1/models >/dev/null 2>&1; then
+elif REMOTE_5090_MODEL="$(probe_remote_model http://100.64.0.2:8126)" && [ -n "$REMOTE_5090_MODEL" ]; then
   LLM_URL="http://100.64.0.2:8126/v1"
   LLM_BASE="http://100.64.0.2:8126/v1"
   LOCAL_URL="http://100.64.0.2:8126"
-  LLM_MODEL="aitherzeal-35b"
-  DISPLAY_MODEL="aitherzeal-35b"
+  LLM_MODEL="$REMOTE_5090_MODEL"
+  DISPLAY_MODEL="$REMOTE_5090_MODEL"
   OFFLINE="0"
-elif curl -sf --max-time 2 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
+elif REMOTE_SPARK_MODEL="$(probe_remote_model http://100.64.0.1:8124)" && [ -n "$REMOTE_SPARK_MODEL" ]; then
   LLM_URL="http://100.64.0.1:8124/v1"
   LLM_BASE="http://100.64.0.1:8124/v1"
   LOCAL_URL="http://100.64.0.1:8124"
-  LLM_MODEL="aitherzeal-35b-dgx"
-  DISPLAY_MODEL="aitherzeal-35b-dgx"
+  LLM_MODEL="$REMOTE_SPARK_MODEL"
+  DISPLAY_MODEL="$REMOTE_SPARK_MODEL"
   OFFLINE="0"
 else
   LLM_URL="http://127.0.0.1:10000/v1"
@@ -87,9 +114,12 @@ VISION_LINES=""
 if [ "$LOCAL_OK" = "1" ] && [ "$LOCAL_HAS_VISION" = "1" ]; then
   VISION_LINES="AWVISION_URL=http://127.0.0.1:10000
 AWVISION_MODEL=${LLM_MODEL}"
-elif curl -sf --max-time 1.5 http://100.64.0.1:8124/v1/models >/dev/null 2>&1; then
+elif [ -n "${REMOTE_SPARK_MODEL:-}" ]; then
   VISION_LINES="AWVISION_URL=http://100.64.0.1:8124
-AWVISION_MODEL=aitherzeal-35b-dgx"
+AWVISION_MODEL=${REMOTE_SPARK_MODEL}"
+elif VIS_SPARK_MODEL="$(probe_remote_model http://100.64.0.1:8124)" && [ -n "$VIS_SPARK_MODEL" ]; then
+  VISION_LINES="AWVISION_URL=http://100.64.0.1:8124
+AWVISION_MODEL=${VIS_SPARK_MODEL}"
 fi
 
 cat > "$OUT" << INNER
