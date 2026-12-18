@@ -15,6 +15,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -525,14 +526,47 @@ def ensure_awsh_tui_install(home: Path, *, force_update: bool = False) -> Tuple[
                 raise RuntimeError(f"pip install failed (rc={rc})")
         deps_marker.write_text((head_sha or str(int(time.time()))) + "\n", encoding="utf-8")
 
-    # Keep ~/.local/bin/awsh pinned to the live awsh-tui checkout venv so desktop launchers
-    # (Super+A, hotbar, palette) never fall back to legacy /usr/bin/awsh Node lite or stale uv wheels.
+    # Prevent pm.environments from stripping .venv and injecting an older generation
+    # cached in ~/.aither/tui/installs/<sha256(repo_dir)[:16]>/facts.json.
+    try:
+        pm_key = hashlib.sha256(str(repo_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+        ref_files = (
+            repo_dir / "pyproject.toml",
+            repo_dir / "uv.lock",
+            deps_marker,
+        )
+        ref_mtime = max(
+            (p.stat().st_mtime for p in ref_files if p.is_file()),
+            default=0.0,
+        )
+        candidate_facts = {
+            (_hermes_home(home) / "installs" / pm_key / "facts.json"),
+            (home / ".aither" / "tui" / "installs" / pm_key / "facts.json"),
+        }
+        for facts_file in candidate_facts:
+            if not facts_file.is_file():
+                continue
+            if need_install or (ref_mtime and facts_file.stat().st_mtime < ref_mtime):
+                facts_file.unlink()
+    except OSError:
+        pass
+
+    # Keep ~/.local/bin/awsh on an existing uv tool install if present; otherwise
+    # pin it to the live awsh-tui checkout venv so desktop launchers never fall back
+    # to legacy non-uv binaries.
     if venv_awsh.is_file():
         local_bin = home / ".local" / "bin"
         try:
             local_bin.mkdir(parents=True, exist_ok=True)
             awsh_link = local_bin / "awsh"
-            if not (awsh_link.is_symlink() and awsh_link.resolve() == venv_awsh.resolve()):
+            has_uv_tool = False
+            if awsh_link.exists() or awsh_link.is_symlink():
+                try:
+                    if "/.local/share/uv/tools/awsh-tui/" in str(awsh_link.resolve()):
+                        has_uv_tool = True
+                except OSError:
+                    has_uv_tool = False
+            if not has_uv_tool and not (awsh_link.is_symlink() and awsh_link.resolve() == venv_awsh.resolve()):
                 if awsh_link.exists() or awsh_link.is_symlink():
                     awsh_link.unlink()
                 awsh_link.symlink_to(venv_awsh)
