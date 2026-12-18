@@ -1474,9 +1474,15 @@ class MultiTouchPinchTracker:
             # Never steal a clear parallel 3F horizontal workspace swipe (where drx ≈ 0 and dx_c dominates)
             if self.fingers == 3 and abs(dx_c) > abs(dy_c) * 1.65 and abs(dx_c) > max(dr, drx) * 1.65:
                 return None
-            # True pinch signature (supports proportional AND single-axis horizontal/vertical pinches)
-            spread_delta = max(dr, ax_max)
-            scale_delta = max(abs(scale - 1.0), ax_scale_delta)
+            # For 4F gestures, require a true RADIAL pinch (both axes spreading/contracting, radial ΔR
+            # dominating centroid translation ΔC). A 4-finger horizontal swipe routinely drifts 1 finger
+            # horizontally (drx~85, dry~2, dc~185) and must NEVER false-latch as a 4F pinch/layout toggle.
+            if self.fingers >= 4:
+                if abs(scale - 1.0) < 0.14 or dr < max(min_dr, 58.0) or dr < (dc * 0.65) or min(drx, dry) < 22.0:
+                    return None
+            # True pinch signature (supports proportional AND single-axis horizontal/vertical 3F pinches)
+            spread_delta = dr if self.fingers >= 4 else max(dr, ax_max)
+            scale_delta = abs(scale - 1.0) if self.fingers >= 4 else max(abs(scale - 1.0), ax_scale_delta)
             if scale_delta >= 0.11 and spread_delta >= min_dr and spread_delta >= (dc * 0.34):
                 if self.fingers == 3 and not _should_pinch_resize(3):
                     return None

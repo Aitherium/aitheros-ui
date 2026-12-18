@@ -80,3 +80,26 @@ def test_4f_pinch_cooldown_prevents_rapid_layout_toggle_spam():
         tr.last_scale = 1.38
         assert tr.finish(now=102.0) == "4f_out"
         assert len(dispatches) == 2
+
+
+def test_4f_horizontal_swipe_with_slight_finger_drift_never_latches_as_4f_pinch():
+    """Exact field repro (2026-12-18 13:28:48): 4F horizontal swipe with drx~93, dry~2, dc~186 must NOT latch."""
+    g = _load("awnix_gestures_4f_swipe_repro_test", "awnix-gestures")
+    tr = g.MultiTouchPinchTracker()
+    base = [(300.0, 400.0), (450.0, 402.0), (600.0, 400.0), (750.0, 402.0)]
+    tr.feed(base, now=1.00)
+    tr.feed(base, now=1.04)  # settle baseline
+    # 4 fingers swipe right by ~186px with fingers spreading slightly horizontally (dry ~ 2px)
+    swiped = [(395.0, 400.0), (610.0, 404.0), (805.0, 400.0), (1034.0, 404.0)]
+    assert tr.feed(swiped, now=1.10) is None
+    assert tr.latched is False
+
+    # Genuine radial 4F outward pinch (centroid stationary, both X and Y spread > 60px) DOES latch
+    tr2 = g.MultiTouchPinchTracker()
+    base2 = [(420.0, 420.0), (580.0, 420.0), (420.0, 580.0), (580.0, 580.0)]
+    tr2.feed(base2, now=2.00)
+    tr2.feed(base2, now=2.04)
+    pinched_out = [(320.0, 320.0), (680.0, 320.0), (320.0, 680.0), (680.0, 680.0)]
+    tr2.feed(pinched_out, now=2.10)
+    assert tr2.latched is True
+
