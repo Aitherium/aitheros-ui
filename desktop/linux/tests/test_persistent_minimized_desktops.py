@@ -142,3 +142,144 @@ def test_window_fx_socket2_hook_calls_minimize_and_restore_home_callbacks():
         on_restore_fn=lambda a: released.append(a),
     )
     assert released == ["0xdead"]
+
+
+def test_stage_manager_tracks_and_preserves_persistent_home_desktop(tmp_path: Path):
+    fx = _load("awnix_window_fx_stage_test", "awnix-window-fx")
+    ws = _load("awnix_window_strip_stage_test", "awnix-window-strip")
+    cache = fx.WindowGeometryCache()
+    cache.upsert(fx.WindowBox("0xbeef", 10, 10, 800, 600, "foot", "StageTerm", 4, "4"))
+    engine = fx.BurstEngine()
+    recorded: list[tuple[str, int, str, str]] = []
+    released: list[str] = []
+
+    fx.handle_movewindowv2(
+        cache, engine, "0xbeef", "special:stage-4",
+        on_minimize_fn=lambda a, w, c, t: recorded.append((a, w, c, t)),
+        on_restore_fn=lambda a: released.append(a),
+    )
+    assert recorded == [("0xbeef", 4, "foot", "StageTerm")]
+    assert released == []
+
+    homes_p = tmp_path / "minimized-homes.json"
+    conf_p = tmp_path / "79-awnix-minimized-workspaces.conf"
+    with (
+        mock.patch.object(ws.shutil, "which", return_value="/usr/bin/hyprctl"),
+        mock.patch.object(ws.subprocess, "run"),
+    ):
+        ws.record_minimized_home("0xbeef", 4, "foot", "StageTerm", homes_path=homes_p, conf_path=conf_p, apply_hypr=False)
+        live_clients = [
+            {"address": "0xbeef", "class": "foot", "title": "StageTerm", "mapped": True, "workspace": {"id": -95, "name": "special:stage-4"}},
+        ]
+        # Staged window on special:stage-4 must NOT be pruned as stale by release_minimized_homes
+        after = ws.release_minimized_homes([], live_clients=live_clients, homes_path=homes_p, conf_path=conf_p, apply_hypr=False)
+        assert "0xbeef" in after and after["0xbeef"]["home_ws"] == 4
+
+
+def test_desktop1_false_amber_scoped_to_not_first_child_in_desktop_and_theme_studio():
+    desktop_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    theme_src = (LINUX_DIR / "awnix-theme-studio").read_text(encoding="utf-8")
+    assert "#workspaces button.persistent.empty:not(:first-child)" in desktop_src
+    assert "#workspaces button.persistent.empty {" not in desktop_src
+    assert "#workspaces button.persistent.empty:not(:first-child)" in theme_src
+
+
+def test_docked_pill_tooltip_lists_active_desktops_map():
+    ws = _load("awnix_window_strip_active_map_test", "awnix-window-strip")
+    clients = [
+        {"address": "0x1", "class": "chrome-127.0.0.1__aitherone-Default", "title": "AitherOne", "mapped": True, "workspace": {"id": -96, "name": "special:hotbar"}},
+        {"address": "0x2", "class": "foot", "title": "Terminal", "mapped": True, "workspace": {"id": 2, "name": "2"}},
+        {"address": "0x3", "class": "antigravity", "title": "Antigravity", "mapped": True, "workspace": {"id": 4, "name": "4"}},
+    ]
+    homes = {"0x1": {"home_ws": 3, "class": "chrome-127.0.0.1__aitherone-Default", "title": "AitherOne", "ts": 1.0}}
+    pill = ws.build_docked_pill_payload(clients, [], homes=homes)
+    assert "Desktop 3:" in pill["tooltip"]
+    assert "Active desktops:" in pill["tooltip"]
+    assert "• Desktop 2:" in pill["tooltip"]
+    assert "• Desktop 4:" in pill["tooltip"]
+
+
+def test_waybar_signal_15_and_relative_workspace_scroll_and_rich_window_rewrite():
+    uni = json.loads((LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8"))
+    top = json.loads((LINUX_DIR / "waybar.jsonc").read_text(encoding="utf-8"))
+    bar = json.loads((LINUX_DIR / "waybar-taskbar.jsonc").read_text(encoding="utf-8"))
+
+    for cfg in (uni, top):
+        ws_mod = cfg["hyprland/workspaces"]
+        assert ws_mod["on-scroll-up"] == "hyprctl dispatch workspace r-1"
+        assert ws_mod["on-scroll-down"] == "hyprctl dispatch workspace r+1"
+        rw_joined = " ".join(ws_mod["window-rewrite"].keys()).lower()
+        for token in ("aithermail", "salescompel", "ghostty", "obsidian", "zeroauthy", "eusyra", "uprize"):
+            assert token in rw_joined, f"Missing flagship window-rewrite token {token}"
+
+    assert uni["custom/minimized"]["signal"] == 15
+    assert uni["custom/win-0"]["signal"] == 15
+    assert bar["custom/minimized"]["signal"] == 15
+    assert bar["custom/win-0"]["signal"] == 15
+
+
+def test_snapshot_maps_minimized_and_staged_windows_back_to_real_home_desktop(tmp_path: Path, monkeypatch):
+    snap = _load("awnix_snapshot_min_home_test", "awnix-snapshot")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    mh_dir = tmp_path / ".local" / "state" / "awnix"
+    mh_dir.mkdir(parents=True, exist_ok=True)
+    (mh_dir / "minimized-homes.json").write_text(
+        json.dumps({"0xabc1": {"home_ws": 3, "class": "foot", "title": "AitherTerm", "ts": 1.0}}),
+        encoding="utf-8",
+    )
+    fake_clients = [
+        {
+            "address": "0xabc1",
+            "class": "foot",
+            "initialClass": "foot",
+            "title": "AitherTerm",
+            "mapped": True,
+            "workspace": {"id": -96, "name": "special:hotbar"},
+            "at": [0, 0],
+            "size": [1000, 700],
+            "floating": False,
+            "pinned": False,
+            "fullscreen": False,
+            "pid": 0,
+        },
+        {
+            "address": "0xabc2",
+            "class": "ghostty",
+            "initialClass": "ghostty",
+            "title": "StagedShell",
+            "mapped": True,
+            "workspace": {"id": -95, "name": "special:stage-5"},
+            "at": [0, 0],
+            "size": [1000, 700],
+            "floating": False,
+            "pinned": False,
+            "fullscreen": False,
+            "pid": 0,
+        },
+    ]
+    res = snap.save_snapshot(
+        reason="test-min-home",
+        flush=False,
+        state_dir=tmp_path / "snaps",
+        clients_override=fake_clients,
+        active_ws_override={"id": 1, "name": "1"},
+    )
+    saved = snap.load_snapshot("latest", state_dir=tmp_path / "snaps")
+    assert saved is not None
+    by_addr = {w["address"]: w for w in saved["windows"]}
+    assert by_addr["0xabc1"]["workspace_id"] == 3
+    assert by_addr["0xabc1"]["workspace_name"] == "3"
+    assert by_addr["0xabc1"]["minimized"] is True
+    assert by_addr["0xabc2"]["workspace_id"] == 5
+    assert by_addr["0xabc2"]["workspace_name"] == "5"
+    assert by_addr["0xabc2"]["minimized"] is True
+
+    # Legacy snapshots still referencing special:hotbar/special:stage-4 restore onto real desktops
+    legacy_snap = {
+        "windows": [
+            {"class": "foot", "workspace_name": "special:stage-4", "launch_cmd": "foot"},
+            {"class": "ghostty", "workspace_name": "special:hotbar", "launch_cmd": "ghostty"},
+        ]
+    }
+    plan = snap.build_restore_plan(legacy_snap, live_clients=[])
+    assert [p["workspace"] for p in plan] == ["4", "1"]

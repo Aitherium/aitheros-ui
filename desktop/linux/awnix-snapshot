@@ -502,6 +502,15 @@ def save_snapshot(
     monitors = _hypr_json(["monitors"]) if clients_override is None else []
 
     ppid_map = _build_ppid_map()
+    minimized_homes: Dict[str, Dict[str, Any]] = {}
+    try:
+        mh_p = Path.home() / ".local/state/awnix/minimized-homes.json"
+        if mh_p.is_file():
+            raw_mh = json.loads(mh_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw_mh, dict):
+                minimized_homes = {str(k).strip().lower(): v for k, v in raw_mh.items() if isinstance(v, dict)}
+    except Exception:
+        minimized_homes = {}
     windows: List[Dict[str, Any]] = []
     cwds_seen: List[str] = []
 
@@ -524,14 +533,35 @@ def save_snapshot(
         ws_obj = c.get("workspace") or {}
         ws_id = int(ws_obj.get("id") or 1)
         ws_name = str(ws_obj.get("name") or ws_id)
+        addr_raw = str(c.get("address") or "")
+        addr_norm = addr_raw.strip().lower()
+        if addr_norm and not addr_norm.startswith("0x"):
+            addr_norm = f"0x{addr_norm}"
+        is_min_or_staged = ws_name in ("special:hotbar", "special:minimized") or ws_name.startswith("special:stage-")
+        if is_min_or_staged:
+            home_ws = 0
+            if ws_name.startswith("special:stage-"):
+                try:
+                    home_ws = int(ws_name.split("special:stage-", 1)[1])
+                except ValueError:
+                    home_ws = 0
+            if home_ws <= 0:
+                try:
+                    home_ws = int((minimized_homes.get(addr_norm) or {}).get("home_ws") or 0)
+                except (TypeError, ValueError):
+                    home_ws = 0
+            if home_ws > 0:
+                ws_id = home_ws
+                ws_name = str(home_ws)
 
         win_rec: Dict[str, Any] = {
-            "address": str(c.get("address") or ""),
+            "address": addr_raw,
             "class": cls,
             "initialClass": str(c.get("initialClass") or cls),
             "title": str(c.get("title") or "")[:180],
             "workspace_id": ws_id,
             "workspace_name": ws_name,
+            "minimized": bool(is_min_or_staged),
             "at": list(c.get("at") or [0, 0]),
             "size": list(c.get("size") or [0, 0]),
             "floating": bool(c.get("floating", False)),
@@ -738,6 +768,11 @@ def build_restore_plan(
         cls = str(w.get("class") or "").strip()
         cls_low = cls.lower()
         ws_name = str(w.get("workspace_name") or w.get("workspace_id") or "1")
+        if ws_name.startswith("special:stage-"):
+            ws_suffix = ws_name.split("special:stage-", 1)[1].strip()
+            ws_name = ws_suffix if ws_suffix.isdigit() and int(ws_suffix) > 0 else "1"
+        elif ws_name.startswith("special:") or ws_name.startswith("-"):
+            ws_name = "1"
         cmd = str(w.get("launch_cmd") or "").strip()
         if not cmd:
             continue

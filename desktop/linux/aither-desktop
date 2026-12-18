@@ -945,7 +945,7 @@ tooltip label {{
     padding: 0 6px;
     background: transparent;
 }}
-#workspaces button.persistent.empty {{
+#workspaces button.persistent.empty:not(:first-child) {{
     color: {warn};
     box-shadow: inset 0 -1px {_rgba(warn, 0.55)};
 }}
@@ -2400,18 +2400,51 @@ def _ensure_headless_awdesk_bridge() -> bool:
 
     if desk_pid is not None:
         _LAST_AWDESK_CONVERGED_PID = desk_pid
+        # Collect ALL main awdesk PIDs so a slow-exiting Electron never leaks as a duplicate orphan.
+        victim_pids: List[int] = [desk_pid]
         try:
-            pgid = os.getpgid(desk_pid)
-            if pgid == desk_pid:
-                os.killpg(pgid, signal.SIGTERM)
-            else:
-                os.kill(desk_pid, signal.SIGTERM)
-        except OSError:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                p_int = int(entry.name)
+                if p_int in victim_pids:
+                    continue
+                try:
+                    raw_cmd = (entry / "cmdline").read_bytes().split(b"\x00")
+                except OSError:
+                    continue
+                if not raw_cmd or not raw_cmd[0]:
+                    continue
+                exe_p = raw_cmd[0].decode("utf-8", "ignore")
+                args_p = [a.decode("utf-8", "ignore") for a in raw_cmd[1:] if a]
+                if not any(a.startswith("--type=") for a in args_p) and _is_awdesk_main_exe(exe_p):
+                    victim_pids.append(p_int)
+        except Exception:
+            pass
+        for vpid in victim_pids:
             try:
-                os.kill(desk_pid, signal.SIGTERM)
+                pgid = os.getpgid(vpid)
+                if pgid == vpid:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(vpid, signal.SIGTERM)
             except OSError:
-                pass
-        time.sleep(0.8)
+                try:
+                    os.kill(vpid, signal.SIGTERM)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            alive = [p for p in victim_pids if Path(f"/proc/{p}").exists()]
+            if not alive:
+                break
+            time.sleep(0.1)
+        for vpid in victim_pids:
+            if Path(f"/proc/{vpid}").exists():
+                try:
+                    os.kill(vpid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     env = _hypr_env()
     env.setdefault("DISPLAY", ":0")

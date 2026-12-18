@@ -792,9 +792,13 @@ def handle_movewindowv2(
                 or prev.cls in IGNORED_CLASSES
                 or prev.title in IGNORED_TITLES
             )
+            is_tracked_special = (
+                dest_name in ("special:hotbar", "special:minimized")
+                or dest_name.startswith("special:stage-")
+            )
             if (
                 on_minimize_fn is not None
-                and dest_name in ("special:hotbar", "special:minimized")
+                and is_tracked_special
                 and prev.workspace_id > 0
                 and prev.cls not in IGNORED_CLASSES
                 and prev.title not in IGNORED_TITLES
@@ -1390,7 +1394,7 @@ def _run_daemon() -> int:
                                         box.workspace_id < 0
                                         or box.workspace_name.startswith("special:")
                                     ) and box.workspace_name != "special:awnix-right"
-                                    if box.workspace_name in ("special:hotbar", "special:minimized"):
+                                    if box.workspace_name in ("special:hotbar", "special:minimized") or box.workspace_name.startswith("special:stage-"):
                                         _ws_strip = Path.home() / ".local/bin/awnix-window-strip"
                                         if _ws_strip.is_file():
                                             subprocess.Popen(

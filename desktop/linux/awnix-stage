@@ -841,6 +841,18 @@ def park_active_window(addr: str = "") -> Dict[str, Any]:
         addr = str(aw.get("address") or "")
     target = next((c for c in active_wins if str(c["address"]) == addr), active_wins[0])
     taddr = str(target["address"])
+    tcls = str(target.get("class") or "")
+    ttitle = str(target.get("title") or "")
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if ws_id > 0 and ws_strip.is_file():
+        subprocess.run(
+            [str(ws_strip), "record-home", taddr, str(ws_id), tcls, ttitle],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
     capture_window_thumbnail(target)
     sw_name = stage_ws_name(ws_id)
     cmds = _unfullscreen_cmds(target)
@@ -928,6 +940,16 @@ def restore_all_staged_windows(*, retile: bool = True) -> Dict[str, Any]:
             time.sleep(0.05)
     if retile_cmds:
         hypr_batch(retile_cmds)
+    ws_strip = Path.home() / ".local/bin/awnix-window-strip"
+    if restored and ws_strip.is_file():
+        for raddr in restored:
+            subprocess.Popen(
+                [str(ws_strip), "release-home", raddr],
+                env=_hypr_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     _touch_self()
     _save_manifest([])
     return {"ok": True, "restored": len(restored), "addresses": restored}
