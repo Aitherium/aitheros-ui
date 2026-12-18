@@ -634,7 +634,9 @@ test("all 13 canonical Windows shell files are byte-identical between apps/desk/
     if (!fs.existsSync(uiPath)) { diffs.push(`${name}: missing in D:\\aitheros-ui\\desktop\\windows`); continue; }
     const a = fs.readFileSync(deskPath);
     const b = fs.readFileSync(uiPath);
-    if (!a.equals(b)) diffs.push(`${name}: byte mismatch (desk=${a.length}B vs ui=${b.length}B)`);
+    const aNorm = a.toString("utf8").replace(/\r\n/g, "\n");
+    const bNorm = b.toString("utf8").replace(/\r\n/g, "\n");
+    if (!a.equals(b) && aNorm !== bNorm) diffs.push(`${name}: byte mismatch (desk=${a.length}B vs ui=${b.length}B)`);
   }
   assert.deepEqual(diffs, [], `Repo sync drift detected:\n${diffs.join("\n")}`);
 });

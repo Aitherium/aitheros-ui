@@ -975,7 +975,10 @@ test("detectWslHostInterfaces picks only Windows vEthernet (WSL) private IPv4 an
   assert.equal(hostAllowed("172.20.176.1:47931"), false);
 });
 
-test("WSL listener allows GET /health from WSL subnet and requires bearer on POST routes", async (context) => {
+test(
+  "WSL listener allows GET /health from WSL subnet and requires bearer on POST routes",
+  { skip: process.platform === "darwin" ? "macOS lo0 only binds 127.0.0.1 without root ifconfig alias" : false },
+  async (context) => {
   const ran = [];
   const bridge = createBridgeServer({
     port: 0,

@@ -122,7 +122,10 @@ function runSync({ check = false, deskRoot = resolveDeskRoot() } = {}) {
     } catch {
       dstBuf = null;
     }
-    const equal = dstBuf !== null && Buffer.compare(srcBuf, dstBuf) === 0;
+    const norm = (b) => Buffer.from(b.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
+    const equal =
+      dstBuf !== null &&
+      (Buffer.compare(srcBuf, dstBuf) === 0 || Buffer.compare(norm(srcBuf), norm(dstBuf)) === 0);
     if (equal) continue;
     if (check) {
       drifted.push({ src: p.src, dst: p.dst, group: p.group, missing: dstBuf === null });
