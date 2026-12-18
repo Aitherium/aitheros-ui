@@ -2427,10 +2427,25 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
 
+def _hypr_mutes_desk_avatar(home: Optional[Path] = None) -> bool:
+    """Return True when Hyprland conf.d explicitly mutes Desk avatar ('Aither'/'AitherOS') to prevent click-eating."""
+    h = home or HOME
+    conf = h / ".config" / "hypr" / "conf.d" / "72-desk-avatar-clickthrough.conf"
+    if not conf.is_file():
+        return False
+    try:
+        txt = conf.read_text(encoding="utf-8", errors="ignore")
+        return "special:desk-nudge-muted" in txt and "AitherOS" in txt
+    except OSError:
+        return False
+
+
 def _enforce_fairy_pins() -> int:
     env = _hypr_env()
     pinned = 0
     want_avatar, want_fairy = _desk_display_prefs()
+    if _hypr_mutes_desk_avatar():
+        want_avatar = False
     muted_titles = {"Aither swarm", "Aither nudge"}
     visible_desk_titles = set()
     if want_avatar:
