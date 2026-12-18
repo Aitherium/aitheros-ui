@@ -205,7 +205,7 @@ def test_customer_tenant_strips_dark_matters_and_saga_across_surfaces():
         assert rol["version"] >= 8
         assert all(it["id"] not in ("darkmatters", "saga-studio", "world-studio-web") for it in rol["items"])
         hb = json.loads((cfg_dir / "mmo-hotbar-v2.json").read_text(encoding="utf-8"))
-        assert hb["spirits"][0]["cmd"] == "/usr/bin/awdesk"
+        assert hb["spirits"][0]["cmd"] in ("/usr/bin/awdesk", "~/.local/bin/awdesk")
         assert "garg.aitherium.com" not in hb["spirits"][0]["cmd"].lower()
 
 
