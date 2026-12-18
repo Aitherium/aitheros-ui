@@ -5496,9 +5496,10 @@ def _surface_visual_fairy_bubble(
             pass
         log_fh = bubble_log.open("a", encoding="utf-8")
         try:
+            bubble_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
             subprocess.Popen(
                 [
-                    sys.executable, str(Path(__file__).resolve()),
+                    bubble_py, str(Path(__file__).resolve()),
                     "--bubble",
                     "--payload-file", str(payload_file),
                 ],
@@ -5546,8 +5547,12 @@ def speak_as_fairy(
             return False
         ext_busy, ext_app = _cached_external_call_busy()
         if ext_busy:
-            print(f"[awnix-fairy-voice] call/mic active ({ext_app}) — suppressed desktop voice ({agent}): {spoken_text[:80]}", flush=True)
+            print(f"[awnix-fairy-voice] call/mic active ({ext_app}) — suppressed desktop voice, surfacing silent fairy bubble ({agent}): {spoken_text[:80]}", flush=True)
             _log_history(f"{log_kind}_call_muted", spoken_text, agent=agent, card_id=eff_card_id)
+            silent_dur = max(5.0, min(20.0, len(spoken_text.split()) * 0.36))
+            silent_meta = dict(meta or {})
+            silent_meta["muted_reason"] = f"call_active:{ext_app}"
+            _surface_visual_fairy_bubble(spoken_text, agent=agent, card_id=eff_card_id, duration_s=silent_dur, meta=silent_meta)
             return False
         hp = _home_presence_state()
         if hp.get("mute_home_speakers"):
@@ -7117,7 +7122,35 @@ def _self_test() -> int:
         }],
     )
     assert _meta_hyd["card_id"] == "d-zme3" and len(_meta_hyd["options"]) == 1 and _meta_hyd["options"][0]["key"] == "add_workers", _meta_hyd
-    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish verified)")
+    # Call/mic active must suppress TTS audio while STILL surfacing the silent visual fairy bubble
+    _orig_alerts_en = globals()["_alerts_enabled"]
+    _orig_ext_busy = globals()["_cached_external_call_busy"]
+    _orig_surface = globals()["_surface_visual_fairy_bubble"]
+    _orig_synth = globals()["_synthesize_chatterbox"]
+    _orig_log_hist = globals()["_log_history"]
+    _surfaced: List[Tuple[str, str, str, Optional[Dict[str, Any]]]] = []
+    _synth_called = False
+    try:
+        globals()["_alerts_enabled"] = lambda: True
+        globals()["_cached_external_call_busy"] = lambda force=False: (True, "Chromium input")
+        globals()["_surface_visual_fairy_bubble"] = lambda t, agent="aither", card_id="", duration_s=5.0, meta=None: _surfaced.append((t, agent, card_id, meta))
+        def _fail_synth(*_a, **_kw):
+            nonlocal _synth_called
+            _synth_called = True
+            return None
+        globals()["_synthesize_chatterbox"] = _fail_synth
+        globals()["_log_history"] = lambda *_a, **_kw: None
+        _sp_ok = speak_as_fairy("Decision card waiting on Proton Pass auth.", agent="aither", log_kind="decision_card", card_id="d-test1", meta={"card_id": "d-test1", "kind": "decision_card"})
+        assert _sp_ok is False, "call-active must suppress voice return"
+        assert _synth_called is False, "call-active must not synthesize audio"
+        assert len(_surfaced) == 1 and _surfaced[0][2] == "d-test1" and (_surfaced[0][3] or {}).get("muted_reason") == "call_active:Chromium input", f"silent bubble not surfaced: {_surfaced}"
+    finally:
+        globals()["_alerts_enabled"] = _orig_alerts_en
+        globals()["_cached_external_call_busy"] = _orig_ext_busy
+        globals()["_surface_visual_fairy_bubble"] = _orig_surface
+        globals()["_synthesize_chatterbox"] = _orig_synth
+        globals()["_log_history"] = _orig_log_hist
+    print("awnix-fairy-voice --self-test: PASS (provenance + persistence + voice-to-fairy + speech hygiene + spirit routing + :8768 liveness + hands-free voice actions + wake-gate/chime/brand + mesh-hydration/pill + native-input_audio + bubble-ui-polish + call-muted-silent-bubble verified)")
     return 0
 
 
