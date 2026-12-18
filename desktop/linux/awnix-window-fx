@@ -83,6 +83,9 @@ IGNORED_CLASSES = frozenset(
 )
 IGNORED_TITLES = frozenset(
     {
+        "Aither",
+        "AitherOS",
+        "Aither nudge",
         "Aither spirit",
         "Aither swarm",
         "Aither spirit trail",
@@ -1358,7 +1361,16 @@ def _run_daemon() -> int:
                             elif ev == "closewindow":
                                 box = cache.pop(data)
                                 if box is not None:
-                                    engine.spawn_out(box.x, box.y, box.w, box.h)
+                                    is_hidden_special = (
+                                        box.workspace_id < 0
+                                        or box.workspace_name.startswith("special:")
+                                    ) and box.workspace_name != "special:awnix-right"
+                                    if (
+                                        not is_hidden_special
+                                        and box.cls not in IGNORED_CLASSES
+                                        and box.title not in IGNORED_TITLES
+                                    ):
+                                        engine.spawn_out(box.x, box.y, box.w, box.h)
                             elif ev == "movewindowv2":
                                 parts = data.split(",", 2)
                                 addr = parts[0] if len(parts) > 0 else ""
