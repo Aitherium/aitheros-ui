@@ -90,6 +90,7 @@
     activeTheme: "hearth",
     shellProfile: null,
     composerMode: "grow", // "grow" | "drive" | "guide"
+    driveTarget: "awdive", // "awdive" | "skydive"
     driveOptimistic: null, // { state, label, expiresAt }
     focusedCardId: null,
     expandedCardId: null,
@@ -99,7 +100,12 @@
     swarmBoostUntil: 0,
     extTab: "packs",
     extQuery: "",
+    selectedSpecialist: "aithercore/auto",
+    brainTab: "memory", // "memory" | "search" | "research" | "graph"
     brainScope: "both",
+    researchDepth: "standard",
+    activeResearchJob: null,
+    researchPollTimer: 0,
     pendingPromote: null,
     toastTimer: 0,
   };
@@ -146,6 +152,7 @@
     popDriveStop: document.getElementById("pop-drive-stop"),
     stageToggle: document.getElementById("stage-toggle"),
     composerModes: document.getElementById("composer-modes"),
+    driveTargetToggle: document.getElementById("drive-target-toggle"),
     driveReadyDot: document.getElementById("drive-ready-dot"),
     driveWhisper: document.getElementById("drive-whisper"),
     driveWhisperText: document.getElementById("drive-whisper-text"),
@@ -166,15 +173,21 @@
     postureHwTitle: document.getElementById("posture-hw-title"),
     postureActiveBadge: document.getElementById("posture-active-badge"),
     postureHwMeta: document.getElementById("posture-hw-meta"),
+    postureLadderChips: document.getElementById("posture-ladder-chips"),
+    postureSpecialistChips: document.getElementById("posture-specialist-chips"),
     btnPostureAutoTune: document.getElementById("btn-posture-autotune"),
     btnPostureDryRun: document.getElementById("btn-posture-dryrun"),
     postureModelsList: document.getElementById("posture-models-list"),
     brainDrawer: document.getElementById("brain-drawer"),
     btnBrainClose: document.getElementById("btn-brain-close"),
     brainStatusPill: document.getElementById("brain-status-pill"),
+    brainTabs: document.getElementById("brain-tabs"),
     brainScopeBar: document.getElementById("brain-scope-bar"),
+    researchDepthBar: document.getElementById("research-depth-bar"),
     brainSearchForm: document.getElementById("brain-search-form"),
     brainSearchInput: document.getElementById("brain-search-input"),
+    btnBrainGo: document.getElementById("btn-brain-go"),
+    a2aChipBar: document.getElementById("a2a-chip-bar"),
     brainConfirmBar: document.getElementById("brain-confirm-bar"),
     brainConfirmDesc: document.getElementById("brain-confirm-desc"),
     btnBrainConfirmYes: document.getElementById("btn-brain-confirm-yes"),
@@ -1853,6 +1866,26 @@
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-selected", String(isAct));
     });
+    if (dom.driveTargetToggle) {
+      dom.driveTargetToggle.hidden = (m === "grow");
+    }
+    if (m !== "grow" && state.driveTarget === "skydive" && dom.promptInput) {
+      dom.promptInput.placeholder = m === "guide"
+        ? "Ask AitherSkyDive (4B-Omni/Obscura) to guide a web or app flow..."
+        : "Tell AitherSkyDive (4B-Omni/Obscura) what to automate...";
+    }
+  }
+
+  function setDriveTarget(target) {
+    const t = target === "skydive" ? "skydive" : "awdive";
+    state.driveTarget = t;
+    document.querySelectorAll("[data-drive-target]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.driveTarget === t);
+    });
+    if (state.composerMode !== "grow") {
+      setComposerMode(state.composerMode);
+    }
+    showHearthToast(t === "skydive" ? "Computer-Use target: AitherSkyDive (4B-Omni · Obscura)" : "Computer-Use target: awdive (Local OS)");
   }
 
   function resolveDriveSnapshot() {
@@ -1953,6 +1986,26 @@
     renderDriveState();
 
     try {
+      if (state.driveTarget === "skydive" && (act === "drive" || act === "guide")) {
+        const resSd = await api("/api/skydive/run", {
+          method: "POST",
+          body: JSON.stringify({ target: "skydive", task: cleanPrompt, mode: act }),
+        });
+        if (resSd && resSd.ok) {
+          const eng = resSd.engine || "skydive-4b-omni";
+          dom.privacyCaption.textContent = resSd.dispatched
+            ? `◎ SkyDive (${eng}) active · 100% local`
+            : `◎ SkyDive (${eng}) standby — ready when Obscura/4B-Omni starts`;
+          setTimeout(() => {
+            dom.privacyCaption.textContent = "100% local · No account · Yours";
+          }, 4200);
+        } else {
+          state.driveOptimistic = null;
+          renderDriveState();
+          showHearthToast((resSd && resSd.error) || "SkyDive dispatch failed");
+        }
+        return;
+      }
       const res = await api("/api/drive", {
         method: "POST",
         body: JSON.stringify({ action: act, prompt: cleanPrompt }),
@@ -2692,6 +2745,8 @@
     if (dom.brainDrawer) dom.brainDrawer.hidden = true;
     if (dom.extDrawer) dom.extDrawer.hidden = false;
     bumpActivity();
+    // Pinned Hardware-Adaptive Inference card is always above the fold -> refresh live posture immediately
+    loadPosturePlan();
     setExtTab(tab || state.extTab || "packs");
   }
 
@@ -2745,9 +2800,29 @@
         <div class="ext-item-desc">${escapeHtml(desc)}</div>
         <div class="ext-item-foot">
           <span class="ext-item-meta">${escapeHtml(metaBits || itemKind)}</span>
-          <button type="button" class="${installed ? "drawer-ghost-btn" : "drawer-primary-btn"} ext-act-btn">${escapeHtml(actLabel)}</button>
+          <div class="brain-hit-actions">
+            ${(itemKind === "packs" || itemKind === "pack") && installed ? '<button type="button" class="drawer-ghost-btn ext-project-btn" title="Project Dynamic MCP-to-UI surface &amp; F1-F10 hotbar">✦ UI</button>' : ""}
+            <button type="button" class="${installed ? "drawer-ghost-btn" : "drawer-primary-btn"} ext-act-btn">${escapeHtml(actLabel)}</button>
+          </div>
         </div>
       `;
+      const projBtn = card.querySelector(".ext-project-btn");
+      if (projBtn) {
+        projBtn.addEventListener("click", async () => {
+          projBtn.disabled = true;
+          const pr = await api("/api/mcp-ui/project", {
+            method: "POST",
+            body: JSON.stringify({ pack: id, title: `${name} — MCP Surface`, project_hotbar: true }),
+          });
+          projBtn.disabled = false;
+          if (pr && pr.ok && pr.spec) {
+            const cnt = Array.isArray(pr.spec.tools) ? pr.spec.tools.length : 1;
+            showHearthToast(`Projected ${name} (${cnt} MCP tools -> F1-F${Math.min(10, cnt)} hotbar)`);
+          } else {
+            showHearthToast((pr && pr.error) || `Could not project MCP UI for ${name}`);
+          }
+        });
+      }
       const btn = card.querySelector(".ext-act-btn");
       btn.addEventListener("click", async () => {
         btn.disabled = true;
@@ -2789,22 +2864,81 @@
       const reason = res.reason || res.summary || `Recommended posture: ${rec}`;
       dom.postureHwMeta.textContent = `${ramGb > 0 ? `${ramGb.toFixed(0)} GB RAM · ` : ""}${reason}`;
     }
+
+    // Populate pinned Aither Model Family Ladder chips above the fold
+    const familyList = Array.isArray(res.aither_family) && res.aither_family.length ? res.aither_family : null;
+    if (dom.postureLadderChips) {
+      if (familyList) {
+        const keyTiers = [
+          { label: "AitherCore-3B/8B/14B MoLoRA", match: (x) => String(x.family || "").toLowerCase() === "aithercore" },
+          { label: "AitherBits-4B-v3 SkyDive", match: (x) => String(x.family || "").toLowerCase() === "aitherbits" || String(x.posture || "").includes("skydive") },
+          { label: "AitherZeal-35B", match: (x) => String(x.family || "").toLowerCase() === "aitherzeal" },
+          { label: "AitherApex-552B", match: (x) => String(x.family || "").toLowerCase() === "aitherapex" },
+        ];
+        dom.postureLadderChips.innerHTML = "";
+        keyTiers.forEach((tier) => {
+          const hits = familyList.filter(tier.match);
+          const isSel = hits.some((h) => h.selected || h.posture === active);
+          const isPres = hits.some((h) => h.gguf_present);
+          const sp = document.createElement("span");
+          sp.className = `ladder-chip${isSel ? " selected" : (isPres ? " present" : "")}`;
+          sp.textContent = isSel ? `● ${tier.label}` : tier.label;
+          sp.title = hits.map((h) => `${h.tier_label || h.posture}: ${h.gguf_present ? "On disk" : (h.fits ? "Fits HW" : "Mesh")}`).join("\n") || tier.label;
+          dom.postureLadderChips.appendChild(sp);
+        });
+      }
+    }
+
+    // Populate live MoLoRA specialist chips (scout / ignis / aither / auto)
+    if (dom.postureSpecialistChips) {
+      const specs = Array.isArray(res.specialists) && res.specialists.length
+        ? res.specialists
+        : [
+            { id: "aithercore/scout", label: "scout", role: "Fast triage & search", available: true },
+            { id: "aithercore/ignis", label: "ignis", role: "Code & engineering", available: true },
+            { id: "aithercore/aither", label: "aither", role: "Deep synthesis", available: true },
+            { id: "aithercore/auto", label: "auto", role: "Adaptive MoLoRA router", available: true },
+          ];
+      dom.postureSpecialistChips.innerHTML = "";
+      specs.forEach((sp) => {
+        const sid = String(sp.id || sp.label || "aithercore/auto");
+        const shortName = String(sp.label || sid.split("/").pop() || sid);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `spec-chip${state.selectedSpecialist === sid ? " active" : ""}`;
+        btn.dataset.specialist = sid;
+        btn.textContent = sp.verifier_lora_present ? `${shortName} ✓` : shortName;
+        btn.title = `${sid} — ${sp.role || "MoLoRA specialist"}${sp.available === false ? " (standby)" : ""}`;
+        btn.addEventListener("click", () => {
+          state.selectedSpecialist = sid;
+          dom.postureSpecialistChips.querySelectorAll(".spec-chip").forEach((c) => {
+            c.classList.toggle("active", c.dataset.specialist === sid);
+          });
+          showHearthToast(`MoLoRA specialist active: ${sid}`);
+        });
+        dom.postureSpecialistChips.appendChild(btn);
+      });
+    }
+
     if (dom.postureModelsList) {
       dom.postureModelsList.innerHTML = "";
-      const cands = Array.isArray(res.candidates) ? res.candidates : (Array.isArray(res.models) ? res.models : []);
+      const cands = familyList || (Array.isArray(res.candidates) ? res.candidates : (Array.isArray(res.models) ? res.models : []));
       if (!cands.length) {
-        dom.postureModelsList.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Hardware Auto-Selector Ready</div><div class="ext-item-desc">Click Auto-Tune to configure awzeal model weights and VRAM posture for this PC.</div></div>';
+        dom.postureModelsList.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Hardware Auto-Selector Ready</div><div class="ext-item-desc">Click Auto-Tune to configure Aither model weights and VRAM posture for this PC.</div></div>';
       } else {
-        cands.slice(0, 8).forEach((m) => {
+        cands.slice(0, 12).forEach((m) => {
           const isObj = typeof m === "object" && m !== null;
-          const mName = isObj ? (m.label || m.posture || m.name || m.id || "Model") : String(m);
+          const mPosture = isObj ? String(m.posture || m.id || "") : String(m);
+          const mName = isObj ? (m.tier_label || m.label || m.name || mPosture || "Model") : String(m);
           const needBits = isObj ? [
+            m.family ? String(m.family) : "",
             m.needs_vram_mb ? `${(m.needs_vram_mb / 1024).toFixed(1)} GB VRAM` : "",
             m.needs_ram_gb ? `${m.needs_ram_gb} GB RAM` : "",
             m.gguf ? m.gguf : "",
           ].filter(Boolean).join(" · ") : "";
-          const mDesc = isObj ? (needBits || m.detail || m.tier || "Local GGUF posture") : "Local GGUF posture";
-          const mBadge = isObj ? (m.selected ? "Recommended" : (m.gguf_present ? "On disk" : (m.fits ? "Fits HW" : "Cloud/Mesh"))) : "On disk";
+          const mNote = isObj && m.headroom_note ? ` — ${m.headroom_note}` : "";
+          const mDesc = isObj ? ((needBits || m.detail || m.tier || "Local GGUF posture") + mNote) : "Local GGUF posture";
+          const mBadge = isObj ? (m.selected ? "Recommended" : (m.gguf_present ? "On disk" : (m.fits ? "Fits HW" : "Mesh / Burst"))) : "On disk";
           const row = document.createElement("div");
           row.className = "ext-item-card";
           row.innerHTML = `
@@ -2813,7 +2947,18 @@
               <span class="ext-badge">${escapeHtml(mBadge)}</span>
             </div>
             <div class="ext-item-desc">${escapeHtml(mDesc)}</div>
+            ${mPosture ? `<div class="ext-item-foot"><span class="ext-item-meta">${escapeHtml(mPosture)}${m.license ? " · " + escapeHtml(m.license) : ""}</span><button type="button" class="drawer-ghost-btn posture-apply-btn">Activate</button></div>` : ""}
           `;
+          const actBtn = row.querySelector(".posture-apply-btn");
+          if (actBtn && mPosture) {
+            actBtn.addEventListener("click", async () => {
+              actBtn.disabled = true;
+              const r = await api("/api/posture", { method: "POST", body: JSON.stringify({ posture: mPosture, dry_run: false }) });
+              actBtn.disabled = false;
+              showHearthToast(r && r.ok ? `Activated posture -> ${mPosture}` : ((r && r.error) || `Could not activate ${mPosture}`));
+              if (r && r.ok) loadPosturePlan();
+            });
+          }
           dom.postureModelsList.appendChild(row);
         });
       }
@@ -2845,12 +2990,52 @@
     document.querySelectorAll("[data-brain-scope]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.brainScope === s);
     });
-    if (dom.brainDrawer && !dom.brainDrawer.hidden) {
+    if (dom.brainDrawer && !dom.brainDrawer.hidden && state.brainTab === "memory") {
       runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
     }
   }
 
-  async function openBrainDrawer() {
+  function setBrainTab(tab) {
+    const t = ["memory", "search", "research", "graph"].includes(tab) ? tab : "memory";
+    state.brainTab = t;
+    if (dom.brainTabs) {
+      dom.brainTabs.querySelectorAll("[data-brain-tab]").forEach((btn) => {
+        const isAct = btn.dataset.brainTab === t;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", String(isAct));
+      });
+    }
+    if (dom.brainScopeBar) dom.brainScopeBar.hidden = (t !== "memory");
+    if (dom.researchDepthBar) dom.researchDepthBar.hidden = (t !== "research");
+    const placeholders = {
+      memory: "Search Personal spaces, awm & Company Brain…",
+      search: "Search the live web locally via AitherSearch…",
+      research: "Ask a deep research question (citations + report)…",
+      graph: "Query local code graph symbols & files (awgraph)…",
+    };
+    const btnLabels = { memory: "Search", search: "Web", research: "Research", graph: "Graph" };
+    if (dom.brainSearchInput) dom.brainSearchInput.placeholder = placeholders[t];
+    if (dom.btnBrainGo) dom.btnBrainGo.textContent = btnLabels[t];
+
+    const q = dom.brainSearchInput ? dom.brainSearchInput.value.trim() : "";
+    if (t === "memory") {
+      runBrainSearch(q);
+    } else if (t === "graph") {
+      if (q) runCodeGraphQuery(q);
+      else loadCodeGraphStats();
+    } else if (t === "research" && state.activeResearchJob) {
+      renderResearchJob(state.activeResearchJob);
+    } else if (t === "search" && q) {
+      runWebSearch(q, false);
+    } else if (dom.brainResults) {
+      const hint = t === "search"
+        ? "Enter a query to search the live web locally via AitherSearch (:8114) with 1-click Obscura browse & Save to Brain."
+        : "Enter a research question to run autonomous multi-source synthesis and save findings directly to Personal or Company Brain.";
+      dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">${t === "search" ? "Local Web Search Ready" : "Deep Research Engine Ready"}</div><div class="ext-item-desc">${escapeHtml(hint)}</div></div>`;
+    }
+  }
+
+  async function openBrainDrawer(tab = "") {
     if (dom.extDrawer) dom.extDrawer.hidden = true;
     if (dom.brainDrawer) dom.brainDrawer.hidden = false;
     bumpActivity();
@@ -2858,17 +3043,22 @@
     if (dom.brainStatusPill) {
       dom.brainStatusPill.textContent = st && st.nexus_up ? "Nexus :8225 live" : "Local Personal";
     }
-    runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+    setBrainTab(tab || state.brainTab || "memory");
   }
 
   function closeBrainDrawer() {
     if (dom.brainDrawer) dom.brainDrawer.hidden = true;
     if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
+    if (state.researchPollTimer) {
+      clearTimeout(state.researchPollTimer);
+      state.researchPollTimer = 0;
+    }
     state.pendingPromote = null;
   }
 
   async function requestPromoteToCompany(item) {
-    state.pendingPromote = { ...item, promoteToken: "", resolvedMemoryId: item.memoryId || "" };
+    const isResearch = Boolean(item.isResearch);
+    state.pendingPromote = { ...item, isResearch, promoteToken: "", resolvedMemoryId: item.memoryId || "" };
     if (dom.extDrawer) dom.extDrawer.hidden = true;
     if (dom.brainDrawer) dom.brainDrawer.hidden = false;
     if (dom.brainConfirmDesc) {
@@ -2877,16 +3067,23 @@
     if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = false;
     bumpActivity();
     // Step 1 of two-step fail-closed promotion: acquire bound single-use promote_token (HTTP 428)
-    const step1 = await api("/api/brain/promote", {
-      method: "POST",
-      body: JSON.stringify({
-        memory_id: item.memoryId || "",
-        space_id: item.spaceId || "",
-        title: item.title || "",
-        content: item.content || "",
-        visibility: "team",
-      }),
-    });
+    const endpoint = isResearch ? "/api/research/save-to-brain" : "/api/brain/promote";
+    const step1Body = isResearch
+      ? {
+          job_id: item.jobId || "",
+          title: item.title || "",
+          report_md: item.content || "",
+          citations: item.citations || [],
+          scope: "company",
+        }
+      : {
+          memory_id: item.memoryId || "",
+          space_id: item.spaceId || "",
+          title: item.title || "",
+          content: item.content || "",
+          visibility: "team",
+        };
+    const step1 = await api(endpoint, { method: "POST", body: JSON.stringify(step1Body) });
     if (step1 && step1.promote_token && state.pendingPromote) {
       state.pendingPromote.promoteToken = String(step1.promote_token);
       if (step1.preview && step1.preview.id) {
@@ -2900,39 +3097,44 @@
     if (!item) return;
     if (dom.btnBrainConfirmYes) dom.btnBrainConfirmYes.disabled = true;
     try {
+      const endpoint = item.isResearch ? "/api/research/save-to-brain" : "/api/brain/promote";
       let tok = item.promoteToken || "";
       let mid = item.resolvedMemoryId || item.memoryId || "";
       if (!tok) {
-        const s1 = await api("/api/brain/promote", {
-          method: "POST",
-          body: JSON.stringify({
+        const s1Body = item.isResearch
+          ? { job_id: item.jobId || "", title: item.title || "", report_md: item.content || "", citations: item.citations || [], scope: "company" }
+          : { memory_id: mid, space_id: item.spaceId || "", title: item.title || "", content: item.content || "", visibility: "team" };
+        const s1 = await api(endpoint, { method: "POST", body: JSON.stringify(s1Body) });
+        tok = (s1 && s1.promote_token) || "";
+        if (s1 && s1.preview && s1.preview.id) mid = String(s1.preview.id);
+      }
+      const step2Body = item.isResearch
+        ? {
+            job_id: item.jobId || "",
+            title: item.title || "",
+            report_md: item.content || "",
+            citations: item.citations || [],
+            scope: "company",
+            promote_token: tok,
+            confirm: true,
+          }
+        : {
             memory_id: mid,
             space_id: item.spaceId || "",
             title: item.title || "",
             content: item.content || "",
             visibility: "team",
-          }),
-        });
-        tok = (s1 && s1.promote_token) || "";
-        if (s1 && s1.preview && s1.preview.id) mid = String(s1.preview.id);
-      }
-      const res = await api("/api/brain/promote", {
-        method: "POST",
-        body: JSON.stringify({
-          memory_id: mid,
-          space_id: item.spaceId || "",
-          title: item.title || "",
-          content: item.content || "",
-          visibility: "team",
-          promote_token: tok,
-          confirm: true,
-        }),
-      });
+            promote_token: tok,
+            confirm: true,
+          };
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify(step2Body) });
       if (res && res.ok) {
         showHearthToast(`Shared "${item.title || "memory"}" to Company Brain`);
         if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
         state.pendingPromote = null;
-        runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+        if (state.brainTab === "memory") {
+          runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+        }
       } else {
         showHearthToast((res && res.error) || "Could not promote to Company Brain");
       }
@@ -2944,10 +3146,20 @@
   async function runBrainSearch(query = "") {
     if (!dom.brainResults) return;
     const scopes = state.brainScope === "both" ? ["personal", "company"] : [state.brainScope];
-    const res = await api("/api/brain/search", {
-      method: "POST",
-      body: JSON.stringify({ query: String(query || "").trim(), scopes, limit: 20 }),
-    });
+    const qStr = String(query || "").trim();
+    // Use unified Nexus + awm search when query present, else fall back cleanly to /api/brain/search
+    let res = qStr
+      ? await api("/api/search/unified", {
+          method: "POST",
+          body: JSON.stringify({ query: qStr, scopes, include: ["nexus", "awm"], limit: 20 }),
+        })
+      : null;
+    if (!res || !Array.isArray(res.results)) {
+      res = await api("/api/brain/search", {
+        method: "POST",
+        body: JSON.stringify({ query: qStr, scopes, limit: 20 }),
+      });
+    }
     const hits = res && Array.isArray(res.results) ? res.results : [];
     dom.brainResults.innerHTML = "";
     if (!hits.length) {
@@ -2957,9 +3169,9 @@
     hits.forEach((hit) => {
       const sc = String(hit.scope || "personal").toLowerCase();
       const isCompany = sc === "company";
-      const title = String(hit.title || hit.id || "Memory");
-      const snippet = String(hit.snippet || hit.content || hit.text || "").slice(0, 220);
-      const src = String(hit.source_app || hit.source || "hearth");
+      const title = String(hit.title || hit.key || hit.id || "Memory");
+      const snippet = String(hit.snippet || hit.content || hit.value || hit.text || "").slice(0, 220);
+      const src = String(hit.provenance || hit.source_kind || hit.source_app || hit.source || "hearth");
       const card = document.createElement("div");
       card.className = "brain-hit-card";
       card.innerHTML = `
@@ -2987,6 +3199,305 @@
     });
   }
 
+  async function runWebSearch(query, deep = false) {
+    if (!dom.brainResults) return;
+    const q = String(query || "").trim();
+    if (!q) {
+      showHearthToast("Enter a query to search the web");
+      return;
+    }
+    dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-desc">${deep ? "Running deep web synthesis…" : "Searching locally via AitherSearch…"}</div></div>`;
+    const res = await api(deep ? "/api/search/deep" : "/api/search/web", {
+      method: "POST",
+      body: JSON.stringify({ query: q, limit: 8 }),
+    });
+    dom.brainResults.innerHTML = "";
+    const results = (res && Array.isArray(res.results)) ? res.results : [];
+    if (res && res.answer) {
+      const ansCard = document.createElement("div");
+      ansCard.className = "brain-hit-card";
+      ansCard.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">✦ Deep Synthesis</span>
+          <span class="ext-badge">${escapeHtml(res.source || "aithersearch")}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(String(res.answer).slice(0, 480))}</div>
+        <div class="ext-item-foot">
+          <span class="ext-item-meta">${results.length} source(s)</span>
+          <button type="button" class="drawer-primary-btn save-ans-btn">🧠 Save → Brain</button>
+        </div>
+      `;
+      ansCard.querySelector(".save-ans-btn").addEventListener("click", () => {
+        saveResearchPayloadToBrain({ title: q, report_md: String(res.answer), citations: results, scope: "personal" });
+      });
+      dom.brainResults.appendChild(ansCard);
+    }
+    if (!results.length) {
+      const empty = document.createElement("div");
+      empty.className = "brain-hit-card";
+      empty.innerHTML = `<div class="ext-item-name">${res && res.source === "offline" ? "Local Search Standby" : "No web results"}</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start aither-search.service (:8114) or aither-nexus.service (:8225) for live local web search.")}</div>`;
+      dom.brainResults.appendChild(empty);
+      return;
+    }
+    results.forEach((hit) => {
+      const url = String(hit.url || "");
+      const title = String(hit.title || url || "Web Result");
+      const snippet = String(hit.snippet || "").slice(0, 220);
+      const card = document.createElement("div");
+      card.className = "brain-hit-card";
+      card.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          <span class="ext-badge">${escapeHtml(hit.provider || hit.source || "web")}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(snippet)}</div>
+        <div class="ext-item-foot">
+          <span class="ext-item-meta" title="${escapeHtml(url)}">${escapeHtml(url.replace(/^https?:\/\//, "").slice(0, 34))}</span>
+          <div class="brain-hit-actions">
+            ${url ? '<button type="button" class="drawer-ghost-btn web-browse-btn">🌐 Browse</button>' : ""}
+            <button type="button" class="drawer-ghost-btn web-save-btn">🧠 Save</button>
+          </div>
+        </div>
+      `;
+      const bBtn = card.querySelector(".web-browse-btn");
+      if (bBtn && url) {
+        bBtn.addEventListener("click", async () => {
+          bBtn.disabled = true;
+          bBtn.textContent = "Reading…";
+          const br = await api("/api/browse", { method: "POST", body: JSON.stringify({ url }) });
+          bBtn.disabled = false;
+          bBtn.textContent = "🌐 Browse";
+          if (br && br.ok) {
+            showHearthToast(`Fetched via ${br.engine || "obscura"} (${String(br.text || "").length} chars)`);
+            const pre = document.createElement("div");
+            pre.className = "research-report-pre";
+            pre.textContent = String(br.text || br.title || "").slice(0, 1200);
+            card.appendChild(pre);
+          } else {
+            showHearthToast((br && br.error) || "Browse unavailable");
+          }
+        });
+      }
+      card.querySelector(".web-save-btn").addEventListener("click", () => {
+        saveResearchPayloadToBrain({
+          title,
+          report_md: `${title}\n${url}\n\n${snippet}`,
+          citations: url ? [{ title, url, snippet }] : [],
+          scope: "personal",
+        });
+      });
+      dom.brainResults.appendChild(card);
+    });
+  }
+
+  async function saveResearchPayloadToBrain({ jobId = "", title = "", report_md = "", citations = [], scope = "personal" }) {
+    if (scope === "company") {
+      requestPromoteToCompany({
+        isResearch: true,
+        jobId,
+        title: title || "Deep Research Report",
+        content: report_md,
+        citations,
+      });
+      return;
+    }
+    const res = await api("/api/research/save-to-brain", {
+      method: "POST",
+      body: JSON.stringify({ job_id: jobId, title, report_md, citations, scope: "personal" }),
+    });
+    if (res && res.ok) {
+      showHearthToast(`Saved "${title || "Research"}" -> Personal Brain`);
+    } else {
+      showHearthToast((res && res.error) || "Could not save research to Brain");
+    }
+  }
+
+  function renderResearchJob(job) {
+    if (!dom.brainResults || !job) return;
+    dom.brainResults.innerHTML = "";
+    const card = document.createElement("div");
+    card.className = "brain-hit-card";
+    const status = String(job.status || "running");
+    const cites = Array.isArray(job.citations) ? job.citations : [];
+    const reportText = String(job.report_md || job.summary || (status === "running" ? "Synthesizing sources locally…" : "No report body"));
+    card.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">${escapeHtml(job.question || "Deep Research")}</span>
+        <span class="ext-badge">${escapeHtml(status)}</span>
+      </div>
+      <div class="research-report-pre">${escapeHtml(reportText.slice(0, 3000))}</div>
+      <div class="ext-item-foot">
+        <span class="ext-item-meta">${escapeHtml(job.depth || state.researchDepth)} · ${cites.length} citation(s)</span>
+        <div class="brain-hit-actions">
+          <button type="button" class="drawer-primary-btn res-save-personal"${status === "running" ? " disabled" : ""}>🧠 Save → Brain</button>
+          <button type="button" class="drawer-ghost-btn res-save-company"${status === "running" ? " disabled" : ""}>🏢 Share</button>
+        </div>
+      </div>
+    `;
+    card.querySelector(".res-save-personal").addEventListener("click", () => {
+      saveResearchPayloadToBrain({
+        jobId: job.job_id || "",
+        title: job.question || "Deep Research",
+        report_md: reportText,
+        citations: cites,
+        scope: "personal",
+      });
+    });
+    card.querySelector(".res-save-company").addEventListener("click", () => {
+      saveResearchPayloadToBrain({
+        jobId: job.job_id || "",
+        title: job.question || "Deep Research",
+        report_md: reportText,
+        citations: cites,
+        scope: "company",
+      });
+    });
+    dom.brainResults.appendChild(card);
+
+    cites.slice(0, 6).forEach((c) => {
+      const cCard = document.createElement("div");
+      cCard.className = "brain-hit-card";
+      cCard.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">${escapeHtml(c.title || c.url || "Citation")}</span>
+          <span class="ext-badge">cite</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(String(c.snippet || c.url || "").slice(0, 180))}</div>
+      `;
+      dom.brainResults.appendChild(cCard);
+    });
+  }
+
+  async function startDeepResearch(question) {
+    const q = String(question || "").trim();
+    if (!q) {
+      showHearthToast("Enter a research question first");
+      return;
+    }
+    if (state.researchPollTimer) {
+      clearTimeout(state.researchPollTimer);
+      state.researchPollTimer = 0;
+    }
+    const res = await api("/api/research/start", {
+      method: "POST",
+      body: JSON.stringify({ question: q, depth: state.researchDepth }),
+    });
+    if (!res || !res.ok || !res.job_id) {
+      if (dom.brainResults) {
+        dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">Deep Research Unavailable</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start aither-nexus.service (:8225) to run Deep Research.")}</div></div>`;
+      }
+      return;
+    }
+    state.activeResearchJob = res;
+    renderResearchJob(res);
+    const poll = async () => {
+      if (!state.activeResearchJob || state.activeResearchJob.job_id !== res.job_id) return;
+      const st = await api(`/api/research/status/${encodeURIComponent(res.job_id)}`);
+      if (st && st.ok) {
+        state.activeResearchJob = st;
+        if (state.brainTab === "research") renderResearchJob(st);
+        if (st.status === "running") {
+          state.researchPollTimer = setTimeout(poll, 1600);
+        }
+      }
+    };
+    state.researchPollTimer = setTimeout(poll, 1200);
+  }
+
+  async function loadCodeGraphStats() {
+    if (!dom.brainResults) return;
+    dom.brainResults.innerHTML = '<div class="brain-hit-card"><div class="ext-item-desc">Checking local awgraph code index…</div></div>';
+    const res = await api("/api/graph/stats");
+    const stats = (res && res.stats && typeof res.stats === "object") ? res.stats : {};
+    const keys = Object.keys(stats);
+    const summary = keys.length
+      ? keys.slice(0, 6).map((k) => `${k}: ${stats[k]}`).join(" · ")
+      : ((res && res.error) ? `Offline (${res.error})` : "Enter a symbol, function, or file query above to search your local code graph.");
+    dom.brainResults.innerHTML = `
+      <div class="brain-hit-card">
+        <div class="ext-item-top">
+          <span class="ext-item-name">◈ Local Code Graph (awgraph)</span>
+          <span class="ext-badge">${res && res.ok ? "Indexed" : "Standby"}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(summary)}</div>
+      </div>
+    `;
+  }
+
+  async function runCodeGraphQuery(query) {
+    if (!dom.brainResults) return;
+    const q = String(query || "").trim();
+    if (!q) {
+      loadCodeGraphStats();
+      return;
+    }
+    dom.brainResults.innerHTML = '<div class="brain-hit-card"><div class="ext-item-desc">Querying local awgraph…</div></div>';
+    const res = await api("/api/graph/query", {
+      method: "POST",
+      body: JSON.stringify({ query: q, k: 12 }),
+    });
+    const hits = (res && Array.isArray(res.results)) ? res.results : [];
+    dom.brainResults.innerHTML = "";
+    if (!hits.length) {
+      dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">No code graph matches</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Run awgraph index in your workspace or try a different symbol name.")}</div></div>`;
+      return;
+    }
+    hits.forEach((h) => {
+      const title = String(h.name || h.symbol || h.title || h.path || "Symbol");
+      const pathMeta = String(h.path || h.file || h.location || "");
+      const snippet = String(h.snippet || h.summary || h.signature || h.kind || pathMeta).slice(0, 220);
+      const card = document.createElement("div");
+      card.className = "brain-hit-card";
+      card.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">${escapeHtml(title)}</span>
+          <span class="ext-badge">${escapeHtml(h.kind || "code")}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(snippet)}</div>
+        ${pathMeta ? `<div class="ext-item-foot"><span class="ext-item-meta">${escapeHtml(pathMeta)}</span></div>` : ""}
+      `;
+      dom.brainResults.appendChild(card);
+    });
+  }
+
+  async function delegateToA2A(agent) {
+    const q = (dom.brainSearchInput && dom.brainSearchInput.value.trim())
+      || (dom.promptInput && dom.promptInput.value.trim())
+      || `Status brief from ${agent} for current Hearth workspace`;
+    triggerSwarmPulse();
+    showHearthToast(`Delegating to ${agent}…`);
+    const res = await api("/api/a2a/delegate", {
+      method: "POST",
+      body: JSON.stringify({ agent, prompt: q, workspace: "hearth" }),
+    });
+    if (res && res.ok) {
+      showHearthToast(`${res.agent || agent}: ${res.status || "dispatched"} (${res.task_id || "ok"})`);
+      if (dom.brainResults) {
+        const card = document.createElement("div");
+        card.className = "brain-hit-card";
+        card.innerHTML = `
+          <div class="ext-item-top">
+            <span class="ext-item-name">✦ A2A · ${escapeHtml(res.agent || agent)}</span>
+            <span class="ext-badge">${escapeHtml(res.status || "dispatched")}</span>
+          </div>
+          <div class="ext-item-desc">${escapeHtml(res.reply || q)}</div>
+          <div class="ext-item-foot"><span class="ext-item-meta">task ${escapeHtml(res.task_id || "")}</span></div>
+        `;
+        dom.brainResults.prepend(card);
+      }
+    } else {
+      showHearthToast((res && res.error) || `Could not delegate to ${agent}`);
+    }
+  }
+
+  function runActiveBrainTabQuery() {
+    const q = dom.brainSearchInput ? dom.brainSearchInput.value : "";
+    if (state.brainTab === "search") runWebSearch(q, false);
+    else if (state.brainTab === "research") startDeepResearch(q);
+    else if (state.brainTab === "graph") runCodeGraphQuery(q);
+    else runBrainSearch(q);
+  }
+
   if (dom.btnExtClose) dom.btnExtClose.addEventListener("click", closeExtensionsDrawer);
   if (dom.btnBrainClose) dom.btnBrainClose.addEventListener("click", closeBrainDrawer);
   if (dom.extTabs) {
@@ -3006,6 +3517,34 @@
   if (dom.btnExtRefresh) dom.btnExtRefresh.addEventListener("click", () => loadExtensions(state.extTab, state.extQuery));
   if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.addEventListener("click", () => autoTunePosture(false));
   if (dom.btnPostureDryRun) dom.btnPostureDryRun.addEventListener("click", () => autoTunePosture(true));
+  if (dom.brainTabs) {
+    dom.brainTabs.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-brain-tab]");
+      if (btn) setBrainTab(btn.dataset.brainTab);
+    });
+  }
+  if (dom.researchDepthBar) {
+    dom.researchDepthBar.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-research-depth]");
+      if (!btn) return;
+      state.researchDepth = btn.dataset.researchDepth || "standard";
+      dom.researchDepthBar.querySelectorAll("[data-research-depth]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.researchDepth === state.researchDepth);
+      });
+    });
+  }
+  if (dom.a2aChipBar) {
+    dom.a2aChipBar.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-a2a-agent]");
+      if (btn) delegateToA2A(btn.dataset.a2aAgent);
+    });
+  }
+  if (dom.driveTargetToggle) {
+    dom.driveTargetToggle.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-drive-target]");
+      if (btn) setDriveTarget(btn.dataset.driveTarget);
+    });
+  }
   if (dom.brainScopeBar) {
     dom.brainScopeBar.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-brain-scope]");
@@ -3015,7 +3554,7 @@
   if (dom.brainSearchForm) {
     dom.brainSearchForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+      runActiveBrainTabQuery();
     });
   }
   if (dom.btnBrainConfirmYes) dom.btnBrainConfirmYes.addEventListener("click", confirmPromoteToCompany);
@@ -3073,6 +3612,12 @@
       setBrainScope(scopeBtn.dataset.brainScope);
       togglePopover(false);
       openBrainDrawer();
+      return;
+    }
+
+    const targetBtn = e.target.closest("[data-drive-target]");
+    if (targetBtn) {
+      setDriveTarget(targetBtn.dataset.driveTarget);
       return;
     }
 
@@ -3208,7 +3753,7 @@
     } else if (cmd === "close-extensions") {
       closeExtensionsDrawer();
     } else if (cmd === "open-brain") {
-      openBrainDrawer();
+      openBrainDrawer(String(detail.arg || "").trim().toLowerCase());
     } else if (cmd === "close-brain") {
       closeBrainDrawer();
     } else if (cmd === "brain-scope" && detail.arg) {

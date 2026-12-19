@@ -855,7 +855,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|prompt) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|salescompel|zeroauthy|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1192,9 +1192,25 @@ def _probe_url_health(url: str, timeout: float = 0.8) -> Tuple[bool, int, str]:
 # ═══════════════════════════════════════════════════════════════════════════
 
 NEXUS_BASE_URL = os.environ.get("AITHER_NEXUS_URL", "http://127.0.0.1:8225").rstrip("/")
+A2UI_HOST_URL = os.environ.get("AITHER_A2UI_URL", "http://127.0.0.1:9454").rstrip("/")
+AITHERSEARCH_URL = os.environ.get("AITHER_SEARCH_URL", "http://127.0.0.1:8114").rstrip("/")
 EXTENSIONS_MODULE = "awnix_extensions_api"
 ENTERPRISE_MODULE = "awnix_enterprise_stack"
-PLATFORM_API_PREFIXES = ("/api/extensions", "/api/posture", "/api/brain/", "/api/enterprise/")
+PLATFORM_API_PREFIXES = (
+    "/api/extensions",
+    "/api/posture",
+    "/api/brain/",
+    "/api/enterprise/",
+    "/api/search/",
+    "/api/research/",
+    "/api/browse",
+    "/api/awm/",
+    "/api/graph/",
+    "/api/apps/",
+    "/api/a2a/",
+    "/api/mcp-ui/",
+    "/api/skydive/",
+)
 ZEROAUTHY_CALLBACK_PATH = "/api/enterprise/zeroauthy/callback"
 EXTENSION_KINDS = frozenset({"all", "packs", "skills", "agents", "shop"})
 EXTENSION_ACTIONS = frozenset({"install", "enable", "disable", "remove", "update", "info"})
@@ -1855,6 +1871,297 @@ def collect_platform_agents_graph() -> Dict[str, Any]:
     }
 
 
+def _proxy_nexus_json(method: str, path: str, body: Optional[Dict[str, Any]] = None, *, timeout: float = 15.0) -> Tuple[int, Dict[str, Any]]:
+    """Forward a JSON request to local AitherNexus (:8225) and preserve HTTP status codes (incl. 428/403)."""
+    code, doc = nexus_request(method, path, body, timeout=timeout)
+    if code == 0:
+        return 503, {"ok": False, "online": False, "error": "nexus_offline", "detail": doc.get("detail", "")}
+    doc.setdefault("ok", 200 <= code < 300)
+    return code, doc
+
+
+def _fallback_mcp_ui_projection(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Synthesize a clean A2UI v0.9 Basic-catalog form/action card when :9454 is unreachable."""
+    pack = _clean_str(body.get("pack") or body.get("awpack") or body.get("tool") or "mcp-tool", 80)
+    tool_name = _clean_str(body.get("tool_name") or body.get("tool") or f"{pack}.run", 80)
+    schema = body.get("schema") if isinstance(body.get("schema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    if not props:
+        props = {
+            "query": {"type": "string", "title": "Query / Input", "description": f"Input for {tool_name}"},
+            "dry_run": {"type": "boolean", "title": "Dry run (preview first)"},
+        }
+    surf_id = f"mcp_{re.sub(r'[^a-z0-9]+', '_', tool_name.lower()).strip('_') or 'tool'}"
+    comps: List[Dict[str, Any]] = [
+        {"id": "title", "component": "Text", "variant": "h2", "text": f"MCP Tool · {tool_name}"},
+        {"id": "sub", "component": "Text", "variant": "caption", "text": f"Projected from {pack} · A2UI v0.9"},
+    ]
+    data_model: Dict[str, Any] = {"pack": pack, "tool": tool_name}
+    child_ids = ["title", "sub"]
+    f_actions: List[Dict[str, Any]] = []
+    for idx, (fname, fmeta) in enumerate(list(props.items())[:8]):
+        if not isinstance(fmeta, dict):
+            continue
+        cid = f"f_{idx}"
+        lbl = _clean_str(fmeta.get("title") or fname, 64)
+        ftype = str(fmeta.get("type") or "string").lower()
+        if ftype == "boolean":
+            data_model[fname] = bool(fmeta.get("default", False))
+            comps.append({"id": cid, "component": "CheckBox", "label": lbl, "value": {"path": f"/{fname}"}})
+        elif isinstance(fmeta.get("enum"), list) and fmeta["enum"]:
+            opts = [{"label": str(v), "value": str(v)} for v in fmeta["enum"][:12]]
+            data_model[fname] = str(fmeta.get("default") or opts[0]["value"])
+            comps.append({"id": cid, "component": "ChoicePicker", "label": lbl, "value": {"path": f"/{fname}"}, "options": opts})
+        else:
+            data_model[fname] = str(fmeta.get("default") or "")
+            comps.append({
+                "id": cid,
+                "component": "TextField",
+                "label": lbl,
+                "placeholder": _clean_str(fmeta.get("description") or f"Enter {lbl}…", 96),
+                "value": {"path": f"/{fname}"},
+            })
+        child_ids.append(cid)
+    btn_id = "btn_run"
+    comps.append({
+        "id": btn_id,
+        "component": "Button",
+        "text": f"Invoke {tool_name}",
+        "action": {"name": "mcp.invoke", "context": [{"key": k, "value": {"path": f"/{k}"}} for k in list(data_model.keys())[:10]]},
+    })
+    child_ids.append(btn_id)
+    comps.insert(0, {"id": "root", "component": "Column", "children": child_ids})
+    f_actions.append({"key": "F1", "id": btn_id, "label": f"Run {tool_name}", "actionName": "mcp.invoke"})
+    a2ui_messages = [
+        {"version": "v0.9", "createSurface": {"surfaceId": surf_id, "catalogId": "basic"}},
+        {"version": "v0.9", "updateComponents": {"surfaceId": surf_id, "components": comps}},
+        {"version": "v0.9", "updateDataModel": {"surfaceId": surf_id, "value": data_model}},
+    ]
+    return {
+        "ok": True,
+        "via": "local-fallback",
+        "pack": pack,
+        "tool": tool_name,
+        "surfaceId": surf_id,
+        "a2uiSource": "\n".join(json.dumps(m) for m in a2ui_messages),
+        "a2ui_messages": a2ui_messages,
+        "hotbar_actions": f_actions,
+    }
+
+
+def _platform_route_m4_m5(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+    *,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Checkpoint 2 (M4A/M4B/M5) routes: local search, deep research, awm/awgraph, sovereign apps, A2A, MCP-UI, SkyDive."""
+
+    # ── M4B: Search / Deep Research / Browse / awm / awgraph ──
+    if path in ("/api/search/web", "/api/search/deep", "/api/search/unified") and m == "POST":
+        qtext = _clean_str(body.get("query") or body.get("q"), 500)
+        if not qtext:
+            return 400, {"ok": False, "error": "query_required"}
+        payload = dict(body)
+        payload["query"] = qtext
+        code, doc = _proxy_nexus_json("POST", path, payload, timeout=20.0)
+        if code in (404, 503) and path == "/api/search/web":
+            # Graceful direct fallback to local AitherSearch (:8114)
+            s_code, s_doc = _http_json_request(f"{AITHERSEARCH_URL}/search", method="POST", body={"query": qtext, "limit": int(body.get("limit") or 8)}, timeout=12.0)
+            if s_code == 200:
+                s_doc.setdefault("ok", True)
+                s_doc.setdefault("via", "aithersearch-direct")
+                return 200, s_doc
+        return code, doc
+
+    if path == "/api/research/start" and m == "POST":
+        question = _clean_str(body.get("question") or body.get("topic") or body.get("query") or body.get("q"), 500)
+        if not question:
+            return 400, {"ok": False, "error": "question_required"}
+        payload = {**body, "question": question, "topic": question}
+        return _proxy_nexus_json("POST", "/api/research/start", payload, timeout=15.0)
+    if path.startswith("/api/research/status/") and m == "GET":
+        rid = path[len("/api/research/status/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(rid) or "/" in rid:
+            return 400, {"ok": False, "error": "invalid_research_id"}
+        return _proxy_nexus_json("GET", f"/api/research/status/{urllib.parse.quote(rid, safe='')}", timeout=10.0)
+    if path == "/api/research/save-to-brain" and m == "POST":
+        return _proxy_nexus_json("POST", "/api/research/save-to-brain", body, timeout=10.0)
+
+    if path == "/api/browse" and m == "POST":
+        url = _clean_str(body.get("url"), 1024)
+        if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+            return 400, {"ok": False, "error": "invalid_url"}
+        code, doc = _proxy_nexus_json("POST", "/api/browse", {**body, "url": url}, timeout=20.0)
+        if code in (404, 503):
+            f_code, f_doc = _http_json_request(f"{AITHERSEARCH_URL}/fetch", method="POST", body={"url": url}, timeout=12.0)
+            if f_code == 200:
+                f_doc.setdefault("ok", True)
+                return 200, f_doc
+        return code, doc
+
+    if path == "/api/awm/recall" and m in ("GET", "POST"):
+        q = _clean_str((query.get("q") or [""])[0] if m == "GET" else (body.get("query") or body.get("q")), 400)
+        payload = {"query": q, "scope": _clean_str(body.get("scope") or (query.get("scope") or [""])[0], 64)} if m == "POST" or q else {"query": q}
+        return _proxy_nexus_json("POST", "/api/awm/recall", payload, timeout=10.0)
+    if path == "/api/awm/remember" and m == "POST":
+        scope = _clean_str(body.get("scope") or "desktop", 64)
+        key = _clean_str(body.get("key") or body.get("title") or "note", 120)
+        val = _clean_str(body.get("value") or body.get("content") or body.get("text") or body.get("note"), 2000)
+        if not val:
+            return 400, {"ok": False, "error": "value_required"}
+        return _proxy_nexus_json("POST", "/api/awm/remember", {**body, "scope": scope, "key": key, "value": val}, timeout=10.0)
+
+    if path == "/api/graph/query" and m == "POST":
+        q = _clean_str(body.get("query") or body.get("q") or body.get("symbol"), 300)
+        if not q:
+            return 400, {"ok": False, "error": "query_required"}
+        return _proxy_nexus_json("POST", "/api/graph/query", {**body, "query": q}, timeout=12.0)
+    if path == "/api/graph/stats" and m == "GET":
+        gpath = _clean_str((query.get("path") or [""])[0], 300)
+        qs = f"?path={urllib.parse.quote(gpath, safe='')}" if gpath else ""
+        return _proxy_nexus_json("GET", f"/api/graph/stats{qs}", timeout=8.0)
+
+    # ── M4A: Sovereign App Suite (AitherOne, ArtCraft, Obscura, AitherMail) ──
+    if path == "/api/apps/aitherone/status" and m == "GET":
+        ok, st, det = _probe_url_health("http://127.0.0.1:8224/health", timeout=0.9)
+        if not ok:
+            ok = _probe_port(8224, 0.2)
+            det = "Listening on :8224" if ok else det
+        return 200, {"ok": True, "app": "aitherone", "url": "http://127.0.0.1:8224", "online": ok, "status": st, "detail": det}
+    if path == "/api/apps/aitherone/create-proposal" and m == "POST":
+        deal_id = _clean_str(body.get("deal_id") or body.get("id"), 128)
+        if not deal_id or not _SAFE_ID_RE.fullmatch(deal_id):
+            return 400, {"ok": False, "error": "invalid_deal_id"}
+        ctx = body.get("context") if isinstance(body.get("context"), dict) else {"notes": _clean_str(body.get("notes"), 1000)}
+        inv = platform_invoke(ENTERPRISE_MODULE, ("create_aitherone_proposal",), positional=(deal_id, ctx), named={"deal_id": deal_id, "context": ctx})
+        return _platform_payload(inv)
+
+    if path == "/api/apps/artcraft/status" and m == "GET":
+        inv = platform_invoke(ENTERPRISE_MODULE, ("artcraft_status_and_render",), named={"prompt": "", "lease_vram": False, "dry_run": True})
+        if inv.get("ok"):
+            return _platform_payload(inv)
+        ok = _probe_port(12345, 0.25)
+        return 200, {"ok": True, "app": "artcraft", "url": "http://127.0.0.1:12345", "online": ok, "vram_lease": "standby"}
+    if path == "/api/apps/artcraft/render" and m == "POST":
+        prompt = _clean_str(body.get("prompt"), 600)
+        if not prompt:
+            return 400, {"ok": False, "error": "prompt_required"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("artcraft_status_and_render",),
+            positional=(prompt,),
+            named={"prompt": prompt, "lease_vram": body.get("lease_vram", True) is not False, "dry_run": body.get("dry_run") is True},
+        )
+        return _platform_payload(inv)
+
+    if path == "/api/apps/obscura/status" and m == "GET":
+        inv = platform_invoke(ENTERPRISE_MODULE, ("obscura_status_and_task",), named={"url": "", "action": "status"})
+        if inv.get("ok"):
+            return _platform_payload(inv)
+        ok = _probe_port(3000, 0.25)
+        return 200, {"ok": True, "app": "obscura", "url": "http://127.0.0.1:3000", "online": ok}
+    if path == "/api/apps/obscura/task" and m == "POST":
+        url = _clean_str(body.get("url"), 1024)
+        action = _clean_str(body.get("action") or "extract", 48).lower()
+        if url and not re.match(r"^https?://", url, re.IGNORECASE):
+            return 400, {"ok": False, "error": "invalid_url"}
+        if not _SAFE_TOKEN_RE.fullmatch(action):
+            return 400, {"ok": False, "error": "invalid_action"}
+        inv = platform_invoke(ENTERPRISE_MODULE, ("obscura_status_and_task",), positional=(url, action), named={"url": url, "action": action})
+        return _platform_payload(inv)
+
+    if path == "/api/apps/aithermail/status" and m == "GET":
+        ok = _probe_port(8205, 0.25)
+        return 200, {"ok": True, "app": "aithermail", "url": "http://127.0.0.1:8205", "online": ok}
+    if path == "/api/apps/aithermail/send" and m == "POST":
+        to = _clean_str(body.get("to"), 200)
+        subject = _clean_str(body.get("subject"), 200)
+        msg_body = _clean_str(body.get("body"), 4000)
+        if not to or "@" not in to or not subject:
+            return 400, {"ok": False, "error": "to_and_subject_required"}
+        token = _clean_str(body.get("confirm_token") or body.get("promote_token"), 512)
+        dec_id = _clean_str(body.get("decision_id"), 128)
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("aithermail_send",),
+            positional=(to, subject, msg_body, token),
+            named={
+                "to": to,
+                "subject": subject,
+                "body": msg_body,
+                "confirm_token": token,
+                "confirm": body.get("confirm") is True,
+                "decision_id": dec_id,
+                "request_decision": body.get("request_decision") is True,
+            },
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            http_c = int(res.get("http_status") or res.get("status_code") or (428 if res.get("status") == "confirmation_required" else (200 if res.get("ok") is not False else 403)))
+            return http_c, res
+        return _platform_payload(inv)
+
+    # ── M5: A2A Delegation · MCP-to-UI Auto-Projection · SkyDive / awdive dispatch ──
+    if path == "/api/a2a/delegate" and m == "POST":
+        agent = _clean_str(body.get("agent") or "@atlas", 64).lstrip("@").lower()
+        prompt = _clean_str(body.get("prompt"), 1000)
+        workspace = _clean_str(body.get("workspace") or body.get("workspace_id") or "default", 80)
+        if not _SAFE_TOKEN_RE.fullmatch(agent) or not prompt:
+            return 400, {"ok": False, "error": "agent_and_prompt_required"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("a2a_delegate",),
+            positional=(agent, prompt, workspace),
+            named={"agent": agent, "prompt": prompt, "workspace": workspace},
+        )
+        return _platform_payload(inv)
+
+    if path == "/api/mcp-ui/project" and m == "POST":
+        code, doc = _http_json_request(f"{A2UI_HOST_URL}/mcp-ui/project", method="POST", body=body, timeout=10.0)
+        if 200 <= code < 300 and doc.get("ok") is not False:
+            doc.setdefault("ok", True)
+            doc.setdefault("via", "a2ui-host")
+            return code, doc
+        return 200, _fallback_mcp_ui_projection(body)
+
+    if path == "/api/skydive/status" and m == "GET":
+        dive = fetch_awdive_status()
+        obs_ok = _probe_port(3000, 0.2)
+        return 200, {
+            "ok": True,
+            "targets": ["awdive", "skydive"],
+            "awdive": dive,
+            "skydive": {"model": "skydive-4b-omni", "obscura_online": obs_ok},
+        }
+    if path == "/api/skydive/run" and m == "POST":
+        target = _clean_str(body.get("target") or "awdive", 32).lower()
+        task = _clean_str(body.get("task") or body.get("prompt") or body.get("goal"), 600)
+        url = _clean_str(body.get("url"), 1024)
+        if target not in ("awdive", "skydive"):
+            return 400, {"ok": False, "error": "invalid_target", "valid": ["awdive", "skydive"]}
+        if not task:
+            return 400, {"ok": False, "error": "task_required"}
+        if url and not re.match(r"^https?://", url, re.IGNORECASE):
+            return 400, {"ok": False, "error": "invalid_url"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("skydive_dispatch",),
+            positional=(target, task, url),
+            named={"target": target, "task": task, "url": url},
+        )
+        if inv.get("ok"):
+            return _platform_payload(inv)
+        if target == "awdive":
+            res = dispatch_awdive_request({"action": "drive", "prompt": task}, spawner=spawner)
+            return (200 if res.get("ok") else 503), {**res, "target": "awdive"}
+        return _platform_payload(inv)
+
+    return None
+
+
 def platform_route(
     method: str,
     path: str,
@@ -1935,6 +2242,11 @@ def platform_route(
         return brain_search(qtext, scopes, workspace_id=ws_id, limit=lim_i)
     if path == "/api/brain/promote" and m == "POST":
         return brain_promote(body)
+
+    # ── Checkpoint 2 (M4A/M4B/M5) intelligence, sovereign apps, A2A, MCP-UI & SkyDive ──
+    m45 = _platform_route_m4_m5(m, path, query, body, spawner=spawner)
+    if m45 is not None:
+        return m45
 
     # ── M3: Enterprise (ZeroAuthy + SalesCompel + openAW) ──
     if path == "/api/enterprise/status" and m == "GET":
@@ -3354,6 +3666,26 @@ def salescompel_import_salesforce(records, home=None):
 def salescompel_seed_demo(org="acme", home=None):
     return {"ok": True, "org": org, "count": 3}
 
+def create_aitherone_proposal(deal_id, context=None, home=None):
+    return {"ok": True, "deal_id": deal_id, "url": "http://127.0.0.1:8224/?doc=" + deal_id}
+
+def artcraft_status_and_render(prompt="", lease_vram=True, dry_run=False):
+    return {"ok": True, "online": True, "prompt": prompt, "lease_vram": lease_vram, "dry_run": dry_run, "vram_lease": "yielded_and_restored"}
+
+def obscura_status_and_task(url="", action="status"):
+    return {"ok": True, "online": True, "url": url, "action": action, "extracted": [{"Name": "Legacy Deal", "Amount": 12000}]}
+
+def aithermail_send(to, subject, body, confirm_token="", confirm=False):
+    if confirm_token != "mail_ok":
+        return {"ok": False, "status": "confirmation_required", "http_status": 428, "confirm_token": "mail_ok"}
+    return {"ok": True, "sent": True, "to": to, "subject": subject}
+
+def a2a_delegate(agent, prompt, workspace="default"):
+    return {"ok": True, "bead": {"id": "a2a_1", "title": prompt, "cluster": agent, "status": "in_progress", "source": "a2a"}}
+
+def skydive_dispatch(target="awdive", task="", url=""):
+    return {"ok": True, "target": target, "task": task, "url": url}
+
 def get_beadspace_enterprise_graph(home=None):
     return {
         "ok": True,
@@ -3390,6 +3722,10 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
             base_u = f"http://127.0.0.1:{self.server.server_address[1]}"
             if self.path == "/api/nexus/scopes":
                 self._json(200, {"ok": True, "counts": {"personal": 3, "company": 1}, "workspaces": ["acme"]})
+            elif self.path.startswith("/api/research/status/"):
+                self._json(200, {"ok": True, "id": "res_1", "status": "completed", "summary": "Cited report"})
+            elif self.path == "/api/graph/stats":
+                self._json(200, {"ok": True, "nodes": 42, "edges": 88})
             elif self.path == "/.well-known/openid-configuration":
                 self._json(200, {
                     "issuer": base_u,
@@ -3411,6 +3747,18 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
                 doc = json.loads(raw or b"{}")
                 fake_state["ingest"] = doc
                 self._json(200, {"ok": True, "id": "m9", "scope": doc.get("scope"), "upserted": False})
+            elif self.path in ("/api/search/web", "/api/search/deep", "/api/search/unified"):
+                doc = json.loads(raw or b"{}")
+                self._json(200, {"ok": True, "query": doc.get("query"), "results": [{"title": "Local Hit", "url": "https://aitherium.com", "source": "awfind"}]})
+            elif self.path == "/api/research/start":
+                self._json(200, {"ok": True, "id": "res_1", "status": "running"})
+            elif self.path == "/api/browse":
+                doc = json.loads(raw or b"{}")
+                self._json(200, {"ok": True, "url": doc.get("url"), "text": "Extracted page text"})
+            elif self.path in ("/api/awm/recall", "/api/awm/remember"):
+                self._json(200, {"ok": True, "items": [{"id": "awm_1", "content": "remembered"}]})
+            elif self.path == "/api/graph/query":
+                self._json(200, {"ok": True, "matches": [{"symbol": "UprizeLocalWebServer", "path": "awnix-uprize-desktop"}]})
             elif self.path == "/api/nexus/promote":
                 doc = json.loads(raw or b"{}")
                 fake_state.setdefault("promote", []).append(doc)
@@ -3544,6 +3892,42 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         assert "at-secret" not in json.dumps(d)
         assert _req("POST", "api/enterprise/zeroauthy/logout", {})[1]["active"] is False
 
+        # M4A/M4B/M5 intelligence, sovereign apps, A2A, MCP-UI & SkyDive
+        c, d = _req("POST", "api/search/web", {"query": "AitherOS"})
+        assert c == 200 and d["results"][0]["source"] == "awfind", d
+        c, d = _req("POST", "api/search/unified", {"query": "renewal"})
+        assert c == 200 and d["ok"] is True, d
+        c, d = _req("POST", "api/research/start", {"topic": "sovereign crm"})
+        assert c == 200 and d["id"] == "res_1", d
+        c, d = _req("GET", "api/research/status/res_1")
+        assert c == 200 and d["status"] == "completed", d
+        c, d = _req("POST", "api/browse", {"url": "https://example.com"})
+        assert c == 200 and "Extracted" in d["text"], d
+        c, d = _req("POST", "api/awm/recall", {"query": "renewal"})
+        assert c == 200 and len(d["items"]) == 1, d
+        c, d = _req("POST", "api/graph/query", {"query": "UprizeLocalWebServer"})
+        assert c == 200 and d["matches"][0]["symbol"] == "UprizeLocalWebServer", d
+        c, d = _req("GET", "api/graph/stats")
+        assert c == 200 and d["nodes"] == 42, d
+        c, d = _req("POST", "api/apps/aitherone/create-proposal", {"deal_id": "d1"})
+        assert c == 200 and "8224" in d["url"], d
+        c, d = _req("POST", "api/apps/artcraft/render", {"prompt": "hero banner", "dry_run": True})
+        assert c == 200 and d["vram_lease"] == "yielded_and_restored", d
+        c, d = _req("POST", "api/apps/obscura/task", {"url": "https://example.com", "action": "extract"})
+        assert c == 200 and d["extracted"][0]["Name"] == "Legacy Deal", d
+        assert _req("POST", "api/apps/aithermail/send", {"to": "a@b.test", "subject": "Hi", "body": "x"})[0] == 428
+        c, d = _req("POST", "api/apps/aithermail/send", {"to": "a@b.test", "subject": "Hi", "body": "x", "confirm_token": "mail_ok"})
+        assert c == 200 and d["sent"] is True, d
+        c, d = _req("POST", "api/a2a/delegate", {"agent": "@atlas", "prompt": "audit pipeline"})
+        assert c == 200 and d["bead"]["cluster"] == "atlas", d
+        c, d = _req("POST", "api/mcp-ui/project", {"pack": "salescompel", "tool_name": "deals.list"})
+        assert c == 200 and d["ok"] is True and bool(d.get("a2uiSource") or d.get("a2ui_messages")), d
+        c, d = _req("POST", "api/skydive/run", {"target": "skydive", "task": "export csv", "url": "https://example.com"})
+        assert c == 200 and d["target"] == "skydive", d
+        assert _req("POST", "api/search/web", {"query": "x"}, headers={"Origin": "https://evil.example.com"})[0] == 403
+        assert _req("POST", "api/a2a/delegate", {"agent": "atlas", "prompt": "x"}, headers={"Origin": "https://evil.example.com"})[0] == 403
+        assert _req("POST", "api/skydive/run", {"target": "skydive", "task": "x"}, headers={"Origin": "https://evil.example.com"})[0] == 403
+
         # Guards: cross-origin, cross-site fetch metadata, DNS-rebinding Host, preflight
         for ep in ("api/brain/status", "api/enterprise/salescompel/deals", "api/extensions"):
             assert _req("GET", ep, headers={"Origin": "https://evil.example.com"})[0] == 403
@@ -3567,7 +3951,7 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         # Graceful degradation when a backend module is absent
         miss = platform_invoke("awnix_definitely_missing_module", ("anything",))
         assert miss["ok"] is False and miss["available"] is False
-        return {"ok": True, "endpoints": 22, "guards": "loopback-only", "pkce": "S256"}
+        return {"ok": True, "endpoints": 39, "guards": "loopback-only", "pkce": "S256"}
     finally:
         srv.stop()
         upstream.shutdown()

@@ -1249,11 +1249,13 @@ class _ControlSocketServer:
 
 NEXUS_BASE_URL = os.environ.get("AITHER_NEXUS_URL", "http://127.0.0.1:8225").rstrip("/")
 AWDESK_BASE_URL = os.environ.get("AITHER_AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
+A2UI_BASE_URL = os.environ.get("AITHER_A2UI_URL", "http://127.0.0.1:9454").rstrip("/")
+SEARCH_BASE_URL = os.environ.get("AITHER_SEARCH_URL", "http://127.0.0.1:8114").rstrip("/")
 _PEER_MOD_CACHE: Dict[str, Any] = {}
 
 
 def _load_peer_module(filename: str, mod_name: str) -> Any:
-    """Best-effort cached loader for sibling modules (awnix_extensions_api.py, awnix_enterprise_stack.py)."""
+    """Best-effort cached loader for sibling modules (awnix_extensions_api.py, awnix_enterprise_stack.py, awnix-a2ui-host)."""
     if mod_name in _PEER_MOD_CACHE:
         return _PEER_MOD_CACHE[mod_name]
     candidates = [
@@ -1263,7 +1265,11 @@ def _load_peer_module(filename: str, mod_name: str) -> Any:
     for cand in candidates:
         if cand.is_file():
             try:
-                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+                if cand.suffix == ".py":
+                    spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+                else:
+                    loader = importlib.machinery.SourceFileLoader(mod_name, str(cand))
+                    spec = importlib.util.spec_from_loader(mod_name, loader)
                 if spec is not None and spec.loader is not None:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
@@ -1646,6 +1652,349 @@ def _hearth_salescompel_create_deal(body: Dict[str, Any], home: Optional[Path] =
     return {"ok": False, "error": "Enterprise CRM module unavailable"}
 
 
+# --- M4A / M4B / M4C / M5 Intelligence Hub, Enterprise Apps, A2A, SkyDive & MCP-UI Proxies ---
+
+def _proxy_nexus_route(
+    path: str,
+    *,
+    method: str = "POST",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 5.0,
+    offline_fn: Optional[Callable[[], Tuple[int, Dict[str, Any]]]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Proxy a request directly to local AitherNexus (:8225), preserving HTTP status codes."""
+    ok, code, data = _http_json_local(f"{NEXUS_BASE_URL}{path}", method=method, body=body, timeout=timeout)
+    if code > 0 and isinstance(data, dict):
+        if 200 <= code < 300:
+            data.setdefault("ok", True)
+        else:
+            data.setdefault("ok", False)
+        return code, data
+    if offline_fn is not None:
+        return offline_fn()
+    return 503, {
+        "ok": False,
+        "error": "nexus_offline",
+        "retryable": True,
+        "detail": f"AitherNexus ({NEXUS_BASE_URL}) is unreachable",
+    }
+
+
+def _hearth_search_web(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    q = str(body.get("query") or body.get("q") or "").strip()
+    if not q:
+        return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
+    limit = max(1, min(25, int(body.get("limit") or 8)))
+
+    def _fallback() -> Tuple[int, Dict[str, Any]]:
+        ok_s, code_s, data_s = _http_json_local(
+            f"{SEARCH_BASE_URL}/search", method="POST", body={"query": q, "limit": limit}, timeout=3.5
+        )
+        if ok_s and code_s == 200 and isinstance(data_s, dict):
+            results = data_s.get("results") if isinstance(data_s.get("results"), list) else []
+            return 200, {"ok": True, "query": q, "source": "aithersearch", "results": results, "count": len(results)}
+        return 200, {"ok": False, "query": q, "source": "offline", "results": [], "count": 0, "error": "search_offline"}
+
+    return _proxy_nexus_route("/api/search/web", method="POST", body={"query": q, "limit": limit}, timeout=6.0, offline_fn=_fallback)
+
+
+def _hearth_search_deep(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    q = str(body.get("query") or body.get("q") or "").strip()
+    if not q:
+        return 400, {"ok": False, "error": "query is required", "results": [], "count": 0}
+    limit = max(1, min(20, int(body.get("limit") or 8)))
+
+    def _fallback() -> Tuple[int, Dict[str, Any]]:
+        ok_s, code_s, data_s = _http_json_local(
+            f"{SEARCH_BASE_URL}/search/deep", method="POST", body={"query": q, "limit": limit}, timeout=5.0
+        )
+        if ok_s and code_s == 200 and isinstance(data_s, dict):
+            data_s.setdefault("ok", True)
+            data_s.setdefault("query", q)
+            data_s.setdefault("source", "aithersearch")
+            return 200, data_s
+        return 200, {"ok": False, "query": q, "source": "offline", "answer": "", "citations": [], "results": [], "count": 0, "error": "search_offline"}
+
+    return _proxy_nexus_route("/api/search/deep", method="POST", body={"query": q, "limit": limit}, timeout=8.0, offline_fn=_fallback)
+
+
+def _hearth_search_unified(
+    body: Dict[str, Any],
+    *,
+    spaces_dir: Optional[Path] = None,
+    state_path: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    q = str(body.get("query") or body.get("q") or "").strip()
+    scopes_raw = body.get("scopes")
+    if isinstance(scopes_raw, str):
+        scopes = ["personal", "company"] if scopes_raw == "both" else [scopes_raw]
+    elif isinstance(scopes_raw, list):
+        scopes = [str(s).strip().lower() for s in scopes_raw if str(s).strip().lower() in ("personal", "company")]
+    else:
+        scopes = ["personal", "company"]
+    include = body.get("include") if isinstance(body.get("include"), list) else ["nexus", "awm", "awgraph", "web"]
+    limit = max(1, min(40, int(body.get("limit") or 12)))
+    payload: Dict[str, Any] = {"query": q, "scopes": scopes or ["personal"], "include": include, "limit": limit}
+    if body.get("workspace_id"):
+        payload["workspace_id"] = str(body["workspace_id"]).strip()
+
+    def _fallback() -> Tuple[int, Dict[str, Any]]:
+        local_res = _hearth_brain_search(
+            q,
+            scopes=scopes or ["personal"],
+            workspace_id=str(body.get("workspace_id") or ""),
+            limit=limit,
+            spaces_dir=spaces_dir,
+            state_path=state_path,
+        )
+        hits = [
+            {
+                "id": str(h.get("id") or ""),
+                "title": str(h.get("title") or "Hearth Space"),
+                "snippet": str(h.get("snippet") or ""),
+                "score": 1.0,
+                "source_kind": "nexus",
+                "scope": str(h.get("scope") or "personal"),
+                "provenance": "local-hearth-fallback",
+            }
+            for h in (local_res.get("results") or [])
+        ]
+        return 200, {
+            "ok": True,
+            "query": q,
+            "sources_used": ["nexus"] if hits else [],
+            "by_source": {"nexus": hits, "awm": [], "awgraph": [], "web": []},
+            "results": hits,
+            "count": len(hits),
+            "fallback": True,
+        }
+
+    return _proxy_nexus_route("/api/search/unified", method="POST", body=payload, timeout=7.0, offline_fn=_fallback)
+
+
+def _hearth_research_save_to_brain(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Save research report to Personal (201) or Company Brain (fail-closed 428 -> 200 / 403 / 503)."""
+    scope = str(body.get("scope") or "personal").strip().lower()
+    if scope not in ("personal", "company"):
+        scope = "personal"
+    ok, code, data = _http_json_local(
+        f"{NEXUS_BASE_URL}/api/research/save-to-brain", method="POST", body=body, timeout=3.0
+    )
+    if code > 0 and isinstance(data, dict):
+        if 200 <= code < 300:
+            data.setdefault("ok", True)
+        else:
+            data.setdefault("ok", False)
+        return code, data
+
+    # Offline fail-closed handling: company scope still issues 428 on Step 1, and fails closed 503 on Step 2 (NEVER fake 200)
+    if scope == "company":
+        proxy_item = {
+            "memory_id": str(body.get("job_id") or body.get("memory_id") or "research:draft"),
+            "title": str(body.get("title") or "Deep Research Report"),
+            "content": str(body.get("report_md") or body.get("summary") or "")[:4000],
+            "workspace_id": str(body.get("workspace_id") or ""),
+            "promote_token": str(body.get("promote_token") or ""),
+            "decision_id": str(body.get("decision_id") or ""),
+            "confirm": bool(body.get("confirm") is True or body.get("confirmed") is True),
+        }
+        return _hearth_brain_promote(proxy_item)
+
+    return 503, {
+        "ok": False,
+        "error": "nexus_offline",
+        "retryable": True,
+        "detail": "AitherNexus (:8225) is unreachable; start aither-nexus.service to save research to Brain",
+    }
+
+
+def _hearth_apps_aitherone_proposal(body: Dict[str, Any], home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "create_aitherone_proposal"):
+        try:
+            res = mod.create_aitherone_proposal(
+                deal_id=body.get("deal_id"),
+                context=body.get("context"),
+                home=home,
+            )
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return (200 if res.get("ok") else 400), res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "enterprise_stack_unavailable", "retryable": True}
+
+
+def _hearth_apps_artcraft(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    b = body if isinstance(body, dict) else {}
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "artcraft_status_and_render"):
+        try:
+            res = mod.artcraft_status_and_render(
+                prompt=str(b.get("prompt") or ""),
+                lease_vram=bool(b.get("lease_vram", True)),
+                dry_run=bool(b.get("dry_run", False)),
+                home=home,
+            )
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return (200 if res.get("ok") else 503), res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 200, {"ok": True, "reachable": False, "url": "http://127.0.0.1:12345", "render_submitted": False, "fallback": True}
+
+
+def _hearth_apps_obscura(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    b = body if isinstance(body, dict) else {}
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "obscura_status_and_task"):
+        try:
+            res = mod.obscura_status_and_task(
+                url=str(b.get("url") or ""),
+                action=str(b.get("action") or "status"),
+                home=home,
+            )
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return (200 if res.get("ok") else 400), res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 200, {"ok": True, "reachable": False, "action": str(b.get("action") or "status"), "engine": "obscura", "fallback": True}
+
+
+def _hearth_apps_aithermail_send(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """Fail-closed 2-step AitherMail send proxy (preserves 428 / 200 / 403 / 503)."""
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "aithermail_send"):
+        try:
+            res = mod.aithermail_send(
+                to=str(body.get("to") or "").strip(),
+                subject=str(body.get("subject") or "").strip(),
+                body=str(body.get("body") or ""),
+                confirm_token=str(body.get("confirm_token") or "").strip(),
+                confirm=bool(body.get("confirm") is True or body.get("confirmed") is True),
+                decision_id=str(body.get("decision_id") or "").strip(),
+                request_decision=bool(body.get("request_decision", False)),
+                home=home,
+            )
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "aithermail_offline", "retryable": True}
+
+
+def _hearth_a2a_delegate(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    agent = str(body.get("agent") or body.get("specialist") or "@atlas").strip()
+    prompt = str(body.get("prompt") or body.get("task") or "").strip()
+    workspace = str(body.get("workspace") or "default").strip()
+    if not prompt:
+        return 400, {"ok": False, "error": "prompt is required"}
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "a2a_delegate"):
+        try:
+            res = mod.a2a_delegate(agent=agent, prompt=prompt, workspace=workspace, home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return (200 if res.get("ok") else 400), res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    norm_agent = agent if agent.startswith("@") else f"@{agent}"
+    return 200, {
+        "ok": True,
+        "task_id": f"a2a-{int(time.time() * 1000) % 1000000}",
+        "agent": norm_agent,
+        "prompt": prompt,
+        "workspace": workspace,
+        "status": "queued_local",
+        "reply": f"{norm_agent} queued locally: {prompt[:120]}",
+        "fallback": True,
+    }
+
+
+def _hearth_skydive_run(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    on_spawn: Optional[Callable[[List[str]], bool]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    target = str(body.get("target") or "skydive").strip().lower()
+    if target not in ("awdive", "skydive"):
+        target = "skydive"
+    task = str(body.get("task") or body.get("prompt") or body.get("goal") or "").strip()
+    url = str(body.get("url") or "").strip()
+    mode = str(body.get("mode") or "guide").strip().lower()
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "skydive_dispatch"):
+        try:
+            res = mod.skydive_dispatch(target=target, task=task, url=url, mode=mode, home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return (200 if res.get("ok") else 400), res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    if target == "awdive":
+        drv = dispatch_hearth_drive(mode if mode in VALID_DRIVE_ACTIONS else "guide", task, home=home, on_spawn=on_spawn)
+        return (200 if drv.get("ok") else 400), {
+            "ok": bool(drv.get("ok")),
+            "target": "awdive",
+            "task": task,
+            "url": url,
+            "engine": "awdive",
+            "reachable": drv.get("transport") == "http",
+            "dispatched": bool(drv.get("ok")),
+            "result": drv,
+        }
+    return 200, {
+        "ok": True,
+        "target": "skydive",
+        "task": task,
+        "url": url,
+        "engine": "skydive-4b-omni",
+        "reachable": False,
+        "dispatched": False,
+        "fallback": True,
+    }
+
+
+def _hearth_mcp_ui_project(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    ok, code, data = _http_json_local(f"{A2UI_BASE_URL}/mcp-ui/project", method="POST", body=body, timeout=2.0)
+    if ok and code == 200 and isinstance(data, dict):
+        data.setdefault("ok", True)
+        return 200, data
+    mod = _load_peer_module("awnix-a2ui-host", "awnix_a2ui_host_hearth")
+    if mod is not None and hasattr(mod, "project_mcp_ui_spec"):
+        try:
+            spec = mod.project_mcp_ui_spec(body, home=home)
+            return 200, {
+                "ok": True,
+                "spec": spec,
+                "window": spec,
+                "hotbar_actions": spec.get("hotbar_actions") or [],
+                "fallback": True,
+            }
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "a2ui_host_offline", "retryable": True}
+
+
+def _hearth_mcp_ui_invoke(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    ok, code, data = _http_json_local(f"{A2UI_BASE_URL}/mcp-ui/invoke", method="POST", body=body, timeout=3.5)
+    if code > 0 and isinstance(data, dict):
+        return code, data
+    mod = _load_peer_module("awnix-a2ui-host", "awnix_a2ui_host_hearth")
+    if mod is not None and hasattr(mod, "invoke_mcp_tool"):
+        try:
+            tool = str(body.get("tool") or body.get("name") or "").strip()
+            args_obj = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+            pack = str(body.get("pack") or "").strip()
+            return mod.invoke_mcp_tool(tool, args_obj, pack=pack)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "mcp_gateway_offline", "retryable": True}
+
+
 # --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1846,6 +2195,36 @@ class HearthLocalWebServer:
                     self._send_json(_hearth_salescompel_deals(home=outer.home))
                     return
 
+                if path_clean.startswith("/api/research/status/"):
+                    job_id = urllib.parse.unquote(path_clean[len("/api/research/status/"):]).strip("/")
+                    if not job_id:
+                        self._send_json({"ok": False, "error": "job_id is required"}, code=400)
+                        return
+                    code_r, res_r = _proxy_nexus_route(f"/api/research/status/{urllib.parse.quote(job_id)}", method="GET", timeout=2.5)
+                    self._send_json(res_r, code=code_r)
+                    return
+
+                if path_clean == "/api/graph/stats":
+                    qstr = f"?{parsed.query}" if parsed.query else ""
+                    code_g, res_g = _proxy_nexus_route(
+                        f"/api/graph/stats{qstr}",
+                        method="GET",
+                        timeout=3.0,
+                        offline_fn=lambda: (200, {"ok": False, "source": "awgraph", "stats": {}, "error": "nexus_offline"}),
+                    )
+                    self._send_json(res_g, code=code_g)
+                    return
+
+                if path_clean.startswith("/api/apps/artcraft"):
+                    code_a, res_a = _hearth_apps_artcraft({}, home=outer.home)
+                    self._send_json(res_a, code=code_a)
+                    return
+
+                if path_clean.startswith("/api/apps/obscura"):
+                    code_o, res_o = _hearth_apps_obscura({"action": "status"}, home=outer.home)
+                    self._send_json(res_o, code=code_o)
+                    return
+
                 if path_clean == "/api/spaces":
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
@@ -2013,6 +2392,129 @@ class HearthLocalWebServer:
                 if path_clean == "/api/enterprise/salescompel/deals":
                     res = _hearth_salescompel_create_deal(body, home=outer.home)
                     self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
+
+                if path_clean == "/api/search/web":
+                    code_s, res_s = _hearth_search_web(body)
+                    self._send_json(res_s, code=code_s)
+                    return
+
+                if path_clean == "/api/search/deep":
+                    code_s, res_s = _hearth_search_deep(body)
+                    self._send_json(res_s, code=code_s)
+                    return
+
+                if path_clean == "/api/search/unified":
+                    code_s, res_s = _hearth_search_unified(body, spaces_dir=outer.spaces_dir, state_path=outer.state_path)
+                    self._send_json(res_s, code=code_s)
+                    return
+
+                if path_clean == "/api/research/start":
+                    if not str(body.get("question") or body.get("query") or "").strip():
+                        self._send_json({"ok": False, "error": "question is required"}, code=400)
+                        return
+                    req_b = dict(body)
+                    if not req_b.get("question") and req_b.get("query"):
+                        req_b["question"] = req_b["query"]
+                    code_r, res_r = _proxy_nexus_route("/api/research/start", method="POST", body=req_b, timeout=4.0)
+                    self._send_json(res_r, code=code_r)
+                    return
+
+                if path_clean == "/api/research/save-to-brain":
+                    code_r, res_r = _hearth_research_save_to_brain(body)
+                    self._send_json(res_r, code=code_r)
+                    return
+
+                if path_clean == "/api/browse":
+                    url_v = str(body.get("url") or "").strip()
+                    if not url_v.startswith(("http://", "https://")):
+                        self._send_json({"ok": False, "error": "Valid http(s) url required"}, code=400)
+                        return
+                    code_b, res_b = _proxy_nexus_route(
+                        "/api/browse",
+                        method="POST",
+                        body=body,
+                        timeout=8.0,
+                        offline_fn=lambda: (200, {"ok": False, "url": url_v, "engine": "offline", "title": "", "text": "", "links": [], "error": "nexus_offline"}),
+                    )
+                    self._send_json(res_b, code=code_b)
+                    return
+
+                if path_clean == "/api/awm/recall":
+                    sc_v = str(body.get("scope") or "").strip()
+                    code_m, res_m = _proxy_nexus_route(
+                        "/api/awm/recall",
+                        method="POST",
+                        body=body,
+                        timeout=4.0,
+                        offline_fn=lambda: (200, {"ok": False, "source": "awm", "scope": sc_v, "items": [], "count": 0, "error": "nexus_offline"}),
+                    )
+                    self._send_json(res_m, code=code_m)
+                    return
+
+                if path_clean == "/api/awm/remember":
+                    if not (str(body.get("scope") or "").strip() and str(body.get("key") or "").strip() and str(body.get("value") or "").strip()):
+                        self._send_json({"ok": False, "error": "scope, key, and value are required"}, code=400)
+                        return
+                    code_m, res_m = _proxy_nexus_route("/api/awm/remember", method="POST", body=body, timeout=4.0)
+                    self._send_json(res_m, code=code_m)
+                    return
+
+                if path_clean == "/api/graph/query":
+                    q_g = str(body.get("query") or body.get("q") or "").strip()
+                    if not q_g:
+                        self._send_json({"ok": False, "error": "query is required"}, code=400)
+                        return
+                    req_g = dict(body)
+                    req_g["query"] = q_g
+                    code_g, res_g = _proxy_nexus_route(
+                        "/api/graph/query",
+                        method="POST",
+                        body=req_g,
+                        timeout=5.0,
+                        offline_fn=lambda: (200, {"ok": False, "source": "awgraph", "query": q_g, "results": [], "count": 0, "error": "nexus_offline"}),
+                    )
+                    self._send_json(res_g, code=code_g)
+                    return
+
+                if path_clean.startswith("/api/apps/aitherone"):
+                    code_a, res_a = _hearth_apps_aitherone_proposal(body, home=outer.home)
+                    self._send_json(res_a, code=code_a)
+                    return
+
+                if path_clean.startswith("/api/apps/artcraft"):
+                    code_a, res_a = _hearth_apps_artcraft(body, home=outer.home)
+                    self._send_json(res_a, code=code_a)
+                    return
+
+                if path_clean.startswith("/api/apps/obscura"):
+                    code_o, res_o = _hearth_apps_obscura(body, home=outer.home)
+                    self._send_json(res_o, code=code_o)
+                    return
+
+                if path_clean.startswith("/api/apps/aithermail"):
+                    code_e, res_e = _hearth_apps_aithermail_send(body, home=outer.home)
+                    self._send_json(res_e, code=code_e)
+                    return
+
+                if path_clean == "/api/a2a/delegate":
+                    code_d, res_d = _hearth_a2a_delegate(body, home=outer.home)
+                    self._send_json(res_d, code=code_d)
+                    return
+
+                if path_clean == "/api/mcp-ui/project":
+                    code_u, res_u = _hearth_mcp_ui_project(body, home=outer.home)
+                    self._send_json(res_u, code=code_u)
+                    return
+
+                if path_clean == "/api/mcp-ui/invoke":
+                    code_u, res_u = _hearth_mcp_ui_invoke(body)
+                    self._send_json(res_u, code=code_u)
+                    return
+
+                if path_clean == "/api/skydive/run":
+                    code_sd, res_sd = _hearth_skydive_run(body, home=outer.home, on_spawn=outer._on_action)
+                    self._send_json(res_sd, code=code_sd)
                     return
 
                 if path_clean == "/api/action":
@@ -3525,6 +4027,25 @@ def _run_self_test() -> int:
                 assert ent_st["ok"] is True
                 ent_dl = _req("GET", "/api/enterprise/salescompel/deals")
                 assert ent_dl["ok"] is True and isinstance(ent_dl["deals"], list)
+                # Checkpoint 2 M4A/M4B/M5 loopback route coverage
+                u_res = _req("POST", "/api/search/unified", {"query": "", "scopes": ["personal"]})
+                assert u_res["ok"] is True and "results" in u_res
+                w_res = _req("POST", "/api/search/web", {"query": "aitheros"})
+                assert "results" in w_res
+                gs_res = _req("GET", "/api/graph/stats")
+                assert "stats" in gs_res
+                a2a_res = _req("POST", "/api/a2a/delegate", {"agent": "@atlas", "prompt": "check posture"})
+                assert a2a_res["ok"] is True and a2a_res.get("task_id")
+                mcp_res = _req("POST", "/api/mcp-ui/project", {"pack": "salescompel", "project_hotbar": False})
+                assert mcp_res["ok"] is True and isinstance(mcp_res.get("spec"), dict)
+                sd_res = _req("POST", "/api/skydive/run", {"target": "awdive", "task": "open recipes", "mode": "guide"})
+                assert sd_res["ok"] is True
+                # Research save-to-brain company scope must fail closed (428 -> 503 offline)
+                try:
+                    _req("POST", "/api/research/save-to-brain", {"title": "Test", "report_md": "Summary", "scope": "company"})
+                    raise AssertionError("Company save-to-brain did not return HTTP 428")
+                except urllib.error.HTTPError as he_rs:
+                    assert he_rs.code == 428
                 try:
                     bad_req = urllib.request.Request(
                         f"{base}/api/drive",
@@ -3557,9 +4078,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
     ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
     ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
-    ap.add_argument("--open-extensions", action="store_true", help="Open the Extensions & AitherShop drawer")
+    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models)")
     ap.add_argument("--close-extensions", action="store_true", help="Close the Extensions & AitherShop drawer")
-    ap.add_argument("--open-brain", action="store_true", help="Open the Two-Tier Brain search drawer")
+    ap.add_argument("--open-brain", nargs="?", const="default", default="", help="Open the Brain & Search drawer (optional tab: memory|search|research|graph)")
     ap.add_argument("--close-brain", action="store_true", help="Close the Two-Tier Brain drawer")
     ap.add_argument("--web-dir", default="", help=f"Path to local {HEARTH_WEB_DIR_NAME}/ static assets")
     ap.add_argument("--port", type=int, default=DEFAULT_LOCAL_PORT, help=f"Loopback HTTP port (default: {DEFAULT_LOCAL_PORT})")
@@ -3631,7 +4152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.open_extensions:
-        _send_control_cmd("open-extensions")
+        tab = "" if args.open_extensions == "default" else str(args.open_extensions).strip()
+        _send_control_cmd(f"open-extensions {tab}".strip())
         return 0
 
     if args.close_extensions:
@@ -3639,7 +4161,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.open_brain:
-        _send_control_cmd("open-brain")
+        tab = "" if args.open_brain == "default" else str(args.open_brain).strip()
+        _send_control_cmd(f"open-brain {tab}".strip())
         return 0
 
     if args.close_brain:

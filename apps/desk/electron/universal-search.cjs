@@ -61,6 +61,9 @@ const WSEARCH_TIMEOUT_MS = 10_000;
 const WALK_LIMITS = Object.freeze({ maxDepth: 4, maxEntries: 4_000, maxMs: 2_500 });
 const WALK_SKIP = /^(\.|node_modules$|\$recycle\.bin$|appdata$|system volume information$|__pycache__$)/i;
 const WSEARCH_ENV = "AWDESK_WSEARCH_SQL";
+const DEFAULT_NEXUS_URL = "http://127.0.0.1:8225";
+const MEMORY_TIMEOUT_MS = 2_000;
+const GRAPH_TIMEOUT_MS = 2_500;
 
 /** The groups in their tie-break order (lower first when two groups score alike). */
 const GROUPS = Object.freeze([
@@ -75,6 +78,8 @@ const GROUPS = Object.freeze([
   Object.freeze({ id: "screenshots", label: "Screenshots", priority: 3 }),
   Object.freeze({ id: "clipboard", label: "Clipboard", priority: 4 }),
   Object.freeze({ id: "agents", label: "Agents, tools & skills", priority: 5 }),
+  Object.freeze({ id: "memory", label: "Memory & Brain", priority: 6 }),
+  Object.freeze({ id: "graph", label: "Code Graph", priority: 7 }),
 ]);
 
 /** What the host OS's apps are called on a row ("Windows app · Accessories"). */
@@ -253,7 +258,6 @@ function withTimeout(promise, ms, what, signal = null) {
   let onAbort = null;
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => resolve({ ok: false, reason: `${what} took over ${Math.round(ms / 1000)} s` }), ms);
-    if (timer.unref) timer.unref();
     if (signal) {
       onAbort = () => resolve({ ok: false, reason: SUPERSEDED });
       if (signal.aborted) onAbort();
@@ -451,7 +455,7 @@ function appsProvider({ dirs = () => startMenuDirs(), fsImpl = fs, now = () => D
       const pending = refreshPackaged();
       if (pending && packagedAt === -Infinity && firstWaitMs > 0) {
         let timer;
-        await Promise.race([pending, new Promise((r) => { timer = setTimeout(r, firstWaitMs); if (timer.unref) timer.unref(); })]);
+        await Promise.race([pending, new Promise((r) => { timer = setTimeout(r, firstWaitMs); })]);
         clearTimeout(timer);
       }
       // The subtitle is the Start-menu FOLDER until the exclusions have read it
@@ -809,6 +813,173 @@ function agentsProvider({ discover }) {
   };
 }
 
+// ── memory (AitherNexus :8225 + awm) & graph (awgraph) ───────────────────────
+
+function scaleScore(raw, fallback = 55) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return n <= 1 ? Math.round(35 + n * 55) : Math.min(95, Math.round(n));
+}
+
+function execJsonCli(execFile, cmd, args, { timeoutMs, signal = null, env = process.env } = {}) {
+  if (signal && signal.aborted) return Promise.resolve({ ok: false, aborted: true, reason: SUPERSEDED });
+  return new Promise((resolve) => {
+    const opts = { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env };
+    if (signal) opts.signal = signal;
+    try {
+      execFile(cmd, args, opts, (error, stdout, stderr) => {
+        if (error) {
+          if (isAbort(error)) return resolve({ ok: false, aborted: true, reason: SUPERSEDED });
+          const tail = String(stderr || "").trim().split("\n").pop() || String(error.message || `${cmd} failed`);
+          return resolve({ ok: false, reason: tail.slice(0, 180) });
+        }
+        const text = String(stdout || "").trim();
+        if (!text) return resolve({ ok: true, data: [] });
+        const start = text.search(/[[{]/);
+        if (start < 0) return resolve({ ok: false, reason: `${cmd} returned non-JSON` });
+        try {
+          return resolve({ ok: true, data: JSON.parse(text.slice(start)) });
+        } catch (err) {
+          return resolve({ ok: false, reason: `${cmd} JSON parse error: ${err.message}` });
+        }
+      });
+    } catch (err) {
+      resolve({ ok: false, reason: String((err && err.message) || err) });
+    }
+  });
+}
+
+/**
+ * Local memory provider: fuses AitherNexus (:8225 /api/nexus/search personal+company)
+ * with `awm recall --json`. Both halves are fail-soft with tight timeouts so Alt+Space
+ * never blocks when Nexus or awm is offline.
+ */
+function memoryProvider({
+  nexusUrl = DEFAULT_NEXUS_URL,
+  httpPostJson = (...a) => require("./search-client.cjs").postJson(...a),
+  execFile = require("node:child_process").execFile,
+  env = process.env,
+  scope = "*:*:*",
+  timeoutMs = MEMORY_TIMEOUT_MS,
+  limit = 8,
+} = {}) {
+  const base = String(nexusUrl || DEFAULT_NEXUS_URL).replace(/\/+$/, "");
+  return {
+    id: "memory", fast: false,
+    search: async (q, { signal = null } = {}) => {
+      if (signal && signal.aborted) return { ok: false, reason: SUPERSEDED };
+      const notes = [];
+      const nexusTask = (async () => {
+        try {
+          const data = await httpPostJson(
+            `${base}/api/nexus/search`,
+            { query: q, scopes: ["personal", "company"], limit },
+            { timeoutMs, signal },
+          );
+          const rows = Array.isArray(data && data.results) ? data.results : [];
+          return rows.map((r, idx) => {
+            const sc = String((r && r.scope) || "personal").toLowerCase();
+            const badge = sc === "company" ? "Company Brain" : "Personal Brain";
+            const ws = r && r.workspace ? ` · ${r.workspace}` : "";
+            const body = clipLabel((r && (r.snippet || r.content || r.summary || r.text)) || "", 110);
+            const title = String((r && (r.title || r.name || r.key || r.id)) || body || "Memory");
+            return {
+              title,
+              subtitle: `${badge}${ws}${body ? ` · ${body}` : ""}`,
+              kind: "memory",
+              target: `nexus:${sc}:${String((r && (r.id || r.key || title)) || idx)}`,
+              score: scaleScore(r && r.score, 62),
+            };
+          });
+        } catch (err) {
+          if (isAbort(err)) return { aborted: true };
+          notes.push(`AitherNexus unavailable (${clipLabel((err && err.message) || err, 80)})`);
+          return [];
+        }
+      })();
+
+      const awmTask = (async () => {
+        const res = await execJsonCli(
+          execFile,
+          "awm",
+          ["recall", "--scope", String(scope || "*:*:*"), "--query", q, "--limit", String(limit), "--json"],
+          { timeoutMs, signal, env },
+        );
+        if (res.aborted) return { aborted: true };
+        if (!res.ok) {
+          notes.push(`awm unavailable (${clipLabel(res.reason, 80)})`);
+          return [];
+        }
+        const raw = Array.isArray(res.data) ? res.data : (Array.isArray(res.data && res.data.results) ? res.data.results : []);
+        return raw.map((r, idx) => {
+          const key = String((r && (r.key || r.subject || r.title)) || "").trim();
+          const val = clipLabel((r && (r.value || r.fact || r.content)) || "", 110);
+          const sc = String((r && r.scope) || scope || "*:*:*");
+          return {
+            title: key || val || `Memory ${idx + 1}`,
+            subtitle: `awm (${sc})${val && val !== key ? ` · ${val}` : ""}`,
+            kind: "memory",
+            target: `awm:${sc}:${key || String((r && r.id) || idx)}`,
+            score: scaleScore(r && r.score, 58),
+          };
+        });
+      })();
+
+      const [nexusItems, awmItems] = await Promise.all([nexusTask, awmTask]);
+      if ((nexusItems && nexusItems.aborted) || (awmItems && awmItems.aborted) || (signal && signal.aborted)) {
+        return { ok: false, reason: SUPERSEDED };
+      }
+      const items = [...(Array.isArray(nexusItems) ? nexusItems : []), ...(Array.isArray(awmItems) ? awmItems : [])];
+      return { ok: true, items, ...(notes.length ? { note: notes.join("; ") } : {}) };
+    },
+  };
+}
+
+/**
+ * Local code graph provider: queries `awgraph query --json` with a tight timeout.
+ * Fail-soft so Alt+Space never blocks when awgraph or a repo index is absent.
+ */
+function graphProvider({
+  execFile = require("node:child_process").execFile,
+  env = process.env,
+  graphPath = null,
+  timeoutMs = GRAPH_TIMEOUT_MS,
+  limit = 8,
+} = {}) {
+  return {
+    id: "graph", fast: false,
+    search: async (q, { signal = null } = {}) => {
+      if (signal && signal.aborted) return { ok: false, reason: SUPERSEDED };
+      const resolvedPath = typeof graphPath === "function"
+        ? graphPath()
+        : (graphPath || (env && env.AWGRAPH_PATH) || process.cwd());
+      const args = ["query", "--json", "-k", String(limit)];
+      if (resolvedPath) args.push("--path", String(resolvedPath));
+      args.push("--", q);
+      const res = await execJsonCli(execFile, "awgraph", args, { timeoutMs, signal, env });
+      if (res.aborted || (signal && signal.aborted)) return { ok: false, reason: SUPERSEDED };
+      if (!res.ok) return { ok: true, items: [], note: `awgraph unavailable (${clipLabel(res.reason, 100)})` };
+      const raw = Array.isArray(res.data)
+        ? res.data
+        : (Array.isArray(res.data && res.data.results) ? res.data.results : []);
+      const items = raw.filter((r) => r && (r.name || r.title || r.id)).map((r, idx) => {
+        const name = String(r.name || r.title || r.id);
+        const type = r.type ? `[${r.type}] ` : "";
+        const loc = r.path ? `${r.path}${r.line ? `:${r.line}` : ""}` : "";
+        const sig = r.signature ? ` · ${clipLabel(r.signature, 90)}` : "";
+        return {
+          title: name,
+          subtitle: `${type}${loc}${sig}`.trim() || "Code Graph",
+          kind: "graph",
+          target: `awgraph:${loc || idx}:${name}`,
+          score: scaleScore(r.score, 58),
+        };
+      });
+      return { ok: true, items };
+    },
+  };
+}
+
 /** The chat prompt for a query, optionally about one discovered card. */
 function chatPrompt(query, item = null) {
   const q = cleanTerm(query);
@@ -821,13 +992,18 @@ function chatPrompt(query, item = null) {
 }
 
 /**
- * The desk's universal search: the registry pre-loaded with the seven providers.
+ * The desk's universal search: the registry pre-loaded with the nine providers
+ * (including local memory via AitherNexus+awm and local code graph via awgraph).
  * Every dependency is injectable; main passes the Electron clipboard reader and the
  * live palette context.
  */
 function createUniversalSearch({
   searchClient = null,
   execFile = require("node:child_process").execFile,
+  httpPostJson = (...a) => require("./search-client.cjs").postJson(...a),
+  nexusUrl = DEFAULT_NEXUS_URL,
+  memoryScope = "*:*:*",
+  graphPath = null,
   platform = process.platform,
   env = process.env,
   fsImpl = fs,
@@ -848,6 +1024,8 @@ function createUniversalSearch({
   registry.register(screenshotsProvider({ fsImpl, ...(screenshotDir ? { dir: screenshotDir } : {}) }));
   registry.register(clipboardProvider({ history, current: readClipboard }));
   registry.register(agentsProvider({ discover: (q, o) => client.discover(q, { signal: (o && o.signal) || null, ...(o && o.k ? { k: o.k } : {}) }) }));
+  registry.register(memoryProvider({ nexusUrl, httpPostJson, execFile, env, scope: memoryScope }));
+  registry.register(graphProvider({ execFile, env, graphPath }));
   return {
     registry,
     history,
@@ -858,7 +1036,9 @@ function createUniversalSearch({
 
 module.exports = {
   GROUPS, SHOW, SUPERSEDED, WSEARCH_ENV, WSEARCH_SCRIPT, PROVIDER_TIMEOUT_MS, APPS_FOLDER_PREFIX, DISCOVER_KIND, DISCOVER_KINDS,
-  aitherAppsProvider, appTitle, hostAppLabel, appsProvider, loadStartApps, parseStartApps, actionsProvider, agentsProvider, capList, chatPrompt, clipLabel, cleanTerm, clipboardProvider, createClipHistory,
+  DEFAULT_NEXUS_URL, MEMORY_TIMEOUT_MS, GRAPH_TIMEOUT_MS,
+  aitherAppsProvider, appTitle, hostAppLabel, appsProvider, loadStartApps, parseStartApps, actionsProvider, agentsProvider,
+  memoryProvider, graphProvider, capList, chatPrompt, clipLabel, cleanTerm, clipboardProvider, createClipHistory,
   createProviderRegistry, createUniversalSearch, encodedCommand, errorLine, isAbort, filesProvider, filesRoots, itemKey,
   likeEscape, matchScore, mergeGroups, readableStderr, queryWindowsSearch, rankItems, runProviders, scanShortcuts, screenshotsProvider,
   sqlString, startMenuDirs, walkFiles, windowsSearchSql,

@@ -427,7 +427,12 @@ test("a chat send that refuses is a failure; one still working is accepted", asy
     { ok: false, error: "1 chat message failed — no agent on this desk" });
   assert.deepEqual(await searchWindow.sendChat(async () => { throw new Error("relay down"); }, "hi"),
     { ok: false, error: "1 chat message failed — relay down" });
-  assert.deepEqual(await searchWindow.sendChat(() => new Promise(() => {}), "hi", { acceptMs: 20 }), { ok: true, did: "sent to Aither chat" });
+  const hold = setTimeout(() => {}, 250);
+  try {
+    assert.deepEqual(await searchWindow.sendChat(() => new Promise(() => {}), "hi", { acceptMs: 20 }), { ok: true, did: "sent to Aither chat" });
+  } finally {
+    clearTimeout(hold);
+  }
   let hides = 0;
   const h = searchWindow.searchHandlers({}, { hide: () => { hides++; }, chat: () => async () => ({ ok: false, error: "Chat pane closed" }) });
   const r = await h["desk:usearch-ask"]({ sender: { getURL: () => "aither://search/" } }, "what is on my calendar");
@@ -468,19 +473,26 @@ test("Windows Search and adk discover pass the signal to execFile and read an ab
   assert.equal(spawned, 0, "an already-aborted run spawns nothing");
 });
 
-test("the universal search wires the signal through files and agents to their children", async () => {
+test("the universal search wires the signal through files, agents, memory and graph to their children", async () => {
   const signals = [];
   const execFile = (cmd, _a, o, cb) => { signals.push([cmd, o.signal || null]); setImmediate(() => cb(null, "[]", "")); };
   const empty = tmp("us-sig-");
-  const s = us.createUniversalSearch({ execFile, platform: "win32", env: { APPDATA: empty, ProgramData: empty },
-    roots: () => [], actionRows: () => [], screenshotDir: () => empty });
+  const s = us.createUniversalSearch({
+    execFile,
+    httpPostJson: async () => ({ results: [] }),
+    platform: "win32",
+    env: { APPDATA: empty, ProgramData: empty },
+    roots: () => [],
+    actionRows: () => [],
+    screenshotDir: () => empty,
+  });
   // Creation starts ONE background Get-StartApps load (no signal: it belongs to no query).
   await new Promise((r) => setImmediate(r));
   const atCreation = signals.splice(0);
   assert.deepEqual(atCreation.map(([c, sig]) => [c, sig]), [["powershell.exe", null]]);
   const ctl = new AbortController();
   await s.run("notepad", { phase: "all", signal: ctl.signal });
-  assert.deepEqual(signals.map(([c]) => c).sort(), ["adk", "powershell.exe"]);
+  assert.deepEqual(signals.map(([c]) => c).sort(), ["adk", "awgraph", "awm", "powershell.exe"]);
   for (const [, sig] of signals) assert.equal(sig, ctl.signal);
 });
 
@@ -726,4 +738,94 @@ test("ensureSearchIpc warms the universal search after boot (the first-Alt+Space
   assert.match(body, /setTimeout\(\(\) => \{ try \{ universal\(\); \}/, "ensureSearchIpc schedules universal()");
   assert.match(src, /const UNIVERSAL_WARM_MS = 10_000;/);
   assert.match(body, /t\.unref\(\)/, "the warm timer never holds the process open");
+});
+
+// ── M4B: local memory (AitherNexus :8225 + awm) & graph (awgraph) providers ──
+
+test("memoryProvider fuses AitherNexus personal+company hits with awm recall rows", async () => {
+  const posted = [];
+  const cliCalls = [];
+  const p = us.memoryProvider({
+    nexusUrl: "http://127.0.0.1:8225",
+    httpPostJson: async (url, body) => {
+      posted.push([url, body]);
+      return {
+        ok: true,
+        results: [
+          { id: "m1", title: "Q4 Detether Plan", scope: "company", workspace: "acme", snippet: "Migrate Salesforce", score: 0.9 },
+          { id: "m2", title: "Personal Hearth Notes", scope: "personal", snippet: "Local recipes", score: 0.7 },
+        ],
+      };
+    },
+    execFile: (cmd, args, _o, cb) => {
+      cliCalls.push([cmd, ...args]);
+      setImmediate(() => cb(null, JSON.stringify([
+        { id: 11, scope: "acme:alice:desk", key: "detether_pref", value: "Prefer local AitherSearch", score: 0.8 },
+      ]), ""));
+    },
+  });
+  assert.equal(p.id, "memory");
+  assert.equal(p.fast, false);
+  const res = await p.search("detether");
+  assert.equal(res.ok, true);
+  assert.equal(posted[0][0], "http://127.0.0.1:8225/api/nexus/search");
+  assert.deepEqual(posted[0][1].scopes, ["personal", "company"]);
+  assert.equal(cliCalls[0][0], "awm");
+  assert.equal(res.items.length, 3);
+  assert.match(res.items[0].subtitle, /^Company Brain · acme/);
+  assert.match(res.items[1].subtitle, /^Personal Brain/);
+  assert.match(res.items[2].subtitle, /^awm \(acme:alice:desk\)/);
+});
+
+test("memoryProvider and graphProvider fail soft when Nexus, awm, or awgraph are offline", async () => {
+  const mp = us.memoryProvider({
+    httpPostJson: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:8225"); },
+    execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("ENOENT"), { code: "ENOENT" }), "", "")),
+  });
+  const mr = await mp.search("detether");
+  assert.equal(mr.ok, true);
+  assert.deepEqual(mr.items, []);
+  assert.match(mr.note, /AitherNexus unavailable/);
+  assert.match(mr.note, /awm unavailable/);
+
+  const gp = us.graphProvider({
+    graphPath: "/tmp/repo",
+    execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "awgraph: no index for /tmp/repo")),
+  });
+  const gr = await gp.search("createSearchClient");
+  assert.equal(gr.ok, true);
+  assert.deepEqual(gr.items, []);
+  assert.match(gr.note, /awgraph unavailable/);
+});
+
+test("graphProvider maps awgraph query --json rows and integrates into createUniversalSearch", async () => {
+  const execFile = (cmd, args, _o, cb) => {
+    if (cmd === "awgraph") {
+      return setImmediate(() => cb(null, JSON.stringify([
+        { name: "createSearchClient", type: "function", path: "apps/desk/electron/search-client.cjs", line: 392, signature: "function createSearchClient(opts)" },
+      ]), ""));
+    }
+    return setImmediate(() => cb(null, "[]", ""));
+  };
+  const empty = tmp("us-graph-");
+  const u = us.createUniversalSearch({
+    execFile,
+    httpPostJson: async () => ({ results: [{ id: "n1", title: "Search Client Memory", scope: "personal", snippet: "auto-resolves :8114", score: 0.85 }] }),
+    graphPath: empty,
+    platform: "linux",
+    env: {},
+    roots: () => [],
+    actionRows: () => [],
+    screenshotDir: () => empty,
+  });
+  const fastRun = await u.run("createSearchClient", { phase: "fast" });
+  assert.equal(fastRun.groups.some((g) => g.id === "memory" || g.id === "graph"), false, "fast phase stays non-blocking");
+
+  const allRun = await u.run("search", { phase: "all", only: ["memory", "graph"] });
+  assert.equal(allRun.ok, true);
+  assert.deepEqual(allRun.groups.map((g) => g.id).sort(), ["graph", "memory"]);
+  const gGroup = allRun.groups.find((g) => g.id === "graph");
+  assert.equal(gGroup.label, "Code Graph");
+  assert.equal(gGroup.items[0].title, "createSearchClient");
+  assert.match(gGroup.items[0].subtitle, /\[function\] apps\/desk\/electron\/search-client\.cjs:392/);
 });

@@ -26,18 +26,25 @@
  */
 
 const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
+const os = require("node:os");
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 
+const DEFAULT_SEARCH_URL = "http://127.0.0.1:8114";
+const DEFAULT_BROWSER_URL = "http://127.0.0.1:3000";
 const MODES = Object.freeze(["q", "deep", "answer"]);
 const WEB_URL = /^https?:\/\//i;
 const SECURE_URL = /^https:\/\//i;
 const MAX_QUERY = 500;
 const SEARCH_TIMEOUT_MS = Object.freeze({ q: 45_000, deep: 120_000, answer: 120_000 });
+const BROWSE_TIMEOUT_MS = 25_000;
 const RESEARCH_TIMEOUT_MS = 30 * 60_000;
 const DEPTHS = Object.freeze(["standard", "deep"]);
 const DISCOVER_TIMEOUT_MS = 10_000;
 const DISCOVER_DOMAINS = Object.freeze(["agents", "tools", "skills", "packs", "lanes"]);
+const AWFIND_NO_URL_RE = /no service url|unresolved|awfind\.json|awfind config set|AWFIND_URL/i;
 
 // ── the resident discovery worker ───────────────────────────────────────────
 //
@@ -156,7 +163,7 @@ function createDiscoveryWorker({
   async function query(q, k = 10) {
     if (now() < brokenUntil) return { ok: false, error: "discovery worker unavailable" };
     let timer;
-    const deadline = new Promise((r) => { timer = setTimeout(() => r({ ok: false, error: "deadline", late: true }), timeoutMs); if (timer.unref) timer.unref(); });
+    const deadline = new Promise((r) => { timer = setTimeout(() => r({ ok: false, error: "deadline", late: true }), timeoutMs); });
     const answer = (async () => {
       const r = await start();
       if (!r || !r.ok) return { ok: false, error: (r && r.error) || "discovery worker unavailable" };
@@ -220,6 +227,150 @@ function parseJsonOut(stdout) {
   return JSON.parse(text.slice(start));
 }
 
+function readJsonFileSafe(filePath, fsImpl = fs) {
+  try {
+    if (!filePath || !fsImpl.existsSync(filePath)) return null;
+    const raw = JSON.parse(fsImpl.readFileSync(filePath, "utf8"));
+    return raw && typeof raw === "object" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the local AitherSearch origin: explicit override -> AWFIND_URL ->
+ * ~/.aither/awfind.json (or AWFIND_CONFIG) -> http://127.0.0.1:8114.
+ */
+function resolveSearchUrl({
+  explicit = "",
+  env = process.env,
+  configPath = null,
+  fsImpl = fs,
+  defaultUrl = DEFAULT_SEARCH_URL,
+} = {}) {
+  const pick = (v) => (typeof v === "string" && WEB_URL.test(v.trim()) ? v.trim().replace(/\/+$/, "") : "");
+  const fromExplicit = pick(explicit);
+  if (fromExplicit) return { url: fromExplicit, source: "explicit" };
+  const fromEnv = pick(env && env.AWFIND_URL);
+  if (fromEnv) return { url: fromEnv, source: "env" };
+  const cfgPath = configPath || (env && env.AWFIND_CONFIG) || path.join(os.homedir(), ".aither", "awfind.json");
+  const cfg = readJsonFileSafe(cfgPath, fsImpl);
+  if (cfg) {
+    const accName = (env && env.AWFIND_ACCOUNT) || cfg.default_account;
+    const accUrl = accName && cfg.accounts && cfg.accounts[accName] ? pick(cfg.accounts[accName].url) : "";
+    if (accUrl) return { url: accUrl, source: "config-account" };
+    const topUrl = pick(cfg.url);
+    if (topUrl) return { url: topUrl, source: "config" };
+  }
+  return { url: pick(defaultUrl) || DEFAULT_SEARCH_URL, source: "default" };
+}
+
+/**
+ * Resolve the local Obscura / awbrowse origin: explicit -> AWBROWSE_URL ->
+ * AWFIND_BROWSER_URL -> ~/.aither/awbrowse.json -> ~/.aither/awfind.json -> http://127.0.0.1:3000.
+ */
+function resolveBrowserUrl({
+  explicit = "",
+  env = process.env,
+  awbrowseConfigPath = null,
+  awfindConfigPath = null,
+  fsImpl = fs,
+  defaultUrl = DEFAULT_BROWSER_URL,
+} = {}) {
+  const pick = (v) => (typeof v === "string" && WEB_URL.test(v.trim()) ? v.trim().replace(/\/+$/, "") : "");
+  const fromExplicit = pick(explicit);
+  if (fromExplicit) return { url: fromExplicit, source: "explicit" };
+  const fromEnv = pick(env && (env.AWBROWSE_URL || env.AWFIND_BROWSER_URL));
+  if (fromEnv) return { url: fromEnv, source: "env" };
+  const browseCfg = readJsonFileSafe(
+    awbrowseConfigPath || path.join(os.homedir(), ".aither", "awbrowse.json"),
+    fsImpl,
+  );
+  if (browseCfg && pick(browseCfg.url)) return { url: pick(browseCfg.url), source: "awbrowse-config" };
+  const findCfg = readJsonFileSafe(
+    awfindConfigPath || (env && env.AWFIND_CONFIG) || path.join(os.homedir(), ".aither", "awfind.json"),
+    fsImpl,
+  );
+  if (findCfg && pick(findCfg.browser_url)) return { url: pick(findCfg.browser_url), source: "awfind-config" };
+  return { url: pick(defaultUrl) || DEFAULT_BROWSER_URL, source: "default" };
+}
+
+/** Pure-Node JSON POST helper for loopback AitherSearch fallback (no Electron deps). */
+function postJson(urlStr, body, { timeoutMs = 15_000, signal = null } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+      return;
+    }
+    let parsed;
+    try { parsed = new URL(urlStr); } catch (err) { reject(err); return; }
+    const transport = parsed.protocol === "https:" ? https : http;
+    const payload = Buffer.from(JSON.stringify(body || {}), "utf8");
+    const req = transport.request({
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(payload.length),
+        Accept: "application/json",
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total <= 4 * 1024 * 1024) chunks.push(c);
+      });
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let data = null;
+        try { data = JSON.parse(text); } catch { /* non-json */ }
+        if (res.statusCode >= 400) {
+          const detail = (data && (data.detail || data.error)) || text.slice(0, 200);
+          reject(new Error(`HTTP ${res.statusCode}: ${detail}`));
+          return;
+        }
+        if (!data || typeof data !== "object") {
+          reject(new Error("AitherSearch answered non-JSON"));
+          return;
+        }
+        resolve(data);
+      });
+    });
+    const onAbort = () => {
+      req.destroy(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.on("timeout", () => req.destroy(new Error(`AitherSearch request timed out after ${timeoutMs} ms`)));
+    req.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    req.on("close", () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+function normalizeHttpSearchAnswer(mode, q, data) {
+  const rawResults = Array.isArray(data && data.results)
+    ? data.results
+    : (Array.isArray(data && data.sources) ? data.sources : []);
+  const results = rawResults.map(resultRow).filter(Boolean);
+  let answer = null;
+  if (data && typeof data.answer === "string" && data.answer.trim()) {
+    answer = data.answer.trim();
+  } else if (data && typeof data.result === "string" && data.result.trim()) {
+    answer = data.result.replace(/^\s*\[WEB_RESEARCH:[^\]]*\][^\n]*\n?/, "").trim();
+  }
+  return { ok: true, mode, query: q, answer, results };
+}
+
 /** The research report, validated to the shape the page renders. */
 function reportView(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
@@ -242,6 +393,14 @@ function createSearchClient({
   execFile = require("node:child_process").execFile,
   spawn = require("node:child_process").spawn,
   callTool = (...args) => require("./gateway-mcp.cjs").callTool(...args),
+  httpPostJson = postJson,
+  obscuraBridge = null,
+  searchUrl = "",
+  browserUrl = "",
+  awfindConfigPath = null,
+  awbrowseConfigPath = null,
+  env = process.env,
+  fsImpl = fs,
   dataDir = null,
   now = () => Date.now(),
   discoveryWorker = null,
@@ -249,13 +408,55 @@ function createSearchClient({
   // The resident worker only where a real spawn exists; tests inject one or get none.
   const worker = discoveryWorker || null;
   // `signal` (optional) goes to execFile: an abort kills the child (a superseded `adk discover`).
-  const run = (cmd, args, timeout, signal = null) => new Promise((resolve) => {
+  const run = (cmd, args, timeout, signal = null, extraEnv = null) => new Promise((resolve) => {
     const opts = { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+    if (extraEnv) opts.env = { ...env, ...extraEnv };
     if (signal) opts.signal = signal;
     execFile(cmd, args, opts, (error, stdout, stderr) => {
       resolve({ error, stdout: String(stdout || ""), stderr: String(stderr || "") });
     });
   });
+
+  const getSearchEndpoint = () => resolveSearchUrl({
+    explicit: searchUrl,
+    env,
+    configPath: awfindConfigPath,
+    fsImpl,
+  });
+
+  const getBrowserEndpoint = () => resolveBrowserUrl({
+    explicit: browserUrl,
+    env,
+    awbrowseConfigPath,
+    awfindConfigPath,
+    fsImpl,
+  });
+
+  /** Direct HTTP query against local AitherSearch (:8114). */
+  async function searchHttp(mode, text, { limit = 12, signal = null } = {}) {
+    if (!MODES.includes(mode)) return { ok: false, error: `unknown search mode ${mode}` };
+    const q = cleanQuery(text);
+    if (!q) return { ok: false, error: "type something to search for" };
+    const base = getSearchEndpoint().url;
+    const cap = Math.max(1, Math.min(30, Number(limit) || 12));
+    const endpoint = mode === "answer"
+      ? `${base}/web/research`
+      : mode === "deep"
+        ? `${base}/search/deep`
+        : `${base}/search/quick`;
+    const body = mode === "answer"
+      ? { question: q, max_sources: 4, synthesize: true }
+      : { query: q, mode: mode === "deep" ? "deep" : "quick", limit: cap, include_answer: mode === "deep", auto_learn: false, synthesize: false };
+    try {
+      const data = await httpPostJson(endpoint, body, { timeoutMs: SEARCH_TIMEOUT_MS[mode], signal });
+      return { ...normalizeHttpSearchAnswer(mode, q, data), via: "http" };
+    } catch (error) {
+      if (error && (error.name === "AbortError" || error.code === "ABORT_ERR")) {
+        return { ok: false, error: "superseded by a newer search" };
+      }
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  }
 
   // `signal` (optional) kills the awfind child: the Alt+Space launcher supersedes a
   // web query the moment a newer one is typed, and its own 15 s deadline aborts too.
@@ -267,7 +468,26 @@ function createSearchClient({
     if (mode === "answer") args.push("--sources", "4");
     else args.push("--limit", String(Math.max(1, Math.min(30, Number(limit) || 12))));
     args.push("--", q);
-    const out = await run("awfind", args, SEARCH_TIMEOUT_MS[mode], signal);
+    let out = await run("awfind", args, SEARCH_TIMEOUT_MS[mode], signal);
+    let via = null;
+    if (out.error && !out.stdout) {
+      if (out.error.name === "AbortError" || out.error.code === "ABORT_ERR") {
+        return { ok: false, error: "superseded by a newer search" };
+      }
+      const noUrlConfigured = AWFIND_NO_URL_RE.test(out.stderr) || AWFIND_NO_URL_RE.test(String(out.error.message || ""));
+      if (noUrlConfigured) {
+        const resolved = getSearchEndpoint().url;
+        const retry = await run("awfind", ["--url", resolved, ...args], SEARCH_TIMEOUT_MS[mode], signal);
+        if (!retry.error || retry.stdout) {
+          out = retry;
+          via = "auto-url";
+        } else {
+          const direct = await searchHttp(mode, q, { limit, signal });
+          if (direct.ok) return { ...direct, via: "http-fallback" };
+          out = retry;
+        }
+      }
+    }
     if (out.error && !out.stdout) {
       if (out.error.name === "AbortError" || out.error.code === "ABORT_ERR") {
         return { ok: false, error: "superseded by a newer search" };
@@ -285,11 +505,57 @@ function createSearchClient({
     }
     let data;
     try { data = parseJsonOut(out.stdout); } catch (e) { return { ok: false, error: `awfind answered something unreadable: ${e.message}` }; }
-    return {
+    const res = {
       ok: true, mode, query: q,
       answer: data && data.answer ? String(data.answer) : null,
       results: (Array.isArray(data && data.results) ? data.results : []).map(resultRow).filter(Boolean),
     };
+    if (via) res.via = via;
+    return res;
+  }
+
+  /**
+   * Fetch and extract readable page text via `awbrowse` -> fallback to Obscura MCP (:3000).
+   * Only http(s) URLs are permitted.
+   */
+  async function browsePage(url, { mode = "text", timeoutMs = BROWSE_TIMEOUT_MS, signal = null } = {}) {
+    const u = String(url == null ? "" : url).trim();
+    if (!WEB_URL.test(u)) return { ok: false, error: "only http(s) URLs can be browsed" };
+    const formatFlag = mode === "markdown" ? "--markdown" : "--text";
+    const resolvedBrowser = getBrowserEndpoint().url;
+    const out = await run("awbrowse", ["--url", resolvedBrowser, "get", u, formatFlag], timeoutMs, signal);
+    if (!out.error && out.stdout && out.stdout.trim()) {
+      const text = out.stdout.trim().slice(0, 200_000);
+      const firstLine = text.split("\n").find((l) => l.trim()) || "";
+      const title = firstLine.replace(/^#+\s*/, "").slice(0, 240);
+      return { ok: true, url: u, title, text, via: "awbrowse" };
+    }
+    if (out.error && (out.error.name === "AbortError" || out.error.code === "ABORT_ERR")) {
+      return { ok: false, error: "browse aborted" };
+    }
+    const cliErr = out.error
+      ? (out.stderr.trim().split("\n").pop() || String(out.error.message))
+      : "awbrowse returned empty content";
+
+    // Fallback to Obscura MCP directly on :3000 (via obscura-bridge.cjs or injected bridge).
+    try {
+      const bridge = obscuraBridge || require("./obscura-bridge.cjs").createObscuraBridge({
+        baseUrl: resolvedBrowser,
+        timeoutMs,
+      });
+      await bridge.callTool("browser_navigate", { url: u });
+      const snapTool = mode === "markdown" ? "browser_markdown" : "browser_snapshot";
+      const snap = await bridge.callTool(snapTool, {});
+      const rawText = (snap && typeof snap.text === "string" && snap.text)
+        || (snap && Array.isArray(snap.content) ? snap.content.map((c) => c && c.text).filter(Boolean).join("\n") : "");
+      const cleaned = String(rawText || "").trim().slice(0, 200_000);
+      if (!cleaned) return { ok: false, error: `Obscura returned empty page text (awbrowse: ${cliErr})` };
+      const titleMatch = cleaned.match(/^Title:\s*(.+)$/m);
+      const title = titleMatch ? titleMatch[1].trim().slice(0, 240) : (cleaned.split("\n")[0] || "").replace(/^#+\s*/, "").slice(0, 240);
+      return { ok: true, url: u, title, text: cleaned, via: "obscura" };
+    } catch (err) {
+      return { ok: false, error: `browse failed (awbrowse: ${cliErr}; obscura: ${String((err && err.message) || err)})` };
+    }
   }
 
   async function images(text) {
@@ -420,8 +686,11 @@ function createSearchClient({
     jobs.set(id, job);
     let child;
     try {
+      const childEnv = { ...env };
+      if (!childEnv.AWFIND_URL) childEnv.AWFIND_URL = getSearchEndpoint().url;
+      if (!childEnv.AWBROWSE_URL) childEnv.AWBROWSE_URL = getBrowserEndpoint().url;
       child = spawn("awresearch", ["--question", q, "--depth", d, "--output", "json", "--out-file", file],
-        { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+        { windowsHide: true, stdio: ["ignore", "ignore", "pipe"], env: childEnv });
     } catch (error) {
       job.state = "failed";
       job.error = String((error && error.message) || error);
@@ -480,10 +749,11 @@ function createSearchClient({
     }
   }
 
-  return { search, images, videos, sendToRoom, discover, startResearch, listResearch, readResearch, forgeUrl };
+  return { search, searchHttp, browsePage, images, videos, sendToRoom, discover, startResearch, listResearch, readResearch, forgeUrl };
 }
 
 module.exports = {
-  DEPTHS, DISCOVER_DOMAINS, MODES, cleanQuery, createDiscoveryWorker, createSearchClient, discoverCard, parseJsonOut,
-  reportView, resultRow, DISCOVER_WORKER_SCRIPT,
+  DEFAULT_SEARCH_URL, DEFAULT_BROWSER_URL, DEPTHS, DISCOVER_DOMAINS, MODES, cleanQuery, createDiscoveryWorker,
+  createSearchClient, discoverCard, parseJsonOut, postJson, reportView, resolveBrowserUrl, resolveSearchUrl,
+  resultRow, DISCOVER_WORKER_SCRIPT,
 };

@@ -10,15 +10,22 @@ so it runs identically on awnix0 Linux and Windows.
 
 from __future__ import annotations
 
+import base64
+import concurrent.futures
+import hashlib
+import html.parser
 import http.server
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import socketserver
 import sqlite3
 import ssl
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -108,6 +115,16 @@ PROMOTE_DENY_KEY = "deny"
 HEARTH_CONFIG_DIR = Path.home() / ".config" / "awnix"
 HEARTH_SPACES_DIR = HEARTH_CONFIG_DIR / "hearth-spaces"
 HEARTH_SEED_FILE = HEARTH_CONFIG_DIR / "hearth-seed.json"
+
+# ── M4B Unified Local Intelligence Hub configuration ─────────────────────────
+DEFAULT_SEARCH_URL = "http://127.0.0.1:8114"
+DEFAULT_OBSCURA_URL = "http://127.0.0.1:3000"
+SEARCH_TIMEOUT = float(os.environ.get("AITHER_NEXUS_SEARCH_TIMEOUT", "4.0"))
+UNIFIED_TIMEOUT = float(os.environ.get("AITHER_NEXUS_UNIFIED_TIMEOUT", "3.5"))
+RESEARCH_TIMEOUT = float(os.environ.get("AITHER_NEXUS_RESEARCH_TIMEOUT", "180.0"))
+BROWSE_TIMEOUT = float(os.environ.get("AITHER_NEXUS_BROWSE_TIMEOUT", "12.0"))
+VALID_RESEARCH_DEPTHS = ("standard", "deep", "peer", "writing")
+UNIFIED_SOURCES: Tuple[str, ...] = ("nexus", "awm", "awgraph", "web")
 
 _DB_LOCK = threading.RLock()
 _SSL_UNVERIFIED = ssl._create_unverified_context()
@@ -1417,6 +1434,1062 @@ def sync_hearth_spaces(store: NexusStore, spaces_dir: Path, seed_file: Path) -> 
     return out
 
 
+# ── M4B Unified Local Intelligence Hub Helpers ───────────────────────────────
+
+
+def _effective_search_url(override: Optional[str] = None) -> str:
+    if override is not None:
+        return str(override).strip().rstrip("/")
+    return (os.environ.get("AITHER_SEARCH_URL") or DEFAULT_SEARCH_URL).strip().rstrip("/")
+
+
+def _effective_obscura_url(override: Optional[str] = None) -> str:
+    if override is not None:
+        return str(override).strip().rstrip("/")
+    return (os.environ.get("AITHER_OBSCURA_URL") or DEFAULT_OBSCURA_URL).strip().rstrip("/")
+
+
+def _find_cli(name: str) -> Optional[str]:
+    """Locate a CLI binary via PATH, then ~/.local/bin and standard bin directories."""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates = [
+        Path.home() / ".local" / "bin" / name,
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+    ]
+    if os.name == "nt":
+        for ext in (".exe", ".cmd", ".bat"):
+            candidates.insert(0, Path.home() / ".local" / "bin" / f"{name}{ext}")
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _run_cli(
+    cmd: List[str],
+    *,
+    timeout: float = 8.0,
+    cwd: Optional[str] = None,
+) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return -1, "", f"command timed out after {timeout:.1f}s"
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def _extract_json_stdout(raw: str) -> Tuple[bool, Any]:
+    text = str(raw or "").strip()
+    if not text:
+        return False, None
+    try:
+        return True, json.loads(text)
+    except Exception:
+        pass
+    # Some CLIs may emit log lines before a JSON object/array.
+    for ch in ("[", "{"):
+        idx = text.find(ch)
+        if idx >= 0:
+            try:
+                return True, json.loads(text[idx:])
+            except Exception:
+                continue
+    return False, None
+
+
+def _normalize_web_results(raw: Any, *, source_name: str, limit: int = 10) -> List[Dict[str, Any]]:
+    items: List[Any] = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        for key in ("results", "items", "hits", "web", "documents", "sources"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                items = val
+                break
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(items[: max(1, limit)]):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("link") or item.get("href") or "").strip()
+        title = str(item.get("title") or item.get("name") or url or "Untitled").strip()
+        snippet = str(
+            item.get("snippet")
+            or item.get("description")
+            or item.get("content")
+            or item.get("text")
+            or ""
+        ).strip()[:500]
+        score_raw = item.get("score", item.get("relevance", max(0.1, 0.95 - idx * 0.04)))
+        try:
+            score = round(float(score_raw), 4)
+        except Exception:
+            score = round(max(0.1, 0.95 - idx * 0.04), 4)
+        provider = str(item.get("provider") or item.get("engine") or source_name).strip()
+        out.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "score": score,
+                "provider": provider,
+                "source": source_name,
+            }
+        )
+    return out
+
+
+def _normalize_citations(raw: Any, fallback_results: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    items: List[Any] = raw if isinstance(raw, list) else []
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            url = str(item.get("url") or item.get("link") or item.get("href") or "").strip()
+            title = str(item.get("title") or item.get("name") or url or "Source").strip()
+            snippet = str(item.get("snippet") or item.get("quote") or item.get("text") or "").strip()[:400]
+            if title or url:
+                out.append({"title": title, "url": url, "snippet": snippet})
+        elif isinstance(item, str) and item.strip():
+            out.append({"title": item.strip(), "url": item.strip(), "snippet": ""})
+    if not out and fallback_results:
+        for res in fallback_results[:15]:
+            if isinstance(res, dict) and (res.get("title") or res.get("url")):
+                out.append(
+                    {
+                        "title": str(res.get("title") or res.get("url") or "Source"),
+                        "url": str(res.get("url") or ""),
+                        "snippet": str(res.get("snippet") or "")[:400],
+                    }
+                )
+    return out
+
+
+def _search_web_impl(
+    query: str,
+    *,
+    limit: int = 10,
+    search_url: Optional[str] = None,
+    timeout: float = SEARCH_TIMEOUT,
+) -> Dict[str, Any]:
+    lim = max(1, min(50, int(limit or 10)))
+    base = _effective_search_url(search_url)
+    errors: List[str] = []
+
+    if base:
+        status, data = _http_json_status(
+            f"{base}/search",
+            method="POST",
+            payload={"query": query, "limit": lim},
+            timeout=timeout,
+        )
+        if 200 <= status < 300 and data is not None:
+            results = _normalize_web_results(data, source_name="aithersearch", limit=lim)
+            return {
+                "ok": True,
+                "query": query,
+                "source": "aithersearch",
+                "results": results,
+                "count": len(results),
+            }
+        errors.append(f"aithersearch({base}): HTTP {status or 'unreachable'}")
+
+    awfind_bin = _find_cli("awfind")
+    if awfind_bin:
+        rc, stdout, stderr = _run_cli(
+            [awfind_bin, "--json", "q", query, "--limit", str(lim)],
+            timeout=timeout,
+        )
+        if rc == 0:
+            parsed_ok, parsed = _extract_json_stdout(stdout)
+            if parsed_ok and parsed is not None:
+                results = _normalize_web_results(parsed, source_name="awfind", limit=lim)
+                return {
+                    "ok": True,
+                    "query": query,
+                    "source": "awfind",
+                    "results": results,
+                    "count": len(results),
+                }
+        err_msg = (stderr or stdout or f"exit {rc}").strip().splitlines()
+        errors.append(f"awfind: {err_msg[0][:160] if err_msg else 'failed'}")
+    else:
+        errors.append("awfind: cli not found")
+
+    return {
+        "ok": False,
+        "query": query,
+        "source": "offline",
+        "results": [],
+        "count": 0,
+        "error": "; ".join(errors) or "search_backends_offline",
+    }
+
+
+def _search_deep_impl(
+    query: str,
+    *,
+    limit: int = 10,
+    search_url: Optional[str] = None,
+    timeout: float = 12.0,
+) -> Dict[str, Any]:
+    lim = max(1, min(50, int(limit or 10)))
+    base = _effective_search_url(search_url)
+    errors: List[str] = []
+
+    if base:
+        status, data = _http_json_status(
+            f"{base}/search/deep",
+            method="POST",
+            payload={"query": query, "limit": lim},
+            timeout=timeout,
+        )
+        if 200 <= status < 300 and data is not None:
+            results = _normalize_web_results(data, source_name="aithersearch", limit=lim)
+            answer = ""
+            raw_citations: Any = []
+            if isinstance(data, dict):
+                answer = str(data.get("answer") or data.get("summary") or data.get("synthesis") or "").strip()
+                raw_citations = data.get("citations") or data.get("sources") or []
+            citations = _normalize_citations(raw_citations, fallback_results=results)
+            return {
+                "ok": True,
+                "query": query,
+                "source": "aithersearch",
+                "answer": answer,
+                "citations": citations,
+                "results": results,
+                "count": len(results),
+            }
+        errors.append(f"aithersearch({base}): HTTP {status or 'unreachable'}")
+
+    awfind_bin = _find_cli("awfind")
+    if awfind_bin:
+        rc, stdout, stderr = _run_cli(
+            [awfind_bin, "--json", "deep", query, "--limit", str(lim)],
+            timeout=timeout,
+        )
+        if rc == 0:
+            parsed_ok, parsed = _extract_json_stdout(stdout)
+            if parsed_ok and parsed is not None:
+                results = _normalize_web_results(parsed, source_name="awfind", limit=lim)
+                answer = ""
+                raw_citations = []
+                if isinstance(parsed, dict):
+                    answer = str(parsed.get("answer") or parsed.get("summary") or "").strip()
+                    raw_citations = parsed.get("citations") or parsed.get("sources") or []
+                citations = _normalize_citations(raw_citations, fallback_results=results)
+                return {
+                    "ok": True,
+                    "query": query,
+                    "source": "awfind",
+                    "answer": answer,
+                    "citations": citations,
+                    "results": results,
+                    "count": len(results),
+                }
+        err_msg = (stderr or stdout or f"exit {rc}").strip().splitlines()
+        errors.append(f"awfind: {err_msg[0][:160] if err_msg else 'failed'}")
+    else:
+        errors.append("awfind: cli not found")
+
+    return {
+        "ok": False,
+        "query": query,
+        "source": "offline",
+        "answer": "",
+        "citations": [],
+        "results": [],
+        "count": 0,
+        "error": "; ".join(errors) or "deep_search_backends_offline",
+    }
+
+
+def _awm_recall_impl(
+    *,
+    query: str = "",
+    scope: str = "",
+    limit: int = 20,
+    timeout: float = 6.0,
+) -> Dict[str, Any]:
+    eff_scope = str(scope or os.environ.get("AWM_SCOPE") or "*:*:*").strip()
+    lim = max(1, min(200, int(limit or 20)))
+    awm_bin = _find_cli("awm")
+    if not awm_bin:
+        return {
+            "ok": False,
+            "source": "awm",
+            "scope": eff_scope,
+            "items": [],
+            "count": 0,
+            "error": "awm_cli_not_found",
+        }
+    cmd = [awm_bin, "recall", "--scope", eff_scope, "--limit", str(lim), "--json"]
+    if str(query or "").strip():
+        cmd.extend(["--query", str(query).strip()])
+    rc, stdout, stderr = _run_cli(cmd, timeout=timeout)
+    if rc != 0:
+        err = (stderr or stdout or f"awm recall exited {rc}").strip()[:400]
+        return {
+            "ok": False,
+            "source": "awm",
+            "scope": eff_scope,
+            "items": [],
+            "count": 0,
+            "error": err,
+        }
+    parsed_ok, parsed = _extract_json_stdout(stdout)
+    if not parsed_ok:
+        return {
+            "ok": True,
+            "source": "awm",
+            "scope": eff_scope,
+            "items": [],
+            "count": 0,
+        }
+    if isinstance(parsed, list):
+        items = [x for x in parsed if isinstance(x, dict)]
+    elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+        items = [x for x in parsed["items"] if isinstance(x, dict)]
+    else:
+        items = []
+    return {
+        "ok": True,
+        "source": "awm",
+        "scope": eff_scope,
+        "items": items,
+        "count": len(items),
+    }
+
+
+def _awm_remember_impl(
+    *,
+    scope: str,
+    key: str,
+    value: str,
+    kind: str = "",
+    timeout: float = 6.0,
+) -> Dict[str, Any]:
+    awm_bin = _find_cli("awm")
+    if not awm_bin:
+        return {
+            "ok": False,
+            "source": "awm",
+            "scope": scope,
+            "key": key,
+            "saved": False,
+            "error": "awm_cli_not_found",
+        }
+    cmd = [awm_bin, "remember", "--scope", scope, "--key", key, "--value", value]
+    if str(kind or "").strip():
+        cmd.extend(["--kind", str(kind).strip()])
+    rc, stdout, stderr = _run_cli(cmd, timeout=timeout)
+    if rc != 0:
+        err = (stderr or stdout or f"awm remember exited {rc}").strip()[:400]
+        return {
+            "ok": False,
+            "source": "awm",
+            "scope": scope,
+            "key": key,
+            "saved": False,
+            "error": err,
+        }
+    return {
+        "ok": True,
+        "source": "awm",
+        "scope": scope,
+        "key": key,
+        "saved": True,
+    }
+
+
+def _awgraph_query_impl(
+    query: str,
+    *,
+    path: Optional[str] = None,
+    k: int = 10,
+    hints: Any = None,
+    timeout: float = 6.0,
+) -> Dict[str, Any]:
+    awgraph_bin = _find_cli("awgraph")
+    if not awgraph_bin:
+        return {
+            "ok": False,
+            "source": "awgraph",
+            "query": query,
+            "results": [],
+            "count": 0,
+            "error": "awgraph_cli_not_found",
+        }
+    lim = max(1, min(100, int(k or 10)))
+    cmd = [awgraph_bin, "query", query, "-k", str(lim), "--json"]
+    if path and str(path).strip():
+        cmd.extend(["--path", str(path).strip()])
+    if hints:
+        if isinstance(hints, list):
+            hints_str = ",".join(str(h).strip() for h in hints if str(h).strip())
+        else:
+            hints_str = str(hints).strip()
+        if hints_str:
+            cmd.extend(["--hints", hints_str])
+    rc, stdout, stderr = _run_cli(cmd, timeout=timeout)
+    if rc != 0:
+        err = (stderr or stdout or f"awgraph query exited {rc}").strip()[:400]
+        return {
+            "ok": False,
+            "source": "awgraph",
+            "query": query,
+            "results": [],
+            "count": 0,
+            "error": err,
+        }
+    parsed_ok, parsed = _extract_json_stdout(stdout)
+    if not parsed_ok:
+        return {
+            "ok": True,
+            "source": "awgraph",
+            "query": query,
+            "results": [],
+            "count": 0,
+        }
+    if isinstance(parsed, list):
+        results = [x for x in parsed if isinstance(x, dict)]
+    elif isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+        results = [x for x in parsed["results"] if isinstance(x, dict)]
+    else:
+        results = []
+    return {
+        "ok": True,
+        "source": "awgraph",
+        "query": query,
+        "results": results,
+        "count": len(results),
+    }
+
+
+def _awgraph_stats_impl(
+    *,
+    path: Optional[str] = None,
+    timeout: float = 6.0,
+) -> Dict[str, Any]:
+    awgraph_bin = _find_cli("awgraph")
+    if not awgraph_bin:
+        return {
+            "ok": False,
+            "source": "awgraph",
+            "stats": {},
+            "error": "awgraph_cli_not_found",
+        }
+    cmd = [awgraph_bin, "stats", "--json"]
+    if path and str(path).strip():
+        cmd.extend(["--path", str(path).strip()])
+    rc, stdout, stderr = _run_cli(cmd, timeout=timeout)
+    if rc != 0:
+        err = (stderr or stdout or f"awgraph stats exited {rc}").strip()[:400]
+        return {
+            "ok": False,
+            "source": "awgraph",
+            "stats": {},
+            "error": err,
+        }
+    parsed_ok, parsed = _extract_json_stdout(stdout)
+    stats = parsed if (parsed_ok and isinstance(parsed, dict)) else {}
+    return {
+        "ok": True,
+        "source": "awgraph",
+        "stats": stats,
+    }
+
+
+class _HtmlTextExtractor(html.parser.HTMLParser):
+    """Minimal stdlib HTML parser for fail-soft /api/browse text & link extraction."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_title = False
+        self._in_a = False
+        self._current_href = ""
+        self._current_a_text: List[str] = []
+        self.title_parts: List[str] = []
+        self.text_parts: List[str] = []
+        self.links: List[Dict[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "a":
+            attr_map = dict(attrs)
+            href = str(attr_map.get("href") or "").strip()
+            if href and not href.startswith(("javascript:", "mailto:", "#")):
+                self._in_a = True
+                self._current_href = urllib.parse.urljoin(self.base_url, href)
+                self._current_a_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == "a" and self._in_a:
+            self._in_a = False
+            if len(self.links) < 100 and self._current_href:
+                label = " ".join("".join(self._current_a_text).split())[:200]
+                self.links.append({"text": label or self._current_href, "href": self._current_href})
+            self._current_href = ""
+            self._current_a_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        cleaned = " ".join(data.split())
+        if cleaned:
+            self.text_parts.append(cleaned)
+            if self._in_a:
+                self._current_a_text.append(cleaned)
+
+
+def _mcp_rpc(
+    mcp_url: str,
+    method: str,
+    params: Dict[str, Any],
+    *,
+    req_id: int,
+    timeout: float,
+) -> Tuple[bool, Any]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": "AitherNexus-Browse/1.0",
+    }
+    status, data = _http_json_status(
+        mcp_url,
+        method="POST",
+        payload={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+        headers=headers,
+        timeout=timeout,
+    )
+    if 200 <= status < 300 and isinstance(data, dict) and "result" in data:
+        return True, data["result"]
+    return False, data
+
+
+def _browse_obscura(
+    url: str,
+    *,
+    obscura_url: str,
+    screenshot: bool = False,
+    timeout: float = BROWSE_TIMEOUT,
+) -> Optional[Dict[str, Any]]:
+    if not obscura_url:
+        return None
+    mcp_url = f"{obscura_url.rstrip('/')}/mcp"
+    ok_init, _ = _mcp_rpc(
+        mcp_url,
+        "initialize",
+        {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "aither-nexus", "version": "1.0"},
+        },
+        req_id=1,
+        timeout=min(timeout, 3.0),
+    )
+    if not ok_init:
+        return None
+
+    ok_nav, nav_res = _mcp_rpc(
+        mcp_url,
+        "tools/call",
+        {"name": "browser_navigate", "arguments": {"url": url}},
+        req_id=2,
+        timeout=timeout,
+    )
+    if not ok_nav or not isinstance(nav_res, dict) or nav_res.get("isError"):
+        return None
+
+    title = ""
+    text = ""
+    ok_snap, snap_res = _mcp_rpc(
+        mcp_url,
+        "tools/call",
+        {"name": "browser_snapshot", "arguments": {"max_chars": 12000}},
+        req_id=3,
+        timeout=timeout,
+    )
+    if ok_snap and isinstance(snap_res, dict) and not snap_res.get("isError"):
+        chunks = [
+            str(c.get("text") or "")
+            for c in (snap_res.get("content") or [])
+            if isinstance(c, dict) and c.get("type") == "text"
+        ]
+        snap_text = "\n".join(chunks).strip()
+        lines = snap_text.splitlines()
+        body_start = 0
+        for idx, line in enumerate(lines[:5]):
+            if line.startswith("Title:"):
+                title = line[len("Title:"):].strip()
+                body_start = idx + 1
+            elif line.startswith("URL:"):
+                body_start = idx + 1
+        text = "\n".join(lines[body_start:]).strip()
+    if not title:
+        nav_chunks = [
+            str(c.get("text") or "")
+            for c in (nav_res.get("content") or [])
+            if isinstance(c, dict) and c.get("type") == "text"
+        ]
+        m = re.search(r'"([^"]+)"\s*$', " ".join(nav_chunks).strip())
+        if m:
+            title = m.group(1)
+
+    links: List[Dict[str, str]] = []
+    ok_links, links_res = _mcp_rpc(
+        mcp_url,
+        "tools/call",
+        {"name": "browser_links", "arguments": {}},
+        req_id=4,
+        timeout=min(timeout, 5.0),
+    )
+    if ok_links and isinstance(links_res, dict) and not links_res.get("isError"):
+        for c in (links_res.get("content") or []):
+            if not isinstance(c, dict) or c.get("type") != "text":
+                continue
+            for line in str(c.get("text") or "").splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                    href = str(obj.get("href") or obj.get("url") or "").strip()
+                    if href:
+                        links.append({"text": str(obj.get("text") or href)[:200], "href": href})
+                        if len(links) >= 100:
+                            break
+                except Exception:
+                    continue
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "url": url,
+        "engine": "obscura",
+        "title": title,
+        "text": text[:20000],
+        "links": links,
+    }
+    if screenshot:
+        ok_shot, shot_res = _mcp_rpc(
+            mcp_url,
+            "tools/call",
+            {"name": "browser_screenshot", "arguments": {}},
+            req_id=5,
+            timeout=timeout,
+        )
+        b64_img = ""
+        if ok_shot and isinstance(shot_res, dict) and not shot_res.get("isError"):
+            for c in (shot_res.get("content") or []):
+                if isinstance(c, dict) and c.get("type") == "image" and c.get("data"):
+                    b64_img = str(c["data"])
+                    break
+        out["screenshot_b64"] = b64_img or None
+    return out
+
+
+def _browse_awbrowse(
+    url: str,
+    *,
+    obscura_url: str,
+    screenshot: bool = False,
+    timeout: float = BROWSE_TIMEOUT,
+) -> Optional[Dict[str, Any]]:
+    awbrowse_bin = _find_cli("awbrowse")
+    if not awbrowse_bin:
+        return None
+    cmd = [awbrowse_bin, "get", "--engine", "auto"]
+    if obscura_url:
+        cmd.extend(["--obscura-url", obscura_url])
+    cmd.append(url)
+    rc, stdout, _ = _run_cli(cmd, timeout=timeout)
+    if rc != 0 or not stdout.strip():
+        return None
+    lines = stdout.strip().splitlines()
+    title = lines[0].lstrip("# ").strip()[:200] if lines else ""
+    out: Dict[str, Any] = {
+        "ok": True,
+        "url": url,
+        "engine": "awbrowse",
+        "title": title,
+        "text": stdout.strip()[:20000],
+        "links": [],
+    }
+    if screenshot:
+        shot_b64: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                shot_cmd = [awbrowse_bin, "shot", "--engine", "auto"]
+                if obscura_url:
+                    shot_cmd.extend(["--obscura-url", obscura_url])
+                shot_cmd.extend(["-o", tmp_path, url])
+                s_rc, _, _ = _run_cli(shot_cmd, timeout=timeout)
+                if s_rc == 0 and Path(tmp_path).is_file() and Path(tmp_path).stat().st_size > 0:
+                    shot_b64 = base64.b64encode(Path(tmp_path).read_bytes()).decode("ascii")
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except Exception:
+            shot_b64 = None
+        out["screenshot_b64"] = shot_b64
+    return out
+
+
+def _browse_http_fetch(
+    url: str,
+    *,
+    screenshot: bool = False,
+    timeout: float = BROWSE_TIMEOUT,
+) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "AitherNexus-Browse/1.0",
+            "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+        },
+        method="GET",
+    )
+    ctx = _SSL_UNVERIFIED if url.lower().startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read(1024 * 1024).decode("utf-8", errors="replace")
+    except Exception as exc:
+        out: Dict[str, Any] = {
+            "ok": False,
+            "url": url,
+            "engine": "http-fetch",
+            "title": "",
+            "text": "",
+            "links": [],
+            "error": str(exc),
+        }
+        if screenshot:
+            out["screenshot_b64"] = None
+        return out
+
+    if "html" in ctype or "<html" in raw[:512].lower() or "<!doctype html" in raw[:512].lower():
+        parser = _HtmlTextExtractor(url)
+        try:
+            parser.feed(raw)
+        except Exception:
+            pass
+        title = " ".join("".join(parser.title_parts).split())[:256]
+        text = "\n".join(parser.text_parts)[:20000]
+        links = parser.links
+    else:
+        title = ""
+        text = raw.strip()[:20000]
+        links = []
+
+    out = {
+        "ok": True,
+        "url": url,
+        "engine": "http-fetch",
+        "title": title,
+        "text": text,
+        "links": links,
+    }
+    if screenshot:
+        out["screenshot_b64"] = None
+    return out
+
+
+def _browse_impl(
+    url: str,
+    *,
+    screenshot: bool = False,
+    obscura_url: Optional[str] = None,
+    timeout: float = BROWSE_TIMEOUT,
+) -> Dict[str, Any]:
+    eff_obscura = _effective_obscura_url(obscura_url)
+    res = _browse_obscura(url, obscura_url=eff_obscura, screenshot=screenshot, timeout=timeout)
+    if res is not None:
+        return res
+    if os.environ.get("AWBROWSE_URL"):
+        res = _browse_awbrowse(url, obscura_url=eff_obscura, screenshot=screenshot, timeout=timeout)
+        if res is not None:
+            return res
+    return _browse_http_fetch(url, screenshot=screenshot, timeout=timeout)
+
+
+def _format_cited_report(question: str, answer: str, citations: List[Dict[str, Any]]) -> str:
+    lines = [f"# {question}", ""]
+    if answer:
+        lines.append(answer.strip())
+        lines.append("")
+    if citations:
+        lines.append("## Sources")
+        for idx, c in enumerate(citations, 1):
+            title = c.get("title") or c.get("url") or f"Source {idx}"
+            url = c.get("url") or ""
+            snippet = c.get("snippet") or ""
+            entry = f"{idx}. [{title}]({url})" if url else f"{idx}. {title}"
+            if snippet:
+                entry += f" — {snippet[:220]}"
+            lines.append(entry)
+    return "\n".join(lines).strip()
+
+
+def _summarize_markdown(report_md: str) -> str:
+    for para in str(report_md or "").split("\n\n"):
+        cleaned = para.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        return cleaned[:400]
+    return str(report_md or "").strip()[:400]
+
+
+class ResearchJobStore:
+    """Thread-safe in-memory store for asynchronous /api/research/* jobs."""
+
+    def __init__(self, *, search_url: Optional[str] = None) -> None:
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._search_url = search_url
+
+    def start(self, question: str, *, depth: str = "standard", max_sources: int = 10) -> Dict[str, Any]:
+        job_id = make_id("res")
+        started_at = now_iso()
+        record: Dict[str, Any] = {
+            "job_id": job_id,
+            "status": "running",
+            "question": question,
+            "depth": depth,
+            "max_sources": max_sources,
+            "report_md": "",
+            "summary": "",
+            "citations": [],
+            "started_at": started_at,
+            "completed_at": None,
+            "error": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = record
+        worker = threading.Thread(
+            target=self._run_job,
+            args=(job_id, question, depth, max_sources),
+            daemon=True,
+            name=f"nexus-research-{job_id}",
+        )
+        worker.start()
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": "running",
+            "question": question,
+            "depth": depth,
+            "started_at": started_at,
+        }
+
+    def get(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self._jobs.get(str(job_id or "").strip())
+            if rec is None:
+                return None
+            out: Dict[str, Any] = {
+                "ok": True,
+                "job_id": rec["job_id"],
+                "status": rec["status"],
+                "question": rec["question"],
+                "depth": rec["depth"],
+                "report_md": rec["report_md"],
+                "summary": rec["summary"],
+                "citations": list(rec["citations"]),
+                "started_at": rec["started_at"],
+            }
+            if rec["completed_at"] is not None:
+                out["completed_at"] = rec["completed_at"]
+            if rec["error"] is not None:
+                out["error"] = rec["error"]
+            return out
+
+    def _finish(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        report_md: str = "",
+        summary: str = "",
+        citations: Optional[List[Dict[str, Any]]] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return
+            rec["status"] = status
+            rec["report_md"] = report_md
+            rec["summary"] = summary
+            rec["citations"] = list(citations or [])
+            rec["completed_at"] = now_iso()
+            rec["error"] = error
+
+    def _run_job(self, job_id: str, question: str, depth: str, max_sources: int) -> None:
+        errors: List[str] = []
+
+        # 1. Primary: awresearch CLI
+        awres_bin = _find_cli("awresearch")
+        if awres_bin:
+            cmd = [
+                awres_bin,
+                "--question",
+                question,
+                "--depth",
+                depth,
+                "--max-sources",
+                str(max_sources),
+                "--output",
+                "json",
+            ]
+            rc, stdout, stderr = _run_cli(cmd, timeout=RESEARCH_TIMEOUT)
+            if rc == 0 and stdout.strip():
+                parsed_ok, parsed = _extract_json_stdout(stdout)
+                if parsed_ok and isinstance(parsed, dict):
+                    report_md = str(
+                        parsed.get("report_md")
+                        or parsed.get("report")
+                        or parsed.get("markdown")
+                        or parsed.get("content")
+                        or parsed.get("answer")
+                        or ""
+                    ).strip()
+                    citations = _normalize_citations(
+                        parsed.get("citations") or parsed.get("sources") or parsed.get("references") or []
+                    )
+                    summary = str(parsed.get("summary") or parsed.get("executive_summary") or "").strip()
+                    if not report_md and (summary or citations):
+                        report_md = _format_cited_report(question, summary, citations)
+                    if not summary:
+                        summary = _summarize_markdown(report_md)
+                    if report_md:
+                        self._finish(
+                            job_id,
+                            status="completed",
+                            report_md=report_md,
+                            summary=summary,
+                            citations=citations,
+                        )
+                        return
+                else:
+                    report_md = stdout.strip()
+                    self._finish(
+                        job_id,
+                        status="completed",
+                        report_md=report_md,
+                        summary=_summarize_markdown(report_md),
+                        citations=[],
+                    )
+                    return
+            err_line = (stderr or stdout or f"awresearch exit {rc}").strip().splitlines()
+            errors.append(f"awresearch: {err_line[0][:180] if err_line else 'failed'}")
+        else:
+            errors.append("awresearch: cli not found")
+
+        # 2. Fallback: AitherSearch :8114/research
+        base = _effective_search_url(self._search_url)
+        if base:
+            st, body = _http_json_status(
+                f"{base}/research",
+                method="POST",
+                payload={
+                    "question": question,
+                    "query": question,
+                    "depth": depth,
+                    "max_sources": max_sources,
+                },
+                timeout=30.0,
+            )
+            if 200 <= st < 300 and isinstance(body, dict):
+                results = _normalize_web_results(body, source_name="aithersearch", limit=max_sources)
+                citations = _normalize_citations(
+                    body.get("citations") or body.get("sources") or [],
+                    fallback_results=results,
+                )
+                report_md = str(
+                    body.get("report_md")
+                    or body.get("report")
+                    or body.get("markdown")
+                    or ""
+                ).strip()
+                answer = str(body.get("answer") or body.get("summary") or "").strip()
+                if not report_md and (answer or citations):
+                    report_md = _format_cited_report(question, answer, citations)
+                if report_md:
+                    self._finish(
+                        job_id,
+                        status="completed",
+                        report_md=report_md,
+                        summary=answer or _summarize_markdown(report_md),
+                        citations=citations,
+                    )
+                    return
+            errors.append(f"aithersearch/research: HTTP {st or 'unreachable'}")
+
+        # 3. Fallback: :8114/search/deep or awfind deep
+        deep = _search_deep_impl(question, limit=max_sources, search_url=self._search_url, timeout=20.0)
+        if deep.get("ok") and (deep.get("answer") or deep.get("results")):
+            citations = _normalize_citations(deep.get("citations"), fallback_results=deep.get("results"))
+            answer = str(deep.get("answer") or "").strip()
+            report_md = _format_cited_report(question, answer, citations)
+            self._finish(
+                job_id,
+                status="completed",
+                report_md=report_md,
+                summary=answer or _summarize_markdown(report_md),
+                citations=citations,
+            )
+            return
+        if deep.get("error"):
+            errors.append(str(deep["error"]))
+
+        self._finish(
+            job_id,
+            status="failed",
+            report_md="",
+            summary="",
+            citations=[],
+            error="; ".join(errors) or "research_backends_unavailable",
+        )
+
+
 # ── Aitherium Obsidian UI HTML ───────────────────────────────────────────────
 
 OBSIDIAN_UI_HTML = r"""<!DOCTYPE html>
@@ -2285,13 +3358,18 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
         retrieval_upstreams: Optional[List[str]] = None,
         decision_desk_url: Optional[str] = None,
         harness_urls: Optional[List[str]] = None,
+        search_url: Optional[str] = None,
+        obscura_url: Optional[str] = None,
     ) -> None:
         self.store = store
         self.nexus_upstreams = list(NEXUS_UPSTREAMS if nexus_upstreams is None else nexus_upstreams)
         self.retrieval_upstreams = list(RETRIEVAL_UPSTREAMS if retrieval_upstreams is None else retrieval_upstreams)
         self.decision_desk_url = DESK_DECISIONS_URL if decision_desk_url is None else str(decision_desk_url).rstrip("/")
         self.harness_urls = list(HARNESS_URLS if harness_urls is None else harness_urls)
+        self.search_url = search_url
+        self.obscura_url = obscura_url
         self.promote_tokens = PromoteTokenStore()
+        self.research_jobs = ResearchJobStore(search_url=search_url)
         super().__init__(server_address, handler_cls)
 
 
@@ -2439,6 +3517,399 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
         if via == "decision":
             receipt["decision_id"] = decision_id
         self._send_json({"ok": True, "memory": promoted, "receipt": receipt}, status=200)
+
+    def _handle_unified_search(self, body: Dict[str, Any]) -> None:
+        """Parallel federated search across nexus, awm, awgraph, and web with provenance chips."""
+        query = str(body.get("query") or body.get("q") or "").strip()
+        if not query:
+            self._send_json({"ok": False, "error": "query is required"}, status=400)
+            return
+        scopes, _ = parse_scopes(body.get("scopes"))
+        if not scopes:
+            self._send_json(
+                {"ok": False, "error": "scopes must include 'personal' and/or 'company'"}, status=400
+            )
+            return
+        workspace_id = (
+            normalize_workspace(body.get("workspace_id"))
+            if str(body.get("workspace_id") or "").strip()
+            else None
+        )
+        raw_include = body.get("include")
+        if raw_include is None or raw_include == []:
+            enabled = list(UNIFIED_SOURCES)
+        elif isinstance(raw_include, str):
+            wanted = {s.strip().lower() for s in raw_include.split(",") if s.strip()}
+            enabled = [s for s in UNIFIED_SOURCES if s in wanted]
+        elif isinstance(raw_include, list):
+            wanted = {str(s).strip().lower() for s in raw_include if isinstance(s, str)}
+            enabled = [s for s in UNIFIED_SOURCES if s in wanted]
+        else:
+            enabled = []
+        if not enabled:
+            self._send_json(
+                {"ok": False, "error": "include must contain at least one of: nexus, awm, awgraph, web"},
+                status=400,
+            )
+            return
+        limit = max(1, min(50, int(body.get("limit") or 10)))
+        graph_path = str(body.get("path") or "").strip() or None
+        awm_scope = str(body.get("awm_scope") or "").strip()
+
+        def _run_nexus() -> Tuple[bool, List[Dict[str, Any]]]:
+            # Internal local FTS5 only: honors scopes & workspace_id; personal-only never hits remote upstreams.
+            hits = self.server.store.search_fts(
+                query,
+                limit=limit,
+                scopes=scopes,
+                workspace_id=workspace_id,
+            )
+            items: List[Dict[str, Any]] = []
+            for h in hits:
+                sc = h.get("scope") or "personal"
+                wsid = h.get("workspace_id") or h.get("workspace") or ""
+                items.append(
+                    {
+                        "id": str(h.get("id") or make_id("nx")),
+                        "title": str(h.get("title") or "Untitled"),
+                        "snippet": str(h.get("snippet") or h.get("content") or "")[:320],
+                        "score": round(float(h.get("score") or 0.7), 4),
+                        "source_kind": "nexus",
+                        "scope": sc,
+                        "provenance": {
+                            "kind": "nexus",
+                            "label": f"Nexus · {sc}",
+                            "scope": sc,
+                            "workspace_id": wsid,
+                            "collection": h.get("collection") or "general",
+                            "tier": h.get("tier") or "L1",
+                            "visibility": h.get("visibility") or normalize_visibility(sc, None),
+                            "source_app": h.get("source_app") or h.get("source") or "local-sqlite",
+                        },
+                    }
+                )
+            return True, items
+
+        def _run_awm() -> Tuple[bool, List[Dict[str, Any]]]:
+            res = _awm_recall_impl(query=query, scope=awm_scope, limit=limit, timeout=UNIFIED_TIMEOUT)
+            if not res.get("ok"):
+                return False, []
+            items: List[Dict[str, Any]] = []
+            for idx, it in enumerate(res.get("items") or []):
+                sc = str(it.get("scope") or res.get("scope") or "*:*:*")
+                key = str(it.get("key") or f"item_{idx}")
+                val = str(it.get("value") or "")
+                kind = str(it.get("kind") or "memory")
+                try:
+                    score = round(min(1.0, max(0.1, float(it.get("weight", 0.78)))), 4)
+                except Exception:
+                    score = 0.75
+                items.append(
+                    {
+                        "id": f"awm:{sc}:{key}",
+                        "title": key,
+                        "snippet": val[:320],
+                        "score": score,
+                        "source_kind": "awm",
+                        "scope": sc,
+                        "provenance": {
+                            "kind": "awm",
+                            "label": f"AWM · {sc}",
+                            "scope": sc,
+                            "mem_kind": kind,
+                        },
+                    }
+                )
+            return True, items
+
+        def _run_awgraph() -> Tuple[bool, List[Dict[str, Any]]]:
+            res = _awgraph_query_impl(query, path=graph_path, k=limit, timeout=UNIFIED_TIMEOUT)
+            if not res.get("ok"):
+                return False, []
+            items: List[Dict[str, Any]] = []
+            for idx, sym in enumerate(res.get("results") or []):
+                name = str(sym.get("name") or sym.get("symbol") or f"symbol_{idx}")
+                stype = str(sym.get("type") or sym.get("kind") or "symbol")
+                fpath = str(sym.get("path") or sym.get("file") or "")
+                line = sym.get("line")
+                sig = str(sym.get("signature") or sym.get("snippet") or "").strip()
+                loc = f"{fpath}:{line}" if fpath and line is not None else fpath
+                try:
+                    score = round(float(sym.get("score", max(0.3, 0.88 - idx * 0.04))), 4)
+                except Exception:
+                    score = round(max(0.3, 0.88 - idx * 0.04), 4)
+                items.append(
+                    {
+                        "id": f"awgraph:{loc}:{name}",
+                        "title": f"{name} ({stype})",
+                        "snippet": f"{loc} — {sig}".strip(" —")[:320],
+                        "url": loc,
+                        "score": score,
+                        "source_kind": "awgraph",
+                        "scope": "local",
+                        "provenance": {
+                            "kind": "awgraph",
+                            "label": f"AWGraph · {stype}",
+                            "path": fpath,
+                            "line": line,
+                            "symbol_type": stype,
+                        },
+                    }
+                )
+            return True, items
+
+        def _run_web() -> Tuple[bool, List[Dict[str, Any]]]:
+            res = _search_web_impl(
+                query,
+                limit=limit,
+                search_url=self.server.search_url,
+                timeout=UNIFIED_TIMEOUT,
+            )
+            if not res.get("ok"):
+                return False, []
+            items: List[Dict[str, Any]] = []
+            src_name = str(res.get("source") or "aithersearch")
+            for idx, hit in enumerate(res.get("results") or []):
+                url = str(hit.get("url") or "")
+                provider = str(hit.get("provider") or src_name)
+                digest = hashlib.sha256(f"{url}:{hit.get('title','')}".encode("utf-8")).hexdigest()[:10]
+                items.append(
+                    {
+                        "id": f"web:{idx}:{digest}",
+                        "title": str(hit.get("title") or url or "Web Result"),
+                        "snippet": str(hit.get("snippet") or "")[:320],
+                        "url": url,
+                        "score": round(float(hit.get("score") or 0.7), 4),
+                        "source_kind": "web",
+                        "scope": "web",
+                        "provenance": {
+                            "kind": "web",
+                            "label": f"Web · {provider}",
+                            "provider": provider,
+                            "source": src_name,
+                        },
+                    }
+                )
+            return True, items
+
+        runners = {
+            "nexus": _run_nexus,
+            "awm": _run_awm,
+            "awgraph": _run_awgraph,
+            "web": _run_web,
+        }
+        by_source: Dict[str, List[Dict[str, Any]]] = {k: [] for k in UNIFIED_SOURCES}
+        sources_used: List[str] = []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(enabled)) as pool:
+            futs = {pool.submit(runners[src]): src for src in enabled}
+            done, _pending = concurrent.futures.wait(futs.keys(), timeout=UNIFIED_TIMEOUT + 1.0)
+            for fut, src in futs.items():
+                if fut not in done:
+                    continue
+                try:
+                    ok_src, items = fut.result()
+                except Exception:
+                    ok_src, items = False, []
+                if ok_src:
+                    sources_used.append(src)
+                    by_source[src] = items
+
+        # Keep canonical order for sources_used
+        sources_used = [s for s in UNIFIED_SOURCES if s in sources_used]
+
+        fused: List[Dict[str, Any]] = []
+        for src in UNIFIED_SOURCES:
+            fused.extend(by_source[src])
+        fused.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        fused = fused[: max(limit, min(50, limit * 2))]
+
+        self._send_json(
+            {
+                "ok": True,
+                "query": query,
+                "scopes": scopes,
+                "workspace_id": workspace_id,
+                "sources_used": sources_used,
+                "by_source": by_source,
+                "results": fused,
+                "count": len(fused),
+            }
+        )
+
+    def _handle_save_research(self, body: Dict[str, Any], qs: Dict[str, List[str]]) -> None:
+        """Save research report to personal brain (201) or company brain via fail-closed 428->200/403 gate."""
+        job_id = str(body.get("job_id") or "").strip()
+        job: Optional[Dict[str, Any]] = None
+        if job_id:
+            job = self.server.research_jobs.get(job_id)
+            if job is None:
+                self._send_json({"ok": False, "error": "research_job_not_found"}, status=404)
+                return
+
+        title = str(body.get("title") or (job.get("question") if job else "") or "").strip()
+        report_md = str(
+            body.get("report_md")
+            or body.get("content")
+            or (job.get("report_md") if job else "")
+            or (job.get("summary") if job else "")
+            or ""
+        ).strip()
+        if not report_md:
+            self._send_json({"ok": False, "error": "report_md is required"}, status=400)
+            return
+        if not title:
+            first_line = report_md.splitlines()[0].lstrip("# ").strip()
+            title = first_line[:80] or "Research Report"
+
+        raw_citations = body.get("citations") if "citations" in body else (job.get("citations") if job else [])
+        citations = _normalize_citations(raw_citations)
+
+        scope = normalize_scope(body.get("scope"))
+        if scope is None:
+            self._send_json(
+                {"ok": False, "error": "invalid scope (expected 'personal' or 'company')"}, status=400
+            )
+            return
+
+        ws = self._workspace_from_request(qs, body)
+        workspace_id = (
+            normalize_workspace(body.get("workspace_id"))
+            if str(body.get("workspace_id") or "").strip()
+            else ws
+        )
+        upsert_key = f"research:{job_id}" if job_id else None
+
+        if scope == "personal":
+            meta: Dict[str, Any] = {"source_app": "awresearch", "citations": citations}
+            if job_id:
+                meta["job_id"] = job_id
+            mem = self.server.store.ingest_memory(
+                title=title,
+                content=report_md,
+                tier="L3",
+                collection="research",
+                workspace=ws,
+                kind="document",
+                tags=["research", "awresearch"],
+                metadata=meta,
+                source="awresearch",
+                scope="personal",
+                workspace_id=workspace_id,
+                visibility="private",
+                upsert_key=upsert_key,
+            )
+            mem.pop("upserted", None)
+            mem.pop("changed", None)
+            self._send_json({"ok": True, "scope": "personal", "memory": mem}, status=201)
+            return
+
+        # Company scope: FAIL-CLOSED two-step Decision Card gate reusing PromoteTokenStore & harness decisions.
+        raw_vis = str(body.get("visibility") or "").strip().lower()
+        if raw_vis and raw_vis not in COMPANY_VISIBILITY:
+            self._send_json({"ok": False, "error": "visibility must be 'team' or 'org'"}, status=400)
+            return
+        target_vis = raw_vis or "team"
+
+        if job_id:
+            subject_id = f"research:{job_id}"
+        else:
+            digest = hashlib.sha256(f"{title}\n{report_md}\n{workspace_id}".encode("utf-8")).hexdigest()[:16]
+            subject_id = f"research:{digest}"
+
+        token = str(body.get("promote_token") or "").strip()
+        decision_id = str(body.get("decision_id") or "").strip()
+        wants_step2 = bool(token or decision_id or ("confirm" in body))
+
+        if not wants_step2:
+            issued = self.server.promote_tokens.issue(subject_id)
+            payload: Dict[str, Any] = {
+                "ok": False,
+                "status": "confirmation_required",
+                "promote_token": issued["promote_token"],
+                "expires_in_s": issued["expires_in_s"],
+                "preview": {
+                    "title": title,
+                    "snippet": report_md[:260],
+                    "from_scope": "personal",
+                    "to_scope": "company",
+                    "workspace_id": workspace_id,
+                    "visibility": target_vis,
+                    "citations_count": len(citations),
+                },
+            }
+            if body.get("request_decision") is True:
+                did, err = create_promote_decision(
+                    self.server.decision_desk_url,
+                    self.server.harness_urls,
+                    {"id": subject_id, "title": title, "content": report_md},
+                    visibility=target_vis,
+                    workspace_id=workspace_id,
+                )
+                if did:
+                    payload["decision_id"] = did
+                else:
+                    payload["decision_error"] = err
+            self._send_json(payload, status=428)
+            return
+
+        if token:
+            if body.get("confirm") is not True:
+                self._send_json({"ok": False, "error": "confirm_required"}, status=403)
+                return
+            ok, reason = self.server.promote_tokens.consume(token, subject_id)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, status=403)
+                return
+            via = "token"
+        elif decision_id:
+            ok, reason = verify_promote_decision(self.server.harness_urls, decision_id, subject_id)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, status=403)
+                return
+            via = "decision"
+        else:
+            self._send_json({"ok": False, "error": "proof_required"}, status=403)
+            return
+
+        promoted_at = now_iso()
+        meta = {
+            "source_app": "awresearch",
+            "citations": citations,
+            "promoted_at": promoted_at,
+            "promoted_via": via,
+        }
+        if job_id:
+            meta["job_id"] = job_id
+        if via == "decision":
+            meta["promoted_decision_id"] = decision_id
+
+        mem = self.server.store.ingest_memory(
+            title=title,
+            content=report_md,
+            tier="L3",
+            collection="research",
+            workspace=ws,
+            kind="document",
+            tags=["research", "awresearch"],
+            metadata=meta,
+            source="awresearch",
+            scope="company",
+            workspace_id=workspace_id,
+            visibility=target_vis,
+            upsert_key=f"company:{subject_id}" if job_id else None,
+        )
+        mem.pop("upserted", None)
+        mem.pop("changed", None)
+        receipt: Dict[str, Any] = {
+            "memory_id": mem["id"],
+            "subject_id": subject_id,
+            "promoted_via": via,
+            "promoted_at": promoted_at,
+        }
+        if via == "decision":
+            receipt["decision_id"] = decision_id
+        self._send_json({"ok": True, "scope": "company", "memory": mem, "receipt": receipt}, status=200)
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -2593,6 +4064,20 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             brain["ok"] = True
             brain["source"] = "local-sqlite"
             self._send_json(brain)
+            return
+
+        if path.startswith("/api/research/status/"):
+            job_id = urllib.parse.unquote(path[len("/api/research/status/"):]).strip()
+            job = self.server.research_jobs.get(job_id) if job_id else None
+            if job is None:
+                self._send_json({"ok": False, "error": "research_job_not_found"}, status=404)
+                return
+            self._send_json(job, status=200)
+            return
+
+        if path == "/api/graph/stats":
+            graph_path = (qs.get("path") or [None])[0]
+            self._send_json(_awgraph_stats_impl(path=graph_path), status=200)
             return
 
         self._send_json({"ok": False, "error": f"Not found: {path}"}, status=404)
@@ -2853,6 +4338,114 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": True, "source": "local-sqlite", "fact": fact}, status=201)
             return
 
+        # ── M4B Unified Local Intelligence Hub Routes ────────────────────────
+        if path == "/api/search/web":
+            query = str(body.get("query") or body.get("q") or "").strip()
+            if not query:
+                self._send_json({"ok": False, "error": "query is required"}, status=400)
+                return
+            limit = max(1, min(50, int(body.get("limit") or 10)))
+            self._send_json(
+                _search_web_impl(query, limit=limit, search_url=self.server.search_url, timeout=SEARCH_TIMEOUT),
+                status=200,
+            )
+            return
+
+        if path == "/api/search/deep":
+            query = str(body.get("query") or body.get("q") or "").strip()
+            if not query:
+                self._send_json({"ok": False, "error": "query is required"}, status=400)
+                return
+            limit = max(1, min(50, int(body.get("limit") or 10)))
+            self._send_json(
+                _search_deep_impl(query, limit=limit, search_url=self.server.search_url),
+                status=200,
+            )
+            return
+
+        if path == "/api/search/unified":
+            self._handle_unified_search(body)
+            return
+
+        if path == "/api/research/start":
+            question = str(body.get("question") or body.get("query") or "").strip()
+            if not question:
+                self._send_json({"ok": False, "error": "question is required"}, status=400)
+                return
+            depth = str(body.get("depth") or "standard").strip().lower()
+            if depth not in VALID_RESEARCH_DEPTHS:
+                self._send_json(
+                    {"ok": False, "error": f"depth must be one of {', '.join(VALID_RESEARCH_DEPTHS)}"},
+                    status=400,
+                )
+                return
+            max_sources = max(1, min(50, int(body.get("max_sources") or 10)))
+            started = self.server.research_jobs.start(question, depth=depth, max_sources=max_sources)
+            self._send_json(started, status=202)
+            return
+
+        if path == "/api/research/save-to-brain":
+            self._handle_save_research(body, qs)
+            return
+
+        if path == "/api/browse":
+            url = str(body.get("url") or "").strip()
+            parsed_url = urllib.parse.urlparse(url) if url else None
+            if (
+                not parsed_url
+                or parsed_url.scheme.lower() not in {"http", "https"}
+                or not parsed_url.netloc
+            ):
+                self._send_json(
+                    {"ok": False, "error": "valid http:// or https:// url is required"},
+                    status=400,
+                )
+                return
+            want_shot = bool(body.get("screenshot", False))
+            self._send_json(
+                _browse_impl(url, screenshot=want_shot, obscura_url=self.server.obscura_url),
+                status=200,
+            )
+            return
+
+        if path == "/api/awm/recall":
+            query = str(body.get("query") or "").strip()
+            scope = str(body.get("scope") or "").strip()
+            limit = max(1, min(200, int(body.get("limit") or 20)))
+            self._send_json(_awm_recall_impl(query=query, scope=scope, limit=limit), status=200)
+            return
+
+        if path == "/api/awm/remember":
+            scope = str(body.get("scope") or "").strip()
+            key = str(body.get("key") or "").strip()
+            value = str(body.get("value") or "").strip()
+            kind = str(body.get("kind") or "").strip()
+            if not (scope and key and value):
+                self._send_json(
+                    {"ok": False, "source": "awm", "error": "scope, key, and value are required"},
+                    status=400,
+                )
+                return
+            self._send_json(
+                _awm_remember_impl(scope=scope, key=key, value=value, kind=kind),
+                status=200,
+            )
+            return
+
+        if path == "/api/graph/query":
+            query = str(body.get("query") or body.get("q") or "").strip()
+            if not query:
+                self._send_json({"ok": False, "source": "awgraph", "error": "query is required"}, status=400)
+                return
+            graph_path = str(body.get("path") or "").strip() or None
+            k = max(1, min(100, int(body.get("k") or body.get("limit") or 10)))
+            hints = body.get("hints")
+            self._send_json(
+                _awgraph_query_impl(query, path=graph_path, k=k, hints=hints),
+                status=200,
+            )
+            return
+
         self._send_json({"ok": False, "error": f"Not found: {path}"}, status=404)
 
 
@@ -2864,6 +4457,8 @@ def create_server(
     retrieval_upstreams: Optional[List[str]] = None,
     decision_desk_url: Optional[str] = None,
     harness_urls: Optional[List[str]] = None,
+    search_url: Optional[str] = None,
+    obscura_url: Optional[str] = None,
 ) -> ReusableThreadingHTTPServer:
     store = NexusStore(db_path or DB_PATH)
     return ReusableThreadingHTTPServer(
@@ -2874,6 +4469,8 @@ def create_server(
         retrieval_upstreams=retrieval_upstreams,
         decision_desk_url=decision_desk_url,
         harness_urls=harness_urls,
+        search_url=search_url,
+        obscura_url=obscura_url,
     )
 
 

@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""awnix-aithersearch -- Local AitherSearch (:8114) launcher, standalone server & config bootstrap.
+
+Behavior:
+  1. `--bootstrap-config`: idempotently writes `~/.aither/awfind.json` and
+     `~/.aither/awbrowse.json` if absent so `awfind` and `awbrowse` work out of
+     the box against local `127.0.0.1:8114` and `127.0.0.1:3000`.
+  2. Default server mode: launches the full `AitherSearch.py` service if present
+     on disk and its dependencies import cleanly, OR runs a pure-stdlib keyless
+     local AitherSearch HTTP server on `127.0.0.1:8114` implementing the full
+     `awfind` wire contract (`/health`, `/providers`, `/stats`, `/search`,
+     `/search/quick`, `/search/deep`, `/v1/unified`, `/fetch`, `/extract`,
+     `/web/research`, `/research`).
+  3. `--self-test`: proves config bootstrap idempotency and exercises every
+     HTTP endpoint offline on an ephemeral loopback port.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8114
+DEFAULT_BROWSER_URL = "http://127.0.0.1:3000"
+DEFAULT_NEXUS_URL = "http://127.0.0.1:8225"
+QUERY_MAX_CHARS = 512
+USER_AGENT = "AitherSearch-Local/1.0 (+https://aitheros.local)"
+
+
+# ── Config Bootstrap ─────────────────────────────────────────────────────────
+
+
+def resolve_config_dir(config_dir: Optional[str] = None) -> Path:
+    if config_dir:
+        return Path(config_dir).expanduser()
+    return Path.home() / ".aither"
+
+
+def bootstrap_configs(
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    browser_url: str = DEFAULT_BROWSER_URL,
+    config_dir: Optional[str] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently write `~/.aither/awfind.json` and `~/.aither/awbrowse.json` if absent."""
+    base = resolve_config_dir(config_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    search_url = f"http://{host}:{port}"
+    b_url = (browser_url or DEFAULT_BROWSER_URL).rstrip("/")
+
+    targets = {
+        "awfind": (
+            base / "awfind.json",
+            {"url": search_url, "browser_url": b_url},
+        ),
+        "awbrowse": (
+            base / "awbrowse.json",
+            {"url": b_url},
+        ),
+    }
+
+    report: Dict[str, Any] = {"ok": True, "config_dir": str(base), "files": {}}
+    for key, (path, payload) in targets.items():
+        if path.exists() and not force:
+            report["files"][key] = {"path": str(path), "action": "kept"}
+            continue
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        report["files"][key] = {
+            "path": str(path),
+            "action": "written",
+            "config": payload,
+        }
+    return report
+
+
+# ── HTML Extraction Helpers (stdlib) ─────────────────────────────────────────
+
+
+class _PageExtractor(HTMLParser):
+    """Minimal stdlib HTML -> clean text, title, meta description, headings, links."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe"}
+    _BLOCK_TAGS = {"p", "div", "section", "article", "li", "tr", "br", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_title = False
+        self._heading_tag: Optional[str] = None
+        self._heading_buf: List[str] = []
+        self.title_parts: List[str] = []
+        self.description: str = ""
+        self.headings: List[Dict[str, str]] = []
+        self.links: List[Dict[str, str]] = []
+        self._text_parts: List[str] = []
+        self._link_href: Optional[str] = None
+        self._link_buf: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t == "title":
+            self._in_title = True
+        elif t == "meta":
+            name = attr_map.get("name", "").lower() or attr_map.get("property", "").lower()
+            if name in ("description", "og:description") and not self.description:
+                self.description = attr_map.get("content", "").strip()
+        elif t in ("h1", "h2", "h3", "h4"):
+            self._heading_tag = t
+            self._heading_buf = []
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:")):
+                self._link_href = urllib.parse.urljoin(self.base_url, href) if self.base_url else href
+                self._link_buf = []
+        if t in self._BLOCK_TAGS:
+            self._text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if t == "title":
+            self._in_title = False
+        elif t == self._heading_tag:
+            text = " ".join("".join(self._heading_buf).split())
+            if text:
+                self.headings.append({"level": t, "text": text[:200]})
+            self._heading_tag = None
+            self._heading_buf = []
+        elif t == "a" and self._link_href:
+            label = " ".join("".join(self._link_buf).split())[:160]
+            if self._link_href.startswith(("http://", "https://")) and len(self.links) < 60:
+                self.links.append({"url": self._link_href, "text": label or self._link_href})
+            self._link_href = None
+            self._link_buf = []
+        if t in self._BLOCK_TAGS:
+            self._text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth or not data:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._heading_tag:
+            self._heading_buf.append(data)
+        if self._link_href:
+            self._link_buf.append(data)
+        self._text_parts.append(data)
+
+    def result(self) -> Dict[str, Any]:
+        title = " ".join("".join(self.title_parts).split())[:240]
+        raw_lines = "".join(self._text_parts).splitlines()
+        cleaned = [ln for ln in (" ".join(x.split()) for x in raw_lines) if ln]
+        content = "\n".join(cleaned)[:40000]
+        return {
+            "title": title,
+            "description": self.description[:500],
+            "content": content,
+            "headings": self.headings[:30],
+            "links": self.links[:40],
+            "word_count": len(content.split()),
+        }
+
+
+def _extract_html(raw_html: str, url: str) -> Dict[str, Any]:
+    parser = _PageExtractor(base_url=url)
+    parser.feed(raw_html)
+    parser.close()
+    out = parser.result()
+    out["url"] = url
+    out["success"] = True
+    out["published_date"] = ""
+    out["author"] = ""
+    out["extraction_method"] = "local-stdlib"
+    return out
+
+
+# ── Keyless Local Search Engine ──────────────────────────────────────────────
+
+
+def _http_get_text(url: str, timeout: float = 10.0, headers: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    hdrs = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = resp.headers.get("Content-Type", "")
+        raw = resp.read(2 * 1024 * 1024)
+        return resp.status, ctype, raw.decode("utf-8", errors="replace")
+
+
+def _search_duckduckgo(query: str, limit: int = 10, timeout: float = 8.0) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    # 1. Try installed `ddgs` package if present (fast, keyless)
+    try:
+        from ddgs import DDGS  # type: ignore
+
+        with DDGS(timeout=int(timeout)) as ddgs:
+            rows = list(ddgs.text(query, max_results=max(1, min(limit, 25))))
+        for idx, row in enumerate(rows):
+            url = str(row.get("href") or row.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            results.append(
+                {
+                    "title": str(row.get("title") or url)[:240],
+                    "url": url,
+                    "snippet": str(row.get("body") or row.get("snippet") or "")[:500],
+                    "source": "duckduckgo",
+                    "score": round(max(0.3, 0.96 - idx * 0.04), 3),
+                }
+            )
+        if results:
+            return results[:limit]
+    except Exception:
+        pass
+
+    # 2. Pure-stdlib keyless DuckDuckGo HTML endpoint
+    try:
+        qs = urllib.parse.urlencode({"q": query})
+        _, _, body = _http_get_text(f"https://html.duckduckgo.com/html/?{qs}", timeout=timeout)
+        anchors = re.findall(
+            r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+            body,
+            flags=re.I | re.S,
+        )
+        snippets = re.findall(
+            r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+            body,
+            flags=re.I | re.S,
+        )
+        for idx, (href, raw_title) in enumerate(anchors[:limit]):
+            url = html.unescape(href)
+            if "uddg=" in url:
+                parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                url = parsed.get("uddg", [url])[0]
+            if not url.startswith(("http://", "https://")):
+                continue
+            title = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(raw_title)).split())
+            snip = ""
+            if idx < len(snippets):
+                snip = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(snippets[idx])).split())
+            results.append(
+                {
+                    "title": (title or url)[:240],
+                    "url": url,
+                    "snippet": snip[:500],
+                    "source": "duckduckgo",
+                    "score": round(max(0.3, 0.92 - idx * 0.04), 3),
+                }
+            )
+    except Exception:
+        pass
+    return results[:limit]
+
+
+def _search_wikipedia(query: str, limit: int = 6, timeout: float = 6.0) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    try:
+        qs = urllib.parse.urlencode(
+            {
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": str(max(1, min(limit, 10))),
+                "format": "json",
+            }
+        )
+        _, _, body = _http_get_text(
+            f"https://en.wikipedia.org/w/api.php?{qs}",
+            timeout=timeout,
+            headers={"Accept": "application/json"},
+        )
+        data = json.loads(body)
+        hits = ((data or {}).get("query") or {}).get("search") or []
+        for idx, item in enumerate(hits):
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            slug = urllib.parse.quote(title.replace(" ", "_"))
+            snip = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(str(item.get("snippet") or ""))).split())
+            results.append(
+                {
+                    "title": title[:240],
+                    "url": f"https://en.wikipedia.org/wiki/{slug}",
+                    "snippet": snip[:500],
+                    "source": "wikipedia",
+                    "score": round(max(0.25, 0.85 - idx * 0.05), 3),
+                }
+            )
+    except Exception:
+        pass
+    return results[:limit]
+
+
+def _search_local_nexus(query: str, limit: int = 5, nexus_url: str = DEFAULT_NEXUS_URL) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    try:
+        payload = json.dumps({"query": query, "scopes": ["personal", "company"], "limit": limit}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{nexus_url.rstrip('/')}/api/nexus/search",
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
+        for idx, row in enumerate((data or {}).get("results") or []):
+            title = str(row.get("title") or row.get("name") or row.get("id") or "Local Memory").strip()
+            snippet = str(row.get("snippet") or row.get("content") or row.get("summary") or "")[:500]
+            scope = str(row.get("scope") or "personal")
+            doc_id = str(row.get("id") or idx)
+            results.append(
+                {
+                    "title": f"[{scope}] {title}"[:240],
+                    "url": f"{nexus_url.rstrip('/')}/api/nexus/item/{urllib.parse.quote(doc_id)}",
+                    "snippet": snippet,
+                    "source": "nexus",
+                    "score": round(float(row.get("score") or max(0.3, 0.78 - idx * 0.04)), 3),
+                }
+            )
+    except Exception:
+        pass
+    return results[:limit]
+
+
+class LocalSearchEngine:
+    """Pure-stdlib keyless AitherSearch engine with caching and stats."""
+
+    def __init__(
+        self,
+        *,
+        nexus_url: str = DEFAULT_NEXUS_URL,
+        offline_mode: bool = False,
+    ) -> None:
+        self.started_at = time.time()
+        self.nexus_url = nexus_url
+        self.offline_mode = offline_mode
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._cache_ttl = 60.0
+        self.stats: Dict[str, Any] = {
+            "total_searches": 0,
+            "searches_by_provider": {},
+            "cache_hits": 0,
+            "daily_quota_used": 0,
+            "last_reset": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+
+    def providers_info(self) -> Dict[str, Any]:
+        nexus_ok = False
+        if not self.offline_mode:
+            try:
+                with urllib.request.urlopen(f"{self.nexus_url.rstrip('/')}/health", timeout=0.6) as resp:
+                    nexus_ok = resp.status == 200
+            except Exception:
+                nexus_ok = False
+        return {
+            "providers": [
+                {"name": "duckduckgo", "available": True, "type": "web", "keyless": True},
+                {"name": "wikipedia", "available": True, "type": "web", "keyless": True},
+                {"name": "nexus", "available": nexus_ok, "type": "local", "keyless": True},
+            ],
+            "default_provider": "duckduckgo",
+            "mode": "standalone-offline" if self.offline_mode else "standalone",
+        }
+
+    def stats_info(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "stats": dict(self.stats),
+                "cache_size": len(self._cache),
+                "quota_remaining": max(0, 10000 - int(self.stats["daily_quota_used"])),
+            }
+
+    def search(
+        self,
+        query: str,
+        *,
+        mode: str = "quick",
+        provider: Optional[str] = None,
+        limit: int = 10,
+        include_answer: bool = True,
+        auto_learn: bool = True,
+        synthesize: bool = False,
+    ) -> Dict[str, Any]:
+        _ = auto_learn
+        q = (query or "").strip()
+        if not q:
+            raise ValueError("query must not be empty")
+        if len(q) > QUERY_MAX_CHARS:
+            raise ValueError(f"query is {len(q)} chars (max {QUERY_MAX_CHARS})")
+        mode_norm = "deep" if str(mode or "").lower() == "deep" else "quick"
+        lim = max(1, min(50, int(limit or 10)))
+        prov_req = (str(provider).strip().lower() if provider else "") or "auto"
+        cache_key = f"{mode_norm}:{prov_req}:{lim}:{int(bool(synthesize))}:{q.lower()}"
+
+        t0 = time.perf_counter()
+        with self._lock:
+            cached = self._cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < self._cache_ttl:
+                self.stats["cache_hits"] += 1
+                out = dict(cached[1])
+                out["cached"] = True
+                out["search_time_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return out
+
+        rows: List[Dict[str, Any]] = []
+        used_providers: List[str] = []
+
+        if self.offline_mode:
+            rows = [
+                {
+                    "title": f"{q} -- Local AitherSearch Result",
+                    "url": f"https://example.invalid/search?q={urllib.parse.quote_plus(q)}",
+                    "snippet": f"Offline self-test match for {q} from local keyless AitherSearch.",
+                    "source": "duckduckgo",
+                    "score": 0.95,
+                }
+            ]
+            used_providers = ["duckduckgo"]
+        else:
+            if prov_req in ("auto", "duckduckgo", "ddg"):
+                ddg = _search_duckduckgo(q, limit=lim)
+                if ddg:
+                    rows.extend(ddg)
+                    used_providers.append("duckduckgo")
+            if prov_req in ("wikipedia", "wiki") or mode_norm == "deep" or len(rows) < min(3, lim):
+                wiki = _search_wikipedia(q, limit=min(6, lim))
+                if wiki:
+                    rows.extend(wiki)
+                    used_providers.append("wikipedia")
+            if prov_req == "nexus" or mode_norm == "deep":
+                nex = _search_local_nexus(q, limit=min(5, lim), nexus_url=self.nexus_url)
+                if nex:
+                    rows.extend(nex)
+                    used_providers.append("nexus")
+
+        # Deduplicate by URL preserving rank order
+        deduped: List[Dict[str, Any]] = []
+        seen_urls = set()
+        for row in rows:
+            u = str(row.get("url") or "")
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            deduped.append(row)
+            if len(deduped) >= lim:
+                break
+
+        citations = [r["url"] for r in deduped if str(r.get("url", "")).startswith(("http://", "https://"))]
+        answer: Optional[str] = None
+        if (include_answer or synthesize) and deduped:
+            bullets = []
+            for idx, r in enumerate(deduped[:4], 1):
+                snip = r.get("snippet") or r.get("title") or ""
+                bullets.append(f"[{idx}] {r['title']}: {snip} ({r['url']})")
+            answer = f"Local AitherSearch summary for '{q}':\n" + "\n".join(bullets)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        provider_label = "+".join(used_providers) if used_providers else (prov_req if prov_req != "auto" else "duckduckgo")
+        response: Dict[str, Any] = {
+            "ok": True,
+            "query": q,
+            "mode": mode_norm,
+            "provider": provider_label,
+            "answer": answer,
+            "results": deduped,
+            "citations": citations,
+            "cached": False,
+            "search_time_ms": elapsed_ms,
+            "total_results": len(deduped),
+        }
+
+        with self._lock:
+            self.stats["total_searches"] += 1
+            self.stats["daily_quota_used"] += 1
+            by_prov = self.stats["searches_by_provider"]
+            by_prov[provider_label] = int(by_prov.get(provider_label, 0)) + 1
+            if len(self._cache) > 256:
+                self._cache.clear()
+            self._cache[cache_key] = (time.time(), dict(response))
+
+        return response
+
+    def fetch_url(self, url: str, *, timeout: float = 15.0) -> Dict[str, Any]:
+        u = (url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            raise ValueError(f"url must start with http:// or https://, got {u!r}")
+        if self.offline_mode:
+            md = f"# Offline Page\n\n> Local self-test fetch for {u}\n\nClean content extracted offline."
+            return {"ok": True, "url": u, "content": md, "length": len(md), "title": "Offline Page"}
+        _, ctype, raw = _http_get_text(u, timeout=max(2.0, min(float(timeout or 15.0), 30.0)))
+        if "html" in ctype.lower() or "<html" in raw[:512].lower():
+            ex = _extract_html(raw, u)
+            parts = []
+            if ex["title"]:
+                parts.append(f"# {ex['title']}")
+            if ex["description"]:
+                parts.append(f"> {ex['description']}")
+            if ex["content"]:
+                parts.append(ex["content"])
+            md = "\n\n".join(parts)
+            return {"ok": True, "url": u, "content": md, "length": len(md), "title": ex["title"]}
+        return {"ok": True, "url": u, "content": raw[:40000], "length": len(raw), "title": ""}
+
+    def extract_url(self, url: str, *, timeout: float = 15.0) -> Dict[str, Any]:
+        u = (url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            raise ValueError(f"url must start with http:// or https://, got {u!r}")
+        if self.offline_mode:
+            return {
+                "success": True,
+                "url": u,
+                "title": "Offline Extracted Page",
+                "description": f"Offline description for {u}",
+                "content": f"Extracted body text for {u}.",
+                "headings": [{"level": "h1", "text": "Offline Extracted Page"}],
+                "links": [],
+                "published_date": "",
+                "author": "",
+                "word_count": 5,
+                "extraction_method": "local-stdlib-offline",
+            }
+        _, ctype, raw = _http_get_text(u, timeout=max(2.0, min(float(timeout or 15.0), 30.0)))
+        if "html" in ctype.lower() or "<html" in raw[:512].lower():
+            return _extract_html(raw, u)
+        text = raw[:40000]
+        return {
+            "success": True,
+            "url": u,
+            "title": "",
+            "description": "",
+            "content": text,
+            "headings": [],
+            "links": [],
+            "published_date": "",
+            "author": "",
+            "word_count": len(text.split()),
+            "extraction_method": "local-plain",
+        }
+
+    def research(self, question: str, *, max_sources: int = 5, depth: str = "standard") -> Dict[str, Any]:
+        q = (question or "").strip()
+        if not q:
+            raise ValueError("question must not be empty")
+        lim = max(1, min(20, int(max_sources or 5)))
+        ans = self.search(q, mode="deep", limit=lim, include_answer=True, synthesize=True)
+        sources = []
+        claims = []
+        lines = [f"[WEB_RESEARCH: local] {q}", ""]
+        for idx, r in enumerate(ans.get("results") or [], 1):
+            host = urllib.parse.urlsplit(r["url"]).netloc
+            sources.append(
+                {
+                    "url": r["url"],
+                    "title": r["title"],
+                    "domain": host,
+                    "trust": r.get("score"),
+                }
+            )
+            text = r.get("snippet") or r.get("title")
+            claims.append({"text": text, "sources": [idx]})
+            lines.append(f"- {text} ({r['url']})")
+        if not sources:
+            lines.append("No external web hits returned; try again when online or refine the query.")
+        else:
+            lines.append("")
+            lines.append("Sources:")
+            for idx, s in enumerate(sources, 1):
+                lines.append(f"{idx}. {s['title']} — {s['url']}")
+        rendered = "\n".join(lines)
+        return {
+            "ok": True,
+            "question": q,
+            "research_depth": depth,
+            "answer": ans.get("answer") or rendered,
+            "result": rendered,
+            "claims": claims,
+            "sources": sources,
+            "citations": [s["url"] for s in sources],
+            "provider": ans.get("provider"),
+            "search_time_ms": ans.get("search_time_ms"),
+        }
+
+
+def _make_handler(engine: LocalSearchEngine):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[awnix-aithersearch] {self.address_string()} - {fmt % args}\n")
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 2 * 1024 * 1024:
+                raise ValueError("request body too large")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            if not raw.strip():
+                return {}
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON body must be an object")
+            return obj
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+            if path in ("/", "/health"):
+                prov = engine.providers_info()
+                self._send_json(
+                    200,
+                    {
+                        "status": "healthy",
+                        "service": "AitherSearch",
+                        "mode": prov["mode"],
+                        "uptime_sec": round(time.time() - engine.started_at, 2),
+                        "providers": [p["name"] for p in prov["providers"] if p["available"]],
+                    },
+                )
+                return
+            if path == "/providers":
+                self._send_json(200, engine.providers_info())
+                return
+            if path == "/stats":
+                self._send_json(200, engine.stats_info())
+                return
+            self._send_json(404, {"detail": f"not found: {path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"detail": f"invalid JSON body: {exc}"})
+                return
+
+            try:
+                if path in ("/search", "/search/quick", "/search/deep", "/v1/unified"):
+                    mode = body.get("mode") or "quick"
+                    if path == "/search/quick":
+                        mode = "quick"
+                    elif path == "/search/deep":
+                        mode = "deep"
+                    out = engine.search(
+                        str(body.get("query") or body.get("q") or ""),
+                        mode=str(mode),
+                        provider=body.get("provider"),
+                        limit=int(body.get("limit") or 10),
+                        include_answer=bool(body.get("include_answer", True)),
+                        auto_learn=bool(body.get("auto_learn", True)),
+                        synthesize=bool(body.get("synthesize", False)),
+                    )
+                    self._send_json(200, out)
+                    return
+
+                if path == "/fetch":
+                    out = engine.fetch_url(
+                        str(body.get("url") or ""),
+                        timeout=float(body.get("timeout") or 15.0),
+                    )
+                    self._send_json(200, out)
+                    return
+
+                if path == "/extract":
+                    out = engine.extract_url(
+                        str(body.get("url") or ""),
+                        timeout=float(body.get("timeout") or 15.0),
+                    )
+                    self._send_json(200, out)
+                    return
+
+                if path in ("/web/research", "/research"):
+                    question = str(body.get("question") or body.get("query") or "")
+                    max_sources = int(body.get("max_sources") or body.get("limit") or 5)
+                    depth = str(body.get("depth") or "standard")
+                    out = engine.research(question, max_sources=max_sources, depth=depth)
+                    self._send_json(200, out)
+                    return
+
+                self._send_json(404, {"detail": f"not found: {path}"})
+            except ValueError as exc:
+                self._send_json(400, {"detail": str(exc)})
+            except urllib.error.HTTPError as exc:
+                self._send_json(502, {"detail": f"upstream HTTP {exc.code}: {exc.reason}"})
+            except Exception as exc:
+                self._send_json(500, {"detail": str(exc)})
+
+    return Handler
+
+
+def run_standalone_server(host: str, port: int, *, nexus_url: str = DEFAULT_NEXUS_URL) -> int:
+    engine = LocalSearchEngine(nexus_url=nexus_url, offline_mode=False)
+    server = ThreadingHTTPServer((host, port), _make_handler(engine))
+    sys.stderr.write(f"[awnix-aithersearch] standalone keyless server listening on http://{host}:{port}\n")
+    sys.stderr.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+# ── Upstream AitherSearch.py Detection ───────────────────────────────────────
+
+
+def locate_upstream_script() -> Optional[Path]:
+    candidates: List[Path] = []
+    env_script = os.environ.get("AITHER_SEARCH_SCRIPT")
+    if env_script:
+        candidates.append(Path(env_script).expanduser())
+    aither_root = os.environ.get("AITHEROS_ROOT")
+    if aither_root:
+        candidates.append(Path(aither_root).expanduser() / "AitherOS" / "services" / "cognition" / "AitherSearch.py")
+        candidates.append(Path(aither_root).expanduser() / "services" / "cognition" / "AitherSearch.py")
+    candidates.append(Path.home() / "dev" / "AitherOS" / "AitherOS" / "services" / "cognition" / "AitherSearch.py")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def try_launch_upstream(host: str, port: int) -> Optional[int]:
+    script = locate_upstream_script()
+    if not script:
+        return None
+    pkg_root = script.parents[2]
+    if str(pkg_root) not in sys.path:
+        sys.path.insert(0, str(pkg_root))
+    try:
+        import uvicorn  # type: ignore
+
+        mod = importlib.import_module("services.cognition.AitherSearch")
+        app = getattr(mod, "app", None)
+        if app is None:
+            return None
+    except Exception as exc:
+        sys.stderr.write(
+            f"[awnix-aithersearch] upstream AitherSearch.py unavailable ({type(exc).__name__}: {exc}); "
+            "falling back to standalone keyless server\n"
+        )
+        return None
+    sys.stderr.write(f"[awnix-aithersearch] launching upstream {script} on http://{host}:{port}\n")
+    sys.stderr.flush()
+    uvicorn.run(app, host=host, port=port, log_level="info")
+    return 0
+
+
+# ── Self-Test (100% offline) ─────────────────────────────────────────────────
+
+
+def run_self_test() -> int:
+    failures: List[str] = []
+
+    # 1. Config bootstrap idempotency
+    with tempfile.TemporaryDirectory(prefix="awnix-search-cfg-") as td:
+        r1 = bootstrap_configs(config_dir=td)
+        if r1["files"]["awfind"]["action"] != "written" or r1["files"]["awbrowse"]["action"] != "written":
+            failures.append(f"initial bootstrap did not write both configs: {r1}")
+        r2 = bootstrap_configs(config_dir=td)
+        if r2["files"]["awfind"]["action"] != "kept" or r2["files"]["awbrowse"]["action"] != "kept":
+            failures.append(f"second bootstrap was not idempotent: {r2}")
+        awfind_cfg = json.loads((Path(td) / "awfind.json").read_text(encoding="utf-8"))
+        awbrowse_cfg = json.loads((Path(td) / "awbrowse.json").read_text(encoding="utf-8"))
+        if awfind_cfg.get("url") != "http://127.0.0.1:8114" or awfind_cfg.get("browser_url") != "http://127.0.0.1:3000":
+            failures.append(f"unexpected awfind.json content: {awfind_cfg}")
+        if awbrowse_cfg.get("url") != "http://127.0.0.1:3000":
+            failures.append(f"unexpected awbrowse.json content: {awbrowse_cfg}")
+
+    # 2. Standalone server contract round-trip (offline)
+    engine = LocalSearchEngine(offline_mode=True)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(engine))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def req(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        st, health = req("GET", "/health")
+        if st != 200 or health.get("status") != "healthy":
+            failures.append(f"GET /health failed: {st} {health}")
+
+        st, prov = req("GET", "/providers")
+        if st != 200 or not prov.get("providers"):
+            failures.append(f"GET /providers failed: {st} {prov}")
+
+        for ep in ("/search", "/search/quick", "/search/deep", "/v1/unified"):
+            st, res = req("POST", ep, {"query": "AitherOS", "limit": 3, "include_answer": True})
+            if st != 200 or not res.get("results") or res.get("query") != "AitherOS":
+                failures.append(f"POST {ep} failed: {st} {res}")
+
+        st, bad = req("POST", "/search", {"query": "   "})
+        if st != 400:
+            failures.append(f"empty query should return 400, got {st} {bad}")
+
+        st, fetched = req("POST", "/fetch", {"url": "https://example.invalid/doc"})
+        if st != 200 or not fetched.get("content"):
+            failures.append(f"POST /fetch failed: {st} {fetched}")
+
+        st, extracted = req("POST", "/extract", {"url": "https://example.invalid/doc"})
+        if st != 200 or not extracted.get("success") or not extracted.get("title"):
+            failures.append(f"POST /extract failed: {st} {extracted}")
+
+        for ep in ("/web/research", "/research"):
+            st, rep = req("POST", ep, {"question": "AitherOS architecture", "max_sources": 2})
+            if st != 200 or not rep.get("result") or not rep.get("sources"):
+                failures.append(f"POST {ep} failed: {st} {rep}")
+
+        st, stats = req("GET", "/stats")
+        if st != 200 or int((stats.get("stats") or {}).get("total_searches", 0)) < 1:
+            failures.append(f"GET /stats failed: {st} {stats}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if failures:
+        for item in failures:
+            print(f"  FAIL  {item}", file=sys.stderr)
+        return 1
+    print("  PASS  bootstrap-config is idempotent for awfind.json and awbrowse.json")
+    print("  PASS  standalone AitherSearch HTTP contract (/health /providers /stats /search* /v1/unified /fetch /extract /research)")
+    print("SELF-TEST: awnix-aithersearch ok")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="awnix-aithersearch",
+        description="Local AitherSearch (:8114) service launcher and awfind/awbrowse config bootstrap.",
+    )
+    parser.add_argument("--host", default=os.environ.get("AITHER_SEARCH_HOST", DEFAULT_HOST))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AITHER_SEARCH_PORT", str(DEFAULT_PORT))))
+    parser.add_argument("--browser-url", default=os.environ.get("AWFIND_BROWSER_URL", DEFAULT_BROWSER_URL))
+    parser.add_argument("--nexus-url", default=os.environ.get("AITHER_NEXUS_URL", DEFAULT_NEXUS_URL))
+    parser.add_argument("--config-dir", default=None, help="Override ~/.aither directory for --bootstrap-config")
+    parser.add_argument("--bootstrap-config", action="store_true", help="Idempotently write awfind.json & awbrowse.json")
+    parser.add_argument("--force-config", action="store_true", help="Overwrite existing configs during --bootstrap-config")
+    parser.add_argument("--standalone", action="store_true", help="Force pure-stdlib keyless local server")
+    parser.add_argument("--self-test", action="store_true", help="Run offline self-test")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.bootstrap_config:
+        res = bootstrap_configs(
+            host=args.host,
+            port=args.port,
+            browser_url=args.browser_url,
+            config_dir=args.config_dir,
+            force=args.force_config,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    standalone = args.standalone or os.environ.get("AITHER_SEARCH_STANDALONE") in ("1", "true", "yes")
+    if not standalone:
+        rc = try_launch_upstream(args.host, args.port)
+        if rc is not None:
+            return rc
+
+    return run_standalone_server(args.host, args.port, nexus_url=args.nexus_url)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

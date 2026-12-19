@@ -289,3 +289,108 @@ test("the worker script calls adk's own ranking, offline (live=False)", () => {
   assert.match(sc.DISCOVER_WORKER_SCRIPT, /from adk\.discovery import rank/);
   assert.match(sc.DISCOVER_WORKER_SCRIPT, /rank\.query\(.*live=False\)/);
 });
+
+// ── M4B: local AitherSearch (:8114) auto-resolve, HTTP fallback & browsePage ──
+
+test("resolveSearchUrl & resolveBrowserUrl default to local :8114 and :3000 when config is absent", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-cfg-"));
+  const missingFind = path.join(dir, "awfind.json");
+  const missingBrowse = path.join(dir, "awbrowse.json");
+  assert.deepEqual(sc.resolveSearchUrl({ env: {}, configPath: missingFind }), { url: "http://127.0.0.1:8114", source: "default" });
+  assert.deepEqual(sc.resolveBrowserUrl({ env: {}, awbrowseConfigPath: missingBrowse, awfindConfigPath: missingFind }), {
+    url: "http://127.0.0.1:3000", source: "default",
+  });
+
+  fs.writeFileSync(missingFind, JSON.stringify({ url: "http://127.0.0.1:9114/", browser_url: "http://127.0.0.1:3001/" }));
+  assert.deepEqual(sc.resolveSearchUrl({ env: {}, configPath: missingFind }), { url: "http://127.0.0.1:9114", source: "config" });
+  assert.deepEqual(sc.resolveBrowserUrl({ env: {}, awbrowseConfigPath: missingBrowse, awfindConfigPath: missingFind }), {
+    url: "http://127.0.0.1:3001", source: "awfind-config",
+  });
+  assert.deepEqual(sc.resolveSearchUrl({ env: { AWFIND_URL: "https://search.local:8114" }, configPath: missingFind }), {
+    url: "https://search.local:8114", source: "env",
+  });
+});
+
+test("search auto-resolves http://127.0.0.1:8114 when awfind reports no configured URL", async () => {
+  const calls = [];
+  const execFile = (cmd, args, _opts, cb) => {
+    calls.push([cmd, ...args]);
+    if (calls.length === 1) {
+      return setImmediate(() => cb(Object.assign(new Error("exit 2"), { code: 2 }), "", "UNRESOLVED: no service URL. Set AWFIND_URL or ~/.aither/awfind.json"));
+    }
+    return setImmediate(() => cb(null, JSON.stringify({
+      results: [{ title: "AitherOS", url: "https://a30.link/awdesk", snippet: "local", source: "netindex", score: 0.95 }],
+    }), ""));
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-cfg2-"));
+  const c = createSearchClient({ execFile, env: {}, awfindConfigPath: path.join(dir, "awfind.json") });
+  const r = await c.search("q", "AitherOS");
+  assert.equal(r.ok, true);
+  assert.equal(r.via, "auto-url");
+  assert.deepEqual(calls[1].slice(0, 5), ["awfind", "--url", "http://127.0.0.1:8114", "--json", "q"]);
+  assert.equal(r.results[0].url, "https://a30.link/awdesk");
+});
+
+test("search falls back directly to local :8114 HTTP when awfind has no URL and retry fails", async () => {
+  const posted = [];
+  const execFile = (_cmd, _args, _opts, cb) => setImmediate(() => cb(
+    Object.assign(new Error("exit 2"), { code: 2 }), "", "no service URL: set AWFIND_URL",
+  ));
+  const httpPostJson = async (url, body) => {
+    posted.push([url, body]);
+    return {
+      query: body.query,
+      answer: "Local answer",
+      results: [{ title: "Doc", url: "https://docs.aitherium.com", snippet: "docs", source: "duckduckgo", score: 0.9 }],
+    };
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "desk-cfg3-"));
+  const c = createSearchClient({ execFile, httpPostJson, env: {}, awfindConfigPath: path.join(dir, "awfind.json") });
+  const r = await c.search("deep", "AitherOS", { limit: 5 });
+  assert.equal(r.ok, true);
+  assert.equal(r.via, "http-fallback");
+  assert.equal(r.answer, "Local answer");
+  assert.equal(posted[0][0], "http://127.0.0.1:8114/search/deep");
+  assert.equal(posted[0][1].limit, 5);
+  assert.equal(r.results[0].url, "https://docs.aitherium.com");
+});
+
+test("browsePage uses awbrowse first, falls back to Obscura :3000, and rejects non-http URLs", async () => {
+  const cliCalls = [];
+  const okCli = createSearchClient({
+    execFile: (cmd, args, _opts, cb) => {
+      cliCalls.push([cmd, ...args]);
+      setImmediate(() => cb(null, "# Example Domain\nClean body text\n", ""));
+    },
+    env: {},
+    browserUrl: "http://127.0.0.1:3000",
+  });
+  const bad = await okCli.browsePage("file:///etc/passwd");
+  assert.equal(bad.ok, false);
+  const ok = await okCli.browsePage("https://example.com");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.via, "awbrowse");
+  assert.equal(ok.title, "Example Domain");
+  assert.deepEqual(cliCalls[0], ["awbrowse", "--url", "http://127.0.0.1:3000", "get", "https://example.com", "--text"]);
+
+  const bridgeCalls = [];
+  const fallbackClient = createSearchClient({
+    execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("ENOENT"), { code: "ENOENT" }), "", "")),
+    obscuraBridge: {
+      callTool: async (name, args) => {
+        bridgeCalls.push([name, args]);
+        if (name === "browser_snapshot") return { text: "URL: https://example.com/\nTitle: Obscura Title\n\nBody text" };
+        return { text: "ok" };
+      },
+    },
+    env: {},
+  });
+  const fb = await fallbackClient.browsePage("https://example.com");
+  assert.equal(fb.ok, true);
+  assert.equal(fb.via, "obscura");
+  assert.equal(fb.title, "Obscura Title");
+  assert.deepEqual(bridgeCalls, [
+    ["browser_navigate", { url: "https://example.com" }],
+    ["browser_snapshot", {}],
+  ]);
+});

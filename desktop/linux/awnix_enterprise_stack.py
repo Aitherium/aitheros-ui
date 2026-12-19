@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import ipaddress
 import json
@@ -51,6 +52,16 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 DEFAULT_ZEROAUTHY_URL = "https://127.0.0.1:8443"
 DEFAULT_SALESCOMPEL_URL = "http://127.0.0.1:8080"
 DEFAULT_NEXUS_URL = "http://127.0.0.1:8225"
+DEFAULT_AITHERONE_URL = "http://127.0.0.1:8224"
+DEFAULT_ARTCRAFT_URL = "http://127.0.0.1:12345"
+DEFAULT_OBSCURA_URL = "http://127.0.0.1:3000"
+DEFAULT_AITHERMAIL_URL = "http://127.0.0.1:8205"
+DEFAULT_AWDIVE_URL = "http://127.0.0.1:9452"
+DEFAULT_AWDESK_URL = "http://127.0.0.1:47931"
+DEFAULT_AWSH_AGENT_URL = "http://127.0.0.1:10001"
+MAIL_CONFIRM_TTL_S = 300.0
+_MAIL_TOKENS: Dict[str, Dict[str, Any]] = {}
+_MAIL_LOCK = threading.Lock()
 PROBE_TIMEOUT_S = 0.8
 REST_TIMEOUT_S = 6.0
 STATUS_TTL_S = 3.0
@@ -586,6 +597,18 @@ CREATE TABLE IF NOT EXISTS deals (
 CREATE INDEX IF NOT EXISTS idx_deals_stage ON deals(stage);
 CREATE INDEX IF NOT EXISTS idx_deals_account ON deals(account_id);
 CREATE INDEX IF NOT EXISTS idx_deals_external ON deals(external_id);
+CREATE TABLE IF NOT EXISTS a2a_tasks (
+    id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT 'default',
+    status TEXT NOT NULL DEFAULT 'queued_local',
+    reply TEXT NOT NULL DEFAULT '',
+    deal_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_a2a_created ON a2a_tasks(created_at);
 """
 
 
@@ -1210,6 +1233,38 @@ def get_beadspace_enterprise_graph(home: Optional[Any] = None) -> Dict[str, Any]
             "assignee": name, "source": agents["source"], "kind": "agent",
         })
 
+    a2a_rows: List[Dict[str, Any]] = []
+    try:
+        with _LEDGER_LOCK:
+            conn = _ledger(home_dir)
+            try:
+                a2a_rows = [dict(r) for r in conn.execute("SELECT * FROM a2a_tasks ORDER BY created_at DESC LIMIT 40").fetchall()]
+            finally:
+                conn.close()
+    except Exception:
+        a2a_rows = []
+    deal_ids = {str(d.get("id")) for d in deals}
+    for task in a2a_rows:
+        tid = f"a2a:{task['id']}"
+        bead_status = "in_progress" if task.get("status") in ("dispatched", "running") else ("done" if task.get("status") == "completed" else "open")
+        nodes.append({
+            "id": tid,
+            "title": f"{task.get('agent')}: {str(task.get('prompt') or '')[:64]}",
+            "cluster": "a2a:workforce",
+            "status": bead_status,
+            "assignee": task.get("agent") or None,
+            "createdAt": task.get("created_at"),
+            "stateStartedAt": task.get("updated_at"),
+            "source": "a2a",
+            "kind": "a2a_task",
+            "workspace": task.get("workspace") or "default",
+            "reply": str(task.get("reply") or "")[:240],
+        })
+        if task.get("deal_id") and str(task["deal_id"]) in deal_ids:
+            edges.append({"from": tid, "to": f"deal:{task['deal_id']}", "kind": "assigned"})
+        elif brain_items is not None:
+            edges.append({"from": tid, "to": "brain:company", "kind": "consults"})
+
     pipeline_total = sum(float(d.get("amount") or 0) for d in deals if (normalize_stage(d.get("stage")) or "prospecting") in OPEN_STAGES)
     won_total = sum(float(d.get("amount") or 0) for d in deals if normalize_stage(d.get("stage")) == "closed_won")
     clusters = sorted({n["cluster"] for n in nodes})
@@ -1221,10 +1276,12 @@ def get_beadspace_enterprise_graph(home: Optional[Any] = None) -> Dict[str, Any]
             "salescompel": mode,
             "aithernexus": "live" if brain_items is not None else "offline",
             "agents": agents["source"],
+            "a2a": f"{len(a2a_rows)} tasks",
         },
         "live": mode == "live-salescompel",
         "deals": len(deals),
         "accounts": len(accts),
+        "a2a_tasks": len(a2a_rows),
         "pipeline_total": pipeline_total,
         "won_total": won_total,
         "by_stage": stage_counts,
@@ -1237,6 +1294,629 @@ def get_beadspace_enterprise_graph(home: Optional[Any] = None) -> Dict[str, Any]
     if not ok:
         out["error"] = deals_res.get("error") or accts_res.get("error")
     return out
+
+
+# ── M4A + M5: Sovereign Apps, A2A Workforce & SkyDive Dispatch ───────────────
+
+def _posture_bin(home_dir: Path) -> str:
+    for cand in (Path(__file__).resolve().parent / "awzeal-model-posture", home_dir / ".local" / "bin" / "awzeal-model-posture"):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("awzeal-model-posture") or ""
+
+
+def _obscura_rpc(obscura_base: str, method: str, params: Dict[str, Any], home_dir: Path, timeout: float = 6.0) -> Dict[str, Any]:
+    """Minimal JSON-RPC 2.0 call to local Obscura MCP (`POST /mcp`)."""
+    rpc_body = {"jsonrpc": "2.0", "id": uuid.uuid4().hex[:8], "method": method, "params": params}
+    r = _http("POST", f"{obscura_base.rstrip('/')}/mcp", home_dir, payload=rpc_body, timeout=timeout)
+    if r["status"] is None:
+        return {"ok": False, "reachable": False, "error": r.get("error") or "obscura_unreachable"}
+    if r["status"] >= 400:
+        return {"ok": False, "reachable": True, "error": r.get("error") or f"HTTP {r['status']}"}
+    body = r.get("body")
+    if isinstance(body, dict) and body.get("error"):
+        err_obj = body["error"]
+        msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+        return {"ok": False, "reachable": True, "error": str(msg)[:200]}
+    return {"ok": True, "reachable": True, "result": body.get("result") if isinstance(body, dict) else body}
+
+
+def _extract_mcp_text(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        content = result.get("content")
+        if isinstance(content, list):
+            parts = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+            return "\n".join(p for p in parts if p).strip()
+        if isinstance(result.get("text"), str):
+            return result["text"]
+    return ""
+
+
+def create_aitherone_proposal(
+    deal_id: Optional[str] = None,
+    context: Optional[Any] = None,
+    home: Optional[Any] = None,
+    aitherone_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate a proposal from a SalesCompel deal + Company Brain context and create it in AitherOne (:8224)."""
+    home_dir = _home(home)
+    base = _clean_url(aitherone_url) or _clean_url(os.environ.get("AITHERONE_URL")) or DEFAULT_AITHERONE_URL
+    org = _org(home_dir)
+    deal: Optional[Dict[str, Any]] = None
+    if deal_id:
+        deals_res = salescompel_list_deals(home=home_dir)
+        for d in deals_res.get("deals") or []:
+            if str(d.get("id")) == str(deal_id):
+                deal = d
+                break
+
+    ctx_text = ""
+    if isinstance(context, dict):
+        ctx_text = str(context.get("notes") or context.get("summary") or json.dumps(context))[:2000]
+    elif isinstance(context, str):
+        ctx_text = context.strip()[:2000]
+
+    # Pull matching Company Brain citations from local AitherNexus (:8225) fail-soft
+    brain_bullets: List[str] = []
+    q = (deal.get("account_name") or deal.get("name")) if deal else (ctx_text[:60] if ctx_text else "")
+    if q:
+        nr = _http(
+            "POST",
+            f"{_nexus_url()}/api/nexus/search",
+            home_dir,
+            payload={"query": q, "scopes": ["company"], "limit": 5},
+            timeout=PROBE_TIMEOUT_S,
+        )
+        if nr["status"] == 200 and isinstance(nr.get("body"), dict):
+            for hit in (nr["body"].get("results") or [])[:4]:
+                if isinstance(hit, dict):
+                    brain_bullets.append(f"- **{hit.get('title', 'Context')}**: {str(hit.get('snippet') or '')[:180]}")
+
+    title = (
+        f"Proposal: {deal['name']} ({deal.get('account_name') or org.upper()})"
+        if deal
+        else f"Executive Proposal ({org.upper()})"
+    )
+    amount_line = (
+        f"{deal.get('currency') or 'USD'} {float(deal.get('amount') or 0):,.0f} · Stage: `{deal.get('stage')}` · Target Close: {deal.get('close_date') or 'TBD'}"
+        if deal
+        else "Draft scope & commercial summary"
+    )
+    sections = [
+        f"# {title}",
+        "",
+        f"> Generated locally for **{org}** · {amount_line}",
+        "",
+        "## Executive Summary",
+        ctx_text or (deal.get("notes") if deal and deal.get("notes") else "Sovereign local-first rollout plan powered by Awnix, ZeroAuthy, SalesCompel, and AitherNexus."),
+    ]
+    if brain_bullets:
+        sections += ["", "## Company Brain Context", *brain_bullets]
+    sections += [
+        "",
+        "## Delivery Milestones",
+        "1. Identity & Workspace Cutover (ZeroAuthy OIDC + openAW Workspace)",
+        "2. CRM Pipeline & Company Brain Migration (SalesCompel + AitherNexus)",
+        "3. On-Device Sovereign AI Deployment (AitherCore 14B MoLoRA / AitherZeal 35B)",
+    ]
+    content_md = "\n".join(sections) + "\n"
+
+    # Attempt real doc creation on AitherOne (:8224/api/one/docs)
+    r = _http(
+        "POST",
+        f"{base}/api/one/docs",
+        home_dir,
+        payload={"project": org, "title": title, "content_md": content_md},
+        timeout=3.0,
+    )
+    if r["status"] in (200, 201) and isinstance(r.get("body"), dict) and r["body"].get("ok"):
+        doc = r["body"].get("doc") if isinstance(r["body"].get("doc"), dict) else {}
+        doc_id = str(doc.get("id") or _new_id("doc"))
+        slug = str(doc.get("slug") or doc_id)
+        return {
+            "ok": True,
+            "doc_id": doc_id,
+            "slug": slug,
+            "title": title,
+            "url": f"{base}/?project={urllib.parse.quote(org)}#docs/{urllib.parse.quote(slug)}",
+            "deal_id": deal_id or "",
+            "aitherone_live": True,
+            "content_md": content_md,
+            "brain_citations": len(brain_bullets),
+        }
+
+    # Honest local Markdown draft when AitherOne :8224 is offline (never claims aitherone_live=True)
+    draft_dir = home_dir / ".local" / "share" / "awnix" / "proposals"
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    doc_id = _new_id("draft")
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48] + f"-{doc_id[-4:]}"
+    draft_path = draft_dir / f"{slug}.md"
+    draft_path.write_text(content_md, encoding="utf-8")
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "slug": slug,
+        "title": title,
+        "url": draft_path.as_uri(),
+        "draft_path": str(draft_path),
+        "deal_id": deal_id or "",
+        "aitherone_live": False,
+        "content_md": content_md,
+        "brain_citations": len(brain_bullets),
+        "error": r.get("error") or "aitherone_offline",
+    }
+
+
+def artcraft_status_and_render(
+    prompt: str = "",
+    lease_vram: bool = True,
+    dry_run: bool = False,
+    home: Optional[Any] = None,
+    artcraft_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Probe native ArtCraft bridge (:12345) and optionally submit a prompt wrapped in VRAM lease-yield/restore."""
+    home_dir = _home(home)
+    base = _clean_url(artcraft_url) or _clean_url(os.environ.get("AITHER_ARTCRAFT_URL")) or DEFAULT_ARTCRAFT_URL
+    h = _http("GET", f"{base}/health", home_dir, timeout=PROBE_TIMEOUT_S)
+    reachable = h["status"] == 200
+    health_doc = h.get("body") if isinstance(h.get("body"), dict) else {}
+    clean_prompt = str(prompt or "").strip()
+
+    if not clean_prompt:
+        return {
+            "ok": True,
+            "reachable": reachable,
+            "health": health_doc,
+            "url": base,
+            "lease_yielded": False,
+            "lease_restored": False,
+            "lease_info": {},
+            "prompt": "",
+            "render_submitted": False,
+            "error": "" if reachable else (h.get("error") or "artcraft_offline"),
+        }
+
+    pbin = _posture_bin(home_dir)
+    lease_yielded = False
+    lease_restored = False
+    lease_info: Dict[str, Any] = {}
+    env = dict(os.environ)
+    env["HOME"] = str(home_dir)
+    env.setdefault("AITHER_HOME", str(home_dir / ".aither"))
+
+    def _run_lease(args: List[str]) -> Dict[str, Any]:
+        if not pbin:
+            return {"ok": False, "error": "awzeal-model-posture not found"}
+        cmd = ["bash", pbin, *args, "--json"]
+        if dry_run:
+            cmd.append("--dry-run")
+        try:
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30, check=False)
+            lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+            return json.loads(lines[-1]) if lines else {"ok": r.returncode == 0}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    render_submitted = False
+    job: Dict[str, Any] = {}
+    err = ""
+    try:
+        if lease_vram:
+            yr = _run_lease(["lease-yield", "artcraft-render"])
+            lease_info["yield"] = yr
+            lease_yielded = bool(yr.get("ok"))
+        if dry_run:
+            job = {"dry_run": True, "prompt": clean_prompt, "target": f"{base}/v1/prompts/create"}
+        elif not reachable:
+            err = h.get("error") or "artcraft_offline"
+        else:
+            rr = _http("POST", f"{base}/v1/prompts/create", home_dir, payload={"prompt": clean_prompt}, timeout=REST_TIMEOUT_S)
+            if rr["status"] in (200, 201, 202):
+                render_submitted = True
+                job = rr.get("body") if isinstance(rr.get("body"), dict) else {"raw": rr.get("body")}
+            else:
+                er = _http("POST", f"{base}/v1/aither/enhance-prompt", home_dir, payload={"prompt": clean_prompt}, timeout=REST_TIMEOUT_S)
+                if er["status"] in (200, 201):
+                    render_submitted = True
+                    job = er.get("body") if isinstance(er.get("body"), dict) else {"raw": er.get("body")}
+                else:
+                    err = rr.get("error") or er.get("error") or f"HTTP {rr['status']}"
+    finally:
+        if lease_vram and lease_yielded:
+            res_r = _run_lease(["lease-restore"])
+            lease_info["restore"] = res_r
+            lease_restored = bool(res_r.get("ok"))
+
+    return {
+        "ok": reachable or dry_run,
+        "reachable": reachable,
+        "health": health_doc,
+        "url": base,
+        "lease_yielded": lease_yielded,
+        "lease_restored": lease_restored,
+        "lease_info": lease_info,
+        "prompt": clean_prompt,
+        "render_submitted": render_submitted,
+        "job": job,
+        "error": err,
+    }
+
+
+def obscura_status_and_task(
+    url: str = "",
+    action: str = "status",
+    home: Optional[Any] = None,
+    obscura_url: Optional[str] = None,
+    awdesk_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Probe local Obscura MCP (:3000) + awdesk (:47931) and run navigate / extract_text / extract_salesforce."""
+    home_dir = _home(home)
+    ob_base = _clean_url(obscura_url) or _clean_url(os.environ.get("AITHER_OBSCURA_URL")) or DEFAULT_OBSCURA_URL
+    desk_base = _clean_url(awdesk_url) or _clean_url(os.environ.get("AWDESK_URL")) or DEFAULT_AWDESK_URL
+    act = str(action or "status").strip().lower()
+    if act not in ("status", "navigate", "extract_text", "extract_salesforce"):
+        return {"ok": False, "reachable": False, "url": url, "action": act, "engine": "obscura", "session_active": False, "error": "invalid_action"}
+
+    desk_probe = _http("GET", f"{desk_base}/health", home_dir, timeout=PROBE_TIMEOUT_S)
+    init_res = _obscura_rpc(
+        ob_base,
+        "initialize",
+        {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "awnix-enterprise-stack", "version": "1.0"}},
+        home_dir,
+        timeout=1.5,
+    )
+    reachable = bool(init_res.get("reachable"))
+    session_active = bool(init_res.get("ok"))
+
+    if act == "status":
+        return {
+            "ok": True,
+            "reachable": reachable,
+            "url": ob_base,
+            "action": "status",
+            "engine": "obscura",
+            "session_active": session_active,
+            "awdesk_reachable": desk_probe["status"] == 200,
+            "error": "" if session_active else str(init_res.get("error") or "obscura_offline"),
+        }
+
+    target_url = _clean_url(url)
+    if not target_url:
+        return {"ok": False, "reachable": reachable, "url": url, "action": act, "engine": "obscura", "session_active": session_active, "error": "valid http(s) url is required"}
+    if not session_active:
+        return {"ok": False, "reachable": reachable, "url": target_url, "action": act, "engine": "obscura", "session_active": False, "error": str(init_res.get("error") or "obscura_offline")}
+
+    nav = _obscura_rpc(ob_base, "tools/call", {"name": "browser_navigate", "arguments": {"url": target_url}}, home_dir, timeout=12.0)
+    if not nav.get("ok"):
+        nav = _obscura_rpc(ob_base, "tools/call", {"name": "navigate", "arguments": {"url": target_url}}, home_dir, timeout=12.0)
+    if not nav.get("ok"):
+        return {"ok": False, "reachable": True, "url": target_url, "action": act, "engine": "obscura", "session_active": True, "error": str(nav.get("error") or "navigate_failed")}
+    if act == "navigate":
+        return {"ok": True, "reachable": True, "url": target_url, "action": act, "engine": "obscura", "session_active": True, "text": _extract_mcp_text(nav.get("result"))[:4000], "links": [], "extracted_records": []}
+
+    txt_res = _obscura_rpc(ob_base, "tools/call", {"name": "browser_snapshot", "arguments": {}}, home_dir, timeout=10.0)
+    if not txt_res.get("ok"):
+        txt_res = _obscura_rpc(ob_base, "tools/call", {"name": "get_text", "arguments": {}}, home_dir, timeout=10.0)
+    page_text = _extract_mcp_text(txt_res.get("result")) if txt_res.get("ok") else _extract_mcp_text(nav.get("result"))
+    links = re.findall(r"https?://[^\s\"'<>]{6,180}", page_text)[:25]
+    extracted_records: List[Dict[str, Any]] = []
+    if act == "extract_salesforce":
+        parsed, perr = _parse_records(page_text)
+        if not perr and parsed:
+            extracted_records = parsed[:100]
+    return {
+        "ok": True,
+        "reachable": True,
+        "url": target_url,
+        "action": act,
+        "engine": "obscura",
+        "session_active": True,
+        "text": page_text[:8000],
+        "links": links,
+        "extracted_records": extracted_records,
+    }
+
+
+def _harness_decision_create(title: str, summary: str, dedupe_key: str, home_dir: Path) -> Tuple[str, str]:
+    tok_path = home_dir / ".aither" / "harness_token"
+    tok = os.environ.get("AITHER_HARNESS_TOKEN") or (tok_path.read_text(encoding="utf-8", errors="ignore").strip() if tok_path.is_file() else "")
+    hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+    bases = [b for b in [os.environ.get("AITHER_HARNESS_URL", ""), "http://127.0.0.1:8362", "http://127.0.0.1:10002"] if b]
+    payload = {
+        "title": title,
+        "summary": summary,
+        "kind": "outbound_action",
+        "urgency": "high",
+        "irreversible": True,
+        "default": "deny",
+        "dedupe_key": dedupe_key,
+        "options": [{"key": "approve", "label": "Approve & Send"}, {"key": "deny", "label": "Cancel"}],
+    }
+    for base in bases:
+        r = _http("POST", f"{base.rstrip('/')}/decisions", home_dir, payload=payload, headers=hdrs, timeout=1.5)
+        if r["status"] in (200, 201) and isinstance(r.get("body"), dict):
+            did = str(r["body"].get("id") or (r["body"].get("decision") or {}).get("id") or "")
+            if did:
+                return did, ""
+    return "", "decision_daemon_unreachable"
+
+
+def _harness_decision_verify(decision_id: str, expected_dedupe: str, home_dir: Path) -> Tuple[bool, str]:
+    tok_path = home_dir / ".aither" / "harness_token"
+    tok = os.environ.get("AITHER_HARNESS_TOKEN") or (tok_path.read_text(encoding="utf-8", errors="ignore").strip() if tok_path.is_file() else "")
+    hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+    bases = [b for b in [os.environ.get("AITHER_HARNESS_URL", ""), "http://127.0.0.1:8362", "http://127.0.0.1:10002"] if b]
+    saw_daemon = False
+    for base in bases:
+        r = _http("GET", f"{base.rstrip('/')}/decisions/{urllib.parse.quote(decision_id)}", home_dir, headers=hdrs, timeout=1.5)
+        if r["status"] is None:
+            continue
+        saw_daemon = True
+        if r["status"] == 404:
+            continue
+        if r["status"] == 200 and isinstance(r.get("body"), dict):
+            doc = r["body"].get("decision") if isinstance(r["body"].get("decision"), dict) else r["body"]
+            if str(doc.get("dedupe_key") or doc.get("dedupeKey") or "") != expected_dedupe:
+                return False, "decision_not_for_this_email"
+            st = str(doc.get("status") or "").lower()
+            if st != "answered":
+                return False, f"decision_not_resolved:{st or 'open'}"
+            if str(doc.get("answer") or "").lower() != "approve":
+                return False, "decision_denied"
+            return True, ""
+    return False, ("decision_not_found" if saw_daemon else "decision_daemon_unreachable")
+
+
+def aithermail_send(
+    to: str,
+    subject: str,
+    body: str,
+    confirm_token: str = "",
+    confirm: bool = False,
+    decision_id: str = "",
+    request_decision: bool = False,
+    home: Optional[Any] = None,
+    mail_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail-closed two-step Decision-Card-gated outbound email send via AitherMail (:8205)."""
+    home_dir = _home(home)
+    clean_to = _clean_text(to, 200)
+    clean_subj = _clean_text(subject, 240)
+    clean_body = _clean_text(body, 16000)
+    if not clean_to or "@" not in clean_to or not clean_subj or not clean_body:
+        return {"ok": False, "http_status": 400, "error": "valid recipient email, subject, and body are required"}
+
+    digest = hashlib.sha256(f"{clean_to}\n{clean_subj}\n{clean_body}".encode("utf-8")).hexdigest()[:24]
+    dedupe_key = f"aithermail-send:{digest}"
+    now = time.monotonic()
+
+    with _MAIL_LOCK:
+        for k in [tk for tk, v in _MAIL_TOKENS.items() if now > v["expires"]]:
+            _MAIL_TOKENS.pop(k, None)
+
+    # Step 1: no proof presented -> issue single-use confirmation token (HTTP 428)
+    if not confirm_token and not decision_id:
+        tok = secrets.token_urlsafe(24)
+        with _MAIL_LOCK:
+            _MAIL_TOKENS[tok] = {"digest": digest, "expires": now + MAIL_CONFIRM_TTL_S, "used": False}
+        resp: Dict[str, Any] = {
+            "ok": False,
+            "http_status": 428,
+            "status": "confirmation_required",
+            "confirm_token": tok,
+            "expires_in_s": int(MAIL_CONFIRM_TTL_S),
+            "preview": {"to": clean_to, "subject": clean_subj, "body_snippet": clean_body[:240]},
+        }
+        if request_decision:
+            did, derr = _harness_decision_create(
+                f"Send AitherMail to {clean_to}",
+                f"Subject: {clean_subj}\n{clean_body[:160]}",
+                dedupe_key,
+                home_dir,
+            )
+            if did:
+                resp["decision_id"] = did
+            else:
+                resp["decision_error"] = derr
+        return resp
+
+    # Step 2: verify proof (fail-closed -> 403 on any mismatch/reuse/unapproved)
+    approved_via = ""
+    if confirm_token:
+        if not confirm:
+            return {"ok": False, "http_status": 403, "error": "confirm_required"}
+        with _MAIL_LOCK:
+            rec = _MAIL_TOKENS.get(confirm_token)
+            if not rec or rec.get("used"):
+                return {"ok": False, "http_status": 403, "error": "invalid_or_used_token"}
+            rec["used"] = True
+            if now > rec["expires"]:
+                return {"ok": False, "http_status": 403, "error": "token_expired"}
+            if rec["digest"] != digest:
+                return {"ok": False, "http_status": 403, "error": "token_payload_mismatch"}
+        approved_via = "token"
+    else:
+        ok_d, derr = _harness_decision_verify(decision_id, dedupe_key, home_dir)
+        if not ok_d:
+            return {"ok": False, "http_status": 403, "error": derr}
+        approved_via = "decision"
+
+    base = _clean_url(mail_url) or _clean_url(os.environ.get("AITHERMAIL_URL")) or DEFAULT_AITHERMAIL_URL
+    receipt = {
+        "to": clean_to,
+        "subject": clean_subj,
+        "approved_via": approved_via,
+        "decision_id": decision_id or "",
+        "approved_at": _now_iso(),
+    }
+    r = _http(
+        "POST",
+        f"{base}/api/mail/send",
+        home_dir,
+        payload={"to": clean_to, "subject": clean_subj, "body": clean_body},
+        timeout=4.0,
+    )
+    if r["status"] in (200, 201, 202):
+        return {"ok": True, "http_status": 200, "sent": True, "receipt": receipt, "response": r.get("body")}
+    return {
+        "ok": False,
+        "http_status": 503 if r["status"] is None else int(r["status"]),
+        "sent": False,
+        "retryable": r["status"] is None,
+        "error": "aithermail_offline" if r["status"] is None else (r.get("error") or f"HTTP {r['status']}"),
+        "receipt": receipt,
+    }
+
+
+def a2a_delegate(
+    agent: str,
+    prompt: str,
+    workspace: str = "default",
+    deal_id: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Delegate a specialist task (@atlas, @demi, @lyra, @iris, salescompel-agent), persist A2A bead for BeadSpace."""
+    home_dir = _home(home)
+    clean_agent = _clean_text(agent, 64)
+    clean_prompt = _clean_text(prompt, 4000)
+    clean_ws = _clean_text(workspace or "default", 64) or "default"
+    if not clean_agent or not clean_prompt:
+        return {"ok": False, "error": "agent and prompt are required"}
+    if not re.match(r"^@?[A-Za-z0-9._-]{2,60}$", clean_agent):
+        return {"ok": False, "error": "invalid_agent_handle"}
+
+    tid = _new_id("a2a")
+    now = _now_iso()
+    status = "queued_local"
+    reply = ""
+
+    # Best-effort live dispatch to local awsh-agent (:10001/chat) when reachable & tokenized
+    agent_base = _clean_url(os.environ.get("AWSH_AGENT_URL")) or DEFAULT_AWSH_AGENT_URL
+    tok_p = home_dir / ".aither" / "daemon-token"
+    tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip() if tok_p.is_file() else ""
+    if tok:
+        r = _http(
+            "POST",
+            f"{agent_base}/chat",
+            home_dir,
+            payload={"message": f"[A2A delegate -> {clean_agent} | ws={clean_ws}] {clean_prompt}", "session_id": f"a2a-{tid}"},
+            headers={"X-Aither-Local-Token": tok},
+            timeout=3.0,
+        )
+        if r["status"] in (200, 201) and isinstance(r.get("body"), dict):
+            reply = str(r["body"].get("reply") or r["body"].get("response") or r["body"].get("text") or "").strip()[:1000]
+            status = "dispatched"
+
+    try:
+        with _LEDGER_LOCK:
+            conn = _ledger(home_dir)
+            try:
+                conn.execute(
+                    "INSERT INTO a2a_tasks (id, agent, prompt, workspace, status, reply, deal_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (tid, clean_agent, clean_prompt, clean_ws, status, reply, _clean_text(deal_id, 80), now, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as exc:
+        return {"ok": False, "error": f"ledger error: {exc}"}
+
+    bead = {
+        "id": f"a2a:{tid}",
+        "title": f"{clean_agent}: {clean_prompt[:64]}",
+        "cluster": "a2a:workforce",
+        "status": "in_progress" if status == "dispatched" else "open",
+        "assignee": clean_agent,
+        "createdAt": now,
+        "source": "a2a",
+        "kind": "a2a_task",
+    }
+    return {
+        "ok": True,
+        "task_id": tid,
+        "agent": clean_agent,
+        "prompt": clean_prompt,
+        "workspace": clean_ws,
+        "status": status,
+        "reply": reply,
+        "bead": bead,
+    }
+
+
+def skydive_dispatch(
+    target: str = "awdive",
+    task: str = "",
+    url: str = "",
+    mode: str = "guide",
+    home: Optional[Any] = None,
+    awdive_url: Optional[str] = None,
+    obscura_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Unified computer-use dispatch: `awdive` (local Wayland :9452) vs `skydive` (4B-Omni + Obscura :3000)."""
+    home_dir = _home(home)
+    tgt = str(target or "awdive").strip().lower()
+    clean_task = _clean_text(task, 1000)
+    clean_mode = mode if mode in ("guide", "drive", "observe") else "guide"
+    if tgt not in ("awdive", "skydive"):
+        return {"ok": False, "target": tgt, "error": "target must be 'awdive' or 'skydive'"}
+
+    if tgt == "awdive":
+        base = _clean_url(awdive_url) or _clean_url(os.environ.get("AWDIVE_URL")) or DEFAULT_AWDIVE_URL
+        h = _http("GET", f"{base}/health", home_dir, timeout=PROBE_TIMEOUT_S)
+        reachable = h["status"] == 200
+        if not clean_task:
+            return {
+                "ok": True,
+                "target": "awdive",
+                "task": "",
+                "url": base,
+                "engine": "awdive",
+                "reachable": reachable,
+                "dispatched": False,
+                "result": h.get("body") if isinstance(h.get("body"), dict) else {},
+                "error": "" if reachable else (h.get("error") or "awdive_offline"),
+            }
+        if not reachable:
+            return {"ok": False, "target": "awdive", "task": clean_task, "url": base, "engine": "awdive", "reachable": False, "dispatched": False, "error": h.get("error") or "awdive_offline"}
+        r = _http("POST", f"{base}/drive", home_dir, payload={"goal": clean_task, "mode": clean_mode}, timeout=4.0)
+        ok_d = r["status"] in (200, 201, 202)
+        return {
+            "ok": ok_d,
+            "target": "awdive",
+            "task": clean_task,
+            "url": base,
+            "engine": "awdive",
+            "reachable": True,
+            "dispatched": ok_d,
+            "result": r.get("body") if isinstance(r.get("body"), dict) else {},
+            "error": "" if ok_d else (r.get("error") or f"HTTP {r['status']}"),
+        }
+
+    # target == "skydive" (AitherBits-4B-v3 MolmoWeb2 + Obscura sandboxed browser)
+    model_dir = Path(os.environ.get("AWZEAL_MODEL_DIR") or (home_dir / ".local" / "share" / "awnix" / "models"))
+    skydive_gguf = (model_dir / "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf").is_file()
+    molmo_lora = (model_dir / "AitherBits-4B-v3-MolmoWeb2-LoRA.gguf").is_file()
+    ob_st = obscura_status_and_task(url=url, action=("extract_text" if url else "status"), home=home_dir, obscura_url=obscura_url)
+    dispatched = bool(url and ob_st.get("ok"))
+    return {
+        "ok": True if (not url or dispatched) else False,
+        "target": "skydive",
+        "task": clean_task,
+        "url": url or ob_st.get("url") or DEFAULT_OBSCURA_URL,
+        "engine": "skydive-4b-omni+obscura",
+        "reachable": bool(ob_st.get("reachable")),
+        "dispatched": dispatched,
+        "model_ready": skydive_gguf,
+        "molmoweb2_lora_ready": molmo_lora,
+        "result": {
+            "obscura_session": bool(ob_st.get("session_active")),
+            "text_preview": str(ob_st.get("text") or "")[:500],
+            "links_count": len(ob_st.get("links") or []),
+        },
+        "error": str(ob_st.get("error") or ""),
+    }
 
 
 # ── self-test & CLI ──────────────────────────────────────────────────────────
@@ -1307,6 +1987,28 @@ def _self_test() -> int:
             assert again["ok"] and all(f["status"] == "exists" for f in again["files"] if f["kind"] != "tls_cert" or f["status"] != "skipped_no_openssl"), again
             (h / ".config" / "awnix" / "enterprise" / "acme" / "zeroauthy.env").unlink()
             assert provision_enterprise_demo_configs("acme", home=h)["error"].startswith("partial_provision")
+
+            # M4A + M5 checks (offline-safe, zero fabricated remote state)
+            prop = create_aitherone_proposal(c["deal"]["id"], context="Board summary", home=h, aitherone_url="http://127.0.0.1:9")
+            assert prop["ok"] and prop["aitherone_live"] is False and Path(prop["draft_path"]).is_file(), prop
+            art = artcraft_status_and_render("isometric dark glass datacenter", lease_vram=True, dry_run=True, home=h, artcraft_url="http://127.0.0.1:9")
+            assert art["ok"] and art["lease_yielded"] is True and art["lease_restored"] is True and art["render_submitted"] is False, art
+            ob = obscura_status_and_task(action="status", home=h, obscura_url="http://127.0.0.1:9", awdesk_url="http://127.0.0.1:9")
+            assert ob["ok"] and ob["reachable"] is False and ob["session_active"] is False, ob
+            m1 = aithermail_send("buyer@example.com", "Proposal", "Hello team", home=h, mail_url="http://127.0.0.1:9")
+            assert m1["http_status"] == 428 and m1["confirm_token"], m1
+            m_nc = aithermail_send("buyer@example.com", "Proposal", "Hello team", confirm_token=m1["confirm_token"], confirm=False, home=h, mail_url="http://127.0.0.1:9")
+            assert m_nc["http_status"] == 403, m_nc
+            m2 = aithermail_send("buyer@example.com", "Proposal", "Hello team", confirm_token=m1["confirm_token"], confirm=True, home=h, mail_url="http://127.0.0.1:9")
+            assert m2["http_status"] == 503 and m2["error"] == "aithermail_offline", m2
+            m3 = aithermail_send("buyer@example.com", "Proposal", "Hello team", confirm_token=m1["confirm_token"], confirm=True, home=h, mail_url="http://127.0.0.1:9")
+            assert m3["http_status"] == 403 and m3["error"] == "invalid_or_used_token", m3
+            a2a = a2a_delegate("@atlas", "Prepare Q2 architecture brief", workspace="acme", deal_id=c["deal"]["id"], home=h)
+            assert a2a["ok"] and a2a["bead"]["cluster"] == "a2a:workforce", a2a
+            g2 = get_beadspace_enterprise_graph(home=h)
+            assert g2["summary"]["a2a_tasks"] == 1 and any(n["kind"] == "a2a_task" for n in g2["nodes"]), g2["summary"]
+            sd = skydive_dispatch("skydive", task="Inspect CRM", home=h, obscura_url="http://127.0.0.1:9")
+            assert sd["ok"] and sd["target"] == "skydive" and sd["reachable"] is False, sd
     finally:
         if saved_nexus is None:
             os.environ.pop("AITHER_NEXUS_URL", None)

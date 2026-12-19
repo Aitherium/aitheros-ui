@@ -23,7 +23,7 @@ const FIND = {
   },
 };
 
-function fake(table) {
+function fake(table, extra = {}) {
   const calls = [];
   const callTool = async (name, args) => {
     calls.push([name, args]);
@@ -32,7 +32,7 @@ function fake(table) {
     if (typeof answer === "function") return answer(args);
     return typeof answer === "string" ? answer : JSON.stringify(answer);
   };
-  return { calls, adapter: createGraphAdapter({ callTool, timeoutMs: 200 }) };
+  return { calls, adapter: createGraphAdapter({ callTool, timeoutMs: 200, localFallback: false, ...extra }) };
 }
 
 test("up: graph_find hits become nodes with type, source and properties", async () => {
@@ -93,7 +93,9 @@ test("down: a refused socket, a missing bearer and a refused bearer are UNREACHA
 test("slow: a tool that never answers is cut off and says so", async () => {
   const { adapter } = fake({ graph_find: () => new Promise(() => {}) });
   const started = Date.now();
-  const r = await adapter.search("x");
+  const hold = setTimeout(() => {}, 1000);
+  let r;
+  try { r = await adapter.search("x"); } finally { clearTimeout(hold); }
   assert.ok(Date.now() - started < 2000);
   assert.equal(r.ok, false);
   assert.equal(r.slow, true);
@@ -153,4 +155,86 @@ test("nodeOf / neighborOf: properties are clipped scalars, objects are serialise
   assert.equal(n.props.long.length, 400);
   assert.equal(nodeOf({ name: "nameless" }), null);
   assert.equal(neighborOf(7), null);
+});
+
+// ── M4B: offline fallback to local `awgraph query --json` / `awgraph stats` ──
+
+test("offline fallback: search falls back to local awgraph query --json when gateway/:8154 is unreachable", async () => {
+  const cliCalls = [];
+  const execFile = (cmd, args, _o, cb) => {
+    cliCalls.push([cmd, ...args]);
+    setImmediate(() => cb(null, JSON.stringify([
+      { name: "createGraphAdapter", type: "function", path: "apps/desk/electron/explore-graph.cjs", line: 90, signature: "function createGraphAdapter(opts)" },
+    ]), ""));
+  };
+  const { adapter } = fake(
+    { graph_find: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8182"), { code: "ECONNREFUSED" }) },
+    { localFallback: true, execFile, graphPath: "/repo/aitheros-ui" },
+  );
+  const r = await adapter.search("createGraphAdapter", { limit: 6 });
+  assert.equal(r.ok, true);
+  assert.equal(r.via, "awgraph-local");
+  assert.deepEqual(cliCalls[0], ["awgraph", "query", "--json", "-k", "6", "--path", "/repo/aitheros-ui", "--", "createGraphAdapter"]);
+  assert.equal(r.nodes.length, 1);
+  assert.equal(r.nodes[0].title, "createGraphAdapter");
+  assert.equal(r.nodes[0].domain, "code");
+  assert.equal(r.nodes[0].graph, "awgraph (local)");
+  assert.deepEqual(r.graphs.answered, ["awgraph (local)"]);
+  assert.equal(r.graphs.failed[0].graph, "AitherGraph");
+});
+
+test("offline fallback: valid empty awgraph query (exit 1 with []) returns ok:true empty; missing index keeps gateway error", async () => {
+  const emptyLocal = fake(
+    { graph_find: new Error("connect ECONNREFUSED 127.0.0.1:8182") },
+    {
+      localFallback: true,
+      graphPath: "/repo/aitheros-ui",
+      execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("exit 1"), { code: 1 }), "[]\n", "")),
+    },
+  );
+  const emptyRes = await emptyLocal.adapter.search("zzz_no_symbol");
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.via, "awgraph-local");
+  assert.deepEqual(emptyRes.nodes, []);
+
+  const noIndex = fake(
+    { graph_find: new Error("connect ECONNREFUSED 127.0.0.1:8182") },
+    {
+      localFallback: true,
+      graphPath: "/repo/unindexed",
+      execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "awgraph: no index for /repo/unindexed")),
+    },
+  );
+  const errRes = await noIndex.adapter.search("foo");
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.unreachable, true);
+});
+
+test("offline fallback: stats falls back to local awgraph stats --json when gateway/:8154 is unreachable", async () => {
+  const cliCalls = [];
+  const execFile = (cmd, args, _o, cb) => {
+    cliCalls.push([cmd, ...args]);
+    setImmediate(() => cb(null, JSON.stringify({
+      root: "/repo/aitheros-ui",
+      chunks: 412,
+      files: 38,
+      embedded_chunks: 412,
+      by_type: { function: 220, class: 14 },
+    }), ""));
+  };
+  const { adapter } = fake(
+    {
+      graph_stats: new Error("connect ECONNREFUSED 127.0.0.1:8182"),
+      graph_domains: new Error("connect ECONNREFUSED 127.0.0.1:8182"),
+    },
+    { localFallback: true, execFile, graphPath: "/repo/aitheros-ui" },
+  );
+  const st = await adapter.stats();
+  assert.equal(st.ok, true);
+  assert.equal(st.via, "awgraph-local");
+  assert.deepEqual(cliCalls[0], ["awgraph", "stats", "--json", "--path", "/repo/aitheros-ui"]);
+  assert.deepEqual(st.loaded, ["awgraph (local)"]);
+  assert.deepEqual(st.domains, [{ domain: "code", status: "local" }]);
+  assert.deepEqual(st.counts.find((c) => c.label === "code chunks"), { label: "code chunks", value: 412 });
+  assert.deepEqual(st.counts.find((c) => c.label === "type function"), { label: "type function", value: 220 });
 });

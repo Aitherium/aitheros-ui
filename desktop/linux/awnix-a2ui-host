@@ -49,6 +49,7 @@ HOST = os.environ.get("AWNIX_A2UI_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("AWNIX_A2UI_PORT", "9454"))
 AWSH_CHAT_URL = os.environ.get("AWNIX_A2UI_CHAT_URL", "http://127.0.0.1:10001/chat")
 ROUTER_CHAT_URL = os.environ.get("AWNIX_A2UI_ROUTER_URL", "http://127.0.0.1:8150/v1/chat/completions")
+MCP_GATEWAY_URL = os.environ.get("AITHER_MCP_GATEWAY_URL", "http://127.0.0.1:8182").rstrip("/")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui"
 ACTIVE_PROJECTION_FILE = RUNTIME_DIR / "active-actions.json"
 
@@ -268,7 +269,7 @@ def write_active_window_projection(
     target.parent.mkdir(parents=True, exist_ok=True)
     raw_actions = [a for a in (spec.get("actions") or []) if isinstance(a, dict) and str(a.get("label") or "").strip()]
     projected: List[Dict[str, str]] = []
-    for idx, act in enumerate(raw_actions[:8]):
+    for idx, act in enumerate(raw_actions[:10]):
         projected.append({
             "key": f"F{idx + 1}",
             "label": str(act.get("label") or f"Action {idx + 1}").strip()[:24],
@@ -500,6 +501,391 @@ def build_window_spec(
     }
 
 
+# --- M5 Dynamic MCP-to-UI Projection & Tool Invocation (:8182 / local awpack / schema) ---
+
+_BUILTIN_MCP_PACK_SCHEMAS: Dict[str, List[Dict[str, Any]]] = {
+    "salescompel": [
+        {
+            "name": "salescompel.list_deals",
+            "description": "List active SalesCompel CRM deals and pipeline totals",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "stage": {"type": "string", "enum": ["all", "prospecting", "qualified", "proposal", "closed_won"], "default": "all"},
+                    "limit": {"type": "integer", "default": 20},
+                },
+            },
+        },
+        {
+            "name": "salescompel.create_deal",
+            "description": "Create a new deal in the sovereign SalesCompel ledger",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name", "amount"],
+                "properties": {
+                    "name": {"type": "string", "description": "Deal title"},
+                    "account_name": {"type": "string", "description": "Account or company name"},
+                    "amount": {"type": "number", "description": "Deal amount (USD)"},
+                    "stage": {"type": "string", "enum": ["prospecting", "qualified", "proposal", "negotiation"], "default": "prospecting"},
+                },
+            },
+        },
+    ],
+    "obscura": [
+        {
+            "name": "obscura.navigate",
+            "description": "Navigate headless Obscura stealth browser to a URL",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {"type": "string", "description": "Target https:// URL"},
+                    "screenshot": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "obscura.extract_text",
+            "description": "Extract clean text and links from the active page",
+            "inputSchema": {"type": "object", "properties": {"selector": {"type": "string", "default": "body"}}},
+        },
+    ],
+    "aithersearch": [
+        {
+            "name": "aithersearch.web",
+            "description": "Search the live web via local AitherSearch (:8114)",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "limit": {"type": "integer", "default": 8},
+                },
+            },
+        },
+        {
+            "name": "aithersearch.deep",
+            "description": "Run deep cited search synthesis via AitherSearch",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {"query": {"type": "string", "description": "Research question"}},
+            },
+        },
+    ],
+    "aither-nexus": [
+        {
+            "name": "nexus.search",
+            "description": "Search Personal and Company Two-Tier Brain memory",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "description": "Memory query"},
+                    "scope": {"type": "string", "enum": ["personal", "company", "both"], "default": "both"},
+                },
+            },
+        },
+    ],
+    "aitherone": [
+        {
+            "name": "aitherone.create_proposal",
+            "description": "Generate an AitherOne proposal document from deal & Company Brain context",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "deal_id": {"type": "string", "description": "Optional SalesCompel deal id"},
+                    "context": {"type": "string", "description": "Proposal goals & scope"},
+                },
+            },
+        },
+    ],
+}
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _schema_to_fields(schema: Any) -> List[Dict[str, Any]]:
+    """Convert a JSON Schema object into clean Dark Glass A2UI form field descriptors."""
+    if not isinstance(schema, dict):
+        return []
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return []
+    required_set = set(str(x) for x in (schema.get("required") or []) if isinstance(x, str))
+    fields: List[Dict[str, Any]] = []
+    for fname, fdef in props.items():
+        if not isinstance(fdef, dict):
+            fdef = {}
+        ftype = str(fdef.get("type") or "string").lower()
+        enum_vals = fdef.get("enum") if isinstance(fdef.get("enum"), list) else []
+        widget = "select" if enum_vals else (
+            "checkbox" if ftype == "boolean" else (
+                "number" if ftype in ("number", "integer") else "text"
+            )
+        )
+        fields.append({
+            "name": str(fname),
+            "label": str(fdef.get("title") or fname.replace("_", " ").title())[:40],
+            "type": ftype,
+            "widget": widget,
+            "required": str(fname) in required_set,
+            "default": fdef.get("default"),
+            "enum": [str(v) for v in enum_vals[:20]],
+            "description": str(fdef.get("description") or "")[:140],
+        })
+    return fields
+
+
+def _discover_mcp_tools(
+    pack: str = "",
+    tool_name: str = "",
+    *,
+    gateway_url: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Discover MCP tool schemas from :8182 gateway, local ~/.aither/packs/<pack>, or starter presets."""
+    gw = (gateway_url or os.environ.get("AITHER_MCP_GATEWAY_URL") or MCP_GATEWAY_URL).rstrip("/")
+    pack_low = str(pack or "").strip().lower()
+    tool_low = str(tool_name or "").strip().lower()
+
+    # 1. Live AitherMCPGateway (:8182) discovery when online & loopback
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1" and _is_loopback_url(gw):
+        for ep, payload in (
+            (f"{gw}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            (f"{gw}/api/tools", None),
+        ):
+            try:
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(
+                    ep,
+                    data=data,
+                    headers={"Content-Type": "application/json", "Accept": "application/json"} if data else {"Accept": "application/json"},
+                    method="POST" if data else "GET",
+                )
+                with urllib.request.urlopen(req, timeout=0.8) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                raw_tools = (
+                    (parsed.get("result") or {}).get("tools")
+                    if isinstance(parsed.get("result"), dict)
+                    else parsed.get("tools")
+                )
+                if isinstance(raw_tools, list) and raw_tools:
+                    filtered = [
+                        t for t in raw_tools
+                        if isinstance(t, dict)
+                        and (not pack_low or pack_low in str(t.get("name") or "").lower() or pack_low in str(t.get("pack") or "").lower())
+                        and (not tool_low or tool_low == str(t.get("name") or "").lower())
+                    ]
+                    if filtered:
+                        return "mcp-gateway", filtered[:12]
+            except Exception:
+                continue
+
+    # 2. Local installed pack manifest (~/.aither/packs/<pack>)
+    if pack_low:
+        h = home or Path.home()
+        pdir = h / ".aither" / "packs" / pack_low
+        if pdir.is_dir():
+            for fname in ("tools.json", "pack.json", "manifest.json", "mcp.json"):
+                cand = pdir / fname
+                if cand.is_file():
+                    try:
+                        doc = json.loads(cand.read_text(encoding="utf-8", errors="ignore"))
+                        tlist = doc.get("tools") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+                        if isinstance(tlist, list) and tlist:
+                            valid = [t for t in tlist if isinstance(t, dict) and t.get("name")]
+                            if valid:
+                                return "local-pack", valid[:12]
+                    except Exception:
+                        continue
+
+    # 3. Built-in starter schemas for canonical enterprise/local packs
+    if pack_low in _BUILTIN_MCP_PACK_SCHEMAS:
+        tools = _BUILTIN_MCP_PACK_SCHEMAS[pack_low]
+        if tool_low:
+            matched = [t for t in tools if str(t.get("name") or "").lower() == tool_low]
+            if matched:
+                return "pack-preset", matched
+        return "pack-preset", tools
+
+    # 4. Generic synthesized tool schema so any pack/tool projects cleanly
+    fallback_name = tool_name or (f"{pack_low}.run" if pack_low else "mcp.invoke")
+    return "synthesized", [
+        {
+            "name": fallback_name,
+            "description": f"Interactive Dark Glass projection for {pack or fallback_name}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Input prompt or query"},
+                    "limit": {"type": "integer", "default": 10},
+                },
+            },
+        }
+    ]
+
+
+def project_mcp_ui_spec(
+    body: Dict[str, Any],
+    *,
+    gateway_url: Optional[str] = None,
+    home: Optional[Path] = None,
+    projection_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Synthesize a Dark Glass A2UI interactive form/table/action card from an awpack or MCP tool schema."""
+    pack = str(body.get("pack") or body.get("awpack") or body.get("name") or "").strip()
+    tool_name = str(body.get("tool") or body.get("tool_name") or "").strip()
+    explicit_tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+    explicit_schema = body.get("schema") or body.get("inputSchema") or body.get("input_schema")
+
+    if explicit_tools:
+        source = "inline-tools"
+        raw_tools = [t for t in explicit_tools if isinstance(t, dict)]
+    elif isinstance(explicit_schema, dict):
+        source = "inline-schema"
+        raw_tools = [{
+            "name": tool_name or (f"{pack}.execute" if pack else "mcp.tool"),
+            "description": str(body.get("description") or explicit_schema.get("description") or "Projected MCP tool"),
+            "inputSchema": explicit_schema,
+        }]
+    else:
+        source, raw_tools = _discover_mcp_tools(pack, tool_name, gateway_url=gateway_url, home=home)
+
+    skin_info = _read_active_brand_skin(home=home)
+    accent = str(body.get("accent") or skin_info["accent"] or "#00E5FF")
+    title = str(body.get("title") or (f"{pack.title()} — MCP Surface" if pack else (tool_name or "Dynamic MCP Surface"))).strip()[:80]
+
+    normalized_tools: List[Dict[str, Any]] = []
+    actions: List[Dict[str, str]] = []
+    sections: List[Dict[str, Any]] = []
+
+    for idx, rt in enumerate(raw_tools[:10]):
+        tname = str(rt.get("name") or f"tool_{idx + 1}").strip()
+        tdesc = str(rt.get("description") or "MCP tool action").strip()[:160]
+        tschema = rt.get("inputSchema") or rt.get("input_schema") or rt.get("schema") or {}
+        fields = _schema_to_fields(tschema)
+        short_lbl = tname.split(".")[-1].replace("_", " ").title()[:22]
+        normalized_tools.append({
+            "name": tname,
+            "label": short_lbl,
+            "description": tdesc,
+            "fields": fields,
+            "columns": ["Field", "Type", "Required"] if fields else ["Key", "Value"],
+            "invoke_endpoint": "/mcp-ui/invoke",
+            "hotkey": f"F{idx + 1}",
+        })
+        actions.append({
+            "key": f"F{idx + 1}",
+            "label": short_lbl,
+            "desc": tdesc,
+            "tool": tname,
+            "cmd": f"mcp-invoke:{tname}",
+        })
+        field_summary = [f"{f['name']} ({f['type']}{', req' if f['required'] else ''})" for f in fields[:6]]
+        sections.append({
+            "heading": f"F{idx + 1} · {tname}",
+            "items": [tdesc] + (field_summary or ["No required parameters"]),
+        })
+
+    primary_fields = normalized_tools[0]["fields"] if normalized_tools else []
+    wid = f"mcp-{uuid.uuid4().hex[:10]}"
+    spec: Dict[str, Any] = {
+        "id": wid,
+        "kind": "mcp_ui",
+        "pack": pack or (normalized_tools[0]["name"].split(".")[0] if normalized_tools else "mcp"),
+        "source": source,
+        "title": title,
+        "subtitle": f"{skin_info['glyph']} {skin_info['brand']} Dynamic MCP-to-UI · {len(normalized_tools)} tool(s)",
+        "summary": f"Projected {len(normalized_tools)} MCP tool(s) from {source} with F1-F{max(1, len(actions))} hotbar binding.",
+        "brand": skin_info["brand"],
+        "skin": skin_info["skin"],
+        "glyph": skin_info["glyph"],
+        "accent": accent,
+        "fields": primary_fields,
+        "tools": normalized_tools,
+        "sections": sections,
+        "actions": actions,
+        "created_at": time.time(),
+    }
+
+    if bool(body.get("project_hotbar", True)):
+        try:
+            proj_file = write_active_window_projection(spec, path=projection_path)
+            spec["hotbar_projection_path"] = str(proj_file)
+            spec["hotbar_actions"] = [
+                {"key": f"F{i + 1}", "label": a["label"], "desc": a["desc"], "cmd": a["cmd"]}
+                for i, a in enumerate(actions[:10])
+            ]
+        except Exception:
+            spec["hotbar_actions"] = []
+    return spec
+
+
+def invoke_mcp_tool(
+    tool: str,
+    arguments: Optional[Dict[str, Any]] = None,
+    *,
+    pack: str = "",
+    gateway_url: Optional[str] = None,
+    timeout: float = 3.0,
+) -> Tuple[int, Dict[str, Any]]:
+    """Invoke a projected MCP tool through local AitherMCPGateway (:8182), failing cleanly when offline."""
+    tname = str(tool or "").strip()
+    if not tname:
+        return 400, {"ok": False, "error": "tool_required"}
+    args_obj = arguments if isinstance(arguments, dict) else {}
+    gw = (gateway_url or os.environ.get("AITHER_MCP_GATEWAY_URL") or MCP_GATEWAY_URL).rstrip("/")
+    if not _is_loopback_url(gw):
+        return 403, {"ok": False, "error": "non_loopback_gateway_rejected"}
+
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        rpc_body = {
+            "jsonrpc": "2.0",
+            "id": uuid.uuid4().hex[:8],
+            "method": "tools/call",
+            "params": {"name": tname, "arguments": args_obj},
+        }
+        try:
+            req = urllib.request.Request(
+                f"{gw}/mcp",
+                data=json.dumps(rpc_body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if isinstance(parsed, dict) and "error" in parsed and parsed["error"]:
+                return 502, {"ok": False, "tool": tname, "pack": pack, "reachable": True, "error": str(parsed["error"])[:200]}
+            return 200, {
+                "ok": True,
+                "tool": tname,
+                "pack": pack,
+                "reachable": True,
+                "result": parsed.get("result") if isinstance(parsed, dict) else parsed,
+            }
+        except urllib.error.HTTPError as he:
+            return int(he.code), {"ok": False, "tool": tname, "pack": pack, "reachable": True, "error": f"gateway_http_{he.code}"}
+        except Exception:
+            pass
+
+    return 503, {
+        "ok": False,
+        "tool": tname,
+        "pack": pack,
+        "reachable": False,
+        "error": "mcp_gateway_offline",
+        "retryable": True,
+        "detail": f"AitherMCPGateway ({gw}) is unreachable",
+    }
+
+
 def _can_spawn_gtk_window() -> bool:
     return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
 
@@ -577,6 +963,32 @@ class A2UIWindowManager:
         pid = self._spawn_native_os_window(spec, spec_file) if spawn_os_window else None
         spec["pid"] = pid
         spec["status"] = "open" if pid else "synthesized"
+        spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        with self._lock:
+            self._windows[spec["id"]] = spec
+        return dict(spec)
+
+    def project_mcp_ui(
+        self,
+        body: Dict[str, Any],
+        *,
+        spawn_os_window: bool = False,
+        home: Optional[Path] = None,
+        gateway_url: Optional[str] = None,
+        projection_path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        spec = project_mcp_ui_spec(
+            body,
+            gateway_url=gateway_url,
+            home=home,
+            projection_path=projection_path,
+        )
+        spec_file = self._spec_path(spec["id"])
+        spec["spec_path"] = str(spec_file)
+        spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        pid = self._spawn_native_os_window(spec, spec_file) if spawn_os_window else None
+        spec["pid"] = pid
+        spec["status"] = "open" if pid else "projected"
         spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
         with self._lock:
             self._windows[spec["id"]] = spec
@@ -705,6 +1117,23 @@ def create_http_server(
                     return
                 spec = manager.spawn(prompt, title=title, kind=kind, app=app_name, spawn_os_window=spawn_gui)
                 self._send_json(200, {"ok": True, "window": spec})
+                return
+            if path == "/mcp-ui/project":
+                spawn_gui = bool(body.get("spawn_os_window", False))
+                spec = manager.project_mcp_ui(body, spawn_os_window=spawn_gui)
+                self._send_json(200, {
+                    "ok": True,
+                    "spec": spec,
+                    "window": spec,
+                    "hotbar_actions": spec.get("hotbar_actions") or [],
+                })
+                return
+            if path == "/mcp-ui/invoke":
+                tool = str(body.get("tool") or body.get("name") or "").strip()
+                args_obj = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+                pack = str(body.get("pack") or "").strip()
+                code, res = invoke_mcp_tool(tool, args_obj, pack=pack)
+                self._send_json(code, res)
                 return
             if path.startswith("/windows/") and path.endswith("/close"):
                 wid = path[len("/windows/") : -len("/close")]

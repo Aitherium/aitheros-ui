@@ -43,9 +43,15 @@ POSTURE_TIMEOUT_S = 20.0
 VALID_KINDS = ("all", "packs", "skills", "agents", "shop")
 VALID_POSTURES = (
     "auto",
+    "aithercore-3b",
+    "aithercore-3b-mixed",
     "skydive-4b-omni",
+    "aithercore-8b",
+    "aithercore-14b-molora",
     "zeal-35b-128e-omni",
     "awzeal-35b-5070",
+    "zeal-35b-engineer",
+    "aitherapex-552b",
     "media-orchestrator-4b",
     "full-27b",
     "unified-192g-app",
@@ -428,6 +434,10 @@ def get_hardware_posture_plan(home: Optional[Any] = None) -> Dict[str, Any]:
     if not isinstance(plan, dict):
         return {"ok": False, "source": "awzeal-model-posture", "error": "unexpected plan shape"}
     plan.setdefault("ok", True)
+    plan.setdefault("aither_family", [])
+    plan.setdefault("on_disk_ggufs", [])
+    plan.setdefault("on_disk_loras", [])
+    plan.setdefault("specialists", [])
     plan["source"] = "awzeal-model-posture"
     return plan
 

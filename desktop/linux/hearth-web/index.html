@@ -108,6 +108,10 @@
               <span class="pop-section-label">Screen Agent (Drive)</span>
               <span id="pop-drive-badge" class="pop-drive-badge">Standby</span>
             </div>
+            <div class="pop-target-row" role="group" aria-label="Computer-use target">
+              <button type="button" class="pop-target-btn active" data-drive-target="awdive" title="Local desktop automation via awdive (:9452)">awdive · Local</button>
+              <button type="button" class="pop-target-btn" data-drive-target="skydive" title="4B-Omni &amp; Obscura browser agent via AitherSkyDive">SkyDive · 4B-Omni</button>
+            </div>
             <div class="pop-drive-row">
               <button type="button" class="pop-drive-btn" data-drive="drive" title="Drive — let Aither act on your screen">◎ Drive</button>
               <button type="button" class="pop-drive-btn" data-drive="guide" title="Guide — step-by-step on-screen help">◎ Guide</button>
@@ -167,6 +171,10 @@
             </button>
             <button type="button" class="cmode-btn" data-cmode="guide" role="tab" aria-selected="false" title="Guide — highlight and walk you through steps without moving your mouse">◎ Guide</button>
           </div>
+          <div id="drive-target-toggle" class="drive-target-toggle" role="group" aria-label="Computer-use engine" hidden>
+            <button type="button" class="dtarget-btn active" data-drive-target="awdive" title="awdive — Local OS automation (:9452)">awdive</button>
+            <button type="button" class="dtarget-btn" data-drive-target="skydive" title="AitherSkyDive — 4B-Omni &amp; Obscura browser agent">SkyDive</button>
+          </div>
           <input
             id="prompt-input"
             class="prompt-input"
@@ -193,9 +201,40 @@
     <div class="drawer-head">
       <div class="drawer-title-group">
         <div class="drawer-title">✦ Extensions &amp; AitherShop</div>
-        <div class="drawer-sub">Packs, skills, agents, apps &amp; hardware-adaptive models</div>
+        <div class="drawer-sub">Packs, skills, agents, apps &amp; hardware-adaptive Aither models</div>
       </div>
       <button type="button" id="btn-ext-close" class="drawer-close" title="Close (Esc)" aria-label="Close Extensions drawer">×</button>
+    </div>
+
+    <!-- Pinned ABOVE the fold: Hardware-Adaptive Inference + Aither Model Ladder + MoLoRA Specialists -->
+    <div id="posture-summary-card" class="posture-card posture-card-pinned">
+      <div class="posture-top">
+        <div>
+          <div class="posture-kicker">HARDWARE-ADAPTIVE INFERENCE</div>
+          <div id="posture-hw-title" class="posture-title">Probing GPU &amp; RAM…</div>
+        </div>
+        <span id="posture-active-badge" class="ext-badge">auto</span>
+      </div>
+      <div id="posture-hw-meta" class="posture-meta">Checking VRAM, system memory, and Aither GGUF weights…</div>
+      <div id="posture-ladder-chips" class="posture-chip-row" aria-label="Aither model family ladder">
+        <span class="ladder-chip">AitherCore-3B / 8B / 14B MoLoRA</span>
+        <span class="ladder-chip">AitherBits-4B-v3 SkyDive</span>
+        <span class="ladder-chip">AitherZeal-35B</span>
+        <span class="ladder-chip">AitherApex-552B</span>
+      </div>
+      <div class="posture-spec-row">
+        <span class="posture-spec-label">MoLoRA:</span>
+        <div id="posture-specialist-chips" class="specialist-chip-row" role="group" aria-label="MoLoRA specialist adapters">
+          <button type="button" class="spec-chip" data-specialist="aithercore/scout">scout</button>
+          <button type="button" class="spec-chip" data-specialist="aithercore/ignis">ignis</button>
+          <button type="button" class="spec-chip" data-specialist="aithercore/aither">aither</button>
+          <button type="button" class="spec-chip active" data-specialist="aithercore/auto">auto</button>
+        </div>
+      </div>
+      <div class="posture-actions">
+        <button type="button" id="btn-posture-autotune" class="drawer-primary-btn">⚡ Auto-Tune</button>
+        <button type="button" id="btn-posture-dryrun" class="drawer-ghost-btn">Preview Plan</button>
+      </div>
     </div>
 
     <div id="ext-tabs" class="drawer-tabs" role="tablist">
@@ -203,7 +242,7 @@
       <button type="button" class="drawer-tab" data-ext-tab="skills" role="tab" aria-selected="false">Skills</button>
       <button type="button" class="drawer-tab" data-ext-tab="agents" role="tab" aria-selected="false">Agents</button>
       <button type="button" class="drawer-tab" data-ext-tab="shop" role="tab" aria-selected="false">Shop</button>
-      <button type="button" class="drawer-tab" data-ext-tab="models" role="tab" aria-selected="false">Hardware Models</button>
+      <button type="button" class="drawer-tab" data-ext-tab="models" role="tab" aria-selected="false">Aither Models</button>
     </div>
 
     <div id="ext-search-row" class="drawer-search-row">
@@ -214,33 +253,26 @@
     <div id="ext-list" class="drawer-body"></div>
 
     <div id="ext-posture-pane" class="drawer-body" hidden>
-      <div id="posture-summary-card" class="posture-card">
-        <div class="posture-top">
-          <div>
-            <div class="posture-kicker">Hardware-Adaptive Inference</div>
-            <div id="posture-hw-title" class="posture-title">Probing GPU &amp; RAM…</div>
-          </div>
-          <span id="posture-active-badge" class="ext-badge">auto</span>
-        </div>
-        <div id="posture-hw-meta" class="posture-meta">Checking VRAM, system memory, and local GGUF weights…</div>
-        <div class="posture-actions">
-          <button type="button" id="btn-posture-autotune" class="drawer-primary-btn">⚡ Auto-Tune for This Hardware</button>
-          <button type="button" id="btn-posture-dryrun" class="drawer-ghost-btn">Preview Plan</button>
-        </div>
-      </div>
       <div id="posture-models-list" class="posture-models-list"></div>
     </div>
   </aside>
 
-  <!-- OLED Two-Tier Brain Drawer (Personal <-> Company with fail-closed promote gate) -->
-  <aside id="brain-drawer" class="hearth-drawer" aria-label="Aither Two-Tier Brain" hidden>
+  <!-- OLED Brain & Local Intelligence Hub Drawer (Memory · Web Search · Deep Research · Code Graph + A2A) -->
+  <aside id="brain-drawer" class="hearth-drawer" aria-label="Aither Brain and Local Search" hidden>
     <div class="drawer-head">
       <div class="drawer-title-group">
-        <div class="drawer-title">✦ Aither Brain</div>
-        <div class="drawer-sub">Two-tier Personal &amp; Company memory · Zero silent leakage</div>
+        <div class="drawer-title">✦ Aither Brain &amp; Search</div>
+        <div class="drawer-sub">Memory (awm+Nexus) · Web Search · Deep Research · Code Graph</div>
       </div>
       <span id="brain-status-pill" class="ext-badge">checking</span>
       <button type="button" id="btn-brain-close" class="drawer-close" title="Close (Esc)" aria-label="Close Brain drawer">×</button>
+    </div>
+
+    <div id="brain-tabs" class="drawer-tabs" role="tablist" aria-label="Brain and Intelligence modes">
+      <button type="button" class="drawer-tab active" data-brain-tab="memory" role="tab" aria-selected="true">Memory</button>
+      <button type="button" class="drawer-tab" data-brain-tab="search" role="tab" aria-selected="false">Web Search</button>
+      <button type="button" class="drawer-tab" data-brain-tab="research" role="tab" aria-selected="false">Deep Research</button>
+      <button type="button" class="drawer-tab" data-brain-tab="graph" role="tab" aria-selected="false">Code Graph</button>
     </div>
 
     <div id="brain-scope-bar" class="brain-scope-bar" role="group" aria-label="Two-tier memory scope">
@@ -249,10 +281,26 @@
       <button type="button" class="brain-scope-pill active" data-brain-scope="both">✦ Both</button>
     </div>
 
+    <div id="research-depth-bar" class="research-depth-bar" role="group" aria-label="Deep Research depth" hidden>
+      <button type="button" class="depth-pill active" data-research-depth="standard">Standard</button>
+      <button type="button" class="depth-pill" data-research-depth="deep">Deep</button>
+      <button type="button" class="depth-pill" data-research-depth="peer">Peer Review</button>
+      <button type="button" class="depth-pill" data-research-depth="writing">Report</button>
+    </div>
+
     <form id="brain-search-form" class="drawer-search-row" autocomplete="off">
-      <input id="brain-search-input" class="drawer-search" type="text" placeholder="Search Personal spaces &amp; Company knowledge…" aria-label="Search Aither Brain" />
-      <button type="submit" class="drawer-primary-btn drawer-search-go">Search</button>
+      <input id="brain-search-input" class="drawer-search" type="text" placeholder="Search Personal spaces, awm &amp; Company knowledge…" aria-label="Search Aither Brain" />
+      <button type="submit" id="btn-brain-go" class="drawer-primary-btn drawer-search-go">Search</button>
     </form>
+
+    <!-- A2A Specialist Delegation Chips -->
+    <div id="a2a-chip-bar" class="a2a-chip-bar" role="group" aria-label="Delegate to A2A specialist">
+      <span class="a2a-kicker">A2A:</span>
+      <button type="button" class="a2a-chip" data-a2a-agent="@atlas" title="Delegate architecture or planning to @atlas">@atlas</button>
+      <button type="button" class="a2a-chip" data-a2a-agent="@demi" title="Delegate build or engineering task to @demi">@demi</button>
+      <button type="button" class="a2a-chip" data-a2a-agent="@lyra" title="Delegate research or synthesis to @lyra">@lyra</button>
+      <button type="button" class="a2a-chip" data-a2a-agent="@iris" title="Delegate visual or creative task to @iris">@iris</button>
+    </div>
 
     <div id="brain-confirm-bar" class="brain-confirm-bar" hidden>
       <div class="brain-confirm-title">🏢 Share to Company Brain?</div>

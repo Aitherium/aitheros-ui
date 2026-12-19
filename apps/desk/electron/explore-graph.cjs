@@ -87,7 +87,122 @@ function neighborOf(n) {
   return { node, relation: clip(n.relation || n.edge_type || n.rel || n.relationship || n.edge || "", 60) };
 }
 
-function createGraphAdapter({ callTool = (...a) => require("./gateway-mcp.cjs").callTool(...a), timeoutMs = 25_000 } = {}) {
+function createGraphAdapter({
+  callTool = (...a) => require("./gateway-mcp.cjs").callTool(...a),
+  execFile = require("node:child_process").execFile,
+  graphPath = null,
+  localFallback = true,
+  localTimeoutMs = 4_000,
+  timeoutMs = 25_000,
+} = {}) {
+  const resolveGraphRoot = () => (typeof graphPath === "function"
+    ? graphPath()
+    : (graphPath || process.env.AWGRAPH_PATH || process.cwd()));
+
+  function runAwgraph(args) {
+    return new Promise((resolve) => {
+      try {
+        execFile("awgraph", args, { timeout: localTimeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+          const out = String(stdout || "").trim();
+          const errText = String(stderr || "").trim();
+          // awgraph query --json prints "[]" and exits 1 (EXIT_EMPTY) on a valid index with 0 hits;
+          // treat valid JSON stdout without an explicit error/deferred notice as a live local answer.
+          if (out && !/\b(no index|deferred)\b/i.test(errText)) {
+            const parsed = parse(out);
+            if (parsed != null && typeof parsed === "object") {
+              return resolve({ ok: true, data: parsed });
+            }
+          }
+          if (error) {
+            return resolve({ ok: false, reason: clip(errText.split("\n").pop() || error.message || "awgraph failed", 160) });
+          }
+          return resolve({ ok: false, reason: "awgraph answered non-JSON" });
+        });
+      } catch (err) {
+        resolve({ ok: false, reason: clip((err && err.message) || err, 160) });
+      }
+    });
+  }
+
+  async function localSearch(q, { domain, limit, started, gatewayReason }) {
+    if (!localFallback) return null;
+    if (domain && domain !== "code") return null;
+    const root = resolveGraphRoot();
+    const args = ["query", "--json", "-k", String(limit)];
+    if (root) args.push("--path", String(root));
+    args.push("--", q);
+    const r = await runAwgraph(args);
+    if (!r.ok) return null;
+    const rawRows = Array.isArray(r.data) ? r.data : (Array.isArray(r.data.results) ? r.data.results : []);
+    const nodes = [];
+    const seen = new Set();
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const row = rawRows[i];
+      if (!row || typeof row !== "object") continue;
+      const name = String(row.name || row.title || row.id || "").trim();
+      if (!name) continue;
+      const file = String(row.path || row.file || "");
+      const line = Number.isFinite(Number(row.line)) ? Number(row.line) : 0;
+      const id = String(row.id || `awgraph:${file}:${line}:${name}`);
+      const node = nodeOf({
+        id,
+        name,
+        type: String(row.type || "symbol"),
+        domain: "code",
+        file,
+        line,
+        signature: String(row.signature || ""),
+        score: Number.isFinite(Number(row.score)) ? Number(row.score) : Number(Math.max(0.2, 0.9 - i * 0.04).toFixed(3)),
+      }, "awgraph (local)");
+      if (node && !seen.has(node.id)) {
+        seen.add(node.id);
+        nodes.push(node);
+      }
+    }
+    return {
+      ok: true,
+      query: q,
+      domain,
+      nodes,
+      graphs: {
+        answered: ["awgraph (local)"],
+        searched: ["awgraph (local)"],
+        failed: [{ graph: "AitherGraph", reason: clip(gatewayReason || "unreachable", 120) }],
+      },
+      notes: [`AitherGraph (:8154) unreachable — answered locally via awgraph (${root || "."})`],
+      via: "awgraph-local",
+      tookMs: Date.now() - started,
+    };
+  }
+
+  async function localStats(gatewayReason) {
+    if (!localFallback) return null;
+    const root = resolveGraphRoot();
+    const args = ["stats", "--json"];
+    if (root) args.push("--path", String(root));
+    const r = await runAwgraph(args);
+    if (!r.ok || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) return null;
+    const st = r.data;
+    const counts = [];
+    if (typeof st.chunks === "number") counts.push({ label: "code chunks", value: st.chunks });
+    if (typeof st.files === "number") counts.push({ label: "code files", value: st.files });
+    if (typeof st.embedded_chunks === "number") counts.push({ label: "code embedded chunks", value: st.embedded_chunks });
+    if (st.by_type && typeof st.by_type === "object" && !Array.isArray(st.by_type)) {
+      for (const [k, v] of Object.entries(st.by_type)) {
+        if (typeof v === "number") counts.push({ label: `type ${k}`.replace(/_/g, " "), value: v });
+      }
+    }
+    return {
+      ok: true,
+      domains: [{ domain: "code", status: "local" }],
+      loaded: ["awgraph (local)"],
+      failed: ["AitherGraph"],
+      counts: counts.slice(0, 24),
+      errors: [gatewayReason].filter(Boolean),
+      via: "awgraph-local",
+    };
+  }
+
   async function tool(name, args) {
     let raw;
     try { raw = await bounded(Promise.resolve().then(() => callTool(name, args)), timeoutMs, name); }
@@ -116,7 +231,13 @@ function createGraphAdapter({ callTool = (...a) => require("./gateway-mcp.cjs").
     const started = Date.now();
     const found = await tool("graph_find", { query: q, limit: cap });
     const byDomain = dom ? await tool("graph_search", { query: q, domain: dom, limit: cap }) : null;
-    if (!found.ok && !(byDomain && byDomain.ok)) return found;
+    if (!found.ok && !(byDomain && byDomain.ok)) {
+      if (found.unreachable) {
+        const local = await localSearch(q, { domain: dom, limit: cap, started, gatewayReason: found.reason });
+        if (local) return local;
+      }
+      return found;
+    }
     const nodes = [];
     const seen = new Set();
     const notes = [];
@@ -176,7 +297,13 @@ function createGraphAdapter({ callTool = (...a) => require("./gateway-mcp.cjs").
   /** What the graph service holds: backends, domains and their status, counts. Each half fails alone. */
   async function stats() {
     const [s, d] = [await tool("graph_stats", {}), await tool("graph_domains", {})];
-    if (!s.ok && !d.ok) return s;
+    if (!s.ok && !d.ok) {
+      if (s.unreachable || d.unreachable) {
+        const local = await localStats(s.reason || d.reason);
+        if (local) return local;
+      }
+      return s;
+    }
     const domains = d.ok && Array.isArray(d.data.domains)
       ? d.data.domains.map((x) => ({ domain: String(x.domain || ""), status: String(x.status || "") })).filter((x) => x.domain)
       : (s.ok ? (s.data.available_domains || []).map((x) => ({ domain: String(x), status: "" })) : []);

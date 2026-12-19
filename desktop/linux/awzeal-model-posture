@@ -63,7 +63,7 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=1; shift ;;
     --json) JSON_OUT=1; shift ;;
     -h|--help)
-      echo "Usage: awzeal-model-posture <status | start | set <skydive-4b-omni|zeal-35b-128e-omni|awzeal-35b-5070|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only> | auto [--apply] [--json] | lease-yield [reason] [--json] | lease-restore [--json]> [--dry-run]"
+      echo "Usage: awzeal-model-posture <status | start | set <aithercore-3b|aithercore-3b-mixed|skydive-4b-omni|aithercore-8b|aithercore-14b-molora|zeal-35b-128e-omni|awzeal-35b-5070|zeal-35b-engineer|aitherapex-552b|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only> | auto [--apply] [--json] | lease-yield [reason] [--json] | lease-restore [--json]> [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -73,10 +73,16 @@ done
 map_awnix_posture() {
   case "$1" in
     media-orchestrator-4b) echo "creator" ;;
+    aithercore-3b)         echo "aithercore-3b" ;;
+    aithercore-3b-mixed)   echo "aithercore-3b-mixed" ;;
     skydive-4b-omni)       echo "skydive-4b-omni" ;;
+    aithercore-8b)         echo "aithercore-8b" ;;
+    aithercore-14b-molora) echo "aithercore-14b-molora" ;;
     zeal-35b-128e-omni)    echo "zeal-35b-128e-omni" ;;
+    zeal-35b-engineer)     echo "zeal-35b-engineer" ;;
     awzeal-35b-5070)       echo "local" ;;
     full-27b)              echo "dual-spirit" ;;
+    aitherapex-552b)       echo "fleet-multi" ;;
     unified-192g-app)      echo "fleet-multi" ;;
     mesh-only)             echo "quiet" ;;
     *)                     echo "local" ;;
@@ -439,30 +445,160 @@ def active_units():
             continue
     return found
 
+def gguf_size_mb(name):
+    if not name:
+        return 0.0
+    p = model_dir / name
+    try:
+        if p.is_file() and p.stat().st_size > 1024 * 1024:
+            return round(p.stat().st_size / (1024.0 * 1024.0), 1)
+    except OSError:
+        pass
+    return 0.0
+
 def gguf_ok(name):
     if not name:
         return True
-    p = model_dir / name
-    try:
-        return p.is_file() and p.stat().st_size > 1024 * 1024
-    except OSError:
-        return False
+    if isinstance(name, (list, tuple)):
+        return any(gguf_size_mb(n) > 0 for n in name)
+    return gguf_size_mb(name) > 0
 
-# Priority order (largest capable local model first). awzeal-* engines are CUDA builds (NVIDIA
-# only); llama-server (PrismML Vulkan build) runs on NVIDIA, AMD and Intel.
+def first_present_gguf(spec):
+    if isinstance(spec, (list, tuple)):
+        for n in spec:
+            if gguf_size_mb(n) > 0:
+                return n
+        return spec[0] if spec else ""
+    return str(spec or "")
+
+def scan_on_disk_ggufs():
+    ggufs = []
+    loras = []
+    if model_dir.is_dir():
+        try:
+            for p in sorted(model_dir.glob("*.gguf")):
+                if p.is_symlink() and p.name in ("current.gguf", "current-mmproj.gguf"):
+                    continue
+                try:
+                    sz_mb = round(p.stat().st_size / (1024.0 * 1024.0), 1)
+                except OSError:
+                    continue
+                low = p.name.lower()
+                if "lora" in low:
+                    kind = "lora"
+                    loras.append(p.name)
+                elif "mmproj" in low:
+                    kind = "mmproj"
+                elif "audioproj" in low or "whisper" in low:
+                    kind = "audioproj"
+                elif ".mtp." in low or "-mtp-" in low:
+                    kind = "mtp"
+                else:
+                    kind = "model"
+                ggufs.append({"name": p.name, "size_mb": sz_mb, "kind": kind})
+        except OSError:
+            pass
+    return ggufs, loras
+
+# Priority order (largest capable local model first) centered on the Aither model family
+# (AitherCore 3B/8B/14B MoLoRA + AitherBits 4B-v3 SkyDive + AitherZeal 35B + AitherApex 552B)
+# while preserving compatibility postures (`full-27b`, `media-orchestrator-4b`, `unified-192g-app`).
 CANDIDATES = [
-    {"posture": "unified-192g-app", "label": "Dual 27B + 4B (unified memory)", "needs_vram_mb": 0, "needs_ram_gb": 160, "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": None},
-    {"posture": "awzeal-35b-5070", "label": "AitherZeal 35B (dGPU)", "needs_vram_mb": 10600, "needs_ram_gb": 16, "gguf": "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf", "vendors": ["nvidia"]},
-    {"posture": "zeal-35b-128e-omni", "label": "AitherZeal 35B-128E Omni (dGPU)", "needs_vram_mb": 9200, "needs_ram_gb": 16, "gguf": "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf", "vendors": ["nvidia"]},
-    {"posture": "full-27b", "label": "Bonsai 27B (llama-server)", "needs_vram_mb": 7727, "needs_ram_gb": 12, "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": ["nvidia", "amd", "intel"]},
-    {"posture": "skydive-4b-omni", "label": "AitherBits 4B Omni (dGPU)", "needs_vram_mb": 2600, "needs_ram_gb": 8, "gguf": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf", "vendors": ["nvidia"]},
-    {"posture": "media-orchestrator-4b", "label": "Bonsai-2 4B on CPU (0 MiB VRAM)", "needs_vram_mb": 0, "needs_ram_gb": 4, "gguf": "Ternary-Bonsai-2-4B-PTQ1_0.gguf", "vendors": None},
-    {"posture": "mesh-only", "label": "No local model (AitherMesh / BYOK)", "needs_vram_mb": 0, "needs_ram_gb": 0, "gguf": "", "vendors": None},
+    {
+        "posture": "aitherapex-552b", "family": "AitherApex", "tier_label": "AitherApex 552B (Frontier Unified)",
+        "label": "AitherApex 552B (64-192 GB unified/DGX)", "needs_vram_mb": 0, "needs_ram_gb": 160,
+        "gguf": "AitherApex-552B-1214-PTQ1_0-Full384.gguf", "vendors": None, "license": "Aither-Open",
+        "loras": [], "specialists": [], "headroom_note": "Frontier MoE for 192 GB unified RAM / DGX hosts.",
+    },
+    {
+        "posture": "unified-192g-app", "family": "AitherApex", "tier_label": "Unified 192G Dual (27B + 4B)",
+        "label": "Dual 27B + 4B (unified memory)", "needs_vram_mb": 0, "needs_ram_gb": 160,
+        "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": None, "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "Dual 27B + 4B orchestrator warm concurrently.",
+    },
+    {
+        "posture": "zeal-35b-engineer", "family": "AitherZeal", "tier_label": "AitherZeal 35B Engineer",
+        "label": "AitherZeal 35B Engineer (24-32 GB GPU)", "needs_vram_mb": 22000, "needs_ram_gb": 32,
+        "gguf": "AitherZeal-35B-Engineer-v1-Mixed.gguf", "vendors": ["nvidia", "amd"], "license": "Aither-Open",
+        "loras": [], "specialists": [], "headroom_note": "High-precision engineering MoE for 24-32 GB GPUs.",
+    },
+    {
+        "posture": "awzeal-35b-5070", "family": "AitherZeal", "tier_label": "AitherZeal 35B MoTE",
+        "label": "AitherZeal 35B (dGPU)", "needs_vram_mb": 10600, "needs_ram_gb": 16,
+        "gguf": "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf", "vendors": ["nvidia"], "license": "Aither-Open",
+        "loras": ["AitherZeal-35B-v2-MTP-v2-blk40-1207-PTQ1_0.mtp.gguf", "AitherZeal-35B-v3-WhisperSmall-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "Flagship 35B 256E MoE on 12 GB dGPU (yields VRAM for ArtCraft).",
+    },
+    {
+        "posture": "zeal-35b-128e-omni", "family": "AitherZeal", "tier_label": "AitherZeal 35B-128E Omni",
+        "label": "AitherZeal 35B-128E Omni (dGPU)", "needs_vram_mb": 9200, "needs_ram_gb": 16,
+        "gguf": ["AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf", "AitherZeal-35B-v2-128E-PTQ1_0-MoTE.gguf"],
+        "vendors": ["nvidia"], "license": "Aither-Open",
+        "loras": ["AitherZeal-35B-v3-WhisperSmall-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "128E MoE (~9.2 GiB VRAM + mmap PLE).",
+    },
+    {
+        "posture": "full-27b", "family": "Compat", "tier_label": "Bonsai 27B (Compat)",
+        "label": "Bonsai 27B (llama-server)", "needs_vram_mb": 7727, "needs_ram_gb": 12,
+        "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": ["nvidia", "amd", "intel"], "license": "Apache-2.0",
+        "loras": ["AitherBonsai-27B-v3-WhisperSmall-AudioProj.audioproj.gguf"],
+        "specialists": [], "headroom_note": "Legacy Vulkan 27B compatibility posture.",
+    },
+    {
+        "posture": "aithercore-14b-molora", "family": "AitherCore", "tier_label": "AitherCore 14B MoLoRA",
+        "label": "AitherCore 14B MoLoRA (scout · ignis · aither · auto)", "needs_vram_mb": 6900, "needs_ram_gb": 12,
+        "gguf": "AitherCore-14B-Hadamard-PTQ2_A32.gguf", "vendors": ["nvidia", "amd", "intel"], "license": "Apache-2.0",
+        "loras": ["AitherCore-14B-EmpiricalVerifier-LoRA.gguf"],
+        "specialists": ["aithercore/scout", "aithercore/ignis", "aithercore/aither", "aithercore/auto"],
+        "headroom_note": "~6.9 GiB VRAM — leaves ~5 GiB free for ArtCraft/ComfyUI coexistence on 12 GB laptops.",
+    },
+    {
+        "posture": "aithercore-8b", "family": "AitherCore", "tier_label": "AitherCore 8B Daily",
+        "label": "AitherCore 8B (6-8 GB GPU daily driver)", "needs_vram_mb": 3800, "needs_ram_gb": 8,
+        "gguf": "AitherCore-8B-Hadamard-PTQ2_A32.gguf", "vendors": ["nvidia", "amd", "intel"], "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "Fast 2.99 GiB daily driver for 6-8 GB GPUs.",
+    },
+    {
+        "posture": "skydive-4b-omni", "family": "AitherBits", "tier_label": "AitherBits 4B-v3 SkyDive",
+        "label": "AitherBits 4B Omni + MolmoWeb2 (SkyDive GUI)", "needs_vram_mb": 2600, "needs_ram_gb": 8,
+        "gguf": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf", "vendors": ["nvidia", "amd", "intel"], "license": "Apache-2.0",
+        "loras": [
+            "AitherBits-4B-v3-MolmoWeb2-LoRA.gguf",
+            "AitherBits-4B-v3-Omni-AudioVision-LoRA.gguf",
+            "AitherBits-4B-v3-WhisperBase-AudioProj.audioproj.gguf",
+        ],
+        "specialists": [], "headroom_note": "~2.6 GiB VRAM native audio/vision + MolmoWeb2 GUI grounder.",
+    },
+    {
+        "posture": "aithercore-3b-mixed", "family": "AitherCore", "tier_label": "AitherCore 3B Mixed",
+        "label": "AitherCore 3B Mixed (1.77 GiB edge/iGPU)", "needs_vram_mb": 2200, "needs_ram_gb": 6,
+        "gguf": "AitherCore-3B-Hadamard-Mixed.gguf", "vendors": ["nvidia", "amd", "intel"], "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "High-accuracy 3B mixed quant for thin laptops / iGPUs.",
+    },
+    {
+        "posture": "aithercore-3b", "family": "AitherCore", "tier_label": "AitherCore 3B Edge",
+        "label": "AitherCore 3B (1.20 GiB CPU/iGPU)", "needs_vram_mb": 0, "needs_ram_gb": 4,
+        "gguf": "AitherCore-3B-Hadamard-PTQ2_A32.gguf", "vendors": None, "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "Ultra-light 1.20 GiB Apache-2.0 model for any laptop or CPU.",
+    },
+    {
+        "posture": "media-orchestrator-4b", "family": "Compat", "tier_label": "Bonsai-2 4B CPU (0 MiB VRAM)",
+        "label": "Bonsai-2 4B on CPU (0 MiB VRAM)", "needs_vram_mb": 0, "needs_ram_gb": 4,
+        "gguf": "Ternary-Bonsai-2-4B-PTQ1_0.gguf", "vendors": None, "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "0 MiB dGPU VRAM while Media-Forge / ArtCraft / Blender hold the GPU.",
+    },
+    {
+        "posture": "mesh-only", "family": "Compat", "tier_label": "AitherMesh / BYOK",
+        "label": "No local model (AitherMesh / BYOK)", "needs_vram_mb": 0, "needs_ram_gb": 0,
+        "gguf": "", "vendors": None, "license": "Apache-2.0",
+        "loras": [], "specialists": [], "headroom_note": "Zero local VRAM/RAM — routes to peers or BYOK key.",
+    },
 ]
 
 hw = probe_gpu()
 hw["ram_total_gb"] = probe_ram_gb()
 leased, lease_src = lease_active()
+on_disk_ggufs, on_disk_loras = scan_on_disk_ggufs()
 current_posture = "unconfigured"
 try:
     if posture_file.is_file():
@@ -472,38 +608,61 @@ except Exception:
 
 usable_vram = int(hw["vram_total_mb"] * 0.95)
 out_cands = []
+aither_family = []
 for c in CANDIDATES:
+    gguf_name = first_present_gguf(c["gguf"])
     present = gguf_ok(c["gguf"])
+    sz_mb = gguf_size_mb(gguf_name) if present and gguf_name else 0.0
     vendor_ok = c["vendors"] is None or hw["gpu_vendor"] in c["vendors"]
     fits = present and vendor_ok and c["needs_vram_mb"] <= usable_vram and hw["ram_total_gb"] >= c["needs_ram_gb"]
     if c["posture"] == "unified-192g-app":
         fits = fits and gguf_ok("Ternary-Bonsai-2-4B-PTQ1_0.gguf")
-    out_cands.append({
-        "posture": c["posture"], "label": c["label"], "needs_vram_mb": c["needs_vram_mb"],
-        "needs_ram_gb": c["needs_ram_gb"], "gguf": c["gguf"], "gguf_present": present,
-        "fits": bool(fits), "selected": False,
-    })
+    loras_present = [lf for lf in c.get("loras", []) if (model_dir / lf).is_file()]
+    cand_row = {
+        "posture": c["posture"], "label": c["label"], "family": c["family"], "tier_label": c["tier_label"],
+        "needs_vram_mb": c["needs_vram_mb"], "needs_ram_gb": c["needs_ram_gb"], "gguf": gguf_name,
+        "gguf_present": present, "size_mb": sz_mb, "fits": bool(fits), "selected": False,
+        "license": c["license"], "loras_present": loras_present, "specialists": list(c.get("specialists", [])),
+        "headroom_note": c["headroom_note"],
+    }
+    out_cands.append(cand_row)
+    if c["family"] in ("AitherCore", "AitherBits", "AitherZeal", "AitherApex"):
+        aither_family.append({"id": c["posture"], **cand_row})
 
 recommended, reason = "mesh-only", "No local GGUF fits this machine; route inference over AitherMesh or a BYOK key."
 if leased:
     cpu4b = next(c for c in out_cands if c["posture"] == "media-orchestrator-4b")
+    cpu3b = next(c for c in out_cands if c["posture"] == "aithercore-3b")
     if cpu4b["fits"]:
         recommended, reason = "media-orchestrator-4b", f"dGPU is leased to a media/render job ({lease_src}); keep the CPU 4B orchestrator at 0 MiB VRAM."
+    elif cpu3b["fits"]:
+        recommended, reason = "aithercore-3b", f"dGPU is leased ({lease_src}); keep AitherCore-3B on CPU at 0 MiB VRAM."
     else:
-        reason = f"dGPU is leased ({lease_src}) and the CPU 4B GGUF is not on disk; stay mesh-only until the lease is released."
+        reason = f"dGPU is leased ({lease_src}) and no CPU GGUF is on disk; stay mesh-only until the lease is released."
 else:
     for c in out_cands:
         if c["fits"]:
             recommended = c["posture"]
             if c["needs_vram_mb"] > 0:
                 reason = f"{hw['gpu_name']} has {hw['vram_total_mb']} MiB VRAM (needs {c['needs_vram_mb']} MiB) and {c['gguf']} is on disk."
-            elif c["posture"] == "unified-192g-app":
-                reason = f"{hw['ram_total_gb']} GB unified RAM can hold 27B + 4B warm concurrently."
+            elif c["posture"] in ("unified-192g-app", "aitherapex-552b"):
+                reason = f"{hw['ram_total_gb']} GB unified RAM supports {c['tier_label']}."
             else:
                 reason = f"No GPU posture fits ({hw['gpu_vendor']}, {hw['vram_total_mb']} MiB VRAM); run {c['gguf']} on CPU."
             break
 for c in out_cands:
     c["selected"] = c["posture"] == recommended
+for f in aither_family:
+    f["selected"] = f["posture"] == recommended
+
+molora_ready = gguf_ok("AitherCore-14B-Hadamard-PTQ2_A32.gguf")
+verifier_lora_present = (model_dir / "AitherCore-14B-EmpiricalVerifier-LoRA.gguf").is_file()
+specialists = [
+    {"id": "aithercore/scout", "label": "Scout", "role": "AitherSearch & Deep Research synthesis", "base_posture": "aithercore-14b-molora", "available": molora_ready, "verifier_lora_present": False},
+    {"id": "aithercore/ignis", "label": "Ignis", "role": "Audit, verification & empirical checks", "base_posture": "aithercore-14b-molora", "available": molora_ready, "verifier_lora_present": verifier_lora_present},
+    {"id": "aithercore/aither", "label": "Aither", "role": "Cortana OS assistant & two-tier brain", "base_posture": "aithercore-14b-molora", "available": molora_ready, "verifier_lora_present": False},
+    {"id": "aithercore/auto", "label": "Auto", "role": "Dynamic MoLoRA specialist router", "base_posture": "aithercore-14b-molora", "available": molora_ready, "verifier_lora_present": verifier_lora_present},
+]
 
 print(json.dumps({
     "ok": True,
@@ -514,6 +673,10 @@ print(json.dumps({
     "hardware": hw,
     "gpu_lease_active": leased,
     "candidates": out_cands,
+    "aither_family": aither_family,
+    "on_disk_ggufs": on_disk_ggufs,
+    "on_disk_loras": on_disk_loras,
+    "specialists": specialists,
     "apply_cmd": f"awzeal-model-posture set {recommended}",
 }))
 PY
@@ -740,6 +903,74 @@ case "$CMD" in
         apply_systemd restart "$MODEL_UNIT"
         echo "awzeal-model-posture: switched to unified-192g-app (Framework Desktop 192GB dual orchestrator)"
         ;;
+      aithercore-3b)
+        write_posture "aithercore-3b" "llama-server" "aithercore-3b" \
+          "AitherCore-3B-Hadamard-PTQ2_A32.gguf" 1600 "--shared-ro-mmap"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-3b (AitherCore-3B 1.20 GiB Apache-2.0 edge/CPU+iGPU)"
+        ;;
+      aithercore-3b-mixed)
+        write_posture "aithercore-3b-mixed" "llama-server" "aithercore-3b-mixed" \
+          "AitherCore-3B-Hadamard-Mixed.gguf" 2200 "--shared-ro-mmap"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-3b-mixed (AitherCore-3B Mixed 1.77 GiB)"
+        ;;
+      aithercore-8b)
+        write_posture "aithercore-8b" "llama-server" "aithercore-8b" \
+          "AitherCore-8B-Hadamard-PTQ2_A32.gguf" 3800 "--shared-ro-mmap"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-8b (AitherCore-8B 2.99 GiB 6-8 GB GPU daily driver)"
+        ;;
+      aithercore-14b-molora)
+        write_posture "aithercore-14b-molora" "awzeal-d" "aithercore/auto" \
+          "AitherCore-14B-Hadamard-PTQ2_A32.gguf" 6900 "--molora-specialists scout,ignis,aither,auto --prefix-kv"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+          lora14_ver="${MODEL_DIR}/AitherCore-14B-EmpiricalVerifier-LoRA.gguf"
+          if [[ -s "$lora14_ver" ]]; then
+            printf 'AWZEAL_MOLORA_EXTRA_ARGS="--lora %s"\n' "$lora14_ver" > "${AITHER_HOME}/awzeal-aithercore-14b.env"
+          else
+            printf 'AWZEAL_MOLORA_EXTRA_ARGS=""\n' > "${AITHER_HOME}/awzeal-aithercore-14b.env"
+          fi
+        fi
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd disable --now "awzeal-v2-5070.service"
+        apply_systemd disable --now "awzeal-35b-128e-omni.service"
+        apply_systemd disable --now "awzeal-aitherbits-4b-omni.service"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aithercore-14b-molora (~6.9 GiB VRAM w/ scout/ignis/aither/auto specialists; ~5 GiB ArtCraft headroom)"
+        ;;
+      zeal-35b-engineer)
+        write_posture "zeal-35b-engineer" "awzeal-d" "aitherzeal-35b-engineer" \
+          "AitherZeal-35B-Engineer-v1-Mixed.gguf" 22000 "--prefix-kv"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to zeal-35b-engineer (AitherZeal-35B Engineer 24-32 GB GPU)"
+        ;;
+      aitherapex-552b)
+        write_posture "aitherapex-552b" "awzeal-core" "aitherapex-552b" \
+          "AitherApex-552B-1214-PTQ1_0-Full384.gguf" 0 "--shared-ro-mmap"
+        apply_systemd disable --now "$ORCH_UNIT"
+        apply_systemd unmask "$MODEL_UNIT"
+        apply_systemd restart "$MODEL_UNIT"
+        echo "awzeal-model-posture: switched to aitherapex-552b (AitherApex-552B unified/DGX frontier tier)"
+        ;;
       mesh-only)
         write_posture "mesh-only" "none" "" "" 0 ""
         apply_systemd disable --now "$ORCH_UNIT"
@@ -747,7 +978,7 @@ case "$CMD" in
         echo "awzeal-model-posture: switched to mesh-only (0 MiB local VRAM/RAM)"
         ;;
       *)
-        echo "Unknown posture: '${POSTURE}'. Expected: skydive-4b-omni | zeal-35b-128e-omni | awzeal-35b-5070 | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
+        echo "Unknown posture: '${POSTURE}'. Expected: aithercore-3b | aithercore-3b-mixed | skydive-4b-omni | aithercore-8b | aithercore-14b-molora | zeal-35b-128e-omni | awzeal-35b-5070 | zeal-35b-engineer | aitherapex-552b | media-orchestrator-4b | full-27b | unified-192g-app | mesh-only" >&2
         exit 2
         ;;
     esac
