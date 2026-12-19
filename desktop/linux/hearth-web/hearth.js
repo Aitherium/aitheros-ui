@@ -97,6 +97,11 @@
     headlineOverride: null,
     headlineTimer: null,
     swarmBoostUntil: 0,
+    extTab: "packs",
+    extQuery: "",
+    brainScope: "both",
+    pendingPromote: null,
+    toastTimer: 0,
   };
 
   const COMPOSER_MODES = {
@@ -150,6 +155,32 @@
     promptInput: document.getElementById("prompt-input"),
     promptSend: document.getElementById("prompt-send"),
     privacyCaption: document.getElementById("privacy-caption"),
+    extDrawer: document.getElementById("ext-drawer"),
+    btnExtClose: document.getElementById("btn-ext-close"),
+    extTabs: document.getElementById("ext-tabs"),
+    extSearchRow: document.getElementById("ext-search-row"),
+    extSearch: document.getElementById("ext-search"),
+    btnExtRefresh: document.getElementById("btn-ext-refresh"),
+    extList: document.getElementById("ext-list"),
+    extPosturePane: document.getElementById("ext-posture-pane"),
+    postureHwTitle: document.getElementById("posture-hw-title"),
+    postureActiveBadge: document.getElementById("posture-active-badge"),
+    postureHwMeta: document.getElementById("posture-hw-meta"),
+    btnPostureAutoTune: document.getElementById("btn-posture-autotune"),
+    btnPostureDryRun: document.getElementById("btn-posture-dryrun"),
+    postureModelsList: document.getElementById("posture-models-list"),
+    brainDrawer: document.getElementById("brain-drawer"),
+    btnBrainClose: document.getElementById("btn-brain-close"),
+    brainStatusPill: document.getElementById("brain-status-pill"),
+    brainScopeBar: document.getElementById("brain-scope-bar"),
+    brainSearchForm: document.getElementById("brain-search-form"),
+    brainSearchInput: document.getElementById("brain-search-input"),
+    brainConfirmBar: document.getElementById("brain-confirm-bar"),
+    brainConfirmDesc: document.getElementById("brain-confirm-desc"),
+    btnBrainConfirmYes: document.getElementById("btn-brain-confirm-yes"),
+    btnBrainConfirmNo: document.getElementById("btn-brain-confirm-no"),
+    brainResults: document.getElementById("brain-results"),
+    hearthToast: document.getElementById("hearth-toast"),
   };
 
   // Animation & canvas state
@@ -1408,6 +1439,7 @@
           <span class="card-title" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</span>
           <div class="card-actions">
             <button type="button" class="card-act-btn" data-act="expand" title="${isExp ? "Collapse back to grid (Esc)" : "Focus & expand space (double-click header)"}">${isExp ? "⤡" : "⤢"}</button>
+            <button type="button" class="card-act-btn" data-act="share-brain" title="Share to Company Brain (requires confirmation)">🏢</button>
             <button type="button" class="card-act-btn card-drive-btn" data-act="drive" title="Ask Drive / Guide to help with ${escapeHtml(card.title)}">◎</button>
             <button type="button" class="card-act-btn" data-act="popout" title="Open full dynamic app window">↗</button>
             <button type="button" class="card-act-btn" data-act="prune" title="Remove ${escapeHtml(card.title)}">×</button>
@@ -1426,6 +1458,16 @@
       head.querySelector('[data-act="expand"]').addEventListener("click", (e) => {
         e.stopPropagation();
         expandCard(card.id);
+      });
+      head.querySelector('[data-act="share-brain"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        const sp = state.spaces[card.id] || {};
+        const snippet = card.summary || JSON.stringify(sp).slice(0, 260);
+        requestPromoteToCompany({
+          spaceId: card.id,
+          title: card.title || card.id,
+          content: snippet,
+        });
       });
       head.querySelector('[data-act="drive"]').addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2607,6 +2649,383 @@
     scheduleNextFrame(now);
   }
 
+  // --- Extensions & AitherShop Drawer + Hardware Posture + Two-Tier Brain Drawer ---
+  function showHearthToast(msg, durationMs = 3200) {
+    if (!dom.hearthToast) return;
+    dom.hearthToast.textContent = String(msg || "");
+    dom.hearthToast.hidden = false;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      if (dom.hearthToast) dom.hearthToast.hidden = true;
+    }, durationMs);
+  }
+
+  function closeAllDrawers() {
+    if (dom.extDrawer) dom.extDrawer.hidden = true;
+    if (dom.brainDrawer) dom.brainDrawer.hidden = true;
+    if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
+    state.pendingPromote = null;
+  }
+
+  function setExtTab(tab) {
+    const t = ["packs", "skills", "agents", "shop", "models"].includes(tab) ? tab : "packs";
+    state.extTab = t;
+    if (dom.extTabs) {
+      dom.extTabs.querySelectorAll(".drawer-tab").forEach((btn) => {
+        const isAct = btn.dataset.extTab === t;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", String(isAct));
+      });
+    }
+    const isModels = t === "models";
+    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels;
+    if (dom.extList) dom.extList.hidden = isModels;
+    if (dom.extPosturePane) dom.extPosturePane.hidden = !isModels;
+    if (isModels) {
+      loadPosturePlan();
+    } else {
+      loadExtensions(t, state.extQuery);
+    }
+  }
+
+  function openExtensionsDrawer(tab = "") {
+    if (dom.brainDrawer) dom.brainDrawer.hidden = true;
+    if (dom.extDrawer) dom.extDrawer.hidden = false;
+    bumpActivity();
+    setExtTab(tab || state.extTab || "packs");
+  }
+
+  function closeExtensionsDrawer() {
+    if (dom.extDrawer) dom.extDrawer.hidden = true;
+  }
+
+  function extractExtensionItems(res, tab) {
+    if (!res || typeof res !== "object") return [];
+    if (Array.isArray(res.items)) return res.items;
+    if (Array.isArray(res[tab])) return res[tab];
+    const groups = res.categories || res.catalog || {};
+    if (Array.isArray(groups[tab])) return groups[tab];
+    return [];
+  }
+
+  async function loadExtensions(tab = state.extTab, query = state.extQuery) {
+    if (!dom.extList) return;
+    dom.extList.innerHTML = '<div class="ext-item-card"><div class="ext-item-desc">Loading extensions…</div></div>';
+    const qs = new URLSearchParams({ kind: tab, q: query || "" });
+    const res = await api(`/api/extensions?${qs.toString()}`);
+    const items = extractExtensionItems(res, tab);
+    dom.extList.innerHTML = "";
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "ext-item-card";
+      empty.innerHTML = `<div class="ext-item-name">No ${escapeHtml(tab)} matched</div><div class="ext-item-desc">Everything stays 100% local until you install packs, skills, or apps.</div>`;
+      dom.extList.appendChild(empty);
+      return;
+    }
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "ext-item-card";
+      const id = String(item.id || item.slug || item.name || "");
+      const name = String(item.name || item.title || id);
+      const desc = String(item.description || item.summary || "AitherOS extension");
+      const installed = Boolean(item.installed);
+      const enabled = item.enabled !== undefined ? Boolean(item.enabled) : installed;
+      const itemKind = String(item.kind || tab);
+      const badgeTxt = installed ? (enabled ? "Installed" : "Disabled") : (item.badge || item.category || "Catalog");
+      const metaBits = [item.version ? `v${item.version}` : "", item.source || item.tier || ""].filter(Boolean).join(" · ");
+      const actList = Array.isArray(item.actions) && item.actions.length ? item.actions : [];
+      const actName = actList[0] || (installed ? (enabled ? "disable" : "enable") : (itemKind === "agent" || itemKind === "agents" ? "info" : "install"));
+      const actLabel = actName.charAt(0).toUpperCase() + actName.slice(1);
+
+      card.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+          <span class="ext-badge">${escapeHtml(badgeTxt)}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(desc)}</div>
+        <div class="ext-item-foot">
+          <span class="ext-item-meta">${escapeHtml(metaBits || itemKind)}</span>
+          <button type="button" class="${installed ? "drawer-ghost-btn" : "drawer-primary-btn"} ext-act-btn">${escapeHtml(actLabel)}</button>
+        </div>
+      `;
+      const btn = card.querySelector(".ext-act-btn");
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Working…";
+        const r = await api("/api/extensions/action", {
+          method: "POST",
+          body: JSON.stringify({ kind: itemKind, item_id: id, action: actName }),
+        });
+        if (r && r.ok) {
+          showHearthToast(`${actLabel}ed ${name}`);
+          loadExtensions(state.extTab, state.extQuery);
+        } else {
+          showHearthToast((r && r.error) || `Could not ${actName} ${name}`);
+          btn.disabled = false;
+          btn.textContent = actLabel;
+        }
+      });
+      dom.extList.appendChild(card);
+    });
+  }
+
+  async function loadPosturePlan() {
+    const res = await api("/api/posture");
+    if (!res || !res.ok) return;
+    const hw = res.hardware || {};
+    const gpuName = hw.gpu_name || hw.gpu || res.gpu_name || "Local Hardware";
+    const vramGb = hw.vram_total_mb ? (Number(hw.vram_total_mb) / 1024) : Number(hw.vram_gb ?? res.vram_gb ?? 0);
+    const ramGb = Number(hw.ram_total_gb ?? hw.ram_gb ?? res.ram_gb ?? 0);
+    const rec = res.recommended || res.recommended_posture || "auto";
+    const active = res.current || res.active_posture || res.active || rec;
+
+    if (dom.postureHwTitle) {
+      dom.postureHwTitle.textContent = `${gpuName}${vramGb > 0 ? ` · ${vramGb.toFixed(1)} GB VRAM` : ""}`;
+    }
+    if (dom.postureActiveBadge) {
+      dom.postureActiveBadge.textContent = String(active);
+    }
+    if (dom.postureHwMeta) {
+      const reason = res.reason || res.summary || `Recommended posture: ${rec}`;
+      dom.postureHwMeta.textContent = `${ramGb > 0 ? `${ramGb.toFixed(0)} GB RAM · ` : ""}${reason}`;
+    }
+    if (dom.postureModelsList) {
+      dom.postureModelsList.innerHTML = "";
+      const cands = Array.isArray(res.candidates) ? res.candidates : (Array.isArray(res.models) ? res.models : []);
+      if (!cands.length) {
+        dom.postureModelsList.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Hardware Auto-Selector Ready</div><div class="ext-item-desc">Click Auto-Tune to configure awzeal model weights and VRAM posture for this PC.</div></div>';
+      } else {
+        cands.slice(0, 8).forEach((m) => {
+          const isObj = typeof m === "object" && m !== null;
+          const mName = isObj ? (m.label || m.posture || m.name || m.id || "Model") : String(m);
+          const needBits = isObj ? [
+            m.needs_vram_mb ? `${(m.needs_vram_mb / 1024).toFixed(1)} GB VRAM` : "",
+            m.needs_ram_gb ? `${m.needs_ram_gb} GB RAM` : "",
+            m.gguf ? m.gguf : "",
+          ].filter(Boolean).join(" · ") : "";
+          const mDesc = isObj ? (needBits || m.detail || m.tier || "Local GGUF posture") : "Local GGUF posture";
+          const mBadge = isObj ? (m.selected ? "Recommended" : (m.gguf_present ? "On disk" : (m.fits ? "Fits HW" : "Cloud/Mesh"))) : "On disk";
+          const row = document.createElement("div");
+          row.className = "ext-item-card";
+          row.innerHTML = `
+            <div class="ext-item-top">
+              <span class="ext-item-name">${escapeHtml(mName)}</span>
+              <span class="ext-badge">${escapeHtml(mBadge)}</span>
+            </div>
+            <div class="ext-item-desc">${escapeHtml(mDesc)}</div>
+          `;
+          dom.postureModelsList.appendChild(row);
+        });
+      }
+    }
+  }
+
+  async function autoTunePosture(dryRun = false) {
+    if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.disabled = true;
+    try {
+      const res = await api("/api/posture", {
+        method: "POST",
+        body: JSON.stringify({ posture: "auto", dry_run: dryRun }),
+      });
+      if (res && res.ok) {
+        const chosen = res.posture || res.recommended_posture || "auto";
+        showHearthToast(dryRun ? `Recommended posture: ${chosen}` : `Auto-tuned inference posture -> ${chosen}`);
+        loadPosturePlan();
+      } else {
+        showHearthToast((res && res.error) || "Hardware posture check failed");
+      }
+    } finally {
+      if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.disabled = false;
+    }
+  }
+
+  function setBrainScope(scope) {
+    const s = ["personal", "company", "both"].includes(scope) ? scope : "both";
+    state.brainScope = s;
+    document.querySelectorAll("[data-brain-scope]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.brainScope === s);
+    });
+    if (dom.brainDrawer && !dom.brainDrawer.hidden) {
+      runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+    }
+  }
+
+  async function openBrainDrawer() {
+    if (dom.extDrawer) dom.extDrawer.hidden = true;
+    if (dom.brainDrawer) dom.brainDrawer.hidden = false;
+    bumpActivity();
+    const st = await api("/api/brain/status");
+    if (dom.brainStatusPill) {
+      dom.brainStatusPill.textContent = st && st.nexus_up ? "Nexus :8225 live" : "Local Personal";
+    }
+    runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+  }
+
+  function closeBrainDrawer() {
+    if (dom.brainDrawer) dom.brainDrawer.hidden = true;
+    if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
+    state.pendingPromote = null;
+  }
+
+  async function requestPromoteToCompany(item) {
+    state.pendingPromote = { ...item, promoteToken: "", resolvedMemoryId: item.memoryId || "" };
+    if (dom.extDrawer) dom.extDrawer.hidden = true;
+    if (dom.brainDrawer) dom.brainDrawer.hidden = false;
+    if (dom.brainConfirmDesc) {
+      dom.brainConfirmDesc.textContent = `${item.title || "Space"} — ${String(item.content || "").slice(0, 140)}`;
+    }
+    if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = false;
+    bumpActivity();
+    // Step 1 of two-step fail-closed promotion: acquire bound single-use promote_token (HTTP 428)
+    const step1 = await api("/api/brain/promote", {
+      method: "POST",
+      body: JSON.stringify({
+        memory_id: item.memoryId || "",
+        space_id: item.spaceId || "",
+        title: item.title || "",
+        content: item.content || "",
+        visibility: "team",
+      }),
+    });
+    if (step1 && step1.promote_token && state.pendingPromote) {
+      state.pendingPromote.promoteToken = String(step1.promote_token);
+      if (step1.preview && step1.preview.id) {
+        state.pendingPromote.resolvedMemoryId = String(step1.preview.id);
+      }
+    }
+  }
+
+  async function confirmPromoteToCompany() {
+    const item = state.pendingPromote;
+    if (!item) return;
+    if (dom.btnBrainConfirmYes) dom.btnBrainConfirmYes.disabled = true;
+    try {
+      let tok = item.promoteToken || "";
+      let mid = item.resolvedMemoryId || item.memoryId || "";
+      if (!tok) {
+        const s1 = await api("/api/brain/promote", {
+          method: "POST",
+          body: JSON.stringify({
+            memory_id: mid,
+            space_id: item.spaceId || "",
+            title: item.title || "",
+            content: item.content || "",
+            visibility: "team",
+          }),
+        });
+        tok = (s1 && s1.promote_token) || "";
+        if (s1 && s1.preview && s1.preview.id) mid = String(s1.preview.id);
+      }
+      const res = await api("/api/brain/promote", {
+        method: "POST",
+        body: JSON.stringify({
+          memory_id: mid,
+          space_id: item.spaceId || "",
+          title: item.title || "",
+          content: item.content || "",
+          visibility: "team",
+          promote_token: tok,
+          confirm: true,
+        }),
+      });
+      if (res && res.ok) {
+        showHearthToast(`Shared "${item.title || "memory"}" to Company Brain`);
+        if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
+        state.pendingPromote = null;
+        runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+      } else {
+        showHearthToast((res && res.error) || "Could not promote to Company Brain");
+      }
+    } finally {
+      if (dom.btnBrainConfirmYes) dom.btnBrainConfirmYes.disabled = false;
+    }
+  }
+
+  async function runBrainSearch(query = "") {
+    if (!dom.brainResults) return;
+    const scopes = state.brainScope === "both" ? ["personal", "company"] : [state.brainScope];
+    const res = await api("/api/brain/search", {
+      method: "POST",
+      body: JSON.stringify({ query: String(query || "").trim(), scopes, limit: 20 }),
+    });
+    const hits = res && Array.isArray(res.results) ? res.results : [];
+    dom.brainResults.innerHTML = "";
+    if (!hits.length) {
+      dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">No memories in ${escapeHtml(state.brainScope)} scope</div><div class="ext-item-desc">Grow spaces on your Hearth seed or search Company knowledge once connected to AitherNexus (:8225).</div></div>`;
+      return;
+    }
+    hits.forEach((hit) => {
+      const sc = String(hit.scope || "personal").toLowerCase();
+      const isCompany = sc === "company";
+      const title = String(hit.title || hit.id || "Memory");
+      const snippet = String(hit.snippet || hit.content || hit.text || "").slice(0, 220);
+      const src = String(hit.source_app || hit.source || "hearth");
+      const card = document.createElement("div");
+      card.className = "brain-hit-card";
+      card.innerHTML = `
+        <div class="ext-item-top">
+          <span class="ext-item-name">${escapeHtml(title)}</span>
+          <span class="ext-badge${isCompany ? " company" : ""}">${isCompany ? "🏢 Company" : "🔒 Personal"}</span>
+        </div>
+        <div class="ext-item-desc">${escapeHtml(snippet)}</div>
+        <div class="ext-item-foot">
+          <span class="ext-item-meta">${escapeHtml(src)}${hit.visibility ? " · " + escapeHtml(hit.visibility) : ""}</span>
+          ${isCompany ? "" : '<button type="button" class="drawer-ghost-btn brain-promote-btn">🏢 Share to Company</button>'}
+        </div>
+      `;
+      const pBtn = card.querySelector(".brain-promote-btn");
+      if (pBtn) {
+        pBtn.addEventListener("click", () => {
+          requestPromoteToCompany({
+            memoryId: hit.id || "",
+            title,
+            content: snippet,
+          });
+        });
+      }
+      dom.brainResults.appendChild(card);
+    });
+  }
+
+  if (dom.btnExtClose) dom.btnExtClose.addEventListener("click", closeExtensionsDrawer);
+  if (dom.btnBrainClose) dom.btnBrainClose.addEventListener("click", closeBrainDrawer);
+  if (dom.extTabs) {
+    dom.extTabs.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ext-tab]");
+      if (btn) setExtTab(btn.dataset.extTab);
+    });
+  }
+  if (dom.extSearch) {
+    let extDebounce = 0;
+    dom.extSearch.addEventListener("input", () => {
+      state.extQuery = dom.extSearch.value;
+      clearTimeout(extDebounce);
+      extDebounce = setTimeout(() => loadExtensions(state.extTab, state.extQuery), 180);
+    });
+  }
+  if (dom.btnExtRefresh) dom.btnExtRefresh.addEventListener("click", () => loadExtensions(state.extTab, state.extQuery));
+  if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.addEventListener("click", () => autoTunePosture(false));
+  if (dom.btnPostureDryRun) dom.btnPostureDryRun.addEventListener("click", () => autoTunePosture(true));
+  if (dom.brainScopeBar) {
+    dom.brainScopeBar.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-brain-scope]");
+      if (btn) setBrainScope(btn.dataset.brainScope);
+    });
+  }
+  if (dom.brainSearchForm) {
+    dom.brainSearchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runBrainSearch(dom.brainSearchInput ? dom.brainSearchInput.value : "");
+    });
+  }
+  if (dom.btnBrainConfirmYes) dom.btnBrainConfirmYes.addEventListener("click", confirmPromoteToCompany);
+  if (dom.btnBrainConfirmNo) {
+    dom.btnBrainConfirmNo.addEventListener("click", () => {
+      if (dom.brainConfirmBar) dom.brainConfirmBar.hidden = true;
+      state.pendingPromote = null;
+    });
+  }
+
   // --- Popover, Progression Toggle & Event Wiring ---
   function togglePopover(forceOpen) {
     const open = forceOpen !== undefined ? forceOpen : dom.localPopover.hidden;
@@ -2643,7 +3062,17 @@
       else if (cmd === "swarm-pulse") triggerSwarmPulse();
       else if (cmd === "replay-intro") replaySeedIntro();
       else if (cmd === "reset-seed") resetToEmptySeed();
+      else if (cmd === "open-extensions") openExtensionsDrawer();
+      else if (cmd === "open-brain") openBrainDrawer();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
+      return;
+    }
+
+    const scopeBtn = e.target.closest("[data-brain-scope]");
+    if (scopeBtn) {
+      setBrainScope(scopeBtn.dataset.brainScope);
+      togglePopover(false);
+      openBrainDrawer();
       return;
     }
 
@@ -2732,7 +3161,11 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (state.expandedCardId) {
+      if (dom.extDrawer && !dom.extDrawer.hidden) {
+        closeExtensionsDrawer();
+      } else if (dom.brainDrawer && !dom.brainDrawer.hidden) {
+        closeBrainDrawer();
+      } else if (state.expandedCardId) {
         collapseExpandedCard();
       } else if (!dom.localPopover.hidden) {
         togglePopover(false);
@@ -2770,6 +3203,16 @@
       collapseExpandedCard();
     } else if (cmd === "replay-intro") {
       replaySeedIntro();
+    } else if (cmd === "open-extensions") {
+      openExtensionsDrawer(String(detail.arg || "").trim());
+    } else if (cmd === "close-extensions") {
+      closeExtensionsDrawer();
+    } else if (cmd === "open-brain") {
+      openBrainDrawer();
+    } else if (cmd === "close-brain") {
+      closeBrainDrawer();
+    } else if (cmd === "brain-scope" && detail.arg) {
+      setBrainScope(String(detail.arg).trim().toLowerCase());
     } else if (cmd === "focus-prompt") {
       dom.promptInput.focus();
     } else if (cmd === "reload") {

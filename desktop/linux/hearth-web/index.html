@@ -87,7 +87,18 @@
             </button>
 
             <div class="pop-divider"></div>
-            <div class="pop-section-label">AitherMesh</div>
+            <div class="pop-section-label">AitherMesh &amp; Extensions</div>
+            <button type="button" class="pop-item" data-cmd="open-extensions" role="menuitem">
+              <span class="pop-ico">✦</span><span>Extensions &amp; Shop</span>
+            </button>
+            <button type="button" class="pop-item" data-cmd="open-brain" role="menuitem">
+              <span class="pop-ico">🧠</span><span>Two-Tier Brain Search</span>
+            </button>
+            <div class="pop-scope-row" role="group" aria-label="Brain memory scope">
+              <button type="button" class="pop-scope-btn" data-brain-scope="personal" title="Search Personal private spaces only">🔒 Personal</button>
+              <button type="button" class="pop-scope-btn" data-brain-scope="company" title="Search shared Company Brain only">🏢 Company</button>
+              <button type="button" class="pop-scope-btn active" data-brain-scope="both" title="Search both Personal and Company scopes">✦ Both</button>
+            </div>
             <button type="button" class="pop-item" data-cmd="toggle-mesh" role="menuitem">
               <span class="pop-ico">◈</span><span>AitherMesh &amp; Models</span>
             </button>
@@ -176,6 +187,87 @@
       <div id="privacy-caption" class="privacy-caption">100% local · No account · Yours</div>
     </footer>
   </main>
+
+  <!-- OLED Extensions & AitherShop Drawer (hidden on empty seed until opened) -->
+  <aside id="ext-drawer" class="hearth-drawer" aria-label="Extensions and AitherShop" hidden>
+    <div class="drawer-head">
+      <div class="drawer-title-group">
+        <div class="drawer-title">✦ Extensions &amp; AitherShop</div>
+        <div class="drawer-sub">Packs, skills, agents, apps &amp; hardware-adaptive models</div>
+      </div>
+      <button type="button" id="btn-ext-close" class="drawer-close" title="Close (Esc)" aria-label="Close Extensions drawer">×</button>
+    </div>
+
+    <div id="ext-tabs" class="drawer-tabs" role="tablist">
+      <button type="button" class="drawer-tab active" data-ext-tab="packs" role="tab" aria-selected="true">Packs</button>
+      <button type="button" class="drawer-tab" data-ext-tab="skills" role="tab" aria-selected="false">Skills</button>
+      <button type="button" class="drawer-tab" data-ext-tab="agents" role="tab" aria-selected="false">Agents</button>
+      <button type="button" class="drawer-tab" data-ext-tab="shop" role="tab" aria-selected="false">Shop</button>
+      <button type="button" class="drawer-tab" data-ext-tab="models" role="tab" aria-selected="false">Hardware Models</button>
+    </div>
+
+    <div id="ext-search-row" class="drawer-search-row">
+      <input id="ext-search" class="drawer-search" type="text" placeholder="Filter packs, skills, agents, or AitherShop…" aria-label="Filter extensions" />
+      <button type="button" id="btn-ext-refresh" class="drawer-mini-btn" title="Refresh">↻</button>
+    </div>
+
+    <div id="ext-list" class="drawer-body"></div>
+
+    <div id="ext-posture-pane" class="drawer-body" hidden>
+      <div id="posture-summary-card" class="posture-card">
+        <div class="posture-top">
+          <div>
+            <div class="posture-kicker">Hardware-Adaptive Inference</div>
+            <div id="posture-hw-title" class="posture-title">Probing GPU &amp; RAM…</div>
+          </div>
+          <span id="posture-active-badge" class="ext-badge">auto</span>
+        </div>
+        <div id="posture-hw-meta" class="posture-meta">Checking VRAM, system memory, and local GGUF weights…</div>
+        <div class="posture-actions">
+          <button type="button" id="btn-posture-autotune" class="drawer-primary-btn">⚡ Auto-Tune for This Hardware</button>
+          <button type="button" id="btn-posture-dryrun" class="drawer-ghost-btn">Preview Plan</button>
+        </div>
+      </div>
+      <div id="posture-models-list" class="posture-models-list"></div>
+    </div>
+  </aside>
+
+  <!-- OLED Two-Tier Brain Drawer (Personal <-> Company with fail-closed promote gate) -->
+  <aside id="brain-drawer" class="hearth-drawer" aria-label="Aither Two-Tier Brain" hidden>
+    <div class="drawer-head">
+      <div class="drawer-title-group">
+        <div class="drawer-title">✦ Aither Brain</div>
+        <div class="drawer-sub">Two-tier Personal &amp; Company memory · Zero silent leakage</div>
+      </div>
+      <span id="brain-status-pill" class="ext-badge">checking</span>
+      <button type="button" id="btn-brain-close" class="drawer-close" title="Close (Esc)" aria-label="Close Brain drawer">×</button>
+    </div>
+
+    <div id="brain-scope-bar" class="brain-scope-bar" role="group" aria-label="Two-tier memory scope">
+      <button type="button" class="brain-scope-pill" data-brain-scope="personal">🔒 Personal</button>
+      <button type="button" class="brain-scope-pill" data-brain-scope="company">🏢 Company</button>
+      <button type="button" class="brain-scope-pill active" data-brain-scope="both">✦ Both</button>
+    </div>
+
+    <form id="brain-search-form" class="drawer-search-row" autocomplete="off">
+      <input id="brain-search-input" class="drawer-search" type="text" placeholder="Search Personal spaces &amp; Company knowledge…" aria-label="Search Aither Brain" />
+      <button type="submit" class="drawer-primary-btn drawer-search-go">Search</button>
+    </form>
+
+    <div id="brain-confirm-bar" class="brain-confirm-bar" hidden>
+      <div class="brain-confirm-title">🏢 Share to Company Brain?</div>
+      <div id="brain-confirm-desc" class="brain-confirm-desc"></div>
+      <div class="brain-confirm-note">Requires explicit confirmation. Your Personal copy stays private; a curated team copy is published with provenance.</div>
+      <div class="brain-confirm-actions">
+        <button type="button" id="btn-brain-confirm-yes" class="drawer-primary-btn">Confirm Share</button>
+        <button type="button" id="btn-brain-confirm-no" class="drawer-ghost-btn">Cancel</button>
+      </div>
+    </div>
+
+    <div id="brain-results" class="drawer-body"></div>
+  </aside>
+
+  <div id="hearth-toast" class="hearth-toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/hearth.js" defer></script>
 </body>

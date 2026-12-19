@@ -23,19 +23,26 @@ Exposes a Unix control socket ($XDG_RUNTIME_DIR/awnix-uprize-desktop.sock) suppo
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 import ctypes
+import hashlib
 import html
 import http.server
 import importlib.machinery
 import importlib.util
+import inspect
+import io
 import json
 import math
 import mimetypes
 import os
 import re
+import secrets
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import threading
@@ -1177,6 +1184,914 @@ def _probe_url_health(url: str, timeout: float = 0.8) -> Tuple[bool, int, str]:
         return (False, 0, "Not running locally")
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# Checkpoint 1 Platform Bridge — M1 Extensions/Posture · M2 Two-Tier Brain · M3 Enterprise
+# Loopback-only (Host + Origin + Sec-Fetch-Site guarded) JSON endpoints that adapt to the
+# local `awnix_extensions_api.py`, `awnix_enterprise_stack.py`, and AitherNexus (:8225).
+# Every endpoint degrades gracefully (never 404s) when a backend is not installed/offline.
+# ═══════════════════════════════════════════════════════════════════════════
+
+NEXUS_BASE_URL = os.environ.get("AITHER_NEXUS_URL", "http://127.0.0.1:8225").rstrip("/")
+EXTENSIONS_MODULE = "awnix_extensions_api"
+ENTERPRISE_MODULE = "awnix_enterprise_stack"
+PLATFORM_API_PREFIXES = ("/api/extensions", "/api/posture", "/api/brain/", "/api/enterprise/")
+ZEROAUTHY_CALLBACK_PATH = "/api/enterprise/zeroauthy/callback"
+EXTENSION_KINDS = frozenset({"all", "packs", "skills", "agents", "shop"})
+EXTENSION_ACTIONS = frozenset({"install", "enable", "disable", "remove", "update", "info"})
+EXTENSION_ACTION_ALIASES = {"uninstall": "remove", "delete": "remove", "upgrade": "update"}
+BRAIN_SCOPES = ("personal", "company")
+PLATFORM_MAX_BODY = 16384
+PLATFORM_MAX_IMPORT_BODY = 1_048_576
+PLATFORM_MAX_IMPORT_RECORDS = 5000
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$")
+_SAFE_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_SAFE_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
+_SAFE_SCOPE_RE = re.compile(r"^[A-Za-z0-9 ._:/-]{1,200}$")
+_SAFE_ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_PLATFORM_MOD_CACHE: Dict[str, Tuple[str, float, Any]] = {}
+_PLATFORM_MOD_ERRORS: Dict[str, str] = {}
+_PLATFORM_MOD_LOCK = threading.Lock()
+
+
+def is_platform_api_path(path: str) -> bool:
+    p = str(path or "")
+    return any(p == pre.rstrip("/") or p.startswith(pre) for pre in PLATFORM_API_PREFIXES)
+
+
+def is_loopback_origin(origin: str) -> bool:
+    """Platform data (personal brain, CRM, identity) is served ONLY to loopback origins."""
+    parsed = urllib.parse.urlparse(str(origin or "").strip())
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def is_loopback_host_header(host: str) -> bool:
+    """Reject DNS-rebinding attempts: the Host header must name a loopback address."""
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        name = raw[1:].split("]", 1)[0]
+    else:
+        name = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    return name in _LOOPBACK_HOSTS
+
+
+def check_platform_request(path: str, header_get: Callable[[str], Optional[str]]) -> Optional[Tuple[int, str]]:
+    """Return (status, error) if a platform request must be refused, else None."""
+    if path == ZEROAUTHY_CALLBACK_PATH:
+        return None  # Top-level IdP redirect; protected by single-use PKCE state instead.
+    if not is_loopback_host_header(header_get("Host") or ""):
+        return (403, "Forbidden host")
+    if (header_get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+        return (403, "Forbidden origin")
+    origin = (header_get("Origin") or "").strip()
+    if origin and not is_loopback_origin(origin):
+        return (403, "Forbidden origin")
+    return None
+
+
+def _platform_lib_dirs(home: Optional[Path] = None) -> List[Path]:
+    h = home or Path.home()
+    dirs: List[Path] = []
+    env_dir = os.environ.get("AWNIX_PLATFORM_LIB_DIR", "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    dirs.extend([Path(__file__).resolve().parent, h / ".local" / "bin", h / ".local" / "lib" / "awnix"])
+    out: List[Path] = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def load_platform_module(stem: str, *, home: Optional[Path] = None) -> Optional[Any]:
+    """Load a sibling/installed stdlib platform helper module by stem (cached by path + mtime)."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,63}", str(stem or "")):
+        return None
+    cand: Optional[Path] = None
+    for d in _platform_lib_dirs(home):
+        p = d / f"{stem}.py"
+        if p.is_file():
+            cand = p
+            break
+    if cand is None:
+        return None
+    try:
+        mtime = cand.stat().st_mtime
+    except OSError:
+        return None
+    with _PLATFORM_MOD_LOCK:
+        hit = _PLATFORM_MOD_CACHE.get(stem)
+        if hit is not None and hit[0] == str(cand) and hit[1] == mtime:
+            return hit[2]
+        try:
+            loader = importlib.machinery.SourceFileLoader(f"_awnix_uprize_{stem}", str(cand))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            if spec is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+        except Exception as exc:
+            _PLATFORM_MOD_ERRORS[stem] = f"{type(exc).__name__}: {exc}"[:300]
+            return None
+        _PLATFORM_MOD_CACHE[stem] = (str(cand), mtime, mod)
+        _PLATFORM_MOD_ERRORS.pop(stem, None)
+        return mod
+
+
+def _call_adaptive(
+    fn: Callable[..., Any],
+    *,
+    positional: Tuple[Any, ...] = (),
+    named: Optional[Dict[str, Any]] = None,
+    payload_fallback: Any = None,
+) -> Any:
+    """Call `fn` passing only the keyword arguments its signature accepts (alias-tolerant)."""
+    named = dict(named or {})
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*positional, **named)
+    params = list(sig.parameters.values())
+    pos_kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    pos_params = [p for p in params if p.kind in pos_kinds]
+    args = list(positional)
+    consumed = {p.name for p in pos_params[: len(args)]}
+    kwargs = {
+        k: v
+        for k, v in named.items()
+        if k not in consumed and k in sig.parameters and sig.parameters[k].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
+    bound = consumed | set(kwargs)
+    remaining = pos_params[len(args):]
+    missing = [p for p in remaining if p.default is inspect.Parameter.empty and p.name not in bound]
+    if missing and payload_fallback is not None and remaining and missing[0] is remaining[0] and len(missing) == 1:
+        args.append(payload_fallback)
+        kwargs.pop(missing[0].name, None)
+    return fn(*args, **kwargs)
+
+
+def platform_invoke(
+    stem: str,
+    fn_names: Tuple[str, ...],
+    *,
+    positional: Tuple[Any, ...] = (),
+    named: Optional[Dict[str, Any]] = None,
+    payload_fallback: Any = None,
+) -> Dict[str, Any]:
+    """Invoke the first available function of a platform module; never raises."""
+    mod = load_platform_module(stem)
+    if mod is None:
+        detail = _PLATFORM_MOD_ERRORS.get(stem) or f"{stem}.py is not installed on this desktop yet"
+        return {"ok": False, "available": False, "error": f"{stem}_unavailable", "detail": detail}
+    fn: Optional[Callable[..., Any]] = None
+    for name in fn_names:
+        cand = getattr(mod, name, None)
+        if callable(cand):
+            fn = cand
+            break
+    if fn is None:
+        return {"ok": False, "available": True, "error": "unsupported", "detail": f"{stem} lacks {'/'.join(fn_names)}"}
+    try:
+        res = _call_adaptive(fn, positional=positional, named=named, payload_fallback=payload_fallback)
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": "backend_error", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"ok": True, "available": True, "result": res}
+
+
+def _platform_payload(inv: Dict[str, Any], list_key: str = "items") -> Tuple[int, Dict[str, Any]]:
+    """Normalize a platform_invoke() envelope into (HTTP status, JSON body)."""
+    if not inv.get("ok"):
+        body = {k: v for k, v in inv.items() if k != "result"}
+        if not inv.get("available"):
+            return 503, body
+        return (400 if inv.get("error") == "unsupported" else 502), body
+    res = inv.get("result")
+    if isinstance(res, dict):
+        body = dict(res)
+        body.setdefault("ok", True)
+        body["available"] = True
+        return (200 if body.get("ok") is not False else 400), body
+    if isinstance(res, (list, tuple)):
+        return 200, {"ok": True, "available": True, list_key: list(res)}
+    return 200, {"ok": True, "available": True, "result": res}
+
+
+def _empty_platform_list(inv: Dict[str, Any], list_key: str) -> Dict[str, Any]:
+    """Offline/uninstalled list endpoints return an empty, explainable 200 instead of an error."""
+    return {
+        "ok": True,
+        "available": False,
+        list_key: [],
+        "error": inv.get("error", ""),
+        "detail": inv.get("detail", ""),
+    }
+
+
+def _http_json_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    form: Optional[Dict[str, str]] = None,
+    timeout: float = 3.0,
+    max_bytes: int = 2_000_000,
+) -> Tuple[int, Dict[str, Any]]:
+    """Small stdlib JSON client (loopback https may use the internal self-signed CA)."""
+    headers = {"Accept": "application/json"}
+    data: Optional[bytes] = None
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    parsed = urllib.parse.urlparse(url)
+    ctx: Optional[ssl.SSLContext] = None
+    if parsed.scheme == "https" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            code = int(getattr(resp, "status", 200))
+            raw = resp.read(max_bytes)
+    except urllib.error.HTTPError as he:
+        code = int(he.code)
+        try:
+            raw = he.read(65536)
+        except Exception:
+            raw = b""
+    except Exception as exc:
+        return 0, {"ok": False, "error": "unreachable", "detail": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        doc = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+    except ValueError:
+        doc = {"raw": raw[:400].decode("utf-8", errors="replace")}
+    if not isinstance(doc, dict):
+        doc = {"items": doc}
+    return code, doc
+
+
+def nexus_request(method: str, path: str, body: Optional[Dict[str, Any]] = None, *, timeout: float = 3.0) -> Tuple[int, Dict[str, Any]]:
+    return _http_json_request(f"{NEXUS_BASE_URL}{path}", method=method, body=body, timeout=timeout)
+
+
+def normalize_brain_scopes(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        items = [s.strip().lower() for s in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(s).strip().lower() for s in raw]
+    else:
+        items = []
+    if any(s in ("both", "all", "*") for s in items):
+        return list(BRAIN_SCOPES)
+    scopes = [s for s in BRAIN_SCOPES if s in items]
+    return scopes or ["personal"]
+
+
+def brain_status() -> Dict[str, Any]:
+    code, doc = nexus_request("GET", "/api/nexus/scopes", timeout=1.5)
+    if code == 404:
+        code, doc = nexus_request("GET", "/health", timeout=1.5)
+    online = code == 200 and doc.get("ok", True) is not False
+    counts = doc.get("counts") if isinstance(doc.get("counts"), dict) else {}
+    return {
+        "ok": True,
+        "online": online,
+        "url": NEXUS_BASE_URL,
+        "scopes": list(BRAIN_SCOPES),
+        "counts": {"personal": int(counts.get("personal") or 0), "company": int(counts.get("company") or 0)},
+        "workspaces": doc.get("workspaces") if isinstance(doc.get("workspaces"), list) else [],
+        "detail": "AitherNexus online" if online else f"AitherNexus offline ({doc.get('detail') or f'HTTP {code}'})",
+    }
+
+
+def brain_search(query: str, scopes: List[str], *, workspace_id: str = "", limit: int = 20) -> Tuple[int, Dict[str, Any]]:
+    q = str(query or "").strip()[:500]
+    if not q:
+        return 400, {"ok": False, "error": "query_required"}
+    payload: Dict[str, Any] = {"query": q, "scopes": scopes, "limit": max(1, min(int(limit or 20), 100))}
+    if workspace_id:
+        payload["workspace_id"] = workspace_id
+    code, doc = nexus_request("POST", "/api/nexus/search", payload, timeout=4.0)
+    if code == 0:
+        return 503, {"ok": False, "online": False, "error": "nexus_offline", "detail": doc.get("detail", ""), "results": []}
+    raw_hits = doc.get("results") or doc.get("hits") or doc.get("items") or []
+    results: List[Dict[str, Any]] = []
+    for h in raw_hits if isinstance(raw_hits, list) else []:
+        if not isinstance(h, dict):
+            continue
+        item = dict(h)
+        item.setdefault("scope", "personal")
+        item.setdefault("visibility", "private" if item.get("scope") == "personal" else "team")
+        item.setdefault("source_app", item.get("source") or "nexus")
+        results.append(item)
+    out = {k: v for k, v in doc.items() if k not in ("results", "hits", "items")}
+    out.update({"ok": 200 <= code < 300 and doc.get("ok", True) is not False, "online": True, "scopes": scopes, "results": results})
+    return (code if code else 502), out
+
+
+def brain_promote(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Two-step, fail-closed promotion proxy (AitherNexus enforces the gate; status codes pass through).
+
+    Step 1 `{memory_id[, request_decision]}` -> HTTP 428 {promote_token, preview}.
+    Step 2 `{memory_id, promote_token, confirm: true}` or `{memory_id, decision_id}` -> 200.
+    The bridge never sends `confirm: true` without a promote_token.
+    """
+    mid = str(body.get("memory_id") or body.get("id") or "").strip()
+    if not _SAFE_ID_RE.fullmatch(mid):
+        return 400, {"ok": False, "error": "invalid_memory_id"}
+    fwd: Dict[str, Any] = {"memory_id": mid}
+    token = str(body.get("promote_token") or "").strip()
+    decision_id = str(body.get("decision_id") or "").strip()
+    if body.get("confirm") is True:
+        if not token or len(token) > 512:
+            return 409, {"ok": False, "error": "promote_token_required", "detail": "Request a preview first (step 1)."}
+        fwd.update({"promote_token": token, "confirm": True})
+    elif decision_id:
+        if not _SAFE_ID_RE.fullmatch(decision_id):
+            return 400, {"ok": False, "error": "invalid_decision_id"}
+        fwd["decision_id"] = decision_id
+    elif body.get("request_decision") is True:
+        fwd["request_decision"] = True
+    for k in ("workspace_id", "reason"):
+        v = body.get(k)
+        if isinstance(v, str) and v.strip():
+            fwd[k] = v.strip()[:400]
+    code, doc = nexus_request("POST", "/api/nexus/promote", fwd, timeout=6.0)
+    if code == 0:
+        return 503, {"ok": False, "error": "nexus_offline", "detail": doc.get("detail", "")}
+    doc.setdefault("ok", 200 <= code < 300)
+    return code, doc
+
+
+def collect_enterprise_status() -> Dict[str, Any]:
+    za_url = os.environ.get("ZEROAUTHY_URL", "https://127.0.0.1:8443").rstrip("/")
+    sc_url = os.environ.get("SALESCOMPEL_URL", "http://127.0.0.1:8080").rstrip("/")
+    inv = platform_invoke(ENTERPRISE_MODULE, ("get_enterprise_status",), named={"zeroauthy_url": za_url, "salescompel_url": sc_url})
+    if inv.get("ok") and isinstance(inv.get("result"), dict):
+        out: Dict[str, Any] = {"ok": True, "available": True, **inv["result"]}
+    else:
+        za_code, za_doc = _http_json_request(f"{za_url}/.well-known/openid-configuration", timeout=1.5, max_bytes=65536)
+        sc_ok, sc_st, sc_det = _probe_url_health(f"{sc_url}/healthz", timeout=1.0)
+        out = {
+            "ok": True,
+            "available": False,
+            "mode": "live-salescompel" if sc_ok else "probe-only",
+            "detail": inv.get("detail", ""),
+            "zeroauthy": {
+                "url": za_url,
+                "healthy": za_code == 200 and bool(za_doc.get("issuer")),
+                "status": za_code,
+                "issuer": str(za_doc.get("issuer") or ""),
+            },
+            "salescompel": {"url": sc_url, "healthy": sc_ok, "status": sc_st, "detail": sc_det},
+        }
+    out["zeroauthy_session"] = zeroauthy_session_public()
+    return out
+
+
+# ── ZeroAuthy OIDC Discovery + PKCE (tokens stay in-process; never returned to the web UI) ──
+_ZA_PENDING: Dict[str, Dict[str, Any]] = {}
+_ZA_SESSION: Dict[str, Any] = {}
+_ZA_LOCK = threading.Lock()
+_ZA_PENDING_TTL = 600.0
+
+
+def validate_issuer_url(raw: str) -> Optional[str]:
+    s = str(raw or "").strip().rstrip("/")
+    if not s or len(s) > 256:
+        return None
+    p = urllib.parse.urlparse(s)
+    host = (p.hostname or "").lower()
+    if not host or p.username or p.password or p.query or p.fragment:
+        return None
+    if p.scheme == "https" or (p.scheme == "http" and host in _LOOPBACK_HOSTS):
+        return s
+    return None
+
+
+def zeroauthy_discover(issuer: str) -> Dict[str, Any]:
+    iss = validate_issuer_url(issuer)
+    if iss is None:
+        return {"ok": False, "error": "invalid_issuer", "detail": "Use https://… or a loopback http:// issuer URL"}
+    code, doc = _http_json_request(f"{iss}/.well-known/openid-configuration", timeout=3.0, max_bytes=131072)
+    if code != 200 or not doc.get("authorization_endpoint") or not doc.get("token_endpoint"):
+        return {"ok": False, "issuer": iss, "error": "discovery_failed", "status": code, "detail": doc.get("detail") or f"HTTP {code}"}
+    methods = doc.get("code_challenge_methods_supported") or []
+    return {
+        "ok": True,
+        "issuer": str(doc.get("issuer") or iss),
+        "configured_issuer": iss,
+        "authorization_endpoint": str(doc.get("authorization_endpoint")),
+        "token_endpoint": str(doc.get("token_endpoint")),
+        "jwks_uri": str(doc.get("jwks_uri") or ""),
+        "userinfo_endpoint": str(doc.get("userinfo_endpoint") or ""),
+        "end_session_endpoint": str(doc.get("end_session_endpoint") or ""),
+        "scopes_supported": list(doc.get("scopes_supported") or [])[:40],
+        "response_types_supported": list(doc.get("response_types_supported") or [])[:20],
+        "grant_types_supported": list(doc.get("grant_types_supported") or [])[:20],
+        "code_challenge_methods_supported": list(methods)[:10],
+        "pkce_s256": "S256" in methods,
+    }
+
+
+def _pkce_challenge(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+
+
+def _decode_jwt_claims_unverified(token: str) -> Dict[str, Any]:
+    """Display-only claim peek (signature is verified by the IdP token exchange, not here)."""
+    try:
+        seg = str(token or "").split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        doc = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8", errors="replace"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def zeroauthy_pkce_start(issuer: str, client_id: str, scope: str, redirect_uri: str) -> Dict[str, Any]:
+    cid = str(client_id or "uprizeos-desktop").strip()
+    scp = str(scope or "openid profile email").strip()
+    if not _SAFE_CLIENT_ID_RE.fullmatch(cid):
+        return {"ok": False, "error": "invalid_client_id"}
+    if not _SAFE_SCOPE_RE.fullmatch(scp):
+        return {"ok": False, "error": "invalid_scope"}
+    disc = zeroauthy_discover(issuer)
+    if not disc.get("ok"):
+        return disc
+    auth_ep = disc["authorization_endpoint"]
+    if validate_issuer_url(urllib.parse.urlunparse(urllib.parse.urlparse(auth_ep)._replace(query="", fragment=""))) is None:
+        return {"ok": False, "error": "insecure_authorization_endpoint"}
+    verifier = secrets.token_urlsafe(64)[:96]
+    state = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(16)
+    now = time.time()
+    with _ZA_LOCK:
+        for k in [k for k, v in _ZA_PENDING.items() if now - float(v.get("created", 0)) > _ZA_PENDING_TTL]:
+            _ZA_PENDING.pop(k, None)
+        _ZA_PENDING[state] = {
+            "created": now,
+            "verifier": verifier,
+            "nonce": nonce,
+            "client_id": cid,
+            "scope": scp,
+            "redirect_uri": redirect_uri,
+            "issuer": disc["issuer"],
+            "token_endpoint": disc["token_endpoint"],
+        }
+    query = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": cid,
+        "redirect_uri": redirect_uri,
+        "scope": scp,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": _pkce_challenge(verifier),
+        "code_challenge_method": "S256",
+    })
+    sep = "&" if "?" in auth_ep else "?"
+    return {"ok": True, "authorize_url": f"{auth_ep}{sep}{query}", "state": state, "redirect_uri": redirect_uri, "issuer": disc["issuer"]}
+
+
+def zeroauthy_pkce_complete(state: str, code: str, error: str = "") -> Dict[str, Any]:
+    with _ZA_LOCK:
+        pend = _ZA_PENDING.pop(str(state or ""), None)
+    if not pend or time.time() - float(pend.get("created", 0)) > _ZA_PENDING_TTL:
+        return {"ok": False, "error": "unknown_or_expired_state"}
+    if error:
+        return {"ok": False, "error": "authorization_denied", "detail": str(error)[:200]}
+    if not code or len(code) > 2048:
+        return {"ok": False, "error": "missing_code"}
+    t_code, tok = _http_json_request(
+        pend["token_endpoint"],
+        method="POST",
+        form={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": pend["redirect_uri"],
+            "client_id": pend["client_id"],
+            "code_verifier": pend["verifier"],
+        },
+        timeout=6.0,
+        max_bytes=262144,
+    )
+    if t_code != 200 or not tok.get("access_token"):
+        return {"ok": False, "error": "token_exchange_failed", "status": t_code, "detail": str(tok.get("error_description") or tok.get("error") or tok.get("detail") or "")[:200]}
+    claims = _decode_jwt_claims_unverified(str(tok.get("id_token") or ""))
+    if claims.get("nonce") and claims.get("nonce") != pend["nonce"]:
+        return {"ok": False, "error": "nonce_mismatch"}
+    try:
+        expires_in = max(0, int(tok.get("expires_in") or 3600))
+    except (TypeError, ValueError):
+        expires_in = 3600
+    with _ZA_LOCK:
+        _ZA_SESSION.clear()
+        _ZA_SESSION.update({
+            "issuer": pend["issuer"],
+            "client_id": pend["client_id"],
+            "scope": str(tok.get("scope") or pend["scope"]),
+            "sub": str(claims.get("sub") or ""),
+            "email": str(claims.get("email") or ""),
+            "name": str(claims.get("name") or claims.get("preferred_username") or ""),
+            "issued_at": time.time(),
+            "expires_at": time.time() + expires_in,
+            "_access_token": str(tok.get("access_token")),
+            "_id_token": str(tok.get("id_token") or ""),
+        })
+    return {"ok": True, **zeroauthy_session_public()}
+
+
+def zeroauthy_session_public() -> Dict[str, Any]:
+    with _ZA_LOCK:
+        sess = dict(_ZA_SESSION)
+    active = bool(sess.get("_access_token")) and float(sess.get("expires_at") or 0) > time.time()
+    pub = {k: v for k, v in sess.items() if not k.startswith("_")}
+    pub["active"] = active
+    return pub
+
+
+def zeroauthy_logout() -> Dict[str, Any]:
+    with _ZA_LOCK:
+        _ZA_SESSION.clear()
+    return {"ok": True, "active": False}
+
+
+# ── SalesCompel CRM (live REST or sovereign SQLite ledger via awnix_enterprise_stack) ──
+
+def _clean_str(v: Any, max_len: int = 160) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", "", str(v if v is not None else "")).strip()[:max_len]
+
+
+def sanitize_deal_payload(body: Dict[str, Any], *, partial: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
+    out: Dict[str, Any] = {}
+    name = _clean_str(body.get("name") or body.get("title"))
+    if name:
+        out["name"] = name
+    elif not partial:
+        return None, "name_required"
+    if "amount" in body and body.get("amount") not in (None, ""):
+        try:
+            amt = float(body.get("amount"))
+        except (TypeError, ValueError):
+            return None, "invalid_amount"
+        if not math.isfinite(amt) or amt < 0 or amt > 1e12:
+            return None, "invalid_amount"
+        out["amount"] = round(amt, 2)
+    stage = _clean_str(body.get("stage"), 48).lower().replace(" ", "_")
+    if stage:
+        if not _SAFE_TOKEN_RE.fullmatch(stage):
+            return None, "invalid_stage"
+        out["stage"] = stage
+    for key in ("account", "account_name", "owner", "close_date", "notes"):
+        if body.get(key) not in (None, ""):
+            out[key] = _clean_str(body.get(key), 600 if key == "notes" else 160)
+    if body.get("account_id") not in (None, ""):
+        aid = _clean_str(body.get("account_id"), 128)
+        if not _SAFE_ID_RE.fullmatch(aid):
+            return None, "invalid_account_id"
+        out["account_id"] = aid
+    if partial and not out:
+        return None, "empty_patch"
+    return out, ""
+
+
+def parse_salesforce_import(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Accept {records: [...]}, {json: "<json array>"}, or {csv: "<Salesforce CSV export>"}."""
+    recs: Any = body.get("records")
+    if not isinstance(recs, list):
+        raw_json = body.get("json")
+        if isinstance(raw_json, str) and raw_json.strip():
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError:
+                parsed = []
+            recs = parsed.get("records") if isinstance(parsed, dict) else parsed
+    if not isinstance(recs, list):
+        raw_csv = body.get("csv")
+        recs = []
+        if isinstance(raw_csv, str) and raw_csv.strip():
+            reader = csv.DictReader(io.StringIO(raw_csv.lstrip("\ufeff")))
+            for row in reader:
+                if len(recs) >= PLATFORM_MAX_IMPORT_RECORDS:
+                    break
+                clean = {_clean_str(k, 80): _clean_str(v, 600) for k, v in (row or {}).items() if k}
+                if any(clean.values()):
+                    recs.append(clean)
+    return [r for r in recs if isinstance(r, dict)][:PLATFORM_MAX_IMPORT_RECORDS]
+
+
+def _enterprise_urls() -> Dict[str, str]:
+    return {
+        "salescompel_url": os.environ.get("SALESCOMPEL_URL", "http://127.0.0.1:8080").rstrip("/"),
+        "zeroauthy_url": os.environ.get("ZEROAUTHY_URL", "https://127.0.0.1:8443").rstrip("/"),
+    }
+
+
+def _normalize_bead_status(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("in_progress", "active", "running", "working", "negotiation", "proposal", "busy"):
+        return "in_progress"
+    if s in ("blocked", "error", "failed", "closed_lost", "lost"):
+        return "blocked"
+    if s in ("done", "closed", "closed_won", "won", "complete", "completed"):
+        return "done"
+    return "open"
+
+
+def normalize_bead_node(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    nid = _clean_str(raw.get("id"), 128)
+    if not nid:
+        return None
+    node: Dict[str, Any] = {
+        "id": nid,
+        "title": _clean_str(raw.get("title") or raw.get("label") or raw.get("name") or nid, 200),
+        "cluster": _clean_str(raw.get("cluster") or raw.get("role") or raw.get("group") or raw.get("kind") or raw.get("type") or "agent", 48).lower(),
+        "status": _normalize_bead_status(raw.get("status") or raw.get("state") or raw.get("stage")),
+        "source": _clean_str(raw.get("source") or raw.get("scope") or "enterprise", 48),
+    }
+    for key in ("assignee", "scope", "stage", "amount", "account", "workspace_id", "kind"):
+        if raw.get(key) not in (None, ""):
+            node[key] = raw.get(key) if key == "amount" else _clean_str(raw.get(key), 160)
+    return node
+
+
+def collect_platform_agents_graph() -> Dict[str, Any]:
+    """Local agent constellation merged with live SalesCompel deal beads + Company Workforce."""
+    base = _collect_local_agents_graph()
+    nodes: List[Dict[str, Any]] = list(base.get("nodes") or [])
+    edges: List[Dict[str, Any]] = list(base.get("edges") or [])
+    inv = platform_invoke(ENTERPRISE_MODULE, ("get_beadspace_enterprise_graph",))
+    ent = inv.get("result") if inv.get("ok") else None
+    if not isinstance(ent, dict):
+        return {**base, "nodes": nodes, "edges": edges, "enterprise": {"available": bool(inv.get("available")), "detail": inv.get("detail", "")}}
+    seen = {str(n.get("id")) for n in nodes}
+    for raw in ent.get("nodes") or []:
+        node = normalize_bead_node(raw)
+        if node and node["id"] not in seen:
+            seen.add(node["id"])
+            nodes.append(node)
+    for raw in ent.get("edges") or []:
+        if not isinstance(raw, dict):
+            continue
+        a = _clean_str(raw.get("from") or raw.get("source"), 128)
+        b = _clean_str(raw.get("to") or raw.get("target"), 128)
+        if a and b:
+            edges.append({"from": a, "to": b, "kind": _clean_str(raw.get("kind") or raw.get("type") or raw.get("label") or "link", 32)})
+    summary = ent.get("summary") if isinstance(ent.get("summary"), dict) else {}
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "live": True,
+        "summary": summary,
+        "enterprise": {"available": True, "mode": str(ent.get("mode") or summary.get("mode") or "")},
+    }
+
+
+def platform_route(
+    method: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+    *,
+    bridge_port: int = 0,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Pure router for all Checkpoint 1 platform endpoints (unit-testable without sockets)."""
+    m = method.upper()
+
+    def q1(key: str, default: str = "") -> str:
+        vals = query.get(key) or []
+        return str(vals[0]) if vals else default
+
+    # ── M1: Extensions / AitherShop / Hardware posture ──
+    if path == "/api/extensions" and m == "GET":
+        kind = (q1("kind", "all") or "all").strip().lower()
+        if kind not in EXTENSION_KINDS:
+            return 400, {"ok": False, "error": "invalid_kind", "valid": sorted(EXTENSION_KINDS)}
+        inv = platform_invoke(EXTENSIONS_MODULE, ("list_extensions",), named={"kind": kind, "query": q1("q")[:120]})
+        if not inv.get("ok"):
+            return 200, {**_empty_platform_list(inv, "items"), "kind": kind}
+        code, out = _platform_payload(inv, "items")
+        out.setdefault("kind", kind)
+        return code, out
+    if path == "/api/extensions/action" and m == "POST":
+        kind = str(body.get("kind") or "").strip().lower()
+        item_id = str(body.get("id") or body.get("item_id") or "").strip()
+        action = str(body.get("action") or "").strip().lower()
+        action = EXTENSION_ACTION_ALIASES.get(action, action)
+        if kind not in EXTENSION_KINDS - {"all"}:
+            return 400, {"ok": False, "error": "invalid_kind"}
+        if not _SAFE_ID_RE.fullmatch(item_id):
+            return 400, {"ok": False, "error": "invalid_id"}
+        if action not in EXTENSION_ACTIONS:
+            return 400, {"ok": False, "error": "invalid_action", "valid": sorted(EXTENSION_ACTIONS)}
+        inv = platform_invoke(
+            EXTENSIONS_MODULE,
+            ("run_extension_action",),
+            positional=(kind, item_id, action),
+            named={"dry_run": body.get("dry_run") is True},
+        )
+        return _platform_payload(inv)
+    if path == "/api/posture" and m == "GET":
+        inv = platform_invoke(EXTENSIONS_MODULE, ("get_hardware_posture_plan",))
+        if not inv.get("ok"):
+            return 200, {**_empty_platform_list(inv, "postures"), "recommended": ""}
+        return _platform_payload(inv, "postures")
+    if path == "/api/posture" and m == "POST":
+        posture = str(body.get("posture") or "auto").strip().lower()
+        if not _SAFE_TOKEN_RE.fullmatch(posture):
+            return 400, {"ok": False, "error": "invalid_posture"}
+        inv = platform_invoke(
+            EXTENSIONS_MODULE,
+            ("apply_hardware_posture",),
+            named={"posture": posture, "dry_run": bool(body.get("dry_run", False))},
+        )
+        return _platform_payload(inv)
+
+    # ── M2: Two-Tier Personal ↔ Company Brain (AitherNexus :8225) ──
+    if path == "/api/brain/status" and m == "GET":
+        return 200, brain_status()
+    if path == "/api/brain/search" and m in ("GET", "POST"):
+        if m == "GET":
+            qtext, scopes, ws_id, lim = q1("q") or q1("query"), normalize_brain_scopes(q1("scopes", "personal")), q1("workspace_id"), q1("limit", "20")
+        else:
+            qtext = str(body.get("query") or body.get("q") or "")
+            scopes = normalize_brain_scopes(body.get("scopes") or body.get("scope") or "personal")
+            ws_id, lim = str(body.get("workspace_id") or ""), str(body.get("limit") or "20")
+        if ws_id and not _SAFE_ID_RE.fullmatch(ws_id):
+            return 400, {"ok": False, "error": "invalid_workspace_id"}
+        try:
+            lim_i = int(lim)
+        except ValueError:
+            lim_i = 20
+        return brain_search(qtext, scopes, workspace_id=ws_id, limit=lim_i)
+    if path == "/api/brain/promote" and m == "POST":
+        return brain_promote(body)
+
+    # ── M3: Enterprise (ZeroAuthy + SalesCompel + openAW) ──
+    if path == "/api/enterprise/status" and m == "GET":
+        return 200, collect_enterprise_status()
+    if path == "/api/enterprise/zeroauthy/discovery" and m == "GET":
+        issuer = q1("issuer") or q1("url") or _enterprise_urls()["zeroauthy_url"]
+        res = zeroauthy_discover(issuer)
+        return (200 if res.get("ok") else (400 if res.get("error") == "invalid_issuer" else 502)), res
+    if path == "/api/enterprise/zeroauthy/session" and m == "GET":
+        return 200, {"ok": True, **zeroauthy_session_public()}
+    if path == "/api/enterprise/zeroauthy/logout" and m == "POST":
+        return 200, zeroauthy_logout()
+    if path == "/api/enterprise/zeroauthy/pkce/start" and m == "POST":
+        if not bridge_port:
+            return 503, {"ok": False, "error": "bridge_port_unknown"}
+        redirect_uri = f"http://127.0.0.1:{int(bridge_port)}{ZEROAUTHY_CALLBACK_PATH}"
+        res = zeroauthy_pkce_start(
+            str(body.get("issuer") or _enterprise_urls()["zeroauthy_url"]),
+            str(body.get("client_id") or "uprizeos-desktop"),
+            str(body.get("scope") or "openid profile email"),
+            redirect_uri,
+        )
+        if res.get("ok") and body.get("open") is True:
+            argv = [str(_resolve_lbin("awnix-open-app")), res["authorize_url"]]
+            if not Path(argv[0]).is_file():
+                argv = ["xdg-open", res["authorize_url"]]
+            res["opened"] = bool((spawner or _spawn_detached)(argv))
+        return (200 if res.get("ok") else 400), res
+    if path == "/api/enterprise/zeroauthy/provision" and m == "POST":
+        org = str(body.get("org") or "acme").strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(org):
+            return 400, {"ok": False, "error": "invalid_org"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("provision_enterprise_demo_configs",),
+            named={"org": org, "dry_run": body.get("dry_run", True) is not False},
+        )
+        return _platform_payload(inv)
+    sc_prefix = "/api/enterprise/salescompel/"
+    if path.startswith(sc_prefix):
+        sub = path[len(sc_prefix):].strip("/")
+        urls = _enterprise_urls()
+        if sub == "deals" and m == "GET":
+            stage_q = q1("stage").strip().lower()
+            if stage_q and not _SAFE_TOKEN_RE.fullmatch(stage_q):
+                return 400, {"ok": False, "error": "invalid_stage"}
+            inv = platform_invoke(ENTERPRISE_MODULE, ("salescompel_list_deals",), named={"stage": stage_q or None})
+            if not inv.get("ok"):
+                return 200, _empty_platform_list(inv, "deals")
+            return _platform_payload(inv, "deals")
+        if sub == "deals" and m == "POST":
+            deal, err = sanitize_deal_payload(body)
+            if deal is None:
+                return 400, {"ok": False, "error": err}
+            inv = platform_invoke(
+                ENTERPRISE_MODULE,
+                ("salescompel_create_deal",),
+                named={"deal": deal},
+                payload_fallback=deal,
+            )
+            return _platform_payload(inv)
+        if sub.startswith("deals/") and sub.endswith("/share") and m == "POST":
+            # CRM deals are company records: index the server-side deal (never client text) into company scope.
+            deal_id = sub[len("deals/"):-len("/share")]
+            if not _SAFE_ID_RE.fullmatch(deal_id) or "/" in deal_id:
+                return 400, {"ok": False, "error": "invalid_deal_id"}
+            inv = platform_invoke(ENTERPRISE_MODULE, ("salescompel_list_deals",), named={"stage": None})
+            res = inv.get("result") if inv.get("ok") else None
+            rows = (res.get("deals") if isinstance(res, dict) else res) or []
+            deal = next((d for d in rows if isinstance(d, dict) and str(d.get("id")) == deal_id), None)
+            if deal is None:
+                return (503 if not inv.get("available") else 404), {"ok": False, "error": "deal_not_found", "detail": inv.get("detail", "")}
+            amount = deal.get("amount")
+            content = (
+                f"SalesCompel deal: {_clean_str(deal.get('name'), 160)}\n"
+                f"Account: {_clean_str(deal.get('account_name') or deal.get('account'), 160)}\n"
+                f"Stage: {_clean_str(deal.get('stage'), 48)} · Amount: {amount} {_clean_str(deal.get('currency') or 'USD', 8)}\n"
+                f"Close date: {_clean_str(deal.get('close_date'), 32)} · Owner: {_clean_str(deal.get('owner'), 80)}\n"
+                f"Notes: {_clean_str(deal.get('notes'), 600)}"
+            )
+            code, doc = nexus_request("POST", "/api/nexus/ingest", {
+                "title": f"Deal · {_clean_str(deal.get('name'), 160)}",
+                "content": content,
+                "scope": "company",
+                "visibility": "team",
+                "collection": "salescompel",
+                "kind": "deal",
+                "upsert_key": f"salescompel:deal:{deal_id}",
+                "tags": ["salescompel", "deal", _clean_str(deal.get("stage"), 48)],
+                "metadata": {"source_app": "salescompel", "deal_id": deal_id},
+            }, timeout=5.0)
+            if code == 0:
+                return 503, {"ok": False, "error": "nexus_offline", "detail": doc.get("detail", "")}
+            doc.setdefault("ok", 200 <= code < 300)
+            doc["deal_id"] = deal_id
+            return code, doc
+        if sub.startswith("deals/") and m == "PATCH":
+            deal_id = sub[len("deals/"):]
+            if not _SAFE_ID_RE.fullmatch(deal_id) or "/" in deal_id:
+                return 400, {"ok": False, "error": "invalid_deal_id"}
+            patch, err = sanitize_deal_payload(body, partial=True)
+            if patch is None:
+                return 400, {"ok": False, "error": err}
+            inv = platform_invoke(
+                ENTERPRISE_MODULE,
+                ("salescompel_update_deal",),
+                positional=(deal_id,),
+                named={"patch": patch},
+                payload_fallback=patch,
+            )
+            return _platform_payload(inv)
+        if sub == "accounts" and m == "GET":
+            inv = platform_invoke(ENTERPRISE_MODULE, ("salescompel_list_accounts",))
+            if not inv.get("ok"):
+                return 200, _empty_platform_list(inv, "accounts")
+            return _platform_payload(inv, "accounts")
+        if sub == "import" and m == "POST":
+            records = parse_salesforce_import(body)
+            if not records:
+                return 400, {"ok": False, "error": "no_records", "detail": "Provide records[], json, or csv"}
+            inv = platform_invoke(
+                ENTERPRISE_MODULE,
+                ("salescompel_import_salesforce", "import_salesforce"),
+                named={"records": records},
+                payload_fallback=records,
+            )
+            code, out = _platform_payload(inv)
+            out.setdefault("received", len(records))
+            return code, out
+        if sub == "seed" and m == "POST":
+            org = str(body.get("org") or "acme").strip().lower()
+            if not _SAFE_ORG_RE.fullmatch(org):
+                return 400, {"ok": False, "error": "invalid_org"}
+            inv = platform_invoke(ENTERPRISE_MODULE, ("salescompel_seed_demo",), named={"org": org})
+            return _platform_payload(inv)
+    return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def render_zeroauthy_callback_html(res: Dict[str, Any]) -> str:
+    ok = bool(res.get("ok"))
+    who = html.escape(str(res.get("email") or res.get("name") or res.get("sub") or ""))
+    msg = f"Signed in to ZeroAuthy{(' as ' + who) if who else ''}." if ok else f"Sign-in failed: {html.escape(str(res.get('error') or 'unknown'))}"
+    accent = "#10B981" if ok else "#F43F5E"
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><title>ZeroAuthy · UprizeOS</title>"
+        "<style>body{margin:0;display:grid;place-items:center;height:100vh;background:#030508;color:#F1F5F9;"
+        "font-family:Inter,system-ui,sans-serif}div{padding:28px 34px;border-radius:18px;background:#0C0E13;"
+        f"border:1px solid {accent}55;box-shadow:0 0 40px {accent}22}}b{{color:{accent}}}</style></head>"
+        f"<body><div><b>ZeroAuthy</b><p>{msg}</p><p style='color:#94A3B8;font-size:12px'>You can close this window "
+        "and return to UprizeOS.</p></div></body></html>"
+    )
+
+
+def _resolve_lbin(name: str) -> Path:
+    return Path.home() / ".local" / "bin" / name
+
+
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1205,15 +2120,73 @@ class UprizeLocalWebServer:
             def log_message(self, _fmt: str, *_args: Any) -> None:
                 return
 
-            def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
-                raw = json.dumps(payload).encode("utf-8")
+            def _send_json(self, payload: Dict[str, Any], code: int = 200, cors_origin: str = "*") -> None:
+                raw = json.dumps(payload, default=str).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                if cors_origin:
+                    self.send_header("Access-Control-Allow-Origin", cors_origin)
+                    if cors_origin != "*":
+                        self.send_header("Vary", "Origin")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _platform_dispatch(self, method: str) -> bool:
+                """Serve Checkpoint 1 platform endpoints (loopback-guarded). Returns True when handled."""
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path or "/"
+                if not is_platform_api_path(path):
+                    return False
+                origin = (self.headers.get("Origin") or "").strip()
+                cors = origin if (origin and is_loopback_origin(origin)) else ""
+                denied = check_platform_request(path, self.headers.get)
+                if denied is not None:
+                    self._send_json({"ok": False, "error": denied[1]}, code=denied[0], cors_origin="")
+                    return True
+                query = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+                if path == ZEROAUTHY_CALLBACK_PATH:
+                    if method != "GET":
+                        self._send_json({"ok": False, "error": "method_not_allowed"}, code=405, cors_origin="")
+                        return True
+                    res = zeroauthy_pkce_complete(
+                        (query.get("state") or [""])[0],
+                        (query.get("code") or [""])[0],
+                        (query.get("error") or [""])[0],
+                    )
+                    self._send_text(render_zeroauthy_callback_html(res), "text/html; charset=utf-8", code=200 if res.get("ok") else 400)
+                    return True
+                body: Dict[str, Any] = {}
+                if method in ("POST", "PATCH"):
+                    limit = PLATFORM_MAX_IMPORT_BODY if path.endswith("/salescompel/import") else PLATFORM_MAX_BODY
+                    try:
+                        length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        length = 0
+                    if length > limit:
+                        self._send_json({"ok": False, "error": "payload_too_large"}, code=413, cors_origin=cors)
+                        return True
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if length and "application/json" not in ctype:
+                        self._send_json({"ok": False, "error": "json_required"}, code=415, cors_origin=cors)
+                        return True
+                    raw = self.rfile.read(max(0, length)).decode("utf-8", errors="ignore") if length else ""
+                    try:
+                        parsed_body = json.loads(raw or "{}")
+                    except ValueError:
+                        self._send_json({"ok": False, "error": "Invalid JSON"}, code=400, cors_origin=cors)
+                        return True
+                    if not isinstance(parsed_body, dict):
+                        self._send_json({"ok": False, "error": "JSON object required"}, code=400, cors_origin=cors)
+                        return True
+                    body = parsed_body
+                try:
+                    code, payload = platform_route(method, path, query, body, bridge_port=outer.port)
+                except Exception as exc:  # never crash the bridge thread
+                    code, payload = 500, {"ok": False, "error": "bridge_error", "detail": f"{type(exc).__name__}: {exc}"[:200]}
+                self._send_json(payload, code=code, cors_origin=cors)
+                return True
 
             def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
                 raw = text.encode("utf-8")
@@ -1225,13 +2198,36 @@ class UprizeLocalWebServer:
                 self.wfile.write(raw)
 
             def do_OPTIONS(self) -> None:
+                parsed_o = urllib.parse.urlparse(self.path)
+                if is_platform_api_path(parsed_o.path or "/"):
+                    origin = (self.headers.get("Origin") or "").strip()
+                    if check_platform_request(parsed_o.path, self.headers.get) is not None or (origin and not is_loopback_origin(origin)):
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(204)
+                    if origin:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
                 self.end_headers()
 
+            def do_PATCH(self) -> None:
+                if not self._platform_dispatch("PATCH"):
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+
             def do_GET(self) -> None:
+                if self._platform_dispatch("GET"):
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
                 if path_clean == "/health":
@@ -1256,7 +2252,7 @@ class UprizeLocalWebServer:
                     })
                     return
                 if path_clean in ("/api/agents/graph", "/api/beadspace/graph"):
-                    self._send_json(_collect_local_agents_graph())
+                    self._send_json(collect_platform_agents_graph())
                     return
                 if path_clean == "/api/activity-rings":
                     self._send_json({
@@ -1350,6 +2346,8 @@ class UprizeLocalWebServer:
                 self.wfile.write(raw)
 
             def do_POST(self) -> None:
+                if self._platform_dispatch("POST"):
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 origin = (self.headers.get("Origin") or "").strip()
                 sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -2291,8 +3289,307 @@ def run_self_test() -> int:
     finally:
         srv.stop()
 
+    # 3. Checkpoint 1 platform bridge: M1 extensions/posture, M2 brain proxy, M3 enterprise + PKCE + guards
+    try:
+        checks["platform_bridge"] = _self_test_platform_bridge()
+        if not checks["platform_bridge"].get("ok"):
+            all_ok = False
+    except Exception as exc:
+        checks["platform_bridge"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        all_ok = False
+
     print(json.dumps({"ok": all_ok, "checks": checks}, indent=2))
     return 0 if all_ok else 1
+
+
+_FAKE_EXTENSIONS_MODULE = '''
+def list_extensions(kind="all", query="", home=None, *, refresh=False):
+    items = [
+        {"id": "aither.core", "name": "Aither Core", "kind": "pack", "status": "installed", "installed": True, "actions": ["disable", "update"]},
+        {"id": "web.research", "name": "Web Research", "kind": "skill", "status": "available", "installed": False, "actions": ["install"]},
+    ]
+    q = (query or "").lower()
+    return {"ok": True, "kind": kind, "query": query, "items": [i for i in items if q in i["name"].lower()]}
+
+def run_extension_action(kind, item_id, action, home=None, *, dry_run=False):
+    return {"ok": True, "kind": kind, "item_id": item_id, "action": action, "dry_run": dry_run}
+
+def get_hardware_posture_plan(home=None):
+    return {"ok": True, "recommended": "bonsai2-4b", "candidates": [{"posture": "bonsai2-4b", "fits": True}]}
+
+def apply_hardware_posture(posture="auto", dry_run=False):
+    return {"ok": True, "posture": posture, "dry_run": dry_run, "applied": not dry_run}
+'''
+
+_FAKE_ENTERPRISE_MODULE = '''
+_DEALS = []
+
+def get_enterprise_status(zeroauthy_url=None, salescompel_url=None, home=None):
+    return {"ok": True, "mode": "local-sovereign-ledger", "ledger": {"deals": len(_DEALS)}}
+
+def salescompel_list_deals(stage=None, home=None):
+    rows = [d for d in _DEALS if not stage or d.get("stage") == stage]
+    return {"ok": True, "mode": "local-sovereign-ledger", "deals": rows, "count": len(rows)}
+
+def salescompel_create_deal(deal, home=None):
+    d = dict(deal)
+    d["id"] = "d%d" % (len(_DEALS) + 1)
+    d.setdefault("stage", "prospecting")
+    _DEALS.append(d)
+    return {"ok": True, "deal": d}
+
+def salescompel_update_deal(deal_id, patch, home=None):
+    for d in _DEALS:
+        if d["id"] == deal_id:
+            d.update(patch)
+            return {"ok": True, "deal": d}
+    return {"ok": False, "error": "not_found"}
+
+def salescompel_list_accounts(home=None):
+    return {"ok": True, "accounts": [{"id": "a1", "name": "Acme"}]}
+
+def salescompel_import_salesforce(records, home=None):
+    return {"ok": True, "count": len(records), "first": records[0] if records else {}}
+
+def salescompel_seed_demo(org="acme", home=None):
+    return {"ok": True, "org": org, "count": 3}
+
+def get_beadspace_enterprise_graph(home=None):
+    return {
+        "ok": True,
+        "nodes": [{"id": "deal_d1", "title": "Acme Renewal", "cluster": "salescompel", "status": "negotiation", "kind": "deal", "amount": 42000}],
+        "edges": [{"from": "local_orchestrator", "to": "deal_d1", "kind": "tracks"}],
+        "summary": {"deals": 1, "mode": "local-sovereign-ledger"},
+    }
+'''
+
+
+def _self_test_platform_bridge() -> Dict[str, Any]:
+    """Exercise every platform endpoint against contract-shaped fakes (no real services touched)."""
+    global NEXUS_BASE_URL
+    import tempfile
+
+    fake_state: Dict[str, Any] = {}
+
+    class _FakeUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _json(self, code: int, doc: Dict[str, Any]) -> None:
+            raw = json.dumps(doc).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _body(self) -> bytes:
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+        def do_GET(self) -> None:
+            base_u = f"http://127.0.0.1:{self.server.server_address[1]}"
+            if self.path == "/api/nexus/scopes":
+                self._json(200, {"ok": True, "counts": {"personal": 3, "company": 1}, "workspaces": ["acme"]})
+            elif self.path == "/.well-known/openid-configuration":
+                self._json(200, {
+                    "issuer": base_u,
+                    "authorization_endpoint": f"{base_u}/authorize",
+                    "token_endpoint": f"{base_u}/token",
+                    "jwks_uri": f"{base_u}/jwks",
+                    "code_challenge_methods_supported": ["S256"],
+                })
+            else:
+                self._json(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            raw = self._body()
+            if self.path == "/api/nexus/search":
+                doc = json.loads(raw or b"{}")
+                fake_state["search"] = doc
+                self._json(200, {"ok": True, "results": [{"id": "m1", "text": "Q3 renewal notes", "scope": s} for s in doc.get("scopes", [])]})
+            elif self.path == "/api/nexus/ingest":
+                doc = json.loads(raw or b"{}")
+                fake_state["ingest"] = doc
+                self._json(200, {"ok": True, "id": "m9", "scope": doc.get("scope"), "upserted": False})
+            elif self.path == "/api/nexus/promote":
+                doc = json.loads(raw or b"{}")
+                fake_state.setdefault("promote", []).append(doc)
+                if doc.get("confirm") is True and doc.get("promote_token") == "tok123":
+                    self._json(200, {"ok": True, "memory": {"id": doc.get("memory_id"), "scope": "company"}, "receipt": "r1"})
+                else:
+                    self._json(428, {"status": "confirmation_required", "promote_token": "tok123", "expires_in_s": 120})
+            elif self.path == "/token":
+                form = urllib.parse.parse_qs(raw.decode("utf-8"))
+                verifier = (form.get("code_verifier") or [""])[0]
+                good = (
+                    (form.get("code") or [""])[0] == "authcode-1"
+                    and _pkce_challenge(verifier) == fake_state.get("challenge")
+                    and (form.get("grant_type") or [""])[0] == "authorization_code"
+                )
+                if not good:
+                    self._json(400, {"error": "invalid_grant"})
+                    return
+                claims = base64.urlsafe_b64encode(json.dumps({
+                    "sub": "u-1", "email": "ops@acme.test", "nonce": fake_state.get("nonce"),
+                }).encode()).decode().rstrip("=")
+                self._json(200, {"access_token": "at-secret", "id_token": f"e30.{claims}.sig", "expires_in": 900, "token_type": "Bearer"})
+            else:
+                self._json(404, {"ok": False})
+
+    upstream = _ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    up_base = f"http://127.0.0.1:{upstream.server_address[1]}"
+    prev_nexus = NEXUS_BASE_URL
+    prev_env = os.environ.get("AWNIX_PLATFORM_LIB_DIR")
+    td = tempfile.mkdtemp(prefix="awnix-uprize-platform-")
+    Path(td, f"{EXTENSIONS_MODULE}.py").write_text(_FAKE_EXTENSIONS_MODULE, encoding="utf-8")
+    Path(td, f"{ENTERPRISE_MODULE}.py").write_text(_FAKE_ENTERPRISE_MODULE, encoding="utf-8")
+    os.environ["AWNIX_PLATFORM_LIB_DIR"] = td
+    NEXUS_BASE_URL = up_base
+    srv = UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start()
+    origin = base.rstrip("/")
+
+    def _req(method: str, ep: str, payload: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, Any]]:
+        hdrs = {"Origin": origin}
+        if payload is not None:
+            hdrs["Content-Type"] = "application/json"
+        hdrs.update(headers or {})
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        r = urllib.request.Request(base + ep, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=5.0) as resp:
+                return int(resp.status), json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as he:
+            try:
+                return int(he.code), json.loads(he.read() or b"{}")
+            except ValueError:
+                return int(he.code), {}
+
+    try:
+        # M1 extensions + posture
+        c, d = _req("GET", "api/extensions?kind=all&q=core")
+        assert c == 200 and d["available"] is True and [i["id"] for i in d["items"]] == ["aither.core"], d
+        assert _req("GET", "api/extensions?kind=evil")[0] == 400
+        c, d = _req("POST", "api/extensions/action", {"kind": "packs", "id": "aither.core", "action": "uninstall"})
+        assert c == 200 and d["action"] == "remove" and d["item_id"] == "aither.core", d
+        assert _req("POST", "api/extensions/action", {"kind": "packs", "id": "aither.core", "action": "rm -rf"})[0] == 400
+        assert _req("POST", "api/extensions/action", {"kind": "packs", "id": "../etc", "action": "install"})[0] == 400
+        c, d = _req("GET", "api/posture")
+        assert c == 200 and d["recommended"] == "bonsai2-4b", d
+        c, d = _req("POST", "api/posture", {"posture": "auto", "dry_run": True})
+        assert c == 200 and d["dry_run"] is True and d["applied"] is False, d
+
+        # M2 brain proxy (two-step fail-closed promote with 428 pass-through)
+        c, d = _req("GET", "api/brain/status")
+        assert c == 200 and d["online"] is True and d["counts"] == {"personal": 3, "company": 1}, d
+        c, d = _req("POST", "api/brain/search", {"query": "renewal", "scopes": ["both"]})
+        assert c == 200 and {r["scope"] for r in d["results"]} == {"personal", "company"}, d
+        assert fake_state["search"]["scopes"] == ["personal", "company"]
+        c, d = _req("POST", "api/brain/promote", {"memory_id": "m1"})
+        assert c == 428 and d["promote_token"] == "tok123", (c, d)
+        c, d = _req("POST", "api/brain/promote", {"memory_id": "m1", "confirm": True})
+        assert c == 409 and d["error"] == "promote_token_required", (c, d)
+        assert not any(p.get("confirm") for p in fake_state["promote"]), "bridge leaked confirm without token"
+        c, d = _req("POST", "api/brain/promote", {"memory_id": "m1", "confirm": True, "promote_token": "tok123"})
+        assert c == 200 and d["memory"]["scope"] == "company", (c, d)
+
+        # M3 SalesCompel CRUD + import + seed + graph
+        c, d = _req("POST", "api/enterprise/salescompel/deals", {"name": "Acme Renewal", "amount": 42000, "stage": "Proposal"})
+        assert c == 200 and d["deal"]["id"] == "d1" and d["deal"]["stage"] == "proposal", d
+        assert _req("POST", "api/enterprise/salescompel/deals", {"name": "x", "amount": -5})[0] == 400
+        c, d = _req("PATCH", "api/enterprise/salescompel/deals/d1", {"stage": "negotiation"})
+        assert c == 200 and d["deal"]["stage"] == "negotiation", d
+        c, d = _req("GET", "api/enterprise/salescompel/deals?stage=negotiation")
+        assert c == 200 and len(d["deals"]) == 1, d
+        c, d = _req("POST", "api/enterprise/salescompel/deals/d1/share", {"content": "client text must be ignored"})
+        assert c == 200 and d["deal_id"] == "d1", d
+        assert fake_state["ingest"]["scope"] == "company" and fake_state["ingest"]["upsert_key"] == "salescompel:deal:d1"
+        assert "client text" not in fake_state["ingest"]["content"] and "Acme Renewal" in fake_state["ingest"]["content"]
+        assert _req("POST", "api/enterprise/salescompel/deals/nope/share", {})[0] == 404
+        c, d = _req("POST", "api/enterprise/salescompel/import", {"csv": "Name,Amount,StageName\nGlobex Expansion,9000,Prospecting\n"})
+        assert c == 200 and d["count"] == 1 and d["first"]["Name"] == "Globex Expansion", d
+        assert _req("POST", "api/enterprise/salescompel/seed", {"org": "acme"})[1]["count"] == 3
+        c, d = _req("GET", "api/enterprise/salescompel/accounts")
+        assert c == 200 and d["accounts"][0]["name"] == "Acme", d
+        with urllib.request.urlopen(base + "api/agents/graph", timeout=4.0) as r:
+            g = json.loads(r.read())
+        deal_bead = next(n for n in g["nodes"] if n["id"] == "deal_d1")
+        assert deal_bead["cluster"] == "salescompel" and deal_bead["status"] == "in_progress" and g["enterprise"]["available"] is True
+
+        # M3 ZeroAuthy OIDC discovery + PKCE S256 round-trip (tokens never exposed)
+        c, d = _req("GET", "api/enterprise/zeroauthy/discovery?issuer=" + urllib.parse.quote(up_base))
+        assert c == 200 and d["pkce_s256"] is True, d
+        assert _req("GET", "api/enterprise/zeroauthy/discovery?issuer=" + urllib.parse.quote("http://evil.example.com"))[0] == 400
+        c, d = _req("POST", "api/enterprise/zeroauthy/pkce/start", {"issuer": up_base, "client_id": "uprizeos-desktop"})
+        assert c == 200 and d["redirect_uri"].endswith(ZEROAUTHY_CALLBACK_PATH), d
+        aq = urllib.parse.parse_qs(urllib.parse.urlparse(d["authorize_url"]).query)
+        assert aq["code_challenge_method"] == ["S256"]
+        fake_state["challenge"] = aq["code_challenge"][0]
+        fake_state["nonce"] = aq["nonce"][0]
+        bad_cb = base + "api/enterprise/zeroauthy/callback?" + urllib.parse.urlencode({"state": "forged", "code": "authcode-1"})
+        try:
+            urllib.request.urlopen(bad_cb, timeout=4.0)
+            raise AssertionError("forged PKCE state must fail")
+        except urllib.error.HTTPError as he:
+            assert he.code == 400
+        cb = base + "api/enterprise/zeroauthy/callback?" + urllib.parse.urlencode({"state": aq["state"][0], "code": "authcode-1"})
+        with urllib.request.urlopen(cb, timeout=6.0) as r:
+            assert "Signed in to ZeroAuthy" in r.read().decode("utf-8")
+        c, d = _req("GET", "api/enterprise/zeroauthy/session")
+        assert c == 200 and d["active"] is True and d["email"] == "ops@acme.test", d
+        assert "at-secret" not in json.dumps(d) and "_access_token" not in d
+        c, d = _req("GET", "api/enterprise/status")
+        assert c == 200 and d["mode"] == "local-sovereign-ledger" and d["zeroauthy_session"]["active"] is True, d
+        assert "at-secret" not in json.dumps(d)
+        assert _req("POST", "api/enterprise/zeroauthy/logout", {})[1]["active"] is False
+
+        # Guards: cross-origin, cross-site fetch metadata, DNS-rebinding Host, preflight
+        for ep in ("api/brain/status", "api/enterprise/salescompel/deals", "api/extensions"):
+            assert _req("GET", ep, headers={"Origin": "https://evil.example.com"})[0] == 403
+            assert _req("GET", ep, headers={"Origin": "https://uprize.aitherium.com"})[0] == 403
+        assert _req("GET", "api/brain/status", headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+        assert _req("GET", "api/brain/status", headers={"Host": "evil.example.com"})[0] == 403
+        assert _req("POST", "api/brain/promote", {"memory_id": "m1"}, headers={"Origin": "https://evil.example.com"})[0] == 403
+        pre = urllib.request.Request(base + "api/brain/search", method="OPTIONS", headers={"Origin": "https://evil.example.com"})
+        try:
+            urllib.request.urlopen(pre, timeout=3.0)
+            raise AssertionError("cross-origin preflight must be refused")
+        except urllib.error.HTTPError as he:
+            assert he.code == 403
+        txt = urllib.request.Request(base + "api/brain/search", data=b"q=x", method="POST", headers={"Origin": origin, "Content-Type": "text/plain"})
+        try:
+            urllib.request.urlopen(txt, timeout=3.0)
+            raise AssertionError("non-JSON POST must be refused")
+        except urllib.error.HTTPError as he:
+            assert he.code == 415
+
+        # Graceful degradation when a backend module is absent
+        miss = platform_invoke("awnix_definitely_missing_module", ("anything",))
+        assert miss["ok"] is False and miss["available"] is False
+        return {"ok": True, "endpoints": 22, "guards": "loopback-only", "pkce": "S256"}
+    finally:
+        srv.stop()
+        upstream.shutdown()
+        upstream.server_close()
+        NEXUS_BASE_URL = prev_nexus
+        if prev_env is None:
+            os.environ.pop("AWNIX_PLATFORM_LIB_DIR", None)
+        else:
+            os.environ["AWNIX_PLATFORM_LIB_DIR"] = prev_env
+        with _PLATFORM_MOD_LOCK:
+            _PLATFORM_MOD_CACHE.pop(EXTENSIONS_MODULE, None)
+            _PLATFORM_MOD_CACHE.pop(ENTERPRISE_MODULE, None)
+        zeroauthy_logout()
+        for fname in (f"{EXTENSIONS_MODULE}.py", f"{ENTERPRISE_MODULE}.py"):
+            try:
+                Path(td, fname).unlink()
+            except OSError:
+                pass
+        try:
+            Path(td).rmdir()
+        except OSError:
+            pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:

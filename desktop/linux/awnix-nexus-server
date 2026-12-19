@@ -15,10 +15,12 @@ import json
 import math
 import os
 import re
+import secrets
 import socketserver
 import sqlite3
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,6 +83,32 @@ TIER_ALIASES: Dict[str, str] = {
 
 VALID_MODALITIES = {"vector", "fts", "graph", "memory", "local-fts5"}
 
+# ── Personal vs Company scopes ───────────────────────────────────────────────
+# personal: private to this box, NEVER forwarded to any upstream (local or fleet).
+# company:  shared Company Brain; may be forwarded to nexus_upstreams.
+VALID_SCOPES: Tuple[str, ...] = ("personal", "company")
+VALID_VISIBILITY = {"private", "team", "org"}
+COMPANY_VISIBILITY = {"team", "org"}
+PROMOTE_TOKEN_TTL_S = 300
+
+# awdesk bridge (read-only decision list) and the harness daemon that owns cards.
+DESK_DECISIONS_URL = os.environ.get("AITHER_NEXUS_DESK_URL", "http://127.0.0.1:47931").rstrip("/")
+HARNESS_URLS: List[str] = [
+    u.strip().rstrip("/")
+    for u in os.environ.get(
+        "AITHER_HARNESS_URL",
+        "http://127.0.0.1:8362,http://127.0.0.1:10002",
+    ).split(",")
+    if u.strip()
+]
+DECISION_TIMEOUT = float(os.environ.get("AITHER_NEXUS_DECISION_TIMEOUT", "2.0"))
+PROMOTE_APPROVE_KEY = "approve"
+PROMOTE_DENY_KEY = "deny"
+
+HEARTH_CONFIG_DIR = Path.home() / ".config" / "awnix"
+HEARTH_SPACES_DIR = HEARTH_CONFIG_DIR / "hearth-spaces"
+HEARTH_SEED_FILE = HEARTH_CONFIG_DIR / "hearth-seed.json"
+
 _DB_LOCK = threading.RLock()
 _SSL_UNVERIFIED = ssl._create_unverified_context()
 
@@ -121,6 +149,48 @@ def _fts5_query(raw: str) -> str:
     if not tokens:
         return ""
     return " OR ".join(f'"{t}"*' for t in tokens[:16])
+
+
+def normalize_scope(raw: Optional[str]) -> Optional[str]:
+    """'personal' | 'company' | None (invalid). Empty means the default 'personal'."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return "personal"
+    return val if val in VALID_SCOPES else None
+
+
+def normalize_visibility(scope: str, raw: Optional[str]) -> str:
+    """personal is always 'private'; company is 'team' (default) or 'org'."""
+    if scope != "company":
+        return "private"
+    val = str(raw or "").strip().lower()
+    return val if val in COMPANY_VISIBILITY else "team"
+
+
+def parse_scopes(raw: Any) -> Tuple[List[str], bool]:
+    """Return (scopes, explicit). Invalid entries are dropped; order is canonical."""
+    if raw is None or raw == "" or raw == []:
+        return list(VALID_SCOPES), False
+    if isinstance(raw, str):
+        items = [s for s in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return [], True
+    wanted = {str(s).strip().lower() for s in items if isinstance(s, str)}
+    return [s for s in VALID_SCOPES if s in wanted], True
+
+
+def hit_provenance(hit: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    meta = metadata if isinstance(metadata, dict) else {}
+    scope = hit.get("scope") if hit.get("scope") in VALID_SCOPES else "personal"
+    return {
+        "scope": scope,
+        "workspace_id": str(hit.get("workspace_id") or hit.get("workspace") or ""),
+        "source_app": str(meta.get("source_app") or hit.get("source_app") or hit.get("source") or ""),
+        "visibility": str(hit.get("visibility") or normalize_visibility(scope, None)),
+        "author_sub": str(hit.get("author_sub") or ""),
+    }
 
 
 class NexusStore:
@@ -205,6 +275,8 @@ class NexusStore:
                 except sqlite3.OperationalError:
                     self.fts5_enabled = False
 
+                self._migrate_scopes(conn)
+
                 # Ensure default collection exists
                 now = now_iso()
                 conn.execute(
@@ -217,6 +289,30 @@ class NexusStore:
                 conn.commit()
             finally:
                 conn.close()
+
+    @staticmethod
+    def _migrate_scopes(conn: sqlite3.Connection) -> None:
+        """Idempotent, backward-compatible scope columns. Existing rows stay personal/private."""
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+        additions = [
+            ("scope", "TEXT NOT NULL DEFAULT 'personal'"),
+            ("workspace_id", "TEXT NOT NULL DEFAULT ''"),
+            ("author_sub", "TEXT NOT NULL DEFAULT ''"),
+            ("visibility", "TEXT NOT NULL DEFAULT 'private'"),
+        ]
+        for name, ddl in additions:
+            if name not in cols:
+                conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {ddl}")
+        conn.execute("UPDATE memories SET workspace_id = workspace WHERE workspace_id = '' OR workspace_id IS NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_workspace_id ON memories(workspace_id)")
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_upsert_key "
+                "ON memories(scope, json_extract(metadata_json, '$.upsert_key'))"
+            )
+        except sqlite3.OperationalError:
+            pass  # JSON1 missing: upsert lookups still work, just unindexed
 
     def ensure_collection(self, name: str, workspace: str, description: str = "") -> Dict[str, Any]:
         col_name = normalize_collection(name)
@@ -300,17 +396,29 @@ class NexusStore:
         subject: str = "",
         predicate: str = "",
         obj: str = "",
+        scope: str = "personal",
+        workspace_id: Optional[str] = None,
+        author_sub: str = "",
+        visibility: Optional[str] = None,
+        upsert_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         norm_tier = normalize_tier(tier, "L1")
         norm_col = normalize_collection(collection)
         norm_ws = normalize_workspace(workspace)
+        norm_scope = normalize_scope(scope) or "personal"
+        norm_wsid = normalize_workspace(workspace_id) if str(workspace_id or "").strip() else norm_ws
+        norm_vis = normalize_visibility(norm_scope, visibility)
+        clean_author = str(author_sub or "").strip()[:200]
         clean_title = str(title or "").strip() or (str(content or "").strip()[:64] or "Untitled Memory")
         clean_content = str(content or "").strip()
         clean_kind = str(kind or "memory").strip().lower()
         if clean_kind not in {"memory", "document", "note", "fact"}:
             clean_kind = "memory"
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:24]
-        clean_meta = metadata if isinstance(metadata, dict) else {}
+        clean_meta = dict(metadata) if isinstance(metadata, dict) else {}
+        clean_upsert = str(upsert_key or "").strip()[:200]
+        if clean_upsert:
+            clean_meta["upsert_key"] = clean_upsert
 
         mid = make_id("mem")
         now = now_iso()
@@ -320,12 +428,97 @@ class NexusStore:
         with _DB_LOCK:
             conn = self._connect()
             try:
+                existing = None
+                if clean_upsert:
+                    existing = conn.execute(
+                        """
+                        SELECT * FROM memories
+                        WHERE scope = ? AND json_extract(metadata_json, '$.upsert_key') = ?
+                        ORDER BY created_at ASC LIMIT 1
+                        """,
+                        (norm_scope, clean_upsert),
+                    ).fetchone()
+
+                if existing is not None:
+                    prev = self._row_to_memory(existing)
+                    mid = prev["id"]
+                    # Keep lifecycle markers (promotion receipts) across re-syncs.
+                    merged_meta = dict(prev["metadata"])
+                    merged_meta.update(clean_meta)
+                    changed = not (
+                        prev["title"] == clean_title
+                        and prev["content"] == clean_content
+                        and prev["tier"] == norm_tier
+                        and prev["collection"] == norm_col
+                        and prev["workspace"] == norm_ws
+                        and prev["kind"] == clean_kind
+                        and prev["tags"] == clean_tags
+                        and prev["metadata"] == merged_meta
+                        and prev["workspace_id"] == norm_wsid
+                        and prev["visibility"] == norm_vis
+                        and prev["author_sub"] == (clean_author or prev["author_sub"])
+                    )
+                    if not changed:
+                        conn.commit()
+                        out = dict(prev)
+                        out.update({"upserted": True, "changed": False, "fact": None})
+                        return out
+                    final_author = clean_author or prev["author_sub"]
+                    conn.execute(
+                        """
+                        UPDATE memories SET
+                            title = ?, content = ?, tier = ?, collection = ?, workspace = ?, kind = ?,
+                            tags_json = ?, metadata_json = ?, source = ?, workspace_id = ?,
+                            author_sub = ?, visibility = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            clean_title, clean_content, norm_tier, norm_col, norm_ws, clean_kind,
+                            json.dumps(clean_tags), json.dumps(merged_meta), source, norm_wsid,
+                            final_author, norm_vis, now, mid,
+                        ),
+                    )
+                    if self.fts5_enabled:
+                        conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mid,))
+                        conn.execute(
+                            """
+                            INSERT INTO memories_fts (
+                                memory_id, title, content, tags, collection, workspace, tier
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (mid, clean_title, clean_content, " ".join(clean_tags), norm_col, norm_ws, norm_tier),
+                        )
+                    conn.commit()
+                    return {
+                        "id": mid,
+                        "title": clean_title,
+                        "content": clean_content,
+                        "tier": norm_tier,
+                        "tier_name": TIER_META[norm_tier]["name"],
+                        "collection": norm_col,
+                        "workspace": norm_ws,
+                        "kind": clean_kind,
+                        "tags": clean_tags,
+                        "metadata": merged_meta,
+                        "source": source,
+                        "scope": norm_scope,
+                        "workspace_id": norm_wsid,
+                        "author_sub": final_author,
+                        "visibility": norm_vis,
+                        "created_at": prev["created_at"],
+                        "updated_at": now,
+                        "upserted": True,
+                        "changed": True,
+                        "fact": None,
+                    }
+
                 conn.execute(
                     """
                     INSERT INTO memories (
                         id, title, content, tier, collection, workspace, kind,
-                        tags_json, metadata_json, source, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        tags_json, metadata_json, source, created_at, updated_at,
+                        scope, workspace_id, author_sub, visibility
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mid,
@@ -340,6 +533,10 @@ class NexusStore:
                         source,
                         now,
                         now,
+                        norm_scope,
+                        norm_wsid,
+                        clean_author,
+                        norm_vis,
                     ),
                 )
                 if self.fts5_enabled:
@@ -405,10 +602,89 @@ class NexusStore:
             "tags": clean_tags,
             "metadata": clean_meta,
             "source": source,
+            "scope": norm_scope,
+            "workspace_id": norm_wsid,
+            "author_sub": clean_author,
+            "visibility": norm_vis,
             "created_at": now,
             "updated_at": now,
+            "upserted": False,
+            "changed": True,
             "fact": fact_record,
         }
+
+    def get_memory(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        mid = str(memory_id or "").strip()
+        if not mid:
+            return None
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+                return self._row_to_memory(row) if row else None
+            finally:
+                conn.close()
+
+    def promote_memory(
+        self,
+        memory_id: str,
+        *,
+        visibility: str = "team",
+        workspace_id: Optional[str] = None,
+        promoted_via: str = "token",
+        decision_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically flip personal -> company. Returns None if not (or no longer) personal."""
+        vis = normalize_visibility("company", visibility)
+        now = now_iso()
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM memories WHERE id = ? AND scope = 'personal'", (memory_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                prev = self._row_to_memory(row)
+                wsid = normalize_workspace(workspace_id) if str(workspace_id or "").strip() else (
+                    prev["workspace_id"] or prev["workspace"]
+                )
+                meta = dict(prev["metadata"])
+                meta["promoted_at"] = now
+                meta["promoted_via"] = promoted_via
+                if decision_id:
+                    meta["promoted_decision_id"] = decision_id
+                cur = conn.execute(
+                    """
+                    UPDATE memories SET scope = 'company', visibility = ?, workspace_id = ?,
+                        metadata_json = ?, updated_at = ?
+                    WHERE id = ? AND scope = 'personal'
+                    """,
+                    (vis, wsid, json.dumps(meta), now, memory_id),
+                )
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return None
+                conn.commit()
+                row2 = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+                return self._row_to_memory(row2) if row2 else None
+            finally:
+                conn.close()
+
+    def scope_summary(self) -> Dict[str, Any]:
+        counts = {s: 0 for s in VALID_SCOPES}
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                for r in conn.execute("SELECT scope, COUNT(*) AS cnt FROM memories GROUP BY scope").fetchall():
+                    if r["scope"] in counts:
+                        counts[r["scope"]] = int(r["cnt"])
+                ws_rows = conn.execute(
+                    "SELECT DISTINCT workspace_id FROM memories WHERE workspace_id != '' ORDER BY workspace_id ASC"
+                ).fetchall()
+            finally:
+                conn.close()
+        return {"counts": counts, "workspaces": [r["workspace_id"] for r in ws_rows]}
 
     def add_brain_fact(
         self,
@@ -478,9 +754,13 @@ class NexusStore:
         collection: Optional[str] = None,
         workspace: Optional[str] = None,
         limit: int = 100,
+        scope: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         clauses: List[str] = []
         params: List[Any] = []
+        if scope and str(scope).strip().lower() in VALID_SCOPES:
+            clauses.append("scope = ?")
+            params.append(str(scope).strip().lower())
         if tier and str(tier).strip().lower() not in {"all", "*"}:
             clauses.append("tier = ?")
             params.append(normalize_tier(tier, "L1"))
@@ -514,11 +794,55 @@ class NexusStore:
         collection: Optional[str] = None,
         workspace: Optional[str] = None,
         limit: int = 20,
+        scopes: Optional[List[str]] = None,
+        workspace_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         q = str(query or "").strip()
         if not q:
             return []
         lim = max(1, min(100, int(limit or 20)))
+        scope_list = [s for s in (scopes if scopes is not None else list(VALID_SCOPES)) if s in VALID_SCOPES]
+        if not scope_list:
+            return []
+        scope_sql = f"m.scope IN ({','.join('?' for _ in scope_list)})"
+
+        def _common_filters(clauses: List[str], params: List[Any]) -> None:
+            clauses.append(scope_sql)
+            params.extend(scope_list)
+            if tier and str(tier).strip().lower() not in {"all", "*"}:
+                clauses.append("m.tier = ?")
+                params.append(normalize_tier(tier, "L1"))
+            if collection and str(collection).strip().lower() not in {"all", "*"}:
+                clauses.append("m.collection = ?")
+                params.append(normalize_collection(collection))
+            if workspace:
+                clauses.append("m.workspace = ?")
+                params.append(normalize_workspace(workspace))
+            if workspace_id:
+                clauses.append("m.workspace_id = ?")
+                params.append(normalize_workspace(workspace_id))
+
+        def _hit(mem: Dict[str, Any], score: float) -> Dict[str, Any]:
+            hit = {
+                "id": mem["id"],
+                "title": mem["title"],
+                "content": mem["content"],
+                "snippet": mem["content"][:260],
+                "score": score,
+                "tier": mem["tier"],
+                "collection": mem["collection"],
+                "workspace": mem["workspace"],
+                "tags": mem["tags"],
+                "modality": "local-fts5",
+                "source": "local-sqlite",
+                "created_at": mem["created_at"],
+                "scope": mem["scope"],
+                "workspace_id": mem["workspace_id"],
+                "visibility": mem["visibility"],
+                "author_sub": mem["author_sub"],
+            }
+            hit.update(hit_provenance(hit, mem["metadata"]))
+            return hit
 
         with _DB_LOCK:
             conn = self._connect()
@@ -528,15 +852,7 @@ class NexusStore:
                 if self.fts5_enabled and fts_q:
                     clauses = ["memories_fts MATCH ?"]
                     params: List[Any] = [fts_q]
-                    if tier and str(tier).strip().lower() not in {"all", "*"}:
-                        clauses.append("m.tier = ?")
-                        params.append(normalize_tier(tier, "L1"))
-                    if collection and str(collection).strip().lower() not in {"all", "*"}:
-                        clauses.append("m.collection = ?")
-                        params.append(normalize_collection(collection))
-                    if workspace:
-                        clauses.append("m.workspace = ?")
-                        params.append(normalize_workspace(workspace))
+                    _common_filters(clauses, params)
                     params.append(lim)
                     try:
                         rows = conn.execute(
@@ -555,62 +871,24 @@ class NexusStore:
                             # bm25() in SQLite FTS5 is lower/more-negative for better matches.
                             raw_rank = float(r["rank_score"]) if r["rank_score"] is not None else 0.0
                             score = round(1.0 / (1.0 + math.exp(raw_rank * 0.35)), 4)
-                            results.append(
-                                {
-                                    "id": mem["id"],
-                                    "title": mem["title"],
-                                    "content": mem["content"],
-                                    "snippet": mem["content"][:260],
-                                    "score": score,
-                                    "tier": mem["tier"],
-                                    "collection": mem["collection"],
-                                    "workspace": mem["workspace"],
-                                    "tags": mem["tags"],
-                                    "modality": "local-fts5",
-                                    "source": "local-sqlite",
-                                    "created_at": mem["created_at"],
-                                }
-                            )
+                            results.append(_hit(mem, score))
                     except sqlite3.OperationalError:
                         results = []
 
                 if not results:
                     # Fallback LIKE search if FTS query syntax had no match
                     like = f"%{q}%"
-                    clauses = ["(title LIKE ? OR content LIKE ? OR tags_json LIKE ?)"]
+                    clauses = ["(m.title LIKE ? OR m.content LIKE ? OR m.tags_json LIKE ?)"]
                     params = [like, like, like]
-                    if tier and str(tier).strip().lower() not in {"all", "*"}:
-                        clauses.append("tier = ?")
-                        params.append(normalize_tier(tier, "L1"))
-                    if collection and str(collection).strip().lower() not in {"all", "*"}:
-                        clauses.append("collection = ?")
-                        params.append(normalize_collection(collection))
-                    if workspace:
-                        clauses.append("workspace = ?")
-                        params.append(normalize_workspace(workspace))
+                    _common_filters(clauses, params)
                     params.append(lim)
                     rows = conn.execute(
-                        f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                        f"SELECT m.* FROM memories m WHERE {' AND '.join(clauses)} ORDER BY m.created_at DESC LIMIT ?",
                         tuple(params),
                     ).fetchall()
                     for idx, r in enumerate(rows):
                         mem = self._row_to_memory(r)
-                        results.append(
-                            {
-                                "id": mem["id"],
-                                "title": mem["title"],
-                                "content": mem["content"],
-                                "snippet": mem["content"][:260],
-                                "score": round(max(0.45, 0.85 - idx * 0.04), 4),
-                                "tier": mem["tier"],
-                                "collection": mem["collection"],
-                                "workspace": mem["workspace"],
-                                "tags": mem["tags"],
-                                "modality": "local-fts5",
-                                "source": "local-sqlite",
-                                "created_at": mem["created_at"],
-                            }
-                        )
+                        results.append(_hit(mem, round(max(0.45, 0.85 - idx * 0.04), 4)))
                 return results
             finally:
                 conn.close()
@@ -719,6 +997,8 @@ class NexusStore:
         except Exception:
             metadata = {}
         tier = normalize_tier(row["tier"], "L1")
+        keys = set(row.keys())
+        scope = row["scope"] if "scope" in keys and row["scope"] in VALID_SCOPES else "personal"
         return {
             "id": row["id"],
             "title": row["title"],
@@ -733,6 +1013,10 @@ class NexusStore:
             "source": row["source"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "scope": scope,
+            "workspace_id": (row["workspace_id"] if "workspace_id" in keys else "") or row["workspace"],
+            "author_sub": (row["author_sub"] if "author_sub" in keys else "") or "",
+            "visibility": (row["visibility"] if "visibility" in keys else "") or normalize_visibility(scope, None),
         }
 
 
@@ -822,6 +1106,314 @@ def _normalize_upstream_hits(raw: Any, *, default_source: str, default_modality:
                 "created_at": str(item.get("created_at") or now_iso()),
             }
         )
+    return out
+
+
+def _http_json_status(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Optional[float] = None,
+) -> Tuple[int, Any]:
+    """Like _http_json but keeps the HTTP status. Status 0 = transport failure."""
+    req_headers = {"Accept": "application/json", "User-Agent": "AitherNexus-Desktop/1.0"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    ctx = _SSL_UNVERIFIED if url.lower().startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or DECISION_TIMEOUT, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            raw = ""
+        status = int(exc.code or 0)
+    except Exception:
+        return 0, None
+    try:
+        return status, (json.loads(raw) if raw.strip() else {})
+    except Exception:
+        return status, None
+
+
+# ── Promotion proof: single-use confirmation tokens ──────────────────────────
+
+class PromoteTokenStore:
+    """Server-side, in-memory, thread-safe, single-use, TTL-bound promote tokens."""
+
+    def __init__(self, ttl_s: int = PROMOTE_TOKEN_TTL_S) -> None:
+        self.ttl_s = int(ttl_s)
+        self._lock = threading.Lock()
+        self._tokens: Dict[str, Dict[str, Any]] = {}
+
+    def _sweep(self, now: float) -> None:
+        for tok in [t for t, rec in self._tokens.items() if rec["expires_at"] <= now]:
+            self._tokens.pop(tok, None)
+
+    def issue(self, memory_id: str) -> Dict[str, Any]:
+        now = time.monotonic()
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._sweep(now)
+            self._tokens[token] = {"memory_id": memory_id, "expires_at": now + self.ttl_s}
+        return {"promote_token": token, "expires_in_s": self.ttl_s}
+
+    def consume(self, token: str, memory_id: str) -> Tuple[bool, str]:
+        """Pop the token on ANY presentation (single-use), then validate it."""
+        tok = str(token or "")
+        now = time.monotonic()
+        with self._lock:
+            rec = self._tokens.pop(tok, None) if tok else None
+            self._sweep(now)
+        if rec is None:
+            return False, "invalid_or_used_token"
+        if rec["expires_at"] <= now:
+            return False, "token_expired"
+        if not secrets.compare_digest(str(rec["memory_id"]), str(memory_id)):
+            return False, "token_memory_mismatch"
+        return True, "ok"
+
+
+# ── awdesk Decision Cards (approve/deny a promotion) ─────────────────────────
+# Facts verified live on this host:
+#   * the awdesk bridge GET :47931/decisions is READ-ONLY (POST -> 405) and lists only
+#     OPEN cards (camelCase, no status/answer fields, no GET-by-id);
+#   * the harness daemon that owns the store (:8362 / :10002, bearer from
+#     ~/.aither/harness_token) serves POST /decisions (raise) and
+#     GET /decisions/{id} -> {id, status:"open"|"answered"|..., answer:<option key>,
+#     answered_by, dedupe_key, ...}.
+# A promotion card is bound to its memory by dedupe_key "nexus-promote:<memory_id>".
+
+_DECISION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+
+
+def _harness_token() -> str:
+    env_tok = (os.environ.get("AITHER_HARNESS_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    path = Path(os.environ.get("AITHER_HARNESS_TOKEN_FILE") or (Path.home() / ".aither" / "harness_token"))
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def promote_dedupe_key(memory_id: str) -> str:
+    return f"nexus-promote:{memory_id}"
+
+
+def create_promote_decision(
+    desk_url: str,
+    harness_urls: List[str],
+    memory: Dict[str, Any],
+    *,
+    visibility: str,
+    workspace_id: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Best-effort: raise an approve/deny card. Returns (decision_id, error)."""
+    snippet = str(memory.get("content") or "")[:200]
+    payload = {
+        "title": f"Share memory to Company Brain: {str(memory.get('title') or '')[:80]}",
+        "kind": "decision",
+        "urgency": "normal",
+        "summary": (
+            "AitherNexus wants to promote a PERSONAL memory to the shared COMPANY scope "
+            f"(workspace {workspace_id}, visibility {visibility}). Personal data never leaves "
+            "this box unless you approve."
+        ),
+        "facts": [
+            f"memory_id: {memory.get('id')}",
+            f"workspace_id: {workspace_id}",
+            f"visibility: {visibility}",
+            f"snippet: {snippet}",
+        ],
+        "options": [
+            {"key": PROMOTE_APPROVE_KEY, "label": "Approve promotion",
+             "consequence": "The memory becomes visible to the company workspace"},
+            {"key": PROMOTE_DENY_KEY, "label": "Keep personal",
+             "consequence": "The memory stays private on this box"},
+        ],
+        "default": PROMOTE_DENY_KEY,
+        "irreversible": True,
+        "dedupe_key": promote_dedupe_key(str(memory.get("id") or "")),
+        "raised_by": "aither-nexus",
+    }
+    errors: List[str] = []
+    attempts: List[Tuple[str, Dict[str, str]]] = []
+    if desk_url:
+        attempts.append((desk_url, {}))
+    tok = _harness_token()
+    for base in harness_urls:
+        attempts.append((base, {"Authorization": f"Bearer {tok}"} if tok else {}))
+    for base, hdrs in attempts:
+        status, body = _http_json_status(f"{base.rstrip('/')}/decisions", method="POST", payload=payload, headers=hdrs)
+        if 200 <= status < 300 and isinstance(body, dict) and body.get("id"):
+            return str(body["id"]), None
+        errors.append(f"{base}: HTTP {status or 'unreachable'}")
+    return None, "; ".join(errors) or "no decision endpoint configured"
+
+
+def verify_promote_decision(
+    harness_urls: List[str],
+    decision_id: str,
+    memory_id: str,
+) -> Tuple[bool, str]:
+    """Fail-closed: True only for an ANSWERED card, answer == approve, bound to this memory."""
+    did = str(decision_id or "").strip()
+    if not _DECISION_ID_RE.match(did):
+        return False, "decision_id_invalid"
+    tok = _harness_token()
+    hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+    last = "awdesk_unreachable"
+    for base in harness_urls:
+        status, card = _http_json_status(
+            f"{base.rstrip('/')}/decisions/{urllib.parse.quote(did, safe='')}", headers=hdrs
+        )
+        if status == 0:
+            continue
+        if status in (400, 404):
+            return False, "decision_not_found"
+        if status in (401, 403):
+            last = "decision_unverifiable_unauthorized"
+            continue
+        if status != 200 or not isinstance(card, dict):
+            last = f"decision_unverifiable_http_{status}"
+            continue
+        if str(card.get("id") or "") != did:
+            return False, "decision_id_mismatch"
+        if str(card.get("dedupe_key") or "") != promote_dedupe_key(memory_id):
+            return False, "decision_not_for_this_memory"
+        if str(card.get("status") or "") != "answered":
+            return False, f"decision_not_resolved:{card.get('status') or 'unknown'}"
+        if str(card.get("answer") or "") != PROMOTE_APPROVE_KEY:
+            return False, "decision_denied"
+        return True, "ok"
+    return False, last
+
+
+# ── Hearth personal spaces -> personal scope ─────────────────────────────────
+
+_HEARTH_SKIP_KEYS = {
+    "id", "color", "colour", "icon", "emoji", "image", "thumbnail", "url", "href",
+    "updated_at", "created_at", "schema", "scene", "x", "y", "w", "h", "width", "height", "order",
+}
+_HEARTH_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+
+
+def _flatten_text(obj: Any, out: List[str], depth: int = 0) -> None:
+    if depth > 8 or len(out) > 2000:
+        return
+    if isinstance(obj, str):
+        val = obj.strip()
+        if val:
+            out.append(val)
+    elif isinstance(obj, bool) or obj is None:
+        return
+    elif isinstance(obj, (int, float)):
+        out.append(str(obj))
+    elif isinstance(obj, list):
+        for item in obj:
+            _flatten_text(item, out, depth + 1)
+    elif isinstance(obj, dict):
+        for key, val in obj.items():
+            if str(key).lower() in _HEARTH_SKIP_KEYS:
+                continue
+            _flatten_text(val, out, depth + 1)
+
+
+def _read_json_file(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def sync_hearth_spaces(store: NexusStore, spaces_dir: Path, seed_file: Path) -> Dict[str, Any]:
+    indexed = updated = skipped = 0
+    errors: List[str] = []
+    cards: Dict[str, Dict[str, Any]] = {}
+    seed = _read_json_file(seed_file) if seed_file.is_file() else None
+    if isinstance(seed, dict) and isinstance(seed.get("cards"), list):
+        for card in seed["cards"]:
+            if isinstance(card, dict) and _HEARTH_ID_RE.match(str(card.get("id") or "")):
+                cards[str(card["id"])] = card
+    space_files: Dict[str, Path] = {}
+    if spaces_dir.is_dir():
+        for fp in sorted(spaces_dir.glob("*.json")):
+            if _HEARTH_ID_RE.match(fp.stem):
+                space_files[fp.stem] = fp
+            else:
+                skipped += 1
+    for card_id in sorted(set(cards) | set(space_files)):
+        card = cards.get(card_id, {})
+        space: Any = None
+        if card_id in space_files:
+            space = _read_json_file(space_files[card_id])
+            if space is None:
+                skipped += 1
+                errors.append(f"{card_id}: unreadable json")
+                continue
+        lines: List[str] = []
+        _flatten_text({k: v for k, v in card.items() if k != "title"}, lines)
+        if space is not None:
+            _flatten_text(space, lines)
+        content = "\n".join(lines)[:20000].strip()
+        title = str(card.get("title") or (space.get("title") if isinstance(space, dict) else "") or "").strip()
+        if not title:
+            title = card_id.replace("-", " ").replace("_", " ").strip().title() or card_id
+        if not content:
+            skipped += 1
+            continue
+        space_kind = str(space.get("kind") or "") if isinstance(space, dict) else ""
+        tags = ["hearth"] + ([space_kind] if space_kind else [])
+        try:
+            mem = store.ingest_memory(
+                title=title,
+                content=content,
+                tier="L3",
+                collection="hearth",
+                kind="document",
+                tags=tags,
+                metadata={
+                    "source_app": "hearth",
+                    "card_id": card_id,
+                    "space_kind": space_kind,
+                    "has_space": space is not None,
+                },
+                source="hearth",
+                scope="personal",
+                upsert_key=f"hearth:{card_id}",
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            skipped += 1
+            errors.append(f"{card_id}: {exc}")
+            continue
+        if not mem.get("upserted"):
+            indexed += 1
+        elif mem.get("changed"):
+            updated += 1
+        else:
+            skipped += 1
+    out: Dict[str, Any] = {
+        "ok": True,
+        "scope": "personal",
+        "indexed": indexed,
+        "updated": updated,
+        "skipped": skipped,
+        "spaces_dir": str(spaces_dir),
+        "seed_file": str(seed_file),
+    }
+    if errors:
+        out["errors"] = errors[:20]
     return out
 
 
@@ -1691,10 +2283,15 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
         store: NexusStore,
         nexus_upstreams: Optional[List[str]] = None,
         retrieval_upstreams: Optional[List[str]] = None,
+        decision_desk_url: Optional[str] = None,
+        harness_urls: Optional[List[str]] = None,
     ) -> None:
         self.store = store
         self.nexus_upstreams = list(NEXUS_UPSTREAMS if nexus_upstreams is None else nexus_upstreams)
         self.retrieval_upstreams = list(RETRIEVAL_UPSTREAMS if retrieval_upstreams is None else retrieval_upstreams)
+        self.decision_desk_url = DESK_DECISIONS_URL if decision_desk_url is None else str(decision_desk_url).rstrip("/")
+        self.harness_urls = list(HARNESS_URLS if harness_urls is None else harness_urls)
+        self.promote_tokens = PromoteTokenStore()
         super().__init__(server_address, handler_cls)
 
 
@@ -1742,6 +2339,106 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             if body and body.get(key):
                 return normalize_workspace(body.get(key))
         return "tnt_aitherium"
+
+    def _handle_promote(self, body: Dict[str, Any]) -> None:
+        """Two-step, FAIL-CLOSED personal -> company promotion. Never promotes without proof."""
+        memory_id = str(body.get("memory_id") or "").strip()
+        if not memory_id:
+            self._send_json({"ok": False, "error": "memory_id is required"}, status=400)
+            return
+        raw_vis = str(body.get("visibility") or "").strip().lower()
+        if raw_vis and raw_vis not in COMPANY_VISIBILITY:
+            self._send_json({"ok": False, "error": "visibility must be 'team' or 'org'"}, status=400)
+            return
+        target_vis = raw_vis or "team"
+        mem = self.server.store.get_memory(memory_id)
+        if mem is None:
+            self._send_json({"ok": False, "error": "memory_not_found"}, status=404)
+            return
+        if mem.get("scope") == "company":
+            self._send_json({"ok": False, "error": "already_company"}, status=409)
+            return
+        target_ws = (
+            normalize_workspace(body.get("workspace_id"))
+            if str(body.get("workspace_id") or "").strip()
+            else (mem.get("workspace_id") or mem.get("workspace") or "")
+        )
+
+        token = str(body.get("promote_token") or "").strip()
+        decision_id = str(body.get("decision_id") or "").strip()
+        wants_step2 = bool(token or decision_id or ("confirm" in body))
+
+        if not wants_step2:
+            # Step 1: issue a single-use confirmation token (and optionally an awdesk card).
+            issued = self.server.promote_tokens.issue(memory_id)
+            payload: Dict[str, Any] = {
+                "ok": False,
+                "status": "confirmation_required",
+                "promote_token": issued["promote_token"],
+                "expires_in_s": issued["expires_in_s"],
+                "preview": {
+                    "id": mem["id"],
+                    "title": mem["title"],
+                    "snippet": mem["content"][:260],
+                    "from_scope": "personal",
+                    "to_scope": "company",
+                    "workspace_id": target_ws,
+                    "visibility": target_vis,
+                },
+            }
+            if body.get("request_decision") is True:
+                did, err = create_promote_decision(
+                    self.server.decision_desk_url,
+                    self.server.harness_urls,
+                    mem,
+                    visibility=target_vis,
+                    workspace_id=target_ws,
+                )
+                if did:
+                    payload["decision_id"] = did
+                else:
+                    payload["decision_error"] = err
+            self._send_json(payload, status=428)
+            return
+
+        # Step 2: proof required -- a confirmed token, or an approved awdesk decision.
+        if token:
+            if body.get("confirm") is not True:
+                self._send_json({"ok": False, "error": "confirm_required"}, status=403)
+                return
+            ok, reason = self.server.promote_tokens.consume(token, memory_id)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, status=403)
+                return
+            via = "token"
+        elif decision_id:
+            ok, reason = verify_promote_decision(self.server.harness_urls, decision_id, memory_id)
+            if not ok:
+                self._send_json({"ok": False, "error": reason}, status=403)
+                return
+            via = "decision"
+        else:
+            self._send_json({"ok": False, "error": "proof_required"}, status=403)
+            return
+
+        promoted = self.server.store.promote_memory(
+            memory_id,
+            visibility=target_vis,
+            workspace_id=target_ws,
+            promoted_via=via,
+            decision_id=decision_id if via == "decision" else "",
+        )
+        if promoted is None:
+            self._send_json({"ok": False, "error": "already_company"}, status=409)
+            return
+        receipt: Dict[str, Any] = {
+            "memory_id": memory_id,
+            "promoted_via": via,
+            "promoted_at": promoted["metadata"].get("promoted_at"),
+        }
+        if via == "decision":
+            receipt["decision_id"] = decision_id
+        self._send_json({"ok": True, "memory": promoted, "receipt": receipt}, status=200)
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1826,6 +2523,7 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 collection=collection,
                 workspace=ws_filter,
                 limit=limit,
+                scope=(qs.get("scope") or [None])[0],
             )
             self._send_json(
                 {
@@ -1865,6 +2563,11 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                     "count": len(cols),
                 }
             )
+            return
+
+        if path == "/api/nexus/scopes":
+            summary = self.server.store.scope_summary()
+            self._send_json({"ok": True, "counts": summary["counts"], "workspaces": summary["workspaces"]})
             return
 
         if path == "/api/nexus/brain":
@@ -1911,7 +2614,17 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             if not content and not title:
                 self._send_json({"ok": False, "error": "content or title is required"}, status=400)
                 return
+            scope = normalize_scope(body.get("scope"))
+            if scope is None:
+                self._send_json(
+                    {"ok": False, "error": "invalid scope (expected 'personal' or 'company')"}, status=400
+                )
+                return
             ws = self._workspace_from_request(qs, body)
+            workspace_id = normalize_workspace(body.get("workspace_id")) if str(body.get("workspace_id") or "").strip() else ws
+            visibility = normalize_visibility(scope, body.get("visibility"))
+            author_sub = str(body.get("author_sub") or "").strip()[:200]
+            upsert_key = str(body.get("upsert_key") or "").strip()[:200]
             tier = normalize_tier(body.get("tier"), "L1")
             collection = normalize_collection(body.get("collection") or "general")
             tags = body.get("tags")
@@ -1920,21 +2633,29 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             elif not isinstance(tags, list):
                 tags = []
 
-            # Best-effort forward to live AitherNexus; always persist locally too
-            upstream_base, _ = _probe_upstreams(
-                self.server.nexus_upstreams,
-                ["/api/nexus/ingest", "/v1/memories", "/ingest"],
-                method="POST",
-                payload={
-                    "title": title,
-                    "content": content,
-                    "tier": tier,
-                    "collection": collection,
-                    "workspace": ws,
-                    "tags": tags,
-                },
-                headers={"X-Aither-Workspace": ws},
-            )
+            # PRIVACY: personal-scope memories NEVER leave this box. Only company-scope
+            # ingests are forwarded (best-effort) to live AitherNexus upstreams.
+            upstream_base = None
+            if scope == "company":
+                upstream_base, _ = _probe_upstreams(
+                    self.server.nexus_upstreams,
+                    ["/api/nexus/ingest", "/v1/memories", "/ingest"],
+                    method="POST",
+                    payload={
+                        "title": title,
+                        "content": content,
+                        "tier": tier,
+                        "collection": collection,
+                        "workspace": ws,
+                        "tags": tags,
+                        "scope": scope,
+                        "workspace_id": workspace_id,
+                        "visibility": visibility,
+                        "author_sub": author_sub,
+                        "upsert_key": upsert_key,
+                    },
+                    headers={"X-Aither-Workspace": ws},
+                )
             source = "live-nexus" if upstream_base else "local-sqlite"
             mem = self.server.store.ingest_memory(
                 title=title,
@@ -1949,8 +2670,25 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 subject=str(body.get("subject") or "").strip(),
                 predicate=str(body.get("predicate") or "").strip(),
                 obj=str(body.get("object") or "").strip(),
+                scope=scope,
+                workspace_id=workspace_id,
+                author_sub=author_sub,
+                visibility=visibility,
+                upsert_key=upsert_key or None,
             )
-            self._send_json({"ok": True, "source": source, "memory": mem}, status=201)
+            upserted = bool(mem.pop("upserted", False))
+            mem.pop("changed", None)
+            self._send_json(
+                {
+                    "ok": True,
+                    "source": source,
+                    "scope": scope,
+                    "forwarded": bool(upstream_base),
+                    "upserted": upserted,
+                    "memory": mem,
+                },
+                status=200 if upserted else 201,
+            )
             return
 
         if path == "/api/nexus/search":
@@ -1958,7 +2696,14 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             if not query:
                 self._send_json({"ok": False, "error": "query is required"}, status=400)
                 return
+            scopes, explicit = parse_scopes(body.get("scopes"))
+            if not scopes:
+                self._send_json(
+                    {"ok": False, "error": "scopes must include 'personal' and/or 'company'"}, status=400
+                )
+                return
             ws = self._workspace_from_request(qs, body)
+            workspace_id = normalize_workspace(body.get("workspace_id")) if str(body.get("workspace_id") or "").strip() else None
             tier = body.get("tier")
             collection = body.get("collection")
             limit = max(1, min(100, int(body.get("limit") or 20)))
@@ -1967,41 +2712,62 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             fused: List[Dict[str, Any]] = []
             sources_used: List[str] = []
 
-            # 1. Live AitherNexus (:8122)
-            nx_base, nx_body = _probe_upstreams(
-                self.server.nexus_upstreams,
-                ["/api/nexus/search", "/v1/search", "/search"],
-                method="POST",
-                payload={"query": query, "workspace": ws, "tier": tier, "limit": limit},
-                headers=headers,
-            )
-            if nx_base and nx_body is not None:
-                nx_hits = _normalize_upstream_hits(nx_body, default_source="live-nexus", default_modality="memory")
-                if nx_hits:
-                    fused.extend(nx_hits)
-                    sources_used.append("live-nexus")
+            def _tag_company(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                for h in hits:
+                    h["scope"] = "company"
+                    h["workspace_id"] = h.get("workspace") or ""
+                    h["visibility"] = "team"
+                    h["author_sub"] = ""
+                    h["source_app"] = h.get("source") or ""
+                return hits
 
-            # 2. Live AitherRetrieval (:8171)
-            ret_base, ret_body = _probe_upstreams(
-                self.server.retrieval_upstreams,
-                ["/api/search", "/v1/retrieve", "/search"],
-                method="POST",
-                payload={"query": query, "workspace": ws, "limit": limit},
-                headers=headers,
-            )
-            if ret_base and ret_body is not None:
-                ret_hits = _normalize_upstream_hits(ret_body, default_source="live-retrieval", default_modality="vector")
-                if ret_hits:
-                    fused.extend(ret_hits)
-                    sources_used.append("live-retrieval")
+            # Upstreams only see the query when the caller asked for company scope:
+            # personal-only searches never leave this box.
+            if "company" in scopes:
+                upstream_payload: Dict[str, Any] = {"query": query, "workspace": ws, "tier": tier, "limit": limit,
+                                                    "scope": "company"}
+                if workspace_id:
+                    upstream_payload["workspace_id"] = workspace_id
+                # 1. Live AitherNexus (:8122)
+                nx_base, nx_body = _probe_upstreams(
+                    self.server.nexus_upstreams,
+                    ["/api/nexus/search", "/v1/search", "/search"],
+                    method="POST",
+                    payload=upstream_payload,
+                    headers=headers,
+                )
+                if nx_base and nx_body is not None:
+                    nx_hits = _normalize_upstream_hits(nx_body, default_source="live-nexus", default_modality="memory")
+                    if nx_hits:
+                        fused.extend(_tag_company(nx_hits))
+                        sources_used.append("live-nexus")
 
-            # 3. Local SQLite FTS5 (always available)
+                # 2. Live AitherRetrieval (:8171)
+                ret_payload: Dict[str, Any] = {"query": query, "workspace": ws, "limit": limit, "scope": "company"}
+                if workspace_id:
+                    ret_payload["workspace_id"] = workspace_id
+                ret_base, ret_body = _probe_upstreams(
+                    self.server.retrieval_upstreams,
+                    ["/api/search", "/v1/retrieve", "/search"],
+                    method="POST",
+                    payload=ret_payload,
+                    headers=headers,
+                )
+                if ret_base and ret_body is not None:
+                    ret_hits = _normalize_upstream_hits(ret_body, default_source="live-retrieval", default_modality="vector")
+                    if ret_hits:
+                        fused.extend(_tag_company(ret_hits))
+                        sources_used.append("live-retrieval")
+
+            # 3. Local SQLite FTS5 (always available), filtered by scope / workspace_id
             local_hits = self.server.store.search_fts(
                 query,
                 tier=tier,
                 collection=collection,
                 workspace=ws if body.get("workspace") or self.headers.get("X-Aither-Workspace") else None,
                 limit=limit,
+                scopes=scopes,
+                workspace_id=workspace_id,
             )
             if local_hits:
                 fused.extend(local_hits)
@@ -2014,6 +2780,8 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 if key not in dedup or float(hit["score"]) > float(dedup[key]["score"]):
                     dedup[key] = hit
             ranked = sorted(dedup.values(), key=lambda x: float(x.get("score", 0.0)), reverse=True)[:limit]
+            for hit in ranked:
+                hit.update(hit_provenance(hit))
 
             if "live-nexus" in sources_used:
                 primary_source = "live-nexus"
@@ -2027,12 +2795,31 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                     "ok": True,
                     "query": query,
                     "workspace": ws,
+                    "workspace_id": workspace_id,
+                    "scopes": scopes,
                     "source": primary_source,
                     "sources_used": sources_used or ["local-sqlite"],
                     "count": len(ranked),
                     "results": ranked,
                 }
             )
+            return
+
+        if path == "/api/nexus/promote":
+            self._handle_promote(body)
+            return
+
+        if path == "/api/nexus/sync-hearth":
+            raw_dir = str(body.get("spaces_dir") or "").strip()
+            spaces_dir = Path(raw_dir).expanduser() if raw_dir else HEARTH_SPACES_DIR
+            raw_seed = str(body.get("seed_file") or "").strip()
+            if raw_seed:
+                seed_file = Path(raw_seed).expanduser()
+            elif raw_dir:
+                seed_file = spaces_dir.parent / "hearth-seed.json"
+            else:
+                seed_file = HEARTH_SEED_FILE
+            self._send_json(sync_hearth_spaces(self.server.store, spaces_dir, seed_file))
             return
 
         if path == "/api/nexus/collections":
@@ -2075,6 +2862,8 @@ def create_server(
     db_path: Optional[Path] = None,
     nexus_upstreams: Optional[List[str]] = None,
     retrieval_upstreams: Optional[List[str]] = None,
+    decision_desk_url: Optional[str] = None,
+    harness_urls: Optional[List[str]] = None,
 ) -> ReusableThreadingHTTPServer:
     store = NexusStore(db_path or DB_PATH)
     return ReusableThreadingHTTPServer(
@@ -2083,6 +2872,8 @@ def create_server(
         store=store,
         nexus_upstreams=nexus_upstreams,
         retrieval_upstreams=retrieval_upstreams,
+        decision_desk_url=decision_desk_url,
+        harness_urls=harness_urls,
     )
 
 

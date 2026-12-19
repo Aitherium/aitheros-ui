@@ -11,6 +11,17 @@
 #   unified-192g-app      : Garg Framework Desktop (192 GB unified RAM) — runs awzeal-core
 #                           with both 27B + 4B orchestrator warm concurrently.
 #   mesh-only             : Stops local model completely; routes all LLM calls over AitherMesh.
+#
+# Hardware auto-selection & GPU lease helpers:
+#   auto [--apply] [--json]      : Pick the best posture for this machine (GPU vendor/VRAM via
+#                                  nvidia-smi or /sys/class/drm, system RAM, GGUFs on disk, active
+#                                  GPU leases). --apply switches to it (honours --dry-run).
+#   lease-yield [reason] [--json]: Free the dGPU for a media/render job: POST /v1/gpu/drain, then
+#                                  `systemctl --user stop` + `mask --runtime` every resident GPU
+#                                  model unit, recorded in $AITHER_HOME/awzeal-gpu-lease.json.
+#   lease-restore [--json]       : `unmask --runtime` + `start` exactly the units lease-yield stopped.
+#   Guard long renders with:  awzeal-model-posture lease-yield render
+#                             trap 'awzeal-model-posture lease-restore' EXIT
 
 set -euo pipefail
 
@@ -22,8 +33,15 @@ MODEL_UNIT="${AITHER_MODEL_UNIT:-awnix-model.service}"
 ORCH_UNIT="${AITHER_ORCH_UNIT:-awzeal-orchestrator.service}"
 AWNIX_POSTURE_FILE="${AWPOOL_STATE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/aither/active-posture.json}"
 AWNIX_MODEL_PORT="${AWNIX_MODEL_PORT:-10000}"
+GPU_LEASE_FILE="${AWZEAL_GPU_LEASE_FILE:-$AITHER_HOME/awzeal-gpu-lease.json}"
+MEDIA_LEASE_FILE="$AITHER_HOME/media-hub-gpu-lease.json"
+DRAIN_URL="${AWZEAL_DRAIN_URL:-http://127.0.0.1:${AWNIX_MODEL_PORT}/v1/gpu/drain}"
+# Resident dGPU model units (the CPU 4B orchestrator holds 0 MiB VRAM and is never yielded)
+GPU_MODEL_UNITS=("awzeal-v2-5070.service" "awzeal-35b-128e-omni.service" "awzeal-aitherbits-4b-omni.service" "$MODEL_UNIT")
 
 DRY_RUN=0
+APPLY=0
+JSON_OUT=0
 CMD="${1:-status}"
 shift || true
 
@@ -33,11 +51,19 @@ if [[ "$CMD" == "set" ]]; then
   shift || true
 fi
 
+LEASE_REASON="manual"
+if [[ "$CMD" == "lease-yield" && $# -gt 0 && "${1:0:2}" != "--" ]]; then
+  LEASE_REASON="$1"
+  shift
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --json) JSON_OUT=1; shift ;;
     -h|--help)
-      echo "Usage: awzeal-model-posture <status | set <skydive-4b-omni|zeal-35b-128e-omni|awzeal-35b-5070|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only>> [--dry-run]"
+      echo "Usage: awzeal-model-posture <status | start | set <skydive-4b-omni|zeal-35b-128e-omni|awzeal-35b-5070|media-orchestrator-4b|full-27b|unified-192g-app|mesh-only> | auto [--apply] [--json] | lease-yield [reason] [--json] | lease-restore [--json]> [--dry-run]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -299,6 +325,333 @@ has_cpu_orchestrator_runtime() {
   return 1
 }
 
+# Hardware-adaptive posture planner. Prints one JSON object.
+# Test hooks: AWZEAL_FAKE_GPU_JSON='{"vendor":"amd","name":"X","vram_total_mb":16384,"vram_free_mb":16000}',
+#             AWZEAL_FAKE_RAM_GB=32, AWZEAL_SKIP_SYSTEMCTL=1.
+auto_plan_json() {
+  python3 - "$MODEL_DIR" "$POSTURE_FILE" "$GPU_LEASE_FILE" "$MEDIA_LEASE_FILE" "${GPU_MODEL_UNITS[@]}" "$ORCH_UNIT" <<'PY'
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+model_dir = Path(sys.argv[1]).expanduser()
+posture_file = Path(sys.argv[2]).expanduser()
+lease_files = [Path(sys.argv[3]).expanduser(), Path(sys.argv[4]).expanduser()]
+units = list(dict.fromkeys(sys.argv[5:]))
+
+def probe_gpu():
+    fake = os.environ.get("AWZEAL_FAKE_GPU_JSON", "").strip()
+    if fake:
+        try:
+            d = json.loads(fake)
+            return {
+                "gpu_vendor": str(d.get("vendor") or "none"),
+                "gpu_name": str(d.get("name") or "GPU"),
+                "vram_total_mb": int(d.get("vram_total_mb") or 0),
+                "vram_free_mb": int(d.get("vram_free_mb") or 0),
+            }
+        except Exception:
+            pass
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            ).stdout.strip()
+            best = None
+            for ln in out.splitlines():
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) >= 3 and parts[1].isdigit():
+                    cand = {
+                        "gpu_vendor": "nvidia",
+                        "gpu_name": parts[0],
+                        "vram_total_mb": int(parts[1]),
+                        "vram_free_mb": int(parts[2]) if parts[2].isdigit() else 0,
+                    }
+                    if best is None or cand["vram_total_mb"] > best["vram_total_mb"]:
+                        best = cand
+            if best:
+                return best
+        except Exception:
+            pass
+    vendor_map = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
+    best = None
+    drm = Path("/sys/class/drm")
+    if drm.is_dir():
+        for card in sorted(drm.glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            dev = card / "device"
+            try:
+                vendor = vendor_map.get((dev / "vendor").read_text().strip().lower(), "")
+            except OSError:
+                continue
+            if not vendor:
+                continue
+            total = used = 0
+            try:
+                total = int((dev / "mem_info_vram_total").read_text().strip()) // (1024 * 1024)
+                used = int((dev / "mem_info_vram_used").read_text().strip()) // (1024 * 1024)
+            except Exception:
+                pass
+            cand = {"gpu_vendor": vendor, "gpu_name": f"{vendor.upper()} GPU", "vram_total_mb": total, "vram_free_mb": max(0, total - used)}
+            if best is None or cand["vram_total_mb"] > best["vram_total_mb"]:
+                best = cand
+    return best or {"gpu_vendor": "none", "gpu_name": "CPU only", "vram_total_mb": 0, "vram_free_mb": 0}
+
+def probe_ram_gb():
+    fake = os.environ.get("AWZEAL_FAKE_RAM_GB", "").strip()
+    if fake:
+        try:
+            return float(fake)
+        except ValueError:
+            pass
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemTotal:"):
+                return round(int(ln.split()[1]) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return 0.0
+
+def lease_active():
+    for lf in lease_files:
+        try:
+            if lf.is_file() and str(json.loads(lf.read_text()).get("state") or "") == "active":
+                return True, lf.name
+        except Exception:
+            continue
+    return False, ""
+
+def active_units():
+    if os.environ.get("AWZEAL_SKIP_SYSTEMCTL") == "1" or not shutil.which("systemctl"):
+        return []
+    found = []
+    for u in units:
+        try:
+            r = subprocess.run(["systemctl", "--user", "is-active", u], capture_output=True, text=True, timeout=2.0, check=False)
+            if r.stdout.strip() == "active":
+                found.append(u)
+        except Exception:
+            continue
+    return found
+
+def gguf_ok(name):
+    if not name:
+        return True
+    p = model_dir / name
+    try:
+        return p.is_file() and p.stat().st_size > 1024 * 1024
+    except OSError:
+        return False
+
+# Priority order (largest capable local model first). awzeal-* engines are CUDA builds (NVIDIA
+# only); llama-server (PrismML Vulkan build) runs on NVIDIA, AMD and Intel.
+CANDIDATES = [
+    {"posture": "unified-192g-app", "label": "Dual 27B + 4B (unified memory)", "needs_vram_mb": 0, "needs_ram_gb": 160, "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": None},
+    {"posture": "awzeal-35b-5070", "label": "AitherZeal 35B (dGPU)", "needs_vram_mb": 10600, "needs_ram_gb": 16, "gguf": "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf", "vendors": ["nvidia"]},
+    {"posture": "zeal-35b-128e-omni", "label": "AitherZeal 35B-128E Omni (dGPU)", "needs_vram_mb": 9200, "needs_ram_gb": 16, "gguf": "AitherZeal-35B-128E-v3-Hadamard-Zipf.gguf", "vendors": ["nvidia"]},
+    {"posture": "full-27b", "label": "Bonsai 27B (llama-server)", "needs_vram_mb": 7727, "needs_ram_gb": 12, "gguf": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", "vendors": ["nvidia", "amd", "intel"]},
+    {"posture": "skydive-4b-omni", "label": "AitherBits 4B Omni (dGPU)", "needs_vram_mb": 2600, "needs_ram_gb": 8, "gguf": "AitherBits-4B-v3-Hadamard-PTQ2_A32.gguf", "vendors": ["nvidia"]},
+    {"posture": "media-orchestrator-4b", "label": "Bonsai-2 4B on CPU (0 MiB VRAM)", "needs_vram_mb": 0, "needs_ram_gb": 4, "gguf": "Ternary-Bonsai-2-4B-PTQ1_0.gguf", "vendors": None},
+    {"posture": "mesh-only", "label": "No local model (AitherMesh / BYOK)", "needs_vram_mb": 0, "needs_ram_gb": 0, "gguf": "", "vendors": None},
+]
+
+hw = probe_gpu()
+hw["ram_total_gb"] = probe_ram_gb()
+leased, lease_src = lease_active()
+current_posture = "unconfigured"
+try:
+    if posture_file.is_file():
+        current_posture = str(json.loads(posture_file.read_text()).get("posture") or "unconfigured")
+except Exception:
+    pass
+
+usable_vram = int(hw["vram_total_mb"] * 0.95)
+out_cands = []
+for c in CANDIDATES:
+    present = gguf_ok(c["gguf"])
+    vendor_ok = c["vendors"] is None or hw["gpu_vendor"] in c["vendors"]
+    fits = present and vendor_ok and c["needs_vram_mb"] <= usable_vram and hw["ram_total_gb"] >= c["needs_ram_gb"]
+    if c["posture"] == "unified-192g-app":
+        fits = fits and gguf_ok("Ternary-Bonsai-2-4B-PTQ1_0.gguf")
+    out_cands.append({
+        "posture": c["posture"], "label": c["label"], "needs_vram_mb": c["needs_vram_mb"],
+        "needs_ram_gb": c["needs_ram_gb"], "gguf": c["gguf"], "gguf_present": present,
+        "fits": bool(fits), "selected": False,
+    })
+
+recommended, reason = "mesh-only", "No local GGUF fits this machine; route inference over AitherMesh or a BYOK key."
+if leased:
+    cpu4b = next(c for c in out_cands if c["posture"] == "media-orchestrator-4b")
+    if cpu4b["fits"]:
+        recommended, reason = "media-orchestrator-4b", f"dGPU is leased to a media/render job ({lease_src}); keep the CPU 4B orchestrator at 0 MiB VRAM."
+    else:
+        reason = f"dGPU is leased ({lease_src}) and the CPU 4B GGUF is not on disk; stay mesh-only until the lease is released."
+else:
+    for c in out_cands:
+        if c["fits"]:
+            recommended = c["posture"]
+            if c["needs_vram_mb"] > 0:
+                reason = f"{hw['gpu_name']} has {hw['vram_total_mb']} MiB VRAM (needs {c['needs_vram_mb']} MiB) and {c['gguf']} is on disk."
+            elif c["posture"] == "unified-192g-app":
+                reason = f"{hw['ram_total_gb']} GB unified RAM can hold 27B + 4B warm concurrently."
+            else:
+                reason = f"No GPU posture fits ({hw['gpu_vendor']}, {hw['vram_total_mb']} MiB VRAM); run {c['gguf']} on CPU."
+            break
+for c in out_cands:
+    c["selected"] = c["posture"] == recommended
+
+print(json.dumps({
+    "ok": True,
+    "recommended": recommended,
+    "reason": reason,
+    "current": current_posture,
+    "active_units": active_units(),
+    "hardware": hw,
+    "gpu_lease_active": leased,
+    "candidates": out_cands,
+    "apply_cmd": f"awzeal-model-posture set {recommended}",
+}))
+PY
+}
+
+lease_json() {
+  # $1 = action (yield|restore), $2 = reason, $3 = drain http code, $4.. = units
+  python3 - "$GPU_LEASE_FILE" "$DRY_RUN" "$@" <<'PY'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+lease_path = Path(sys.argv[1]).expanduser()
+dry = sys.argv[2] == "1"
+action, reason, drain_code = sys.argv[3], sys.argv[4], sys.argv[5]
+units = [u for u in sys.argv[6:] if u]
+prev = {}
+try:
+    if lease_path.is_file():
+        prev = json.loads(lease_path.read_text())
+except Exception:
+    prev = {}
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+if action == "yield":
+    merged = list(dict.fromkeys(list(prev.get("units") or []) + units)) if prev.get("state") == "active" else units
+    reasons = list(prev.get("reasons") or []) if prev.get("state") == "active" else []
+    reasons.append(reason)
+    doc = {
+        "state": "active",
+        "reason": reason,
+        "reasons": reasons[-8:],
+        "units": merged,
+        "drain_http": drain_code,
+        "drained": drain_code.startswith("2"),
+        "yielded_at": prev.get("yielded_at") if prev.get("state") == "active" else now,
+        "updated_at": now,
+    }
+else:
+    doc = dict(prev)
+    doc.update({"state": "released", "restored_units": units, "restored_at": now})
+if not dry:
+    lease_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = lease_path.with_name(f".{lease_path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, lease_path)
+doc["ok"] = True
+doc["dry_run"] = dry
+doc["action"] = action
+doc["lease_file"] = str(lease_path)
+print(json.dumps(doc))
+PY
+}
+
+unit_is_active() {
+  [[ "${AWZEAL_SKIP_SYSTEMCTL:-0}" == "1" ]] && return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [[ "$(systemctl --user is-active "$1" 2>/dev/null || true)" == "active" ]]
+}
+
+lease_systemctl() {
+  # Blocking systemctl for lease operations so VRAM is really free before we return.
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] systemctl --user $*" >&2
+    return 0
+  fi
+  [[ "${AWZEAL_SKIP_SYSTEMCTL:-0}" == "1" ]] && return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  timeout 90 systemctl --user "$@" >/dev/null 2>&1 || true
+}
+
+lease_yield() {
+  local reason="${LEASE_REASON//[^A-Za-z0-9 ._:-]/_}"
+  reason="${reason:0:80}"
+  local -a yielded=()
+  local u
+  for u in "${GPU_MODEL_UNITS[@]}"; do
+    if unit_is_active "$u"; then
+      yielded+=("$u")
+    fi
+  done
+  local drain_code="skipped"
+  if [[ "${#yielded[@]}" -gt 0 ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] POST ${DRAIN_URL}" >&2
+      drain_code="dry-run"
+    else
+      drain_code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST "$DRAIN_URL" 2>/dev/null || true)"
+      drain_code="${drain_code:-000}"
+    fi
+    for u in "${yielded[@]}"; do
+      lease_systemctl stop "$u"
+      lease_systemctl mask --runtime "$u"
+    done
+  fi
+  local out
+  out="$(lease_json yield "$reason" "$drain_code" "${yielded[@]}")"
+  if [[ "$JSON_OUT" -eq 1 ]]; then
+    printf '%s\n' "$out"
+  elif [[ "${#yielded[@]}" -gt 0 ]]; then
+    echo "awzeal-model-posture: dGPU yielded for '${reason}' (drain=${drain_code}; stopped + runtime-masked: ${yielded[*]}). Restore with: awzeal-model-posture lease-restore"
+  else
+    echo "awzeal-model-posture: no resident GPU model unit active; lease recorded for '${reason}'."
+  fi
+}
+
+lease_restore() {
+  local -a units=()
+  local state="none"
+  if [[ -f "$GPU_LEASE_FILE" ]]; then
+    state="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state","none"))' "$GPU_LEASE_FILE" 2>/dev/null || echo none)"
+    if [[ "$state" == "active" ]]; then
+      mapfile -t units < <(python3 -c 'import json,sys; [print(u) for u in json.load(open(sys.argv[1])).get("units") or []]' "$GPU_LEASE_FILE" 2>/dev/null || true)
+    fi
+  fi
+  if [[ "$state" != "active" ]]; then
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+      printf '{"ok": true, "action": "restore", "state": "%s", "restored_units": [], "note": "no active lease"}\n' "$state"
+    else
+      echo "awzeal-model-posture: no active GPU lease to restore."
+    fi
+    return 0
+  fi
+  local u
+  for u in "${units[@]}"; do
+    lease_systemctl unmask --runtime "$u"
+    lease_systemctl start --no-block "$u"
+  done
+  local out
+  out="$(lease_json restore "" "" "${units[@]}")"
+  if [[ "$JSON_OUT" -eq 1 ]]; then
+    printf '%s\n' "$out"
+  else
+    echo "awzeal-model-posture: GPU lease released; unmasked + started: ${units[*]:-none}"
+  fi
+}
+
 case "$CMD" in
   set)
     case "$POSTURE" in
@@ -426,8 +779,35 @@ case "$CMD" in
 EOF
     fi
     ;;
+  auto)
+    plan="$(auto_plan_json)"
+    rec="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["recommended"])')"
+    if [[ "$APPLY" -eq 1 ]]; then
+      set_args=(set "$rec")
+      [[ "$DRY_RUN" -eq 1 ]] && set_args+=(--dry-run)
+      apply_rc=0
+      apply_out="$(bash "${BASH_SOURCE[0]}" "${set_args[@]}" 2>&1)" || apply_rc=$?
+      if [[ "$JSON_OUT" -eq 1 ]]; then
+        printf '%s' "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); d.update({"applied": sys.argv[1]=="0" and sys.argv[3]!="1", "apply_rc": int(sys.argv[1]), "apply_output": sys.argv[2][-600:], "dry_run": sys.argv[3]=="1"}); print(json.dumps(d))' "$apply_rc" "$apply_out" "$DRY_RUN"
+      else
+        printf '%s\n' "$apply_out"
+      fi
+      exit "$apply_rc"
+    fi
+    if [[ "$JSON_OUT" -eq 1 ]]; then
+      printf '%s\n' "$plan"
+    else
+      printf '%s' "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); h=d["hardware"]; print("recommended: %s (current: %s)" % (d["recommended"], d["current"])); print("reason: %s" % d["reason"]); print("hardware: %s %s MiB VRAM, %s GB RAM, gpu_lease_active=%s" % (h["gpu_name"], h["vram_total_mb"], h["ram_total_gb"], d["gpu_lease_active"])); print("apply: awzeal-model-posture auto --apply")'
+    fi
+    ;;
+  lease-yield)
+    lease_yield
+    ;;
+  lease-restore)
+    lease_restore
+    ;;
   *)
-    echo "Unknown command: ${CMD} (expected status|set)" >&2
+    echo "Unknown command: ${CMD} (expected status|start|set|auto|lease-yield|lease-restore)" >&2
     exit 2
     ;;
 esac

@@ -1245,6 +1245,407 @@ class _ControlSocketServer:
             pass
 
 
+# --- M1/M2/M3 Platform Bridge Helpers (Extensions, Hardware Posture, Two-Tier Brain, Enterprise) ---
+
+NEXUS_BASE_URL = os.environ.get("AITHER_NEXUS_URL", "http://127.0.0.1:8225").rstrip("/")
+AWDESK_BASE_URL = os.environ.get("AITHER_AWDESK_URL", "http://127.0.0.1:47931").rstrip("/")
+_PEER_MOD_CACHE: Dict[str, Any] = {}
+
+
+def _load_peer_module(filename: str, mod_name: str) -> Any:
+    """Best-effort cached loader for sibling modules (awnix_extensions_api.py, awnix_enterprise_stack.py)."""
+    if mod_name in _PEER_MOD_CACHE:
+        return _PEER_MOD_CACHE[mod_name]
+    candidates = [
+        Path(__file__).resolve().parent / filename,
+        Path.home() / ".local" / "bin" / filename,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _PEER_MOD_CACHE[mod_name] = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _http_json_local(
+    url: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 1.2,
+) -> Tuple[bool, int, Any]:
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return False, 0, None
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return True, int(getattr(resp, "status", 200) or 200), (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(raw) if raw.strip().startswith("{") else {"error": raw[:180]}
+        except Exception:
+            parsed = {"error": f"http_{exc.code}"}
+        return False, int(exc.code), parsed
+    except Exception:
+        return False, 0, None
+
+
+def _hearth_list_extensions(kind: str = "all", query: str = "", home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_extensions_api.py", "awnix_extensions_api_hearth")
+    if mod is not None and hasattr(mod, "list_extensions"):
+        try:
+            res = mod.list_extensions(kind=kind, query=query, home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160], "items": []}
+    # Clean offline/standalone fallback scanning local ~/.aither/{packs,skills}
+    h = home or Path.home()
+    items: List[Dict[str, Any]] = []
+    q = str(query or "").strip().lower()
+    if kind in ("all", "packs"):
+        pdir = h / ".aither" / "packs"
+        if pdir.is_dir():
+            for child in sorted(pdir.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    if not q or q in child.name.lower():
+                        items.append({"id": child.name, "name": child.name, "kind": "packs", "installed": True, "enabled": True, "description": "Installed local pack"})
+    if kind in ("all", "skills"):
+        sdir = h / ".aither" / "skills"
+        if sdir.is_dir():
+            for child in sorted(sdir.iterdir()):
+                if not child.name.startswith("."):
+                    nm = child.stem.replace(".skill", "")
+                    if not q or q in nm.lower():
+                        items.append({"id": nm, "name": nm, "kind": "skills", "installed": True, "enabled": True, "description": "Installed local skill"})
+    return {"ok": True, "kind": kind, "query": query, "items": items, "counts": {"total": len(items)}, "fallback": True}
+
+
+def _hearth_run_extension_action(kind: str, item_id: str, action: str, home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_extensions_api.py", "awnix_extensions_api_hearth")
+    if mod is not None and hasattr(mod, "run_extension_action"):
+        try:
+            res = mod.run_extension_action(kind=kind, item_id=item_id, action=action, home=home)
+            if isinstance(res, dict):
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160]}
+    return {"ok": False, "error": "Extensions manager unavailable"}
+
+
+def _hearth_get_posture(home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_extensions_api.py", "awnix_extensions_api_hearth")
+    if mod is not None and hasattr(mod, "get_hardware_posture_plan"):
+        try:
+            res = mod.get_hardware_posture_plan(home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160]}
+    return {
+        "ok": True,
+        "recommended_posture": "auto",
+        "active_posture": "local",
+        "hardware": {"gpu": "auto", "vram_gb": 0, "ram_gb": 0},
+        "models": [],
+        "fallback": True,
+    }
+
+
+def _hearth_apply_posture(posture: str = "auto", *, dry_run: bool = False, home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_extensions_api.py", "awnix_extensions_api_hearth")
+    if mod is not None and hasattr(mod, "apply_hardware_posture"):
+        try:
+            try:
+                res = mod.apply_hardware_posture(posture=posture, dry_run=dry_run, home=home)
+            except TypeError:
+                res = mod.apply_hardware_posture(posture=posture, dry_run=dry_run)
+            if isinstance(res, dict):
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160]}
+    return {"ok": False, "error": "Hardware posture engine unavailable"}
+
+
+_LOCAL_PROMOTE_LOCK = threading.Lock()
+_LOCAL_PROMOTE_TOKENS: Dict[str, Tuple[str, float]] = {}
+
+
+def _hearth_brain_status(home: Optional[Path] = None) -> Dict[str, Any]:
+    ok_h, code_h, data_h = _http_json_local(f"{NEXUS_BASE_URL}/health", timeout=0.6)
+    ok_s, code_s, data_s = _http_json_local(f"{NEXUS_BASE_URL}/api/nexus/scopes", timeout=0.6)
+    up = bool((ok_h and code_h == 200) or (ok_s and code_s == 200))
+    dh = data_h if isinstance(data_h, dict) else {}
+    ds = data_s if isinstance(data_s, dict) else {}
+    counts = ds.get("counts") if isinstance(ds.get("counts"), dict) else (dh.get("counts") or {"personal": 0, "company": 0})
+    workspaces = ds.get("workspaces") if isinstance(ds.get("workspaces"), list) else []
+    return {
+        "ok": True,
+        "nexus_up": up,
+        "nexus_url": NEXUS_BASE_URL,
+        "scopes": ["personal", "company", "both"],
+        "counts": counts,
+        "workspaces": workspaces,
+        "detail": dh.get("status") or ("connected" if up else "local-offline"),
+    }
+
+
+def _hearth_brain_search(
+    query: str,
+    *,
+    scopes: Optional[List[str]] = None,
+    workspace_id: str = "",
+    limit: int = 20,
+    spaces_dir: Optional[Path] = None,
+    state_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    norm_scopes = [s for s in (scopes or ["personal", "company"]) if s in ("personal", "company")] or ["personal"]
+    payload: Dict[str, Any] = {"query": str(query or "").strip(), "scopes": norm_scopes, "limit": max(1, min(50, int(limit or 20)))}
+    if workspace_id:
+        payload["workspace_id"] = workspace_id
+    ok, code, data = _http_json_local(f"{NEXUS_BASE_URL}/api/nexus/search", method="POST", body=payload, timeout=1.5)
+    if ok and code == 200 and isinstance(data, dict):
+        hits = data.get("results") if isinstance(data.get("results"), list) else (data.get("hits") if isinstance(data.get("hits"), list) else [])
+        return {
+            "ok": True,
+            "source": "aither-nexus",
+            "query": payload["query"],
+            "scopes": norm_scopes,
+            "results": hits,
+            "count": len(hits),
+        }
+
+    # Clean local fallback: search local Hearth personal spaces so Personal Brain never breaks offline
+    q_low = payload["query"].lower()
+    local_hits: List[Dict[str, Any]] = []
+    if "personal" in norm_scopes:
+        st = load_seed_state(state_path or SEED_STATE_PATH)
+        for card in st.get("cards") or []:
+            cid = str(card.get("id") or "")
+            title = str(card.get("title") or cid)
+            sp = load_space_data(card, spaces_dir or HEARTH_SPACES_DIR)
+            blob = json.dumps(sp, ensure_ascii=False)
+            if not q_low or q_low in title.lower() or q_low in blob.lower():
+                local_hits.append({
+                    "id": f"hearth:{cid}",
+                    "title": title,
+                    "snippet": str(card.get("summary") or title)[:160],
+                    "scope": "personal",
+                    "visibility": "private",
+                    "source_app": "hearth",
+                    "workspace_id": workspace_id or "local",
+                })
+    return {
+        "ok": True,
+        "source": "local-hearth-fallback",
+        "query": payload["query"],
+        "scopes": norm_scopes,
+        "results": local_hits[: payload["limit"]],
+        "count": len(local_hits[: payload["limit"]]),
+    }
+
+
+def _hearth_brain_promote(body: Dict[str, Any], *, spaces_dir: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """Two-step fail-closed promotion of a personal memory/space into Company Brain.
+
+    Proxies directly to AitherNexus POST /api/nexus/promote (preserving HTTP 428/200/403/404/409).
+    When a Hearth space_id is passed without a Nexus memory_id, ingests/upserts it into
+    personal scope first so Nexus can issue a genuine bound promote_token.
+    """
+    import secrets
+
+    mem_id = str(body.get("memory_id") or body.get("id") or "").strip()
+    space_id = str(body.get("space_id") or "").strip()
+    title = str(body.get("title") or space_id or "Hearth Space").strip()[:120]
+    content = str(body.get("content") or body.get("snippet") or title).strip()[:4000]
+    workspace_id = str(body.get("workspace_id") or "").strip()
+    visibility = str(body.get("visibility") or "team").strip()
+    promote_token = str(body.get("promote_token") or "").strip()
+    decision_id = str(body.get("decision_id") or "").strip()
+    confirm_flag = bool(body.get("confirm") is True or body.get("confirmed") is True)
+    request_decision = bool(body.get("request_decision", False))
+
+    # If caller passed a Hearth card (space_id/title/content) without a numeric/UUID Nexus memory_id,
+    # upsert into Nexus personal scope first so promote_token binds to a real Nexus row.
+    if (not mem_id or mem_id.startswith("hearth:")) and os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        upsert_key = mem_id if mem_id.startswith("hearth:") else (f"hearth:{space_id}" if space_id else "")
+        ing_body: Dict[str, Any] = {
+            "title": title,
+            "content": content,
+            "collection": "hearth",
+            "source": "hearth",
+            "scope": "personal",
+            "visibility": "private",
+            "metadata": {"source_app": "hearth", **({"space_id": space_id} if space_id else {})},
+        }
+        if upsert_key:
+            ing_body["upsert_key"] = upsert_key
+        ok_ing, code_ing, data_ing = _http_json_local(
+            f"{NEXUS_BASE_URL}/api/nexus/ingest", method="POST", body=ing_body, timeout=1.2
+        )
+        if ok_ing and 200 <= code_ing < 300 and isinstance(data_ing, dict):
+            new_id = data_ing.get("id") or (data_ing.get("memory") or {}).get("id")
+            if new_id is not None:
+                mem_id = str(new_id)
+
+    proxy_body: Dict[str, Any] = {"memory_id": mem_id or (f"hearth:{space_id}" if space_id else "local")}
+    if workspace_id:
+        proxy_body["workspace_id"] = workspace_id
+    if visibility:
+        proxy_body["visibility"] = visibility
+    if promote_token:
+        proxy_body["promote_token"] = promote_token
+    if decision_id:
+        proxy_body["decision_id"] = decision_id
+    if confirm_flag:
+        proxy_body["confirm"] = True
+    if request_decision:
+        proxy_body["request_decision"] = True
+
+    ok_p, code_p, data_p = _http_json_local(
+        f"{NEXUS_BASE_URL}/api/nexus/promote", method="POST", body=proxy_body, timeout=2.0
+    )
+    if code_p > 0 and isinstance(data_p, dict):
+        # Pass through authoritative Nexus status code (428 / 200 / 403 / 404 / 409)
+        if 200 <= code_p < 300:
+            data_p.setdefault("ok", True)
+        else:
+            data_p.setdefault("ok", False)
+        return code_p, data_p
+
+    # Offline fail-closed 2-step fallback (matches Nexus 428 -> 200, invalid/reused -> 403)
+    target_key = proxy_body["memory_id"]
+    now = time.time()
+    with _LOCAL_PROMOTE_LOCK:
+        for k in list(_LOCAL_PROMOTE_TOKENS.keys()):
+            if _LOCAL_PROMOTE_TOKENS[k][1] < now:
+                _LOCAL_PROMOTE_TOKENS.pop(k, None)
+        if not promote_token and not decision_id:
+            if confirm_flag:
+                # Reject bare confirm without prior token/decision (fail-closed)
+                return 403, {"ok": False, "error": "promote_token or decision_id required"}
+            tok = secrets.token_urlsafe(24)
+            _LOCAL_PROMOTE_TOKENS[tok] = (target_key, now + 300.0)
+            return 428, {
+                "ok": False,
+                "status": "confirmation_required",
+                "promote_token": tok,
+                "expires_in_s": 300,
+                "preview": {
+                    "id": target_key,
+                    "title": title,
+                    "snippet": content[:200],
+                    "from_scope": "personal",
+                    "to_scope": "company",
+                    "workspace_id": workspace_id or "default",
+                    "visibility": visibility,
+                },
+            }
+        if promote_token:
+            entry = _LOCAL_PROMOTE_TOKENS.pop(promote_token, None)
+            if not confirm_flag or entry is None or entry[0] != target_key or entry[1] < now:
+                return 403, {"ok": False, "error": "invalid_or_expired_promote_token"}
+            # Fail-closed: never fabricate a 200 promotion when AitherNexus (:8225) is unreachable.
+            return 503, {
+                "ok": False,
+                "error": "nexus_offline",
+                "retryable": True,
+                "detail": "AitherNexus (:8225) is unreachable; start aither-nexus.service to promote to Company Brain",
+            }
+        return 403, {"ok": False, "error": "decision_unverifiable_offline"}
+
+
+def _hearth_sync_spaces_to_nexus_async(
+    cards: List[Dict[str, Any]],
+    spaces: Dict[str, Dict[str, Any]],
+    *,
+    spaces_dir: Optional[Path] = None,
+) -> None:
+    """Fire-and-forget indexing of Hearth personal spaces into AitherNexus scope='personal'."""
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return
+
+    def _worker() -> None:
+        sdir = spaces_dir or HEARTH_SPACES_DIR
+        _http_json_local(
+            f"{NEXUS_BASE_URL}/api/nexus/sync-hearth",
+            method="POST",
+            body={"spaces_dir": str(sdir)},
+            timeout=1.2,
+        )
+
+    threading.Thread(target=_worker, name="hearth-nexus-sync", daemon=True).start()
+
+
+def _hearth_enterprise_status(home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "get_enterprise_status"):
+        try:
+            res = mod.get_enterprise_status(home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160]}
+    return {
+        "ok": True,
+        "mode": "local-sovereign-ledger",
+        "zeroauthy": {"reachable": False, "url": "https://127.0.0.1:8443"},
+        "salescompel": {"reachable": False, "mode": "local-sovereign-ledger"},
+        "ledger": {"exists": False, "deals": 0, "accounts": 0, "pipeline_total": 0},
+        "fallback": True,
+    }
+
+
+def _hearth_salescompel_deals(home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "salescompel_list_deals"):
+        try:
+            res = mod.salescompel_list_deals(home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return res
+            if isinstance(res, list):
+                return {"ok": True, "deals": res, "count": len(res)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160], "deals": []}
+    return {"ok": True, "deals": [], "count": 0, "mode": "local-sovereign-ledger", "fallback": True}
+
+
+def _hearth_salescompel_create_deal(body: Dict[str, Any], home: Optional[Path] = None) -> Dict[str, Any]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "salescompel_create_deal"):
+        deal_payload = {
+            "name": str(body.get("name") or body.get("title") or "New Deal").strip(),
+            "account_name": str(body.get("account_name") or body.get("account") or body.get("company") or "").strip(),
+            "amount": float(body.get("amount") or body.get("value") or 0),
+            "stage": str(body.get("stage") or "prospecting").strip(),
+            "owner": str(body.get("owner") or "").strip(),
+            "notes": str(body.get("notes") or "").strip(),
+        }
+        try:
+            res = mod.salescompel_create_deal(deal_payload, home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:160]}
+    return {"ok": False, "error": "Enterprise CRM module unavailable"}
+
+
 # --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1422,6 +1823,29 @@ class HearthLocalWebServer:
                     self._send_json(res, code=200 if res.get("ok") else 400)
                     return
 
+                if path_clean == "/api/extensions":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    kind = (qs.get("kind") or ["all"])[0]
+                    q = (qs.get("q") or qs.get("query") or [""])[0]
+                    self._send_json(_hearth_list_extensions(kind=kind, query=q, home=outer.home))
+                    return
+
+                if path_clean == "/api/posture":
+                    self._send_json(_hearth_get_posture(home=outer.home))
+                    return
+
+                if path_clean == "/api/brain/status":
+                    self._send_json(_hearth_brain_status(home=outer.home))
+                    return
+
+                if path_clean == "/api/enterprise/status":
+                    self._send_json(_hearth_enterprise_status(home=outer.home))
+                    return
+
+                if path_clean == "/api/enterprise/salescompel/deals":
+                    self._send_json(_hearth_salescompel_deals(home=outer.home))
+                    return
+
                 if path_clean == "/api/spaces":
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
@@ -1497,6 +1921,8 @@ class HearthLocalWebServer:
                         card, st = grow_seed_card(prompt, outer.state_path)
                         space_data = synthesize_custom_space(prompt, card, allow_llm=allow_llm)
                         saved_space = save_space_data(card["id"], space_data, outer.spaces_dir)
+                        all_spaces = outer._collect_spaces_map(st.get("cards") or [])
+                    _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], all_spaces, spaces_dir=outer.spaces_dir)
                     if bool(body.get("spawn_window", False)):
                         argv = resolve_hearth_action("a2ui.spawn", {"prompt": card["prompt"]}, home=outer.home)
                         if argv:
@@ -1522,6 +1948,7 @@ class HearthLocalWebServer:
                     with outer._state_lock:
                         st = plant_starter_cards(outer.state_path)
                         spaces = outer._collect_spaces_map(st.get("cards") or [])
+                    _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], spaces, spaces_dir=outer.spaces_dir)
                     self._send_json({"ok": True, "state": st, "spaces": spaces})
                     return
 
@@ -1535,6 +1962,56 @@ class HearthLocalWebServer:
                     act = str(body.get("action") or "toggle").strip().lower()
                     prompt_val = str(body.get("prompt") or body.get("goal") or "").strip()
                     res = dispatch_hearth_drive(act, prompt_val, home=outer.home, on_spawn=outer._on_action)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
+
+                if path_clean == "/api/extensions/action":
+                    kind = str(body.get("kind") or "").strip().lower()
+                    item_id = str(body.get("item_id") or body.get("id") or "").strip()
+                    action = str(body.get("action") or "").strip().lower()
+                    if not kind or not item_id or not action:
+                        self._send_json({"ok": False, "error": "kind, item_id, and action are required"}, code=400)
+                        return
+                    res = _hearth_run_extension_action(kind, item_id, action, home=outer.home)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
+
+                if path_clean == "/api/posture":
+                    posture = str(body.get("posture") or "auto").strip().lower()
+                    dry_run = bool(body.get("dry_run", False))
+                    res = _hearth_apply_posture(posture, dry_run=dry_run, home=outer.home)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
+
+                if path_clean == "/api/brain/search":
+                    q = str(body.get("query") or body.get("q") or "").strip()
+                    scopes_raw = body.get("scopes")
+                    if isinstance(scopes_raw, str):
+                        scopes_list = ["personal", "company"] if scopes_raw == "both" else [scopes_raw]
+                    elif isinstance(scopes_raw, list):
+                        scopes_list = [str(x).strip().lower() for x in scopes_raw]
+                    else:
+                        scopes_list = ["personal", "company"]
+                    ws_id = str(body.get("workspace_id") or "").strip()
+                    lim = int(body.get("limit") or 20)
+                    res = _hearth_brain_search(
+                        q,
+                        scopes=scopes_list,
+                        workspace_id=ws_id,
+                        limit=lim,
+                        spaces_dir=outer.spaces_dir,
+                        state_path=outer.state_path,
+                    )
+                    self._send_json(res)
+                    return
+
+                if path_clean == "/api/brain/promote":
+                    code_p, res_p = _hearth_brain_promote(body, spaces_dir=outer.spaces_dir)
+                    self._send_json(res_p, code=code_p)
+                    return
+
+                if path_clean == "/api/enterprise/salescompel/deals":
+                    res = _hearth_salescompel_create_deal(body, home=outer.home)
                     self._send_json(res, code=200 if res.get("ok") else 400)
                     return
 
@@ -1603,7 +2080,9 @@ class HearthLocalWebServer:
                         saved_data = save_space_data(cid, body["data"], outer.spaces_dir)
                     else:
                         saved_data = load_space_data(card, outer.spaces_dir)
+                    all_spaces = outer._collect_spaces_map(st.get("cards") or [])
 
+                _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], all_spaces)
                 self._send_json({"ok": True, "card": card, "data": saved_data, "state": st})
 
             def do_DELETE(self) -> None:
@@ -1874,6 +2353,8 @@ if _WEBKIT_AVAILABLE:
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("collapse"), False)[1])
             elif cmd == "replay-intro":
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("replay-intro"), False)[1])
+            elif cmd in ("open-extensions", "close-extensions", "open-brain", "close-brain", "brain-scope"):
+                GLib.idle_add(lambda c=cmd, a=arg: (self._dispatch_js_cmd(c, a), False)[1])
             elif cmd == "reload":
                 prof = load_active_shell_profile()
                 GLib.idle_add(lambda p=prof: (self._dispatch_js_cmd("reload", "", {"shell_profile": p}), False)[1])
@@ -3009,6 +3490,41 @@ def _run_self_test() -> int:
                 assert drv_st["ok"] is True and drv_st["action"] == "status"
                 drv_go = _req("POST", "/api/drive", {"action": "guide", "prompt": "show me recipes"})
                 assert drv_go["ok"] is True and drv_go["action"] == "guide"
+
+                ext_res = _req("GET", "/api/extensions?kind=all")
+                assert ext_res["ok"] is True and "items" in ext_res
+                pos_res = _req("GET", "/api/posture")
+                assert pos_res["ok"] is True
+                br_st = _req("GET", "/api/brain/status")
+                assert br_st["ok"] is True and "scopes" in br_st
+                br_q = _req("POST", "/api/brain/search", {"query": "", "scopes": ["personal"]})
+                assert br_q["ok"] is True and isinstance(br_q["results"], list)
+                # Two-step fail-closed promote gate: Step 1 -> HTTP 428 token, Step 2 offline -> 503 nexus_offline (zero fabricated 200), reuse -> 403
+                promote_tok = ""
+                try:
+                    _req("POST", "/api/brain/promote", {"memory_id": "hearth:test1", "title": "Team Note", "content": "ok"})
+                    raise AssertionError("Step-1 /api/brain/promote did not return HTTP 428")
+                except urllib.error.HTTPError as he_p:
+                    assert he_p.code == 428
+                    step1_doc = json.loads(he_p.read().decode("utf-8"))
+                    promote_tok = str(step1_doc.get("promote_token") or "")
+                    assert promote_tok
+                try:
+                    _req("POST", "/api/brain/promote", {"memory_id": "hearth:test1", "promote_token": promote_tok, "confirm": True})
+                    raise AssertionError("Offline Step-2 /api/brain/promote must fail closed with 503, not fabricated 200")
+                except urllib.error.HTTPError as he_off:
+                    assert he_off.code == 503
+                    off_doc = json.loads(he_off.read().decode("utf-8"))
+                    assert off_doc.get("ok") is False and off_doc.get("error") == "nexus_offline" and off_doc.get("retryable") is True
+                try:
+                    _req("POST", "/api/brain/promote", {"memory_id": "hearth:test1", "promote_token": promote_tok, "confirm": True})
+                    raise AssertionError("Reused promote_token was not rejected with 403")
+                except urllib.error.HTTPError as he_reuse:
+                    assert he_reuse.code == 403
+                ent_st = _req("GET", "/api/enterprise/status")
+                assert ent_st["ok"] is True
+                ent_dl = _req("GET", "/api/enterprise/salescompel/deals")
+                assert ent_dl["ok"] is True and isinstance(ent_dl["deals"], list)
                 try:
                     bad_req = urllib.request.Request(
                         f"{base}/api/drive",
@@ -3041,6 +3557,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
     ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
     ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
+    ap.add_argument("--open-extensions", action="store_true", help="Open the Extensions & AitherShop drawer")
+    ap.add_argument("--close-extensions", action="store_true", help="Close the Extensions & AitherShop drawer")
+    ap.add_argument("--open-brain", action="store_true", help="Open the Two-Tier Brain search drawer")
+    ap.add_argument("--close-brain", action="store_true", help="Close the Two-Tier Brain drawer")
     ap.add_argument("--web-dir", default="", help=f"Path to local {HEARTH_WEB_DIR_NAME}/ static assets")
     ap.add_argument("--port", type=int, default=DEFAULT_LOCAL_PORT, help=f"Loopback HTTP port (default: {DEFAULT_LOCAL_PORT})")
     ap.add_argument("--serve-only", action="store_true", help="Run only the local loopback HTTP + Spaces API server")
@@ -3108,6 +3628,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.replay_intro:
         _send_control_cmd("replay-intro")
+        return 0
+
+    if args.open_extensions:
+        _send_control_cmd("open-extensions")
+        return 0
+
+    if args.close_extensions:
+        _send_control_cmd("close-extensions")
+        return 0
+
+    if args.open_brain:
+        _send_control_cmd("open-brain")
+        return 0
+
+    if args.close_brain:
+        _send_control_cmd("close-brain")
         return 0
 
     local_srv: Optional[HearthLocalWebServer] = None

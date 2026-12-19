@@ -113,7 +113,7 @@ INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
 
 
 def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
-    """Read active OS skin/brand from darkglass-live.json so Dynamic AI Windows inherit AitherOS / UprizeOS / GargBot cleanly."""
+    """Read active OS skin/brand from darkglass-live.json so Dynamic AI Windows inherit Hearth / AitherOS / UprizeOS cleanly."""
     h = home or Path.home()
     brand = "AitherOS"
     accent = "#00E5FF"
@@ -126,7 +126,9 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
             if isinstance(d, dict):
                 ui_s = str(d.get("ui_shell") or d.get("preset") or "").strip().lower()
                 kb = str(d.get("kicker_brand") or "").strip()
-                if ui_s == "uprizeos" or kb.lower() == "uprizeos":
+                if ui_s == "hearth" or kb.lower() == "hearth":
+                    brand, accent, glyph, skin = "Hearth", "#F4A261", "✿", "hearth"
+                elif ui_s == "uprizeos" or kb.lower() == "uprizeos":
                     brand, accent, glyph, skin = "UprizeOS", "#10B981", "▲", "uprizeos"
                 elif ui_s == "gargbot" or kb.lower() == "gargbot":
                     brand, accent, glyph, skin = "GargBot", "#F4B740", "◈", "gargbot"
@@ -136,6 +138,110 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, str]:
     except Exception:
         pass
     return {"brand": brand, "accent": accent, "glyph": glyph, "skin": skin}
+
+
+def _load_enterprise_stack_module() -> Any:
+    """Best-effort loader for awnix_enterprise_stack.py (live ZeroAuthy + SalesCompel telemetry)."""
+    import importlib.util
+
+    candidates = [
+        Path(__file__).resolve().parent / "awnix_enterprise_stack.py",
+        Path.home() / ".local" / "bin" / "awnix_enterprise_stack.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("awnix_enterprise_stack_a2ui", str(cand))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _enrich_enterprise_preset(app_key: str, preset: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Inject live ZeroAuthy / SalesCompel status & pipeline totals from awnix_enterprise_stack.py."""
+    sections = [dict(s, items=list(s.get("items") or [])) for s in (preset.get("sections") or [])]
+    actions = [dict(a) for a in (preset.get("actions") or [])]
+    summary = str(preset.get("summary") or "")
+    subtitle = str(preset.get("subtitle") or "")
+    extra_meta: Dict[str, Any] = {}
+
+    mod = _load_enterprise_stack_module()
+    if mod is None:
+        return {"subtitle": subtitle, "summary": summary, "sections": sections, "actions": actions, "live": False}
+
+    try:
+        status = mod.get_enterprise_status(home=home) if hasattr(mod, "get_enterprise_status") else {}
+        if not isinstance(status, dict):
+            status = {}
+        extra_meta["enterprise_status"] = status
+
+        if app_key == "zeroauthy":
+            za = status.get("zeroauthy") if isinstance(status.get("zeroauthy"), dict) else {}
+            sess = status.get("session") if isinstance(status.get("session"), dict) else {}
+            za_url = str(za.get("url") or status.get("zeroauthy_url") or "https://127.0.0.1:8443")
+            za_up = bool(za.get("reachable") or za.get("healthz_ok") or za.get("up"))
+            issuer = str(za.get("issuer") or za.get("oidc_issuer") or za_url)
+            sess_active = bool(sess.get("active") or za.get("session_active") or status.get("authenticated"))
+            state_lbl = "Online" if za_up else "Local Standby"
+            subtitle = f"ZeroAuthy OIDC ({state_lbl}) · {za_url}"
+            summary = f"ZeroAuthy sovereign OIDC identity desk ({state_lbl}) — issuer {issuer}."
+            live_items = [
+                f"Endpoint: {za_url} ({state_lbl})",
+                f"OIDC Issuer: {issuer}",
+                f"OIDC Discovery: {'Verified' if za.get('oidc_discovery_ok') else 'Standby'}",
+                f"Active Session: {sess.get('email') or sess.get('sub') or ('Authenticated' if sess_active else 'Local / Unsigned')}",
+                "Token Store: ~/.aither/auth.json · PKCE + RFC 8628 ready",
+            ]
+            sections = [{"heading": "Live ZeroAuthy Posture", "items": live_items}] + sections[1:]
+
+        elif app_key == "salescompel":
+            sc = status.get("salescompel") if isinstance(status.get("salescompel"), dict) else {}
+            ledger = status.get("ledger") if isinstance(status.get("ledger"), dict) else {}
+            mode_lbl = str(status.get("mode") or sc.get("mode") or "local-sovereign-ledger")
+            deals_res = mod.salescompel_list_deals(home=home) if hasattr(mod, "salescompel_list_deals") else []
+            deals = deals_res.get("deals") if isinstance(deals_res, dict) else deals_res
+            if not isinstance(deals, list):
+                deals = []
+            total_val = 0.0
+            stage_counts: Dict[str, int] = {}
+            top_lines: List[str] = []
+            for d in deals:
+                if not isinstance(d, dict):
+                    continue
+                amt = d.get("amount") if d.get("amount") is not None else d.get("value", 0)
+                try:
+                    amt_f = float(amt or 0)
+                except (TypeError, ValueError):
+                    amt_f = 0.0
+                total_val += amt_f
+                stg = str(d.get("stage") or "prospecting")
+                stage_counts[stg] = stage_counts.get(stg, 0) + 1
+                if len(top_lines) < 5:
+                    nm = str(d.get("name") or d.get("title") or "Untitled Deal")
+                    top_lines.append(f"{nm} — ${amt_f:,.0f} ({stg})")
+            if total_val == 0.0 and ledger.get("pipeline_total"):
+                try:
+                    total_val = float(ledger["pipeline_total"])
+                except (TypeError, ValueError):
+                    pass
+            subtitle = f"SalesCompel CRM ({mode_lbl}) · {len(deals)} deals · ${total_val:,.0f} pipeline"
+            summary = f"Live SalesCompel pipeline ({mode_lbl}): {len(deals)} active deals totaling ${total_val:,.0f}."
+            stage_summary = ", ".join(f"{k}: {v}" for k, v in sorted(stage_counts.items())) or "No active deals yet"
+            live_section = {
+                "heading": f"Live Pipeline (${total_val:,.0f} · {len(deals)} deals)",
+                "items": top_lines or [f"Mode: {mode_lbl}", f"Stages: {stage_summary}", "Add deals or import Salesforce CSV/JSON from UprizeOS / Hearth"],
+            }
+            sections = [live_section] + sections[1:]
+            extra_meta["deal_count"] = len(deals)
+            extra_meta["pipeline_total"] = total_val
+    except Exception:
+        pass
+
+    return {"subtitle": subtitle, "summary": summary, "sections": sections, "actions": actions, "live": True, **extra_meta}
 
 
 def _read_local_token(home: Optional[Path] = None) -> str:
@@ -329,20 +435,30 @@ def build_window_spec(
     app_key = str(app or "").strip().lower()
     if app_key and app_key in INTEGRATION_PRESETS:
         preset = INTEGRATION_PRESETS[app_key]
+        enriched = (
+            _enrich_enterprise_preset(app_key, preset, home=home)
+            if app_key in ("zeroauthy", "salescompel")
+            else {
+                "subtitle": preset["subtitle"],
+                "summary": preset["summary"],
+                "sections": list(preset["sections"]),
+                "actions": list(preset["actions"]),
+            }
+        )
         return {
             "id": wid,
             "title": title.strip() or preset["title"],
-            "subtitle": preset["subtitle"],
+            "subtitle": enriched["subtitle"],
             "kind": preset["kind"],
             "app": app_key,
             "skin": skin["skin"],
             "brand": skin["brand"],
             "accent": preset["accent"],
             "prompt": prompt.strip() or f"Launch native {app_key}",
-            "summary": preset["summary"],
-            "sections": list(preset["sections"]),
-            "actions": list(preset["actions"]),
-            "backend": "preset-native",
+            "summary": enriched["summary"],
+            "sections": list(enriched["sections"]),
+            "actions": list(enriched["actions"]),
+            "backend": "preset-live" if enriched.get("live") else "preset-native",
             "native_window": True,
             "created_at": now,
             "status": "ready",
