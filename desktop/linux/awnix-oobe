@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""awnix-oobe — Adaptive First-Run OOBE & Guided Interactive Tour for Awnix + AitherZeal.
+"""awnix-oobe — Stranger-Ready First-Run OOBE & Guided Interactive Tour for Awnix + AitherOS.
 
-Walks a user (e.g. Jason on GargBot OS or David on AitherOS) through:
+Walks any new user through local-first setup (zero account or cloud dependency required):
   1. Profile & Login Password setup (role + working style -> adapts the OS & agent)
-  2. Network (Wi-Fi) & Sovereign Account (RFC 8628 device flow `adk login` + multi-profile auth.json)
-  3. Local AI (`AitherZeal` :10000 / `awsh-agent` :10001 live check + Start Model), Voice Profile (live 6s
-     enrollment with countdown, mic-mute guard, playback & 3s verification test) & Vision Privacy
-  4. Workspace & Agent Adaptation (Proactive Co-Pilot / On-Demand / Quiet + Command / Zen layout)
-  5. Interactive Live OS Tour (launches the 3 Omni Pills, Launcher, Mission Control, Key Guide with live feedback)
+  2. Network (Wi-Fi) & Account Choice ("100% Local · No Account" default, or optional Aitherium SSO)
+  3. Hardware-Agnostic AI Setup (auto-detects Local GPU / Local CPU Bonsai-2 4B / BYOK API key),
+     Voice Profile enrollment & Vision Privacy
+  4. Starting Mode (`Hearth` default / `AitherOS` / `UprizeOS`), Boot Profile (`Lean Desktop`
+     default vs opt-in `Media Hub` / `Fleet Standby`), Agent Style & Layout
+  5. Interactive Live OS Tour (Omni Menus, Launcher, Mission Control, Key Guide)
   6. Finish & Persist (`~/.config/awnix/oobe-state.json` + `~/.config/awnix/user-profile.json`)
 
 Usage:
@@ -15,7 +16,7 @@ Usage:
   awnix-oobe --if-needed    # Launch only if OOBE has not yet been completed
   awnix-oobe --tour         # Jump straight to the Interactive Tour (Step 5)
   awnix-oobe --reset        # Clear oobe-state.json so OOBE runs again on next login
-  awnix-oobe --status       # Print JSON OOBE & profile status
+  awnix-oobe --status       # Print JSON OOBE, profile & hardware inference status
   awnix-oobe --self-test    # Headless verification (zero GUI required)
 """
 from __future__ import annotations
@@ -41,11 +42,32 @@ CFG_DIR = Path.home() / ".config" / "awnix"
 OOBE_STATE_PATH = CFG_DIR / "oobe-state.json"
 USER_PROFILE_PATH = CFG_DIR / "user-profile.json"
 DESKTOP_CFG_PATH = CFG_DIR / "desktop.json"
+BYOK_CFG_PATH = CFG_DIR / "byok.json"
 VOICE_SENSE_PATH = CFG_DIR / "voice-sense.json"
 VISION_SENSE_PATH = CFG_DIR / "vision-sense.json"
 VOICE_PROFILE_PATH = CFG_DIR / "voice-profile.json"
 VOICE_SAMPLE_WAV = CFG_DIR / "voice-sample-last.wav"
 AUTH_JSON_PATH = Path.home() / ".aither" / "auth.json"
+
+BYOK_PROVIDERS: Tuple[Dict[str, Any], ...] = (
+    {"id": "neon", "label": "Neon / Gemini", "env_vars": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "NEON_API_KEY")},
+    {"id": "anthropic", "label": "Anthropic", "env_vars": ("ANTHROPIC_API_KEY",)},
+    {"id": "deepseek", "label": "DeepSeek", "env_vars": ("DEEPSEEK_API_KEY",)},
+    {"id": "openrouter", "label": "OpenRouter", "env_vars": ("OPENROUTER_API_KEY",)},
+    {"id": "openai", "label": "OpenAI", "env_vars": ("OPENAI_API_KEY",)},
+)
+
+STARTING_MODES: Tuple[Tuple[str, str, str], ...] = (
+    ("hearth", "✿ Hearth · Home Seed", "Calm, warm, zero-clutter home workspace (default)."),
+    ("aitheros", "◈ AitherOS · Pro", "Full dark-glass engineering cockpit with launcher & mission control."),
+    ("uprizeos", "▲ UprizeOS · Spatial", "Spatial emerald workspace with radial launcher & beadspace workflows."),
+)
+
+BOOT_PROFILES: Tuple[Tuple[str, str, str], ...] = (
+    ("desktop", "Lean Desktop", "Fast boot & low RAM — Hyprland desktop + on-demand local AI (default)."),
+    ("media-hub", "Media Hub (Opt-In)", "Enables local creative media/3D stack & GPU lease manager."),
+    ("fleet-standby", "Fleet Standby (Opt-In)", "Enables AitherMesh peer coordination & remote standby units."),
+)
 
 
 def _lbin(name: str) -> str:
@@ -64,6 +86,10 @@ def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
     rt = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     env["XDG_RUNTIME_DIR"] = str(rt)
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus = rt / "bus"
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in (env.get("PATH") or "").split(":"):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
@@ -100,35 +126,38 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 
 def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Detect Aitherium Dark Glass vs customer tenant (e.g. tnt_garg GargBot Slate + Gold)."""
+    """Detect standalone AitherOS Dark Glass vs an explicitly configured partner tenant skin."""
     d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
     tenant = str(d.get("tenant") or "").strip().lower()
     brand = str(d.get("brand") or "").strip()
-    is_garg = tenant.startswith("tnt_garg") or brand.lower().startswith("garg")
-    if is_garg:
+    is_partner_gold = tenant.startswith("tnt_garg") or brand.lower().startswith("garg")
+    if is_partner_gold:
+        display_brand = brand or "Partner Workstation"
         return {
-            "tenant": tenant or "tnt_garg",
-            "brand": brand or "GargBot OS",
-            "agent_name": "GargBot",
-            "tagline": "Sovereign AI Workstation · Powered by AitherZeal",
+            "tenant": tenant,
+            "brand": display_brand,
+            "agent_name": brand or "Assistant",
+            "tagline": "Local-First AI Workstation · Powered by Awnix",
             "accent": "#F4B740",
             "accent_soft": "rgba(244, 183, 64, 0.16)",
             "accent_border": "rgba(244, 183, 64, 0.58)",
             "bg_window": "rgba(13, 17, 23, 0.97)",
             "bg_surface": "#111827",
             "is_garg": True,
+            "standalone": False,
         }
     return {
-        "tenant": tenant or "tnt_aitherium",
+        "tenant": tenant,
         "brand": brand or "AitherOS",
         "agent_name": "Aither",
-        "tagline": "Awnix + AitherZeal · Local-First AI Operating System",
+        "tagline": "Awnix + AitherOS · Local-First AI Operating System",
         "accent": "#00E5FF",
         "accent_soft": "rgba(0, 229, 255, 0.14)",
         "accent_border": "rgba(0, 229, 255, 0.55)",
         "bg_window": "rgba(7, 8, 11, 0.97)",
         "bg_surface": "#0C0E13",
         "is_garg": False,
+        "standalone": not bool(tenant),
     }
 
 
@@ -226,32 +255,273 @@ def probe_mic_status() -> Dict[str, Any]:
     }
 
 
+def _probe_tcp(port: int, timeout: float = 0.2) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_system_ram_gb() -> float:
+    try:
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("MemTotal:"):
+                kb = int(ln.split()[1])
+                return round(kb / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _probe_gpu_hardware(*, which_fn=None) -> Dict[str, Any]:
+    """Hardware-agnostic GPU probe (NVIDIA, AMD ROCm/Vulkan, Intel, or CPU-only)."""
+    _which = which_fn or shutil.which
+    if _which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            ).strip()
+            if out:
+                first = out.splitlines()[0]
+                parts = [p.strip() for p in first.split(",", 1)]
+                name = parts[0] if parts else "NVIDIA GPU"
+                vram = int(float(parts[1])) if len(parts) > 1 and parts[1].replace(".", "", 1).isdigit() else 0
+                return {"vendor": "nvidia", "name": name, "vram_mb": vram}
+        except Exception:
+            pass
+    # Inspect Linux DRM sysfs for AMD / Intel / NVIDIA without vendor-specific binaries
+    drm = Path("/sys/class/drm")
+    if drm.is_dir():
+        vendor_map = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
+        best: Optional[Dict[str, Any]] = None
+        for card in sorted(drm.glob("card[0-9]*")):
+            dev = card / "device"
+            vfile = dev / "vendor"
+            if not vfile.is_file():
+                continue
+            try:
+                vid = vfile.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except OSError:
+                continue
+            vendor = vendor_map.get(vid, "")
+            if not vendor:
+                continue
+            vram_mb = 0
+            vram_f = dev / "mem_info_vram_total"
+            if vram_f.is_file():
+                try:
+                    vram_mb = int(vram_f.read_text(encoding="utf-8", errors="ignore").strip()) // (1024 * 1024)
+                except Exception:
+                    vram_mb = 0
+            cand = {"vendor": vendor, "name": f"{vendor.upper()} GPU", "vram_mb": vram_mb}
+            if best is None or cand["vram_mb"] > best["vram_mb"]:
+                best = cand
+        if best is not None:
+            return best
+    return {"vendor": "none", "name": "CPU Only", "vram_mb": 0}
+
+
+def detect_inference_options(
+    *,
+    env: Optional[Dict[str, str]] = None,
+    which_fn=None,
+    probe_ports: bool = True,
+    gpu_info: Optional[Dict[str, Any]] = None,
+    ram_gb: Optional[float] = None,
+    byok_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Auto-detect local GPU, local CPU (bonsai2-4b), and BYOK API inference options."""
+    cur_env = os.environ if env is None else env
+    _which = which_fn or shutil.which
+    gpu = dict(gpu_info) if gpu_info is not None else _probe_gpu_hardware(which_fn=_which)
+    sys_ram = float(ram_gb) if ram_gb is not None else _probe_system_ram_gb()
+
+    gpu_vendor = str(gpu.get("vendor") or "none").lower()
+    gpu_name = str(gpu.get("name") or "CPU Only")
+    vram_mb = int(gpu.get("vram_mb") or 0)
+
+    port_awzeal = _probe_tcp(10000) if probe_ports else False
+    port_awnix_model = _probe_tcp(8199) if probe_ports else False
+    port_ollama = _probe_tcp(11434) if probe_ports else False
+    port_llama = _probe_tcp(8080) if probe_ports else False
+
+    has_bonsai_llama = Path("/opt/bonsai/bin/llama-server").is_file() if which_fn is None else False
+    gpu_engines: List[str] = []
+    if port_awzeal or _which("awzeal") or _which("awzeal-core"):
+        gpu_engines.append("awzeal")
+    if port_ollama or _which("ollama"):
+        gpu_engines.append("ollama")
+    if port_awnix_model or port_llama or _which("llama-server") or _which("llama-cli") or has_bonsai_llama:
+        gpu_engines.append("llama.cpp")
+
+    cpu_engines: List[str] = []
+    if _which("llama-server") or _which("llama-cli") or has_bonsai_llama or port_awnix_model:
+        cpu_engines.append("llama.cpp")
+    if _which("awzeal-core") or _which("awzeal") or port_awzeal:
+        cpu_engines.append("awzeal")
+    if _which("ollama") or port_ollama:
+        cpu_engines.append("ollama")
+
+    has_capable_gpu = (gpu_vendor in ("nvidia", "amd", "intel") and vram_mb >= 6144) or (
+        gpu_vendor in ("amd", "apple") and sys_ram >= 32.0
+    )
+    local_gpu_live = bool(port_awzeal or port_ollama or port_llama)
+    local_gpu_available = bool(has_capable_gpu or local_gpu_live)
+
+    local_cpu_live = bool(port_awnix_model or port_awzeal)
+    local_cpu_available = bool(cpu_engines or sys_ram >= 6.0)
+
+    byok_saved = _read_json(byok_path or BYOK_CFG_PATH)
+    saved_provider = str(byok_saved.get("provider") or "").strip().lower()
+    saved_has_key = bool(str(byok_saved.get("api_key") or "").strip())
+
+    configured_providers: List[str] = []
+    provider_list: List[Dict[str, Any]] = []
+    for spec in BYOK_PROVIDERS:
+        pid = str(spec["id"])
+        env_hit = any(bool(str(cur_env.get(ev) or "").strip()) for ev in spec["env_vars"])
+        cfg_hit = saved_has_key and saved_provider == pid
+        is_cfg = bool(env_hit or cfg_hit)
+        if is_cfg:
+            configured_providers.append(pid)
+        provider_list.append({
+            "id": pid,
+            "label": str(spec["label"]),
+            "env_var": str(spec["env_vars"][0]),
+            "configured": is_cfg,
+        })
+
+    if local_gpu_available and (gpu_engines or has_capable_gpu):
+        recommended = "local_gpu"
+    elif local_cpu_available:
+        recommended = "local_cpu"
+    else:
+        recommended = "byok"
+
+    vram_str = f"{round(vram_mb / 1024.0, 1)} GB VRAM" if vram_mb >= 1024 else (f"{vram_mb} MB VRAM" if vram_mb > 0 else "shared memory")
+    gpu_detail = (
+        f"{gpu_name} ({vram_str})"
+        + (f" · {', '.join(gpu_engines)}" if gpu_engines else " · awzeal / ollama / llama.cpp")
+        if gpu_vendor != "none"
+        else "No discrete GPU detected — use Local CPU or BYOK"
+    )
+    cpu_detail = f"bonsai2-4b on CPU ({sys_ram:.0f} GB RAM · 0 MiB VRAM)" if sys_ram > 0 else "bonsai2-4b lightweight CPU inference"
+    byok_detail = (
+        f"Configured: {', '.join(configured_providers)}"
+        if configured_providers
+        else "Neon/Gemini · Anthropic · DeepSeek · OpenRouter · OpenAI"
+    )
+
+    options = [
+        {
+            "id": "local_gpu",
+            "label": "Local GPU (Private On-Device)",
+            "engines": gpu_engines,
+            "available": local_gpu_available,
+            "live": local_gpu_live,
+            "detail": gpu_detail,
+        },
+        {
+            "id": "local_cpu",
+            "label": "Local CPU (Bonsai-2 4B · Any Laptop)",
+            "model": "bonsai2-4b",
+            "engines": cpu_engines,
+            "available": local_cpu_available,
+            "live": local_cpu_live,
+            "detail": cpu_detail,
+        },
+        {
+            "id": "byok",
+            "label": "BYOK Cloud API Key",
+            "providers": [p["id"] for p in provider_list],
+            "configured_providers": configured_providers,
+            "available": True,
+            "live": bool(configured_providers),
+            "detail": byok_detail,
+        },
+    ]
+
+    return {
+        "recommended": recommended,
+        "hardware": {
+            "ram_gb": sys_ram,
+            "gpu_vendor": gpu_vendor,
+            "gpu_name": gpu_name,
+            "vram_mb": vram_mb,
+        },
+        "options": options,
+        "byok_providers": provider_list,
+    }
+
+
+def save_byok_config(
+    provider: str,
+    api_key: str,
+    *,
+    cfg_dir: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Persist a user-supplied BYOK API key with strict 0600 permissions (never logged)."""
+    pid = str(provider or "").strip().lower()
+    key = str(api_key or "").strip()
+    valid = {str(p["id"]): p for p in BYOK_PROVIDERS}
+    if pid not in valid:
+        return (False, f"Unsupported BYOK provider: {pid}")
+    if len(key) < 8:
+        return (False, "Enter a valid API key (minimum 8 characters).")
+    root = cfg_dir or CFG_DIR
+    env_var = str(valid[pid]["env_vars"][0])
+    payload = {
+        "schema": 1,
+        "provider": pid,
+        "env_var": env_var,
+        "api_key": key,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _atomic_write_json(root / "byok.json", payload, mode=0o600)
+    # Also emit a clean 0600 shell env snippet for local CLI/agent sessions
+    env_file = root / "byok.env"
+    tmp_env = root / f".byok.env.{os.getpid()}.tmp"
+    safe_val = key.replace("'", "'\\''")
+    tmp_env.write_text(f"export {env_var}='{safe_val}'\n", encoding="utf-8")
+    os.chmod(tmp_env, 0o600)
+    os.replace(tmp_env, env_file)
+    return (True, f"Saved {valid[pid]['label']} key locally (0600).")
+
+
 def probe_local_stack(
     *,
     auth_path: Optional[Path] = None,
     voice_profile_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Fast local probe of AitherZeal (:10000), awsh-agent (:10001), MCP Hub (:10003), SSO, mic & voice."""
-    def _up(port: int) -> bool:
+    """Fast local probe of local LLM (:10000/:8199/:11434), awsh-agent (:10001), MCP Hub (:10003), SSO, mic & voice."""
+    model_up = _probe_tcp(10000) or _probe_tcp(8199) or _probe_tcp(11434)
+    agent_up = _probe_tcp(10001)
+    mcp_up = _probe_tcp(10003)
+    model_name = "Local Model"
+    for port in (10000, 8199):
+        if _probe_tcp(port):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=1.0) as r:
+                    d = json.loads(r.read().decode("utf-8", errors="replace"))
+                    items = d.get("data") if isinstance(d, dict) else None
+                    if isinstance(items, list) and items and isinstance(items[0], dict):
+                        model_name = str(items[0].get("id") or model_name)
+                        break
+            except Exception:
+                pass
+    if model_name == "Local Model" and _probe_tcp(11434):
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-                return True
-        except OSError:
-            return False
-
-    model_up = _up(10000)
-    agent_up = _up(10001)
-    mcp_up = _up(10003)
-    model_name = "AitherZeal-35B"
-    if model_up:
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:10000/v1/models", timeout=1.0) as r:
+            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0) as r:
                 d = json.loads(r.read().decode("utf-8", errors="replace"))
-                items = d.get("data") if isinstance(d, dict) else None
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    model_name = str(items[0].get("id") or model_name)
+                models = d.get("models") if isinstance(d, dict) else None
+                if isinstance(models, list) and models and isinstance(models[0], dict):
+                    model_name = str(models[0].get("name") or "ollama")
         except Exception:
-            pass
+            model_name = "ollama"
 
     net_connected = False
     net_name = "Offline"
@@ -283,6 +553,7 @@ def probe_local_stack(
     voice_enrolled = bool(vp.get("centroid"))
     voice_samples = int(vp.get("samples_count") or (1 if voice_enrolled else 0))
     mic = probe_mic_status()
+    inf = detect_inference_options(probe_ports=False)
 
     return {
         "model_up": model_up,
@@ -301,6 +572,7 @@ def probe_local_stack(
         "mic_muted": mic["mic_muted"],
         "mic_vol_pct": mic["mic_vol_pct"],
         "has_sample_wav": mic["has_sample_wav"],
+        "inference": inf,
     }
 
 
@@ -312,6 +584,22 @@ def detect_current_layout(desktop_cfg_path: Optional[Path] = None) -> str:
     return "command"
 
 
+def detect_current_starting_mode(desktop_cfg_path: Optional[Path] = None) -> str:
+    d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
+    mode = str(d.get("ui_shell") or "").strip().lower()
+    if mode in ("hearth", "aitheros", "uprizeos"):
+        return mode
+    return "hearth"
+
+
+def detect_current_boot_profile(desktop_cfg_path: Optional[Path] = None) -> str:
+    d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
+    prof = str(d.get("boot_profile") or "").strip().lower()
+    if prof in ("desktop", "media-hub", "fleet-standby"):
+        return prof
+    return "desktop"
+
+
 def apply_adaptation_profile(
     *,
     display_name: str,
@@ -319,25 +607,48 @@ def apply_adaptation_profile(
     agent_mode: str,
     vision_level: str,
     layout_mode: str,
+    account_mode: str = "local",
+    inference_mode: str = "auto",
+    byok_provider: str = "",
+    starting_mode: str = "hearth",
+    boot_profile: str = "desktop",
     cfg_dir: Optional[Path] = None,
     post_live: bool = True,
     apply_layout: bool = True,
+    apply_mode: bool = False,
 ) -> Dict[str, Any]:
-    """Persist user profile + adapt voice, vision, layout, and OOBE completion state."""
+    """Persist user profile + adapt voice, vision, starting mode, boot profile, layout, and OOBE completion state."""
     root = cfg_dir or CFG_DIR
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    clean_account = account_mode if account_mode in ("local", "aitherium") else "local"
+    clean_inference = inference_mode if inference_mode in ("auto", "local_gpu", "local_cpu", "byok") else "auto"
+    clean_starting = starting_mode if starting_mode in ("hearth", "aitheros", "uprizeos") else "hearth"
+    clean_boot = boot_profile if boot_profile in ("desktop", "media-hub", "fleet-standby") else "desktop"
 
     # 1. User profile (consumed by awsh-agent / fairy-voice to personalize responses)
     profile = {
         "schema": 1,
         "display_name": display_name.strip() or default_display_name(),
         "role": role,
+        "account_mode": clean_account,
+        "inference_mode": clean_inference,
+        "byok_provider": str(byok_provider or "").strip().lower(),
+        "starting_mode": clean_starting,
+        "boot_profile": clean_boot,
         "agent_mode": agent_mode,
         "vision_level": vision_level,
         "layout_mode": layout_mode,
         "updated_at": now_iso,
     }
     _atomic_write_json(root / "user-profile.json", profile)
+
+    # 1b. Persist starting mode & boot profile into desktop.json (non-destructive merge)
+    desk_path = root / "desktop.json"
+    desk_cur = _read_json(desk_path)
+    desk_cur["ui_shell"] = clean_starting
+    desk_cur["boot_profile"] = clean_boot
+    _atomic_write_json(desk_path, desk_cur, mode=0o644)
 
     # 2. Vision privacy preset
     vis_presets = {
@@ -371,6 +682,10 @@ def apply_adaptation_profile(
         "version": OOBE_VERSION,
         "display_name": profile["display_name"],
         "role": role,
+        "account_mode": clean_account,
+        "inference_mode": clean_inference,
+        "starting_mode": clean_starting,
+        "boot_profile": clean_boot,
         "agent_mode": agent_mode,
         "vision_level": vision_level,
         "layout_mode": layout_mode,
@@ -393,16 +708,23 @@ def apply_adaptation_profile(
             pass
         for sig in ("-RTMIN+10", "-RTMIN+12", "-RTMIN+13"):
             subprocess.Popen(["pkill", sig, "waybar"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if apply_layout and layout_mode in ("zen", "command"):
-            ad_bin = _resolve_bin("aither-desktop")
-            if ad_bin:
-                subprocess.Popen(
-                    [ad_bin, "set-layout", layout_mode],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+        ad_bin = _resolve_bin("aither-desktop")
+        if ad_bin and apply_layout and layout_mode in ("zen", "command"):
+            subprocess.Popen(
+                [ad_bin, "set-layout", layout_mode],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        if ad_bin and apply_mode and clean_boot != "desktop":
+            subprocess.Popen(
+                [ad_bin, "profile", "enable", clean_boot],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
     return {"ok": True, "profile": profile, "oobe_state": oobe_state}
 
@@ -482,8 +804,23 @@ def _change_linux_password(current_pw: str, new_pw: str) -> Tuple[bool, str]:
                 pass
 
 
+def _discover_local_model_units() -> List[str]:
+    """Discover local inference systemd user units without hardcoding any GPU SKU."""
+    candidates: List[str] = ["awnix-model.service", "awzeal-local.service", "awnix-llm.service", "ollama.service"]
+    for udir in (Path.home() / ".config" / "systemd" / "user", Path("/usr/lib/systemd/user")):
+        if not udir.is_dir():
+            continue
+        try:
+            for p in sorted(udir.glob("awzeal*.service")):
+                if p.name not in candidates:
+                    candidates.insert(0, p.name)
+        except OSError:
+            pass
+    return candidates
+
+
 def start_local_model_lane() -> Tuple[bool, str]:
-    """Start the local AitherZeal/Bonsai inference service cleanly and report status."""
+    """Start the local inference service cleanly (hardware-agnostic) and report status."""
     env = _hypr_env()
     posture_bin = _resolve_bin("awzeal-model-posture")
     if posture_bin:
@@ -497,11 +834,11 @@ def start_local_model_lane() -> Tuple[bool, str]:
                 check=False,
             )
             if proc.returncode == 0:
-                return (True, "Starting local AitherZeal model… ready in a few seconds.")
+                return (True, "Starting local AI model… ready in a few seconds.")
         except Exception:
             pass
     if shutil.which("systemctl"):
-        for unit in ("awzeal-v2-5070.service", "awzeal-local.service", "awnix-llm.service"):
+        for unit in _discover_local_model_units():
             chk = subprocess.run(
                 ["systemctl", "--user", "cat", unit],
                 env=env,
@@ -519,9 +856,9 @@ def start_local_model_lane() -> Tuple[bool, str]:
                     check=False,
                 )
                 if res.returncode == 0:
-                    return (True, f"Started {unit} — warming weights into GPU…")
+                    return (True, f"Started {unit} — warming local weights…")
                 return (False, (res.stderr or f"Failed to start {unit}").strip()[:160])
-    return (False, "No local model unit found — start from Fleet & System in the top bar.")
+    return (False, "No local model unit found — select Local CPU (Bonsai-2 4B) or BYOK API key.")
 
 
 def ask_local_aitherzeal_live(
@@ -712,12 +1049,26 @@ def _run_oobe_gui(start_step: int = 0) -> int:
 
     brand = detect_tenant_brand()
     stack_info = probe_local_stack()
+    inf_opts = stack_info.get("inference") or detect_inference_options(probe_ports=False)
     existing_prof = _read_json(USER_PROFILE_PATH)
     current_layout = detect_current_layout()
+    current_mode = detect_current_starting_mode()
+    current_boot = detect_current_boot_profile()
+
+    default_acct = "aitherium" if stack_info.get("signed_in") else str(existing_prof.get("account_mode") or "local")
+    default_inf = str(existing_prof.get("inference_mode") or inf_opts.get("recommended") or "local_cpu")
+    configured_byok = [p["id"] for p in (inf_opts.get("byok_providers") or []) if p.get("configured")]
+    default_byok = str(existing_prof.get("byok_provider") or (configured_byok[0] if configured_byok else "neon"))
 
     state: Dict[str, Any] = {
         "display_name": str(existing_prof.get("display_name") or default_display_name()),
         "role": str(existing_prof.get("role") or "operations"),
+        "account_mode": default_acct if default_acct in ("local", "aitherium") else "local",
+        "inference_mode": default_inf if default_inf in ("local_gpu", "local_cpu", "byok") else "local_cpu",
+        "byok_provider": default_byok,
+        "starting_mode": str(existing_prof.get("starting_mode") or current_mode),
+        "boot_profile": str(existing_prof.get("boot_profile") or current_boot),
+        "mode_touched": False,
         "agent_mode": str(existing_prof.get("agent_mode") or "proactive"),
         "vision_level": str(existing_prof.get("vision_level") or "ondemand"),
         "layout_mode": current_layout,
@@ -982,9 +1333,13 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         p0.append(pw_card)
         stack.add_named(p0, "s0")
 
-        # === STEP 2: WI-FI & ACCOUNT ===
+        # === STEP 2: WI-FI & ACCOUNT (100% LOCAL DEFAULT + OPTIONAL SSO) ===
         p1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        _title(p1, "Connect Network & Account", "Verify Wi-Fi and sign in with sovereign device-flow SSO — zero password copy-paste.")
+        _title(
+            p1,
+            "Network & Account (No Account Required)",
+            "Everything runs 100% locally on this PC with no sign-in required — optionally link an Aitherium account for cloud sync or AitherMesh.",
+        )
         net_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         net_card.add_css_class("oobe-card")
         _sub(net_card, "NETWORK")
@@ -1007,12 +1362,15 @@ def _run_oobe_gui(start_step: int = 0) -> int:
 
         sso_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         sso_card.add_css_class("oobe-card")
-        _sub(sso_card, f"{brand['brand'].upper()} ACCOUNT (DEVICE FLOW SSO)")
+        _sub(sso_card, "ACCOUNT MODE")
+        acct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        acct_row.set_homogeneous(True)
+        acct_btns: Dict[str, Any] = {}
         sso_lbl = Gtk.Label()
         sso_lbl.set_xalign(0.0)
         sso_lbl.set_wrap(True)
         sso_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        sso_btn = Gtk.Button(label="Sign In / Refresh Session (adk login)")
+        sso_btn = Gtk.Button(label="Sign In via Browser (adk login)")
         sso_btn.set_hexpand(True)
         sso_refresh_btn = Gtk.Button(label="Check Status")
         sso_refresh_btn.add_css_class("oobe-btn")
@@ -1021,6 +1379,14 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         sso_status_msg.set_wrap(True)
 
         def _render_sso_ui(st: Dict[str, Any]):
+            if state["account_mode"] == "local" and not st["signed_in"]:
+                sso_lbl.set_markup(
+                    "<span foreground='#34D399'><b>● 100% Local · No Account</b></span> — "
+                    "zero login, zero cloud dependency; everything stays privately on this PC."
+                )
+                sso_row.set_visible(False)
+                return
+            sso_row.set_visible(True)
             if st["signed_in"]:
                 who = st.get("email") or st.get("username") or "Active session"
                 sso_lbl.set_markup(f"<span foreground='#34D399'><b>● Signed in</b></span> · {GLib.markup_escape_text(who)}")
@@ -1028,10 +1394,27 @@ def _run_oobe_gui(start_step: int = 0) -> int:
                 sso_btn.add_css_class("oobe-btn")
                 sso_btn.remove_css_class("oobe-primary")
             else:
-                sso_lbl.set_markup("<span foreground='#FBBF24'><b>○ Not signed in yet</b></span> — click below to sign in via browser.")
+                sso_lbl.set_markup("<span foreground='#FBBF24'><b>○ Optional Aitherium Account</b></span> — sign in via browser or switch back to 100% Local anytime.")
                 sso_btn.set_label("Sign In via Browser (adk login)")
                 sso_btn.add_css_class("oobe-primary")
                 sso_btn.remove_css_class("oobe-btn")
+
+        def _pick_account(mode: str):
+            state["account_mode"] = mode
+            for k, b in acct_btns.items():
+                b.add_css_class("oobe-primary" if k == mode else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == mode else "oobe-primary")
+            _render_sso_ui(stack_info)
+
+        for aid, albl in (
+            ("local", "🔒 100% Local · No Account"),
+            ("aitherium", "☁ Optional Aitherium Login"),
+        ):
+            ab = Gtk.Button(label=albl)
+            ab.add_css_class("oobe-primary" if aid == state["account_mode"] else "oobe-btn")
+            ab.connect("clicked", lambda *_, _a=aid: _pick_account(_a))
+            acct_btns[aid] = ab
+            acct_row.append(ab)
 
         def _on_sso_login(_b):
             targv = _terminal_argv("Sign In", 'adk login; echo; read -p "Press Enter to close..." _')
@@ -1047,20 +1430,23 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         sso_btn.connect("clicked", _on_sso_login)
         sso_row.append(sso_btn)
         sso_row.append(sso_refresh_btn)
+        sso_card.append(acct_row)
         sso_card.append(sso_lbl)
         sso_card.append(sso_row)
         sso_card.append(sso_status_msg)
         p1.append(sso_card)
         stack.add_named(p1, "s1")
 
-        # === STEP 3: MEET AITHERZEAL, VOICE & VISION PRIVACY ===
+        # === STEP 3: HARDWARE-AGNOSTIC AI, VOICE & VISION PRIVACY ===
+        hw_desc = inf_opts.get("hardware", {})
+        hw_line = f"Detected: {hw_desc.get('gpu_name', 'CPU Only')} · {hw_desc.get('ram_gb', 0):.0f} GB RAM. Choose Local GPU, Local CPU (Bonsai-2 4B), or Bring Your Own Key."
         p2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        _title(p2, "Meet AitherZeal, Voice & Vision", f"Your local GPU runs {stack_info['model_name']} privately on-device. Tune voice learning & camera privacy.")
+        _title(p2, "AI Engine, Voice & Vision Privacy", hw_line)
 
         ai_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         ai_card.add_css_class("oobe-card")
         ai_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        ai_sub_lbl = Gtk.Label(label="LOCAL AI ENGINE (AITHERZEAL)")
+        ai_sub_lbl = Gtk.Label(label="AI INFERENCE BACKEND (AUTO-DETECTED)")
         ai_sub_lbl.set_xalign(0.0)
         ai_sub_lbl.set_hexpand(True)
         ai_sub_lbl.add_css_class("oobe-mono")
@@ -1070,6 +1456,84 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         ai_hdr.append(ai_sub_lbl)
         ai_hdr.append(ai_start_btn)
         ai_card.append(ai_hdr)
+
+        inf_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        inf_row.set_homogeneous(True)
+        inf_btns: Dict[str, Any] = {}
+        inf_detail_lbl = Gtk.Label()
+        inf_detail_lbl.set_xalign(0.0)
+        inf_detail_lbl.set_wrap(True)
+
+        byok_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        byok_prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        byok_prow.set_homogeneous(True)
+        byok_pbtns: Dict[str, Any] = {}
+        byok_entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        byok_key_entry = Gtk.Entry()
+        byok_key_entry.set_hexpand(True)
+        byok_key_entry.set_visibility(False)
+        byok_key_entry.set_placeholder_text("Paste API key (stored locally with 0600 permissions)")
+        byok_key_entry.add_css_class("oobe-entry")
+        byok_save_btn = Gtk.Button(label="Save Key")
+        byok_save_btn.add_css_class("oobe-primary")
+        byok_msg = Gtk.Label()
+        byok_msg.set_xalign(0.0)
+        byok_msg.set_wrap(True)
+
+        def _pick_byok_provider(pid: str):
+            state["byok_provider"] = pid
+            for k, b in byok_pbtns.items():
+                b.add_css_class("oobe-primary" if k == pid else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == pid else "oobe-primary")
+
+        for spec in BYOK_PROVIDERS:
+            pid = str(spec["id"])
+            pb = Gtk.Button(label=str(spec["label"]))
+            pb.add_css_class("oobe-primary" if pid == state["byok_provider"] else "oobe-btn")
+            pb.connect("clicked", lambda *_, _p=pid: _pick_byok_provider(_p))
+            byok_pbtns[pid] = pb
+            byok_prow.append(pb)
+
+        def _on_save_byok(_b):
+            ok_k, msg_k = save_byok_config(state["byok_provider"], byok_key_entry.get_text())
+            col_k = "#34D399" if ok_k else "#FB7185"
+            byok_msg.set_markup(f"<span foreground='{col_k}' size='x-small'>{GLib.markup_escape_text(msg_k)}</span>")
+            if ok_k:
+                byok_key_entry.set_text("")
+
+        byok_save_btn.connect("clicked", _on_save_byok)
+        byok_entry_row.append(byok_key_entry)
+        byok_entry_row.append(byok_save_btn)
+        byok_box.append(byok_prow)
+        byok_box.append(byok_entry_row)
+        byok_box.append(byok_msg)
+
+        inf_by_id = {str(o["id"]): o for o in (inf_opts.get("options") or [])}
+
+        def _pick_inference(iid: str):
+            state["inference_mode"] = iid
+            for k, b in inf_btns.items():
+                b.add_css_class("oobe-primary" if k == iid else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == iid else "oobe-primary")
+            opt = inf_by_id.get(iid, {})
+            inf_detail_lbl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(str(opt.get('detail') or ''))}</span>")
+            byok_box.set_visible(iid == "byok")
+
+        for iid, ilbl in (
+            ("local_gpu", "Local GPU"),
+            ("local_cpu", "Local CPU (Bonsai 4B)"),
+            ("byok", "BYOK API Key"),
+        ):
+            ib = Gtk.Button(label=ilbl)
+            ib.add_css_class("oobe-primary" if iid == state["inference_mode"] else "oobe-btn")
+            ib.connect("clicked", lambda *_, _i=iid: _pick_inference(_i))
+            inf_btns[iid] = ib
+            inf_row.append(ib)
+
+        ai_card.append(inf_row)
+        ai_card.append(inf_detail_lbl)
+        ai_card.append(byok_box)
+        _pick_inference(state["inference_mode"])
 
         ai_lbl = Gtk.Label()
         ai_lbl.set_xalign(0.0)
@@ -1085,11 +1549,11 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         ai_reply_lbl = Gtk.Label()
         ai_reply_lbl.set_xalign(0.0)
         ai_reply_lbl.set_wrap(True)
-        ai_reply_lbl.set_markup("<span foreground='#64748B' size='x-small'>Click 'Ask Live' to verify your local AitherZeal AI responds on-device.</span>")
+        ai_reply_lbl.set_markup("<span foreground='#64748B' size='x-small'>Click 'Ask Live' to verify your local AI responds on-device.</span>")
 
         def _on_start_model(_b):
             ai_start_btn.set_sensitive(False)
-            ai_reply_lbl.set_markup("<span foreground='#FBBF24' size='small'>Starting local AitherZeal weights…</span>")
+            ai_reply_lbl.set_markup("<span foreground='#FBBF24' size='small'>Starting local AI weights…</span>")
 
             def _sw():
                 ok_m, msg_m = start_local_model_lane()
@@ -1109,7 +1573,7 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         def _on_ask_live(_b):
             q = ai_entry.get_text()
             ai_ask_btn.set_sensitive(False)
-            ai_reply_lbl.set_markup("<span foreground='#94A3B8' size='small'>Thinking locally on AitherZeal…</span>")
+            ai_reply_lbl.set_markup("<span foreground='#94A3B8' size='small'>Thinking locally…</span>")
 
             def _worker():
                 ok_a, rep_a = ask_local_aitherzeal_live(
@@ -1350,9 +1814,72 @@ def _run_oobe_gui(start_step: int = 0) -> int:
         p2.append(vgrid)
         stack.add_named(p2, "s2")
 
-        # === STEP 4: ADAPT WORKSPACE & AGENT BEHAVIOR ===
+        # === STEP 4: STARTING MODE, BOOT PROFILE & AGENT BEHAVIOR ===
         p3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        _title(p3, f"How Should {brand['agent_name']} Help You?", "The entire OS adapts to your preference — switch anytime from the top bar.")
+        _title(p3, f"Choose Your Workspace & {brand['agent_name']} Style", "Pick your starting mode, boot profile, and assistance style — switch anytime from the top bar.")
+
+        _sub(p3, "STARTING MODE")
+        sm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sm_row.set_homogeneous(True)
+        sm_btns: Dict[str, Any] = {}
+
+        def _pick_sm(sm: str):
+            state["starting_mode"] = sm
+            state["mode_touched"] = True
+            for k, b in sm_btns.items():
+                b.add_css_class("oobe-primary" if k == sm else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == sm else "oobe-primary")
+
+        for sm_id, sm_lbl, sm_desc in STARTING_MODES:
+            sb = Gtk.Button()
+            sb.add_css_class("oobe-primary" if sm_id == state["starting_mode"] else "oobe-btn")
+            scol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            st_lbl = Gtk.Label()
+            st_lbl.set_xalign(0.0)
+            st_lbl.set_markup(f"<b>{GLib.markup_escape_text(sm_lbl)}</b>")
+            sd_lbl = Gtk.Label()
+            sd_lbl.set_xalign(0.0)
+            sd_lbl.set_wrap(True)
+            sd_lbl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(sm_desc)}</span>")
+            scol.append(st_lbl)
+            scol.append(sd_lbl)
+            sb.set_child(scol)
+            sb.connect("clicked", lambda *_, _s=sm_id: _pick_sm(_s))
+            sm_btns[sm_id] = sb
+            sm_row.append(sb)
+        p3.append(sm_row)
+
+        _sub(p3, "BOOT PROFILE (LEAN DESKTOP DEFAULT · OPT-IN EXTRAS)")
+        bp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bp_row.set_homogeneous(True)
+        bp_btns: Dict[str, Any] = {}
+
+        def _pick_bp(bp: str):
+            state["boot_profile"] = bp
+            state["mode_touched"] = True
+            for k, b in bp_btns.items():
+                b.add_css_class("oobe-primary" if k == bp else "oobe-btn")
+                b.remove_css_class("oobe-btn" if k == bp else "oobe-primary")
+
+        for bp_id, bp_lbl, bp_desc in BOOT_PROFILES:
+            bb = Gtk.Button()
+            bb.add_css_class("oobe-primary" if bp_id == state["boot_profile"] else "oobe-btn")
+            bcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            bt_lbl = Gtk.Label()
+            bt_lbl.set_xalign(0.0)
+            bt_lbl.set_markup(f"<b>{GLib.markup_escape_text(bp_lbl)}</b>")
+            bd_lbl = Gtk.Label()
+            bd_lbl.set_xalign(0.0)
+            bd_lbl.set_wrap(True)
+            bd_lbl.set_markup(f"<span foreground='#94A3B8' size='x-small'>{GLib.markup_escape_text(bp_desc)}</span>")
+            bcol.append(bt_lbl)
+            bcol.append(bd_lbl)
+            bb.set_child(bcol)
+            bb.connect("clicked", lambda *_, _p=bp_id: _pick_bp(_p))
+            bp_btns[bp_id] = bb
+            bp_row.append(bb)
+        p3.append(bp_row)
+
         _sub(p3, "AGENT ASSISTANCE STYLE")
         am_btns: Dict[str, Any] = {}
 
@@ -1539,11 +2066,20 @@ def _run_oobe_gui(start_step: int = 0) -> int:
             if idx in (1, 2):
                 _trigger_badge_refresh()
             if idx == 5:
-                sso_txt = f"Signed in ({stack_info['email']})" if stack_info["signed_in"] else "Local / Offline"
+                sso_txt = (
+                    f"Signed in ({stack_info['email']})"
+                    if stack_info["signed_in"]
+                    else "100% Local · No Account"
+                )
                 vp_txt = f"Enrolled ({stack_info['voice_samples']} sample(s))" if stack_info["voice_enrolled"] else "Open Mic (not enrolled)"
+                inf_txt = state["inference_mode"]
+                if inf_txt == "byok":
+                    inf_txt = f"BYOK ({state['byok_provider']})"
                 summary_lbl.set_markup(
                     f"<b>Profile:</b> {GLib.markup_escape_text(state['display_name'])} ({GLib.markup_escape_text(state['role'])})\n"
                     f"<b>Account:</b> {GLib.markup_escape_text(sso_txt)}\n"
+                    f"<b>AI Engine:</b> {GLib.markup_escape_text(inf_txt)}\n"
+                    f"<b>Starting Mode:</b> {GLib.markup_escape_text(state['starting_mode'])}  ·  <b>Boot Profile:</b> {GLib.markup_escape_text(state['boot_profile'])}\n"
                     f"<b>Voice Profile:</b> {GLib.markup_escape_text(vp_txt)}\n"
                     f"<b>Agent Mode:</b> {GLib.markup_escape_text(state['agent_mode'])}\n"
                     f"<b>Vision Privacy:</b> {GLib.markup_escape_text(state['vision_level'])}\n"
@@ -1558,8 +2094,14 @@ def _run_oobe_gui(start_step: int = 0) -> int:
                 agent_mode=state["agent_mode"],
                 vision_level=state["vision_level"],
                 layout_mode=state["layout_mode"],
+                account_mode=state["account_mode"],
+                inference_mode=state["inference_mode"],
+                byok_provider=state["byok_provider"],
+                starting_mode=state["starting_mode"],
+                boot_profile=state["boot_profile"],
                 post_live=True,
                 apply_layout=(not skipped) and (state["layout_touched"] or state["layout_mode"] != current_layout),
+                apply_mode=(not skipped) and state["mode_touched"],
             )
             a.quit()
 
@@ -1601,35 +2143,80 @@ def _self_test() -> int:
     import tempfile
     with tempfile.TemporaryDirectory(prefix="awnix-oobe-test-") as td:
         d = Path(td)
-        (d / "desktop.json").write_text(json.dumps({"tenant": "tnt_garg", "brand": "GargBot"}), encoding="utf-8")
-        gb = detect_tenant_brand(d / "desktop.json")
-        assert gb["is_garg"] is True and gb["accent"] == "#F4B740"
+        # 1. Clean stranger default (missing desktop.json -> standalone, zero forced tenant)
+        st_brand = detect_tenant_brand(d / "missing-desktop.json")
+        assert st_brand["standalone"] is True and st_brand["tenant"] == "" and st_brand["brand"] == "AitherOS"
         assert should_run_oobe(d / "oobe-state.json") is True
 
-        # Multi-profile auth.json detection (adk login schema)
+        # 2. Multi-profile auth.json detection (adk login schema)
         auth_p = d / "auth.json"
         auth_p.write_text(json.dumps({
             "active_profile": "portal",
             "profiles": {
                 "local": {"access_token": "ignored-local"},
-                "portal": {"access_token": "tok_live_123", "user": {"email": "david@aitherium.com", "username": "david"}},
+                "portal": {"access_token": "tok_live_123", "user": {"email": "alex@example.com", "username": "alex"}},
             },
         }), encoding="utf-8")
         sso = read_sso_status(auth_p)
-        assert sso["signed_in"] is True and sso["email"] == "david@aitherium.com"
+        assert sso["signed_in"] is True and sso["email"] == "alex@example.com"
 
+        # 3. Hardware-agnostic inference detection (GPU, CPU-only, and BYOK)
+        gpu_inf = detect_inference_options(
+            env={},
+            which_fn=lambda n: "/usr/bin/ollama" if n == "ollama" else None,
+            probe_ports=False,
+            gpu_info={"vendor": "amd", "name": "Radeon RX", "vram_mb": 16384},
+            ram_gb=32.0,
+            byok_path=d / "byok.json",
+        )
+        assert gpu_inf["recommended"] == "local_gpu"
+
+        cpu_inf = detect_inference_options(
+            env={},
+            which_fn=lambda n: "/usr/bin/llama-server" if n == "llama-server" else None,
+            probe_ports=False,
+            gpu_info={"vendor": "none", "name": "CPU Only", "vram_mb": 0},
+            ram_gb=16.0,
+            byok_path=d / "byok.json",
+        )
+        assert cpu_inf["recommended"] == "local_cpu"
+
+        byok_inf = detect_inference_options(
+            env={"ANTHROPIC_API_KEY": "sk-ant-test-key"},
+            which_fn=lambda _n: None,
+            probe_ports=False,
+            gpu_info={"vendor": "none", "name": "CPU Only", "vram_mb": 0},
+            ram_gb=4.0,
+            byok_path=d / "byok.json",
+        )
+        assert byok_inf["recommended"] == "byok"
+        assert "anthropic" in [o for o in byok_inf["options"] if o["id"] == "byok"][0]["configured_providers"]
+
+        ok_k, _ = save_byok_config("deepseek", "sk-deepseek-test-1234", cfg_dir=d)
+        assert ok_k is True and (d / "byok.json").is_file() and (d / "byok.env").is_file()
+
+        # 4. Adaptation profile with 100% local account, Hearth default mode & Lean Desktop boot profile
         res = apply_adaptation_profile(
-            display_name="Jason Morse",
-            role="operations",
-            agent_mode="proactive",
+            display_name="Alex Rivera",
+            role="engineering",
+            agent_mode="ondemand",
             vision_level="ondemand",
             layout_mode="command",
+            account_mode="local",
+            inference_mode="local_cpu",
+            starting_mode="hearth",
+            boot_profile="desktop",
             cfg_dir=d,
             post_live=False,
         )
         assert res["ok"] is True
         assert should_run_oobe(d / "oobe-state.json") is False
         assert _read_json(d / "vision-sense.json")["camera_watch_enabled"] is False
+        assert _read_json(d / "user-profile.json")["account_mode"] == "local"
+        assert _read_json(d / "user-profile.json")["starting_mode"] == "hearth"
+        assert _read_json(d / "user-profile.json")["boot_profile"] == "desktop"
+        assert _read_json(d / "desktop.json")["ui_shell"] == "hearth"
+        assert _read_json(d / "desktop.json")["boot_profile"] == "desktop"
     print("awnix-oobe --self-test: PASS")
     return 0
 
@@ -1648,6 +2235,9 @@ def main(argv: List[str]) -> int:
             "profile": _read_json(USER_PROFILE_PATH),
             "brand": detect_tenant_brand(),
             "sso": read_sso_status(),
+            "inference": detect_inference_options(probe_ports=False),
+            "starting_modes": [m[0] for m in STARTING_MODES],
+            "boot_profiles": [p[0] for p in BOOT_PROFILES],
         }))
         return 0
     if "--if-needed" in argv and not should_run_oobe():

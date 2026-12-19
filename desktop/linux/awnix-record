@@ -490,19 +490,59 @@ def detect_ffmpeg_encoders(*, force: bool = False) -> set[str]:
     return set(encoders)
 
 
+def detect_vaapi_render_device(
+    drm_root: Path = Path("/dev/dri"),
+    sys_drm_root: Path = Path("/sys/class/drm"),
+) -> str:
+    """Return the best AMD/Intel DRM render node for VA-API (preferring non-NVIDIA renderD128+)."""
+    if not drm_root.is_dir():
+        return ""
+    nodes = sorted(p for p in drm_root.glob("renderD*") if p.exists())
+    if not nodes:
+        return ""
+    non_nvidia: List[Path] = []
+    for node in nodes:
+        vendor_file = sys_drm_root / node.name / "device" / "vendor"
+        vendor = ""
+        try:
+            if vendor_file.is_file():
+                vendor = vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            vendor = ""
+        if vendor in ("0x1002", "0x8086"):  # AMD or Intel iGPU/dGPU
+            return str(node)
+        if vendor != "0x10de":  # skip NVIDIA (uses NVENC rather than VA-API)
+            non_nvidia.append(node)
+    return str(non_nvidia[0]) if non_nvidia else ""
+
+
 def select_wf_codec_plan(
     encoders: Optional[set[str]] = None,
     *,
     has_nvidia: Optional[bool] = None,
+    has_vaapi: Optional[bool] = None,
+    vaapi_device: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Return ordered H.264/fallback encoding plans for `wf-recorder`.
+    """Return ordered hardware + software encoding plans for `wf-recorder`.
 
-    Prefers verified H.264 `yuv420p` + AAC (`h264_nvenc` on NVIDIA GPUs, then
-    `libx264`, then `libopenh264`) for universal browser/WebKitGTK playback, and
-    never blindly selects unverified VA-API profiles that abort with SIGABRT.
+    Cascade order:
+      1. NVIDIA NVENC (`h264_nvenc`, `yuv420p`) when NVIDIA GPU is present.
+      2. AMD/Intel VA-API (`h264_vaapi` on `/dev/dri/renderD128`+) on non-NVIDIA hosts
+         (or when `has_vaapi=True`), with automatic runtime fallback if driver rejects profile.
+      3. CPU software H.264 (`libx264`, then `libopenh264`).
+      4. CPU software VP8 (`libvpx`) for universal open-source playback on Fedora `ffmpeg-free`.
+      5. `wf-recorder` built-in default fallback.
     """
     encs = detect_ffmpeg_encoders() if encoders is None else set(encoders)
     nvidia_ok = (Path("/dev/nvidia0").exists() or Path("/dev/nvidiactl").exists()) if has_nvidia is None else bool(has_nvidia)
+    resolved_vaapi_dev = (
+        str(vaapi_device)
+        if vaapi_device is not None
+        else (detect_vaapi_render_device() if has_vaapi is not False else "")
+    )
+    if has_vaapi is True and not resolved_vaapi_dev:
+        resolved_vaapi_dev = "/dev/dri/renderD128"
+    vaapi_ok = bool(resolved_vaapi_dev) if has_vaapi is None else bool(has_vaapi and resolved_vaapi_dev)
     audio_codec = "aac" if "aac" in encs else ("libopus" if "libopus" in encs else "")
 
     plans: List[Dict[str, Any]] = []
@@ -512,7 +552,17 @@ def select_wf_codec_plan(
             "pix_fmt": "yuv420p",
             "codec_params": ["b=8000000"],
             "audio_codec": audio_codec,
+            "device": "",
             "label": "NVENC H.264",
+        })
+    if vaapi_ok and "h264_vaapi" in encs and (not nvidia_ok or has_vaapi is True):
+        plans.append({
+            "video_codec": "h264_vaapi",
+            "pix_fmt": "",
+            "codec_params": [],
+            "audio_codec": audio_codec,
+            "device": resolved_vaapi_dev,
+            "label": "VA-API H.264",
         })
     if "libx264" in encs:
         plans.append({
@@ -520,6 +570,7 @@ def select_wf_codec_plan(
             "pix_fmt": "yuv420p",
             "codec_params": ["preset=ultrafast", "crf=20"],
             "audio_codec": audio_codec,
+            "device": "",
             "label": "x264 H.264",
         })
     if "libopenh264" in encs:
@@ -528,13 +579,24 @@ def select_wf_codec_plan(
             "pix_fmt": "yuv420p",
             "codec_params": ["b=6000000"],
             "audio_codec": audio_codec,
+            "device": "",
             "label": "OpenH264",
+        })
+    if "libvpx" in encs:
+        plans.append({
+            "video_codec": "libvpx",
+            "pix_fmt": "yuv420p",
+            "codec_params": ["deadline=realtime", "cpu-used=8", "b=4000000"],
+            "audio_codec": "libopus" if "libopus" in encs else audio_codec,
+            "device": "",
+            "label": "VP8 (libvpx)",
         })
     plans.append({
         "video_codec": "",
         "pix_fmt": "",
         "codec_params": [],
         "audio_codec": audio_codec,
+        "device": "",
         "label": "Default",
     })
     return plans
@@ -651,6 +713,7 @@ def build_headless_cmd(
     codec_params: Optional[Sequence[str]] = None,
     audio_codec: str = "",
     audio_device: str = "",
+    device: str = "",
 ) -> List[str]:
     fps_val = max(15, min(120, int(fps or 60)))
 
@@ -684,6 +747,8 @@ def build_headless_cmd(
 
     if backend == "wf-recorder":
         cmd = ["wf-recorder", "-f", outfile, "-r", str(fps_val)]
+        if device:
+            cmd.extend(["-d", device])
         if video_codec:
             cmd.extend(["-c", video_codec])
         if pix_fmt:
@@ -938,6 +1003,7 @@ def _start_headless(
                         codec_params=plan["codec_params"],
                         audio_codec=plan["audio_codec"] if (a_flag or m_flag) else "",
                         audio_device=a_dev,
+                        device=str(plan.get("device") or ""),
                     )
                     proc, err = _spawn_and_verify(cmd, outfile)
                     if proc is not None:
@@ -1771,6 +1837,20 @@ def _self_test() -> int:
     assert GSR_FLATPAK_ID in gsr_fp and "-r" in gsr_fp and "30" in gsr_fp
     plans = select_wf_codec_plan({"h264_nvenc", "libopenh264", "aac"}, has_nvidia=True)
     assert plans[0]["video_codec"] == "h264_nvenc" and plans[0]["audio_codec"] == "aac"
+    vaapi_plans = select_wf_codec_plan(
+        {"h264_vaapi", "libx264", "libopenh264", "libvpx", "aac", "libopus"},
+        has_nvidia=False,
+        has_vaapi=True,
+        vaapi_device="/dev/dri/renderD128",
+    )
+    assert [p["video_codec"] for p in vaapi_plans[:4]] == ["h264_vaapi", "libx264", "libopenh264", "libvpx"]
+    assert vaapi_plans[0]["device"] == "/dev/dri/renderD128"
+    wf_va = build_headless_cmd(
+        "wf-recorder", "/tmp/va.mp4", video_codec="h264_vaapi", device="/dev/dri/renderD128", fps=60
+    )
+    assert "-d" in wf_va and "/dev/dri/renderD128" in wf_va and "h264_vaapi" in wf_va
+    sw_plans = select_wf_codec_plan({"libopenh264", "libvpx", "libopus"}, has_nvidia=False, has_vaapi=False)
+    assert [p["video_codec"] for p in sw_plans[:2]] == ["libopenh264", "libvpx"]
     css = build_hud_css(load_hud_theme())
     assert ".rec-card" in css and "background-image: none" in css
     assert build_file_uri_list("/tmp/sample clip.gif") == "file:///tmp/sample%20clip.gif\r\n"

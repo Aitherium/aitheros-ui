@@ -240,26 +240,26 @@ def _read_tailscale_status() -> Dict[str, Any]:
 
 def _classify_device_kind(name: str, os_name: str = "") -> str:
     low = f"{name} {os_name}".lower()
-    if "dgx" in low or "spark" in low:
+    if "dgx" in low:
         return "dgx"
     if any(k in low for k in ("ipad", "tablet", "tab-")):
         return "tablet"
     if any(k in low for k in ("android", "ios", "iphone", "pixel", "phone", "mobile")):
         return "phone"
-    if any(k in low for k in ("laptop", "book", "media0", "awnix0", "onyx-zero", "onyx zero")):
+    if any(k in low for k in ("laptop", "book", "notebook", "media0")):
         return "laptop"
-    if any(k in low for k in ("desktop", "wsl", "5090", "pc-win", "pc-wsl", "optiplex", "garg", "workstation")):
+    if any(k in low for k in ("desktop", "wsl", "workstation", "tower")):
         return "desktop"
     return "pc"
 
 
 def _classify_mesh_role(name: str, kind: str = "") -> str:
     low = name.lower()
-    if kind == "dgx" or any(k in low for k in ("dgx", "spark", "model", "zeal", "gale", "apex")):
+    if kind == "dgx" or any(k in low for k in ("dgx", "model", "zeal", "gale", "apex")):
         return "models"
-    if any(k in low for k in ("nas", "storage", "vault", "optiplex", "archive", "backup")):
+    if any(k in low for k in ("nas", "storage", "vault", "archive", "backup")):
         return "storage"
-    if any(k in low for k in ("5090", "wsl", "pc-win", "compute", "gpu", "render", "worker", "5070", "awnix0")):
+    if any(k in low for k in ("wsl", "compute", "gpu", "render", "worker")):
         return "compute"
     return "peer"
 
@@ -353,9 +353,9 @@ def _load_known_fleet_peers(home: Path) -> List[Dict[str, Any]]:
         except Exception:
             pass
 
-    # 2. ~/.config/awnix/fleet*.json or peers.json if present
+    # 2. Optional user-local ~/.config/awnix/fleet-peers.json (and legacy peer registries)
     awnix_cfg = home / ".config" / "awnix"
-    for fname in ("fleet.json", "fleet-nodes.json", "peers.json"):
+    for fname in ("fleet-peers.json", "fleet.json", "fleet-nodes.json", "peers.json"):
         fpath = awnix_cfg / fname
         if fpath.is_file():
             try:
@@ -372,7 +372,7 @@ def _load_known_fleet_peers(home: Path) -> List[Dict[str, Any]]:
             except Exception:
                 pass
 
-    # 3. ~/.config/awnix/mesh.env (e.g. AWNIX_5090_HOST=100.64.0.2)
+    # 3. Optional user-local ~/.config/awnix/mesh.env (generic AWNIX_<NAME>_HOST entries only)
     mesh_env = awnix_cfg / "mesh.env"
     if mesh_env.is_file():
         try:
@@ -389,15 +389,10 @@ def _load_known_fleet_peers(home: Path) -> List[Dict[str, Any]]:
                 short = re.sub(r"_HOST$", "", short).lower()
                 if not short:
                     continue
-                pretty_map = {
-                    "spark": ("dgx-spark", "DGX Spark", "dgx"),
-                    "5090": ("desktop-wsl", "RTX 5090", "desktop"),
-                    "optiplex": ("optiplex", "OptiPlex", "desktop"),
-                    "garg": ("garg-desktop", "Garg Desktop", "desktop"),
-                }
-                pid, label, kind = pretty_map.get(short, (short, short.replace("_", " ").title(), ""))
+                pid = _slugify(short, "peer")
+                label = short.replace("_", " ").replace("-", " ").title()
                 if val not in by_ip:
-                    _upsert(pid, label, val, "linux", kind)
+                    _upsert(pid, label, val, "linux", "")
                     if val in by_ip:
                         by_ip[val]["_source"] = "mesh.env"
         except Exception:
@@ -475,21 +470,12 @@ def _scan_gguf_dirs(dirs: Sequence[Path], max_depth: int = 2) -> List[str]:
 
 
 def _default_model_dirs(home: Path) -> List[Path]:
-    dirs: List[Path] = [
+    return [
         home / ".aither" / "models",
         home / ".local" / "share" / "aither" / "models",
         home / ".local" / "share" / "awnix" / "models",
+        home / "models",
     ]
-    var_home = Path("/var/home")
-    if var_home.is_dir():
-        try:
-            for child in sorted(var_home.iterdir()):
-                cand = child / "models"
-                if cand.is_dir():
-                    dirs.append(cand)
-        except OSError:
-            pass
-    return dirs
 
 
 def _parse_router(

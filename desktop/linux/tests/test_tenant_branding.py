@@ -242,12 +242,13 @@ def test_topbar_aitherium_workspace_pill_unified_schema_and_popup_clamping():
             "modules": {"left_rail": False, "mmo_hotbar": False},
         }), encoding="utf-8")
 
-        # 1. Default unbranded top-bar pill shows "◫ Aitherium ▾" (never bare "Aither"),
-        #    while left-rail companion load_brand_profile()["name"] remains "Aither".
+        # 1. Default unauthenticated standalone top-bar pill shows "◫ On This PC ▾"
+        #    (zero cloud/tenant leakage for strangers), while left-rail brand remains "Aither".
         pill0 = shell_mod.workspace_pill_payload(cfg_path=cfg_p, home=home)
-        assert pill0["text"] == "◫ Aitherium ▾"
-        assert pill0["workspace"] == "Aitherium"
-        assert pill0["oidc_issuer"] == "https://idp.aitherium.com"
+        assert pill0["text"] == "◫ On This PC ▾"
+        assert pill0["workspace"] == "On This PC"
+        assert pill0["oidc_issuer"] == ""
+        assert pill0["standalone"] is True
         assert shell_mod.load_brand_profile(cfg_path=cfg_p, home=home)["name"] == "Aither"
 
         # 2. Switching workspace via aither-desktop writes unified workspace.json (w/ oidc_issuer,

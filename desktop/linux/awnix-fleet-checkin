@@ -1525,7 +1525,7 @@ def _collect_artifact_plan(
         if src.is_file():
             dst_wb = waybar_dir / name
             if name in ("waybar.css", "waybar-unified.css"):
-                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, GargBot, Theme Studio)
+                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, Hearth, Theme Studio)
                 dst_themed = False
                 if dst_wb.is_file():
                     try:
@@ -1540,7 +1540,7 @@ def _collect_artifact_plan(
                 plan.append((src, waybar_dir / "config.jsonc", 0o644, "waybar", "waybar/config.jsonc"))
             elif name == "waybar.css":
                 theme_wb = home / ".config" / "awnix" / "theme" / "waybar.css"
-                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, GargBot, Theme Studio)
+                # Never clobber an active theme-generated Waybar CSS (e.g. UprizeOS, Hearth, Theme Studio)
                 is_themed = False
                 if theme_wb.is_file():
                     try:
@@ -2456,15 +2456,39 @@ def sync_tenant_packs_and_skills(
 
     # Remote laptop mode: authenticated HTTPS tarball fetch from Genesis pack_delivery
     token, token_src = _read_auth_bearer(home)
-    has_tenant_cfg = bool(cfg.get("tenant_packs_config_resolved") or cfg.get("desk_tenant") or cfg.get("pack_api_base"))
+    has_explicit_tenant_cfg = bool(
+        cfg.get("desk_tenant")
+        or cfg.get("pack_api_base")
+        or (home / ".config" / "awnix" / "tenant_packs.yaml").is_file()
+    )
     if not token:
         existing_packs = [p for p in entitled_packs if (packs_dst_root / p).is_dir()]
         existing_skills = [s for s in entitled_skills if (skills_dst_root / s).exists() or (skills_dst_root / f"{s}.skill.md").is_file()]
-        status = "degraded_no_auth" if has_tenant_cfg else "unconfigured"
+        if not has_explicit_tenant_cfg:
+            # Standalone local install (no ~/.aither/auth.json and no tenant binding):
+            # never hit api.aitherium.com or emit 404/degraded errors for clean stranger installs.
+            return (
+                {
+                    "mode": "standalone",
+                    "status": "skipped_local_standalone",
+                    "entitled": [],
+                    "synced": existing_packs,
+                    "changed_files": [],
+                    "in_sync": True,
+                },
+                {
+                    "mode": "standalone",
+                    "status": "skipped_local_standalone",
+                    "entitled": [],
+                    "synced": existing_skills,
+                    "changed_files": [],
+                    "in_sync": True,
+                },
+            )
         return (
             {
                 "mode": "http",
-                "status": status,
+                "status": "degraded_no_auth",
                 "entitled": entitled_packs,
                 "synced": existing_packs,
                 "changed_files": [],
@@ -2472,7 +2496,7 @@ def sync_tenant_packs_and_skills(
             },
             {
                 "mode": "http",
-                "status": status,
+                "status": "degraded_no_auth",
                 "entitled": entitled_skills,
                 "synced": existing_skills,
                 "changed_files": [],

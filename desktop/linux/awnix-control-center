@@ -1867,7 +1867,7 @@ def normalize_mesh_target(raw: str, fallback: str = "auto") -> str:
         return "dgx-spark"
     if s in ("5090", "desktop"):
         return "pc"
-    if s in ("5070", "rtx5070", "rtx5070-awnix0", "laptop"):
+    if s in ("5070", "rtx5070", "laptop"):
         return "awnix0"
     if s in ("local", "device", "this-phone", "this-device"):
         return "phone"
@@ -2909,6 +2909,119 @@ def _hex_to_rgb(hx: str, default: Tuple[int, int, int] = (0, 229, 255)) -> Tuple
     return default
 
 
+def _has_valid_auth_account(auth_doc: Dict[str, Any]) -> bool:
+    if not isinstance(auth_doc, dict) or not auth_doc:
+        return False
+    for k in ("access_token", "token", "refresh_token", "email", "sub"):
+        if str(auth_doc.get(k) or "").strip():
+            return True
+    top_user = auth_doc.get("user")
+    if isinstance(top_user, dict) and any(str(top_user.get(k) or "").strip() for k in ("email", "id", "sub", "username")):
+        return True
+    ws_list = auth_doc.get("workspaces")
+    if isinstance(ws_list, list) and any(isinstance(w, dict) and (w.get("tenant_id") or w.get("slug")) for w in ws_list):
+        return True
+    profs = auth_doc.get("profiles")
+    if isinstance(profs, dict):
+        for pname, pval in profs.items():
+            if str(pname or "").strip().lower() == "local" or not isinstance(pval, dict):
+                continue
+            if any(str(pval.get(k) or "").strip() for k in ("access_token", "token", "refresh_token", "tenant_id", "tenant_slug", "endpoint")):
+                return True
+            pu = pval.get("user")
+            if isinstance(pu, dict) and any(str(pu.get(k) or "").strip() for k in ("email", "id", "sub", "tenant_id", "tenant_slug")):
+                return True
+    return False
+
+
+def _has_explicit_workspace_doc(doc: Dict[str, Any]) -> bool:
+    if not isinstance(doc, dict) or not doc:
+        return False
+    tid = str(doc.get("tenant_id") or doc.get("tenant") or "").strip()
+    slug = str(doc.get("slug") or "").strip().lower()
+    host = str(doc.get("host") or "").strip()
+    if bool(doc.get("standalone")) and not tid and slug in ("", "local"):
+        return False
+    return bool((tid and tid.lower() != "local") or (slug and slug != "local") or host)
+
+
+def is_authenticated_user(home: Optional[Path] = None) -> bool:
+    """Return True when ~/.aither/auth.json has a valid token/account or explicit non-local workspace config exists."""
+    h = (home or Path.home()).expanduser()
+    if _has_valid_auth_account(_read_json_dict(h / ".aither" / "auth.json")):
+        return True
+    for cand in (
+        h / ".config" / "awnix" / "workspace.json",
+        h / ".aither" / "workspace.json",
+        h / ".aither" / "active-workspace.json",
+        h / ".aither" / "desk-tenant.json",
+    ):
+        if _has_explicit_workspace_doc(_read_json_dict(cand)):
+            return True
+    return False
+
+
+def load_active_workspace_summary(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return active workspace metadata, defaulting to standalone 'On This PC' when unauthenticated."""
+    h = (home or Path.home()).expanduser()
+    ws_doc = _read_json_dict(h / ".aither" / "workspace.json")
+    cfg_ws_doc = _read_json_dict(h / ".config" / "awnix" / "workspace.json")
+    aw_doc = _read_json_dict(h / ".aither" / "active-workspace.json")
+    dt_doc = _read_json_dict(h / ".aither" / "desk-tenant.json")
+    desk = _read_json_dict(h / ".config" / "awnix" / "desktop.json")
+
+    def _pick(*vals: Any) -> str:
+        for v in vals:
+            s = str(v or "").strip()
+            if s:
+                return s
+        return ""
+
+    tid = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), desk.get("tenant"), desk.get("tenant_id"))
+    slug = _pick(ws_doc.get("slug"), cfg_ws_doc.get("slug"), aw_doc.get("slug"), desk.get("slug")).lower()
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), cfg_ws_doc.get("name"), cfg_ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), desk.get("brand"))
+    authed = is_authenticated_user(home=h)
+    primary = ws_doc or cfg_ws_doc
+    explicit_local = bool(primary.get("standalone")) and slug in ("", "local") and not tid
+    has_explicit = bool(
+        (tid and tid.lower() != "local")
+        or (slug and slug != "local")
+        or (name and name.lower() not in ("", "local", "on this pc"))
+    )
+    if explicit_local or (not authed and not has_explicit):
+        return {
+            "slug": "local",
+            "name": "On This PC",
+            "tenant_id": "",
+            "standalone": True,
+            "portal_url": "",
+            "api_base_url": "",
+            "oidc_issuer": "",
+        }
+    return {
+        "slug": slug or "aitherium",
+        "name": name or "Aitherium",
+        "tenant_id": tid or "tnt_aitherium",
+        "standalone": False,
+        "portal_url": _pick(ws_doc.get("portal_url"), cfg_ws_doc.get("portal_url"), aw_doc.get("portal_url"), "https://app.aitherium.com"),
+        "api_base_url": _pick(ws_doc.get("api_base_url"), cfg_ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), "https://api.aitherium.com"),
+        "oidc_issuer": _pick(ws_doc.get("oidc_issuer"), cfg_ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), "https://idp.aitherium.com"),
+    }
+
+
+def visible_wear_palette_ids(
+    theme: Optional[Dict[str, Any]] = None,
+    *,
+    current_wear: str = "",
+    home: Optional[Path] = None,
+) -> Tuple[str, ...]:
+    """Return visible wear palette IDs, hiding tenant-specific GargBot unless GargBot is active."""
+    t_slug = str((theme or {}).get("tenant") or "").strip().lower()
+    if t_slug == "gargbot" or str(current_wear or "").strip().lower() == "gargbot":
+        return ("aither", "hearth", "violet", "gargbot")
+    return ("aither", "hearth", "violet")
+
+
 def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     """Resolve active Aitherium Engineering Dark Glass tokens & tenant identity (matches hyprland-share-picker)."""
     h = (home or Path.home()).expanduser()
@@ -2917,8 +3030,13 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     desk_theme = desk.get("theme") if isinstance(desk.get("theme"), dict) else {}
 
     tenant_slug = "aitherium"
-    for fname in ("workspace.json", "tenant.json", "desk-tenant.json"):
-        doc = _read_json_dict(h / ".aither" / fname)
+    for cand in (
+        h / ".config" / "awnix" / "workspace.json",
+        h / ".aither" / "workspace.json",
+        h / ".aither" / "tenant.json",
+        h / ".aither" / "desk-tenant.json",
+    ):
+        doc = _read_json_dict(cand)
         for key in ("slug", "active_slug", "activeSlug", "tenant", "tenant_id", "host", "portal_url"):
             val = str(doc.get(key) or "").strip().lower()
             if not val:
@@ -3033,6 +3151,7 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     merged["brand_name"] = brand_name
     merged["preset"] = preset
     merged["kicker"] = brand_kicker
+    merged["standalone"] = not is_authenticated_user(home=h)
     return merged
 
 
@@ -5125,10 +5244,21 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 hc_row.append(mail_btn)
                 body_box.append(hc_row)
 
+                ws_sum = load_active_workspace_summary()
+                ws_lbl_txt = (
+                    "Workspace: On This PC · Standalone (no cloud account required)"
+                    if ws_sum.get("standalone")
+                    else f"Workspace: {ws_sum.get('name', 'Aitherium')} ({ws_sum.get('tenant_id', '')})"
+                )
+                ws_sum_lbl = Gtk.Label(label=ws_lbl_txt)
+                ws_sum_lbl.set_xalign(0.0)
+                ws_sum_lbl.add_css_class("cc-sub")
+                body_box.append(ws_sum_lbl)
+
                 pal_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                 pal_row.set_homogeneous(True)
                 cur_wear = hc.get("wear_style", "aither")
-                for sid in ("aither", "hearth", "violet", "gargbot"):
+                for sid in visible_wear_palette_ids(theme, current_wear=cur_wear):
                     spal = WEAR_PALETTES[sid]
                     pb = Gtk.Button(label=spal["name"])
                     pb.add_css_class("cc-pill")

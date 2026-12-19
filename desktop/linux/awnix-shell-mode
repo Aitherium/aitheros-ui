@@ -17,7 +17,7 @@ Encases your REAL native Linux desktop windows inside the AitherOS Living Deskto
   3. Bottom AitherOS Online / Living Desktop Taskbar (Gtk4LayerShell, replaces plain waybar-taskbar!):
        - Far Left: ✦ AI (Multi-Ring Fairy Radial) | ◧ Left Rail | AitherOne · ArtCraft · Living OS · Browser · Files · Freeze Snip
        - Center: Live Hyprland open-window pills (click focus/raise, right-click close)
-       - Far Right: >_ TERMINAL | ◉ Voice | ▦ System HUD | ◨ awconnect | ● DAVID | Live Clock/Date
+       - Far Right: >_ TERMINAL | ◉ Voice | ▦ System HUD | ◨ awconnect | ● USER | Live Clock/Date
   4. Instant 1-hotkey switch (Super+Shift+A) cleanly restores Standard Hyprland Desktop + plain waybar-taskbar!
 
 Usage:
@@ -398,6 +398,24 @@ def _ensure_icons() -> None:
         pass
 
 
+DEFAULT_STANDALONE_WORKSPACE: Dict[str, Any] = {
+    "schema_version": 1,
+    "id": "local",
+    "name": "On This PC",
+    "brand": "On This PC",
+    "brand_subtitle": "Standalone",
+    "slug": "local",
+    "tenant_id": "",
+    "standalone": True,
+    "portal_url": "",
+    "api_base_url": "",
+    "oidc_issuer": "",
+    "accent": "#00E5FF",
+    "theme": "aitherium-obsidian",
+    "tier": "local",
+}
+
+
 DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
     "schema_version": 1,
     "id": "aitherium",
@@ -406,6 +424,7 @@ DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
     "brand_subtitle": "AitherOS",
     "slug": "aitherium",
     "tenant_id": "tnt_aitherium",
+    "standalone": False,
     "portal_url": "https://app.aitherium.com",
     "api_base_url": "https://api.aitherium.com",
     "oidc_issuer": "https://idp.aitherium.com",
@@ -475,13 +494,73 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _slugify_ws(val: str) -> str:
     s = re.sub(r"^tnt_", "", str(val or "").strip().lower())
-    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "aitherium"
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "local"
+
+
+def _has_valid_auth_account(auth_doc: Dict[str, Any]) -> bool:
+    """Return True if ~/.aither/auth.json holds a real signed-in cloud token/account."""
+    if not isinstance(auth_doc, dict) or not auth_doc:
+        return False
+    for k in ("access_token", "token", "refresh_token", "email", "sub"):
+        if str(auth_doc.get(k) or "").strip():
+            return True
+    top_user = auth_doc.get("user")
+    if isinstance(top_user, dict) and any(str(top_user.get(k) or "").strip() for k in ("email", "id", "sub", "username")):
+        return True
+    ws_list = auth_doc.get("workspaces")
+    if isinstance(ws_list, list) and any(isinstance(w, dict) and (w.get("tenant_id") or w.get("slug")) for w in ws_list):
+        return True
+    profs = auth_doc.get("profiles")
+    if isinstance(profs, dict):
+        for pname, pval in profs.items():
+            if str(pname or "").strip().lower() == "local" or not isinstance(pval, dict):
+                continue
+            if any(str(pval.get(k) or "").strip() for k in ("access_token", "token", "refresh_token", "tenant_id", "tenant_slug", "endpoint")):
+                return True
+            pu = pval.get("user")
+            if isinstance(pu, dict) and any(str(pu.get(k) or "").strip() for k in ("email", "id", "sub", "tenant_id", "tenant_slug")):
+                return True
+    return False
+
+
+def _has_explicit_workspace_doc(doc: Dict[str, Any]) -> bool:
+    if not isinstance(doc, dict) or not doc:
+        return False
+    tid = str(doc.get("tenant_id") or doc.get("tenant") or "").strip()
+    slug = str(doc.get("slug") or "").strip().lower()
+    host = str(doc.get("host") or "").strip()
+    if bool(doc.get("standalone")) and not tid and slug in ("", "local"):
+        return False
+    if tid and tid.lower() != "local":
+        return True
+    if slug and slug != "local":
+        return True
+    if host:
+        return True
+    return False
+
+
+def is_authenticated_user(home: Optional[Path] = None, *, cfg_path: Optional[Path] = None) -> bool:
+    """Return True when ~/.aither/auth.json has a valid token/account or explicit non-local workspace config exists."""
+    h = home or Path.home()
+    if _has_valid_auth_account(_read_json_dict(h / ".aither/auth.json")):
+        return True
+    for cand in (
+        h / ".config/awnix/workspace.json",
+        h / ".aither/workspace.json",
+        h / ".aither/active-workspace.json",
+        h / ".aither/desk-tenant.json",
+    ):
+        if _has_explicit_workspace_doc(_read_json_dict(cand)):
+            return True
+    return False
 
 
 def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Load canonical workspace record: workspace.json > active-workspace.json > desk-tenant.json > desktop.json > defaults."""
+    """Load canonical workspace record: workspace.json > ~/.config/awnix/workspace.json > active-workspace.json > desk-tenant.json > desktop.json > standalone/defaults."""
     h = home or Path.home()
     ws_doc = _read_json_dict(h / ".aither/workspace.json")
+    cfg_ws_doc = _read_json_dict(h / ".config/awnix/workspace.json")
     aw_doc = _read_json_dict(h / ".aither/active-workspace.json")
     dt_doc = _read_json_dict(h / ".aither/desk-tenant.json")
     d_cfg = _read_json_dict(cfg_path or (h / ".config/awnix/desktop.json"))
@@ -496,12 +575,66 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
     dt_host = str(dt_doc.get("host") or "").strip()
     dt_portal = f"https://{dt_host}" if dt_host and "://" not in dt_host else dt_host
 
-    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
-    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
-    tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"))
-    slug = _pick(ws_doc.get("slug"), aw_doc.get("slug"))
-    if not slug:
-        slug = _slugify_ws(tenant_id or name or brand or "aitherium")
+    brand = _pick(ws_doc.get("brand"), ws_doc.get("name"), cfg_ws_doc.get("brand"), cfg_ws_doc.get("name"), aw_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    name = _pick(ws_doc.get("name"), ws_doc.get("brand"), cfg_ws_doc.get("name"), cfg_ws_doc.get("brand"), aw_doc.get("name"), dt_doc.get("name"), d_cfg.get("brand"))
+    tenant_id = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), dt_doc.get("tenant_id"), d_cfg.get("tenant"), d_cfg.get("tenant_id"))
+    raw_slug = _pick(ws_doc.get("slug"), cfg_ws_doc.get("slug"), aw_doc.get("slug"), d_cfg.get("slug"))
+
+    primary_ws = ws_doc or cfg_ws_doc
+    explicit_standalone = (
+        bool(primary_ws.get("standalone"))
+        and raw_slug.lower() in ("", "local")
+        and not tenant_id
+    ) or (
+        raw_slug.lower() == "local"
+        and not tenant_id
+        and brand.lower() in ("", "local", "on this pc")
+    )
+    has_explicit_ws = (
+        _has_explicit_workspace_doc(ws_doc)
+        or _has_explicit_workspace_doc(cfg_ws_doc)
+        or _has_explicit_workspace_doc(aw_doc)
+        or _has_explicit_workspace_doc(dt_doc)
+        or bool(
+            (tenant_id and tenant_id.lower() != "local")
+            or (raw_slug and raw_slug.lower() != "local")
+            or (brand and brand.lower() not in ("", "local", "on this pc"))
+        )
+    )
+    authed = is_authenticated_user(home=h, cfg_path=cfg_path)
+
+    if explicit_standalone or (not authed and not has_explicit_ws):
+        ui_sh = str(d_cfg.get("ui_shell") or "").strip().lower()
+        acc_def = "#F4A261" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("#10B981" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["accent"])
+        accent = ""
+        for cand_acc in (ws_doc.get("accent"), cfg_ws_doc.get("accent"), d_cfg.get("accent")):
+            if isinstance(cand_acc, str) and re.match(r"^#[0-9a-fA-F]{6}$", cand_acc.strip()):
+                accent = cand_acc.strip().upper()
+                break
+        if not accent:
+            accent = acc_def
+        raw_th = ws_doc.get("theme") or cfg_ws_doc.get("theme") or d_cfg.get("theme")
+        theme_def = "hearth" if ui_sh in ("hearth", "family", "seed", "aither-hearth") else ("uprizeos" if ui_sh in ("uprizeos", "uprize", "activity") else DEFAULT_STANDALONE_WORKSPACE["theme"])
+        theme_name = str(raw_th.get("preset") or theme_def) if isinstance(raw_th, dict) else str(raw_th or theme_def)
+        return {
+            "schema_version": 1,
+            "id": "local",
+            "name": "On This PC",
+            "brand": "On This PC",
+            "brand_subtitle": "Standalone",
+            "slug": "local",
+            "tenant_id": "",
+            "standalone": True,
+            "portal_url": "",
+            "api_base_url": "",
+            "oidc_issuer": "",
+            "accent": accent,
+            "theme": theme_name,
+            "tier": "local",
+            "updated_at": _pick(ws_doc.get("updated_at"), cfg_ws_doc.get("updated_at"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        }
+
+    slug = raw_slug or _slugify_ws(tenant_id or name or brand or "aitherium")
 
     is_garg = slug == "garg" or "garg" in tenant_id.lower() or brand.lower() in ("garg", "gargbot")
     is_platform = (
@@ -514,7 +647,7 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
         brand = "Aitherium"
         name = "Aitherium"
         slug = "aitherium"
-        tenant_id = _pick(ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
+        tenant_id = _pick(ws_doc.get("tenant_id"), cfg_ws_doc.get("tenant_id"), aw_doc.get("tenant_id"), "tnt_aitherium")
     elif is_garg:
         slug = "garg"
         if not tenant_id:
@@ -536,37 +669,38 @@ def load_workspace_record(cfg_path: Optional[Path] = None, home: Optional[Path] 
     theme_default = "gargbot" if is_garg else DEFAULT_PLATFORM_WORKSPACE["theme"]
     subtitle_default = "Garg Consulting" if is_garg else ("AitherOS" if is_platform else "Workspace")
 
-    portal_url = _pick(ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
-    api_base_url = _pick(ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
-    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
-    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
+    portal_url = _pick(ws_doc.get("portal_url"), cfg_ws_doc.get("portal_url"), aw_doc.get("portal_url"), dt_portal, d_cfg.get("portal_url"), portal_default)
+    api_base_url = _pick(ws_doc.get("api_base_url"), cfg_ws_doc.get("api_base_url"), aw_doc.get("api_base_url"), dt_doc.get("api_base_url"), d_cfg.get("api_base_url"), api_default)
+    oidc_issuer = _pick(ws_doc.get("oidc_issuer"), cfg_ws_doc.get("oidc_issuer"), aw_doc.get("oidc_issuer"), dt_doc.get("oidc_issuer"), d_cfg.get("oidc_issuer"), oidc_default)
+    brand_subtitle = _pick(ws_doc.get("brand_subtitle"), cfg_ws_doc.get("brand_subtitle"), aw_doc.get("brand_subtitle"), dt_doc.get("brand_subtitle"), d_cfg.get("brand_subtitle"), subtitle_default)
 
     accent = ""
-    for cand_acc in (ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
+    for cand_acc in (ws_doc.get("accent"), cfg_ws_doc.get("accent"), aw_doc.get("accent"), dt_doc.get("accent"), d_cfg.get("accent")):
         if isinstance(cand_acc, str) and re.match(r"^#[0-9a-fA-F]{6}$", cand_acc.strip()):
             accent = cand_acc.strip().upper()
             break
     if not accent:
         accent = accent_default
 
-    raw_th = ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
+    raw_th = ws_doc.get("theme") or cfg_ws_doc.get("theme") or aw_doc.get("theme") or dt_doc.get("theme") or d_cfg.get("theme")
     theme_name = str(raw_th.get("preset") or theme_default) if isinstance(raw_th, dict) else str(raw_th or theme_default)
 
     return {
         "schema_version": 1,
-        "id": _pick(ws_doc.get("id"), aw_doc.get("id"), slug),
+        "id": _pick(ws_doc.get("id"), cfg_ws_doc.get("id"), aw_doc.get("id"), slug),
         "name": name,
         "brand": brand,
         "brand_subtitle": brand_subtitle,
         "slug": slug,
         "tenant_id": tenant_id or f"tnt_{slug.replace('-', '_')}",
+        "standalone": False,
         "portal_url": portal_url,
         "api_base_url": api_base_url,
         "oidc_issuer": oidc_issuer,
         "accent": accent,
         "theme": theme_name,
-        "tier": _pick(ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
-        "updated_at": _pick(ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        "tier": _pick(ws_doc.get("tier"), cfg_ws_doc.get("tier"), aw_doc.get("tier"), "prime" if is_platform else "workspace"),
+        "updated_at": _pick(ws_doc.get("updated_at"), cfg_ws_doc.get("updated_at"), aw_doc.get("updatedAt"), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
     }
 
 
@@ -709,13 +843,22 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
         sl = _slugify_ws(str(item.get("slug") or tid or nm))
         if not sl:
             return
+        is_local_item = bool(item.get("standalone")) or (sl == "local" and not tid)
         if sl not in by_slug:
             rec = dict(item)
             rec.setdefault("slug", sl)
-            rec.setdefault("name", nm or sl.title())
+            rec.setdefault("name", "On This PC" if is_local_item else (nm or sl.title()))
             rec.setdefault("brand", rec["name"])
-            rec.setdefault("tenant_id", tid or f"tnt_{sl.replace('-', '_')}")
-            rec.setdefault("oidc_issuer", DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
+            if is_local_item:
+                rec["tenant_id"] = ""
+                rec["standalone"] = True
+                rec["portal_url"] = ""
+                rec["api_base_url"] = ""
+                rec["oidc_issuer"] = ""
+            else:
+                rec.setdefault("tenant_id", tid or f"tnt_{sl.replace('-', '_')}")
+                rec.setdefault("standalone", False)
+                rec.setdefault("oidc_issuer", DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"])
             by_slug[sl] = rec
             order.append(sl)
         else:
@@ -768,7 +911,8 @@ def list_available_workspaces(home: Optional[Path] = None, cfg_path: Optional[Pa
                 "profile": pname,
             })
 
-    _add(dict(DEFAULT_PLATFORM_WORKSPACE))
+    if is_authenticated_user(home=h, cfg_path=cfg_path) or not bool(active.get("standalone")):
+        _add(dict(DEFAULT_PLATFORM_WORKSPACE))
     return [by_slug[s] for s in order]
 
 
@@ -1091,12 +1235,31 @@ def _invoke_awdive(action: str, prompt: str = "") -> int:
 
 
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Return Waybar JSON payload for custom/workspace ('◫ Aitherium ▾' default, '◫ GargBot ▾' for tnt_garg)."""
+    """Return Waybar JSON payload for custom/workspace ('◫ On This PC ▾' standalone, '◫ Aitherium ▾' / '◫ GargBot ▾' when signed in)."""
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
+    slug = str(ws.get("slug") or "local").strip().lower()
+    tid = str(ws.get("tenant_id") or "").strip()
+    is_standalone = bool(ws.get("standalone")) or (slug == "local" and not tid)
+    if is_standalone:
+        return {
+            "text": "◫ On This PC ▾",
+            "class": "local",
+            "tooltip": _pango_escape(
+                "Active Workspace: On This PC · Standalone (No cloud account)\n"
+                "Left-click: Switch Mode & Layout · Right-click: Control Center"
+            ),
+            "workspace": "On This PC",
+            "slug": "local",
+            "tenant_id": "",
+            "standalone": True,
+            "portal_url": "",
+            "api_base_url": "",
+            "oidc_issuer": "",
+        }
     brand = str(ws.get("brand") or ws.get("name") or "Aitherium").strip()
-    slug = str(ws.get("slug") or "aitherium").strip().lower()
-    tid = str(ws.get("tenant_id") or "tnt_aitherium").strip()
+    tid = tid or "tnt_aitherium"
     portal = str(ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
+    api_base = str(ws.get("api_base_url") or DEFAULT_PLATFORM_WORKSPACE["api_base_url"]).strip()
     oidc_issuer = str(ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
     is_platform = slug in ("aitherium", "aither", "aitheros", "platform", "local") and brand.lower() in ("aitherium", "aither", "aitheros", "")
     display = "Aitherium" if is_platform else brand
@@ -1112,7 +1275,9 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
         "workspace": display,
         "slug": slug,
         "tenant_id": tid,
+        "standalone": False,
         "portal_url": portal,
+        "api_base_url": api_base,
         "oidc_issuer": oidc_issuer,
     }
 
@@ -3422,7 +3587,7 @@ def _run_left_rail() -> int:
         av_card.append(btn_row)
         root.append(av_card)
 
-        # User Hub (David · Posture · Profile/Settings/Telemetry/Command) now lives as a popup above the bottom-right DAVID taskbar button (`awnix-shell-mode user-hub`).
+        # User Hub (Account · Posture · Profile/Settings/Telemetry/Command) lives as a popup above the bottom-right user taskbar button (`awnix-shell-mode user-hub`).
 
         # ---- 2b. Full-Space TODAY · NEEDS YOU + COGNITIVE PULSE (replaces redundant 44-agent roster) ----
         scroll = Gtk.ScrolledWindow()
@@ -3700,7 +3865,7 @@ def _run_left_rail() -> int:
                 try:
                     treq = urllib.request.Request(
                         f"http://127.0.0.1:9446/api/threads/{urllib.parse.quote(cid, safe='')}/interact",
-                        data=json.dumps({"choice": choice_key, "actor": "david"}).encode("utf-8"),
+                        data=json.dumps({"choice": choice_key, "actor": os.environ.get("USER") or "local-user"}).encode("utf-8"),
                         headers={"Content-Type": "application/json", "Accept": "application/json"},
                         method="POST",
                     )
@@ -5308,7 +5473,7 @@ def _self_test() -> int:
 
 
 def _run_user_hub_popup() -> int:
-    """Obsidian DarkGlass popup anchored above the bottom-right DAVID taskbar button."""
+    """Obsidian DarkGlass popup anchored above the bottom-right user taskbar button."""
     Gtk, Gdk, GdkPixbuf, Gio, GLib, ls = _init_gtk()
     import gi
     gi.require_version("Pango", "1.0")
@@ -5354,12 +5519,16 @@ def _run_user_hub_popup() -> int:
             user_name = gecos or unix_user
             user_sub = f"@{unix_user} · not signed in"
 
-        # Load active workspace & available workspaces via canonical ~/.aither/workspace.json
+        # Load active workspace & available workspaces via canonical workspace resolution
         active_ws = load_workspace_record()
-        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Aitherium")
-        ws_tenant = str(active_ws.get("tenant_id") or active_ws.get("slug") or "tnt_aitherium")
+        ws_standalone = bool(active_ws.get("standalone")) or (
+            str(active_ws.get("slug") or "").strip().lower() == "local"
+            and not str(active_ws.get("tenant_id") or "").strip()
+        )
+        ws_name = str(active_ws.get("name") or active_ws.get("brand") or ("On This PC" if ws_standalone else "Aitherium"))
+        ws_tenant = "" if ws_standalone else str(active_ws.get("tenant_id") or active_ws.get("slug") or "tnt_aitherium")
         ws_tier = str(active_ws.get("tier") or "").strip()
-        ws_url = str(active_ws.get("portal_url") or "https://app.aitherium.com").strip()
+        ws_url = "" if ws_standalone else str(active_ws.get("portal_url") or "https://app.aitherium.com").strip()
         ws_accent = str(active_ws.get("accent") or ("#F4B740" if "garg" in ws_tenant.lower() or "garg" in ws_name.lower() else "#00E5FF"))
         workspaces = list_available_workspaces()
 
@@ -5439,12 +5608,19 @@ def _run_user_hub_popup() -> int:
         ws_info = Gtk.Label()
         ws_info.set_xalign(0.0)
         ws_info.set_ellipsize(Pango.EllipsizeMode.END)
-        tier_txt = f" · {ws_tier}" if ws_tier else ""
-        ws_info.set_markup(
-            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
-            f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
-            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)}{GLib.markup_escape_text(tier_txt)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>"
-        )
+        if ws_standalone:
+            ws_info.set_markup(
+                f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
+                f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+                "<span foreground='#94A3B8' size='small'>Standalone · 100% local (no cloud account required)</span>"
+            )
+        else:
+            tier_txt = f" · {ws_tier}" if ws_tier else ""
+            ws_info.set_markup(
+                f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
+                f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+                f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)}{GLib.markup_escape_text(tier_txt)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>"
+            )
         card.append(ws_info)
 
         def _hub_btn(label_s: str, lcmd: str, rcmd: str = "", tip: str = "", primary: bool = False):
@@ -5462,21 +5638,32 @@ def _run_user_hub_popup() -> int:
             return ub
 
         ws_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        ws_actions.append(
-            _hub_btn(
-                "Open Workspace",
-                f"{_lbin('awnix-open-app')} {ws_url}",
-                "/usr/bin/awdesk",
-                f"Open {ws_url} (Right-click: AitherDesktop)",
-                primary=True,
+        if ws_standalone or not ws_url:
+            ws_actions.append(
+                _hub_btn(
+                    "Control Center",
+                    _lbin("awnix-control-center"),
+                    _lbin("awnix-oobe"),
+                    "Open Control Center (Right-click: Setup & Accounts)",
+                    primary=True,
+                )
             )
-        )
+        else:
+            ws_actions.append(
+                _hub_btn(
+                    "Open Workspace",
+                    f"{_lbin('awnix-open-app')} {ws_url}",
+                    "/usr/bin/awdesk",
+                    f"Open {ws_url} (Right-click: AitherDesktop)",
+                    primary=True,
+                )
+            )
         ws_actions.append(
             _hub_btn(
-                "Sign In" if not signed_in else "Switch Account",
+                "Sign In (Optional)" if not signed_in else "Switch Account",
                 "foot --app-id=awnix-login --title='Aither Sign In' -e bash -lc 'adk login && adk mesh join; read -n 1 -s -r -p \"Press any key to close...\"'",
                 "",
-                "Sign in or switch Aitherium account & workspace (RFC 8628 device flow)",
+                "Optionally connect an Aitherium account & workspace (RFC 8628 device flow)",
             )
         )
         card.append(ws_actions)
@@ -8728,10 +8915,14 @@ def _run_workspace_menu_popup() -> int:
             ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
 
         active_ws = load_workspace_record()
-        ws_name = str(active_ws.get("name") or active_ws.get("brand") or "Aitherium")
-        ws_tenant = str(active_ws.get("tenant_id") or "tnt_aitherium")
-        ws_url = str(active_ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
-        ws_issuer = str(active_ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
+        ws_standalone = bool(active_ws.get("standalone")) or (
+            str(active_ws.get("slug") or "").strip().lower() == "local"
+            and not str(active_ws.get("tenant_id") or "").strip()
+        )
+        ws_name = str(active_ws.get("name") or active_ws.get("brand") or ("On This PC" if ws_standalone else "Aitherium"))
+        ws_tenant = "" if ws_standalone else str(active_ws.get("tenant_id") or "tnt_aitherium")
+        ws_url = "" if ws_standalone else str(active_ws.get("portal_url") or DEFAULT_PLATFORM_WORKSPACE["portal_url"]).strip()
+        ws_issuer = "" if ws_standalone else str(active_ws.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip()
         ws_accent = str(active_ws.get("accent") or "#00E5FF")
         workspaces = list_available_workspaces()
 
@@ -8765,7 +8956,7 @@ def _run_workspace_menu_popup() -> int:
         ws_top.append(ws_tl)
         ws_tr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ws_tr.set_valign(Gtk.Align.START)
-        ws_pill = Gtk.Label(label=f"● {ws_tenant}")
+        ws_pill = Gtk.Label(label="○ LOCAL" if ws_standalone else f"● {ws_tenant}")
         ws_pill.add_css_class("pd-status-pill")
         ws_x = Gtk.Button(label="×")
         ws_x.add_css_class("pd-close-btn")
@@ -8776,7 +8967,7 @@ def _run_workspace_menu_popup() -> int:
         card.append(ws_top)
         _pd_divider()
 
-        # 1. Active workspace + Portal action
+        # 1. Active workspace + Portal / Setup action
         hdr = Gtk.Label(label="ACTIVE WORKSPACE")
         hdr.add_css_class("pd-sub")
         hdr.set_xalign(0.0)
@@ -8785,30 +8976,39 @@ def _run_workspace_menu_popup() -> int:
         ws_info = Gtk.Label()
         ws_info.set_xalign(0.0)
         ws_info.set_ellipsize(Pango.EllipsizeMode.END)
-        ws_info.set_markup(
-            f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
-            f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
-            f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>\n"
-            f"<span foreground='#64748B' size='x-small'>OIDC: {GLib.markup_escape_text(ws_issuer.replace('https://', ''))}</span>"
-        )
+        if ws_standalone:
+            ws_info.set_markup(
+                f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
+                f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+                "<span foreground='#94A3B8' size='small'>Standalone · 100% local (no cloud account required)</span>"
+            )
+        else:
+            ws_info.set_markup(
+                f"<span foreground='{GLib.markup_escape_text(ws_accent)}'>◈</span> "
+                f"<b>{GLib.markup_escape_text(ws_name)}</b>\n"
+                f"<span foreground='#94A3B8' size='small'>{GLib.markup_escape_text(ws_tenant)} · {GLib.markup_escape_text(ws_url.replace('https://', ''))}</span>\n"
+                f"<span foreground='#64748B' size='x-small'>OIDC: {GLib.markup_escape_text(ws_issuer.replace('https://', ''))}</span>"
+            )
         card.append(ws_info)
 
-        open_btn = Gtk.Button(label="Open Workspace Portal ↗")
-        open_btn.add_css_class("primary-pill")
-        open_btn.set_tooltip_text(f"Open {ws_url} (Right-click: AitherDesktop)")
-        open_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} {shlex.quote(ws_url)}"), a.quit()))
-        open_rc = Gtk.GestureClick.new()
-        open_rc.set_button(3)
-        open_rc.connect("pressed", lambda *_a: (_launch("/usr/bin/awdesk"), a.quit()))
-        open_btn.add_controller(open_rc)
-        card.append(open_btn)
+        if ws_standalone or not ws_url:
+            open_btn = Gtk.Button(label="Connect Account (Optional) ↗")
+            open_btn.add_css_class("user-action-btn")
+            open_btn.set_tooltip_text("Run first-boot Setup & optional cloud account link")
+            open_btn.connect("clicked", lambda *_: (_launch(_lbin("awnix-oobe")), a.quit()))
+            card.append(open_btn)
+        else:
+            open_btn = Gtk.Button(label="Open Workspace Portal ↗")
+            open_btn.add_css_class("primary-pill")
+            open_btn.set_tooltip_text(f"Open {ws_url} (Right-click: AitherDesktop)")
+            open_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} {shlex.quote(ws_url)}"), a.quit()))
+            open_rc = Gtk.GestureClick.new()
+            open_rc.set_button(3)
+            open_rc.connect("pressed", lambda *_a: (_launch("/usr/bin/awdesk"), a.quit()))
+            open_btn.add_controller(open_rc)
+            card.append(open_btn)
 
-        # 2. Available workspaces / ~/.aither/auth.json profiles
-        sw_hdr = Gtk.Label()
-        sw_hdr.set_xalign(0.0)
-        sw_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>WORKSPACES &amp; PROFILES</span>")
-        card.append(sw_hdr)
-
+        # 2. Available workspaces / ~/.aither/auth.json profiles (hidden when purely standalone with 1 local entry)
         def _do_switch(tgt: Dict[str, Any]):
             try:
                 save_workspace_record(tgt)
@@ -8818,26 +9018,32 @@ def _run_workspace_menu_popup() -> int:
                 pass
             a.quit()
 
-        active_slug_l = str(active_ws.get("slug") or "").strip().lower()
-        active_name_l = str(active_ws.get("name") or active_ws.get("brand") or "").strip().lower()
-        has_slug_match = any(
-            (str(w.get("slug") or "").strip().lower() == active_slug_l and active_slug_l)
-            or (str(w.get("name") or w.get("brand") or "").strip().lower() == active_name_l and active_name_l)
-            for w in workspaces[:8]
-        )
-        for w in workspaces[:8]:
-            w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
-            w_slug = str(w.get("slug") or "").strip().lower()
-            w_name = w_label.strip().lower()
-            if has_slug_match:
-                is_cur = (bool(w_slug) and w_slug == active_slug_l) or (bool(active_name_l) and w_name == active_name_l)
-            else:
-                is_cur = bool(ws_tenant) and (w.get("tenant_id") == ws_tenant)
-            wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
-            wb.set_hexpand(True)
-            wb.add_css_class("primary-pill" if is_cur else "user-action-btn")
-            wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
-            card.append(wb)
+        if (not ws_standalone) or len(workspaces) > 1:
+            sw_hdr = Gtk.Label()
+            sw_hdr.set_xalign(0.0)
+            sw_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>WORKSPACES &amp; PROFILES</span>")
+            card.append(sw_hdr)
+
+            active_slug_l = str(active_ws.get("slug") or "").strip().lower()
+            active_name_l = str(active_ws.get("name") or active_ws.get("brand") or "").strip().lower()
+            has_slug_match = any(
+                (str(w.get("slug") or "").strip().lower() == active_slug_l and active_slug_l)
+                or (str(w.get("name") or w.get("brand") or "").strip().lower() == active_name_l and active_name_l)
+                for w in workspaces[:8]
+            )
+            for w in workspaces[:8]:
+                w_label = str(w.get("name") or w.get("brand") or w.get("slug") or "Workspace")
+                w_slug = str(w.get("slug") or "").strip().lower()
+                w_name = w_label.strip().lower()
+                if has_slug_match:
+                    is_cur = (bool(w_slug) and w_slug == active_slug_l) or (bool(active_name_l) and w_name == active_name_l)
+                else:
+                    is_cur = bool(ws_tenant) and (w.get("tenant_id") == ws_tenant)
+                wb = Gtk.Button(label=("✓ " if is_cur else "◈ ") + w_label)
+                wb.set_hexpand(True)
+                wb.add_css_class("primary-pill" if is_cur else "user-action-btn")
+                wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
+                card.append(wb)
 
         # 3. Four Unified Desktop Modes: Home (Hearth Seed) · Pro (AitherOS) · Spatial (UprizeOS) · Zen (aitherium.com/os Overlay)
         cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()

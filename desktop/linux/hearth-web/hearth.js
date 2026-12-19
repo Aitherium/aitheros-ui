@@ -1518,6 +1518,23 @@
       });
       dom.devicesList.appendChild(btn);
     });
+
+    if (devices.length <= 1) {
+      const hint = document.createElement("button");
+      hint.type = "button";
+      hint.className = "device-card device-hint";
+      hint.style.cssText = "opacity:0.74;border-style:dashed;padding:8px 10px;font-size:11px;line-height:1.35;color:var(--text-muted);";
+      hint.title = "Connect another PC, laptop, or phone over AitherMesh";
+      hint.textContent = "On this PC · Connect another device via AitherMesh";
+      hint.addEventListener("click", () => {
+        if (effectiveScene() !== "mesh") {
+          setScene("mesh");
+        } else {
+          invokeNativeAction("control-center", {});
+        }
+      });
+      dom.devicesList.appendChild(hint);
+    }
   }
 
   function renderMeshStage() {
