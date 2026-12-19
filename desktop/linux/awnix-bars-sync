@@ -193,6 +193,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
         "is_hearth": False,
         "is_uprize": False,
         "canvas_enabled": True,
+        "legacy_cairo_canvas": False,
         "brand": "",
         "modules": {},
     }
@@ -223,6 +224,7 @@ def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
             "is_hearth": is_hearth,
             "is_uprize": is_uprize,
             "canvas_enabled": bool(mods.get("canvas", True)),
+            "legacy_cairo_canvas": bool(d.get("legacy_cairo_canvas", False)),
             "brand": str(d.get("brand") or "").strip(),
             "modules": dict(mods),
         }
@@ -376,9 +378,12 @@ def sync_boot_surfaces(
     if is_hearth:
         actions["hearth_css_updated"] = ensure_hearth_waybar_css(home=h, script_dir=script_dir)
 
+    has_hearth_bin = (h / ".local" / "bin" / "awnix-hearth-desktop").exists()
+    use_living_seed = is_hearth or (not is_uprize and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
+
     has_systemctl = bool(shutil.which("systemctl"))
     if has_systemctl:
-        stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service"]
+        stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service", "awnix-os-overlay.service"]
         if is_hearth:
             stop_units.extend([
                 "awnix-mmo-hotbar.service",
@@ -388,19 +393,23 @@ def sync_boot_surfaces(
             ])
             if is_zen:
                 stop_units.append("awnix-hearth-desktop.service")
+        elif is_zen:
+            stop_units.extend([
+                "awnix-mmo-hotbar.service",
+                "awnix-right-handle.service",
+                "awnix-desktop-canvas.service",
+                "awnix-uprize-desktop.service",
+                "awnix-hearth-desktop.service",
+            ])
+        elif is_uprize:
+            stop_units.extend(["awnix-desktop-canvas.service", "awnix-hearth-desktop.service"])
         else:
-            stop_units.append("awnix-hearth-desktop.service")
-            if is_zen:
-                stop_units.extend([
-                    "awnix-mmo-hotbar.service",
-                    "awnix-right-handle.service",
-                    "awnix-desktop-canvas.service",
-                    "awnix-uprize-desktop.service",
-                ])
-            elif is_uprize:
+            # Stage 2 (AitherOS Pro): living cyan seed backdrop replaces legacy Cairo canvas
+            stop_units.append("awnix-uprize-desktop.service")
+            if use_living_seed:
                 stop_units.append("awnix-desktop-canvas.service")
             else:
-                stop_units.append("awnix-uprize-desktop.service")
+                stop_units.append("awnix-hearth-desktop.service")
 
         subprocess.run(
             ["systemctl", "--user", "stop", *stop_units],
@@ -421,7 +430,7 @@ def sync_boot_surfaces(
             "awnix-shell-mode --right-handle",
             "awnix-shell-mode --bottom-dock",
         ])
-    if not is_hearth or is_zen:
+    if is_uprize or is_zen or not use_living_seed:
         stray_patterns.append("awnix-hearth-desktop")
     if stray_patterns:
         actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
@@ -453,7 +462,7 @@ def sync_boot_surfaces(
             actions["started_units"].append("awnix-taskbar-top.service")
 
     if has_systemctl and not is_zen and canvas_enabled:
-        if is_hearth:
+        if is_hearth or use_living_seed:
             subprocess.run(
                 ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
                 stdout=subprocess.DEVNULL,

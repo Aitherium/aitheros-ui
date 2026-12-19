@@ -1,103 +1,40 @@
 #!/usr/bin/env python3
 """
-awnix-os-overlay — Native Wayland LayerShell.TOP AitherOS Living Overlay.
+awnix-os-overlay — Thin native launcher & toggle for the REAL AitherOS Living Overlay
+and awcopilot `/embed/taskbar` bottom dock.
 
-Brings the signature `aitherium.com/os/?mode=overlay` transparent floating hologram
-experience natively onto the Hyprland desktop across all 4 themes (AitherOS Classic,
-Hearth Family, Zen Mode, and UprizeOS):
-  - Docked transparent floating top-center hologram island (LayerShell.Layer.TOP,
-    y=38 below Waybar with zero Waybar overlap and zero exclusive zone so apps
-    remain 100% interactive):
-      * Glowing Aither Start Orb (expands/collapses the floating Stage Drawer)
-      * Inline `AitherBar` prompt growing cards live on Hearth (`awnix-hearth-desktop --grow`)
-        and offering instant `awnix-a2ui-host` dynamic app pop-out
-      * Live telemetry HUD from `awnix_hearth_telemetry.py` (with graceful fallback):
-        active agent/swarm status, local router/model tier badge, and open decisions count
-      * Live native Hyprland open-window taskbar pills (click to focus)
-      * Voice, awdive screen agent, and one-click `↗ Web OS` full hologram trigger
-  - Expandable floating Stage Drawer (SLIDE_DOWN below the island, Esc collapses cleanly):
-      * Enterprise / OS App shelf + Hearth Family Seed spaces shelf
-      * 4-way live Desktop Theme switcher (◈ AitherOS · ✿ Hearth · ✦ Zen · ▲ UprizeOS)
-      * Automatically adopts active palette from ~/.config/awnix/theme/darkglass-live.json
-  - Warm `--start-hidden` systemd daemon mode keeps `awnix-os-overlay.sock` alive
-    for instant <30ms toggle with zero unwanted clutter when collapsed.
+Never spawns any invented GTK4 top-center floating pill over windows. Instead, routes
+directly to the real existing surfaces in this repo:
+  1. Real `https://aitherium.com/os/?mode=overlay` transparent Living Desktop overlay
+     hosted by `awdesk :47931` (`apps/desk/electron/living-desktop-window.cjs` and
+     `apps/desk/electron/browser-overlay.cjs`), invoked via `aither-desktop overlay web`.
+  2. Real `awcopilot` `/embed/taskbar` bottom dock (`apps/desk/electron/browser-taskbar.cjs`,
+     hosted on Hyprland via `awnix-shell-mode --bottom-dock` + `awnix-mission-control-server`
+     `/embed/taskbar`).
 
-CLI & Control Socket ($XDG_RUNTIME_DIR/awnix-os-overlay.sock):
-  awnix-os-overlay [run|toggle|show|hide|expand|collapse|reload|status|quit]
-                   [--start-hidden] [--expanded] [--self-test] [--check-runtime]
+CLI usage:
+  awnix-os-overlay [toggle|show|hide|web|taskbar|taskbar-on|taskbar-off|status|--self-test|--check-runtime]
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
 import importlib.util
 import json
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
-os.environ.setdefault("GDK_DISABLE", "vulkan")
-
-# Preload gtk4-layer-shell BEFORE importing gi so Wayland layer-shell hooks attach.
-for _lib in (
-    "libgtk4-layer-shell.so.0",
-    "libgtk4-layer-shell.so",
-    "/usr/lib64/libgtk4-layer-shell.so.0",
-    "/usr/lib/libgtk4-layer-shell.so.0",
-):
-    try:
-        ctypes.CDLL(_lib, mode=ctypes.RTLD_GLOBAL)
-        break
-    except OSError:
-        continue
+from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
-SOCK_PATH = RUNTIME_DIR / "awnix-os-overlay.sock"
-THEME_LIVE_PATH = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
-DESKTOP_CFG_PATH = Path.home() / ".config" / "awnix" / "desktop.json"
-HEARTH_SEED_PATH = Path.home() / ".config" / "awnix" / "hearth-seed.json"
-
-OVERLAY_TOP_MARGIN_PX = 6  # Anchored Edge.TOP with exclusive_zone=0 -> y=32+6=38 below 32px Waybar
-
-_GTK_AVAILABLE = False
-_GTK_IMPORT_ERROR = ""
-try:
-    import gi
-
-    gi.require_version("Gtk", "4.0")
-    gi.require_version("Gdk", "4.0")
-    gi.require_version("Gtk4LayerShell", "1.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as LayerShell
-
-    _GTK_AVAILABLE = True
-except Exception as _gexc:  # pragma: no cover - headless CI without GTK4
-    Gdk = Gio = GLib = Gtk = LayerShell = None  # type: ignore[assignment]
-    _GTK_AVAILABLE = False
-    _GTK_IMPORT_ERROR = str(_gexc)
-
-
-ENTERPRISE_APPS: List[Tuple[str, str, str]] = [
-    ("▤ Files", "AitherStrata", "files"),
-    (">_ Terminal", "awsh / foot", "terminal"),
-    ("◎ Browser", "Native Web", "browser"),
-    ("◰ AitherOne", "Docs · Sheets", "aitherone"),
-    ("✉ AitherMail", "Sovereign Mail", "mail"),
-    ("⌘ Cmd Center", "Mission Control", "mission-control"),
-    ("✦ Decisions", "Approval Inbox", "decisions"),
-    ("◉ Chat", "Aither Chat", "chat"),
-    ("◈ Theme Studio", "Palettes", "theme-studio"),
-    ("⚙ Control", "System Settings", "control-center"),
-]
+AWDESK_BRIDGE_PORT = 47931
+REAL_OVERLAY_URL = "https://aitherium.com/os/?mode=overlay"
 
 _SHELL_PALETTE_DEFAULTS: Dict[str, Dict[str, str]] = {
     "aitheros": {
@@ -150,7 +87,7 @@ _SHELL_PALETTE_DEFAULTS: Dict[str, Dict[str, str]] = {
     },
 }
 
-_TELEMETRY_MOD: Any = False  # False = not loaded yet; None = unavailable; module = loaded
+_TELEMETRY_MOD: Any = False
 
 
 def _load_telemetry_module() -> Any:
@@ -192,7 +129,7 @@ def _normalize_shell(val: Any) -> str:
 
 
 def load_active_overlay_theme(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Read live DarkGlass theme & active shell/layout state with zero cross-theme color leaks."""
+    """Read live DarkGlass theme & active shell/layout state."""
     h = home or Path.home()
     ui_shell = "aitheros"
     layout_mode = "command"
@@ -242,38 +179,6 @@ def load_active_overlay_theme(home: Optional[Path] = None) -> Dict[str, Any]:
     return out
 
 
-def load_hearth_spaces(home: Optional[Path] = None) -> List[Dict[str, Any]]:
-    h = home or Path.home()
-    sp = h / ".config" / "awnix" / "hearth-seed.json"
-    if sp.is_file():
-        try:
-            raw = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
-            cards = raw.get("cards") if isinstance(raw, dict) else None
-            if isinstance(cards, list) and cards:
-                return [c for c in cards if isinstance(c, dict) and c.get("title")][:8]
-        except Exception:
-            pass
-    return [
-        {"id": "recipes", "title": "Recipes", "prompt": "Build a warm local family recipe book"},
-        {"id": "invoices", "title": "Invoices", "prompt": "Build a household bills and invoices tracker"},
-        {"id": "study-planner", "title": "Study planner", "prompt": "Build a weekly study and homework planner"},
-        {"id": "budget", "title": "Budget", "prompt": "Build a private family budget planner"},
-        {"id": "journal", "title": "Journal", "prompt": "Build a calm daily family journal"},
-        {"id": "workouts", "title": "Workouts", "prompt": "Build a family workout streak tracker"},
-    ]
-
-
-def _hex_rgba(hex_color: str, alpha: float) -> str:
-    s = str(hex_color or "").strip().lstrip("#")
-    if len(s) == 6:
-        try:
-            r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
-            return f"rgba({r}, {g}, {b}, {max(0.0, min(1.0, alpha)):.2f})"
-        except ValueError:
-            pass
-    return f"rgba(244, 162, 97, {alpha:.2f})"
-
-
 def _resolve_bin(name: str, home: Optional[Path] = None) -> Path:
     lbin = (home or Path.home()) / ".local" / "bin"
     cand = lbin / name
@@ -285,139 +190,8 @@ def _resolve_bin(name: str, home: Optional[Path] = None) -> Path:
     return cand
 
 
-def resolve_overlay_action(action: str, payload: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Optional[List[str]]:
-    """Map allowlisted overlay commands to safe argv lists."""
-    act = str(action or "").strip().lower()
-    p = payload if isinstance(payload, dict) else {}
-    lbin = (home or Path.home()) / ".local" / "bin"
-
-    if act == "app.open":
-        app = str(p.get("app") or "").strip().lower()
-        app_map: Dict[str, List[str]] = {
-            "files": [str(lbin / "awnix-strata-files")],
-            "terminal": ["foot", "--app-id=awnix-awsh", "--title=awsh", "-e", "awsh"],
-            "browser": [str(lbin / "awnix-open-browser")],
-            "aitherone": [str(lbin / "awnix-aitherone")],
-            "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
-            "mission-control": [str(lbin / "awnix-mission-control")],
-            "decisions": [str(lbin / "awnix-decisions")],
-            "chat": [str(lbin / "awnix-chat")],
-            "theme-studio": [str(lbin / "awnix-theme-studio")],
-            "control-center": [str(lbin / "awnix-control-center")],
-        }
-        return app_map.get(app)
-    if act == "window.focus":
-        addr = str(p.get("address") or "").strip()
-        if addr.startswith("0x") and len(addr) <= 22:
-            return ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"]
-        return None
-    if act == "a2ui.spawn":
-        prompt = " ".join(str(p.get("prompt") or "").split())[:420]
-        if not prompt:
-            return None
-        return [str(_resolve_bin("awnix-a2ui-host", home=home)), "spawn", prompt]
-    if act == "hearth.grow":
-        prompt = " ".join(str(p.get("prompt") or "").split())[:420]
-        if not prompt:
-            return None
-        return [str(_resolve_bin("awnix-hearth-desktop", home=home)), "--grow", prompt]
-    if act == "hearth.scene":
-        scene = str(p.get("scene") or "mesh").strip().lower()
-        if scene not in ("seed", "cards", "mesh"):
-            return None
-        return [str(_resolve_bin("awnix-hearth-desktop", home=home)), "--scene", scene]
-    if act == "shell.switch":
-        target = str(p.get("target") or "").strip().lower()
-        if target in ("aitheros", "hearth", "uprizeos"):
-            return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
-        if target == "zen":
-            return [str(lbin / "aither-desktop"), "set-layout", "zen"]
-        return None
-    if act == "web.overlay":
-        return [str(lbin / "aither-desktop"), "overlay", "web"]
-    if act == "voice.toggle":
-        return [str(lbin / "awnix-voice"), "toggle"]
-    if act == "awdive.toggle":
-        return [str(lbin / "awnix-shell-mode"), "awdive-toggle"]
-    return None
-
-
-def plan_prompt_submission(
-    prompt: str,
-    *,
-    ui_shell: str = "aitheros",
-    popout_app: bool = False,
-    home: Optional[Path] = None,
-) -> List[List[str]]:
-    """Plan commands for inline prompt submission: grow on Hearth + instant a2ui pop-out."""
-    clean = " ".join(str(prompt or "").split())[:420]
-    if not clean:
-        return []
-    sh = _normalize_shell(ui_shell)
-    cmds: List[List[str]] = []
-    if sh == "hearth":
-        grow_cmd = resolve_overlay_action("hearth.grow", {"prompt": clean}, home=home)
-        if grow_cmd:
-            cmds.append(grow_cmd)
-        if popout_app:
-            a2ui_cmd = resolve_overlay_action("a2ui.spawn", {"prompt": clean}, home=home)
-            if a2ui_cmd:
-                cmds.append(a2ui_cmd)
-    else:
-        a2ui_cmd = resolve_overlay_action("a2ui.spawn", {"prompt": clean}, home=home)
-        if a2ui_cmd:
-            cmds.append(a2ui_cmd)
-    return cmds
-
-
-def _spawn_detached(argv: List[str]) -> bool:
-    if not argv:
-        return False
-    try:
-        subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True
-    except OSError:
-        return False
-
-
-def _probe_port(port: int, timeout: float = 0.08) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def _format_window_label(cls: str, title: str) -> str:
-    """Produce a concise, readable pill label without mid-word truncation."""
-    cl = cls.strip().lower()
-    t = " ".join(title.split()).strip()
-    friendly = {
-        "antigravity": "Antigravity",
-        "awnix-awsh": "Terminal",
-        "foot": "Terminal",
-        "chromium-browser": "Browser",
-        "google-chrome": "Browser",
-        "firefox": "Firefox",
-        "awnix-strata-files": "Files",
-        "code": "VS Code",
-    }
-    base = friendly.get(cl)
-    if base and (not t or len(t) > 16):
-        return base
-    if len(t) <= 16:
-        return t or base or cls or "Window"
-    cut = t[:15].rsplit(" ", 1)[0]
-    return (cut if len(cut) >= 6 else t[:15]).rstrip(" -·:") + "…"
-
-
 def _is_overlay_or_chrome_window(cl: Dict[str, Any]) -> bool:
+    """Identify shell/overlay/Desk chrome windows that must not clutter user window strips."""
     cls = str(cl.get("class") or "").strip().lower()
     title = str(cl.get("title") or "").strip().lower()
     init_title = str(cl.get("initialTitle") or "").strip().lower()
@@ -435,8 +209,185 @@ def _is_overlay_or_chrome_window(cl: Dict[str, Any]) -> bool:
     return False
 
 
+def _is_real_web_overlay_window(cl: Dict[str, Any]) -> bool:
+    """True when a Hyprland client is the real Electron `aitherium.com/os/?mode=overlay` window."""
+    cls = str(cl.get("class") or "").strip().lower()
+    if cls != "desk":
+        return False
+    title = str(cl.get("title") or "").strip().lower()
+    init_title = str(cl.get("initialTitle") or "").strip().lower()
+    return (
+        "aitheros online" in init_title
+        or "aitheros online" in title
+        or title.startswith("aitheros —")
+    )
+
+
+def build_real_overlay_command(action: str = "web", *, home: Optional[Path] = None) -> List[str]:
+    """Return the safe argv to control the real `aitherium.com/os/?mode=overlay` via `aither-desktop`."""
+    ad_bin = _resolve_bin("aither-desktop", home=home)
+    act = str(action or "web").strip().lower()
+    if act not in ("toggle", "web", "show", "hide", "status", "taskbar", "taskbar-on", "taskbar-off"):
+        act = "web"
+    return [str(ad_bin), "overlay", act]
+
+
+def build_taskbar_command(action: str = "on", *, home: Optional[Path] = None) -> List[str]:
+    """Return the safe argv to control the real `awcopilot` `/embed/taskbar` bottom dock."""
+    act = str(action or "on").strip().lower()
+    if act in ("on", "start", "show"):
+        return [str(_resolve_bin("awnix-shell-mode", home=home)), "--bottom-dock"]
+    ad_bin = _resolve_bin("aither-desktop", home=home)
+    if act in ("off", "stop", "hide"):
+        return [str(ad_bin), "overlay", "taskbar-off"]
+    return [str(ad_bin), "overlay", "taskbar"]
+
+
+def resolve_overlay_action(
+    action: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Optional[List[str]]:
+    """Map allowlisted overlay commands to safe argv lists (always real surfaces, zero fake GTK pill)."""
+    act = str(action or "").strip().lower()
+    p = payload if isinstance(payload, dict) else {}
+    lbin = (home or Path.home()) / ".local" / "bin"
+
+    if act == "web.overlay":
+        return [str(lbin / "aither-desktop"), "overlay", "web"]
+    if act == "overlay.toggle":
+        return [str(lbin / "aither-desktop"), "overlay", "toggle"]
+    if act == "overlay.hide":
+        return [str(lbin / "aither-desktop"), "overlay", "hide"]
+    if act == "taskbar.toggle":
+        return [str(lbin / "aither-desktop"), "overlay", "taskbar"]
+    if act == "taskbar.on":
+        return [str(lbin / "aither-desktop"), "overlay", "taskbar-on"]
+    if act == "taskbar.off":
+        return [str(lbin / "aither-desktop"), "overlay", "taskbar-off"]
+    if act == "shell.switch":
+        target = str(p.get("target") or "").strip().lower()
+        if target in ("aitheros", "hearth", "uprizeos"):
+            return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
+        if target == "zen":
+            return [str(lbin / "aither-desktop"), "set-layout", "zen"]
+        return None
+    if act == "hearth.grow":
+        prompt = " ".join(str(p.get("prompt") or "").split())[:420]
+        if not prompt:
+            return None
+        return [str(_resolve_bin("awnix-hearth-desktop", home=home)), "--grow", prompt]
+    if act == "a2ui.spawn":
+        prompt = " ".join(str(p.get("prompt") or "").split())[:420]
+        if not prompt:
+            return None
+        return [str(_resolve_bin("awnix-a2ui-host", home=home)), "spawn", prompt]
+    return None
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", str(RUNTIME_DIR))
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = RUNTIME_DIR / "hypr"
+        if hypr_dir.is_dir():
+            cands = sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def query_web_overlay_status(port: int = AWDESK_BRIDGE_PORT, timeout: float = 0.6) -> Dict[str, Any]:
+    """Query the live Electron `awdesk :47931` `/desktop/status` endpoint."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/desktop/status", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def list_web_overlay_window_addresses() -> List[str]:
+    """Return Hyprland window addresses of any open Electron `aitherium.com/os/?mode=overlay` windows."""
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        raw = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            env=_hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        )
+        addrs: List[str] = []
+        for cl in json.loads(raw or "[]"):
+            if isinstance(cl, dict) and cl.get("mapped") and _is_real_web_overlay_window(cl):
+                addr = str(cl.get("address") or "").strip()
+                if addr.startswith("0x"):
+                    addrs.append(addr)
+        return addrs
+    except Exception:
+        return []
+
+
+def is_web_overlay_visible(status: Optional[Dict[str, Any]] = None) -> bool:
+    st = status if isinstance(status, dict) else query_web_overlay_status()
+    ov = st.get("overlay") if isinstance(st.get("overlay"), dict) else {}
+    if bool(ov.get("visible")):
+        return True
+    return bool(list_web_overlay_window_addresses())
+
+
+def hide_web_overlay_windows() -> int:
+    """Cleanly hide/close any visible Electron `aitherium.com/os/?mode=overlay` window on Hyprland."""
+    addrs = list_web_overlay_window_addresses()
+    if not addrs or not shutil.which("hyprctl"):
+        return 0
+    env = _hypr_env()
+    for addr in addrs:
+        subprocess.run(
+            ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return len(addrs)
+
+
+def _proc_pids(pattern: str) -> List[int]:
+    try:
+        out = subprocess.check_output(["pgrep", "-f", pattern], text=True, stderr=subprocess.DEVNULL).strip()
+        return [int(x) for x in out.splitlines() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def is_taskbar_running() -> bool:
+    """True when the real `awcopilot` `/embed/taskbar` bottom dock (`awnix-shell-mode --bottom-dock`) is active."""
+    if _proc_pids(r"awnix-shell-mode --bottom-dock"):
+        return True
+    if shutil.which("hyprctl"):
+        try:
+            raw = subprocess.check_output(
+                ["hyprctl", "clients", "-j"],
+                env=_hypr_env(),
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=0.8,
+            )
+            for cl in json.loads(raw or "[]"):
+                if isinstance(cl, dict) and "embed_taskbar" in str(cl.get("class") or "").lower():
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def collect_overlay_telemetry(*, force: bool = False) -> Dict[str, Any]:
-    """Collect live agent/swarm, model/router tier, mesh, and decisions telemetry with safe fallback."""
+    """Read shared `awnix_hearth_telemetry` summary if available (graceful fallback if absent)."""
     tmod = _load_telemetry_module()
     if tmod is not None and hasattr(tmod, "get_overlay_telemetry_summary"):
         try:
@@ -445,1126 +396,137 @@ def collect_overlay_telemetry(*, force: bool = False) -> Dict[str, Any]:
                 return summary
         except Exception:
             pass
-
-    # Graceful fallback when awnix_hearth_telemetry.py is absent
-    decisions_open = 0
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:47931/decisions", timeout=0.18) as r:
-            dj = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if isinstance(dj, dict) and isinstance(dj.get("decisions"), list):
-                decisions_open = len(dj["decisions"])
-    except Exception:
-        pass
-    router_ready = _probe_port(8150)
-    awzeal_ready = _probe_port(10000) or _probe_port(8124)
-    svc_flags = [
-        router_ready,
-        _probe_port(8182),
-        _probe_port(9454),
-        _probe_port(10001),
-        _probe_port(47931),
-        awzeal_ready,
-        _probe_port(9452),
-    ]
-    return {
-        "active_agents": 1 if _probe_port(10001) else 0,
-        "agent_summary": {
-            "count": 1 if _probe_port(10001) else 0,
-            "inflight": 0,
-            "registered": [],
-            "orchestrator": "aither" if _probe_port(10001) else "",
-            "desk_phase": "",
-            "desk_activity": "",
-            "on_stage": 0,
-            "source": "fallback",
-        },
-        "active_model": "",
-        "active_tier": "",
-        "active_tier_label": "",
-        "active_tier_params": "",
-        "router_ready": router_ready,
-        "awzeal_ready": awzeal_ready,
-        "decisions_open": decisions_open,
-        "mesh_connected": False,
-        "mesh_state": "unknown",
-        "online_peers": 0,
-        "total_peers": 0,
-        "services_up": sum(1 for v in svc_flags if v),
-        "services_total": len(svc_flags),
-        "ts": round(time.time(), 2),
-    }
+    return {"source": "fallback", "ts": round(time.time(), 2)}
 
 
-def format_overlay_telemetry_badges(telemetry: Dict[str, Any]) -> Dict[str, Any]:
-    """Derive compact, high-contrast HUD badge text, CSS state classes, and tooltips."""
-    t = telemetry if isinstance(telemetry, dict) else {}
-    ag_cnt = int(t.get("active_agents") or 0)
-    ag_sum = t.get("agent_summary") if isinstance(t.get("agent_summary"), dict) else {}
-    inflight = int(ag_sum.get("inflight") or 0)
-    registered = ag_sum.get("registered") if isinstance(ag_sum.get("registered"), list) else []
-    phase = str(ag_sum.get("desk_phase") or "").strip()
-    activity = str(ag_sum.get("desk_activity") or "").strip()
-
-    if inflight > 0:
-        agent_label = f"⚡ {inflight} active"
-        agent_cls = "live"
-    elif ag_cnt > 0:
-        agent_label = f"◉ {ag_cnt} {'agent' if ag_cnt == 1 else 'agents'}"
-        agent_cls = "live"
-    else:
-        agent_label = "○ Idle"
-        agent_cls = "muted"
-    ag_tip_parts = [f"Active agents: {ag_cnt}"]
-    if inflight:
-        ag_tip_parts.append(f"In-flight tasks: {inflight}")
-    if registered:
-        ag_tip_parts.append("Registered: " + ", ".join(str(x) for x in registered[:5]))
-    if phase or activity:
-        ag_tip_parts.append("Desk: " + " · ".join(x for x in (phase, activity) if x))
-    agent_tip = " · ".join(ag_tip_parts)
-
-    tier_label = str(t.get("active_tier_label") or "").strip()
-    tier_params = str(t.get("active_tier_params") or "").strip()
-    active_model = str(t.get("active_model") or "").strip()
-    router_ready = bool(t.get("router_ready", False))
-    awzeal_ready = bool(t.get("awzeal_ready", False))
-    mesh_connected = bool(t.get("mesh_connected", False))
-    online_peers = int(t.get("online_peers") or 0)
-    total_peers = int(t.get("total_peers") or 0)
-
-    if tier_label:
-        short_tier = tier_label.replace("Aither", "") if len(tier_label) > 10 else tier_label
-        model_label = f"◆ {short_tier} {tier_params}".strip() if tier_params else f"◆ {tier_label}"
-        model_cls = "tier"
-    elif active_model:
-        short_m = active_model.split("/")[-1][:14]
-        model_label = f"◆ {short_m}"
-        model_cls = "tier"
-    elif awzeal_ready:
-        model_label = "◆ awzeal"
-        model_cls = "tier"
-    elif router_ready:
-        model_label = "◆ Router :8150"
-        model_cls = "tier"
-    else:
-        model_label = "◇ Local"
-        model_cls = "muted"
-
-    mesh_note = (
-        f"Mesh: {online_peers}/{total_peers} peers"
-        if mesh_connected
-        else f"Local PC · Mesh {t.get('mesh_state') or 'standby'}"
-    )
-    model_tip = (
-        f"Model: {active_model or tier_label or ('Router ready (:8150)' if router_ready else 'Standby')}\n"
-        f"awzeal: {'ready' if awzeal_ready else 'standby'} · {mesh_note}"
-    )
-
-    dec_open = int(t.get("decisions_open") or 0)
-    dec_label = f"✦ {dec_open}" if dec_open > 0 else "✦ Inbox"
-    dec_cls = "warn" if dec_open > 0 else "muted"
-    dec_tip = (
-        f"{dec_open} open decision{'s' if dec_open != 1 else ''} awaiting review — click to open Inbox"
-        if dec_open > 0
-        else "No open decisions — click to open Decisions Inbox"
-    )
-
-    return {
-        "agent_label": agent_label,
-        "agent_cls": agent_cls,
-        "agent_tip": agent_tip,
-        "model_label": model_label,
-        "model_cls": model_cls,
-        "model_tip": model_tip,
-        "dec_label": dec_label,
-        "dec_cls": dec_cls,
-        "dec_tip": dec_tip,
-        "mesh_note": mesh_note,
-    }
-
-
-def collect_overlay_snapshot(*, force_telemetry: bool = False) -> Dict[str, Any]:
-    """Collect live Hyprland windows plus shared AitherMesh/Hearth telemetry."""
-    windows: List[Dict[str, Any]] = []
-    if shutil.which("hyprctl"):
+def _run_aither_desktop_overlay(action: str) -> Dict[str, Any]:
+    argv = build_real_overlay_command(action)
+    if not Path(argv[0]).exists():
+        return {"ok": False, "error": f"aither-desktop not found at {argv[0]}"}
+    res = subprocess.run(argv, capture_output=True, text=True, check=False)
+    out_txt = (res.stdout or "").strip()
+    if out_txt:
         try:
-            cl_raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5)
-            aw_raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=0.5)
-            active_addr = str((json.loads(aw_raw or "{}") or {}).get("address") or "")
-            for cl in json.loads(cl_raw or "[]"):
-                if not isinstance(cl, dict) or not cl.get("mapped"):
-                    continue
-                ws_id = int((cl.get("workspace") or {}).get("id") or 0)
-                if ws_id < 0:
-                    continue
-                if _is_overlay_or_chrome_window(cl):
-                    continue
-                cls = str(cl.get("class") or "")
-                raw_title = str(cl.get("title") or cls or "Window").strip()
-                addr = str(cl.get("address") or "")
-                windows.append({
-                    "address": addr,
-                    "class": cls,
-                    "title": _format_window_label(cls, raw_title),
-                    "full_title": raw_title,
-                    "workspace": ws_id,
-                    "active": addr == active_addr,
-                })
+            parsed = json.loads(out_txt)
+            if isinstance(parsed, dict):
+                return parsed
         except Exception:
             pass
-
-    telemetry = collect_overlay_telemetry(force=force_telemetry)
-    badges = format_overlay_telemetry_badges(telemetry)
-    return {
-        "windows": windows[:4],
-        "decisions_open": int(telemetry.get("decisions_open") or 0),
-        "active_agents": int(telemetry.get("active_agents") or 0),
-        "services_up": int(telemetry.get("services_up") or 0),
-        "services_total": int(telemetry.get("services_total") or 7),
-        "telemetry": telemetry,
-        "badges": badges,
-        "ts": round(time.time(), 2),
-    }
-
-
-def send_overlay_cmd(command: str, sock_path: Path = SOCK_PATH) -> Optional[str]:
-    if not sock_path.exists():
-        return None
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            s.connect(str(sock_path))
-            s.sendall((command.strip() + "\n").encode("utf-8"))
-            resp = s.recv(4096).decode("utf-8", errors="ignore").strip()
-            return resp or "ok"
-    except OSError:
-        return None
-
-
-class _OverlaySocketServer:
-    def __init__(self, handler, sock_path: Path = SOCK_PATH) -> None:
-        self._handler = handler
-        self._sock_path = sock_path
-        self._stop = threading.Event()
-        self._sock: Optional[socket.socket] = None
-        self._thread: Optional[threading.Thread] = None
-
-    def start(self) -> None:
-        try:
-            self._sock_path.parent.mkdir(parents=True, exist_ok=True)
-            self._sock_path.unlink(missing_ok=True)
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(self._sock_path))
-            os.chmod(self._sock_path, 0o600)
-            srv.listen(8)
-            srv.settimeout(0.5)
-            self._sock = srv
-        except OSError:
-            return
-        self._thread = threading.Thread(target=self._loop, name="os-overlay-ctrl", daemon=True)
-        self._thread.start()
-
-    def _loop(self) -> None:
-        while not self._stop.is_set() and self._sock is not None:
-            try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                with conn:
-                    conn.settimeout(0.5)
-                    raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
-                    reply = self._handler(raw) if raw else "ok"
-                    conn.sendall((str(reply or "ok") + "\n").encode("utf-8"))
-            except OSError:
-                pass
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-        try:
-            self._sock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-if _GTK_AVAILABLE:
-
-    class AitherOSOverlayApp(Gtk.Application):
-        def __init__(self, start_expanded: bool = False, start_hidden: bool = False) -> None:
-            super().__init__(
-                application_id="com.aitherium.awnix.LivingOverlay",
-                flags=Gio.ApplicationFlags.NON_UNIQUE,
-            )
-            self.start_hidden: bool = bool(start_hidden)
-            self.visible: bool = not bool(start_hidden)
-            self.expanded: bool = bool(start_expanded) and not bool(start_hidden)
-            self.theme: Dict[str, Any] = load_active_overlay_theme()
-            self._theme_mtime: float = THEME_LIVE_PATH.stat().st_mtime if THEME_LIVE_PATH.is_file() else 0.0
-            self.snapshot: Dict[str, Any] = collect_overlay_snapshot()
-            self._last_prompt: str = ""
-            self._held: bool = False
-            self.win: Optional[Gtk.ApplicationWindow] = None
-            self.css_provider: Optional[Gtk.CssProvider] = None
-            self.drawer_revealer: Optional[Gtk.Revealer] = None
-            self.win_strip: Optional[Gtk.Box] = None
-            self.seed_grid: Optional[Gtk.FlowBox] = None
-            self.mode_row: Optional[Gtk.Box] = None
-            self.pulse_lbl: Optional[Gtk.Label] = None
-            self.agent_btn: Optional[Gtk.Button] = None
-            self.model_btn: Optional[Gtk.Button] = None
-            self.dec_btn: Optional[Gtk.Button] = None
-            self.orb_btn: Optional[Gtk.Button] = None
-            self.popout_btn: Optional[Gtk.Button] = None
-            self.prompt_entry: Optional[Gtk.Entry] = None
-            self.ctrl_srv: Optional[_OverlaySocketServer] = None
-
-        def _build_css(self) -> str:
-            t = self.theme
-            acc = t.get("accent", "#00e5ff")
-            alt = t.get("accent_alt", "#8b5cf6")
-            bg = t.get("bg_deep", "#07080b")
-            surf = t.get("bg_surface", "#0c0e13")
-            fg = t.get("fg", "#f1f5f9")
-            muted = t.get("muted", "#64748b")
-            good = t.get("good", "#34d399")
-            warn = t.get("warn", "#f59e0b")
-            is_hearth = str(t.get("ui_shell") or "").lower() == "hearth"
-            dock_border = _hex_rgba(acc, 0.30) if is_hearth else "rgba(255, 255, 255, 0.13)"
-            drawer_border = _hex_rgba(acc, 0.24) if is_hearth else "rgba(255, 255, 255, 0.12)"
-            return f"""
-            window {{
-                background: transparent;
-                color: {fg};
-                font-family: "Inter", "Noto Sans", sans-serif;
-            }}
-            *:focus, *:focus-visible {{
-                outline: none;
-                outline-width: 0;
-                outline-style: none;
-                box-shadow: none;
-            }}
-            .ov-root {{ padding: 0 12px 10px 12px; }}
-            .ov-drawer {{
-                background: {_hex_rgba(bg, 0.96)};
-                border: 1px solid {drawer_border};
-                border-top: 2px solid {_hex_rgba(acc, 0.78)};
-                border-radius: 16px;
-                padding: 14px 16px;
-                margin-top: 8px;
-                box-shadow: 0 22px 54px rgba(0, 0, 0, 0.82);
-            }}
-            .ov-dock {{
-                background: {_hex_rgba(bg, 0.95)};
-                border: 1px solid {dock_border};
-                border-radius: 999px;
-                padding: 4px 8px;
-                box-shadow: 0 12px 34px rgba(0, 0, 0, 0.78);
-            }}
-            button.ov-orb, button.ov-go, button.ov-popout, button.ov-hud-pill,
-            button.ov-win-pill, button.ov-tool, button.ov-tile {{
-                background-image: none;
-                box-shadow: none;
-                text-shadow: none;
-                outline: none;
-                outline-width: 0;
-                outline-style: none;
-            }}
-            button.ov-orb:focus, button.ov-go:focus, button.ov-popout:focus,
-            button.ov-hud-pill:focus, button.ov-win-pill:focus,
-            button.ov-tool:focus, button.ov-tile:focus {{
-                outline: none;
-                outline-width: 0;
-                outline-style: none;
-                box-shadow: none;
-            }}
-            .ov-orb {{
-                background: linear-gradient(135deg, {_hex_rgba(acc, 0.24)}, {_hex_rgba(alt, 0.18)});
-                border: 1px solid {_hex_rgba(acc, 0.58)};
-                border-radius: 999px;
-                color: {acc};
-                font-size: 14px;
-                font-weight: 800;
-                min-width: 32px;
-                min-height: 32px;
-                padding: 0;
-            }}
-            .ov-orb:hover {{ background: {acc}; color: {bg}; }}
-            .ov-prompt-box {{
-                background: {_hex_rgba(surf, 0.94)};
-                border: 1px solid rgba(255, 255, 255, 0.11);
-                border-radius: 999px;
-                padding: 2px 4px 2px 12px;
-            }}
-            .ov-prompt-box:focus-within {{
-                border-color: {_hex_rgba(acc, 0.62)};
-            }}
-            entry.ov-prompt,
-            entry.ov-prompt:focus,
-            entry.ov-prompt:focus-within,
-            entry.ov-prompt text {{
-                background: transparent;
-                background-image: none;
-                border: none;
-                box-shadow: none;
-                outline: none;
-                outline-width: 0;
-                outline-style: none;
-                color: {fg};
-                caret-color: {acc};
-                font-size: 12px;
-                min-width: 210px;
-                min-height: 26px;
-                padding: 0;
-            }}
-            .ov-go {{
-                background: {_hex_rgba(acc, 0.18)};
-                border: 1px solid {_hex_rgba(acc, 0.48)};
-                border-radius: 999px;
-                color: {acc};
-                font-weight: 800;
-                min-width: 24px;
-                min-height: 24px;
-                padding: 0;
-            }}
-            .ov-go:hover {{ background: {acc}; color: {bg}; }}
-            .ov-popout {{
-                background: {_hex_rgba(alt, 0.14)};
-                border: 1px solid {_hex_rgba(alt, 0.42)};
-                border-radius: 999px;
-                color: {fg};
-                font-size: 10.5px;
-                font-weight: 700;
-                min-height: 24px;
-                padding: 0 8px;
-            }}
-            .ov-popout:hover {{
-                background: {_hex_rgba(acc, 0.24)};
-                border-color: {acc};
-                color: {acc};
-            }}
-            .ov-popout.armed {{
-                background: {_hex_rgba(acc, 0.22)};
-                border-color: {_hex_rgba(acc, 0.68)};
-                color: {acc};
-            }}
-            .ov-hud-pill {{
-                background: {_hex_rgba(surf, 0.86)};
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 999px;
-                padding: 3px 9px;
-                color: {fg};
-                font-family: "JetBrains Mono", "Inter", monospace;
-                font-size: 10.5px;
-                font-weight: 600;
-                min-height: 26px;
-            }}
-            .ov-hud-pill:hover {{
-                border-color: {_hex_rgba(acc, 0.56)};
-                color: {acc};
-            }}
-            .ov-hud-pill.live {{
-                background: {_hex_rgba(good, 0.14)};
-                border-color: {_hex_rgba(good, 0.46)};
-                color: {good};
-            }}
-            .ov-hud-pill.tier {{
-                background: {_hex_rgba(acc, 0.13)};
-                border-color: {_hex_rgba(acc, 0.44)};
-                color: {acc};
-            }}
-            .ov-hud-pill.warn {{
-                background: {_hex_rgba(warn, 0.16)};
-                border-color: {_hex_rgba(warn, 0.56)};
-                color: {warn};
-                font-weight: 700;
-            }}
-            .ov-hud-pill.muted {{
-                color: {muted};
-                border-color: rgba(255, 255, 255, 0.08);
-            }}
-            .ov-win-pill {{
-                background: {_hex_rgba(surf, 0.82)};
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 999px;
-                padding: 3px 9px;
-                color: {fg};
-                font-size: 11px;
-                font-weight: 600;
-                min-height: 26px;
-            }}
-            .ov-win-pill:hover {{ border-color: {_hex_rgba(acc, 0.48)}; background: {_hex_rgba(acc, 0.12)}; }}
-            .ov-win-pill.active {{
-                background: {_hex_rgba(acc, 0.14)};
-                border-color: {_hex_rgba(acc, 0.52)};
-                color: {acc};
-            }}
-            .ov-tool {{
-                background: {_hex_rgba(surf, 0.82)};
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 999px;
-                padding: 3px 9px;
-                color: {fg};
-                font-size: 11px;
-                font-weight: 600;
-                min-height: 26px;
-            }}
-            .ov-tool:hover {{ border-color: {_hex_rgba(acc, 0.55)}; color: {acc}; }}
-            .ov-tool.accent {{
-                background: {_hex_rgba(acc, 0.16)};
-                border-color: {_hex_rgba(acc, 0.55)};
-                color: {acc};
-            }}
-            .ov-kicker {{ color: {acc}; font-size: 11px; font-weight: 800; letter-spacing: 0.10em; }}
-            .ov-sub {{ color: {muted}; font-size: 11px; }}
-            .ov-sec {{ color: {muted}; font-size: 10px; font-weight: 800; letter-spacing: 0.10em; margin-top: 4px; }}
-            .ov-tile {{
-                background: {_hex_rgba(surf, 0.90)};
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 12px;
-                padding: 8px 11px;
-            }}
-            .ov-tile:hover {{ border-color: {_hex_rgba(acc, 0.62)}; background: {_hex_rgba(acc, 0.12)}; }}
-            .ov-tile-t {{ color: {fg}; font-size: 12px; font-weight: 700; }}
-            .ov-tile-s {{ color: {muted}; font-size: 10px; }}
-            """
-
-        def _set_pill_state(self, btn: Optional[Gtk.Button], cls_name: str) -> None:
-            if btn is None:
-                return
-            for c in ("live", "tier", "warn", "muted"):
-                btn.remove_css_class(c)
-            if cls_name:
-                btn.add_css_class(cls_name)
-
-        def _apply_css(self) -> None:
-            self.theme = load_active_overlay_theme()
-            if self.css_provider is not None:
-                self.css_provider.load_from_data(self._build_css().encode("utf-8"))
-            if self.orb_btn is not None:
-                self.orb_btn.set_label(str(self.theme.get("kicker_glyph") or "◈"))
-            if self.prompt_entry is not None:
-                is_hearth = str(self.theme.get("ui_shell") or "").lower() == "hearth"
-                self.prompt_entry.set_placeholder_text(
-                    "Grow on Hearth or pop out an app…"
-                    if is_hearth
-                    else "Ask Aither or grow a local app…"
-                )
-            self._rebuild_mode_strip()
-            self._rebuild_windows_and_status()
-
-        def _clear_box(self, box: Optional[Gtk.Box]) -> None:
-            if box is None:
-                return
-            ch = box.get_first_child()
-            while ch is not None:
-                nxt = ch.get_next_sibling()
-                box.remove(ch)
-                ch = nxt
-
-        def _rebuild_mode_strip(self) -> None:
-            self._clear_box(self.mode_row)
-            if self.mode_row is None:
-                return
-            sh = str(self.theme.get("ui_shell") or "aitheros").lower()
-            lm = str(self.theme.get("layout_mode") or "command").lower()
-            is_zen = lm in ("zen", "minimal")
-            modes = [
-                ("◈ AitherOS", "aitheros", sh == "aitheros" and not is_zen),
-                ("✿ Hearth (Family)", "hearth", sh == "hearth" and not is_zen),
-                ("✦ Zen Mode", "zen", is_zen),
-                ("▲ UprizeOS", "uprizeos", sh == "uprizeos" and not is_zen),
-            ]
-            for lbl, tgt, active in modes:
-                b = Gtk.Button(label=("✓ " if active else "") + lbl)
-                b.add_css_class("ov-tool")
-                if active:
-                    b.add_css_class("accent")
-                b.connect(
-                    "clicked",
-                    lambda _b, t=tgt: (
-                        _spawn_detached(resolve_overlay_action("shell.switch", {"target": t}) or []),
-                        self.set_expanded(False),
-                    ),
-                )
-                self.mode_row.append(b)
-
-        def _rebuild_windows_and_status(self) -> None:
-            self._clear_box(self.win_strip)
-            if self.win_strip is not None:
-                for w in (self.snapshot.get("windows") or [])[:4]:
-                    wb = Gtk.Button(label=f"{'● ' if w.get('active') else ''}{w.get('title') or w.get('class')}")
-                    wb.add_css_class("ov-win-pill")
-                    if w.get("active"):
-                        wb.add_css_class("active")
-                    wb.set_tooltip_text(f"Focus {w.get('full_title') or w.get('title')} (WS {w.get('workspace')})")
-                    wb.connect("clicked", lambda _b, addr=w["address"]: _spawn_detached(resolve_overlay_action("window.focus", {"address": addr}) or []))
-                    self.win_strip.append(wb)
-
-            badges = self.snapshot.get("badges") or format_overlay_telemetry_badges(self.snapshot.get("telemetry") or {})
-            if self.agent_btn is not None:
-                self.agent_btn.set_label(str(badges.get("agent_label") or "○ Idle"))
-                self.agent_btn.set_tooltip_text(str(badges.get("agent_tip") or "Active agents"))
-                self._set_pill_state(self.agent_btn, str(badges.get("agent_cls") or "muted"))
-            if self.model_btn is not None:
-                self.model_btn.set_label(str(badges.get("model_label") or "◆ Local"))
-                self.model_btn.set_tooltip_text(str(badges.get("model_tip") or "Local model router"))
-                self._set_pill_state(self.model_btn, str(badges.get("model_cls") or "muted"))
-            if self.dec_btn is not None:
-                self.dec_btn.set_label(str(badges.get("dec_label") or "✦ Inbox"))
-                self.dec_btn.set_tooltip_text(str(badges.get("dec_tip") or "Open Aither Decisions Inbox"))
-                self._set_pill_state(self.dec_btn, str(badges.get("dec_cls") or "muted"))
-            if self.pulse_lbl is not None:
-                up_n = int(self.snapshot.get("services_up") or 0)
-                tot_n = int(self.snapshot.get("services_total") or 7)
-                kb = str(self.theme.get("kicker_brand") or "AITHERIUM").upper()
-                gl = str(self.theme.get("kicker_glyph") or "◈")
-                self.pulse_lbl.set_text(
-                    f"{gl} {kb} // LIVING OVERLAY  ·  ● {up_n}/{tot_n} services  ·  "
-                    f"{badges.get('agent_label', '○ Idle')}  ·  {badges.get('model_label', '◆ Local')}  ·  "
-                    f"{badges.get('mesh_note', 'Local PC')}"
-                )
-
-        def _rebuild_seed_spaces(self) -> None:
-            if self.seed_grid is None:
-                return
-            ch = self.seed_grid.get_first_child()
-            while ch is not None:
-                nxt = ch.get_next_sibling()
-                self.seed_grid.remove(ch)
-                ch = nxt
-            is_hearth = str(self.theme.get("ui_shell") or "").lower() == "hearth"
-            for card in load_hearth_spaces():
-                b = Gtk.Button()
-                b.add_css_class("ov-tile")
-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-                t = Gtk.Label(label=f"✿ {card['title']}", xalign=0.0)
-                t.add_css_class("ov-tile-t")
-                s = Gtk.Label(
-                    label="Grow on Hearth + Pop-out App" if is_hearth else "Local Seed App (a2ui)",
-                    xalign=0.0,
-                )
-                s.add_css_class("ov-tile-s")
-                box.append(t)
-                box.append(s)
-                b.set_child(box)
-
-                def _open_seed(_b: Any, c: Dict[str, Any] = card) -> None:
-                    pr = str(c.get("prompt") or c["title"])
-                    for cmd in plan_prompt_submission(pr, ui_shell=str(self.theme.get("ui_shell") or "aitheros"), popout_app=True):
-                        _spawn_detached(cmd)
-                    self.set_expanded(False)
-
-                b.connect("clicked", _open_seed)
-                self.seed_grid.append(b)
-
-        def set_expanded(self, flag: bool) -> None:
-            self.expanded = bool(flag)
-            if self.drawer_revealer is not None:
-                self.drawer_revealer.set_reveal_child(self.expanded)
-            if self.win is not None and self.visible:
-                LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.ON_DEMAND)
-            if self.expanded:
-                self._apply_css()
-                self._rebuild_seed_spaces()
-
-        def _sync_theme_if_changed(self) -> bool:
-            try:
-                cur_mt = THEME_LIVE_PATH.stat().st_mtime if THEME_LIVE_PATH.is_file() else 0.0
-            except OSError:
-                cur_mt = 0.0
-            if cur_mt > self._theme_mtime + 1e-6:
-                self._theme_mtime = cur_mt
-                self._apply_css()
-                return True
-            return False
-
-        def set_overlay_visible(self, flag: bool) -> None:
-            self.visible = bool(flag)
-            if self.win is None:
-                return
-            if self.visible:
-                LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.ON_DEMAND)
-                self._sync_theme_if_changed()
-                self.win.set_visible(True)
-                self.win.present()
-                if self.orb_btn is not None:
-                    self.orb_btn.grab_focus()
-                # Fast background refresh immediately upon reveal
-                def _wake_refresh() -> None:
-                    snap = collect_overlay_snapshot()
-                    def _apply() -> bool:
-                        self.snapshot = snap
-                        self._rebuild_windows_and_status()
-                        return False
-                    GLib.idle_add(_apply)
-                threading.Thread(target=_wake_refresh, daemon=True).start()
-            else:
-                LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
-                self.win.set_visible(False)
-
-        def _run_on_main(self, fn, timeout: float = 0.45) -> bool:
-            done = threading.Event()
-
-            def _wrapped() -> bool:
-                try:
-                    fn()
-                finally:
-                    done.set()
-                return False
-
-            GLib.idle_add(_wrapped)
-            return done.wait(timeout)
-
-        def _handle_ctrl(self, raw: str) -> str:
-            cmd = raw.strip().lower()
-            if cmd == "status":
-                return json.dumps({
-                    "ok": True,
-                    "running": True,
-                    "visible": self.visible,
-                    "expanded": self.expanded,
-                    "theme": self.theme.get("preset"),
-                    "ui_shell": self.theme.get("ui_shell"),
-                    "decisions_open": int(self.snapshot.get("decisions_open") or 0),
-                    "active_agents": int(self.snapshot.get("active_agents") or 0),
-                })
-            if cmd == "toggle":
-                def _do_toggle() -> None:
-                    nxt = not self.visible
-                    if not nxt:
-                        self.set_expanded(False)
-                    self.set_overlay_visible(nxt)
-                self._run_on_main(_do_toggle)
-                return json.dumps({"ok": True, "visible": self.visible, "expanded": self.expanded})
-            if cmd == "show":
-                self._run_on_main(lambda: self.set_overlay_visible(True))
-                return json.dumps({"ok": True, "visible": self.visible})
-            if cmd == "hide":
-                self._run_on_main(lambda: (self.set_expanded(False), self.set_overlay_visible(False)))
-                return json.dumps({"ok": True, "visible": self.visible})
-            if cmd == "expand":
-                self._run_on_main(lambda: (self.set_overlay_visible(True), self.set_expanded(True)))
-                return json.dumps({"ok": True, "visible": self.visible, "expanded": self.expanded})
-            if cmd == "collapse":
-                self._run_on_main(lambda: self.set_expanded(False))
-                return json.dumps({"ok": True, "expanded": self.expanded})
-            if cmd in ("reload", "reload-theme"):
-                self._run_on_main(lambda: (self._apply_css(), self._rebuild_seed_spaces()))
-                return json.dumps({"ok": True, "reloaded": True, "theme": self.theme.get("preset"), "ui_shell": self.theme.get("ui_shell")})
-            if cmd == "quit":
-                GLib.idle_add(lambda: (self.quit(), False)[1])
-                return json.dumps({"ok": True, "quitting": True})
-            return json.dumps({"ok": False, "error": f"unknown command: {cmd}"})
-
-        def do_activate(self) -> None:
-            if self.win is not None:
-                self.set_overlay_visible(True)
-                return
-
-            # Hold application reference so --start-hidden / hide never terminates the warm socket daemon
-            if not self._held:
-                self.hold()
-                self._held = True
-
-            win = Gtk.ApplicationWindow(application=self)
-            win.set_title("AitherOS Living Overlay")
-            win.set_decorated(False)
-            win.set_resizable(False)
-            LayerShell.init_for_window(win)
-            LayerShell.set_namespace(win, "awnix-os-overlay")
-            LayerShell.set_layer(win, LayerShell.Layer.TOP)
-            LayerShell.set_exclusive_zone(win, 0)
-            LayerShell.set_keyboard_mode(
-                win,
-                LayerShell.KeyboardMode.ON_DEMAND if self.visible else LayerShell.KeyboardMode.NONE,
-            )
-            # Anchor TOP-CENTER below the 32px Waybar (y = 32 + 6 = 38) so it NEVER overlaps Waybar
-            # or bottom app composer/input bars!
-            LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
-            LayerShell.set_margin(win, LayerShell.Edge.TOP, OVERLAY_TOP_MARGIN_PX)
-
-            css = Gtk.CssProvider()
-            self.css_provider = css
-            css.load_from_data(self._build_css().encode("utf-8"))
-            Gtk.StyleContext.add_provider_for_display(
-                Gdk.Display.get_default(),
-                css,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-            )
-
-            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            root.add_css_class("ov-root")
-            root.set_halign(Gtk.Align.CENTER)
-
-            # Expandable floating aitherium.com/os Stage Drawer (slides DOWN below the top pill)
-            rev = Gtk.Revealer()
-            rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-            rev.set_transition_duration(150)
-            rev.set_reveal_child(self.expanded)
-            self.drawer_revealer = rev
-
-            drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            drawer.add_css_class("ov-drawer")
-            drawer.set_size_request(980, -1)
-
-            # Top pulse bar inside drawer
-            p_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            pulse_lbl = Gtk.Label(label="", xalign=0.0)
-            pulse_lbl.add_css_class("ov-kicker")
-            pulse_lbl.set_hexpand(True)
-            self.pulse_lbl = pulse_lbl
-            p_row.append(pulse_lbl)
-
-            web_btn = Gtk.Button(label="↗ Full aitherium.com/os Hologram")
-            web_btn.add_css_class("ov-tool")
-            web_btn.add_css_class("accent")
-            web_btn.set_tooltip_text("Raise the live Electron https://aitherium.com/os/?mode=overlay hologram via awdesk :47931")
-            web_btn.connect("clicked", lambda *_: (_spawn_detached(resolve_overlay_action("web.overlay") or []), self.set_expanded(False)))
-            p_row.append(web_btn)
-
-            close_d = Gtk.Button(label="×")
-            close_d.add_css_class("ov-tool")
-            close_d.connect("clicked", lambda *_: self.set_expanded(False))
-            p_row.append(close_d)
-            drawer.append(p_row)
-
-            # 4-way Desktop Theme Switcher row
-            m_lbl = Gtk.Label(label="DESKTOP THEMES & SHELLS (SIDE-BY-SIDE)", xalign=0.0)
-            m_lbl.add_css_class("ov-sec")
-            drawer.append(m_lbl)
-            mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            mode_row.set_homogeneous(True)
-            self.mode_row = mode_row
-            drawer.append(mode_row)
-
-            # Split App Shelves: Enterprise OS Apps | Hearth Family Seed Spaces
-            shelves = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-            shelves.set_homogeneous(False)
-
-            left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            left_col.set_hexpand(True)
-            l_hdr = Gtk.Label(label="AITHEROS ENTERPRISE APPS", xalign=0.0)
-            l_hdr.add_css_class("ov-sec")
-            left_col.append(l_hdr)
-            app_flow = Gtk.FlowBox()
-            app_flow.set_max_children_per_line(5)
-            app_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-            app_flow.set_column_spacing(8)
-            app_flow.set_row_spacing(8)
-            for title, sub, app_id in ENTERPRISE_APPS:
-                b = Gtk.Button()
-                b.add_css_class("ov-tile")
-                bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-                lt = Gtk.Label(label=title, xalign=0.0)
-                lt.add_css_class("ov-tile-t")
-                ls = Gtk.Label(label=sub, xalign=0.0)
-                ls.add_css_class("ov-tile-s")
-                bx.append(lt)
-                bx.append(ls)
-                b.set_child(bx)
-                b.connect("clicked", lambda _b, aid=app_id: (_spawn_detached(resolve_overlay_action("app.open", {"app": aid}) or []), self.set_expanded(False)))
-                app_flow.append(b)
-            left_col.append(app_flow)
-            shelves.append(left_col)
-
-            right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            right_col.set_size_request(330, -1)
-            r_hdr = Gtk.Label(label="HEARTH · FAMILY SEED SPACES", xalign=0.0)
-            r_hdr.add_css_class("ov-sec")
-            right_col.append(r_hdr)
-            seed_grid = Gtk.FlowBox()
-            seed_grid.set_max_children_per_line(2)
-            seed_grid.set_selection_mode(Gtk.SelectionMode.NONE)
-            seed_grid.set_column_spacing(8)
-            seed_grid.set_row_spacing(8)
-            self.seed_grid = seed_grid
-            right_col.append(seed_grid)
-            shelves.append(right_col)
-
-            drawer.append(shelves)
-            rev.set_child(drawer)
-
-            # Floating Signature Top-Center Hologram Island Dock (dock sits above the SLIDE_DOWN drawer)
-            dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            dock.add_css_class("ov-dock")
-            dock.set_halign(Gtk.Align.CENTER)
-
-            orb_btn = Gtk.Button(label=str(self.theme.get("kicker_glyph") or "◈"))
-            orb_btn.add_css_class("ov-orb")
-            orb_btn.set_tooltip_text("Toggle AitherOS Living Stage Drawer")
-            orb_btn.connect("clicked", lambda *_: self.set_expanded(not self.expanded))
-            self.orb_btn = orb_btn
-            dock.append(orb_btn)
-
-            # Inline AitherBar prompt pill with live Hearth growth + instant a2ui pop-out
-            p_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            p_box.add_css_class("ov-prompt-box")
-            pentry = Gtk.Entry()
-            pentry.add_css_class("ov-prompt")
-            pentry.set_placeholder_text(
-                "Grow on Hearth or pop out an app…"
-                if str(self.theme.get("ui_shell") or "").lower() == "hearth"
-                else "Ask Aither or grow a local app…"
-            )
-            pentry.set_can_focus(True)
-            self.prompt_entry = pentry
-
-            pgo = Gtk.Button(label="↑")
-            pgo.add_css_class("ov-go")
-            pgo.set_tooltip_text("Submit prompt (grows live on Hearth or spawns local Dynamic AI Window)")
-
-            popout_btn = Gtk.Button(label="↗ App")
-            popout_btn.add_css_class("ov-popout")
-            popout_btn.set_tooltip_text("Pop out typed or last prompt as a floating Dynamic AI Window (awnix-a2ui-host)")
-            self.popout_btn = popout_btn
-
-            p_box.append(pentry)
-            p_box.append(pgo)
-            p_box.append(popout_btn)
-            dock.append(p_box)
-
-            def _submit_bar(*_a: Any) -> None:
-                txt = pentry.get_text().strip()
-                if not txt:
-                    return
-                pentry.set_text("")
-                self._last_prompt = txt
-                sh = str(self.theme.get("ui_shell") or "aitheros").lower()
-                # In Hearth mode: grow live on Hearth canvas AND arm instant ↗ App pop-out button;
-                # in other shells: spawn dynamic a2ui window directly.
-                for cmd in plan_prompt_submission(txt, ui_shell=sh, popout_app=(sh != "hearth")):
-                    _spawn_detached(cmd)
-                if sh == "hearth" and self.popout_btn is not None:
-                    self.popout_btn.add_css_class("armed")
-                    self.popout_btn.set_tooltip_text(f"Pop out '{txt[:48]}' as floating Dynamic AI Window (awnix-a2ui-host)")
-                self.set_expanded(False)
-
-            def _popout_app(*_a: Any) -> None:
-                txt = pentry.get_text().strip() or self._last_prompt
-                if not txt:
-                    return
-                if pentry.get_text().strip():
-                    pentry.set_text("")
-                    self._last_prompt = txt
-                sh = str(self.theme.get("ui_shell") or "aitheros").lower()
-                for cmd in plan_prompt_submission(txt, ui_shell=sh, popout_app=True):
-                    _spawn_detached(cmd)
-                if self.popout_btn is not None:
-                    self.popout_btn.remove_css_class("armed")
-                self.set_expanded(False)
-
-            pentry.connect("activate", _submit_bar)
-            pgo.connect("clicked", _submit_bar)
-            popout_btn.connect("clicked", _popout_app)
-
-            # Live Telemetry HUD Pills (Active Agent/Swarm, Model/Router Tier, Open Decisions)
-            agent_btn = Gtk.Button(label="○ Idle")
-            agent_btn.add_css_class("ov-hud-pill")
-            agent_btn.connect("clicked", lambda *_: _spawn_detached(resolve_overlay_action("app.open", {"app": "mission-control"}) or []))
-            self.agent_btn = agent_btn
-            dock.append(agent_btn)
-
-            model_btn = Gtk.Button(label="◆ Local")
-            model_btn.add_css_class("ov-hud-pill")
-
-            def _on_model_click(*_a: Any) -> None:
-                if str(self.theme.get("ui_shell") or "").lower() == "hearth":
-                    _spawn_detached(resolve_overlay_action("hearth.scene", {"scene": "mesh"}) or [])
-                else:
-                    _spawn_detached(resolve_overlay_action("app.open", {"app": "control-center"}) or [])
-
-            model_btn.connect("clicked", _on_model_click)
-            self.model_btn = model_btn
-            dock.append(model_btn)
-
-            dec_btn = Gtk.Button(label="✦ Inbox")
-            dec_btn.add_css_class("ov-hud-pill")
-            dec_btn.set_tooltip_text("Open Aither Decisions Inbox")
-            dec_btn.connect("clicked", lambda *_: _spawn_detached(resolve_overlay_action("app.open", {"app": "decisions"}) or []))
-            self.dec_btn = dec_btn
-            dock.append(dec_btn)
-
-            # Live native Hyprland window pills
-            win_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            self.win_strip = win_strip
-            dock.append(win_strip)
-
-            # Right quick tools
-            for t_lbl, t_act, t_tip in (
-                ("◉ Voice", "voice.toggle", "Toggle Aither Voice (Alt+V)"),
-                ("◎ Drive", "awdive.toggle", "Toggle awdive Screen Agent (Ctrl+Space)"),
-                ("↗ Web", "web.overlay", "Raise live aitherium.com/os/?mode=overlay web hologram"),
-            ):
-                tb = Gtk.Button(label=t_lbl)
-                tb.add_css_class("ov-tool")
-                tb.set_tooltip_text(t_tip)
-                tb.connect("clicked", lambda _b, a=t_act: _spawn_detached(resolve_overlay_action(a) or []))
-                dock.append(tb)
-
-            hide_btn = Gtk.Button(label="×")
-            hide_btn.add_css_class("ov-tool")
-            hide_btn.set_tooltip_text("Hide Living Overlay")
-            hide_btn.connect("clicked", lambda *_: (self.set_expanded(False), self.set_overlay_visible(False)))
-            dock.append(hide_btn)
-
-            root.append(dock)
-            root.append(rev)
-            win.set_child(root)
-            self.win = win
-
-            key_ctrl = Gtk.EventControllerKey.new()
-            key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-
-            def _on_key(_c: Any, keyval: int, _kc: int, _st: Any) -> bool:
-                if keyval == Gdk.KEY_Escape:
-                    if self.expanded:
-                        self.set_expanded(False)
-                    else:
-                        self.set_overlay_visible(False)
-                    return True
-                return False
-
-            key_ctrl.connect("key-pressed", _on_key)
-            win.add_controller(key_ctrl)
-
-            self._rebuild_mode_strip()
-            self._rebuild_seed_spaces()
-            self._rebuild_windows_and_status()
-
-            def _refresh() -> bool:
-                try:
-                    cur_mt = THEME_LIVE_PATH.stat().st_mtime if THEME_LIVE_PATH.is_file() else 0.0
-                    if cur_mt > self._theme_mtime + 1e-6:
-                        self._theme_mtime = cur_mt
-                        self._apply_css()
-                except OSError:
-                    pass
-                if not self.visible:
-                    return True
-
-                def _worker() -> None:
-                    snap = collect_overlay_snapshot()
-
-                    def _apply() -> bool:
-                        self.snapshot = snap
-                        self._rebuild_windows_and_status()
-                        return False
-
-                    GLib.idle_add(_apply)
-
-                threading.Thread(target=_worker, daemon=True).start()
-                return True
-
-            self.ctrl_srv = _OverlaySocketServer(self._handle_ctrl)
-            self.ctrl_srv.start()
-            GLib.timeout_add(2500, _refresh)
-
-            if self.visible:
-                win.present()
-                # Avoid auto-focusing the text entry on open (no stray focus ring until user clicks the prompt)
-                orb_btn.grab_focus()
-            else:
-                # Pre-realize hidden GTK4 widget tree so first Super+Shift+D/O toggle is <20ms
-                win.realize()
-                win.set_visible(False)
-
-        def do_shutdown(self) -> None:
-            if self.ctrl_srv is not None:
-                self.ctrl_srv.stop()
-            if self._held:
-                self._held = False
-                try:
-                    self.release()
-                except Exception:
-                    pass
-            Gtk.Application.do_shutdown(self)
+    return {"ok": res.returncode == 0, "action": action, "returncode": res.returncode}
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="awnix-os-overlay — Native Wayland AitherOS Living Overlay")
+    ap = argparse.ArgumentParser(
+        description="awnix-os-overlay — Launcher/toggle for real aitherium.com/os overlay & awcopilot /embed/taskbar"
+    )
     ap.add_argument(
         "action",
         nargs="?",
-        default="run",
-        choices=["run", "toggle", "show", "hide", "expand", "collapse", "reload", "status", "quit"],
-        help="Overlay command (default: run or toggle if daemon already alive)",
+        default="toggle",
+        choices=[
+            "toggle", "show", "on", "hide", "off", "expand", "collapse",
+            "web", "taskbar", "taskbar-toggle", "taskbar-on", "taskbar-off",
+            "status", "reload", "run", "quit",
+        ],
+        help="Action for the real aitherium.com/os living overlay or /embed/taskbar bottom dock",
     )
-    ap.add_argument("--expanded", action="store_true", help="Start with the Stage Drawer expanded")
-    ap.add_argument("--start-hidden", action="store_true", help="Start warm daemon hidden with control socket ready for instant toggle")
-    ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 + Gtk4LayerShell availability")
+    ap.add_argument("--with-taskbar", action="store_true", help="Also toggle/enable the real /embed/taskbar bottom dock")
+    ap.add_argument("--expanded", action="store_true", help="Legacy compatibility flag (ignored; no GTK pill)")
+    ap.add_argument("--start-hidden", action="store_true", help="Legacy retired daemon flag (exits cleanly without spawning GTK pill)")
+    ap.add_argument("--check-runtime", action="store_true", help="Check real aitherium.com/os overlay & /embed/taskbar availability")
     ap.add_argument("--self-test", action="store_true", help="Run non-GUI self-test and exit")
     return ap.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+
     if args.self_test:
         th = load_active_overlay_theme()
         assert isinstance(th, dict) and th.get("accent")
-        assert resolve_overlay_action("shell.switch", {"target": "hearth"}) is not None
-        assert resolve_overlay_action("web.overlay") is not None
-        assert resolve_overlay_action("hearth.grow", {"prompt": "recipes"}) is not None
-        plan_h = plan_prompt_submission("family dinner recipes", ui_shell="hearth", popout_app=True)
-        assert len(plan_h) == 2 and "--grow" in plan_h[0] and "spawn" in plan_h[1]
-        tel = collect_overlay_telemetry()
-        badges = format_overlay_telemetry_badges(tel)
-        assert isinstance(badges, dict) and badges.get("agent_label") and badges.get("model_label") and badges.get("dec_label")
-        parsed_hidden = parse_args(["run", "--start-hidden"])
-        assert parsed_hidden.start_hidden is True and parsed_hidden.action == "run"
+        assert resolve_overlay_action("web.overlay")[-2:] == ["overlay", "web"]
+        assert resolve_overlay_action("overlay.toggle")[-2:] == ["overlay", "toggle"]
+        assert resolve_overlay_action("taskbar.toggle")[-2:] == ["overlay", "taskbar"]
+        assert resolve_overlay_action("shell.switch", {"target": "hearth"})[-2:] == ["hearth", "--open"]
+        assert build_real_overlay_command("web")[-2:] == ["overlay", "web"]
+        assert build_taskbar_command("on")[-1] == "--bottom-dock"
+        assert _is_overlay_or_chrome_window({"class": "Desk", "title": "Needs you"}) is True
+        assert _is_overlay_or_chrome_window({"class": "antigravity", "title": "Workspace"}) is False
+        assert _is_real_web_overlay_window({"class": "Desk", "initialTitle": "AitherOS Aitheros Online", "title": "AitherOS — AI"}) is True
         print("awnix-os-overlay --self-test: PASS")
         return 0
 
     if args.check_runtime:
-        if _GTK_AVAILABLE:
-            print("OK: Native GTK4 + Gtk4LayerShell AitherOS Living Overlay ready")
-            return 0
-        print(f"UNAVAILABLE: {_GTK_IMPORT_ERROR}", file=sys.stderr)
-        return 1
+        ad_ok = _resolve_bin("aither-desktop").exists()
+        sm_ok = _resolve_bin("awnix-shell-mode").exists()
+        bridge_ok = bool(query_web_overlay_status())
+        print(
+            f"OK: Real aitherium.com/os overlay & awcopilot /embed/taskbar launcher ready "
+            f"(aither-desktop={ad_ok}, awnix-shell-mode={sm_ok}, awdesk_bridge={bridge_ok})"
+        )
+        return 0
+
+    # Retired GTK4 top-center pill daemon mode: exit cleanly and NEVER draw a fake top pill!
+    if args.action in ("run", "reload", "quit"):
+        print(json.dumps({
+            "ok": True,
+            "retired_gtk_pill": True,
+            "mode": "real-aitherium-overlay",
+            "url": REAL_OVERLAY_URL,
+            "action": args.action,
+        }))
+        return 0
 
     if args.action == "status":
-        resp = send_overlay_cmd("status")
-        if resp is None:
-            print(json.dumps({"ok": True, "running": False, "visible": False}))
-        else:
-            print(resp)
+        web_st = query_web_overlay_status()
+        out = {
+            "ok": True,
+            "mode": "real-aitherium-overlay",
+            "retired_gtk_pill": True,
+            "url": REAL_OVERLAY_URL,
+            "overlay_visible": is_web_overlay_visible(web_st),
+            "taskbar_running": is_taskbar_running(),
+            "web": web_st,
+            "telemetry": collect_overlay_telemetry(),
+        }
+        print(json.dumps(out, indent=2))
         return 0
 
-    if args.action in ("hide", "collapse", "reload", "quit"):
-        resp = send_overlay_cmd(args.action)
-        print(resp or json.dumps({"ok": True, "running": False}))
-        return 0
+    if args.action in ("taskbar", "taskbar-toggle"):
+        out = _run_aither_desktop_overlay("taskbar")
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
 
-    if args.action in ("toggle", "show", "expand"):
-        resp = send_overlay_cmd(args.action)
-        if resp is not None:
-            print(resp)
-            return 0
-        # Not running yet -> start it live!
-        if args.action == "expand":
-            args.expanded = True
+    if args.action == "taskbar-on":
+        out = _run_aither_desktop_overlay("taskbar-on")
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
 
-    if not _GTK_AVAILABLE:
-        print(f"awnix-os-overlay requires GTK4 + Gtk4LayerShell: {_GTK_IMPORT_ERROR}", file=sys.stderr)
-        return 2
+    if args.action == "taskbar-off":
+        out = _run_aither_desktop_overlay("taskbar-off")
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
 
-    app = AitherOSOverlayApp(
-        start_expanded=bool(args.expanded),
-        start_hidden=bool(args.start_hidden),
-    )
-    try:
-        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
-        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
-    except ValueError:
-        pass
-    return int(app.run([]))
+    if args.action in ("hide", "off", "collapse"):
+        out = _run_aither_desktop_overlay("hide")
+        if args.with_taskbar:
+            _run_aither_desktop_overlay("taskbar-off")
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
+
+    if args.action in ("show", "on", "expand", "web"):
+        out = _run_aither_desktop_overlay("web")
+        if args.with_taskbar:
+            _run_aither_desktop_overlay("taskbar-on")
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
+
+    # Default: toggle real aitherium.com/os/?mode=overlay living desktop overlay
+    out = _run_aither_desktop_overlay("toggle")
+    if args.with_taskbar:
+        _run_aither_desktop_overlay("taskbar")
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("ok") else 1
 
 
 if __name__ == "__main__":

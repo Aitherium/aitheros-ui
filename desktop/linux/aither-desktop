@@ -162,6 +162,116 @@ RING_PROFILES: Dict[str, Dict[str, str]] = {
     },
 }
 
+# Unified Living Progression: Home (Hearth Seed) <-> Pro (AitherOS Expanded) <-> Spatial (UprizeOS 3D)
+PROGRESSION_STAGE_ORDER: Tuple[str, ...] = ("hearth", "aitheros", "uprizeos")
+
+PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "stage": 1,
+        "id": "hearth",
+        "ui_shell": "hearth",
+        "glyph": "✿",
+        "label": "Hearth",
+        "role": "Home",
+        "tagline": "Home · Start with a seed",
+        "description": "Empty warm OLED seed canvas that grows only what you ask",
+        "preset": "hearth",
+        "accent": "#f4a261",
+        "accent_alt": "#e07a5f",
+        "bottom_clearance_px": 0,
+    },
+    "aitheros": {
+        "stage": 2,
+        "id": "aitheros",
+        "ui_shell": "aitheros",
+        "glyph": "◈",
+        "label": "AitherOS",
+        "role": "Pro",
+        "tagline": "Pro · Expanded Command",
+        "description": "Same living seed & spaces expanding into AitherOS Pro with cyan cockpit, MMO hotbar & rails",
+        "preset": "aitherium-obsidian",
+        "accent": "#00e5ff",
+        "accent_alt": "#8b5cf6",
+        "bottom_clearance_px": 64,
+    },
+    "uprizeos": {
+        "stage": 3,
+        "id": "uprizeos",
+        "ui_shell": "uprizeos",
+        "glyph": "▲",
+        "label": "UprizeOS",
+        "role": "Spatial",
+        "tagline": "Spatial · 3D Workspace",
+        "description": "Grows cleanly into UprizeOS 3D BeadSpace, Globe, emerald glass & Activity Rings",
+        "preset": "uprizeos",
+        "accent": "#10b981",
+        "accent_alt": "#f97316",
+        "bottom_clearance_px": 64,
+    },
+}
+
+
+def normalize_progression_stage(target: str, current_shell: str = "hearth") -> str:
+    """Resolve stage names/aliases or relative steps (next|prev) along hearth -> aitheros -> uprizeos."""
+    cur_raw = str(current_shell or "hearth").strip().lower()
+    if cur_raw in ("hearth", "family", "seed", "home", "aither-hearth"):
+        cur = "hearth"
+    elif cur_raw in ("uprizeos", "uprize", "spatial", "activity", "new"):
+        cur = "uprizeos"
+    else:
+        cur = "aitheros"
+
+    t = str(target or "").strip().lower()
+    if t in ("hearth", "home", "seed", "family", "aither-hearth", "1"):
+        return "hearth"
+    if t in ("aitheros", "pro", "command", "expanded", "classic", "power", "2"):
+        return "aitheros"
+    if t in ("uprizeos", "uprize", "spatial", "3d", "activity", "new", "3"):
+        return "uprizeos"
+    idx = PROGRESSION_STAGE_ORDER.index(cur) if cur in PROGRESSION_STAGE_ORDER else 0
+    if t == "next":
+        return PROGRESSION_STAGE_ORDER[(idx + 1) % len(PROGRESSION_STAGE_ORDER)]
+    if t == "prev":
+        return PROGRESSION_STAGE_ORDER[(idx - 1) % len(PROGRESSION_STAGE_ORDER)]
+    return cur
+
+
+def get_progression_stage_status(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    cfg_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return structured status of the 3-stage Home <-> Pro <-> Spatial progression (+ Zen overlay state)."""
+    c = cfg if isinstance(cfg, dict) else load_config(cfg_path)
+    stage_id = normalize_progression_stage(str(c.get("ui_shell") or "aitheros"), "aitheros")
+    zen = is_zen_mode(c)
+    return {
+        "ok": True,
+        "stage": stage_id,
+        "stage_index": PROGRESSION_STAGE_ORDER.index(stage_id),
+        "current": copy.deepcopy(PROGRESSION_STAGES[stage_id]),
+        "order": list(PROGRESSION_STAGE_ORDER),
+        "stages": [copy.deepcopy(PROGRESSION_STAGES[s]) for s in PROGRESSION_STAGE_ORDER],
+        "layout_mode": str(c.get("layout_mode") or "command"),
+        "zen": zen,
+        "zen_overlay_url": "https://aitherium.com/os/?mode=overlay",
+    }
+
+
+def _poke_hearth_desktop(command: str = "reload") -> Optional[str]:
+    """Send a fast control command (e.g. reload) to the running awnix-hearth-desktop socket."""
+    sock_p = RT_DIR / "awnix-hearth-desktop.sock"
+    if not sock_p.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.4)
+            s.connect(str(sock_p))
+            s.sendall((command.strip() + "\n").encode("utf-8"))
+            return s.recv(4096).decode("utf-8", errors="ignore").strip() or "ok"
+    except OSError:
+        return None
+
 
 def _load_presets() -> Dict[str, Dict[str, Any]]:
     presets = copy.deepcopy(LEGACY_PRESETS)
@@ -2304,7 +2414,8 @@ def apply_theme(
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
         )
     if theme_dir is None:
-        _poke_os_overlay("reload")
+        _poke_hearth_desktop("reload")
+        return
 
 
 def _proc_running(pattern: str) -> Optional[int]:
@@ -2883,16 +2994,25 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                 subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], stderr=subprocess.DEVNULL, check=False)
         apply_monitor_reserved_for_cfg(cfg)
 
-    # 1. Desktop background surface (systemd user unit)
-    #   - UprizeOS: LayerShell.BOTTOM Spatial Desktop (awnix-uprize-desktop.service)
-    #   - Hearth (Family): LayerShell.BOTTOM Living Seed Desktop (awnix-hearth-desktop.service)
-    #   - Classic AitherOS / GargBot: interactive Living Desktop Canvas (awnix-desktop-canvas.service)
+    # 1. Desktop background surface (systemd user unit) — Unified Home <-> Pro <-> Spatial progression:
+    #   - Stage 1 (Hearth / Home): WebKit 6.0 Living Seed Desktop (awnix-hearth-desktop.service, warm amber, bottom_pad=0)
+    #   - Stage 2 (AitherOS / Pro): SAME living seed shifting to AitherOS cyan (#00e5ff, bottom_pad=64) beneath MMO hotbar/rails
+    #     (falls back to legacy Cairo awnix-desktop-canvas.service only in unified-shell mode or explicit legacy_cairo_canvas=True)
+    #   - Stage 3 (UprizeOS / Spatial): WebKit 2.52 3D Spatial Desktop (awnix-uprize-desktop.service)
+    #   - Zen Mode: stops all bottom desktop canvases so real aitherium.com/os/?mode=overlay owns the clean stage
     cur_shell_svc = str(cfg.get("ui_shell") or "aitheros").strip().lower()
     is_uprize_shell = cur_shell_svc in ("uprizeos", "uprize", "activity")
     is_hearth_shell = cur_shell_svc in ("hearth", "family", "seed", "aither-hearth")
-    want_canvas = bool(mods.get("canvas", True)) and (not is_uprize_shell) and (not is_hearth_shell) and (not zen)
+    use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False)) or unified
+    has_hearth_bin = (HOME / ".local/bin/awnix-hearth-desktop").exists()
     want_uprize_bg = bool(mods.get("canvas", True)) and is_uprize_shell and (not zen)
-    want_hearth_bg = bool(mods.get("canvas", True)) and is_hearth_shell and (not zen)
+    want_hearth_bg = (
+        bool(mods.get("canvas", True))
+        and (not is_uprize_shell)
+        and (not zen)
+        and (is_hearth_shell or (not use_legacy_cairo and has_hearth_bin))
+    )
+    want_canvas = bool(mods.get("canvas", True)) and (not is_uprize_shell) and (not is_hearth_shell) and (not want_hearth_bg) and (not zen)
     if want_canvas:
         if not _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], stderr=subprocess.DEVNULL, check=False)
@@ -2915,10 +3035,12 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
             except OSError:
                 pass
         st["uprize_desktop"] = False
-    if want_hearth_bg and (HOME / ".local/bin/awnix-hearth-desktop").exists():
+    if want_hearth_bg and has_hearth_bin:
         if not _unit_active("awnix-hearth-desktop.service"):
             subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], stderr=subprocess.DEVNULL, check=False)
         st["hearth_desktop"] = _unit_active("awnix-hearth-desktop.service")
+        if not want_canvas:
+            st["canvas"] = st["hearth_desktop"]
     else:
         if _unit_active("awnix-hearth-desktop.service"):
             subprocess.run(["systemctl", "--user", "stop", "awnix-hearth-desktop.service"], stderr=subprocess.DEVNULL, check=False)
@@ -2967,14 +3089,17 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                     pass
             st["mmo_hotbar"] = False
 
-        # 5. Encasing shell rails + bottom dock (never spawned in Hearth or Zen)
+        # 5. Encasing shell rails + opt-in real /embed/taskbar bottom dock
         for key, flag, logf in [
             ("left_rail", "--left-rail", "/tmp/awnix-shell-left.log"),
             ("bottom_dock", "--bottom-dock", "/tmp/awnix-shell-dock.log"),
         ]:
             pid = _proc_running(f"awnix-shell-mode {flag}")
             default_on = False if key == "bottom_dock" else True
-            want_mod = bool(mods.get(key, default_on)) and (not is_hearth_shell) and (not zen)
+            if key == "bottom_dock":
+                want_mod = bool(mods.get("bottom_dock", False)) and bool(cfg.get("bottom_dock_user_enabled", False))
+            else:
+                want_mod = bool(mods.get(key, default_on)) and (not is_hearth_shell) and (not zen)
             if want_mod:
                 if not pid:
                     _ensure_spawn([str(HOME / ".local/bin/awnix-shell-mode"), flag], logf)
@@ -3168,6 +3293,10 @@ def run_daemon() -> int:
                 with lock:
                     body = {"theme": state["config"]["theme"], "presets": PRESETS}
                 self._send(200, json.dumps(body).encode())
+            elif path == "/stage":
+                with lock:
+                    body = get_progression_stage_status(state["config"])
+                self._send(200, json.dumps(body).encode())
             elif path == "/darkglass-themes.css":
                 css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
@@ -3330,6 +3459,66 @@ def run_daemon() -> int:
                     if DARKGLASS_LIVE_JSON.is_file():
                         watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
                     self._send(200, json.dumps({"ok": True, "config": state["config"], "modules": state["modules"]}).encode())
+                elif path == "/stage":
+                    cur_sh = str(state["config"].get("ui_shell") or "aitheros")
+                    raw_tgt = str(data.get("stage") or data.get("target") or "next").strip().lower()
+                    if raw_tgt == "zen":
+                        state["config"]["layout_mode"] = "zen"
+                        for mk in ("left_rail", "right_rail", "mmo_hotbar", "bottom_dock", "canvas"):
+                            state["config"]["modules"][mk] = False
+                        save_config(state["config"])
+                        apply_topbar_mode(state["config"], reload_services=True)
+                        apply_monitor_reserved_for_cfg(state["config"])
+                        state["modules"] = reconcile_modules(state["config"])
+                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
+                        threading.Thread(
+                            target=lambda: apply_overlay_command("web", live=True),
+                            daemon=True,
+                            name="zen-web-overlay",
+                        ).start()
+                        body = get_progression_stage_status(state["config"])
+                        self._send(200, json.dumps(body).encode())
+                    else:
+                        resolved = normalize_progression_stage(raw_tgt, cur_sh)
+                        stage_meta = PROGRESSION_STAGES[resolved]
+                        preset_n = stage_meta["preset"]
+                        state["config"]["ui_shell"] = resolved
+                        state["config"]["ui_mode"] = "hearth" if resolved == "hearth" else ("activity" if resolved == "uprizeos" else "power")
+                        state["config"]["layout_mode"] = "command"
+                        if resolved == "hearth":
+                            state["config"]["modules"]["left_rail"] = False
+                            state["config"]["modules"]["right_rail"] = False
+                            state["config"]["modules"]["mmo_hotbar"] = False
+                            state["config"]["modules"]["bottom_dock"] = False
+                            state["config"]["modules"]["canvas"] = True
+                        else:
+                            state["config"]["modules"]["left_rail"] = True
+                            state["config"]["modules"]["mmo_hotbar"] = True
+                            state["config"]["modules"]["canvas"] = True
+                        if preset_n in PRESETS:
+                            state["config"]["theme"] = {"preset": preset_n, **copy.deepcopy(PRESETS[preset_n])}
+                            t_low = str(state["config"].get("tenant") or "").lower()
+                            b_low = str(state["config"].get("brand") or "").lower()
+                            if "garg" not in t_low and "garg" not in b_low:
+                                state["config"]["accent"] = str(PRESETS[preset_n]["accent"])
+                        save_config(state["config"])
+                        _close_web_overlay_windows()
+                        apply_theme(
+                            resolve_theme_dict(state["config"]),
+                            sync_live_file=True,
+                            brand_info=resolve_brand_info(state["config"]),
+                            force_reload=True,
+                        )
+                        apply_topbar_mode(state["config"], reload_services=True)
+                        apply_monitor_reserved_for_cfg(state["config"])
+                        state["modules"] = reconcile_modules(state["config"])
+                        if resolved in ("hearth", "aitheros"):
+                            _poke_hearth_desktop("reload")
+                        watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
+                        if DARKGLASS_LIVE_JSON.is_file():
+                            watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
+                        body = {**get_progression_stage_status(state["config"]), "modules": state["modules"]}
+                        self._send(200, json.dumps(body).encode())
                 elif path == "/reload":
                     state["config"] = load_config()
                     apply_theme(resolve_theme_dict(state["config"]), sync_live_file=False, brand_info=resolve_brand_info(state["config"]))
@@ -3528,12 +3717,20 @@ def apply_layout_command(
             except Exception:
                 pass
             _close_embed_taskbar_windows()
-            # Zen Mode is truly Clean Fullscreen — unified 32px top bar owns windows, launcher, Wi-Fi & clock.
+            # Zen Mode IS distraction-free single Waybar + real transparent https://aitherium.com/os/?mode=overlay
             apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
+            is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
+            if is_real_home:
+                apply_overlay_command("web", cfg_path=cfg_path, home=eff_home, live=True)
             if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean fullscreen + unified top bar · Super+Shift+A to return to Command"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Distraction-free single bar + aitherium.com/os/?mode=overlay · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
+            is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
+            if is_real_home:
+                _close_web_overlay_windows()
             cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
+            use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
+            has_hearth_bin = (HOME / ".local/bin/awnix-hearth-desktop").exists()
             if shutil.which("systemctl"):
                 if eff_mode == "single":
                     subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3545,10 +3742,16 @@ def apply_layout_command(
                 elif cur_shell in ("hearth", "family", "seed", "aither-hearth"):
                     subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif has_hearth_bin and not use_legacy_cairo:
+                    # Stage 2 (AitherOS Pro): keep living seed backdrop alive underneath MMO hotbar/rails
+                    subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if cur_shell in ("hearth", "family", "seed", "aither-hearth", "aitheros") and has_hearth_bin and not use_legacy_cairo:
+                _poke_hearth_desktop("reload")
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
             if cur_shell in ("hearth", "family", "seed", "aither-hearth"):
@@ -3800,19 +4003,85 @@ def launch_uprize_native_stack(
     return launched
 
 
-def _poke_os_overlay(command: str) -> Optional[str]:
-    """Send a fast control command to the live awnix-os-overlay Unix socket if running."""
-    sock_p = RT_DIR / "awnix-os-overlay.sock"
-    if not sock_p.exists():
-        return None
+def _query_web_overlay_status(timeout: float = 0.6) -> Dict[str, Any]:
+    """Read live status of the real Electron `aitherium.com/os/?mode=overlay` window via awdesk :47931."""
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.4)
-            s.connect(str(sock_p))
-            s.sendall((command.strip() + "\n").encode("utf-8"))
-            return s.recv(4096).decode("utf-8", errors="ignore").strip() or "ok"
-    except OSError:
-        return None
+        with urllib.request.urlopen("http://127.0.0.1:47931/desktop/status", timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore") or "{}")
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _list_web_overlay_window_addrs(env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Return Hyprland addresses of any open Electron `aitherium.com/os/?mode=overlay` windows."""
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        clients = json.loads(
+            subprocess.check_output(
+                ["hyprctl", "clients", "-j"],
+                env=env or _hypr_env(),
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ) or "[]"
+        )
+        addrs: List[str] = []
+        for cl in clients:
+            if not isinstance(cl, dict) or not cl.get("mapped"):
+                continue
+            if str(cl.get("class") or "").lower() != "desk":
+                continue
+            it = str(cl.get("initialTitle") or "")
+            tt = str(cl.get("title") or "")
+            if "Aitheros Online" in it or "Aitheros Online" in tt or tt.startswith("AitherOS — "):
+                addr = str(cl.get("address") or "").strip()
+                if addr.startswith("0x"):
+                    addrs.append(addr)
+        return addrs
+    except Exception:
+        return []
+
+
+def _close_web_overlay_windows(env: Optional[Dict[str, str]] = None) -> int:
+    """Cleanly hide/close any visible Electron `aitherium.com/os/?mode=overlay` windows on Hyprland."""
+    h_env = env or _hypr_env()
+    addrs = _list_web_overlay_window_addrs(h_env)
+    if not addrs or not shutil.which("hyprctl"):
+        return 0
+    for addr in addrs:
+        subprocess.run(
+            ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+            env=h_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return len(addrs)
+
+
+def _is_bottom_taskbar_running(env: Optional[Dict[str, str]] = None) -> bool:
+    """True when the real `awcopilot` `/embed/taskbar` bottom dock (`awnix-shell-mode --bottom-dock`) is active."""
+    if _proc_running(r"awnix-shell-mode --bottom-dock"):
+        return True
+    if shutil.which("hyprctl"):
+        try:
+            clients = json.loads(
+                subprocess.check_output(
+                    ["hyprctl", "clients", "-j"],
+                    env=env or _hypr_env(),
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.8,
+                ) or "[]"
+            )
+            for cl in clients:
+                if isinstance(cl, dict) and "embed_taskbar" in str(cl.get("class") or "").lower():
+                    return True
+        except Exception:
+            pass
+    return False
 
 
 def apply_overlay_command(
@@ -3822,14 +4091,81 @@ def apply_overlay_command(
     home: Optional[Path] = None,
     live: bool = True,
 ) -> Dict[str, Any]:
-    """Control the AitherOS Living Desktop Overlay (native Wayland LayerShell TOP + full aitherium.com/os web hologram)."""
+    """Control the REAL `aitherium.com/os/?mode=overlay` living overlay (via awdesk :47931) & `/embed/taskbar` bottom dock.
+
+    Never spawns any invented GTK4 top-center floating pill bar.
+    """
     h = home or HOME
     lbin = h / ".local" / "bin"
     act = (action or "toggle").strip().lower()
-    if act == "on":
-        act = "show"
-    elif act == "off":
+    if act in ("on", "show", "expand"):
+        act = "web"
+    elif act in ("off", "collapse"):
         act = "hide"
+    elif act == "taskbar-toggle":
+        act = "taskbar"
+
+    if act in ("taskbar", "taskbar-on", "taskbar-off"):
+        cur_up = _is_bottom_taskbar_running() if live else False
+        want_on = (act == "taskbar-on") or (act == "taskbar" and not cur_up)
+        with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
+            cfg = load_config(cfg_path)
+            cfg["modules"]["bottom_dock"] = want_on
+            if want_on:
+                cfg["bottom_dock_user_enabled"] = True
+                cfg.pop("bottom_dock_user_disabled", None)
+            else:
+                cfg.pop("bottom_dock_user_enabled", None)
+                cfg["bottom_dock_user_disabled"] = True
+            save_config(cfg, cfg_path)
+        if not live:
+            return {"ok": True, "mode": "taskbar", "action": act, "taskbar_running": want_on}
+        _api("POST", "/config", {"modules": {"bottom_dock": want_on}})
+        if want_on:
+            sm_bin = _resolve_native_bin("awnix-shell-mode", lbin)
+            if sm_bin.exists() and not _proc_running(r"awnix-shell-mode --bottom-dock"):
+                _ensure_spawn([str(sm_bin), "--bottom-dock"], "/tmp/awnix-shell-dock.log")
+        else:
+            _close_embed_taskbar_windows()
+            apply_monitor_reserved_for_cfg(cfg)
+        return {"ok": True, "mode": "taskbar", "action": act, "taskbar_running": want_on}
+
+    if act == "status":
+        web_st = _query_web_overlay_status() if live else {}
+        ov_obj = web_st.get("overlay") if isinstance(web_st.get("overlay"), dict) else {}
+        ov_vis = (bool(ov_obj.get("visible")) or bool(_list_web_overlay_window_addrs())) if live else False
+        tb_up = _is_bottom_taskbar_running() if live else False
+        return {
+            "ok": True,
+            "mode": "web",
+            "retired_gtk_pill": True,
+            "overlay_visible": ov_vis,
+            "taskbar_running": tb_up,
+            "web": web_st,
+            "url": "https://aitherium.com/os/?mode=overlay",
+        }
+
+    if act == "hide":
+        if not live:
+            return {"ok": True, "mode": "web", "action": "hide", "visible": False}
+        closed = _close_web_overlay_windows()
+        return {"ok": True, "mode": "web", "action": "hide", "visible": False, "closed": closed}
+
+    if act == "toggle":
+        # Reconciled 4-mode model: overlay toggle toggles Zen Mode + real https://aitherium.com/os/?mode=overlay
+        if not live:
+            return {"ok": True, "mode": "web", "action": "toggle", "url": "https://aitherium.com/os/?mode=overlay"}
+        cur_cfg = load_config(cfg_path)
+        web_st = _query_web_overlay_status()
+        ov_obj = web_st.get("overlay") if isinstance(web_st.get("overlay"), dict) else {}
+        ov_visible = bool(ov_obj.get("visible")) or bool(_list_web_overlay_window_addrs())
+        if ov_visible or is_zen_mode(cur_cfg):
+            closed = _close_web_overlay_windows()
+            if is_zen_mode(cur_cfg):
+                apply_layout_command("command", cfg_path=cfg_path, home=h, live=True)
+            return {"ok": True, "mode": "web", "action": "toggle", "visible": False, "zen": False, "closed": closed}
+        apply_layout_command("zen", cfg_path=cfg_path, home=h, live=True)
+        return {"ok": True, "mode": "web", "action": "toggle", "visible": True, "zen": True, "url": "https://aitherium.com/os/?mode=overlay"}
 
     if act == "web":
         # Unlock explicit user-requested Electron Living Desktop overlay (https://aitherium.com/os/?mode=overlay)
@@ -3862,7 +4198,7 @@ def apply_overlay_command(
                 bridge_res = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
         except Exception as exc:
             bridge_res = {"ok": False, "error": str(exc)}
-        # If awdesk cached DND or refused, fall back gracefully to native overlay + direct app launch
+        # If awdesk cached DND or refused, fall back cleanly to `awdesk overlay` (never a fake GTK pill!)
         if not bridge_res.get("ok"):
             awdesk_bin = lbin / "awdesk"
             if awdesk_bin.exists():
@@ -3881,79 +4217,21 @@ def apply_overlay_command(
                         mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
                         mw = int(round((mon.get("width", 1920)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1920
                         mh = int(round((mon.get("height", 1200)) / max(0.5, float(mon.get("scale", 1.0))))) if mon else 1200
-                        clients = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
-                        for cl in clients:
-                            if str(cl.get("class") or "").lower() != "desk":
-                                continue
-                            it = str(cl.get("initialTitle") or "")
-                            tt = str(cl.get("title") or "")
-                            if "Aitheros Online" in it or "Aitheros Online" in tt or tt.startswith("AitherOS — "):
-                                addr = str(cl.get("address") or "")
-                                if addr:
-                                    subprocess.run(
-                                        [
-                                            "hyprctl", "--batch",
-                                            f"dispatch resizewindowpixel exact {mw} {mh},address:{addr}; "
-                                            f"dispatch movewindowpixel exact 0 0,address:{addr}",
-                                        ],
-                                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                                    )
+                        for addr in _list_web_overlay_window_addrs(env):
+                            subprocess.run(
+                                [
+                                    "hyprctl", "--batch",
+                                    f"dispatch resizewindowpixel exact {mw} {mh},address:{addr}; "
+                                    f"dispatch movewindowpixel exact 0 0,address:{addr}",
+                                ],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                            )
                     except Exception:
                         pass
             threading.Thread(target=_snap_web_overlay, daemon=True, name="snap-web-overlay").start()
-        return {"ok": True, "mode": "web", "allow_web_overlay": True, "bridge": bridge_res, "url": "https://aitherium.com/os/?mode=overlay"}
+        return {"ok": True, "mode": "web", "allow_web_overlay": True, "visible": True, "bridge": bridge_res, "url": "https://aitherium.com/os/?mode=overlay"}
 
-    if act == "status":
-        raw_st = _poke_os_overlay("status") if live else None
-        native_st: Dict[str, Any] = {"running": False, "visible": False}
-        if raw_st:
-            try:
-                parsed = json.loads(raw_st)
-                if isinstance(parsed, dict):
-                    native_st = {"running": True, **parsed}
-            except Exception:
-                native_st = {"running": True, "visible": True}
-        web_st: Dict[str, Any] = {}
-        if live:
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:47931/desktop/status", timeout=0.6) as r:
-                    web_st = json.loads(r.read().decode("utf-8", errors="ignore") or "{}")
-            except Exception:
-                web_st = {}
-        return {"ok": True, "mode": "native", "native": native_st, "web": web_st}
-
-    if not live:
-        return {"ok": True, "mode": "native", "action": act}
-
-    resp = _poke_os_overlay(act)
-    if resp is not None:
-        try:
-            parsed = json.loads(resp)
-            if isinstance(parsed, dict):
-                return {"ok": True, "mode": "native", "action": act, **parsed}
-        except Exception:
-            pass
-        return {"ok": True, "mode": "native", "action": act, "reply": resp}
-
-    if act in ("hide", "collapse"):
-        return {"ok": True, "mode": "native", "action": act, "running": False, "visible": False}
-
-    ov_bin = lbin / "awnix-os-overlay"
-    if not ov_bin.exists():
-        ov_bin = SCRIPT_DIR / "awnix-os-overlay"
-    if ov_bin.exists():
-        argv = [str(ov_bin), "run"] + (["--expanded"] if act == "expand" else [])
-        with open("/tmp/awnix-os-overlay.log", "ab") as lf:
-            subprocess.Popen(
-                argv,
-                env=_hypr_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=lf,
-                start_new_session=True,
-            )
-        return {"ok": True, "mode": "native", "action": act, "spawned": True, "visible": True}
-    return {"ok": False, "error": "awnix-os-overlay binary not found"}
+    return {"ok": False, "error": f"unknown overlay action: {act}"}
 
 
 def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> List[str]:
@@ -3971,7 +4249,8 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
             "awnix-window-fx.service",
         )
         for unit in units:
-            if ui_shell in ("uprizeos", "hearth") and unit == "awnix-desktop-canvas.service":
+            if unit == "awnix-desktop-canvas.service":
+                # Hearth, UprizeOS, and Stage 2 AitherOS Pro use WebKit living backdrops (not legacy Cairo canvas)
                 subprocess.run(
                     ["systemctl", "--user", "stop", unit],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -4231,21 +4510,38 @@ def apply_ui_shell(
         want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
         _sync_awdive_theme()
-        _poke_os_overlay("reload")
+        # Dismiss any Zen-mode aitherium.com/os/?mode=overlay window cleanly when entering Hearth/AitherOS/UprizeOS
+        if h.resolve() == HOME.resolve():
+            _close_web_overlay_windows()
         restarted_services = _restart_live_theme_surfaces(lbin, ui_shell=target)
+        use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
+        hearth_bg_bin = lbin / "awnix-hearth-desktop"
         if target == "aitheros":
+            # Stage 2 (AitherOS Pro · Expanded from Seed): keep awnix-hearth-desktop.service alive as the
+            # living cyan (#00e5ff) seed backdrop underneath MMO hotbar/rails, and poke reload!
             if shutil.which("systemctl"):
+                stop_u = ["awnix-uprize-desktop.service"]
+                if not use_legacy_cairo and hearth_bg_bin.exists():
+                    stop_u.append("awnix-desktop-canvas.service")
                 subprocess.run(
-                    ["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-hearth-desktop.service"],
+                    ["systemctl", "--user", "stop", *stop_u],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
-            for stale_pat in ("awnix-hearth-desktop", "awnix-uprize-desktop"):
+                if not use_legacy_cairo and hearth_bg_bin.exists():
+                    if not _unit_active("awnix-hearth-desktop.service"):
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
+            for stale_pat in ("awnix-uprize-desktop",):
                 spid = _proc_running(stale_pat)
                 if spid:
                     try:
                         os.kill(spid, signal.SIGTERM)
                     except OSError:
                         pass
+            if not use_legacy_cairo and hearth_bg_bin.exists():
+                _poke_hearth_desktop("reload")
             if (lbin / "awnix-radial").exists():
                 subprocess.run(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
@@ -4286,13 +4582,19 @@ def apply_ui_shell(
                     except OSError:
                         pass
             apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
-            hearth_bg_bin = lbin / "awnix-hearth-desktop"
             if hearth_bg_bin.exists():
                 if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
-                    subprocess.run(
-                        ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
+                    if _unit_active("awnix-hearth-desktop.service"):
+                        if _poke_hearth_desktop("reload") is None:
+                            subprocess.run(
+                                ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                            )
+                    else:
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
                 else:
                     subprocess.Popen(
                         [str(hearth_bg_bin)],
@@ -4347,14 +4649,14 @@ def apply_ui_shell(
                     )
         if shutil.which("notify-send"):
             if target == "uprizeos":
-                title = "▲ UprizeOS Desktop Theme Active"
-                body = "Full OS switched: emerald Obsidian Dark Glass, wallpaper, Waybar, GTK, terminal, hotbar, Activity radial & UprizeOS Spatial Desktop"
+                title = "▲ UprizeOS · Spatial 3D"
+                body = "Grown into UprizeOS 3D BeadSpace, Globe, emerald glass & Activity Rings"
             elif target == "hearth":
-                title = "✿ Aither Hearth (Family) Active"
-                body = "Full OS switched: warm Hearthlight amber & terracotta theme, Living Seed desktop, Waybar, GTK & 100% local family spaces"
+                title = "✿ Hearth · Home Seed"
+                body = "Warm OLED seed canvas — grows only what you ask, 100% local"
             else:
-                title = "◈ AitherOS Classic Theme Restored"
-                body = "Full OS restored: Aitherium cyan Obsidian Dark Glass, wallpaper, Waybar, GTK, hotbar & Power radial"
+                title = "◈ AitherOS · Pro Expanded"
+                body = "Same living seed expanded into AitherOS Pro with cyan cockpit, MMO hotbar & rails"
             subprocess.Popen(
                 ["notify-send", "-a", "AitherLayout", "-t", "2600", "-h", "string:x-canonical-private-synchronous:layout-theme", title, body],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -4362,6 +4664,8 @@ def apply_ui_shell(
     return {
         "ok": True,
         "ui_shell": target,
+        "stage": target,
+        "stage_info": copy.deepcopy(PROGRESSION_STAGES.get(target, PROGRESSION_STAGES["aitheros"])),
         "ui_mode": ui_mode,
         "theme_preset": preset,
         "brand": binfo.get("brand") or "AitherOS",
@@ -4371,6 +4675,46 @@ def apply_ui_shell(
         "native_stack": native_stack,
         "native_stack_plan": native_stack_plan,
     }
+
+
+def apply_progression_stage(
+    target: str,
+    *,
+    open_surface: bool = True,
+    cfg_path: Optional[Path] = None,
+    waybar_dir: Optional[Path] = None,
+    theme_dir: Optional[Path] = None,
+    src_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+    live: bool = True,
+) -> Dict[str, Any]:
+    """Step or jump along the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) progression (+ Zen)."""
+    t_norm = str(target or "next").strip().lower()
+    if t_norm == "status":
+        return get_progression_stage_status(cfg_path=cfg_path)
+    if t_norm == "zen":
+        res = apply_layout_command(
+            "zen",
+            cfg_path=cfg_path,
+            waybar_dir=waybar_dir,
+            theme_dir=theme_dir,
+            src_dir=src_dir,
+            home=home,
+            live=live,
+        )
+        return {**res, "stage": "zen", "zen_overlay_url": "https://aitherium.com/os/?mode=overlay"}
+    cur_cfg = load_config(cfg_path)
+    resolved = normalize_progression_stage(t_norm, str(cur_cfg.get("ui_shell") or "hearth"))
+    return apply_ui_shell(
+        resolved,
+        open_surface=open_surface,
+        cfg_path=cfg_path,
+        waybar_dir=waybar_dir,
+        theme_dir=theme_dir,
+        src_dir=src_dir,
+        home=home,
+        live=live,
+    )
 
 
 def main(argv: List[str]) -> int:
@@ -4387,10 +4731,24 @@ def main(argv: List[str]) -> int:
     p_ui.add_argument("shell", choices=["aitheros", "hearth", "family", "seed", "aither-hearth", "uprizeos", "uprize", "classic", "new", "activity"])
     p_ui.add_argument("--open", action="store_true", help="Open the target shell's LayerShell desktop surface (default for hearth/uprizeos)")
     p_ui.add_argument("--no-open", action="store_true", help="Switch the OS theme/shell without opening the shell desktop surface")
+    p_st = sub.add_parser("stage")
+    p_st.add_argument(
+        "target",
+        nargs="?",
+        default="status",
+        choices=["hearth", "home", "seed", "aitheros", "pro", "uprizeos", "spatial", "zen", "next", "prev", "status"],
+        help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) progression",
+    )
+    p_st.add_argument("--no-open", action="store_true", help="Switch stage config/theme without restarting surface")
     p_tui = sub.add_parser("toggle-ui")
     p_tui.add_argument("--no-open", action="store_true", help="Cycle shell themes without opening the shell desktop surface")
     p_ov = sub.add_parser("overlay")
-    p_ov.add_argument("action", nargs="?", default="toggle", choices=["toggle", "on", "off", "show", "hide", "expand", "collapse", "web", "status"])
+    p_ov.add_argument(
+        "action",
+        nargs="?",
+        default="toggle",
+        choices=["toggle", "on", "off", "show", "hide", "expand", "collapse", "web", "taskbar", "taskbar-toggle", "taskbar-on", "taskbar-off", "status"],
+    )
     p_av = sub.add_parser("set-activity-verbs")
     p_av.add_argument("state", choices=["on", "off", "toggle", "status"])
     p_tb = sub.add_parser("set-topbar")
@@ -4442,6 +4800,10 @@ def main(argv: List[str]) -> int:
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
         print(json.dumps(out, indent=2))
         return 0
+    if args.cmd == "stage":
+        out = apply_progression_stage(args.target, open_surface=not bool(getattr(args, "no_open", False)), live=True)
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
     if args.cmd == "overlay":
         out = apply_overlay_command(args.action, live=True)
         print(json.dumps(out, indent=2))

@@ -225,6 +225,8 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
         OS_OVERLAY_SERVICE,
         OS_OVERLAY_ENTRY,
         BARS_SYNC,
+        SHELL_MODE,
+        CONTROL_CENTER,
         HEARTH_WEB_DIR / "index.html",
         HEARTH_WEB_DIR / "hearth.css",
         HEARTH_WEB_DIR / "hearth.js",
@@ -238,30 +240,52 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
         assert "/run/user/1000" not in txt, f"Hardcoded /run/user/1000 in {p}"
         assert "Aether" not in txt, f"Disallowed 'Aether' spelling in {p}"
 
-    for py_surface in (HEARTH_DESKTOP, OS_OVERLAY):
-        src = py_surface.read_text(encoding="utf-8")
-        idx_preload = src.find("libgtk4-layer-shell")
-        idx_gi = src.find("import gi")
-        assert idx_preload != -1 and idx_gi != -1 and idx_preload < idx_gi
-        assert "EventSequenceState.CLAIMED" not in src
-        assert "Gtk.Application.do_shutdown(self)" in src
-        assert "super().do_shutdown()" not in src
+    # Hearth WebKit/GTK4 host preloads libgtk4-layer-shell before import gi
+    hd_src = HEARTH_DESKTOP.read_text(encoding="utf-8")
+    idx_preload = hd_src.find("libgtk4-layer-shell")
+    idx_gi = hd_src.find("import gi")
+    assert idx_preload != -1 and idx_gi != -1 and idx_preload < idx_gi
+    assert "EventSequenceState.CLAIMED" not in hd_src
+    assert "Gtk.Application.do_shutdown(self)" in hd_src
+    assert "super().do_shutdown()" not in hd_src
 
+    # Retired GTK4 top-center pill: awnix-os-overlay is a pure-stdlib thin launcher for real aitherium.com/os overlay
+    ov_src = OS_OVERLAY.read_text(encoding="utf-8")
+    assert "Gtk4LayerShell" not in ov_src
+    assert "import gi" not in ov_src
+    assert "AitherOSOverlayApp" not in ov_src
+    ov_svc = OS_OVERLAY_SERVICE.read_text(encoding="utf-8")
+    assert "ExecStart=/bin/true" in ov_svc
+    assert "[Install]" not in ov_svc
+    assert "WantedBy=" not in ov_svc
+
+    # Hearth OLED palette & WebKit number spin-button fix (#11)
     h_css = (HEARTH_WEB_DIR / "hearth.css").read_text(encoding="utf-8").lower()
     assert "#040303" in h_css
     assert "#f4a261" in h_css
     assert "#e07a5f" in h_css
+    assert "color-scheme: dark" in h_css
+    assert "-webkit-inner-spin-button" in h_css
 
-    assert "set-ui hearth --open" in SHELL_MODE.read_text(encoding="utf-8")
-    assert "overlay toggle" in SHELL_MODE.read_text(encoding="utf-8")
-    assert '"✿ Hearth"' in CONTROL_CENTER.read_text(encoding="utf-8")
-    assert '"overlay", "toggle"' in CONTROL_CENTER.read_text(encoding="utf-8")
+    # Reconciled 4-mode UI everywhere (ZERO duplicate Living Overlay / Hologram buttons)
+    sm_txt = SHELL_MODE.read_text(encoding="utf-8")
+    cc_txt = CONTROL_CENTER.read_text(encoding="utf-8")
+    hw_html = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert "set-ui hearth --open" in sm_txt
+    assert "✿ Hearth" in sm_txt and "◈ AitherOS" in sm_txt and "▲ UprizeOS" in sm_txt and "✦ Zen Mode" in sm_txt
+    assert "aitherium.com/os/?mode=overlay" in sm_txt
+    assert '"✿ Hearth"' in cc_txt and "✦ Zen Mode" in cc_txt
+    for surface_txt in (sm_txt, cc_txt, hw_html):
+        assert "Living Overlay" not in surface_txt
+        assert "Full aitherium.com/os Hologram" not in surface_txt
+
     assert "hearth-desktop" in PALETTE.read_text(encoding="utf-8")
     fc_txt = FLEET_CHECKIN.read_text(encoding="utf-8")
     assert "awnix-hearth-desktop" in fc_txt
     assert "awnix-os-overlay" in fc_txt
     assert "awnix_hearth_telemetry.py" in fc_txt
     assert "hearth-web" in fc_txt
+    assert '("awnix-os-overlay.service"' not in fc_txt
     assert "Aitheros Online" in CORE_APPS_CONF.read_text(encoding="utf-8")
     assert "initialTitle:^(.*Aitheros Online.*)$" in CORE_APPS_CONF.read_text(encoding="utf-8")
     assert "move 0 0" in CORE_APPS_CONF.read_text(encoding="utf-8")
@@ -550,72 +574,97 @@ def test_bars_sync_reboot_safe_in_hearth_mode(tmp_path: Path, monkeypatch):
     assert "f4a261" in wb_css.lower()
 
 
-def test_os_overlay_start_hidden_socket_telemetry_and_theme_reload(tmp_path: Path):
-    ov = _load_mod("awnix_os_overlay_extended_test", OS_OVERLAY)
+def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, monkeypatch):
+    ad = _load_mod("aither_desktop_progression_test", AITHER_DESKTOP)
+    hd = _load_mod("awnix_hearth_profile_test", HEARTH_DESKTOP)
+    ov = _load_mod("awnix_os_overlay_thin_test", OS_OVERLAY)
+    bs = _load_mod("awnix_bars_sync_progression_test", BARS_SYNC)
 
-    # 1. --start-hidden CLI flag and systemd service unit
-    parsed = ov.parse_args(["run", "--start-hidden"])
-    assert parsed.action == "run" and parsed.start_hidden is True
-    svc_txt = OS_OVERLAY_SERVICE.read_text(encoding="utf-8")
-    assert "awnix-os-overlay run --start-hidden" in svc_txt
+    # 1. Retired GTK4 top-center pill exits cleanly without drawing anything
+    r_run = subprocess.run([sys.executable, str(OS_OVERLAY), "run", "--start-hidden"], capture_output=True, text=True, check=False)
+    assert r_run.returncode == 0, r_run.stderr
+    run_payload = json.loads(r_run.stdout)
+    assert run_payload["ok"] is True and run_payload["retired_gtk_pill"] is True
+    assert ov.build_real_overlay_command("web", home=tmp_path)[-2:] == ["overlay", "web"]
+    assert ov.build_taskbar_command("on", home=tmp_path)[-1] == "--bottom-dock"
 
-    # 2. Control socket protocol (status/show/expand/reload/hide)
-    sock_path = tmp_path / "overlay.sock"
-    state = {"visible": False, "expanded": False, "reloaded": 0}
+    # 2. Progression stages & adaptive Hearth -> AitherOS cyan -> UprizeOS emerald -> Zen cycle
+    assert ad.normalize_progression_stage("home") == "hearth"
+    assert ad.normalize_progression_stage("pro") == "aitheros"
+    assert ad.normalize_progression_stage("spatial") == "uprizeos"
+    assert ad.normalize_progression_stage("next", current_shell="hearth") == "aitheros"
+    assert ad.normalize_progression_stage("next", current_shell="aitheros") == "uprizeos"
+    assert ad.normalize_progression_stage("prev", current_shell="aitheros") == "hearth"
 
-    def _handle(cmd: str) -> str:
-        c = cmd.strip().lower()
-        if c == "show":
-            state["visible"] = True
-        elif c == "hide":
-            state["visible"] = False
-            state["expanded"] = False
-        elif c == "expand":
-            state["visible"] = True
-            state["expanded"] = True
-        elif c == "reload":
-            state["reloaded"] += 1
-        return json.dumps({"ok": True, "cmd": c, **state})
-
-    srv = ov._OverlaySocketServer(_handle, sock_path=sock_path)
-    srv.start()
-    try:
-        r0 = json.loads(ov.send_overlay_cmd("status", sock_path=sock_path) or "{}")
-        assert r0["ok"] is True and r0["visible"] is False
-        r1 = json.loads(ov.send_overlay_cmd("expand", sock_path=sock_path) or "{}")
-        assert r1["visible"] is True and r1["expanded"] is True
-        r2 = json.loads(ov.send_overlay_cmd("reload", sock_path=sock_path) or "{}")
-        assert r2["reloaded"] == 1
-        r3 = json.loads(ov.send_overlay_cmd("hide", sock_path=sock_path) or "{}")
-        assert r3["visible"] is False
-    finally:
-        srv.stop()
-
-    # 3. Telemetry HUD badges + Hearth inline prompt submission
-    badges_live = ov.format_overlay_telemetry_badges({
-        "active_agents": 2,
-        "agent_summary": {"inflight": 1, "registered": ["aither", "hearth"], "desk_phase": "active"},
-        "active_tier_label": "AitherZeal",
-        "active_tier_params": "35B",
-        "router_ready": True,
-        "awzeal_ready": True,
-        "decisions_open": 3,
-        "mesh_connected": True,
-        "online_peers": 2,
-        "total_peers": 4,
-    })
-    assert "1 active" in badges_live["agent_label"] and badges_live["agent_cls"] == "live"
-    assert "35B" in badges_live["model_label"] and badges_live["model_cls"] == "tier"
-    assert "3" in badges_live["dec_label"] and badges_live["dec_cls"] == "warn"
-
-    plan_hearth = ov.plan_prompt_submission("weekly family grocery list", ui_shell="hearth", popout_app=True, home=tmp_path)
-    assert len(plan_hearth) == 2
-    assert "--grow" in plan_hearth[0]
-    assert "spawn" in plan_hearth[1]
-
-    # 4. Theme reload across Hearth / AitherOS / UprizeOS
+    cfg_p = tmp_path / ".config" / "awnix" / "desktop.json"
+    wb_dir = tmp_path / ".config" / "waybar"
     th_dir = tmp_path / ".config" / "awnix" / "theme"
-    th_dir.mkdir(parents=True)
+    (tmp_path / ".config" / "hypr" / "conf.d").mkdir(parents=True)
+    (tmp_path / ".config" / "swaylock").mkdir(parents=True)
+    (tmp_path / ".config" / "Desk").mkdir(parents=True)
+    (tmp_path / ".aither").mkdir(parents=True)
+
+    # Stage 1: Hearth (Home · Seed) — warm amber #f4a261, bottom_pad 0
+    ad.apply_ui_shell("hearth", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
+    prof_h = hd.load_active_shell_profile(home=tmp_path)
+    assert prof_h["stage"] == "hearth"
+    assert prof_h["tier"] == "Home"
+    assert prof_h["palette"]["primary"].lower() == "#f4a261"
+    assert prof_h["bottom_pad"] == 0
+
+    # Stage 2: AitherOS (Pro · Expanded from Seed) — cyan #00e5ff, bottom_pad 64 clearing MMO hotbar
+    ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
+    prof_a = hd.load_active_shell_profile(home=tmp_path)
+    assert prof_a["stage"] == "aitheros"
+    assert prof_a["tier"] == "Pro"
+    assert prof_a["palette"]["primary"].lower() == "#00e5ff"
+    assert prof_a["bottom_pad"] == 64
+
+    # Stage 3: UprizeOS (Spatial · 3D) — emerald transition
+    ad.apply_ui_shell("uprizeos", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
+    prof_u = hd.load_active_shell_profile(home=tmp_path)
+    assert prof_u["stage"] == "uprizeos"
+    assert prof_u["tier"] == "Spatial"
+    assert prof_u["palette"]["primary"].lower() == "#34d399"
+
+    # 3. awnix-bars-sync Stage 2 (AitherOS Pro) keeps living seed alive and stops legacy Cairo whiteboard
+    (tmp_path / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".local" / "bin" / "awnix-hearth-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(bs.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("systemctl", "pkill", "hyprctl") else None)
+    monkeypatch.setattr(bs.subprocess, "run", lambda argv, **kw: None)
+    monkeypatch.setattr(bs, "_clear_bottom_reserve", lambda monitor_name=None: None)
+    monkeypatch.setattr(bs, "_terminate_stray_processes", lambda pats: [])
+    aith_actions = bs.sync_boot_surfaces(
+        {"ui_shell": "aitheros", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "AitherOS"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-hearth-desktop.service" in aith_actions["started_units"]
+    assert "awnix-desktop-canvas.service" in aith_actions["stopped_units"]
+    assert "awnix-os-overlay.service" in aith_actions["stopped_units"]
+
+    zen_actions = bs.sync_boot_surfaces(
+        {"ui_shell": "hearth", "is_zen": True, "top_bar_mode": "dual", "canvas_enabled": True, "brand": "Hearth"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-hearth-desktop.service" in zen_actions["stopped_units"]
+    assert "awnix-mmo-hotbar.service" in zen_actions["stopped_units"]
+    assert "awnix-hearth-desktop.service" not in zen_actions["started_units"]
+
+    up_actions = bs.sync_boot_surfaces(
+        {"ui_shell": "uprizeos", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "UprizeOS"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-hearth-desktop.service" in up_actions["stopped_units"]
+    assert "awnix-uprize-desktop.service" in up_actions["started_units"]
+
+    # 4. Theme loading in awnix-os-overlay across Hearth / AitherOS / UprizeOS
     for shell, accent, glyph in (
         ("hearth", "#f4a261", "✿"),
         ("aitheros", "#00e5ff", "◈"),
@@ -652,4 +701,4 @@ def test_fleet_checkin_manifest_includes_hearth_web_and_telemetry(tmp_path: Path
     triggers = dict(fc.ACTIVE_UNIT_RESTART_TRIGGERS)
     assert "awnix_hearth_telemetry.py" in triggers["awnix-hearth-desktop.service"]
     assert "hearth-web" in triggers["awnix-hearth-desktop.service"]
-    assert "awnix_hearth_telemetry.py" in triggers["awnix-os-overlay.service"]
+    assert "awnix-os-overlay.service" not in triggers

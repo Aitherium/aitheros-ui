@@ -899,6 +899,136 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = 
     }
 
 
+SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "stage": "hearth",
+        "label": "Hearth",
+        "tier": "Home",
+        "subtitle": "Start with a seed",
+        "bottom_pad": 0,
+        "palette": {
+            "bg_void": "#040303",
+            "bg_mid": "#0a0605",
+            "bg_center": "#130b07",
+            "primary": "#f4a261",
+            "secondary": "#e07a5f",
+            "highlight": "#ffcf5c",
+            "card_bg": "rgba(13, 10, 8, 0.90)",
+        },
+    },
+    "aitheros": {
+        "stage": "aitheros",
+        "label": "AitherOS",
+        "tier": "Pro",
+        "subtitle": "Expanded Command",
+        "bottom_pad": 64,
+        "palette": {
+            "bg_void": "#05070c",
+            "bg_mid": "#060c14",
+            "bg_center": "#091826",
+            "primary": "#00e5ff",
+            "secondary": "#8b5cf6",
+            "highlight": "#67f0ff",
+            "card_bg": "rgba(9, 14, 24, 0.90)",
+        },
+    },
+    "uprizeos": {
+        "stage": "uprizeos",
+        "label": "UprizeOS",
+        "tier": "Spatial",
+        "subtitle": "3D Workspace",
+        "bottom_pad": 64,
+        "palette": {
+            "bg_void": "#030508",
+            "bg_mid": "#040c0d",
+            "bg_center": "#061a16",
+            "primary": "#34d399",
+            "secondary": "#38bdf8",
+            "highlight": "#6ee7b7",
+            "card_bg": "rgba(8, 16, 18, 0.90)",
+        },
+    },
+    "zen": {
+        "stage": "zen",
+        "label": "Zen Mode",
+        "tier": "Zen",
+        "subtitle": "aitherium.com/os/?mode=overlay",
+        "bottom_pad": 0,
+        "palette": {
+            "bg_void": "#040303",
+            "bg_mid": "#0a0605",
+            "bg_center": "#130b07",
+            "primary": "#f4a261",
+            "secondary": "#e07a5f",
+            "highlight": "#ffcf5c",
+            "card_bg": "rgba(13, 10, 8, 0.90)",
+        },
+    },
+}
+
+
+def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read live ui_shell & theme palette from desktop.json / darkglass-live.json."""
+    h = home or Path.home()
+    desk_p = h / ".config" / "awnix" / "desktop.json"
+    dg_p = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
+
+    desk_obj: Dict[str, Any] = {}
+    dg_obj: Dict[str, Any] = {}
+    mtimes: List[float] = []
+
+    for p, target in ((desk_p, desk_obj), (dg_p, dg_obj)):
+        if p.is_file():
+            try:
+                mtimes.append(p.stat().st_mtime)
+                raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(raw, dict):
+                    target.update(raw)
+            except Exception:
+                pass
+
+    layout_mode = str(desk_obj.get("layout_mode") or "").strip().lower()
+    desk_shell = str(desk_obj.get("ui_shell") or "").strip().lower()
+    dg_shell = str(dg_obj.get("ui_shell") or "").strip().lower()
+
+    if layout_mode == "zen":
+        stage = "zen"
+    elif desk_shell in SHELL_PROFILES:
+        stage = desk_shell
+    elif dg_shell in SHELL_PROFILES:
+        stage = dg_shell
+    else:
+        stage = "hearth"
+
+    base = SHELL_PROFILES[stage]
+    palette = dict(base["palette"])
+
+    # In AitherOS Pro mode, honor custom Theme Studio accents if explicitly active
+    if stage == "aitheros":
+        dg_accent = str(dg_obj.get("accent") or "").strip()
+        dg_sec = str(dg_obj.get("accent_secondary") or "").strip()
+        if dg_accent.startswith("#") and len(dg_accent) == 7 and dg_accent.lower() != "#f4a261":
+            palette["primary"] = dg_accent
+        if dg_sec.startswith("#") and len(dg_sec) == 7 and dg_sec.lower() != "#e07a5f":
+            palette["secondary"] = dg_sec
+
+    # Respect actual mmo_hotbar visibility for bottom clearance
+    bottom_pad = int(base["bottom_pad"])
+    mods = desk_obj.get("modules")
+    if stage == "aitheros" and isinstance(mods, dict) and mods.get("mmo_hotbar") is False:
+        bottom_pad = 0
+
+    return {
+        "stage": stage,
+        "label": base["label"],
+        "tier": base["tier"],
+        "subtitle": base["subtitle"],
+        "bottom_pad": bottom_pad,
+        "palette": palette,
+        "mtime": round(max(mtimes), 3) if mtimes else 0.0,
+    }
+
+
 def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Optional[List[str]]:
     """Map allowlisted Hearth UI actions to safe argv lists (zero arbitrary shell execution)."""
     act = str(action or "").strip().lower()
@@ -1056,18 +1186,11 @@ class HearthLocalWebServer:
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/" if self.port else ""
 
+    def _active_shell_profile(self) -> Dict[str, Any]:
+        return load_active_shell_profile(self.home)
+
     def _active_theme_id(self) -> str:
-        h = self.home or Path.home()
-        dg = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
-        if dg.is_file():
-            try:
-                obj = json.loads(dg.read_text(encoding="utf-8", errors="ignore"))
-                shell = str(obj.get("ui_shell") or "").strip().lower()
-                if shell in ("aitheros", "hearth", "zen", "uprizeos"):
-                    return shell
-            except Exception:
-                pass
-        return "hearth"
+        return str(self._active_shell_profile().get("stage") or "hearth")
 
     def _collect_spaces_map(self, cards: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
@@ -1181,6 +1304,7 @@ class HearthLocalWebServer:
                         st = load_seed_state(outer.state_path)
                         spaces = outer._collect_spaces_map(st.get("cards") or [])
                     snap = collect_hearth_snapshot()
+                    profile = outer._active_shell_profile()
                     self._send_json({
                         "ok": True,
                         "schema": st.get("schema", 2),
@@ -1188,13 +1312,15 @@ class HearthLocalWebServer:
                         "cards": st.get("cards") or [],
                         "spaces": spaces,
                         "telemetry": snap,
-                        "active_theme": outer._active_theme_id(),
+                        "active_theme": profile["stage"],
+                        "shell_profile": profile,
                     })
                     return
 
                 if path_clean == "/api/telemetry":
                     snap = collect_hearth_snapshot()
-                    self._send_json({"ok": True, "telemetry": snap})
+                    profile = outer._active_shell_profile()
+                    self._send_json({"ok": True, "telemetry": snap, "shell_profile": profile})
                     return
 
                 if path_clean == "/api/spaces":
@@ -1596,7 +1722,8 @@ if _WEBKIT_AVAILABLE:
             elif cmd == "focus-prompt":
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("focus-prompt"), False)[1])
             elif cmd == "reload":
-                GLib.idle_add(lambda: (self._dispatch_js_cmd("reload"), False)[1])
+                prof = load_active_shell_profile()
+                GLib.idle_add(lambda p=prof: (self._dispatch_js_cmd("reload", "", {"shell_profile": p}), False)[1])
             elif cmd == "quit":
                 GLib.idle_add(lambda: (self.quit(), False)[1])
 
@@ -1659,8 +1786,9 @@ if _WEBKIT_AVAILABLE:
                 user_content_manager=ucm,
                 settings=settings,
             )
+            init_prof = load_active_shell_profile()
             rgba = Gdk.RGBA()
-            rgba.parse("#040303")
+            rgba.parse(str(init_prof["palette"].get("bg_void") or "#040303"))
             webview.set_background_color(rgba)
             webview.set_hexpand(True)
             webview.set_vexpand(True)
@@ -1682,12 +1810,29 @@ if _WEBKIT_AVAILABLE:
             self.win = win
             self.webview = webview
 
+            last_profile_sig: List[Any] = [None]
+
+            def _watch_shell_theme() -> bool:
+                prof = load_active_shell_profile()
+                sig = (prof["stage"], prof["bottom_pad"], prof["mtime"])
+                if last_profile_sig[0] is None:
+                    last_profile_sig[0] = sig
+                elif sig != last_profile_sig[0]:
+                    last_profile_sig[0] = sig
+                    if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                        rgba_bg = Gdk.RGBA()
+                        if rgba_bg.parse(str(prof["palette"].get("bg_void") or "#040303")):
+                            self.webview.set_background_color(rgba_bg)
+                        self._dispatch_js_cmd("shell", prof["stage"], {"shell_profile": prof})
+                return True
+
             def _push_telemetry() -> bool:
                 def _worker() -> None:
                     snap = collect_hearth_snapshot()
+                    prof = load_active_shell_profile()
                     def _apply() -> bool:
                         if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
-                            self._dispatch_js_cmd("telemetry", "", {"telemetry": snap})
+                            self._dispatch_js_cmd("telemetry", "", {"telemetry": snap, "shell_profile": prof})
                         return False
                     GLib.idle_add(_apply)
                 threading.Thread(target=_worker, daemon=True).start()
@@ -1695,6 +1840,7 @@ if _WEBKIT_AVAILABLE:
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
+            GLib.timeout_add(1200, _watch_shell_theme)
             GLib.timeout_add(4500, _push_telemetry)
             webview.load_uri(self._local_url)
             win.present()
@@ -2487,7 +2633,7 @@ if _GTK_AVAILABLE:
             menu_btn = Gtk.MenuButton()
             menu_btn.add_css_class("hearth-local-badge")
             menu_btn.set_label("● On this PC ▾")
-            menu_btn.set_tooltip_text("Seed actions, AitherMesh models, Living Overlay & desktop themes")
+            menu_btn.set_tooltip_text("Seed actions, AitherMesh models & workspace modes")
 
             pop = Gtk.Popover()
             pop.add_css_class("hearth-pop")
@@ -2505,11 +2651,10 @@ if _GTK_AVAILABLE:
             _pop_act("◈ AitherMesh & Models", lambda: self.set_scene("mesh" if self.state.get("scene") != "mesh" else ("cards" if self.state.get("cards") else "seed")))
             _pop_act("✿ Plant Starter Family Spaces", self._plant_starters)
             _pop_act("◎ Reset to Empty Seed", self._reset_to_seed)
-            _pop_act("◎ Toggle Living Overlay", lambda: _spawn_detached(resolve_hearth_action("overlay.toggle") or []))
-            _pop_act("↗ Full aitherium.com/os Hologram", lambda: _spawn_detached(resolve_hearth_action("overlay.web") or []))
-            _pop_act("◈ Switch to AitherOS", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
-            _pop_act("✦ Switch to Zen Mode", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
-            _pop_act("▲ Switch to UprizeOS", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
+            _pop_act("✿ Hearth (Home · Seed)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "hearth"}) or []))
+            _pop_act("◈ AitherOS (Pro · Expand)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
+            _pop_act("▲ UprizeOS (Spatial · 3D)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
+            _pop_act("✦ Zen Mode (aitherium.com/os)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
             pop.set_child(pop_box)
             menu_btn.set_popover(pop)
             bot.append(menu_btn)

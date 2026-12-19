@@ -1,4 +1,4 @@
-/* Aither Hearth — Living Seed Canvas & Interactive Spaces Engine */
+/* Aither Hearth — Theme-Adaptive Living Seed Canvas (Home <-> Pro <-> Spatial) */
 (() => {
   "use strict";
 
@@ -11,8 +11,71 @@
     cream: "#fffaf5",
   };
 
+  const STAGE_THEMES = {
+    hearth: {
+      stage: "hearth",
+      bgCenter: "#130b07",
+      bgMid: "#0a0605",
+      bgOuter: "#050403",
+      bgVoid: "#040303",
+      pri: [244, 162, 97],
+      sec: [224, 122, 95],
+      hi: [255, 207, 92],
+      coreWhite: [255, 253, 244],
+      dot: [244, 178, 114],
+      hexPri: "#f4a261",
+      hexSec: "#e07a5f",
+      hexHi: "#ffcf5c",
+      bottomPad: 0,
+    },
+    aitheros: {
+      stage: "aitheros",
+      bgCenter: "#091826",
+      bgMid: "#060c14",
+      bgOuter: "#05080f",
+      bgVoid: "#05070c",
+      pri: [0, 229, 255],
+      sec: [139, 92, 246],
+      hi: [103, 240, 255],
+      coreWhite: [240, 252, 255],
+      dot: [72, 214, 248],
+      hexPri: "#00e5ff",
+      hexSec: "#8b5cf6",
+      hexHi: "#67f0ff",
+      bottomPad: 64,
+    },
+    uprizeos: {
+      stage: "uprizeos",
+      bgCenter: "#061a16",
+      bgMid: "#040c0d",
+      bgOuter: "#030609",
+      bgVoid: "#030508",
+      pri: [52, 211, 153],
+      sec: [56, 189, 248],
+      hi: [110, 231, 183],
+      coreWhite: [238, 255, 248],
+      dot: [74, 222, 168],
+      hexPri: "#34d399",
+      hexSec: "#38bdf8",
+      hexHi: "#6ee7b7",
+      bottomPad: 64,
+    },
+  };
+
+  function hexToRgbTuple(hex, fallback) {
+    const s = String(hex || "").trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{6}$/.test(s)) {
+      return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+    }
+    return fallback;
+  }
+
+  function rgbaStr(rgb, alpha) {
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Number(alpha).toFixed(3)})`;
+  }
+
   const STUDY_COLORS = {
-    0: "rgba(255, 245, 235, 0.045)",
+    0: "rgba(255, 255, 255, 0.045)",
     1: "rgba(244, 162, 97, 0.88)",
     2: "rgba(224, 122, 95, 0.88)",
     3: "rgba(255, 207, 92, 0.88)",
@@ -25,6 +88,7 @@
     spaces: {},
     telemetry: null,
     activeTheme: "hearth",
+    shellProfile: null,
     focusedCardId: null,
     busyGrowing: false,
     headlineOverride: null,
@@ -54,6 +118,7 @@
     btnLocalMenu: document.getElementById("btn-local-menu"),
     localPopover: document.getElementById("local-popover"),
     localBadgeText: document.getElementById("local-badge-text"),
+    stageToggle: document.getElementById("stage-toggle"),
     promptForm: document.getElementById("prompt-form"),
     promptInput: document.getElementById("prompt-input"),
     promptSend: document.getElementById("prompt-send"),
@@ -65,6 +130,9 @@
     w: window.innerWidth,
     h: window.innerHeight,
     dpr: Math.min(window.devicePixelRatio || 1, 2),
+    bottomPad: 0,
+    theme: { ...STAGE_THEMES.hearth },
+    themeSig: "hearth:0:#f4a261",
     t: 0,
     lastTs: performance.now(),
     dotCache: null,
@@ -80,10 +148,9 @@
       prog: 0,
     },
     shockwaves: [],
-    constructions: [], // { cardId, rect, startedAt, duration, motes: [...] }
+    constructions: [], // { cardId, startedAt, duration, motes: [...] }
     swarmMotes: [],
     cardRects: new Map(), // cardId -> {x, y, w, h} in viewport coords
-    tetherPulses: [],
   };
 
   const ctx = dom.canvas.getContext("2d", { alpha: false });
@@ -160,9 +227,148 @@
     return "seed";
   }
 
+  // --- Theme-Adaptive Shell Profile (Hearth Home <-> AitherOS Pro <-> UprizeOS Spatial) ---
+  function applyShellProfile(profile) {
+    if (!profile || typeof profile !== "object") return;
+    const rawStage = String(profile.stage || "hearth").toLowerCase();
+    const base = STAGE_THEMES[rawStage] || STAGE_THEMES.hearth;
+    const pal = profile.palette || {};
+    const bottomPad = Number.isFinite(Number(profile.bottom_pad)) ? Number(profile.bottom_pad) : base.bottomPad;
+
+    const hexPri = pal.primary || base.hexPri;
+    const hexSec = pal.secondary || base.hexSec;
+    const hexHi = pal.highlight || base.hexHi;
+    const pri = hexToRgbTuple(hexPri, base.pri);
+    const sec = hexToRgbTuple(hexSec, base.sec);
+    const hi = hexToRgbTuple(hexHi, base.hi);
+
+    const nextSig = `${rawStage}:${bottomPad}:${hexPri}:${hexSec}`;
+    state.shellProfile = profile;
+    state.activeTheme = rawStage;
+
+    const shellAttr = rawStage === "aitheros" || rawStage === "uprizeos" ? rawStage : "hearth";
+    dom.body.dataset.shell = shellAttr;
+    document.documentElement.style.setProperty("--shell-bottom-pad", `${bottomPad}px`);
+
+    if (rawStage === "aitheros" && pal.primary) {
+      document.documentElement.style.setProperty("--amber", hexPri);
+      document.documentElement.style.setProperty("--accent-rgb", pri.join(", "));
+      document.documentElement.style.setProperty("--terracotta", hexSec);
+      document.documentElement.style.setProperty("--sec-rgb", sec.join(", "));
+    } else {
+      document.documentElement.style.removeProperty("--amber");
+      document.documentElement.style.removeProperty("--accent-rgb");
+      document.documentElement.style.removeProperty("--terracotta");
+      document.documentElement.style.removeProperty("--sec-rgb");
+    }
+
+    anim.bottomPad = bottomPad;
+    anim.theme = {
+      ...base,
+      bgCenter: pal.bg_center || base.bgCenter,
+      bgMid: pal.bg_mid || base.bgMid,
+      bgVoid: pal.bg_void || base.bgVoid,
+      pri,
+      sec,
+      hi,
+      hexPri,
+      hexSec,
+      hexHi,
+      bottomPad,
+    };
+
+    updateStageControls();
+    updateHeadline();
+
+    if (nextSig !== anim.themeSig) {
+      anim.themeSig = nextSig;
+      rebuildDotCache();
+      requestAnimationFrame(() => layoutCardsInStage());
+    }
+  }
+
+  function updateStageControls() {
+    const active = state.activeTheme || "hearth";
+    document.querySelectorAll(".stage-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.stage === active);
+    });
+    document.querySelectorAll(".pop-mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.shell === active);
+    });
+  }
+
+  function switchWorkspaceMode(target) {
+    const t = String(target || "").toLowerCase();
+    if (!["hearth", "aitheros", "uprizeos", "zen"].includes(t)) return;
+    if (t === state.activeTheme && t !== "zen") return;
+
+    const sc = effectiveScene();
+    const origin = sc === "seed"
+      ? { x: anim.w * 0.5, y: seedCenterY() }
+      : seedSoilPos();
+
+    if (t === "aitheros") {
+      spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
+      spawnShockwave(origin.x, origin.y, 170, STAGE_THEMES.aitheros.sec);
+      applyShellProfile({
+        stage: "aitheros",
+        bottom_pad: 64,
+        palette: {
+          bg_void: "#05070c",
+          bg_mid: "#060c14",
+          bg_center: "#091826",
+          primary: "#00e5ff",
+          secondary: "#8b5cf6",
+          highlight: "#67f0ff",
+        },
+      });
+      setTemporaryHeadline("Expanding into AitherOS Pro…", 2600);
+    } else if (t === "uprizeos") {
+      spawnShockwave(origin.x, origin.y, 280, STAGE_THEMES.uprizeos.pri);
+      spawnShockwave(origin.x, origin.y, 180, STAGE_THEMES.uprizeos.sec);
+      applyShellProfile({
+        stage: "uprizeos",
+        bottom_pad: 64,
+        palette: {
+          bg_void: "#030508",
+          bg_mid: "#040c0d",
+          bg_center: "#061a16",
+          primary: "#34d399",
+          secondary: "#38bdf8",
+          highlight: "#6ee7b7",
+        },
+      });
+      setTemporaryHeadline("Growing into UprizeOS Spatial…", 2600);
+    } else if (t === "hearth") {
+      spawnShockwave(origin.x, origin.y, 220, STAGE_THEMES.hearth.hi);
+      spawnShockwave(origin.x, origin.y, 140, STAGE_THEMES.hearth.pri);
+      applyShellProfile({
+        stage: "hearth",
+        bottom_pad: 0,
+        palette: {
+          bg_void: "#040303",
+          bg_mid: "#0a0605",
+          bg_center: "#130b07",
+          primary: "#f4a261",
+          secondary: "#e07a5f",
+          highlight: "#ffcf5c",
+        },
+      });
+      setTemporaryHeadline("Returning to Hearth Seed…", 2200);
+    } else if (t === "zen") {
+      spawnShockwave(origin.x, origin.y, 210, anim.theme.hi);
+      setTemporaryHeadline("Entering Zen Mode (aitherium.com/os)…", 2200);
+    }
+
+    invokeNativeAction("shell.switch", { target: t });
+  }
+
   function updateHeadline() {
     const sc = effectiveScene();
-    let title = "An empty canvas. Nothing here until you ask.";
+    const isPro = state.activeTheme === "aitheros";
+    let title = isPro
+      ? "AitherOS Pro. Expanded from your seed."
+      : "An empty canvas. Nothing here until you ask.";
     let sub = "";
 
     if (state.headlineOverride) {
@@ -172,7 +378,9 @@
       sub = "Underneath it all: AitherMesh. Keep it 100% local for free — or reach into the mesh.";
     } else if (sc === "cards") {
       const n = state.cards.length;
-      if (n <= 2) {
+      if (isPro) {
+        title = "AitherOS Pro. Your seed, expanded.";
+      } else if (n <= 2) {
         title = "No apps inside. Agents build what you ask for.";
       } else if (n <= 4) {
         title = "The more you ask, the more it grows.";
@@ -196,6 +404,14 @@
     }
   }
 
+  function seedCenterY() {
+    return (anim.h - anim.bottomPad) * 0.48;
+  }
+
+  function seedSoilPos() {
+    return { x: 52, y: anim.h - 116 - anim.bottomPad };
+  }
+
   // --- Offscreen OLED Radial Background + Fading Dot Grid Cache ---
   function rebuildDotCache() {
     const off = document.createElement("canvas");
@@ -207,14 +423,15 @@
     const w = anim.w;
     const h = anim.h;
     const cx = w * 0.5;
-    const cy = h * 0.48;
+    const cy = seedCenterY();
     const rad = Math.max(w, h) * 0.66;
+    const th = anim.theme;
 
     const bg = octx.createRadialGradient(cx, cy, 16, cx, cy, rad);
-    bg.addColorStop(0.0, "#130b07");
-    bg.addColorStop(0.30, "#0a0605");
-    bg.addColorStop(0.68, "#050403");
-    bg.addColorStop(1.0, "#040303");
+    bg.addColorStop(0.0, th.bgCenter);
+    bg.addColorStop(0.30, th.bgMid);
+    bg.addColorStop(0.68, th.bgOuter);
+    bg.addColorStop(1.0, th.bgVoid);
     octx.fillStyle = bg;
     octx.fillRect(0, 0, w, h);
 
@@ -226,7 +443,7 @@
       for (let gy = 17; gy < h; gy += step) {
         const dist = Math.hypot(dx, gy - cy) / maxD;
         const alpha = Math.max(0.012, 0.095 * Math.pow(1 - Math.min(1, dist), 1.65));
-        octx.fillStyle = `rgba(244, 178, 114, ${alpha.toFixed(4)})`;
+        octx.fillStyle = `rgba(${th.dot[0]}, ${th.dot[1]}, ${th.dot[2]}, ${alpha.toFixed(4)})`;
         octx.beginPath();
         octx.arc(gx, gy, 0.95, 0, Math.PI * 2);
         octx.fill();
@@ -248,7 +465,6 @@
   // --- Ambient Swarm Motes Initialization ---
   function initSwarmMotes(count = 48) {
     anim.swarmMotes = [];
-    const colors = [PALETTE.gold, PALETTE.amber, PALETTE.terracotta, "#ffe9be"];
     for (let i = 0; i < count; i++) {
       anim.swarmMotes.push({
         x: Math.random() * anim.w,
@@ -257,14 +473,9 @@
         vy: (Math.random() - 0.5) * 0.45,
         r: 1.5 + Math.random() * 1.9,
         phase: Math.random() * Math.PI * 2,
-        color: colors[i % colors.length],
         targetIdx: i % 6,
       });
     }
-  }
-
-  function seedSoilPos() {
-    return { x: 52, y: anim.h - 116 };
   }
 
   // --- Firefly Planting Trigger ---
@@ -276,14 +487,14 @@
     ff.prog = 0;
   }
 
-  function spawnShockwave(x, y, maxR = 128, color = PALETTE.gold) {
+  function spawnShockwave(x, y, maxR = 128, rgb = null) {
     anim.shockwaves.push({
       x,
       y,
       r: 6,
       maxR,
-      color,
-      alpha: 0.9,
+      rgb: Array.isArray(rgb) ? rgb : anim.theme.hi,
+      alpha: 0.92,
     });
   }
 
@@ -291,14 +502,11 @@
     const soil = seedSoilPos();
     const startAt = performance.now() + delayMs;
     const motes = [];
-    const colors = [PALETTE.gold, PALETTE.amber, PALETTE.terracotta, "#fff3d6"];
     for (let i = 0; i < 12; i++) {
       motes.push({
         sx: soil.x + (Math.random() - 0.5) * 24,
         sy: soil.y - Math.random() * 48,
         angle: (i / 12) * Math.PI * 2,
-        edgePos: i / 12,
-        color: colors[i % colors.length],
         size: 2.0 + (i % 3) * 0.8,
       });
     }
@@ -315,7 +523,7 @@
     anim.swarmBoostUntil = performance.now() + 4500;
     setTemporaryHeadline("48 agents. One swarm.", 4500);
     const soil = seedSoilPos();
-    spawnShockwave(soil.x, soil.y, 150, PALETTE.amber);
+    spawnShockwave(soil.x, soil.y, 150, anim.theme.pri);
   }
 
   // --- Auto-Layout & Drag Coordinates for Interactive Cards ---
@@ -543,18 +751,18 @@
     });
     bodyEl.appendChild(list);
 
-    // Live SVG Bar Chart
     const series = [...(Array.isArray(data.history) ? data.history.slice(-5) : [240, 310, 280, 360, 330]), Math.max(40, total)];
     const maxV = Math.max(100, ...series);
     const barW = 14;
     const gap = 8;
     const svgW = series.length * (barW + gap);
+    const th = anim.theme;
     const barsSvg = series
       .map((val, i) => {
         const bh = Math.max(6, Math.round((val / maxV) * 38));
         const x = i * (barW + gap);
         const y = 42 - bh;
-        const fill = i === series.length - 1 ? PALETTE.gold : PALETTE.amber;
+        const fill = i === series.length - 1 ? th.hexHi : th.hexPri;
         const op = i === series.length - 1 ? "0.98" : "0.68";
         return `<rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${op}" />`;
       })
@@ -575,13 +783,13 @@
     form.className = "inline-add-form";
     form.innerHTML = `
       <input class="inline-input" data-f="label" type="text" placeholder="Add bill…" maxlength="42" />
-      <input class="inline-input inline-input-num" data-f="amt" type="number" min="1" step="1" placeholder="$" />
+      <input class="inline-input inline-input-num" data-f="amt" type="text" inputmode="decimal" placeholder="$" maxlength="8" />
       <button type="submit" class="inline-add-btn">+</button>
     `;
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const lbl = form.querySelector('[data-f="label"]').value.trim();
-      const amt = parseFloat(form.querySelector('[data-f="amt"]').value || "0");
+      const amt = parseFloat(String(form.querySelector('[data-f="amt"]').value || "").replace(/[^0-9.]/g, "") || "0");
       if (!lbl) return;
       data.bills.unshift({
         id: `b_${Date.now()}`,
@@ -728,13 +936,13 @@
     form.className = "inline-add-form";
     form.innerHTML = `
       <input class="inline-input" data-f="name" type="text" placeholder="Category…" maxlength="32" />
-      <input class="inline-input inline-input-num" data-f="limit" type="number" min="25" step="25" placeholder="Limit" />
+      <input class="inline-input inline-input-num" data-f="limit" type="text" inputmode="numeric" placeholder="Limit" maxlength="7" />
       <button type="submit" class="inline-add-btn">+</button>
     `;
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const nm = form.querySelector('[data-f="name"]').value.trim();
-      const lim = parseInt(form.querySelector('[data-f="limit"]').value || "200", 10);
+      const lim = parseInt(String(form.querySelector('[data-f="limit"]').value || "").replace(/[^0-9]/g, "") || "200", 10);
       if (!nm) return;
       data.categories.push({
         id: `c_${Date.now()}`,
@@ -757,7 +965,7 @@
 
     const list = document.createElement("div");
     list.className = "card-scroll";
-    const dots = [PALETTE.gold, PALETTE.amber, PALETTE.terracotta];
+    const dots = [anim.theme.hexHi, anim.theme.hexPri, anim.theme.hexSec];
 
     data.entries.forEach((entry, idx) => {
       const row = document.createElement("div");
@@ -1023,8 +1231,9 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `leaf-item${state.focusedCardId === card.id ? " active" : ""}`;
+      const dotColor = state.activeTheme === "aitheros" ? anim.theme.hexHi : (card.accent || anim.theme.hexHi);
       btn.innerHTML = `
-        <span class="leaf-dot" style="background:${escapeHtml(card.accent || PALETTE.gold)}"></span>
+        <span class="leaf-dot" style="background:${escapeHtml(dotColor)}"></span>
         <span class="leaf-name">${escapeHtml(card.title)}</span>
       `;
       btn.title = `Focus ${card.title} (double-click to open full app window)`;
@@ -1036,7 +1245,7 @@
           dom.cardsStage.querySelectorAll(".hearth-card.focused").forEach((x) => x.classList.remove("focused"));
           el.classList.add("focused");
           const r = el.getBoundingClientRect();
-          spawnShockwave(r.left + r.width / 2, r.top + r.height / 2, 95, card.accent || PALETTE.gold);
+          spawnShockwave(r.left + r.width / 2, r.top + r.height / 2, 95, anim.theme.hi);
         }
       });
       btn.addEventListener("dblclick", () => {
@@ -1058,10 +1267,11 @@
         cardEl.classList.add("constructing");
       }
 
+      const pipColor = state.activeTheme === "aitheros" ? anim.theme.hexPri : (card.accent || anim.theme.hexPri);
       const head = document.createElement("div");
       head.className = "card-head";
       head.innerHTML = `
-        <span class="card-accent-pip" style="background:${escapeHtml(card.accent || PALETTE.amber)}"></span>
+        <span class="card-accent-pip" style="background:${escapeHtml(pipColor)}"></span>
         <span class="card-title">${escapeHtml(card.title)}</span>
         <span class="card-metric-badge" hidden></span>
         <div class="card-actions">
@@ -1093,7 +1303,6 @@
 
     layoutCardsInStage();
 
-    // Launch swarm particle construction for any newly added cards
     newlyAddedIds.forEach((cid, i) => {
       triggerSwarmBuildForCard(cid, i * 160);
     });
@@ -1181,7 +1390,6 @@
       dom.meshSeedSummary.textContent += ` · ${bits.join(" · ")}`;
     }
 
-    // 4 Aither Family Model Tiers
     const models = Array.isArray(tel.models) && tel.models.length
       ? tel.models
       : [
@@ -1219,7 +1427,6 @@
       dom.modelFamilyGrid.appendChild(card);
     });
 
-    // Mesh Role Badges (compute, storage, models + peers)
     const nodes = Array.isArray(mesh.nodes) && mesh.nodes.length
       ? mesh.nodes
       : [
@@ -1236,7 +1443,6 @@
       dom.meshNodeBadges.appendChild(pill);
     });
 
-    // Live Local Services Pills
     const svcs = tel.services || {};
     const serviceSpecs = [
       ["router", "fusion", "Router :8150"],
@@ -1302,7 +1508,7 @@
   async function pruneCard(cardId, cardEl) {
     if (cardEl) {
       const r = cardEl.getBoundingClientRect();
-      spawnShockwave(r.left + r.width / 2, r.top + r.height / 2, 72, PALETTE.terracotta);
+      spawnShockwave(r.left + r.width / 2, r.top + r.height / 2, 72, anim.theme.sec);
       cardEl.style.opacity = "0";
       cardEl.style.transform = "scale(0.92)";
     }
@@ -1342,7 +1548,7 @@
 
   async function resetToEmptySeed() {
     const soil = seedSoilPos();
-    spawnShockwave(soil.x, soil.y, 130, PALETTE.amber);
+    spawnShockwave(soil.x, soil.y, 130, anim.theme.pri);
     const res = await api("/api/reset", { method: "POST", body: "{}" });
     if (res && res.ok && res.state) {
       state.cards = [];
@@ -1377,9 +1583,10 @@
     if (res.telemetry) {
       state.telemetry = res.telemetry;
     }
-    if (res.active_theme) {
-      state.activeTheme = res.active_theme;
-      updateThemeButtons();
+    if (res.shell_profile) {
+      applyShellProfile(res.shell_profile);
+    } else if (res.active_theme) {
+      applyShellProfile({ stage: res.active_theme });
     }
     const newlyAdded = animateNew
       ? state.cards.map((c) => c.id).filter((id) => !prevIds.has(id))
@@ -1392,6 +1599,9 @@
     const res = await api("/api/telemetry");
     if (!res || !res.ok) return;
     state.telemetry = res.telemetry || res;
+    if (res.shell_profile) {
+      applyShellProfile(res.shell_profile);
+    }
     renderDevicesRail();
     if (effectiveScene() === "mesh") {
       renderMeshStage();
@@ -1410,41 +1620,33 @@
     }
   }
 
-  function updateThemeButtons() {
-    document.querySelectorAll(".pop-theme-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.shell === state.activeTheme);
-    });
-  }
-
-  // --- Canvas Drawing Routines ---
+  // --- Theme-Adaptive Canvas Drawing Routines ---
   function drawSeedCore(cx, cy, t) {
-    // Concentric hairline rings
+    const th = anim.theme;
     const rings = [
-      [368, 0.045],
-      [236, 0.075],
-      [126, 0.125],
+      [368, 0.048],
+      [236, 0.078],
+      [126, 0.130],
     ];
     for (const [rr, alpha] of rings) {
       ctx.beginPath();
       ctx.arc(cx, cy, rr + Math.sin(t * 0.6 + rr * 0.01) * 1.6, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(244, 162, 97, ${alpha})`;
+      ctx.strokeStyle = rgbaStr(th.pri, alpha);
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
-    // Wide multi-pass warm specular bloom
     const pulse = 0.06 * Math.sin(t * 1.4);
     const outer = ctx.createRadialGradient(cx, cy, 4, cx, cy, 195);
-    outer.addColorStop(0.0, `rgba(255, 224, 152, ${(0.38 + pulse).toFixed(3)})`);
-    outer.addColorStop(0.28, "rgba(244, 162, 97, 0.19)");
-    outer.addColorStop(0.64, "rgba(224, 122, 95, 0.06)");
-    outer.addColorStop(1.0, "rgba(4, 3, 3, 0)");
+    outer.addColorStop(0.0, rgbaStr(th.hi, 0.38 + pulse));
+    outer.addColorStop(0.28, rgbaStr(th.pri, 0.19));
+    outer.addColorStop(0.64, rgbaStr(th.sec, 0.07));
+    outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
     ctx.fillStyle = outer;
     ctx.beginPath();
     ctx.arc(cx, cy, 195, 0, Math.PI * 2);
     ctx.fill();
 
-    // Tilted orbital ellipse + pearl
     const orbAng = t * 0.85;
     const rx = 72;
     const ry = 28;
@@ -1458,15 +1660,15 @@
       ctx.translate(cx, cy);
       ctx.rotate(tilt);
       const pg = ctx.createRadialGradient(pearlLocalX, pearlLocalY, 0.5, pearlLocalX, pearlLocalY, 15);
-      pg.addColorStop(0, "rgba(255, 250, 232, 0.98)");
-      pg.addColorStop(0.38, "rgba(255, 207, 92, 0.72)");
-      pg.addColorStop(1, "rgba(244, 162, 97, 0)");
+      pg.addColorStop(0, rgbaStr(th.coreWhite, 0.98));
+      pg.addColorStop(0.38, rgbaStr(th.hi, 0.72));
+      pg.addColorStop(1, rgbaStr(th.pri, 0));
       ctx.fillStyle = pg;
       ctx.beginPath();
       ctx.arc(pearlLocalX, pearlLocalY, 15, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = "#fff8e2";
+      ctx.fillStyle = rgbaStr(th.coreWhite, 1);
       ctx.beginPath();
       ctx.arc(pearlLocalX, pearlLocalY, 4.4, 0, Math.PI * 2);
       ctx.fill();
@@ -1475,23 +1677,21 @@
 
     if (!pearlFront) drawPearl();
 
-    // Orbital ring
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(tilt);
     ctx.beginPath();
     ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(255, 214, 140, 0.66)";
+    ctx.strokeStyle = rgbaStr(th.hi, 0.66);
     ctx.lineWidth = 1.65;
     ctx.stroke();
     ctx.restore();
 
-    // Hot specular Seed Core
     const core = ctx.createRadialGradient(cx - 3, cy - 3, 1, cx, cy, 27);
-    core.addColorStop(0.0, "#fffef8");
-    core.addColorStop(0.36, "rgba(255, 214, 118, 0.98)");
-    core.addColorStop(0.75, "rgba(244, 162, 97, 0.76)");
-    core.addColorStop(1.0, "rgba(224, 122, 95, 0)");
+    core.addColorStop(0.0, rgbaStr(th.coreWhite, 1.0));
+    core.addColorStop(0.36, rgbaStr(th.hi, 0.98));
+    core.addColorStop(0.75, rgbaStr(th.pri, 0.76));
+    core.addColorStop(1.0, rgbaStr(th.sec, 0));
     ctx.fillStyle = core;
     ctx.beginPath();
     ctx.arc(cx, cy, 27, 0, Math.PI * 2);
@@ -1502,8 +1702,9 @@
 
   function updateAndDrawFirefly(t, dt, showInSeed) {
     const ff = anim.firefly;
+    const th = anim.theme;
     const cx = anim.w * 0.5;
-    const cy = anim.h * 0.48;
+    const cy = seedCenterY();
     const soil = seedSoilPos();
 
     if (ff.mode === "planting") {
@@ -1515,8 +1716,8 @@
       ff.x = inv * inv * ff.startX + 2 * inv * p * ctrlX + p * p * soil.x;
       ff.y = inv * inv * ff.startY + 2 * inv * p * ctrlY + p * p * (soil.y - 26);
       if (ff.prog >= 1) {
-        spawnShockwave(soil.x, soil.y, 138, PALETTE.gold);
-        spawnShockwave(soil.x, soil.y, 82, PALETTE.amber);
+        spawnShockwave(soil.x, soil.y, 138, th.hi);
+        spawnShockwave(soil.x, soil.y, 82, th.pri);
         ff.mode = "departing";
         ff.startX = ff.x;
         ff.startY = ff.y;
@@ -1541,21 +1742,19 @@
     ff.trail.push({ x: ff.x, y: ff.y });
     if (ff.trail.length > 22) ff.trail.shift();
 
-    // Dotted luminous trail
     for (let i = 0; i < ff.trail.length; i += 2) {
       const pt = ff.trail[i];
       const frac = i / ff.trail.length;
-      ctx.fillStyle = `rgba(255, 218, 132, ${(frac * 0.46).toFixed(3)})`;
+      ctx.fillStyle = rgbaStr(th.hi, frac * 0.46);
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, 1.35, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Firefly aura & fluttering wings
     const glow = ctx.createRadialGradient(ff.x, ff.y, 1, ff.x, ff.y, 26);
-    glow.addColorStop(0, "rgba(255, 250, 224, 0.96)");
-    glow.addColorStop(0.4, "rgba(255, 207, 92, 0.44)");
-    glow.addColorStop(1, "rgba(244, 162, 97, 0)");
+    glow.addColorStop(0, rgbaStr(th.coreWhite, 0.96));
+    glow.addColorStop(0.4, rgbaStr(th.hi, 0.44));
+    glow.addColorStop(1, rgbaStr(th.pri, 0));
     ctx.fillStyle = glow;
     ctx.beginPath();
     ctx.arc(ff.x, ff.y, 26, 0, Math.PI * 2);
@@ -1564,7 +1763,7 @@
     const flutter = Math.sin(t * 28) * 0.25;
     ctx.save();
     ctx.translate(ff.x, ff.y);
-    ctx.fillStyle = "rgba(255, 245, 220, 0.85)";
+    ctx.fillStyle = rgbaStr(th.coreWhite, 0.85);
     ctx.save();
     ctx.rotate(-0.45 + flutter);
     ctx.beginPath();
@@ -1577,7 +1776,7 @@
     ctx.ellipse(6, -2, 7.5, 3.2, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-    ctx.fillStyle = "#fff9df";
+    ctx.fillStyle = rgbaStr(th.coreWhite, 1.0);
     ctx.beginPath();
     ctx.arc(0, 1.5, 3.4, 0, Math.PI * 2);
     ctx.fill();
@@ -1585,49 +1784,47 @@
   }
 
   function drawOrganicStem(t, nCards, isMesh) {
+    const th = anim.theme;
     const soil = seedSoilPos();
     const seedX = soil.x;
     const seedY = soil.y;
     const count = Math.max(1, Math.min(9, nCards || 1));
-    const maxH = Math.min(anim.h * 0.56, 108 + count * 58);
+    const maxH = Math.min((anim.h - anim.bottomPad) * 0.56, 108 + count * 56);
     const curH = maxH * clamp(anim.stemGrow, 0.08, 1);
     const topY = Math.max(106, seedY - curH);
     const sway = Math.sin(t * 0.65) * 4.5;
 
-    // Seed soil ambient aura
     const aura = ctx.createRadialGradient(seedX, seedY, 2, seedX, seedY, 96);
-    aura.addColorStop(0, `rgba(255, 214, 118, ${(0.44 + 0.07 * Math.sin(t * 1.6)).toFixed(3)})`);
-    aura.addColorStop(0.42, "rgba(244, 162, 97, 0.16)");
-    aura.addColorStop(1, "rgba(4, 3, 3, 0)");
+    aura.addColorStop(0, rgbaStr(th.hi, 0.44 + 0.07 * Math.sin(t * 1.6)));
+    aura.addColorStop(0.42, rgbaStr(th.pri, 0.16));
+    aura.addColorStop(1, "rgba(4, 3, 5, 0)");
     ctx.fillStyle = aura;
     ctx.beginPath();
     ctx.arc(seedX, seedY, 96, 0, Math.PI * 2);
     ctx.fill();
 
-    // Subtle root tendrils under the seed when in cards view
     if (!isMesh) {
       ctx.save();
-      ctx.strokeStyle = "rgba(244, 162, 97, 0.24)";
+      ctx.strokeStyle = rgbaStr(th.pri, 0.24);
       ctx.lineWidth = 1.3;
       const rootEnds = [
-        [seedX - 24, seedY + 26],
-        [seedX + 46, seedY + 32],
-        [seedX + 110, seedY + 40],
+        [seedX - 24, seedY + 24],
+        [seedX + 46, seedY + 30],
+        [seedX + 110, seedY + 36],
       ];
       for (const [rx, ry] of rootEnds) {
         ctx.beginPath();
         ctx.moveTo(seedX, seedY + 4);
-        ctx.quadraticCurveTo(seedX + (rx - seedX) * 0.4, seedY + 24, rx, ry);
+        ctx.quadraticCurveTo(seedX + (rx - seedX) * 0.4, seedY + 22, rx, ry);
         ctx.stroke();
       }
       ctx.restore();
     }
 
-    // Multi-pass luminous stem
     const passes = [
-      [7.0, "rgba(244, 162, 97, 0.16)"],
-      [2.6, "rgba(244, 174, 104, 0.92)"],
-      [1.1, "rgba(255, 244, 210, 0.92)"],
+      [7.0, rgbaStr(th.pri, 0.16)],
+      [2.6, rgbaStr(th.pri, 0.92)],
+      [1.1, rgbaStr(th.coreWhite, 0.92)],
     ];
     for (const [lw, col] of passes) {
       ctx.beginPath();
@@ -1646,9 +1843,8 @@
       ctx.stroke();
     }
 
-    // Animated warm amber/gold/terracotta leaf buds along the stem
     const leafCount = nCards > 0 ? Math.min(9, nCards) : 2;
-    const leafColors = [PALETTE.amber, PALETTE.gold, PALETTE.terracotta, "#f6bd78"];
+    const leafColors = [th.hexPri, th.hexHi, th.hexSec, th.hexPri];
     for (let i = 0; i < leafCount; i++) {
       const frac = (i + 1) / (leafCount + 1);
       if (frac > anim.stemGrow + 0.05) continue;
@@ -1669,7 +1865,6 @@
       ctx.restore();
     }
 
-    // 5-petal golden crown bloom once >= 5 spaces are grown
     if (nCards >= 5 && anim.stemGrow > 0.78) {
       const bloomX = seedX + sway * 0.3;
       const bloomY = topY;
@@ -1677,29 +1872,29 @@
         const ang = (p * Math.PI * 2) / 5 + t * 0.14;
         const px = bloomX + Math.cos(ang) * 10;
         const py = bloomY + Math.sin(ang) * 10;
-        ctx.fillStyle = "rgba(255, 207, 92, 0.94)";
+        ctx.fillStyle = rgbaStr(th.hi, 0.94);
         ctx.beginPath();
         ctx.arc(px, py, 5.4, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.fillStyle = "#fffdf2";
+      ctx.fillStyle = rgbaStr(th.coreWhite, 1.0);
       ctx.beginPath();
       ctx.arc(bloomX, bloomY, 4.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Radiant seed bulb at base
-    ctx.fillStyle = "#ffcf5c";
+    ctx.fillStyle = th.hexHi;
     ctx.beginPath();
     ctx.arc(seedX, seedY, 8.2, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = "#fffdf4";
+    ctx.fillStyle = rgbaStr(th.coreWhite, 1.0);
     ctx.beginPath();
     ctx.arc(seedX - 1.6, seedY - 1.6, 3.5, 0, Math.PI * 2);
     ctx.fill();
   }
 
   function drawCardTethers(t) {
+    const th = anim.theme;
     const soil = seedSoilPos();
     let idx = 0;
     for (const [cardId, rect] of anim.cardRects.entries()) {
@@ -1714,8 +1909,8 @@
       ctx.save();
       ctx.setLineDash([3, 6]);
       ctx.strokeStyle = cardId === state.focusedCardId
-        ? "rgba(255, 207, 92, 0.44)"
-        : "rgba(244, 162, 97, 0.17)";
+        ? rgbaStr(th.hi, 0.44)
+        : rgbaStr(th.pri, 0.17);
       ctx.lineWidth = cardId === state.focusedCardId ? 1.4 : 1.0;
       ctx.beginPath();
       ctx.moveTo(soil.x + 4, startY);
@@ -1723,7 +1918,6 @@
       ctx.stroke();
       ctx.restore();
 
-      // Travelling luminous tether mote
       const u = (t * 0.24 + idx * 0.27) % 1;
       const inv = 1 - u;
       const px =
@@ -1737,7 +1931,7 @@
         3 * inv * u * u * ctrl2Y +
         u * u * u * anchorY;
 
-      ctx.fillStyle = "rgba(255, 214, 120, 0.72)";
+      ctx.fillStyle = rgbaStr(th.hi, 0.72);
       ctx.beginPath();
       ctx.arc(px, py, 2.0, 0, Math.PI * 2);
       ctx.fill();
@@ -1747,6 +1941,7 @@
   }
 
   function drawConstructions(now) {
+    const th = anim.theme;
     for (let i = anim.constructions.length - 1; i >= 0; i--) {
       const c = anim.constructions[i];
       if (now < c.startedAt) continue;
@@ -1770,22 +1965,20 @@
         [x, y + h * 0.5],
       ];
 
-      // Draw wireframe trace between p=0.22..0.92
       if (p > 0.18) {
         const boxAlpha = p < 0.82 ? easeOutCubic((p - 0.18) / 0.45) : (1 - (p - 0.82) / 0.18);
         ctx.save();
-        ctx.strokeStyle = `rgba(255, 207, 92, ${(boxAlpha * 0.78).toFixed(3)})`;
+        ctx.strokeStyle = rgbaStr(th.hi, boxAlpha * 0.78);
         ctx.lineWidth = 1.4;
         ctx.setLineDash([6, 4]);
         ctx.strokeRect(x, y, w, h);
         ctx.restore();
 
-        // 8 Glowing corner + midpoint nodes (signature Video 1 / Video 2 motif!)
         for (const [ax, ay] of anchors) {
           const ng = ctx.createRadialGradient(ax, ay, 0.5, ax, ay, 11);
-          ng.addColorStop(0, `rgba(255, 250, 232, ${(boxAlpha * 0.96).toFixed(3)})`);
-          ng.addColorStop(0.45, `rgba(244, 162, 97, ${(boxAlpha * 0.55).toFixed(3)})`);
-          ng.addColorStop(1, "rgba(244, 162, 97, 0)");
+          ng.addColorStop(0, rgbaStr(th.coreWhite, boxAlpha * 0.96));
+          ng.addColorStop(0.45, rgbaStr(th.pri, boxAlpha * 0.55));
+          ng.addColorStop(1, rgbaStr(th.pri, 0));
           ctx.fillStyle = ng;
           ctx.beginPath();
           ctx.arc(ax, ay, 11, 0, Math.PI * 2);
@@ -1793,7 +1986,6 @@
         }
       }
 
-      // Agent motes flying from seed to wireframe perimeter
       const flightP = easeOutCubic(Math.min(1, p / 0.78));
       for (let mIdx = 0; mIdx < c.motes.length; mIdx++) {
         const m = c.motes[mIdx];
@@ -1803,16 +1995,15 @@
         const mAlpha = p < 0.85 ? 0.95 : (1 - (p - 0.85) / 0.15);
 
         const mg = ctx.createRadialGradient(mx, my, 0.5, mx, my, m.size * 4.5);
-        mg.addColorStop(0, `rgba(255, 248, 226, ${mAlpha.toFixed(3)})`);
-        mg.addColorStop(0.5, `rgba(244, 162, 97, ${(mAlpha * 0.45).toFixed(3)})`);
-        mg.addColorStop(1, "rgba(244, 162, 97, 0)");
+        mg.addColorStop(0, rgbaStr(th.coreWhite, mAlpha));
+        mg.addColorStop(0.5, rgbaStr(th.pri, mAlpha * 0.45));
+        mg.addColorStop(1, rgbaStr(th.pri, 0));
         ctx.fillStyle = mg;
         ctx.beginPath();
         ctx.arc(mx, my, m.size * 4.5, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Reveal card DOM cleanly at 0.76
       if (p >= 0.76 && !c.revealed) {
         c.revealed = true;
         const cardEl = dom.cardsStage.querySelector(`.hearth-card[data-card-id="${CSS.escape(c.cardId)}"]`);
@@ -1829,13 +2020,14 @@
   }
 
   function drawAmbientSwarm(t, now) {
+    const th = anim.theme;
     const boosted = now < anim.swarmBoostUntil;
     const count = boosted ? anim.swarmMotes.length : 16;
     const rects = Array.from(anim.cardRects.values());
     const minX = 240;
     const maxX = Math.max(400, anim.w - 200);
     const minY = 96;
-    const maxY = Math.max(260, anim.h - 108);
+    const maxY = Math.max(260, anim.h - 108 - anim.bottomPad);
 
     for (let i = 0; i < count; i++) {
       const m = anim.swarmMotes[i];
@@ -1858,9 +2050,9 @@
       const bright = (boosted ? 0.58 : 0.30) + 0.26 * Math.sin(t * 1.9 + m.phase);
       const glowR = m.r * (boosted ? 5.2 : 3.8);
       const g = ctx.createRadialGradient(m.x, m.y, 0.4, m.x, m.y, glowR);
-      g.addColorStop(0, `rgba(255, 248, 224, ${Math.min(1, bright + 0.35).toFixed(3)})`);
-      g.addColorStop(0.42, `rgba(244, 162, 97, ${(bright * 0.52).toFixed(3)})`);
-      g.addColorStop(1, "rgba(224, 122, 95, 0)");
+      g.addColorStop(0, rgbaStr(th.coreWhite, Math.min(1, bright + 0.35)));
+      g.addColorStop(0.42, rgbaStr(th.pri, bright * 0.52));
+      g.addColorStop(1, rgbaStr(th.sec, 0));
       ctx.fillStyle = g;
       ctx.beginPath();
       ctx.arc(m.x, m.y, glowR, 0, Math.PI * 2);
@@ -1869,6 +2061,7 @@
   }
 
   function drawMeshRootsAndConstellation(t) {
+    const th = anim.theme;
     const soil = seedSoilPos();
     const seedX = soil.x;
     const seedY = soil.y;
@@ -1879,7 +2072,6 @@
     const bandLeft = Math.max(180, anim.w * 0.16);
     const bandRight = Math.min(anim.w - 230, anim.w * 0.80);
 
-    // Constellation lattice points
     const pts = [];
     const cols = 7;
     for (let i = 0; i < cols; i++) {
@@ -1889,9 +2081,8 @@
       pts.push({ x, y, major: i === 1 || i === 3 || i === 5 });
     }
 
-    // Mesh lattice lines
     ctx.save();
-    ctx.strokeStyle = "rgba(244, 162, 97, 0.18)";
+    ctx.strokeStyle = rgbaStr(th.pri, 0.18);
     ctx.lineWidth = 1;
     for (let i = 0; i < pts.length; i++) {
       for (let j = i + 1; j < pts.length; j++) {
@@ -1905,7 +2096,6 @@
     }
     ctx.restore();
 
-    // Luminous organic root veins flowing from seed bulb into model cards + mesh anchors
     const modelEls = dom.modelFamilyGrid.querySelectorAll(".model-tier-card");
     const rootTargets = [];
     modelEls.forEach((el) => {
@@ -1924,48 +2114,46 @@
       ctx.moveTo(seedX, seedY + 2);
       ctx.bezierCurveTo(c1x, c1y, c2x, c2y, tgt.x, tgt.y);
       ctx.strokeStyle = tgt.kind === "mesh"
-        ? "rgba(255, 207, 92, 0.44)"
-        : "rgba(244, 162, 97, 0.28)";
+        ? rgbaStr(th.hi, 0.44)
+        : rgbaStr(th.pri, 0.28);
       ctx.lineWidth = tgt.kind === "mesh" ? 1.8 : 1.3;
       ctx.stroke();
 
-      // Animated pulse travelling along root vein
       const u = (t * 0.34 + idx * 0.19) % 1;
       const inv = 1 - u;
       const px = inv * inv * inv * seedX + 3 * inv * inv * u * c1x + 3 * inv * u * u * c2x + u * u * u * tgt.x;
       const py = inv * inv * inv * (seedY + 2) + 3 * inv * inv * u * c1y + 3 * inv * u * u * c2y + u * u * u * tgt.y;
 
       const pg = ctx.createRadialGradient(px, py, 0.4, px, py, 8);
-      pg.addColorStop(0, "rgba(255, 250, 224, 0.96)");
-      pg.addColorStop(0.5, "rgba(255, 207, 92, 0.55)");
-      pg.addColorStop(1, "rgba(244, 162, 97, 0)");
+      pg.addColorStop(0, rgbaStr(th.coreWhite, 0.96));
+      pg.addColorStop(0.5, rgbaStr(th.hi, 0.55));
+      pg.addColorStop(1, rgbaStr(th.pri, 0));
       ctx.fillStyle = pg;
       ctx.beginPath();
       ctx.arc(px, py, 8, 0, Math.PI * 2);
       ctx.fill();
     });
 
-    // Draw mesh constellation anchor nodes
     pts.forEach((p, idx) => {
       const pulse = 0.5 + 0.28 * Math.sin(t * 1.4 + idx);
       if (p.major) {
         const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, 26);
-        g.addColorStop(0, `rgba(255, 214, 120, ${(0.58 * pulse).toFixed(3)})`);
-        g.addColorStop(1, "rgba(244, 162, 97, 0)");
+        g.addColorStop(0, rgbaStr(th.hi, 0.58 * pulse));
+        g.addColorStop(1, rgbaStr(th.pri, 0));
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(p.x, p.y, 26, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.strokeStyle = "rgba(255, 207, 92, 0.90)";
-        ctx.fillStyle = "rgba(18, 12, 9, 0.92)";
+        ctx.strokeStyle = rgbaStr(th.hi, 0.90);
+        ctx.fillStyle = th.bgMid;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.roundRect(p.x - 8, p.y - 8, 16, 16, 4);
         ctx.fill();
         ctx.stroke();
       } else {
-        ctx.fillStyle = `rgba(244, 162, 97, ${(0.45 + 0.25 * pulse).toFixed(3)})`;
+        ctx.fillStyle = rgbaStr(th.pri, 0.45 + 0.25 * pulse);
         ctx.beginPath();
         ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2);
         ctx.fill();
@@ -1984,8 +2172,8 @@
       }
       ctx.beginPath();
       ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(255, 207, 92, ${(sw.alpha * 0.72).toFixed(3)})`;
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = rgbaStr(sw.rgb || anim.theme.hi, sw.alpha * 0.72);
+      ctx.lineWidth = 1.8;
       ctx.stroke();
     }
   }
@@ -2001,17 +2189,16 @@
     ctx.save();
     ctx.setTransform(anim.dpr, 0, 0, anim.dpr, 0, 0);
 
-    // 1. Deep OLED radial void + dot grid (cached)
     if (anim.dotCache) {
       ctx.drawImage(anim.dotCache, 0, 0, anim.w, anim.h);
     } else {
-      ctx.fillStyle = "#040303";
+      ctx.fillStyle = anim.theme.bgVoid;
       ctx.fillRect(0, 0, anim.w, anim.h);
     }
 
     const sc = effectiveScene();
     if (sc === "seed") {
-      drawSeedCore(anim.w * 0.5, anim.h * 0.48, anim.t);
+      drawSeedCore(anim.w * 0.5, seedCenterY(), anim.t);
       updateAndDrawFirefly(anim.t, dt, true);
     } else if (sc === "cards") {
       drawOrganicStem(anim.t, state.cards.length, false);
@@ -2032,7 +2219,7 @@
     requestAnimationFrame(tick);
   }
 
-  // --- Popover & Event Wiring ---
+  // --- Popover, Progression Toggle & Event Wiring ---
   function togglePopover(forceOpen) {
     const open = forceOpen !== undefined ? forceOpen : dom.localPopover.hidden;
     dom.localPopover.hidden = !open;
@@ -2050,6 +2237,14 @@
     }
   });
 
+  if (dom.stageToggle) {
+    dom.stageToggle.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-stage]");
+      if (!btn) return;
+      switchWorkspaceMode(btn.dataset.stage);
+    });
+  }
+
   dom.localPopover.addEventListener("click", (e) => {
     const item = e.target.closest("[data-cmd]");
     if (item) {
@@ -2060,18 +2255,13 @@
       else if (cmd === "swarm-pulse") triggerSwarmPulse();
       else if (cmd === "reset-seed") resetToEmptySeed();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
-      else if (cmd === "overlay-toggle") invokeNativeAction("overlay.toggle", {});
-      else if (cmd === "overlay-web") invokeNativeAction("overlay.web", {});
       return;
     }
 
-    const shellBtn = e.target.closest("[data-shell]");
-    if (shellBtn) {
-      const target = shellBtn.dataset.shell;
+    const modeBtn = e.target.closest("[data-shell]");
+    if (modeBtn) {
       togglePopover(false);
-      if (target && target !== "hearth") {
-        invokeNativeAction("shell.switch", { target });
-      }
+      switchWorkspaceMode(modeBtn.dataset.shell);
     }
   });
 
@@ -2097,10 +2287,13 @@
     }
   });
 
-  // Control socket bridge events from awnix-hearth-desktop
+  // Control socket & live theme-watch bridge events from awnix-hearth-desktop
   window.addEventListener("hearth:cmd", (ev) => {
     const detail = (ev && ev.detail) || {};
     const cmd = String(detail.cmd || "").toLowerCase();
+    if (detail.shell_profile) {
+      applyShellProfile(detail.shell_profile);
+    }
     if (cmd === "scene" && detail.arg) {
       setScene(String(detail.arg).toLowerCase());
     } else if (cmd === "grow" && detail.arg) {
@@ -2118,6 +2311,10 @@
       dom.promptInput.focus();
     } else if (cmd === "reload") {
       hydrateFromServer(false);
+    } else if (cmd === "shell") {
+      const origin = effectiveScene() === "seed" ? { x: anim.w * 0.5, y: seedCenterY() } : seedSoilPos();
+      spawnShockwave(origin.x, origin.y, 240, anim.theme.hi);
+      renderScene([]);
     } else if (cmd === "telemetry" && detail.telemetry) {
       state.telemetry = detail.telemetry;
       renderDevicesRail();

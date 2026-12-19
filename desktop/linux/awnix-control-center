@@ -4916,7 +4916,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             srow.append(sb)
                         body_box.append(srow)
 
-                _section_lbl("DESKTOP UI MODE & HOTBAR")
+                _section_lbl("DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ ZEN")
                 dcfg_cc: Dict[str, Any] = {}
                 try:
                     dp_cc = Path.home() / ".config/awnix/desktop.json"
@@ -4933,31 +4933,20 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 ui_m_grid.set_column_homogeneous(True)
                 ui_m_grid.set_column_spacing(6)
                 ui_m_grid.set_row_spacing(6)
-                for idx_m, (lbl_m, is_act_m, cmd_m) in enumerate((
-                    ("◈ AitherOS", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
-                    ("✿ Hearth", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
-                    ("✦ Zen Mode", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
-                    ("▲ UprizeOS", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
+                for idx_m, (lbl_m, tip_m, is_act_m, cmd_m) in enumerate((
+                    ("✿ Hearth", "Home · Start with a seed — empty warm OLED canvas that grows only what you ask", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
+                    ("◈ AitherOS", "Pro · Expanded Command — same living seed shifting to cyan with MMO hotbar & rails", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
+                    ("▲ UprizeOS", "Spatial · 3D Workspace — grows into UprizeOS 3D BeadSpace, Globe & Activity Rings", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
+                    ("✦ Zen Mode", "Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
                 )):
                     mb = Gtk.Button(label=lbl_m)
+                    mb.set_tooltip_text(tip_m)
                     mb.add_css_class("cc-pill")
                     if is_act_m:
                         mb.add_css_class("accent")
                     mb.connect("clicked", lambda _b, _c=cmd_m: (_launch_detached(_c), _hide_window()))
                     ui_m_grid.attach(mb, idx_m % 2, idx_m // 2, 1, 1)
                 body_box.append(ui_m_grid)
-
-                ov_cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                ov_cc_row.set_homogeneous(True)
-                for o_lbl, o_cmd in (
-                    ("◎ Living Overlay (Super+Shift+D)", [_resolve_bin("aither-desktop"), "overlay", "toggle"]),
-                    ("↗ aitherium.com/os Hologram", [_resolve_bin("aither-desktop"), "overlay", "web"]),
-                ):
-                    ob = Gtk.Button(label=o_lbl)
-                    ob.add_css_class("cc-pill")
-                    ob.connect("clicked", lambda _b, _c=o_cmd: (_launch_detached(_c), _hide_window()))
-                    ov_cc_row.append(ob)
-                body_box.append(ov_cc_row)
                 if not cc_is_uprize:
                     av_cc_btn = Gtk.Button(
                         label=f"AitherOS Hotbar Activity Verbs: {'ON' if cc_av_opt else 'OFF (Option)'}"
