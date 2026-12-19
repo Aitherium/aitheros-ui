@@ -4577,6 +4577,95 @@ def _api(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Op
         return None
 
 
+def _wait_surface_ready(
+    health_url: str,
+    layer_namespace: str,
+    *,
+    timeout_s: float = 3.5,
+    settle_s: float = 0.20,
+) -> bool:
+    """Wait until a LayerShell desktop surface responds 200 on /health AND maps in hyprctl layers (zero-hole handoff)."""
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return True
+    has_hypr = bool(shutil.which("hyprctl") and os.environ.get("WAYLAND_DISPLAY"))
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
+    health_ok = False
+    layer_ok = not has_hypr
+    while time.monotonic() < deadline:
+        if not health_ok and health_url:
+            try:
+                req = urllib.request.Request(health_url, headers={"Accept": "application/json"}, method="GET")
+                with urllib.request.urlopen(req, timeout=0.35) as resp:
+                    if int(getattr(resp, "status", 0) or 0) == 200:
+                        health_ok = True
+            except Exception:
+                health_ok = False
+        if health_ok and not layer_ok and has_hypr:
+            try:
+                out = subprocess.check_output(
+                    ["hyprctl", "layers"],
+                    env=_hypr_env(),
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.45,
+                )
+                if layer_namespace in out:
+                    layer_ok = True
+            except Exception:
+                pass
+        if health_ok and layer_ok:
+            if settle_s > 0:
+                time.sleep(min(0.5, float(settle_s)))
+            return True
+        time.sleep(0.10)
+    if health_ok and settle_s > 0:
+        time.sleep(min(0.5, float(settle_s)))
+    return bool(health_ok and layer_ok)
+
+
+def _sync_desktop_surface_transition(
+    target_shell: str,
+    *,
+    use_legacy_cairo: bool = False,
+    has_hearth_bin: bool = True,
+) -> None:
+    """Start-Ready-Then-Retire transition between LayerShell.BOTTOM desktop surfaces (zero full-screen hole)."""
+    if not shutil.which("systemctl"):
+        return
+    if target_shell in ("uprizeos", "uprize", "activity"):
+        subprocess.run(
+            ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=3.5, settle_s=0.20)
+        subprocess.run(
+            ["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-hearth-desktop.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    elif target_shell in ("hearth", "family", "seed", "aither-hearth") or (has_hearth_bin and not use_legacy_cairo):
+        if _unit_active("awnix-hearth-desktop.service"):
+            _poke_hearth_desktop("reload")
+        else:
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
+        subprocess.run(
+            ["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-desktop-canvas.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.run(
+            ["systemctl", "--user", "start", "awnix-desktop-canvas.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-hearth-desktop.service"],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
 def apply_layout_command(
     target_layout: str,
     *,
@@ -4699,19 +4788,11 @@ def apply_layout_command(
                     subprocess.run(["systemctl", "--user", "stop", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "awnix-taskbar-top.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if cur_shell in ("uprizeos", "uprize", "activity"):
-                    subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["systemctl", "--user", "start", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif cur_shell in ("hearth", "family", "seed", "aither-hearth"):
-                    subprocess.run(["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-uprize-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif has_hearth_bin and not use_legacy_cairo:
-                    # Stage 2 (AitherOS Pro): keep living seed backdrop alive underneath MMO hotbar/rails
-                    subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["systemctl", "--user", "start", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    subprocess.run(["systemctl", "--user", "stop", "awnix-uprize-desktop.service", "awnix-hearth-desktop.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(["systemctl", "--user", "start", "awnix-desktop-canvas.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _sync_desktop_surface_transition(
+                    cur_shell,
+                    use_legacy_cairo=use_legacy_cairo,
+                    has_hearth_bin=has_hearth_bin,
+                )
                 subprocess.run(["systemctl", "--user", "start", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if cur_shell in ("hearth", "family", "seed", "aither-hearth", "aitheros") and has_hearth_bin and not use_legacy_cairo:
                 _poke_hearth_desktop("reload")
@@ -5587,9 +5668,17 @@ def apply_ui_shell(
         use_legacy_cairo = bool(cfg.get("legacy_cairo_canvas", False))
         hearth_bg_bin = lbin / "awnix-hearth-desktop"
         if target == "aitheros":
-            # Stage 2 (AitherOS Pro · Expanded from Seed): keep awnix-hearth-desktop.service alive as the
-            # living cyan (#00e5ff) seed backdrop underneath MMO hotbar/rails, and poke reload!
+            # Stage 2 (AitherOS Pro · Expanded from Seed): Start-Ready-Then-Retire so zero hole appears
             if shutil.which("systemctl"):
+                if not use_legacy_cairo and hearth_bg_bin.exists():
+                    if _unit_active("awnix-hearth-desktop.service"):
+                        _poke_hearth_desktop("reload")
+                    else:
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
                 stop_u = ["awnix-uprize-desktop.service"]
                 if not use_legacy_cairo and hearth_bg_bin.exists():
                     stop_u.append("awnix-desktop-canvas.service")
@@ -5597,12 +5686,6 @@ def apply_ui_shell(
                     ["systemctl", "--user", "stop", *stop_u],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
-                if not use_legacy_cairo and hearth_bg_bin.exists():
-                    if not _unit_active("awnix-hearth-desktop.service"):
-                        subprocess.run(
-                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
             for stale_pat in ("awnix-uprize-desktop",):
                 spid = _proc_running(stale_pat)
                 if spid:
@@ -5624,6 +5707,28 @@ def apply_ui_shell(
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                     )
         elif open_surface and target == "hearth":
+            # Start-Ready-Then-Retire: ensure Hearth is live & mapped BEFORE stopping UprizeOS!
+            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
+            if hearth_bg_bin.exists():
+                if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
+                    if _unit_active("awnix-hearth-desktop.service"):
+                        if _poke_hearth_desktop("reload") is None:
+                            subprocess.run(
+                                ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                            )
+                    else:
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
+                else:
+                    subprocess.Popen(
+                        [str(hearth_bg_bin)],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.20)
             if shutil.which("systemctl"):
                 subprocess.run(
                     [
@@ -5651,32 +5756,42 @@ def apply_ui_shell(
                         os.kill(spid, signal.SIGTERM)
                     except OSError:
                         pass
-            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
-            if hearth_bg_bin.exists():
-                if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
-                    if _unit_active("awnix-hearth-desktop.service"):
-                        if _poke_hearth_desktop("reload") is None:
-                            subprocess.run(
-                                ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                            )
-                    else:
-                        subprocess.run(
-                            ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                        )
-                else:
-                    subprocess.Popen(
-                        [str(hearth_bg_bin)],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                    )
             if (lbin / "awnix-radial").exists():
                 subprocess.run(
                     [str(lbin / "awnix-radial"), "--set-mode", "power"],
                     env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
         elif open_surface and target == "uprizeos":
-            # Stop the 2D Cairo whiteboard and Hearth surface so UprizeOS Spatial Desktop OWNS LayerShell.BOTTOM
+            # Start-Ready-Then-Retire: launch UprizeOS + Waybar/Hotbar FIRST, wait until :47940/health & layer mapped, THEN retire Hearth!
+            if shutil.which("systemctl"):
+                subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "awnix-a2ui-host.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
+            uprize_bg_bin = lbin / "awnix-uprize-desktop"
+            if uprize_bg_bin.exists():
+                if shutil.which("systemctl"):
+                    if _unit_active("awnix-uprize-desktop.service"):
+                        subprocess.run(
+                            ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
+                    else:
+                        subprocess.run(
+                            ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                        )
+                else:
+                    subprocess.Popen(
+                        [str(uprize_bg_bin)],
+                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=3.5, settle_s=0.20)
             if shutil.which("systemctl"):
                 subprocess.run(
                     ["systemctl", "--user", "stop", "awnix-desktop-canvas.service", "awnix-hearth-desktop.service"],
@@ -5694,28 +5809,6 @@ def apply_ui_shell(
                     subprocess.run(
                         ["hyprctl", "dispatch", "closewindow", cls_re],
                         env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
-            if shutil.which("systemctl"):
-                subprocess.run(
-                    ["systemctl", "--user", "daemon-reload"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-                subprocess.run(
-                    ["systemctl", "--user", "restart", "awnix-a2ui-host.service"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
-            native_stack = launch_uprize_native_stack(lbin, script_dir=src_dir)
-            uprize_bg_bin = lbin / "awnix-uprize-desktop"
-            if uprize_bg_bin.exists():
-                if shutil.which("systemctl"):
-                    subprocess.run(
-                        ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                    )
-                else:
-                    subprocess.Popen(
-                        [str(uprize_bg_bin)],
-                        env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     )
         if shutil.which("notify-send"):
             if target == "uprizeos":
@@ -6065,6 +6158,13 @@ def main(argv: List[str]) -> int:
     p_prof.add_argument("action", choices=["status", "enable", "disable"])
     p_prof.add_argument("name", nargs="?", default="", help="Profile name: desktop | media-hub | fleet-standby")
     p_prof.add_argument("--dry-run", action="store_true", help="Report planned unit actions without changing config or systemd")
+    p_bk = sub.add_parser("backend", help="Inspect, probe, or switch local/cloud LLM backends & routing mode")
+    p_bk.add_argument("action", nargs="?", default="status", choices=["status", "list", "switch", "mode", "probe"])
+    p_bk.add_argument("target", nargs="?", default="", help="Backend id (for switch/probe) or routing mode (local_only|local_first|hybrid_fusion|cloud_primary)")
+    p_bk.add_argument("--model", default="", help="Optional model id to activate")
+    p_bk.add_argument("--fallback", default="", help="Optional fallback backend id")
+    p_bk.add_argument("--probe", action="store_true", help="Probe backend reachability when listing")
+    p_bk.add_argument("--dry-run", action="store_true", help="Preview switch without mutating config")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -6225,6 +6325,74 @@ def main(argv: List[str]) -> int:
         out = set_boot_profile(args.name, enabled=(args.action == "enable"), dry_run=bool(getattr(args, "dry_run", False)), live=True)
         print(json.dumps(out, indent=2))
         return 0 if out.get("ok") else 2
+    if args.cmd == "backend":
+        import importlib.util as _ilu
+
+        _bk_mod = None
+        for _cand in (Path(__file__).resolve().parent / "awnix_backends_api.py", Path.home() / ".local" / "bin" / "awnix_backends_api.py"):
+            if _cand.is_file():
+                try:
+                    _sp = _ilu.spec_from_file_location("awnix_backends_api_cli", str(_cand))
+                    if _sp is not None and _sp.loader is not None:
+                        _m = _ilu.module_from_spec(_sp)
+                        _sp.loader.exec_module(_m)
+                        _bk_mod = _m
+                        break
+                except Exception:
+                    continue
+        if _bk_mod is None:
+            print(json.dumps({"ok": False, "error": "awnix_backends_api_unavailable"}, indent=2))
+            return 1
+        act = str(args.action or "status").strip().lower()
+        tgt = str(args.target or "").strip()
+        if act in ("status", "list"):
+            res = _bk_mod.list_backends(probe=bool(getattr(args, "probe", False)))
+            if act == "status" and isinstance(res, dict):
+                out = {
+                    "ok": bool(res.get("ok", True)),
+                    "active_backend_id": res.get("active_backend_id"),
+                    "active_model": res.get("active_model"),
+                    "fallback_backend_id": res.get("fallback_backend_id"),
+                    "routing_mode": res.get("routing_mode"),
+                    "fusion_preset": res.get("fusion_preset"),
+                    "billing_badge": res.get("billing_badge"),
+                    "local_only_enforced": res.get("local_only_enforced"),
+                    "backend_count": len(res.get("backends") or []),
+                }
+            else:
+                out = res
+            print(json.dumps(out, indent=2))
+            return 0 if out.get("ok", True) else 1
+        if act == "switch":
+            if not tgt:
+                print(json.dumps({"ok": False, "error": "backend_id_required"}, indent=2))
+                return 2
+            res = _bk_mod.switch_backend(
+                backend_id=tgt,
+                model=str(getattr(args, "model", "") or "") or None,
+                fallback_backend_id=str(getattr(args, "fallback", "") or "") or None,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "mode":
+            if not tgt:
+                print(json.dumps({"ok": False, "error": "routing_mode_required", "valid": ["local_only", "local_first", "hybrid_fusion", "cloud_primary"]}, indent=2))
+                return 2
+            res = _bk_mod.switch_backend(
+                routing_mode=tgt,
+                fallback_backend_id=str(getattr(args, "fallback", "") or "") or None,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "probe":
+            if not tgt:
+                st = _bk_mod.list_backends(probe=False)
+                tgt = str((st or {}).get("active_backend_id") or "awzeal-local")
+            res = _bk_mod.probe_backend(tgt)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"
         res = _api("POST", "/config", {"modules": {args.module: val}})

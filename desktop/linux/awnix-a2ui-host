@@ -126,6 +126,22 @@ INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
             {"label": "Proton Doctor", "cmd": "foot --title='Proton Doctor' -e bash -lc 'awsettings proton doctor; exec bash'"},
         ],
     },
+    "backends": {
+        "title": "Model Backends — Local ↔ Cloud Routing",
+        "kind": "integration",
+        "accent": "#F4A261",
+        "subtitle": "Sovereign Local ($0) · AitherMesh · Hybrid Fusion · Cloud / BYOK",
+        "summary": "Switch seamlessly between local $0 runtimes (awzeal, AitherCore, Ollama), AitherMesh peers, Proton Lumo, and BYOK cloud providers with keyring-only API keys.",
+        "sections": [
+            {"heading": "Active Routing Posture", "items": ["Default: Sovereign Local ($0)", "Routing Modes: local_only · local_first · hybrid_fusion · cloud_primary", "Secrets: Stored exclusively in adk keyring (zero plaintext JSON)"]},
+            {"heading": "Quick Actions", "items": ["Inspect backend status & latency", "Switch routing mode (Local Only / Hybrid / Cloud)", "Probe active model runtime"]},
+        ],
+        "actions": [
+            {"label": "Backend Status", "cmd": "foot --title='Aither Backends' -e bash -lc '~/.local/bin/aither-desktop backend status; exec bash'"},
+            {"label": "Local Only ($0)", "cmd": "~/.local/bin/aither-desktop backend mode local_only"},
+            {"label": "Hybrid Fusion", "cmd": "~/.local/bin/aither-desktop backend mode hybrid_fusion"},
+        ],
+    },
 }
 
 
@@ -291,6 +307,42 @@ def _enrich_enterprise_preset(app_key: str, preset: Dict[str, Any], *, home: Opt
                 ]
                 sections = [{"heading": "Live Proton Suite Posture", "items": live_items}] + sections[1:]
                 extra_meta["proton_sod_ok"] = sod_ok
+
+        elif app_key == "backends":
+            import importlib.util as _ilu_bk
+
+            bk_mod = None
+            for cand in (Path(__file__).resolve().parent / "awnix_backends_api.py", Path.home() / ".local" / "bin" / "awnix_backends_api.py"):
+                if cand.is_file():
+                    try:
+                        sp = _ilu_bk.spec_from_file_location("awnix_backends_api_a2ui", str(cand))
+                        if sp is not None and sp.loader is not None:
+                            bm = _ilu_bk.module_from_spec(sp)
+                            sp.loader.exec_module(bm)
+                            bk_mod = bm
+                            break
+                    except Exception:
+                        continue
+            if bk_mod is not None and hasattr(bk_mod, "list_backends"):
+                bst = bk_mod.list_backends(probe=False, home=home)
+                if isinstance(bst, dict):
+                    act_id = str(bst.get("active_backend_id") or "awzeal-local")
+                    act_mod = str(bst.get("active_model") or "auto")
+                    rmode = str(bst.get("routing_mode") or "local_first")
+                    badge = str(bst.get("billing_badge") or "$0 Sovereign Local")
+                    fb_id = str(bst.get("fallback_backend_id") or "none")
+                    bks = bst.get("backends") if isinstance(bst.get("backends"), list) else []
+                    subtitle = f"Backends · {badge} · {act_id} ({rmode})"
+                    summary = f"Active backend: {act_id} ({act_mod}) · Mode: {rmode} · Fallback: {fb_id} · {len(bks)} backends discovered."
+                    live_items = [
+                        f"Active Backend: {act_id} · Model: {act_mod}",
+                        f"Routing Mode: {rmode} · Billing: {badge}",
+                        f"Fallback: {fb_id} · Local-Only Enforced: {'YES' if bst.get('local_only_enforced') else 'NO'}",
+                        f"Discovered Runtimes: {len(bks)} (zero plaintext keys in config)",
+                    ]
+                    sections = [{"heading": "Live Model Routing Posture", "items": live_items}] + sections[1:]
+                    extra_meta["active_backend_id"] = act_id
+                    extra_meta["routing_mode"] = rmode
     except Exception:
         pass
 
@@ -490,7 +542,7 @@ def build_window_spec(
         preset = INTEGRATION_PRESETS[app_key]
         enriched = (
             _enrich_enterprise_preset(app_key, preset, home=home)
-            if app_key in ("zeroauthy", "salescompel", "proton")
+            if app_key in ("zeroauthy", "salescompel", "proton", "backends")
             else {
                 "subtitle": preset["subtitle"],
                 "summary": preset["summary"],

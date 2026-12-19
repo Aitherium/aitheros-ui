@@ -906,3 +906,89 @@ test("isBreakglassVault enforces SoD for default, custom, and substring breakgla
   assert.equal(us.isBreakglassVault("Custom-BG", "Custom-BG"), true);
   assert.equal(us.isBreakglassVault("AitherSecrets-Mirror", "Aither-Breakglass"), false);
 });
+
+// ── M8: Local / Hybrid / Cloud Inference Backends provider ──────────────────
+
+test("backendsProvider reads backends.json + config.json metadata, surfaces routing & quick-switch actions, and leaks zero secrets", async () => {
+  const dir = tmp("us-backends-");
+  const bPath = path.join(dir, "backends.json");
+  const cPath = path.join(dir, "config.json");
+  fs.writeFileSync(bPath, JSON.stringify({
+    version: 1,
+    active_backend_id: "awzeal-local",
+    active_model: "aithercore/auto",
+    routing_mode: "hybrid_fusion",
+    fallback_backend_id: "proton-lumo",
+    api_key: "sk-ant-" + "X".repeat(32),
+    custom: {
+      "lab-vllm": {
+        id: "lab-vllm",
+        label: "Lab vLLM Cluster",
+        base_url: "https://user:supersecret@llm.internal:8000/v1",
+        model: "qwen-72b",
+        api_key: "ghp_" + "Y".repeat(36),
+        key_configured: true,
+      },
+    },
+  }));
+  fs.writeFileSync(cPath, JSON.stringify({
+    inference_url: "http://127.0.0.1:10000/v1",
+    model: "aithercore/auto",
+    token: "sk-live-never-echo",
+  }));
+
+  const p = us.backendsProvider({ backendsConfigPath: bPath, aitherConfigPath: cPath });
+  assert.equal(p.id, "backends");
+  assert.equal(p.fast, true);
+
+  const res = p.search("backend");
+  assert.equal(res.ok, true);
+  const titles = res.items.map((i) => i.title);
+  assert.ok(titles.includes("Active Backend: awzeal-local (Hybrid Fusion)"));
+  assert.ok(titles.includes("Routing Mode: Hybrid Fusion [Active]"));
+  assert.ok(titles.includes("Routing Mode: Local Only ($0)"));
+  assert.ok(titles.includes("Switch Backend: awzeal Local (AitherCore) [Active]"));
+  assert.ok(titles.includes("Switch Backend: Ollama Local"));
+  assert.ok(titles.includes("Switch Backend: Proton Lumo"));
+  assert.ok(titles.includes("Switch Backend: Anthropic (BYOK)"));
+  assert.ok(titles.includes("Switch Backend: Lab vLLM Cluster"));
+
+  const customRow = res.items.find((i) => i.target === "backend:switch:lab-vllm");
+  assert.match(customRow.subtitle, /https:\/\/llm\.internal:8000\/v1/);
+  const serialized = JSON.stringify(res.items);
+  assert.equal(serialized.includes("supersecret"), false, "URL userinfo credentials stripped");
+  assert.equal(serialized.includes("sk-ant-"), false, "no API key leaked");
+  assert.equal(serialized.includes("ghp_"), false, "no custom token leaked");
+  assert.equal(serialized.includes("sk-live-never-echo"), false, "no config token leaked");
+});
+
+test("backendsProvider fails soft on absent or corrupt configs and works in createUniversalSearch fast phase", async () => {
+  const dir = tmp("us-backends-bad-");
+  const badPath = path.join(dir, "backends.json");
+  const missingConfig = path.join(dir, "missing-config.json");
+  fs.writeFileSync(badPath, "{not valid json");
+
+  const empty = tmp("us-backends-run-");
+  const u = us.createUniversalSearch({
+    execFile: (_c, _a, _o, cb) => setImmediate(() => cb(null, "[]", "")),
+    httpPostJson: async () => ({ results: [] }),
+    httpGetJson: async () => ({ messages: [] }),
+    backendsConfigPath: badPath,
+    aitherConfigPath: missingConfig,
+    platform: "linux",
+    env: {},
+    roots: () => [],
+    actionRows: () => [],
+    screenshotDir: () => empty,
+  });
+
+  const fast = await u.run("ollama", { phase: "fast", only: ["backends"] });
+  assert.equal(fast.ok, true);
+  assert.equal(fast.groups.length, 1);
+  assert.equal(fast.groups[0].id, "backends");
+  assert.equal(fast.groups[0].label, "Inference Backends");
+  assert.ok(fast.groups[0].items.some((i) => i.target === "backend:switch:ollama"));
+
+  const lumo = await u.run("lumo", { phase: "fast", only: ["backends"] });
+  assert.ok(lumo.groups[0].items.some((i) => i.target === "backend:switch:proton-lumo"));
+});

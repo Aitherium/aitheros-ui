@@ -2142,6 +2142,204 @@ def _hearth_proton_doctor_run(home: Optional[Path] = None) -> Tuple[int, Dict[st
     return 200, {"ok": False, "doctor_ok": False, "status": "standby", "checks": [], "warnings": 0, "errors": 0, "fallback": True}
 
 
+# --- M8 Model Backends & Hybrid Local/Cloud Routing Proxies (zero plaintext keys, SSRF-guarded) ---
+
+_BACKENDS_SSRF_HOSTS = frozenset({
+    "169.254.169.254",
+    "fd00:ec2::254",
+    "[fd00:ec2::254]",
+    "metadata.google.internal",
+    "metadata.goog",
+    "169.254.170.2",
+})
+
+
+def _validate_backend_base_url(url: str) -> Tuple[bool, str]:
+    u = str(url or "").strip()
+    if not u:
+        return True, ""
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme not in ("http", "https"):
+        return False, "invalid_url_scheme"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "missing_url_host"
+    if host in _BACKENDS_SSRF_HOSTS or host.startswith("169.254."):
+        return False, "ssrf_metadata_blocked"
+    return True, ""
+
+
+def _scrub_secret_fields(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _scrub_secret_fields(v) for k, v in obj.items() if str(k).lower() not in ("api_key", "secret", "password", "raw_secret")}
+    if isinstance(obj, list):
+        return [_scrub_secret_fields(x) for x in obj]
+    return obj
+
+
+def _hearth_backends_list(*, probe: bool = False, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_backends_api.py", "awnix_backends_api_hearth")
+    if mod is not None and hasattr(mod, "list_backends"):
+        try:
+            res = mod.list_backends(probe=probe, home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return 200, _scrub_secret_fields(res)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160], "backends": []}
+    return 200, {
+        "ok": True,
+        "fallback": True,
+        "active_backend_id": "awzeal-local",
+        "active_model": "aithercore-14b-molora",
+        "fallback_backend_id": "aither-router",
+        "routing_mode": "local_first",
+        "fusion_preset": "sovereign",
+        "billing_badge": "$0 Sovereign Local",
+        "local_only_enforced": False,
+        "backends": [
+            {
+                "id": "awzeal-local",
+                "label": "awzeal Local GPU",
+                "kind": "local",
+                "group": "local",
+                "base_url": "http://127.0.0.1:10000/v1",
+                "model": "aithercore-14b-molora",
+                "models": ["aithercore-14b-molora", "aithercore-3b"],
+                "reachable": False,
+                "key_configured": True,
+                "requires_key": False,
+                "builtin": True,
+                "billing": "$0 Local",
+            },
+            {
+                "id": "aither-router",
+                "label": "Aither Router / Fusion",
+                "kind": "local",
+                "group": "local",
+                "base_url": "http://127.0.0.1:8150/v1",
+                "model": "auto",
+                "models": ["auto", "aitherbits-4b", "aitherzeal-35b"],
+                "reachable": False,
+                "key_configured": True,
+                "requires_key": False,
+                "builtin": True,
+                "billing": "$0 Local",
+            },
+            {
+                "id": "proton-lumo",
+                "label": "Proton Lumo AI",
+                "kind": "cloud",
+                "group": "cloud",
+                "base_url": "https://lumo-api.proton.me/v1",
+                "model": "lumo-max",
+                "models": ["lumo-max", "lumo-fast"],
+                "reachable": False,
+                "key_configured": False,
+                "requires_key": True,
+                "secret_key_name": "PROTON_LUMO_API_KEY",
+                "builtin": True,
+                "billing": "BYOK Cloud",
+            },
+        ],
+    }
+
+
+def _hearth_backends_switch(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_backends_api.py", "awnix_backends_api_hearth")
+    if mod is not None and hasattr(mod, "switch_backend"):
+        try:
+            kwargs: Dict[str, Any] = {
+                "backend_id": str(body.get("backend_id") or "").strip() or None,
+                "model": str(body.get("model") or "").strip() or None,
+                "routing_mode": str(body.get("routing_mode") or "").strip() or None,
+                "fallback_backend_id": (
+                    "" if body.get("fallback_backend_id") == ""
+                    else (str(body.get("fallback_backend_id") or "").strip() or None)
+                ),
+                "fusion_preset": str(body.get("fusion_preset") or "").strip() or None,
+                "dry_run": bool(body.get("dry_run", False)),
+                "home": home,
+            }
+            if "allow_unconfigured" in body:
+                kwargs["allow_unconfigured"] = bool(body.get("allow_unconfigured"))
+            try:
+                res = mod.switch_backend(**kwargs)
+            except TypeError:
+                kwargs.pop("allow_unconfigured", None)
+                res = mod.switch_backend(**kwargs)
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, _scrub_secret_fields(res)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    if bool(body.get("dry_run", False)):
+        return 200, {"ok": True, "dry_run": True, "backend_id": body.get("backend_id") or "awzeal-local", "routing_mode": body.get("routing_mode") or "local_first", "fallback": True}
+    return 503, {"ok": False, "error": "backends_api_unavailable", "retryable": True}
+
+
+def _hearth_backends_configure(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    bid = str(body.get("backend_id") or body.get("id") or "").strip()
+    if not bid:
+        return 400, {"ok": False, "error": "backend_id_required"}
+    base_url = body.get("base_url")
+    if base_url is not None and str(base_url).strip():
+        ok_u, err_u = _validate_backend_base_url(str(base_url))
+        if not ok_u:
+            return 400, {"ok": False, "http_status": 400, "backend_id": bid, "error": err_u}
+    mod = _load_peer_module("awnix_backends_api.py", "awnix_backends_api_hearth")
+    if mod is not None and hasattr(mod, "configure_backend"):
+        try:
+            res = mod.configure_backend(
+                backend_id=bid,
+                base_url=(str(base_url).strip() if base_url is not None else None),
+                model=(str(body.get("model")).strip() if body.get("model") is not None else None),
+                api_key=(str(body.get("api_key")).strip() if body.get("api_key") is not None and str(body.get("api_key")).strip() else None),
+                label=(str(body.get("label")).strip() if body.get("label") is not None else None),
+                kind=(str(body.get("kind")).strip() if body.get("kind") is not None else None),
+                enabled=(bool(body.get("enabled")) if "enabled" in body and body.get("enabled") is not None else None),
+                home=home,
+            )
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, _scrub_secret_fields(res)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "backends_api_unavailable", "retryable": True}
+
+
+def _hearth_backends_probe(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    bid = str(body.get("backend_id") or body.get("id") or "").strip()
+    if not bid:
+        return 400, {"ok": False, "error": "backend_id_required"}
+    mod = _load_peer_module("awnix_backends_api.py", "awnix_backends_api_hearth")
+    if mod is not None and hasattr(mod, "probe_backend"):
+        try:
+            res = mod.probe_backend(bid, home=home)
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, _scrub_secret_fields(res)
+        except Exception as exc:
+            return 500, {"ok": False, "backend_id": bid, "reachable": False, "error": str(exc)[:160]}
+    return 200, {"ok": True, "backend_id": bid, "reachable": False, "latency_ms": 0, "discovered_models": [], "fallback": True}
+
+
+def _hearth_backends_delete(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    bid = str(body.get("backend_id") or body.get("id") or "").strip()
+    if not bid:
+        return 400, {"ok": False, "error": "backend_id_required"}
+    mod = _load_peer_module("awnix_backends_api.py", "awnix_backends_api_hearth")
+    if mod is not None and hasattr(mod, "delete_custom_backend"):
+        try:
+            res = mod.delete_custom_backend(bid, home=home)
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, _scrub_secret_fields(res)
+        except Exception as exc:
+            return 500, {"ok": False, "backend_id": bid, "error": str(exc)[:160]}
+    return 503, {"ok": False, "error": "backends_api_unavailable", "retryable": True}
+
+
 # --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -2283,6 +2481,7 @@ class HearthLocalWebServer:
                 if path_clean == "/health":
                     self._send_json({
                         "ok": True,
+                        "ready": True,
                         "service": "awnix-hearth-desktop",
                         "port": outer.port,
                         "web_ready": bool(outer.web_dir and (outer.web_dir / "index.html").is_file()),
@@ -2403,6 +2602,13 @@ class HearthLocalWebServer:
                 if path_clean == "/api/proton/doctor":
                     code_pdoc, res_pdoc = _hearth_proton_doctor_run(home=outer.home)
                     self._send_json(res_pdoc, code=code_pdoc)
+                    return
+
+                if path_clean == "/api/backends":
+                    qs_b = urllib.parse.parse_qs(parsed.query)
+                    want_probe = (qs_b.get("probe") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                    code_bk, res_bk = _hearth_backends_list(probe=want_probe, home=outer.home)
+                    self._send_json(res_bk, code=code_bk)
                     return
 
                 if path_clean == "/api/spaces":
@@ -2707,6 +2913,26 @@ class HearthLocalWebServer:
                     self._send_json(res_pdoc, code=code_pdoc)
                     return
 
+                if path_clean == "/api/backends/switch":
+                    code_bs, res_bs = _hearth_backends_switch(body, home=outer.home)
+                    self._send_json(res_bs, code=code_bs)
+                    return
+
+                if path_clean == "/api/backends/configure":
+                    code_bc, res_bc = _hearth_backends_configure(body, home=outer.home)
+                    self._send_json(res_bc, code=code_bc)
+                    return
+
+                if path_clean == "/api/backends/probe":
+                    code_bp, res_bp = _hearth_backends_probe(body, home=outer.home)
+                    self._send_json(res_bp, code=code_bp)
+                    return
+
+                if path_clean == "/api/backends/delete":
+                    code_bd, res_bd = _hearth_backends_delete(body, home=outer.home)
+                    self._send_json(res_bd, code=code_bd)
+                    return
+
                 if path_clean == "/api/action":
                     act = str(body.get("action") or "").strip()
                     pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
@@ -2782,6 +3008,11 @@ class HearthLocalWebServer:
                     return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
+                if path_clean.startswith("/api/backends/"):
+                    raw_bid = urllib.parse.unquote(path_clean[len("/api/backends/"):]).strip("/")
+                    code_bd, res_bd = _hearth_backends_delete({"backend_id": raw_bid}, home=outer.home)
+                    self._send_json(res_bd, code=code_bd)
+                    return
                 if not path_clean.startswith("/api/spaces/"):
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
@@ -3070,6 +3301,15 @@ if _WEBKIT_AVAILABLE:
             win.set_title("Aither Hearth — Family Seed Desktop")
             win.set_decorated(False)
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
+            init_prof = load_active_shell_profile()
+            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#040303")
+            bg_css = Gtk.CssProvider()
+            bg_css.load_from_data(f"window {{ background: {init_bg_hex}; background-image: none; }}".encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                bg_css,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
 
             session = WebKit.NetworkSession.new(str(DATA_DIR), str(CACHE_DIR))
             ucm = WebKit.UserContentManager()
@@ -3112,9 +3352,10 @@ if _WEBKIT_AVAILABLE:
                 user_content_manager=ucm,
                 settings=settings,
             )
-            init_prof = load_active_shell_profile()
             rgba = Gdk.RGBA()
-            rgba.parse(str(init_prof["palette"].get("bg_void") or "#040303"))
+            if not rgba.parse(init_bg_hex):
+                rgba.parse("#040303")
+            rgba.alpha = 1.0
             webview.set_background_color(rgba)
             webview.set_hexpand(True)
             webview.set_vexpand(True)
@@ -3571,6 +3812,15 @@ if _GTK_AVAILABLE:
             win.set_title("Aither Hearth — Family Seed Desktop")
             win.set_decorated(False)
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
+            init_prof = load_active_shell_profile()
+            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#040303")
+            bg_css = Gtk.CssProvider()
+            bg_css.load_from_data(f"window {{ background: {init_bg_hex}; background-image: none; }}".encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                bg_css,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
 
             css = Gtk.CssProvider()
             css.load_from_data("""
@@ -4254,6 +4504,16 @@ def _run_self_test() -> int:
                     raise AssertionError("Secret shape was not rejected with 400")
                 except urllib.error.HTTPError as he_sec:
                     assert he_sec.code == 400
+                # M8 Backends route coverage + SSRF metadata rejection + cross-origin guard
+                bk_ls = _req("GET", "/api/backends")
+                assert bk_ls["ok"] is True and isinstance(bk_ls.get("backends"), list)
+                bk_sw = _req("POST", "/api/backends/switch", {"routing_mode": "local_first", "dry_run": True})
+                assert bk_sw["ok"] is True
+                try:
+                    _req("POST", "/api/backends/configure", {"backend_id": "ssrf-test", "base_url": "http://169.254.169.254/latest/meta-data/"})
+                    raise AssertionError("SSRF metadata IP was not rejected with 400")
+                except urllib.error.HTTPError as he_ssrf:
+                    assert he_ssrf.code == 400
                 try:
                     bad_req = urllib.request.Request(
                         f"{base}/api/drive",
@@ -4286,7 +4546,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
     ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
     ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
-    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models|proton)")
+    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models|backends|proton)")
     ap.add_argument("--close-extensions", action="store_true", help="Close the Extensions & AitherShop drawer")
     ap.add_argument("--open-brain", nargs="?", const="default", default="", help="Open the Brain & Search drawer (optional tab: memory|search|research|graph)")
     ap.add_argument("--close-brain", action="store_true", help="Close the Two-Tier Brain drawer")

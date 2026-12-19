@@ -84,6 +84,36 @@ const GROUPS = Object.freeze([
   Object.freeze({ id: "memory", label: "Memory & Brain", priority: 6 }),
   Object.freeze({ id: "graph", label: "Code Graph", priority: 7 }),
   Object.freeze({ id: "proton", label: "Proton Suite", priority: 8 }),
+  Object.freeze({ id: "backends", label: "Inference Backends", priority: 9 }),
+]);
+
+const ROUTING_MODE_LABELS = Object.freeze({
+  local_only: "Local Only ($0)",
+  local_first: "Local First",
+  hybrid_fusion: "Hybrid Fusion",
+  cloud_primary: "Cloud Primary",
+});
+
+/** Static inference backend & routing-mode quick actions surfaced in Alt+Space. */
+const BACKEND_ROUTING_ACTIONS = Object.freeze([
+  Object.freeze({ id: "local_only", title: "Routing Mode: Local Only ($0)", subtitle: "Enforce 100% local sovereign inference (AITHER_OFFLINE=1)", target: "backend:mode:local_only", keywords: "backend routing mode local only offline sovereign zero cost" }),
+  Object.freeze({ id: "local_first", title: "Routing Mode: Local First", subtitle: "Prefer local awzeal/AitherCore, fall back to configured peer/cloud", target: "backend:mode:local_first", keywords: "backend routing mode local first fallback" }),
+  Object.freeze({ id: "hybrid_fusion", title: "Routing Mode: Hybrid Fusion", subtitle: "Combine local $0 models with cloud/BYOK frontier escalation", target: "backend:mode:hybrid_fusion", keywords: "backend routing mode hybrid fusion local cloud" }),
+  Object.freeze({ id: "cloud_primary", title: "Routing Mode: Cloud Primary", subtitle: "Route inference primarily to configured cloud/BYOK backend", target: "backend:mode:cloud_primary", keywords: "backend routing mode cloud primary byok remote" }),
+]);
+
+const BACKEND_SWITCH_PRESETS = Object.freeze([
+  Object.freeze({ id: "awzeal-local", label: "awzeal Local (AitherCore)", kind: "local", subtitle: "Local $0 · awzeal / AitherCore (:10000/v1)", keywords: "backend switch local awzeal aithercore 10000 sovereign llm" }),
+  Object.freeze({ id: "aither-router", label: "AitherRouter (:8150)", kind: "local", subtitle: "Local $0 · AitherRouter (:8150/v1)", keywords: "backend switch local aither router 8150 llm" }),
+  Object.freeze({ id: "ollama", label: "Ollama Local", kind: "local", subtitle: "Local $0 · Ollama (:11434/v1)", keywords: "backend switch local ollama 11434 llm" }),
+  Object.freeze({ id: "proton-lumo", label: "Proton Lumo", kind: "cloud", subtitle: "Sovereign Privacy AI · Proton Lumo", keywords: "backend switch proton lumo private cloud ai" }),
+  Object.freeze({ id: "aitherium-cloud", label: "Aitherium Cloud", kind: "cloud", subtitle: "Managed Cloud · Aitherium Cloud", keywords: "backend switch aitherium cloud managed llm" }),
+  Object.freeze({ id: "deepseek", label: "DeepSeek (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · DeepSeek API", keywords: "backend switch deepseek byok cloud llm" }),
+  Object.freeze({ id: "anthropic", label: "Anthropic (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · Anthropic Claude API", keywords: "backend switch anthropic claude byok cloud llm" }),
+  Object.freeze({ id: "openai", label: "OpenAI (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · OpenAI API", keywords: "backend switch openai gpt byok cloud llm" }),
+  Object.freeze({ id: "gemini", label: "Gemini (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · Google Gemini API", keywords: "backend switch gemini google byok cloud llm" }),
+  Object.freeze({ id: "openrouter", label: "OpenRouter (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · OpenRouter API", keywords: "backend switch openrouter byok cloud llm" }),
+  Object.freeze({ id: "moonshot", label: "Moonshot (BYOK)", kind: "cloud", subtitle: "BYOK Cloud · Moonshot Kimi API", keywords: "backend switch moonshot kimi byok cloud llm" }),
 ]);
 
 /** Static Proton Suite sovereign app & service actions surfaced in Alt+Space. */
@@ -1160,6 +1190,198 @@ function protonProvider({
   };
 }
 
+/** Strip any embedded credentials from a URL before surfacing it in metadata. */
+function safeOriginDisplay(urlStr) {
+  const s = String(urlStr || "").trim();
+  if (!/^https?:\/\//i.test(s)) return "";
+  try {
+    const u = new URL(s);
+    u.username = "";
+    u.password = "";
+    return `${u.protocol}//${u.host}${u.pathname === "/" ? "" : u.pathname}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Read non-secret inference backend metadata from `~/.aither/backends.json` and
+ * `~/.aither/config.json`. Fail-soft on absent/malformed files; NEVER reads or
+ * returns API keys, tokens, or passwords.
+ */
+function readBackendMetadata({
+  backendsConfigPath = null,
+  aitherConfigPath = null,
+  fsImpl = fs,
+  looksSecret = (t) => require("./clipboard-sync.cjs").looksSecret(t),
+} = {}) {
+  const homeDir = require("node:os").homedir();
+  const bPath = backendsConfigPath || path.join(homeDir, ".aither", "backends.json");
+  const cPath = aitherConfigPath || path.join(homeDir, ".aither", "config.json");
+  const safeStr = (v, max = 120) => {
+    const s = String(v == null ? "" : v).trim();
+    if (!s) return "";
+    try { return looksSecret(s) ? "" : s.slice(0, max); } catch { return ""; }
+  };
+  const readObj = (p) => {
+    try {
+      if (!p || !fsImpl.existsSync(p)) return null;
+      const parsed = JSON.parse(fsImpl.readFileSync(p, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const bCfg = readObj(bPath) || {};
+  const aCfg = readObj(cPath) || {};
+
+  let activeId = safeStr(bCfg.active_backend_id || bCfg.active_backend || "", 64);
+  const inferUrl = safeOriginDisplay(aCfg.inference_url || aCfg.llm_url || "");
+  if (!activeId && inferUrl) {
+    if (/:10000\b/.test(inferUrl)) activeId = "awzeal-local";
+    else if (/:8150\b/.test(inferUrl)) activeId = "aither-router";
+    else if (/:11434\b/.test(inferUrl)) activeId = "ollama";
+    else if (/lumo/i.test(inferUrl)) activeId = "proton-lumo";
+    else activeId = "custom";
+  }
+  if (!activeId) activeId = "awzeal-local";
+
+  const rawMode = safeStr(bCfg.routing_mode || "", 32).toLowerCase();
+  const routingMode = Object.prototype.hasOwnProperty.call(ROUTING_MODE_LABELS, rawMode) ? rawMode : "local_first";
+  const activeModel = safeStr(bCfg.active_model || aCfg.model || aCfg.default_model || "", 120);
+  const fallbackId = safeStr(bCfg.fallback_backend_id || "", 64);
+
+  const custom = [];
+  const rawCustom = bCfg.custom && typeof bCfg.custom === "object" && !Array.isArray(bCfg.custom)
+    ? Object.entries(bCfg.custom).map(([id, v]) => ({ id, ...(v && typeof v === "object" ? v : {}) }))
+    : (Array.isArray(bCfg.custom)
+      ? bCfg.custom
+      : (Array.isArray(bCfg.custom_backends)
+        ? bCfg.custom_backends
+        : (bCfg.custom_backends && typeof bCfg.custom_backends === "object"
+          ? Object.entries(bCfg.custom_backends).map(([id, v]) => ({ id, ...(v && typeof v === "object" ? v : {}) }))
+          : (bCfg.backends && typeof bCfg.backends === "object" && !Array.isArray(bCfg.backends)
+            ? Object.entries(bCfg.backends).map(([id, v]) => ({ id, ...(v && typeof v === "object" ? v : {}) }))
+            : []))));
+  const builtinIds = new Set(BACKEND_SWITCH_PRESETS.map((p) => p.id));
+  const seen = new Set();
+  for (const entry of rawCustom) {
+    if (!entry || typeof entry !== "object") continue;
+    const id = safeStr(entry.id || entry.backend_id || "", 64);
+    if (!id || seen.has(id) || builtinIds.has(id)) continue;
+    seen.add(id);
+    const label = safeStr(entry.label || entry.name || id, 100);
+    if (!label) continue;
+    custom.push({
+      id,
+      label,
+      baseUrl: safeOriginDisplay(entry.base_url || entry.url || ""),
+      model: safeStr(entry.model || entry.default_model || "", 100),
+      kind: safeStr(entry.kind || "custom", 24) || "custom",
+      keyConfigured: Boolean(entry.key_configured),
+    });
+  }
+
+  return { activeId, activeModel, routingMode, fallbackId, custom };
+}
+
+/**
+ * Fail-soft Inference Backends provider: reads metadata only from `~/.aither/backends.json`
+ * and `~/.aither/config.json` (zero secrets!) and surfaces active routing mode + quick
+ * switch actions for Local (awzeal/AitherCore/Ollama), Hybrid Fusion, Proton Lumo,
+ * Cloud/BYOK, and custom endpoints. Pure local read (fast: true), never blocks Alt+Space.
+ */
+function backendsProvider({
+  backendsConfigPath = null,
+  aitherConfigPath = null,
+  fsImpl = fs,
+  looksSecret = (t) => require("./clipboard-sync.cjs").looksSecret(t),
+} = {}) {
+  return {
+    id: "backends", fast: true,
+    search: (q) => {
+      const meta = readBackendMetadata({ backendsConfigPath, aitherConfigPath, fsImpl, looksSecret });
+      const modeLabel = ROUTING_MODE_LABELS[meta.routingMode] || meta.routingMode;
+      const items = [];
+
+      // 1. Active backend & routing status row
+      const statusTitle = `Active Backend: ${meta.activeId} (${modeLabel})`;
+      const statusKw = `backend active routing mode inference llm local cloud hybrid ${meta.activeId} ${meta.activeModel} ${modeLabel}`;
+      const statusScore = Math.max(matchScore(statusTitle, q), matchScore(statusKw, q) > 0 ? Math.min(72, matchScore(statusKw, q) + 12) : 0);
+      if (statusScore > 0) {
+        const subParts = [`Routing: ${modeLabel}`];
+        if (meta.activeModel) subParts.push(`Model: ${meta.activeModel}`);
+        if (meta.fallbackId) subParts.push(`Fallback: ${meta.fallbackId}`);
+        items.push({
+          title: clipLabel(statusTitle, 160),
+          subtitle: subParts.join(" · "),
+          kind: "backend-status",
+          target: `backend:status:${meta.activeId}`,
+          score: statusScore,
+        });
+      }
+
+      // 2. Routing mode quick actions
+      for (const act of BACKEND_ROUTING_ACTIONS) {
+        const isCurrent = meta.routingMode === act.id;
+        const score = Math.max(matchScore(act.title, q), matchScore(act.keywords, q) > 0 ? Math.min(58, matchScore(act.keywords, q)) : 0);
+        if (score > 0) {
+          items.push({
+            title: isCurrent ? `${act.title} [Active]` : act.title,
+            subtitle: act.subtitle,
+            kind: "backend-mode",
+            target: act.target,
+            score: isCurrent ? Math.min(90, score + 6) : score,
+          });
+        }
+      }
+
+      // 3. Built-in Local / Proton Lumo / Cloud BYOK quick-switch presets
+      for (const preset of BACKEND_SWITCH_PRESETS) {
+        const isCurrent = meta.activeId === preset.id;
+        const title = `Switch Backend: ${preset.label}${isCurrent ? " [Active]" : ""}`;
+        const score = Math.max(
+          matchScore(preset.label, q),
+          matchScore(title, q),
+          matchScore(preset.keywords, q) > 0 ? Math.min(56, matchScore(preset.keywords, q)) : 0,
+        );
+        if (score > 0) {
+          items.push({
+            title,
+            subtitle: preset.subtitle,
+            kind: "backend-switch",
+            target: `backend:switch:${preset.id}`,
+            score: isCurrent ? Math.min(88, score + 5) : score,
+          });
+        }
+      }
+
+      // 4. Custom endpoints from ~/.aither/backends.json (metadata only, zero secrets)
+      for (const c of meta.custom) {
+        const isCurrent = meta.activeId === c.id;
+        const title = `Switch Backend: ${c.label}${isCurrent ? " [Active]" : ""}`;
+        const kw = `backend switch custom endpoint ${c.id} ${c.label} ${c.model} ${c.kind}`;
+        const score = Math.max(matchScore(c.label, q), matchScore(title, q), matchScore(kw, q) > 0 ? Math.min(55, matchScore(kw, q)) : 0);
+        if (score > 0) {
+          const parts = ["Custom Backend"];
+          if (c.baseUrl) parts.push(c.baseUrl);
+          if (c.model) parts.push(c.model);
+          items.push({
+            title: clipLabel(title, 160),
+            subtitle: parts.join(" · "),
+            kind: "backend-switch",
+            target: `backend:switch:${c.id}`,
+            score: isCurrent ? Math.min(88, score + 5) : score,
+          });
+        }
+      }
+
+      return { ok: true, items };
+    },
+  };
+}
+
 /** The chat prompt for a query, optionally about one discovered card. */
 function chatPrompt(query, item = null) {
   const q = cleanTerm(query);
@@ -1172,9 +1394,10 @@ function chatPrompt(query, item = null) {
 }
 
 /**
- * The desk's universal search: the registry pre-loaded with the ten providers
- * (including local memory via AitherNexus+awm, code graph via awgraph, and
- * sovereign Proton Suite via AitherMail+pass-cli metadata).
+ * The desk's universal search: the registry pre-loaded with the eleven providers
+ * (including local memory via AitherNexus+awm, code graph via awgraph,
+ * sovereign Proton Suite via AitherMail+pass-cli metadata, and Local/Hybrid/Cloud
+ * inference backends metadata).
  * Every dependency is injectable; main passes the Electron clipboard reader and the
  * live palette context.
  */
@@ -1186,6 +1409,8 @@ function createUniversalSearch({
   nexusUrl = DEFAULT_NEXUS_URL,
   mailUrl = DEFAULT_MAIL_URL,
   protonConfigPath = null,
+  backendsConfigPath = null,
+  aitherConfigPath = null,
   memoryScope = "*:*:*",
   graphPath = null,
   platform = process.platform,
@@ -1211,6 +1436,7 @@ function createUniversalSearch({
   registry.register(memoryProvider({ nexusUrl, httpPostJson, execFile, env, scope: memoryScope }));
   registry.register(graphProvider({ execFile, env, graphPath }));
   registry.register(protonProvider({ mailUrl, httpGetJson, execFile, env, fsImpl, protonConfigPath }));
+  registry.register(backendsProvider({ backendsConfigPath, aitherConfigPath, fsImpl }));
   return {
     registry,
     history,
@@ -1222,8 +1448,10 @@ function createUniversalSearch({
 module.exports = {
   GROUPS, SHOW, SUPERSEDED, WSEARCH_ENV, WSEARCH_SCRIPT, PROVIDER_TIMEOUT_MS, APPS_FOLDER_PREFIX, DISCOVER_KIND, DISCOVER_KINDS,
   DEFAULT_NEXUS_URL, DEFAULT_MAIL_URL, DEFAULT_BREAKGLASS_VAULT, MEMORY_TIMEOUT_MS, GRAPH_TIMEOUT_MS, PROTON_TIMEOUT_MS, PROTON_ACTIONS,
+  ROUTING_MODE_LABELS, BACKEND_ROUTING_ACTIONS, BACKEND_SWITCH_PRESETS,
   aitherAppsProvider, appTitle, hostAppLabel, appsProvider, loadStartApps, parseStartApps, actionsProvider, agentsProvider,
   memoryProvider, graphProvider, protonProvider, readBreakglassVault, isBreakglassVault,
+  backendsProvider, readBackendMetadata, safeOriginDisplay,
   capList, chatPrompt, clipLabel, cleanTerm, clipboardProvider, createClipHistory,
   createProviderRegistry, createUniversalSearch, encodedCommand, errorLine, isAbort, filesProvider, filesRoots, itemKey,
   likeEscape, matchScore, mergeGroups, readableStderr, queryWindowsSearch, rankItems, runProviders, scanShortcuts, screenshotsProvider,

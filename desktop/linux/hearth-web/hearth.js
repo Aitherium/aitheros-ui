@@ -148,6 +148,7 @@
     btnLocalMenu: document.getElementById("btn-local-menu"),
     localPopover: document.getElementById("local-popover"),
     localBadgeText: document.getElementById("local-badge-text"),
+    popBackendBadge: document.getElementById("pop-backend-badge"),
     popDriveBadge: document.getElementById("pop-drive-badge"),
     popDriveStop: document.getElementById("pop-drive-stop"),
     stageToggle: document.getElementById("stage-toggle"),
@@ -170,6 +171,7 @@
     btnExtRefresh: document.getElementById("btn-ext-refresh"),
     extList: document.getElementById("ext-list"),
     extPosturePane: document.getElementById("ext-posture-pane"),
+    extBackendsPane: document.getElementById("ext-backends-pane"),
     extProtonPane: document.getElementById("ext-proton-pane"),
     postureHwTitle: document.getElementById("posture-hw-title"),
     postureActiveBadge: document.getElementById("posture-active-badge"),
@@ -2722,7 +2724,7 @@
   }
 
   function setExtTab(tab) {
-    const t = ["packs", "skills", "agents", "shop", "models", "proton"].includes(tab) ? tab : "packs";
+    const t = ["packs", "skills", "agents", "shop", "models", "backends", "proton"].includes(tab) ? tab : "packs";
     state.extTab = t;
     if (dom.extTabs) {
       dom.extTabs.querySelectorAll(".drawer-tab").forEach((btn) => {
@@ -2732,13 +2734,17 @@
       });
     }
     const isModels = t === "models";
+    const isBackends = t === "backends";
     const isProton = t === "proton";
-    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isProton;
-    if (dom.extList) dom.extList.hidden = isModels || isProton;
+    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isBackends || isProton;
+    if (dom.extList) dom.extList.hidden = isModels || isBackends || isProton;
     if (dom.extPosturePane) dom.extPosturePane.hidden = !isModels;
+    if (dom.extBackendsPane) dom.extBackendsPane.hidden = !isBackends;
     if (dom.extProtonPane) dom.extProtonPane.hidden = !isProton;
     if (isModels) {
       loadPosturePlan();
+    } else if (isBackends) {
+      loadBackendsPane(false);
     } else if (isProton) {
       loadProtonSuitePane();
     } else {
@@ -3142,6 +3148,261 @@
       toggleProtonSetting("lumo_default_model", nextModel);
     });
     dom.extProtonPane.appendChild(lc);
+  }
+
+  function updatePopoverBackendBadge(data) {
+    if (!dom.popBackendBadge || !data) return;
+    const dock = String(data.dock_badge || "").trim();
+    const rm = String(data.routing_mode || "local_first");
+    const fallbackLbl = rm === "local_only" ? "⚡ Local $0" : (rm === "cloud_primary" ? "☁ Cloud" : (rm === "hybrid_fusion" ? "⇄ Hybrid" : "⚡ Local"));
+    dom.popBackendBadge.textContent = dock || fallbackLbl;
+    dom.popBackendBadge.title = `${data.active_backend_label || data.active_backend_id || "local"} · ${data.billing_badge || ""}`;
+  }
+
+  async function refreshBackendBadgeQuiet() {
+    try {
+      const data = await api("/api/backends");
+      if (data && data.ok) updatePopoverBackendBadge(data);
+    } catch (_) {
+      /* fail-soft */
+    }
+  }
+
+  async function loadBackendsPane(probeAll = false) {
+    if (!dom.extBackendsPane) return;
+    dom.extBackendsPane.innerHTML = `<div class="ext-item-card"><div class="ext-item-desc">${probeAll ? "Probing local & cloud model runtimes…" : "Loading model backends…"}</div></div>`;
+    const data = await api(probeAll ? "/api/backends?probe=1" : "/api/backends");
+    if (!data || !data.ok) {
+      dom.extBackendsPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Backends Standby</div><div class="ext-item-desc">Could not load local/cloud backend roster.</div></div>';
+      return;
+    }
+    updatePopoverBackendBadge(data);
+    const backends = Array.isArray(data.backends) ? data.backends : [];
+    const activeId = String(data.active_backend_id || "");
+    const fallbackId = String(data.fallback_backend_id || "");
+    const routingMode = String(data.routing_mode || "local_first");
+    const billingBadge = String(data.billing_badge || "$0 Sovereign Local");
+    const modes = Array.isArray(data.routing_modes) && data.routing_modes.length
+      ? data.routing_modes
+      : [
+          { id: "local_only", label: "Local Only ($0)" },
+          { id: "local_first", label: "Local First" },
+          { id: "hybrid_fusion", label: "Hybrid Fusion" },
+          { id: "cloud_primary", label: "Cloud Primary" },
+        ];
+
+    dom.extBackendsPane.innerHTML = "";
+
+    // 1. Routing Mode + Fallback Control Card
+    const ctrl = document.createElement("div");
+    ctrl.className = "ext-item-card";
+    const modeBtns = modes.map((m) => (
+      `<button type="button" class="bk-mode-btn${m.id === routingMode ? " active" : ""}" data-bk-mode="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</button>`
+    )).join("");
+    const fbOpts = ['<option value="">None (No Fallback)</option>']
+      .concat(backends.map((b) => `<option value="${escapeHtml(b.id)}"${b.id === fallbackId ? " selected" : ""}>${escapeHtml(b.label || b.id)} (${escapeHtml(b.cost_label || b.kind || "")})</option>`))
+      .join("");
+    ctrl.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">⚡ ${escapeHtml(data.active_backend_label || activeId || "Local Runtime")}</span>
+        <span class="ext-badge">${escapeHtml(billingBadge)}</span>
+      </div>
+      <div class="ext-item-desc">Active model: ${escapeHtml(data.active_model || "auto")}${data.local_only_enforced ? " · AITHER_OFFLINE=1 enforced" : ""}</div>
+      <div class="backends-mode-grid" role="group" aria-label="Routing mode">${modeBtns}</div>
+      <div class="bk-inline-row">
+        <span class="a2a-kicker">Fallback:</span>
+        <select class="bk-select bk-fallback-sel" aria-label="Fallback backend">${fbOpts}</select>
+        <button type="button" class="drawer-ghost-btn bk-probe-all-btn" title="Probe all backends">↻ Probe</button>
+      </div>
+    `;
+    ctrl.querySelectorAll("[data-bk-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nm = btn.dataset.bkMode;
+        const r = await api("/api/backends/switch", { method: "POST", body: JSON.stringify({ routing_mode: nm }) });
+        if (r && r.ok) {
+          showHearthToast(`Routing mode -> ${nm}`);
+          loadBackendsPane(false);
+        } else {
+          showHearthToast((r && r.error) || "Could not switch routing mode");
+        }
+      });
+    });
+    ctrl.querySelector(".bk-fallback-sel").addEventListener("change", async (ev) => {
+      const fb = ev.currentTarget.value;
+      const r = await api("/api/backends/switch", { method: "POST", body: JSON.stringify({ fallback_backend_id: fb }) });
+      if (r && r.ok) {
+        showHearthToast(`Fallback backend -> ${fb || "none"}`);
+        loadBackendsPane(false);
+      } else {
+        showHearthToast((r && r.error) || "Could not update fallback");
+      }
+    });
+    ctrl.querySelector(".bk-probe-all-btn").addEventListener("click", () => loadBackendsPane(true));
+    dom.extBackendsPane.appendChild(ctrl);
+
+    const renderGroup = (titleText, list) => {
+      if (!list.length) return;
+      const hdr = document.createElement("div");
+      hdr.className = "bk-group-title";
+      hdr.textContent = titleText;
+      dom.extBackendsPane.appendChild(hdr);
+
+      list.forEach((b) => {
+        const isAct = Boolean(b.active || b.id === activeId);
+        const isOnline = Boolean(b.reachable || b.status === "online");
+        const models = Array.from(new Set([b.model, ...(b.models || []), ...(b.discovered_models || [])].filter(Boolean)));
+        const latStr = Number.isFinite(Number(b.latency_ms)) && Number(b.latency_ms) > 0 ? `${Math.round(Number(b.latency_ms))}ms` : "";
+        const keyBadge = b.requires_key ? (b.key_configured ? "🔑 Keyring OK" : "🔑 Key Needed") : (b.cost_label || "$0 Local");
+
+        const card = document.createElement("div");
+        card.className = `ext-item-card${isAct ? " bk-card-active" : ""}`;
+        const modelOpts = models.map((m) => `<option value="${escapeHtml(m)}"${m === b.model ? " selected" : ""}>${escapeHtml(m)}</option>`).join("");
+        card.innerHTML = `
+          <div class="ext-item-top">
+            <span class="ext-item-name"><span class="bk-status-dot${isOnline ? " online" : ""}"></span>${escapeHtml(b.label || b.id)}</span>
+            <span class="ext-badge">${escapeHtml(isAct ? "Active" : (latStr || keyBadge))}</span>
+          </div>
+          <div class="ext-item-desc">${escapeHtml(b.base_url || "")}${latStr ? ` · ${latStr}` : ""}${b.requires_key ? ` · ${keyBadge}` : ""}</div>
+          ${models.length ? `<select class="bk-select bk-model-sel" aria-label="Model for ${escapeHtml(b.label || b.id)}">${modelOpts}</select>` : ""}
+          <div class="ext-item-foot">
+            <div class="brain-hit-actions">
+              <button type="button" class="${isAct ? "drawer-ghost-btn" : "drawer-primary-btn"} bk-activate-btn">${isAct ? "Active" : "Activate"}</button>
+              <button type="button" class="drawer-ghost-btn bk-probe-btn">Probe</button>
+              ${b.requires_key || !b.builtin ? '<button type="button" class="drawer-ghost-btn bk-key-toggle">🔑 Key</button>' : ""}
+              ${!b.builtin ? '<button type="button" class="drawer-ghost-btn bk-del-btn" title="Delete custom endpoint">×</button>' : ""}
+            </div>
+          </div>
+          <div class="bk-key-form" hidden>
+            <div class="ext-item-meta">Write-only API key -> stored strictly in adk keyring (${escapeHtml(b.secret_key_name || "API_KEY")}), never saved to JSON or localStorage.</div>
+            <div class="bk-inline-row">
+              <input type="password" class="bk-input bk-key-input" placeholder="Paste API key (write-only)…" autocomplete="off" />
+              <button type="button" class="drawer-primary-btn bk-key-save">Save</button>
+            </div>
+          </div>
+        `;
+        const modelSel = card.querySelector(".bk-model-sel");
+        card.querySelector(".bk-activate-btn").addEventListener("click", async () => {
+          const chosenModel = modelSel ? modelSel.value : (b.model || "");
+          const r = await api("/api/backends/switch", {
+            method: "POST",
+            body: JSON.stringify({ backend_id: b.id, model: chosenModel || undefined }),
+          });
+          if (r && r.ok) {
+            showHearthToast(`Switched backend -> ${b.label || b.id}`);
+            loadBackendsPane(false);
+          } else {
+            showHearthToast((r && r.error) || `Could not activate ${b.id}`);
+          }
+        });
+        card.querySelector(".bk-probe-btn").addEventListener("click", async (ev) => {
+          const pb = ev.currentTarget;
+          pb.disabled = true;
+          pb.textContent = "…";
+          const r = await api("/api/backends/probe", { method: "POST", body: JSON.stringify({ backend_id: b.id }) });
+          pb.disabled = false;
+          pb.textContent = "Probe";
+          if (r && r.reachable) {
+            const cnt = Array.isArray(r.discovered_models) ? r.discovered_models.length : 0;
+            showHearthToast(`${b.label || b.id}: online (${Math.round(Number(r.latency_ms || 0))}ms, ${cnt} models)`);
+            loadBackendsPane(false);
+          } else {
+            showHearthToast(`${b.label || b.id}: ${(r && r.error) || "unreachable"}`);
+          }
+        });
+        const keyBtn = card.querySelector(".bk-key-toggle");
+        const keyForm = card.querySelector(".bk-key-form");
+        if (keyBtn && keyForm) {
+          keyBtn.addEventListener("click", () => {
+            keyForm.hidden = !keyForm.hidden;
+          });
+          card.querySelector(".bk-key-save").addEventListener("click", async () => {
+            const inp = card.querySelector(".bk-key-input");
+            const secretVal = inp ? inp.value.trim() : "";
+            if (!secretVal) {
+              showHearthToast("Enter an API key first");
+              return;
+            }
+            const r = await api("/api/backends/configure", {
+              method: "POST",
+              body: JSON.stringify({ backend_id: b.id, api_key: secretVal }),
+            });
+            if (inp) inp.value = "";
+            keyForm.hidden = true;
+            if (r && r.ok) {
+              showHearthToast(`Saved keyring secret for ${b.label || b.id}`);
+              loadBackendsPane(false);
+            } else {
+              showHearthToast((r && r.error) || "Could not save API key");
+            }
+          });
+        }
+        const delBtn = card.querySelector(".bk-del-btn");
+        if (delBtn) {
+          delBtn.addEventListener("click", async () => {
+            const r = await api("/api/backends/delete", { method: "POST", body: JSON.stringify({ backend_id: b.id }) });
+            if (r && r.ok) {
+              showHearthToast(`Removed custom backend ${b.id}`);
+              loadBackendsPane(false);
+            } else {
+              showHearthToast((r && r.error) || "Could not delete backend");
+            }
+          });
+        }
+        dom.extBackendsPane.appendChild(card);
+      });
+    };
+
+    const localMesh = backends.filter((b) => b.group === "local_mesh" || b.kind === "local" || b.kind === "mesh");
+    const cloudByok = backends.filter((b) => !(b.group === "local_mesh" || b.kind === "local" || b.kind === "mesh"));
+    renderGroup("Local & Mesh ($0)", localMesh);
+    renderGroup("Cloud / BYOK & Custom", cloudByok);
+
+    // 3. + Add Custom OpenAI-Compatible Endpoint Form
+    const addCard = document.createElement("div");
+    addCard.className = "ext-item-card";
+    addCard.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">+ Add Custom OpenAI-Compatible Endpoint</span>
+        <span class="ext-badge">BYOK / LAN</span>
+      </div>
+      <form class="bk-key-form" style="margin-top:2px;">
+        <div class="bk-inline-row">
+          <input type="text" class="bk-input bk-c-id" placeholder="id (e.g. my-vllm)" required />
+          <input type="text" class="bk-input bk-c-label" placeholder="Label" />
+        </div>
+        <input type="url" class="bk-input bk-c-url" placeholder="https://host/v1 or http://100.64.x.x:8000/v1" required />
+        <div class="bk-inline-row">
+          <input type="text" class="bk-input bk-c-model" placeholder="Default model id" />
+          <input type="password" class="bk-input bk-c-key" placeholder="API key (keyring, optional)" autocomplete="off" />
+        </div>
+        <button type="submit" class="drawer-primary-btn">Save Endpoint</button>
+      </form>
+    `;
+    addCard.querySelector("form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const idEl = addCard.querySelector(".bk-c-id");
+      const lblEl = addCard.querySelector(".bk-c-label");
+      const urlEl = addCard.querySelector(".bk-c-url");
+      const modEl = addCard.querySelector(".bk-c-model");
+      const keyEl = addCard.querySelector(".bk-c-key");
+      const payload = {
+        backend_id: idEl.value.trim(),
+        label: lblEl.value.trim() || idEl.value.trim(),
+        base_url: urlEl.value.trim(),
+        model: modEl.value.trim() || "default",
+        kind: "custom",
+      };
+      if (keyEl.value.trim()) payload.api_key = keyEl.value.trim();
+      const r = await api("/api/backends/configure", { method: "POST", body: JSON.stringify(payload) });
+      keyEl.value = "";
+      if (r && r.ok) {
+        showHearthToast(`Added custom endpoint ${payload.backend_id}`);
+        loadBackendsPane(false);
+      } else {
+        showHearthToast((r && r.error) || "Could not add custom endpoint");
+      }
+    });
+    dom.extBackendsPane.appendChild(addCard);
   }
 
   function setBrainScope(scope) {
@@ -3762,6 +4023,7 @@
       else if (cmd === "replay-intro") replaySeedIntro();
       else if (cmd === "reset-seed") resetToEmptySeed();
       else if (cmd === "open-extensions") openExtensionsDrawer();
+      else if (cmd === "open-backends") openExtensionsDrawer("backends");
       else if (cmd === "open-proton") openExtensionsDrawer("proton");
       else if (cmd === "open-brain") openBrainDrawer();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
@@ -3967,6 +4229,7 @@
   resizeCanvas();
   initSwarmMotes(48);
   hydrateFromServer(false);
+  refreshBackendBadgeQuiet();
   setInterval(() => {
     if (!isAnimationPaused()) {
       refreshTelemetry();

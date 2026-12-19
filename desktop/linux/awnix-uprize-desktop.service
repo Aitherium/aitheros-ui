@@ -4,8 +4,12 @@ After=graphical-session.target
 
 [Service]
 Type=simple
+KillMode=process
+MemoryHigh=512M
+MemoryMax=900M
+CPUQuota=60%
 Environment=WAYLAND_DISPLAY=wayland-1
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -S "${XDG_RUNTIME_DIR:-/run/user/1000}/${WAYLAND_DISPLAY:-wayland-1}" ] && exit 0; sleep 0.5; done'
+ExecStartPre=/bin/sh -c 'rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; for i in $(seq 1 30); do [ -S "${rt}/${WAYLAND_DISPLAY:-wayland-1}" ] && exit 0; sleep 0.5; done'
 ExecStart=%h/.local/bin/awnix-uprize-desktop
 Restart=on-failure
 RestartSec=3

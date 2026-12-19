@@ -76,6 +76,14 @@ SOCK_PATH = RUNTIME_DIR / "awnix-uprize-desktop.sock"
 # Hide the web shell's duplicate top Waybar + bottom AdaptiveActionBar because
 # awnix renders the native OS Waybar (top 32px) and native MMO Hotbar (bottom 56px).
 EMBED_HIDE_DUPLICATE_BARS_CSS = """
+/* Safe-area insets for full-bleed 0..1920 x 0..1200 LayerShell canvas:
+   3D WebGL galaxy fills 100% edge-to-edge while interactive HUD clears
+   native Waybar (0..32px) and native MMO Hotbar (bottom 56px). */
+:root {
+  --awnix-top-inset: 34px;
+  --awnix-bottom-inset: 60px;
+}
+
 /* Hide duplicate web top Waybar and duplicate web bottom AdaptiveActionBar */
 header[data-os-hit],
 footer[data-os-hit] {
@@ -90,7 +98,6 @@ html, body, [data-uprize-os] {
   overflow: hidden !important;
 }
 
-/* Clear native top Waybar (32px) and native bottom MMO Hotbar (56px) for floating HUD pills */
 [data-uprize-os] > div {
   box-sizing: border-box !important;
 }
@@ -843,19 +850,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--top-margin",
         type=int,
-        default=32,
-        help="Top margin in px to sit cleanly below native Waybar (default: 32)",
+        default=0,
+        help="Top LayerShell margin in px (default: 0 for full-bleed zero-hole canvas; HUD uses CSS safe-area inset)",
     )
     ap.add_argument(
         "--bottom-margin",
         type=int,
-        default=56,
-        help="Bottom margin in px to sit cleanly above native MMO Hotbar (default: 56)",
+        default=0,
+        help="Bottom LayerShell margin in px (default: 0 for full-bleed zero-hole canvas; HUD uses CSS safe-area inset)",
     )
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|salescompel|zeroauthy|proton|mcp-ui|search|research|close-drawers) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|backends|salescompel|zeroauthy|proton|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1196,6 +1203,7 @@ A2UI_HOST_URL = os.environ.get("AITHER_A2UI_URL", "http://127.0.0.1:9454").rstri
 AITHERSEARCH_URL = os.environ.get("AITHER_SEARCH_URL", "http://127.0.0.1:8114").rstrip("/")
 EXTENSIONS_MODULE = "awnix_extensions_api"
 ENTERPRISE_MODULE = "awnix_enterprise_stack"
+BACKENDS_MODULE = "awnix_backends_api"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
@@ -1211,6 +1219,7 @@ PLATFORM_API_PREFIXES = (
     "/api/mcp-ui/",
     "/api/skydive/",
     "/api/proton/",
+    "/api/backends",
 )
 ZEROAUTHY_CALLBACK_PATH = "/api/enterprise/zeroauthy/callback"
 EXTENSION_KINDS = frozenset({"all", "packs", "skills", "agents", "shop"})
@@ -2285,6 +2294,119 @@ def _platform_route_m4_m5(
         inv = platform_invoke(ENTERPRISE_MODULE, ("proton_doctor_run",))
         return _platform_payload(inv)
 
+    # ── M8: Seamless Multi-Backend AI Routing & Local/Cloud/BYOK Switcher ──
+    def _validate_backend_base_url(raw_url: str) -> Optional[str]:
+        u = _clean_str(raw_url, 512)
+        if not u:
+            return None
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            return "invalid_url"
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return "invalid_url"
+        host = p.hostname.lower().strip("[]")
+        if host in ("169.254.169.254", "169.254.170.2", "fd00:ec2::254", "metadata.google.internal", "metadata.goog", "metadata"):
+            return "ssrf_blocked"
+        if host.startswith("169.254.") or host.startswith("fe80:"):
+            return "ssrf_blocked"
+        return None
+
+    def _strip_secret_fields(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _strip_secret_fields(v) for k, v in obj.items() if str(k).lower() not in ("api_key", "secret", "secret_value", "raw_secret", "token_value")}
+        if isinstance(obj, list):
+            return [_strip_secret_fields(x) for x in obj]
+        return obj
+
+    if path == "/api/backends" and m == "GET":
+        probe_flag = str((query.get("probe") or ["0"])[0]).lower() in ("1", "true", "yes")
+        inv = platform_invoke(BACKENDS_MODULE, ("list_backends",), named={"probe": probe_flag})
+        code, doc = _platform_payload(inv)
+        return code, _strip_secret_fields(doc)
+
+    if path == "/api/backends/switch" and m == "POST":
+        bid = _clean_str(body.get("backend_id") or body.get("id"), 80)
+        if bid and not _SAFE_ID_RE.fullmatch(bid):
+            return 400, {"ok": False, "error": "invalid_backend_id"}
+        rmode = _clean_str(body.get("routing_mode"), 32).lower()
+        if rmode and rmode not in ("local_only", "local_first", "hybrid_fusion", "cloud_primary"):
+            return 400, {"ok": False, "error": "invalid_routing_mode"}
+        fb = _clean_str(body.get("fallback_backend_id"), 80)
+        if fb and not _SAFE_ID_RE.fullmatch(fb):
+            return 400, {"ok": False, "error": "invalid_fallback_backend_id"}
+        fpreset = _clean_str(body.get("fusion_preset"), 32).lower()
+        if fpreset and fpreset not in ("sovereign", "balanced", "max"):
+            return 400, {"ok": False, "error": "invalid_fusion_preset"}
+        named_args: Dict[str, Any] = {
+            "backend_id": bid or None,
+            "model": _clean_str(body.get("model"), 160) or None,
+            "routing_mode": rmode or None,
+            "fallback_backend_id": fb if "fallback_backend_id" in body else None,
+            "fusion_preset": fpreset or None,
+            "dry_run": body.get("dry_run") is True,
+        }
+        if body.get("allow_unconfigured") is True:
+            named_args["allow_unconfigured"] = True
+        inv = platform_invoke(BACKENDS_MODULE, ("switch_backend",), named=named_args)
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = _strip_secret_fields(dict(inv["result"]))
+            http_c = int(res.get("http_status") or (200 if res.get("ok") is not False else 400))
+            return http_c, res
+        code, doc = _platform_payload(inv)
+        return code, _strip_secret_fields(doc)
+
+    if path == "/api/backends/configure" and m == "POST":
+        bid = _clean_str(body.get("backend_id") or body.get("id"), 80)
+        if not bid or not _SAFE_ID_RE.fullmatch(bid):
+            return 400, {"ok": False, "error": "invalid_backend_id"}
+        base_url = _clean_str(body.get("base_url"), 512)
+        if base_url:
+            url_err = _validate_backend_base_url(base_url)
+            if url_err:
+                return 400, {"ok": False, "error": url_err}
+        raw_api_key = body.get("api_key")
+        api_key_str = str(raw_api_key).strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None
+        inv = platform_invoke(
+            BACKENDS_MODULE,
+            ("configure_backend",),
+            named={
+                "backend_id": bid,
+                "base_url": base_url or None,
+                "model": _clean_str(body.get("model"), 160) or None,
+                "api_key": api_key_str,
+                "label": _clean_str(body.get("label"), 80) or None,
+                "kind": _clean_str(body.get("kind"), 32) or None,
+                "enabled": body.get("enabled") if isinstance(body.get("enabled"), bool) else None,
+            },
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = _strip_secret_fields(dict(inv["result"]))
+            http_c = int(res.get("http_status") or (200 if res.get("ok") is not False else 400))
+            return http_c, res
+        code, doc = _platform_payload(inv)
+        return code, _strip_secret_fields(doc)
+
+    if path == "/api/backends/probe" and m == "POST":
+        bid = _clean_str(body.get("backend_id") or body.get("id"), 80)
+        if not bid or not _SAFE_ID_RE.fullmatch(bid):
+            return 400, {"ok": False, "error": "invalid_backend_id"}
+        inv = platform_invoke(BACKENDS_MODULE, ("probe_backend",), positional=(bid,), named={"backend_id": bid})
+        code, doc = _platform_payload(inv)
+        return code, _strip_secret_fields(doc)
+
+    if (path == "/api/backends/delete" and m == "POST") or (path.startswith("/api/backends/") and m == "DELETE"):
+        bid = _clean_str(body.get("backend_id") or body.get("id") or (path.split("/api/backends/", 1)[1] if m == "DELETE" else ""), 80)
+        if not bid or not _SAFE_ID_RE.fullmatch(bid):
+            return 400, {"ok": False, "error": "invalid_backend_id"}
+        inv = platform_invoke(BACKENDS_MODULE, ("delete_custom_backend",), positional=(bid,), named={"backend_id": bid})
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = _strip_secret_fields(dict(inv["result"]))
+            http_c = int(res.get("http_status") or (200 if res.get("ok") is not False else 400))
+            return http_c, res
+        code, doc = _platform_payload(inv)
+        return code, _strip_secret_fields(doc)
+
     return None
 
 
@@ -2672,6 +2794,7 @@ class UprizeLocalWebServer:
                     self._send_json({
                         "ok": True,
                         "service": "awnix-uprize-desktop",
+                        "ready": True,
                         "port": outer.port,
                         "web_ready": bool(outer.web_dir and (outer.web_dir / "index.html").is_file()),
                         "web_dir": str(outer.web_dir or ""),
@@ -3064,6 +3187,16 @@ if _GTK_AVAILABLE:
             win = Gtk.ApplicationWindow(application=self)
             win.set_title("UprizeOS Spatial Desktop")
             win.set_decorated(False)
+            try:
+                bg_css = Gtk.CssProvider()
+                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                disp = Gdk.Display.get_default()
+                if disp is not None:
+                    Gtk.StyleContext.add_provider_for_display(
+                        disp, bg_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                    )
+            except Exception:
+                pass
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
 
             overlay = Gtk.Overlay()
@@ -3477,6 +3610,16 @@ if _WEBKIT_AVAILABLE:
             win = Gtk.ApplicationWindow(application=self)
             win.set_title("UprizeOS Spatial Desktop")
             win.set_decorated(False)
+            try:
+                bg_css = Gtk.CssProvider()
+                bg_css.load_from_data(b"window, .background { background-color: #030508; }\n")
+                disp = Gdk.Display.get_default()
+                if disp is not None:
+                    Gtk.StyleContext.add_provider_for_display(
+                        disp, bg_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                    )
+            except Exception:
+                pass
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
 
             session = WebKit.NetworkSession.new(str(DATA_DIR), str(CACHE_DIR))
@@ -3541,8 +3684,7 @@ if _WEBKIT_AVAILABLE:
                 user_content_manager=ucm,
                 settings=settings,
             )
-            rgba = Gdk.RGBA()
-            rgba.parse("#030508")
+            rgba = Gdk.RGBA(0.012, 0.020, 0.031, 1.0)
             webview.set_background_color(rgba)
             webview.set_hexpand(True)
             webview.set_vexpand(True)
@@ -3850,6 +3992,41 @@ def get_beadspace_enterprise_graph(home=None):
     }
 '''
 
+_FAKE_BACKENDS_MODULE = '''
+_CUSTOM = {}
+_STATE = {"active_backend_id": "awzeal-local", "active_model": "aithercore-14b-molora", "fallback_backend_id": "aither-router", "routing_mode": "local_only", "fusion_preset": "sovereign"}
+
+def list_backends(probe=False, home=None):
+    items = [
+        {"id": "awzeal-local", "label": "AitherZeal Local", "kind": "local", "base_url": "http://127.0.0.1:10000/v1", "model": "aithercore-14b-molora", "reachable": True, "latency_ms": 4, "key_configured": True, "builtin": True, "cost_tier": "free"},
+        {"id": "deepseek", "label": "DeepSeek", "kind": "cloud", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "reachable": False, "key_configured": False, "secret_key_name": "DEEPSEEK_API_KEY", "builtin": True, "cost_tier": "byok"},
+        *list(_CUSTOM.values()),
+    ]
+    return {"ok": True, **_STATE, "billing_badge": "$0 Sovereign Local", "local_only_enforced": _STATE["routing_mode"] == "local_only", "backends": items}
+
+def configure_backend(backend_id, base_url=None, model=None, api_key=None, label=None, kind=None, enabled=None, home=None):
+    _CUSTOM[backend_id] = {"id": backend_id, "label": label or backend_id, "kind": kind or "custom", "base_url": base_url or "http://127.0.0.1:8080/v1", "model": model or "default", "key_configured": bool(api_key), "secret_key_name": "CUSTOM_KEY", "builtin": False}
+    return {"ok": True, "http_status": 200, "backend_id": backend_id, "key_configured": bool(api_key), "secret_key_name": "CUSTOM_KEY", "backend": _CUSTOM[backend_id]}
+
+def switch_backend(backend_id=None, model=None, routing_mode=None, fallback_backend_id=None, fusion_preset=None, dry_run=False, allow_unconfigured=False, home=None):
+    if not dry_run:
+        if backend_id: _STATE["active_backend_id"] = backend_id
+        if model: _STATE["active_model"] = model
+        if routing_mode: _STATE["routing_mode"] = routing_mode
+        if fallback_backend_id is not None: _STATE["fallback_backend_id"] = fallback_backend_id
+        if fusion_preset: _STATE["fusion_preset"] = fusion_preset
+    return {"ok": True, "http_status": 200, **_STATE, "dry_run": dry_run}
+
+def probe_backend(backend_id, home=None):
+    return {"ok": True, "backend_id": backend_id, "reachable": True, "status_code": 200, "latency_ms": 3, "discovered_models": ["aithercore-14b-molora"]}
+
+def delete_custom_backend(backend_id, home=None):
+    if backend_id not in _CUSTOM:
+        return {"ok": False, "http_status": 400, "error": "cannot_delete_builtin"}
+    del _CUSTOM[backend_id]
+    return {"ok": True, "http_status": 200, "deleted": backend_id}
+'''
+
 
 def _self_test_platform_bridge() -> Dict[str, Any]:
     """Exercise every platform endpoint against contract-shaped fakes (no real services touched)."""
@@ -3947,6 +4124,7 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
     td = tempfile.mkdtemp(prefix="awnix-uprize-platform-")
     Path(td, f"{EXTENSIONS_MODULE}.py").write_text(_FAKE_EXTENSIONS_MODULE, encoding="utf-8")
     Path(td, f"{ENTERPRISE_MODULE}.py").write_text(_FAKE_ENTERPRISE_MODULE, encoding="utf-8")
+    Path(td, f"{BACKENDS_MODULE}.py").write_text(_FAKE_BACKENDS_MODULE, encoding="utf-8")
     os.environ["AWNIX_PLATFORM_LIB_DIR"] = td
     NEXUS_BASE_URL = up_base
     srv = UprizeLocalWebServer(web_dir=None, port=0)
@@ -4103,6 +4281,21 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         assert c == 200 and d["doctor_ok"] is True, d
         assert _req("GET", "api/proton/status", headers={"Origin": "https://evil.example.com"})[0] == 403
 
+        # M8 Multi-Backend AI Routing & Local/Cloud/BYOK Switcher (zero secret echo, SSRF blocked)
+        c, d = _req("GET", "api/backends?probe=1")
+        assert c == 200 and d["active_backend_id"] == "awzeal-local" and len(d["backends"]) >= 2, d
+        assert _req("POST", "api/backends/configure", {"backend_id": "evil-meta", "base_url": "http://169.254.169.254/latest/meta-data"})[0] == 400
+        c, d = _req("POST", "api/backends/configure", {"backend_id": "custom-lan", "base_url": "http://127.0.0.1:8080/v1", "model": "qwen-local", "api_key": "sk-super-secret-never-echo"})
+        assert c == 200 and d["key_configured"] is True and "sk-super-secret-never-echo" not in json.dumps(d), d
+        c, d = _req("POST", "api/backends/switch", {"backend_id": "custom-lan", "routing_mode": "hybrid_fusion"})
+        assert c == 200 and d["active_backend_id"] == "custom-lan" and d["routing_mode"] == "hybrid_fusion", d
+        c, d = _req("POST", "api/backends/probe", {"backend_id": "awzeal-local"})
+        assert c == 200 and d["reachable"] is True and d["discovered_models"], d
+        assert _req("POST", "api/backends/delete", {"backend_id": "awzeal-local"})[0] == 400
+        c, d = _req("POST", "api/backends/delete", {"backend_id": "custom-lan"})
+        assert c == 200 and d["deleted"] == "custom-lan", d
+        assert _req("GET", "api/backends", headers={"Origin": "https://evil.example.com"})[0] == 403
+
         # Guards: cross-origin, cross-site fetch metadata, DNS-rebinding Host, preflight
         for ep in ("api/brain/status", "api/enterprise/salescompel/deals", "api/extensions"):
             assert _req("GET", ep, headers={"Origin": "https://evil.example.com"})[0] == 403
@@ -4126,7 +4319,7 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         # Graceful degradation when a backend module is absent
         miss = platform_invoke("awnix_definitely_missing_module", ("anything",))
         assert miss["ok"] is False and miss["available"] is False
-        return {"ok": True, "endpoints": 45, "guards": "loopback-only", "pkce": "S256"}
+        return {"ok": True, "endpoints": 50, "guards": "loopback-only", "pkce": "S256"}
     finally:
         srv.stop()
         upstream.shutdown()
@@ -4139,6 +4332,7 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         with _PLATFORM_MOD_LOCK:
             _PLATFORM_MOD_CACHE.pop(EXTENSIONS_MODULE, None)
             _PLATFORM_MOD_CACHE.pop(ENTERPRISE_MODULE, None)
+            _PLATFORM_MOD_CACHE.pop(BACKENDS_MODULE, None)
         zeroauthy_logout()
         for fname in (f"{EXTENSIONS_MODULE}.py", f"{ENTERPRISE_MODULE}.py"):
             try:

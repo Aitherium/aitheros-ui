@@ -508,7 +508,7 @@ def test_m5_mcp_to_ui_hearth_uprize_cp2_bridges_and_hygiene(tmp_path: Path, monk
         # UprizeOS CP2 endpoints
         assert _http_json(f"{u_base}/api/a2a/delegate", method="POST", body={"agent": "demi", "prompt": "Review architecture"})[0] == 200
         assert _http_json(f"{u_base}/api/mcp-ui/project", method="POST", body={"pack": "salescompel"})[0] == 200
-        assert _http_json(f"{u_base}/api/skydive/run", method="POST", body={"target": "awdive", "task": "Show pipeline"})[0] == 200
+        assert _http_json(f"{u_base}/api/skydive/run", method="POST", body={"target": "skydive", "task": "Show pipeline"})[0] == 200
         assert _http_json(
             f"{u_base}/api/apps/aithermail/send",
             method="POST",
@@ -680,3 +680,163 @@ def test_m7_proton_sovereign_suite_sod_security_bridges_and_a2ui_preset(tmp_path
         uprize_srv.stop()
         a2ui_stub.shutdown()
         a2ui_stub.server_close()
+
+
+# ---------------------------------------------------------------------------
+# M8: Local <-> Cloud Backend Switching & M8B Zero-Hole Edge-to-Edge Desktop
+# ---------------------------------------------------------------------------
+
+
+def test_m8_backends_routing_security_and_m8b_zero_hole_desktop(tmp_path: Path, monkeypatch):
+    backends_mod = _load_mod("awnix_backends_api_m8", LINUX_DIR / "awnix_backends_api.py")
+    a2ui = _load_mod("awnix_a2ui_m8", A2UI_BIN)
+    fc = _load_mod("awnix_fleet_m8", FLEET_BIN)
+    ad = _load_mod("aither_desktop_m8", AITHER_DESKTOP_BIN)
+    hd = _load_mod("awnix_hearth_m8", HEARTH_BIN)
+    up = _load_mod("awnix_uprize_m8", UPRIZE_BIN)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    aither_dir = tmp_path / ".aither"
+    aither_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-existing config key must survive switch_backend untouched
+    (aither_dir / "config.json").write_text(json.dumps({"tenant_custom_flag": "keep-me"}), encoding="utf-8")
+
+    # 1. Discovery
+    listed = backends_mod.list_backends(probe=False, home=tmp_path)
+    assert listed["ok"] is True and listed["counts"]["total"] >= 14
+    ids = {b["id"] for b in listed["backends"]}
+    assert {"awzeal-local", "ollama", "proton-lumo", "deepseek", "anthropic", "openai", "gemini"} <= ids
+
+    # 2. SSRF metadata IP blocks -> 400
+    for ssrf_url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fd00:ec2::254]/v1",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "file:///etc/passwd",
+    ):
+        r_ssrf = backends_mod.configure_backend("bad-ssrf", base_url=ssrf_url, home=tmp_path)
+        assert r_ssrf["ok"] is False and r_ssrf["http_status"] == 400
+
+    # 3. Write-only API key storage: zero plaintext in backends.json (0600) & zero echo
+    stored_secrets: Dict[str, str] = {}
+    def _set_sec(k: str, v: str) -> Tuple[bool, str]:
+        stored_secrets[k] = v
+        return True, "stored"
+
+    r_cfg = backends_mod.configure_backend(
+        "openai",
+        model="gpt-4o-mini",
+        api_key="sk-test-never-write-to-disk-999",
+        home=tmp_path,
+        secret_setter=_set_sec,
+        secret_lister=lambda: set(stored_secrets.keys()),
+    )
+    assert r_cfg["ok"] is True and r_cfg["key_configured"] is True
+    assert "sk-test-never-write-to-disk-999" not in json.dumps(r_cfg)
+    bfile = aither_dir / "backends.json"
+    assert bfile.is_file()
+    assert "sk-test-never-write-to-disk-999" not in bfile.read_text(encoding="utf-8")
+    assert (os.stat(bfile).st_mode & 0o077) == 0
+
+    # 4. Unconfigured cloud under cloud_primary -> 400 key_required
+    r_req = backends_mod.switch_backend(
+        backend_id="anthropic",
+        routing_mode="cloud_primary",
+        home=tmp_path,
+        secret_lister=lambda: set(),
+    )
+    assert r_req["ok"] is False and r_req["http_status"] == 400
+
+    # 5. Atomic switch: local_only (AITHER_OFFLINE=1) <-> hybrid_fusion (AITHER_OFFLINE=0) preserving config.json
+    sw_loc = backends_mod.switch_backend(backend_id="awzeal-local", routing_mode="local_only", home=tmp_path)
+    assert sw_loc["ok"] is True and sw_loc["local_only_enforced"] is True
+    env_loc = (aither_dir / "awsh-llm-resolved.env").read_text(encoding="utf-8")
+    assert "AITHER_OFFLINE=1" in env_loc
+    assert json.loads((aither_dir / "config.json").read_text(encoding="utf-8"))["tenant_custom_flag"] == "keep-me"
+
+    sw_hyb = backends_mod.switch_backend(
+        backend_id="openai",
+        routing_mode="hybrid_fusion",
+        fallback_backend_id="awzeal-local",
+        home=tmp_path,
+        secret_lister=lambda: set(stored_secrets.keys()),
+    )
+    assert sw_hyb["ok"] is True and sw_hyb["local_only_enforced"] is False
+    env_hyb = (aither_dir / "awsh-llm-resolved.env").read_text(encoding="utf-8")
+    assert "AITHER_OFFLINE=0" in env_hyb
+
+    # 6. Custom endpoint add, probe against local stub /v1/models, delete (built-in delete -> 400)
+    class _ModelStub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            raw = json.dumps({"data": [{"id": "custom-7b-local"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    stub_srv, stub_url = _start_stub(_ModelStub)
+    try:
+        r_add = backends_mod.configure_backend(
+            "my-vllm",
+            label="My Local vLLM",
+            kind="custom",
+            base_url=f"{stub_url}/v1",
+            model="custom-7b-local",
+            home=tmp_path,
+        )
+        assert r_add["ok"] is True
+        r_pr = backends_mod.probe_backend("my-vllm", home=tmp_path)
+        assert r_pr["ok"] is True and r_pr["reachable"] is True and "custom-7b-local" in r_pr["discovered_models"]
+        assert backends_mod.delete_custom_backend("awzeal-local", home=tmp_path)["http_status"] == 400
+        assert backends_mod.delete_custom_backend("my-vllm", home=tmp_path)["ok"] is True
+    finally:
+        stub_srv.shutdown()
+        stub_srv.server_close()
+
+    # 7. Hearth & UprizeOS /api/backends/* + /health ready + CSRF 403 + SSRF 400
+    hearth_srv = hd.HearthLocalWebServer(
+        web_dir=LINUX_DIR / "hearth-web",
+        port=0,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+        home=tmp_path,
+        on_action=lambda _argv: True,
+    )
+    uprize_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    h_base = hearth_srv.start().rstrip("/")
+    u_base = uprize_srv.start().rstrip("/")
+    try:
+        c_hh, hh = _http_json(f"{h_base}/health")
+        assert c_hh == 200 and hh["ok"] is True and hh.get("ready") is True
+        c_uh, uh = _http_json(f"{u_base}/health")
+        assert c_uh == 200 and uh["ok"] is True and uh.get("ready") is True
+
+        assert _http_json(f"{h_base}/api/backends")[0] == 200
+        assert _http_json(f"{u_base}/api/backends")[0] == 200
+        assert _http_json(f"{h_base}/api/backends/configure", method="POST", body={"backend_id": "x", "base_url": "http://169.254.169.254/latest"})[0] == 400
+        assert _http_json(f"{u_base}/api/backends/configure", method="POST", body={"backend_id": "x", "base_url": "http://169.254.169.254/latest"})[0] == 400
+        assert _http_json(f"{h_base}/api/backends/switch", method="POST", body={"backend_id": "awzeal-local"}, headers={"Origin": "https://evil.example"})[0] == 403
+        assert _http_json(f"{u_base}/api/backends/switch", method="POST", body={"backend_id": "awzeal-local"}, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+    finally:
+        hearth_srv.stop()
+        uprize_srv.stop()
+
+    # 8. M8B zero-hole geometry defaults, service hardening, CLI, A2UI preset & fleet registration
+    up_src = UPRIZE_BIN.read_text(encoding="utf-8")
+    assert "set_background_color" in up_src
+    assert "--awnix-top-inset" in up_src and "--awnix-bottom-inset" in up_src
+    up_svc = (LINUX_DIR / "awnix-uprize-desktop.service").read_text(encoding="utf-8")
+    assert "KillMode=process" in up_svc and "MemoryHigh=512M" in up_svc and "MemoryMax=900M" in up_svc and "CPUQuota=60%" in up_svc
+    assert "/run/user/1000" not in up_svc
+
+    hd_src = HEARTH_BIN.read_text(encoding="utf-8")
+    assert "set_background_color" in hd_src
+
+    assert hasattr(ad, "_wait_surface_ready") and hasattr(ad, "_sync_desktop_surface_transition")
+    assert "awnix_backends_api.py" in fc.BIN_FILES
+    b_spec = a2ui.build_window_spec("open backends", app="backends", home=tmp_path)
+    assert b_spec.get("status") == "ready"
