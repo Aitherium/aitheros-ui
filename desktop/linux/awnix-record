@@ -23,7 +23,7 @@ CLI:
   awnix-record hud                   # open Dark Glass GTK4 LayerShell recording HUD
   awnix-record start [--region|--window|--screen] [--audio] [--mic] [--fps 30|60] [--gif] [--no-cursor] [--output PATH]
   awnix-record region [--audio] [--mic]
-  awnix-record stop [--json]         # stop active recording/replay, verify MP4/GIF, copy path, notify
+  awnix-record stop [--no-open] [--json] # stop active recording/replay, verify MP4/GIF, copy URI, notify & open viewer
   awnix-record replay-start [--seconds 30|60] [--audio] [--mic] [--fps 30|60]
   awnix-record replay-save           # save current Instant Replay buffer to ~/Videos/Recordings/
   awnix-record status [--waybar]
@@ -64,13 +64,18 @@ _CANCELLED_SENTINEL: Dict[str, Any] = {"_cancelled": True}
 def _hypr_env() -> Dict[str, str]:
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", str(RT_DIR))
+    rt_path = Path(env["XDG_RUNTIME_DIR"])
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus_sock = rt_path / "bus"
+        if bus_sock.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_sock}"
     if not env.get("WAYLAND_DISPLAY"):
-        for cand in sorted(RT_DIR.glob("wayland-*")):
+        for cand in sorted(rt_path.glob("wayland-*")):
             if not cand.name.endswith(".lock"):
                 env["WAYLAND_DISPLAY"] = cand.name
                 break
     if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        hypr_dir = RT_DIR / "hypr"
+        hypr_dir = rt_path / "hypr"
         if hypr_dir.is_dir():
             try:
                 for child in sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -107,19 +112,22 @@ def _signal_waybar() -> None:
     )
 
 
-def _notify(title: str, body: str, *, timeout_ms: int = 4500) -> None:
+def _notify(title: str, body: str, *, timeout_ms: int = 4500) -> bool:
     if not shutil.which("notify-send"):
-        return
+        return False
     try:
-        subprocess.Popen(
+        res = subprocess.run(
             ["notify-send", "-a", "awnix-record", "-t", str(int(timeout_ms)), title, body],
             env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            timeout=2.0,
+            check=False,
         )
+        return res.returncode == 0
     except Exception:
-        pass
+        return False
 
 
 def _find_media_viewer() -> str:
@@ -127,25 +135,31 @@ def _find_media_viewer() -> str:
     found = shutil.which("awnix-media-viewer", path=env_path)
     if found:
         return found
-    local_cand = Path.home() / ".local" / "bin" / "awnix-media-viewer"
-    if local_cand.is_file():
-        return str(local_cand)
+    for cand in (
+        Path.home() / ".local" / "bin" / "awnix-media-viewer",
+        Path(__file__).resolve().parent / "awnix-media-viewer",
+    ):
+        if cand.is_file():
+            return str(cand)
     return ""
 
 
-def _open_media_file(path: str) -> None:
+def _open_media_file(path: str) -> bool:
     viewer = _find_media_viewer()
     cmd = [viewer, path] if viewer else ["xdg-open", path]
     try:
         subprocess.Popen(
             cmd,
             env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
             start_new_session=True,
         )
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _open_folder(folder: str) -> None:
@@ -156,12 +170,18 @@ def _open_folder(folder: str) -> None:
         subprocess.Popen(
             cmd,
             env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
             start_new_session=True,
         )
     except Exception:
         pass
+
+
+def _saved_notification_title(final_path: str) -> str:
+    return "GIF saved (copied)" if str(final_path or "").lower().endswith(".gif") else "Recording saved (copied)"
 
 
 def _spawn_saved_notification(final_path: str, summary: str) -> None:
@@ -173,17 +193,21 @@ def _spawn_saved_notification(final_path: str, summary: str) -> None:
         subprocess.Popen(
             [sys.executable, self_bin, "_notify-saved", final_path, summary],
             env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
             start_new_session=True,
         )
     except Exception:
-        _notify("Recording saved (path copied)", summary or final_path)
+        _notify(_saved_notification_title(final_path), summary or final_path)
 
 
 def _cmd_notify_saved(final_path: str, summary: str) -> int:
     if not shutil.which("notify-send"):
         return 0
+    title = _saved_notification_title(final_path)
+    body = summary or Path(final_path).name
     try:
         res = subprocess.run(
             [
@@ -191,20 +215,24 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
                 "-a",
                 "awnix-record",
                 "-t",
-                "9000",
+                "5000",
                 "-A",
                 "play=Play",
                 "-A",
                 "folder=Folder",
-                "Recording saved (path copied)",
-                summary or Path(final_path).name,
+                title,
+                body,
             ],
             env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=15.0,
+            timeout=12.0,
             check=False,
         )
+        if res.returncode != 0:
+            _notify(title, body, timeout_ms=5000)
+            return 0
         act = (res.stdout or "").strip().lower()
         if act == "play" and final_path:
             _open_media_file(final_path)
@@ -212,27 +240,62 @@ def _cmd_notify_saved(final_path: str, summary: str) -> int:
             folder = str(Path(final_path).parent) if final_path else str(OUT_DIR)
             _open_folder(folder)
     except Exception:
-        pass
+        _notify(title, body, timeout_ms=5000)
     return 0
 
 
-def _wl_copy_text(text: str) -> bool:
+def build_file_uri_list(path: str) -> str:
+    """Format a filesystem path as an RFC 2483 text/uri-list entry for Wayland clipboard paste."""
+    abs_path = os.path.abspath(os.path.expanduser(str(path)))
+    return Path(abs_path).as_uri() + "\r\n"
+
+
+def _wl_copy_payload(data: bytes, *, mime_type: str = "") -> bool:
+    """Copy bytes to Wayland clipboard via detached wl-copy without blocking or leaking FDs."""
     if not shutil.which("wl-copy"):
         return False
+    cmd = ["wl-copy"]
+    if mime_type:
+        cmd += ["--type", mime_type]
+    proc: Optional[subprocess.Popen] = None
     try:
-        res = subprocess.run(
-            ["wl-copy"],
-            input=text,
-            text=True,
+        proc = subprocess.Popen(
+            cmd,
             env=_hypr_env(),
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            check=False,
+            close_fds=True,
+            start_new_session=True,
         )
-        return res.returncode == 0
+        assert proc.stdin is not None
+        proc.stdin.write(data)
+        proc.stdin.close()
+        rc = proc.wait(timeout=2.0)
+        return rc == 0
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return False
     except Exception:
         return False
+
+
+def _wl_copy_file(path: str) -> bool:
+    """Copy saved MP4/GIF as text/uri-list (pastes as real file in chat/apps + text fallback)."""
+    if not path:
+        return False
+    uri_bytes = build_file_uri_list(path).encode("utf-8")
+    if _wl_copy_payload(uri_bytes, mime_type="text/uri-list"):
+        return True
+    return _wl_copy_text(path)
+
+
+def _wl_copy_text(text: str) -> bool:
+    return _wl_copy_payload(str(text).encode("utf-8"))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -262,6 +325,7 @@ def _load_prefs() -> Dict[str, Any]:
         "audio": True,
         "mic": False,
         "cursor": True,
+        "auto_open": True,
         "replay_seconds": 30,
     }
     if not PREFS_FILE.is_file():
@@ -969,12 +1033,19 @@ def _format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _cmd_stop(*, emit_json: bool = False) -> int:
+def _cmd_stop(*, emit_json: bool = False, no_open: bool = False) -> int:
     st = _read_state()
     if not st:
         _clear_state()
         if emit_json:
             print(json.dumps({"ok": True, "stopped": False, "reason": "not_recording"}))
+        return 0
+
+    if st.get("encoding"):
+        if emit_json:
+            print(json.dumps({"ok": True, "stopped": False, "encoding": True, "output": str(st.get("output") or "")}))
+        else:
+            _notify("Still encoding GIF…", "Your GIF will open automatically when ready.", timeout_ms=2500)
         return 0
 
     pid = int(st.get("pid") or 0)
@@ -1001,48 +1072,73 @@ def _cmd_stop(*, emit_json: bool = False) -> int:
                     break
                 time.sleep(0.1)
 
-    _clear_state()
     if is_replay:
+        _clear_state()
         _notify("Instant Replay stopped", f"Clips saved in {OUT_DIR}")
         if emit_json:
             print(json.dumps({"ok": True, "stopped": True, "replay": True, "output": str(OUT_DIR)}))
         return 0
 
-    # Allow filesystem flush of MP4 moov atom
-    if outfile:
-        last_sz = -1
-        for _ in range(12):
-            p = Path(outfile)
-            sz = p.stat().st_size if p.is_file() else 0
-            if sz > 0 and sz == last_sz:
-                break
-            last_sz = sz
-            time.sleep(0.08)
-
-    check = verify_recording_file(outfile) if outfile else {"ok": False, "error": "no output path"}
-    if not check.get("ok"):
-        err = check.get("error") or _read_log_tail() or "empty recording"
-        _notify("Recording failed", f"{Path(outfile).name if outfile else 'output'}: {err}")
-        if emit_json:
-            print(json.dumps({"ok": False, "stopped": True, "output": outfile, "verify": check, "error": err}))
-        return 1
+    # Keep Waybar visibly showing encoding progress during GIF conversion instead of vanishing silently
+    if is_gif and outfile:
+        _write_state({
+            **st,
+            "pid": os.getpid(),
+            "encoding": True,
+            "encoding_format": "gif",
+            "encoding_started_at": time.time(),
+        })
+    else:
+        _clear_state()
 
     final_path = outfile
-    if is_gif and outfile:
-        _notify("Encoding GIF…", Path(outfile).name)
-        final_path = _convert_mp4_to_gif(outfile)
-        check = verify_recording_file(final_path)
+    check: Dict[str, Any] = {"ok": False, "error": "no output path"}
+    try:
+        # Allow filesystem flush of MP4 moov atom
+        if outfile:
+            last_sz = -1
+            for _ in range(12):
+                p = Path(outfile)
+                sz = p.stat().st_size if p.is_file() else 0
+                if sz > 0 and sz == last_sz:
+                    break
+                last_sz = sz
+                time.sleep(0.08)
 
-    if final_path:
-        _wl_copy_text(final_path)
+        check = verify_recording_file(outfile) if outfile else {"ok": False, "error": "no output path"}
+        if not check.get("ok"):
+            err = check.get("error") or _read_log_tail() or "empty recording"
+            _notify("Recording failed", f"{Path(outfile).name if outfile else 'output'}: {err}")
+            if emit_json:
+                print(json.dumps({"ok": False, "stopped": True, "output": outfile, "verify": check, "error": err}))
+            return 1
+
+        if is_gif and outfile:
+            _notify("Encoding GIF…", Path(outfile).name, timeout_ms=2500)
+            final_path = _convert_mp4_to_gif(outfile)
+            check = verify_recording_file(final_path)
+    finally:
+        if is_gif and outfile:
+            _clear_state()
 
     dur = float(check.get("duration_s") or 0.0)
     sz_str = _format_size(int(check.get("size_bytes") or 0))
     summary = f"{Path(final_path).name} · {dur:.1f}s · {sz_str}" if dur > 0 else f"{Path(final_path).name} · {sz_str}"
+
     _spawn_saved_notification(final_path, summary)
+    copied = _wl_copy_file(final_path) if final_path else False
+    should_open = bool(_load_prefs().get("auto_open", True)) and not no_open
+    opened = _open_media_file(final_path) if (should_open and final_path) else False
 
     if emit_json:
-        print(json.dumps({"ok": True, "stopped": True, "output": final_path, "verify": check}))
+        print(json.dumps({
+            "ok": True,
+            "stopped": True,
+            "output": final_path,
+            "copied": copied,
+            "opened": opened,
+            "verify": check,
+        }))
     return 0
 
 
@@ -1058,6 +1154,18 @@ def _cmd_status(waybar: bool = False) -> int:
                 "codec_plan": select_wf_codec_plan()[:2],
                 "audio_sources": discover_audio_sources(),
             }))
+        return 0
+    if st.get("encoding"):
+        fmt_lbl = str(st.get("encoding_format") or "GIF").upper()
+        enc_elapsed = max(0, int(time.time() - float(st.get("encoding_started_at") or time.time())))
+        if waybar:
+            print(json.dumps({
+                "text": f"⏳ Encoding {fmt_lbl}…",
+                "tooltip": f"Converting recording to {fmt_lbl} via ffmpeg — will open automatically when ready",
+                "class": ["rec", "encoding"],
+            }))
+        else:
+            print(json.dumps({"recording": False, "encoding": True, "elapsed_s": enc_elapsed, **st}))
         return 0
     elapsed = max(0, int(time.time() - float(st.get("started_at") or time.time())))
     mm, ss = divmod(elapsed, 60)
@@ -1481,6 +1589,10 @@ def _launch_hud() -> int:
         row_opts.append(_make_toggle("audio", "🔊 System", "🔇 Muted"))
         row_opts.append(_make_toggle("mic", "🎙 Mic On", "🎙 Mic Off"))
         row_opts.append(_make_toggle("cursor", "🖱 Cursor", "🖱 Hidden"))
+        auto_open_btn = _make_toggle("auto_open", "👁 Auto-open", "👁 No Open")
+        auto_open_btn.set_tooltip_text("Automatically open finished MP4/GIF in Aither Media Viewer")
+        auto_open_btn.connect("clicked", lambda *_: _save_prefs(prefs))
+        row_opts.append(auto_open_btn)
         card.append(row_opts)
 
         # Primary action
@@ -1661,12 +1773,14 @@ def _self_test() -> int:
     assert plans[0]["video_codec"] == "h264_nvenc" and plans[0]["audio_codec"] == "aac"
     css = build_hud_css(load_hud_theme())
     assert ".rec-card" in css and "background-image: none" in css
+    assert build_file_uri_list("/tmp/sample clip.gif") == "file:///tmp/sample%20clip.gif\r\n"
     print(json.dumps({
         "ok": True,
         "backends_detected": detect_backends(),
         "codec_plan": select_wf_codec_plan()[:2],
         "audio_sources": discover_audio_sources(),
         "audio_backends": ["gpu-screen-recorder", "gpu-screen-recorder-flatpak", "wf-recorder", "wl-screenrec"],
+        "auto_open_default": True,
         "kooha_retired": True,
     }))
     return 0
@@ -1686,16 +1800,18 @@ def main(argv: List[str]) -> int:
     if cmd == "status":
         return _cmd_status(waybar="--waybar" in argv)
     if cmd == "stop":
-        return _cmd_stop(emit_json="--json" in argv)
+        return _cmd_stop(emit_json="--json" in argv, no_open="--no-open" in argv)
     if cmd == "replay-save":
         return _cmd_replay_save()
     if cmd == "hud":
         if _read_state() is not None:
-            return _cmd_stop()
+            return _cmd_stop(emit_json="--json" in argv, no_open="--no-open" in argv)
         return _launch_hud()
     if cmd in ("toggle", "start", "region", "replay-start") or cmd.startswith("-"):
         allowed_value_flags = {"--fps", "--seconds", "--output", "--out"}
-        allowed_bool_flags = {"--region", "--window", "--screen", "--audio", "--mic", "--gif", "--no-cursor", "--json"}
+        allowed_bool_flags = {
+            "--region", "--window", "--screen", "--audio", "--mic", "--gif", "--no-cursor", "--no-open", "--json"
+        }
         i = 1
         while i < len(argv):
             a = argv[i]
@@ -1707,7 +1823,7 @@ def main(argv: List[str]) -> int:
                 print(
                     "Usage: awnix-record [hud|start|stop|status|toggle|region|replay-start|replay-save] "
                     "[--region|--window|--screen] [--audio] [--mic] [--fps 30|60] [--gif] [--no-cursor] "
-                    "[--output PATH] [--waybar] [--json] [--self-test]",
+                    "[--no-open] [--output PATH] [--waybar] [--json] [--self-test]",
                     file=sys.stderr,
                 )
                 return 2
@@ -1715,7 +1831,7 @@ def main(argv: List[str]) -> int:
 
         if cmd == "toggle":
             if _read_state() is not None:
-                return _cmd_stop(emit_json="--json" in argv)
+                return _cmd_stop(emit_json="--json" in argv, no_open="--no-open" in argv)
             # Bare `awnix-record` opens the Dark Glass HUD
             if len(argv) == 1:
                 return _launch_hud()

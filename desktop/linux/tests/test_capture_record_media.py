@@ -332,3 +332,108 @@ def test_fleet_checkin_media_viewer_manifest_and_mime_defaults(tmp_path: Path, m
         assert f"{mt}=awnix-media-viewer.desktop" in mime_txt
     r2 = fc.sync_media_viewer_mime_defaults(home=tmp_path, run_cmd=lambda *_a, **_kw: (0, "", ""))
     assert r2["status"] == "up_to_date" and not r2["updated"]
+
+
+def test_awnix_record_auto_open_encoding_status_clipboard_and_dbus_env(tmp_path: Path, capsys, monkeypatch):
+    rec = _load_mod("awnix_record_feedback_test", RECORD_BIN)
+
+    # 1. auto_open defaults to True in _load_prefs() and --no-open is accepted by CLI
+    monkeypatch.setattr(rec, "PREFS_FILE", tmp_path / "record.json")
+    prefs = rec._load_prefs()
+    assert prefs["auto_open"] is True
+
+    # 2. Waybar status shows "⏳ Encoding GIF…" with ["rec", "encoding"] during GIF conversion
+    monkeypatch.setattr(
+        rec,
+        "_read_state",
+        lambda: {
+            "pid": os.getpid(),
+            "encoding": True,
+            "encoding_format": "gif",
+            "started_at": time.time() - 4,
+            "path": str(tmp_path / "out.mp4"),
+        },
+    )
+    capsys.readouterr()
+    assert rec._cmd_status(waybar=True) == 0
+    enc_out = json.loads(capsys.readouterr().out)
+    assert "Encoding GIF" in enc_out["text"]
+    assert "rec" in enc_out["class"] and "encoding" in enc_out["class"]
+
+    # 3. build_file_uri_list + non-blocking detached _wl_copy_file via text/uri-list
+    demo_gif = tmp_path / "family clip.gif"
+    demo_gif.write_bytes(b"GIF89a")
+    uri_list = rec.build_file_uri_list(str(demo_gif))
+    assert uri_list.startswith("file://") and uri_list.endswith("\r\n") and "family%20clip.gif" in uri_list
+
+    popen_calls = []
+
+    class _FakeStdin:
+        def __init__(self):
+            self.buf = b""
+            self.closed = False
+
+        def write(self, data: bytes):
+            self.buf += data
+
+        def close(self):
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self, cmd, **kw):
+            self.stdin = _FakeStdin()
+            self.cmd = cmd
+            self.kw = kw
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_popen(cmd, **kw):
+        p = _FakeProc(cmd, **kw)
+        popen_calls.append(p)
+        return p
+
+    monkeypatch.setattr(rec.shutil, "which", lambda c, **kw: f"/usr/bin/{c}" if c == "wl-copy" else None)
+    monkeypatch.setattr(rec.subprocess, "Popen", _fake_popen)
+    assert rec._wl_copy_file(str(demo_gif)) is True
+    assert popen_calls and popen_calls[0].cmd == ["wl-copy", "--type", "text/uri-list"]
+    assert popen_calls[0].kw.get("close_fds") is True and popen_calls[0].kw.get("start_new_session") is True
+    assert popen_calls[0].stdin.buf.decode("utf-8") == uri_list and popen_calls[0].stdin.closed is True
+
+    # 4. _hypr_env() preserves explicit DBUS_SESSION_BUS_ADDRESS and reconstructs when missing
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir()
+    (rt_dir / "bus").write_text("", encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    env_rebuilt = rec._hypr_env()
+    assert env_rebuilt.get("DBUS_SESSION_BUS_ADDRESS") == f"unix:path={rt_dir}/bus"
+
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/custom/dbus")
+    env_kept = rec._hypr_env()
+    assert env_kept.get("DBUS_SESSION_BUS_ADDRESS") == "unix:path=/custom/dbus"
+
+    # 5. _cmd_stop(..., no_open=True) suppresses auto-open while auto_open=True launches viewer
+    opened_paths = []
+    monkeypatch.setattr(rec, "_open_media_file", lambda p: opened_paths.append(p) or True)
+    monkeypatch.setattr(rec, "_spawn_saved_notification", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rec, "_notify", lambda *_a, **_kw: True)
+    monkeypatch.setattr(rec, "_signal_waybar", lambda: None)
+    monkeypatch.setattr(rec, "_clear_state", lambda: None)
+    monkeypatch.setattr(rec, "_write_state", lambda _st: None)
+    monkeypatch.setattr(rec, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(rec, "verify_recording_file", lambda p: {"ok": True, "size_bytes": 12345, "duration_s": 2.0})
+    monkeypatch.setattr(
+        rec,
+        "_read_state",
+        lambda: {"pid": 99999999, "output": str(demo_gif), "gif": False, "backend": "wf-recorder", "started_at": time.time() - 2},
+    )
+    capsys.readouterr()
+    assert rec._cmd_stop(emit_json=True, no_open=True) == 0
+    stop_no_open = json.loads(capsys.readouterr().out)
+    assert stop_no_open["ok"] is True and stop_no_open["opened"] is False and opened_paths == []
+
+    capsys.readouterr()
+    assert rec._cmd_stop(emit_json=True, no_open=False) == 0
+    stop_auto = json.loads(capsys.readouterr().out)
+    assert stop_auto["ok"] is True and stop_auto["opened"] is True and opened_paths == [str(demo_gif)]
