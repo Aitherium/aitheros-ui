@@ -2,21 +2,17 @@
 """
 awnix-hearth-desktop — Full-Screen Edge-to-Edge LayerShell.BOTTOM Aither Hearth Seed Desktop.
 
-Starts at a pure, serene glowing seed across the ENTIRE monitor (0, 0, full W×H, flowing
-seamlessly underneath the transparent floating Hearth Waybar with zero enterprise hotbar
-or side rails):
-  - Empty Seed state (default on first launch):
-      "An empty canvas. Nothing here until you ask."
-      Deep OLED warm-ink void (#040303 -> #120b07 radial glow), fine fading micro-dot grid,
-      multi-pass specular glowing Seed Core with orbital ring & golden pearl, plus a single
-      floating prompt bar ("What do you want this to be?") and quiet "● On this PC" menu.
-  - Growing Seed state (appears organically the moment YOU ask for something):
-      The seed roots into the lower-left and grows a luminous amber-gold/sage stem leaf by
-      leaf for each space you ask for, materializing high-contrast OLED glass cards on the
-      canvas and spawning live 100% local interactive apps via `awnix-a2ui-host`.
-  - AitherMesh Roots view (from the quiet "● On this PC" menu):
-      Visualizes live local & mesh model tiers (AitherBits 4B, AitherZeal 35B, AitherGale
-      422B, AitherApex 552B) and local service health.
+Renders the Aither Hearth (Family Seed) Living Desktop across the ENTIRE monitor
+(0, 0, full W×H, flowing seamlessly underneath the transparent floating Hearth Waybar
+with zero enterprise hotbar or side rails):
+  1. WebKitGTK 6.0 mode (primary when WebKit 6.0 + hearth-web/ are available):
+     GPU-accelerated HTML5/Canvas/CSS/JS living engine served strictly on loopback
+     (127.0.0.1:47942) with SameSite/Origin-checked REST JSON APIs backed by persistent
+     ~/.config/awnix/hearth-spaces/<card_id>.json + ~/.config/awnix/hearth-seed.json
+     and live AitherMesh / model telemetry via awnix_hearth_telemetry.py.
+  2. Native GTK4 + Cairo mode (automatic fallback when WebKit 6.0 is unavailable or
+     via --native-fallback): full OLED warm Hearthlight amber/terracotta Seed Core,
+     growing organic stem, cards grid, and AitherMesh models overview.
 
 Control socket ($XDG_RUNTIME_DIR/awnix-hearth-desktop.sock):
   - scene <seed|cards|mesh>
@@ -32,20 +28,28 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.server
+import importlib.machinery
+import importlib.util
 import json
 import math
+import mimetypes
 import os
 import re
 import shutil
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
 
@@ -62,13 +66,40 @@ for _lib in (
     except OSError:
         continue
 
+DEFAULT_LOCAL_PORT = int(os.environ.get("HEARTH_LOCAL_PORT", "47942"))
+HEARTH_WEB_DIR_NAME = "hearth-web"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-hearth-desktop.sock"
 SEED_STATE_PATH = Path.home() / ".config" / "awnix" / "hearth-seed.json"
+HEARTH_SPACES_DIR = Path.home() / ".config" / "awnix" / "hearth-spaces"
 MODELS_DIR = Path.home() / ".local" / "share" / "awnix" / "models"
+DATA_DIR = Path.home() / ".local" / "share" / "awnix" / "hearth-desktop-webkit"
+CACHE_DIR = Path.home() / ".cache" / "awnix" / "hearth-desktop-webkit"
+
+NATIVE_BRIDGE_INJECT_JS = """
+(() => {
+  if (window.hearthNative) return;
+  window.hearthNative = Object.freeze({
+    platform: "awnix-wayland-layershell",
+    version: 2,
+    invoke(action, payload) {
+      try {
+        const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hearthOS;
+        if (!handler) return false;
+        handler.postMessage(JSON.stringify({ action: String(action || ""), payload: payload || {} }));
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    },
+  });
+})();
+"""
 
 _GTK_AVAILABLE = False
 _GTK_IMPORT_ERROR = ""
+_WEBKIT_AVAILABLE = False
+_WEBKIT_IMPORT_ERROR = ""
 try:
     import cairo
     import gi
@@ -85,10 +116,24 @@ except Exception as _gexc:  # pragma: no cover - headless CI without GTK4
     _GTK_AVAILABLE = False
     _GTK_IMPORT_ERROR = str(_gexc)
 
+if _GTK_AVAILABLE:
+    try:
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import WebKit
+
+        _WEBKIT_AVAILABLE = True
+    except Exception as _wexc:  # pragma: no cover - host without WebKit 6.0
+        WebKit = None  # type: ignore[assignment]
+        _WEBKIT_AVAILABLE = False
+        _WEBKIT_IMPORT_ERROR = str(_wexc)
+else:
+    WebKit = None  # type: ignore[assignment]
+    _WEBKIT_IMPORT_ERROR = _GTK_IMPORT_ERROR
+
 VALID_SCENES = frozenset({"seed", "cards", "mesh"})
 
 # Optional starter spaces — NEVER dumped onto a fresh seed automatically;
-# available on demand via the quiet "● On this PC" menu ("Plant starter spaces").
+# available on demand via the quiet "● On this PC ▾" menu ("Plant Starter Family Spaces").
 STARTER_SEED_CARDS: List[Dict[str, Any]] = [
     {
         "id": "recipes",
@@ -122,7 +167,7 @@ STARTER_SEED_CARDS: List[Dict[str, Any]] = [
         "title": "Budget",
         "kind": "progress",
         "accent": "#f4a261",
-        "secondary": "#7ec8a0",
+        "secondary": "#ffcf5c",
         "prompt": "Build a local private family budget planner with category limits and savings goals",
         "summary": "Groceries · Utilities · Family savings",
     },
@@ -139,8 +184,8 @@ STARTER_SEED_CARDS: List[Dict[str, Any]] = [
         "id": "workouts",
         "title": "Workouts",
         "kind": "heatmap",
-        "accent": "#7ec8a0",
-        "secondary": "#f4a261",
+        "accent": "#e07a5f",
+        "secondary": "#ffcf5c",
         "prompt": "Build a family workout and movement streak tracker with daily check-ins",
         "summary": "Movement streaks · Walks · Weekly check-ins",
     },
@@ -183,6 +228,40 @@ AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
     },
 ]
 
+_TELEMETRY_MOD: Any = None
+_TELEMETRY_LOADED = False
+_TELEMETRY_LOCK = threading.Lock()
+
+
+def _load_telemetry_module() -> Any:
+    """Import sibling awnix_hearth_telemetry.py cleanly from repo or ~/.local/bin."""
+    global _TELEMETRY_MOD, _TELEMETRY_LOADED
+    with _TELEMETRY_LOCK:
+        if _TELEMETRY_LOADED:
+            return _TELEMETRY_MOD
+        _TELEMETRY_LOADED = True
+        script_dir = Path(__file__).resolve().parent
+        candidates = [
+            script_dir / "awnix_hearth_telemetry.py",
+            Path.home() / ".local" / "bin" / "awnix_hearth_telemetry.py",
+        ]
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                loader = importlib.machinery.SourceFileLoader("awnix_hearth_telemetry", str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[loader.name] = mod
+                loader.exec_module(mod)
+                _TELEMETRY_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
 
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,6 +288,46 @@ def _hex_rgb(hex_color: str, fallback: Tuple[float, float, float] = (0.96, 0.64,
     return fallback
 
 
+def is_trusted_hearth_origin(uri: str) -> bool:
+    """Allow native Hearth bridge actions strictly from loopback 127.0.0.1 / localhost."""
+    parsed = urllib.parse.urlparse(str(uri or "").strip())
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
+
+def resolve_hearth_web_dir(
+    explicit: Optional[Path] = None,
+    *,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate the local hearth-web static directory containing index.html."""
+    h = home or Path.home()
+    sdir = script_dir or Path(__file__).resolve().parent
+    env_dir = os.environ.get("HEARTH_WEB_DIR", "").strip()
+    candidates: List[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.extend([
+        sdir / HEARTH_WEB_DIR_NAME,
+        h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME,
+    ])
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (cand / "index.html").is_file():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def sanitize_card_id(card_id: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(card_id or "").strip().lower()).strip("-_")
+    return slug[:48]
+
+
 def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
     """Derive a clean Hearth seed card spec from a natural-language family prompt."""
     clean = " ".join(str(prompt or "").split()).strip()
@@ -233,10 +352,10 @@ def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
         kind, accent, secondary = "bars", "#ffcf5c", "#f4a261"
     elif any(k in low for k in ("study", "homework", "school", "class", "schedule", "calendar", "chore")):
         kind, accent, secondary = "calendar", "#e07a5f", "#ffcf5c"
-    elif any(k in low for k in ("budget", "saving", "goal", "trip", "vacation", "allowance")):
-        kind, accent, secondary = "progress", "#f4a261", "#7ec8a0"
+    elif any(k in low for k in ("budget", "saving", "goal", "allowance")):
+        kind, accent, secondary = "progress", "#f4a261", "#ffcf5c"
     elif any(k in low for k in ("workout", "run", "gym", "habit", "streak", "health", "garden")):
-        kind, accent, secondary = "heatmap", "#7ec8a0", "#f4a261"
+        kind, accent, secondary = "heatmap", "#e07a5f", "#ffcf5c"
     else:
         kind, accent, secondary = "lines", "#ffcf5c", "#f4a261"
 
@@ -333,6 +452,135 @@ def reset_seed_cards(state_path: Optional[Path] = None) -> Dict[str, Any]:
     return st
 
 
+# --- Persistent Interactive Space Data (~/.config/awnix/hearth-spaces/<id>.json) ---
+
+def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
+    """Return rich default interactive widget data for a Hearth space card."""
+    cid = sanitize_card_id(str(card.get("id") or ""))
+    kind = str(card.get("kind") or "lines").lower()
+    title = str(card.get("title") or "Space")
+    prompt_low = str(card.get("prompt") or title).lower()
+
+    if kind == "tiles" or cid == "recipes":
+        return {
+            "kind": "tiles",
+            "items": [
+                {
+                    "id": "r1",
+                    "title": "Honey Garlic Salmon",
+                    "meta": "25 min · Weeknight",
+                    "color": "#e07a5f",
+                    "done": False,
+                    "ingredients": ["Salmon fillets", "Wildflower honey", "Garlic", "Jasmine rice"],
+                },
+                {
+                    "id": "r2",
+                    "title": "Cast-Iron Sourdough Flatbread",
+                    "meta": "18 min · Pantry",
+                    "color": "#f4a261",
+                    "done": False,
+                    "ingredients": ["Sourdough starter", "Olive oil", "Sea salt", "Rosemary"],
+                },
+                {
+                    "id": "r3",
+                    "title": "Roasted Butternut Soup",
+                    "meta": "35 min · Cozy",
+                    "color": "#ffcf5c",
+                    "done": True,
+                    "ingredients": ["Butternut squash", "Shallots", "Broth", "Thyme"],
+                },
+            ],
+        }
+
+    if kind == "bars" or cid == "invoices":
+        return {
+            "kind": "bars",
+            "bills": [
+                {"id": "b1", "label": "Fiber Internet", "amount": 75.0, "due": "May 04", "paid": True},
+                {"id": "b2", "label": "Electric & Solar", "amount": 142.0, "due": "May 11", "paid": False},
+                {"id": "b3", "label": "Family Phone Plan", "amount": 96.0, "due": "May 18", "paid": False},
+                {"id": "b4", "label": "Water & Trash", "amount": 54.0, "due": "May 22", "paid": True},
+            ],
+            "history": [290, 340, 310, 385, 367],
+        }
+
+    if kind == "calendar" or cid == "study-planner":
+        return {
+            "kind": "calendar",
+            "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "slots": ["AM", "PM", "Eve"],
+            "legend": [
+                {"code": 1, "label": "Math", "color": "#f4a261"},
+                {"code": 2, "label": "Reading", "color": "#e07a5f"},
+                {"code": 3, "label": "Science", "color": "#ffcf5c"},
+                {"code": 4, "label": "Music", "color": "#7da7c7"},
+            ],
+            "grid": [
+                [1, 0, 2, 1, 0, 3, 0],
+                [0, 3, 1, 0, 2, 0, 4],
+                [2, 1, 0, 4, 3, 2, 1],
+            ],
+        }
+
+    if kind == "progress" or cid == "budget":
+        return {
+            "kind": "progress",
+            "categories": [
+                {"id": "c1", "name": "Groceries", "spent": 480, "limit": 650, "color": "#f4a261"},
+                {"id": "c2", "name": "Utilities", "spent": 215, "limit": 320, "color": "#ffcf5c"},
+                {"id": "c3", "name": "Family Savings", "spent": 620, "limit": 800, "color": "#e07a5f"},
+                {"id": "c4", "name": "Weekend Fun", "spent": 135, "limit": 250, "color": "#c9956b"},
+            ],
+        }
+
+    if kind == "heatmap" or cid == "workouts":
+        return {
+            "kind": "heatmap",
+            "days": ["M", "T", "W", "T", "F", "S", "S"],
+            "goal": "Daily 30m movement",
+            "cells": [
+                [2, 3, 1, 2, 0, 3, 2],
+                [1, 2, 3, 2, 2, 1, 0],
+                [3, 2, 2, 3, 3, 0, 0],
+            ],
+        }
+
+    if cid == "journal" or any(k in prompt_low for k in ("journal", "diary", "gratitude", "reflection")):
+        return {
+            "kind": "journal",
+            "entries": [
+                {
+                    "id": "j1",
+                    "ts": "Today · Morning",
+                    "text": "Fresh coffee on the porch before the house woke up.",
+                    "accent": "#ffcf5c",
+                },
+                {
+                    "id": "j2",
+                    "ts": "Yesterday",
+                    "text": "Finished bike trail loop together — warm amber sunset.",
+                    "accent": "#f4a261",
+                },
+                {
+                    "id": "j3",
+                    "ts": "This week",
+                    "text": "Planted basil and heirloom tomatoes in the raised bed.",
+                    "accent": "#e07a5f",
+                },
+            ],
+        }
+
+    return {
+        "kind": "checklist",
+        "metrics": [{"label": "Local", "value": "Ready"}],
+        "items": [
+            {"id": "i1", "text": f"Define goals for {title}", "tag": "PLAN", "done": False},
+            {"id": "i2", "text": "Add family notes, tasks, or items below", "tag": "NEXT", "done": False},
+            {"id": "i3", "text": "Saved privately on this PC (zero cloud)", "tag": "LOCAL", "done": True},
+        ],
+    }
+
+
 def _probe_port(port: int, timeout: float = 0.14) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
@@ -341,11 +589,206 @@ def _probe_port(port: int, timeout: float = 0.14) -> bool:
         return False
 
 
-def collect_hearth_snapshot(models_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Collect real local hardware, AitherMesh peers, local model weights, and daemon liveness."""
+def synthesize_custom_space(prompt: str, card: Dict[str, Any], *, allow_llm: bool = True) -> Dict[str, Any]:
+    """Build interactive items/metrics for a custom prompt via fast local :8150 LLM or smart fallback."""
+    cid = sanitize_card_id(str(card.get("id") or ""))
+    kind = str(card.get("kind") or "lines").lower()
+    prompt_low = str(prompt or "").lower()
+
+    # Known built-in interactive card families get their native structured widget immediately
+    if kind in ("tiles", "bars", "calendar", "progress", "heatmap") or cid in (
+        "recipes",
+        "invoices",
+        "study-planner",
+        "budget",
+        "journal",
+        "workouts",
+    ) or any(k in prompt_low for k in ("journal", "diary", "gratitude")):
+        return default_space_data(card)
+
+    # Fast local LLM synthesis on :8150 with strict 2.8s timeout so UI NEVER hangs
+    if (
+        allow_llm
+        and os.environ.get("AITHER_TEST_OFFLINE") != "1"
+        and os.environ.get("HEARTH_LOCAL_LLM_ENABLED", "1") != "0"
+    ):
+        router_url = os.environ.get("AITHER_ROUTER_URL", "http://127.0.0.1:8150").rstrip("/")
+        r_port = int(urllib.parse.urlparse(router_url).port or 8150)
+        if _probe_port(r_port, timeout=0.08):
+            try:
+                model_id = os.environ.get("HEARTH_LOCAL_MODEL", "aitherbits-4b")
+                try:
+                    with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
+                        mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
+                        data_models = mj.get("data") or []
+                        if data_models and isinstance(data_models[0], dict) and data_models[0].get("id"):
+                            model_id = str(data_models[0]["id"])
+                except Exception:
+                    pass
+
+                sys_msg = (
+                    "Return ONLY compact JSON with keys: "
+                    '{"metrics":[{"label":"...","value":"..."}],'
+                    '"items":[{"text":"...","tag":"...","done":false}]}. '
+                    "Provide 4 concise, immediately useful items for the user's request. No markdown fences."
+                )
+                req_body = json.dumps({
+                    "model": model_id,
+                    "temperature": 0.3,
+                    "max_tokens": 260,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": f"Create a compact local family workspace card for: {prompt[:220]}"},
+                    ],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{router_url}/v1/chat/completions",
+                    data=req_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.8) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                raw = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+                start_i = raw.find("{")
+                end_i = raw.rfind("}")
+                if start_i >= 0 and end_i > start_i:
+                    parsed = json.loads(raw[start_i:end_i + 1])
+                    raw_items = parsed.get("items") or []
+                    clean_items: List[Dict[str, Any]] = []
+                    for idx, it in enumerate(raw_items[:6]):
+                        if isinstance(it, dict) and str(it.get("text") or "").strip():
+                            clean_items.append({
+                                "id": f"ai_{idx + 1}",
+                                "text": str(it["text"]).strip()[:96],
+                                "tag": str(it.get("tag") or "AI").strip().upper()[:8],
+                                "done": bool(it.get("done", False)),
+                            })
+                    if clean_items:
+                        raw_metrics = parsed.get("metrics") or []
+                        clean_metrics = [
+                            {"label": str(m.get("label") or "Status")[:14], "value": str(m.get("value") or "Live")[:14]}
+                            for m in raw_metrics[:2]
+                            if isinstance(m, dict)
+                        ]
+                        return {
+                            "kind": "checklist",
+                            "engine": f"local-llm:{model_id}",
+                            "metrics": clean_metrics or [{"label": "Local AI", "value": f"{len(clean_items)} items"}],
+                            "items": clean_items,
+                        }
+            except Exception:
+                pass
+
+    # Deterministic, domain-aware instant local fallback
+    title = str(card.get("title") or "Workspace")
+    if any(k in prompt_low for k in ("trip", "vacation", "travel", "flight", "pack")):
+        items = [
+            {"id": "t1", "text": "Confirm travel dates & lodging", "tag": "PLAN", "done": False},
+            {"id": "t2", "text": "Build family packing checklist", "tag": "PACK", "done": False},
+            {"id": "t3", "text": "Map scenic stops & meal spots", "tag": "ROUTE", "done": False},
+            {"id": "t4", "text": "Download offline maps locally", "tag": "LOCAL", "done": True},
+        ]
+        metrics = [{"label": "Trip", "value": "Planning"}]
+    elif any(k in prompt_low for k in ("project", "build", "home", "repair", "renovat")):
+        items = [
+            {"id": "p1", "text": f"Outline scope & materials for {title}", "tag": "SCOPE", "done": False},
+            {"id": "p2", "text": "Estimate weekend hours & supplies", "tag": "TIME", "done": False},
+            {"id": "p3", "text": "Track progress milestones below", "tag": "TRACK", "done": False},
+            {"id": "p4", "text": "Space initialized on this PC", "tag": "LOCAL", "done": True},
+        ]
+        metrics = [{"label": "Stage", "value": "Active"}]
+    elif any(k in prompt_low for k in ("book", "read", "movie", "watch", "music", "playlist")):
+        items = [
+            {"id": "m1", "text": f"Add first pick to {title}", "tag": "QUEUE", "done": False},
+            {"id": "m2", "text": "Star family weekend favorites", "tag": "FAV", "done": False},
+            {"id": "m3", "text": "Keep notes offline with zero account", "tag": "LOCAL", "done": True},
+        ]
+        metrics = [{"label": "Queue", "value": "Open"}]
+    else:
+        items = [
+            {"id": "i1", "text": f"First step for {title}", "tag": "START", "done": False},
+            {"id": "i2", "text": "Capture quick items or check off inline", "tag": "LIVE", "done": False},
+            {"id": "i3", "text": "Click ↗ to pop out a full AI app window", "tag": "A2UI", "done": False},
+            {"id": "i4", "text": "Stored 100% locally on this PC", "tag": "LOCAL", "done": True},
+        ]
+        metrics = [{"label": "Local", "value": "3 open"}]
+
+    return {
+        "kind": "checklist",
+        "engine": "local-structured",
+        "metrics": metrics,
+        "items": items,
+    }
+
+
+def _space_file_path(card_id: str, spaces_dir: Optional[Path] = None) -> Path:
+    sdir = (spaces_dir or HEARTH_SPACES_DIR).resolve()
+    cid = sanitize_card_id(card_id)
+    if not cid:
+        raise ValueError("invalid card_id")
+    candidate = (sdir / f"{cid}.json").resolve()
+    candidate.relative_to(sdir)
+    return candidate
+
+
+def load_space_data(card: Dict[str, Any], spaces_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Load persisted space widget JSON, creating default interactive content if absent."""
+    cid = sanitize_card_id(str(card.get("id") or ""))
+    if not cid:
+        return default_space_data(card)
+    try:
+        fp = _space_file_path(cid, spaces_dir)
+        if fp.is_file():
+            raw = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    data = default_space_data(card)
+    try:
+        save_space_data(cid, data, spaces_dir)
+    except Exception:
+        pass
+    return data
+
+
+def save_space_data(card_id: str, data: Dict[str, Any], spaces_dir: Optional[Path] = None) -> Dict[str, Any]:
+    fp = _space_file_path(card_id, spaces_dir)
+    payload = dict(data) if isinstance(data, dict) else {}
+    payload["updated_at"] = round(time.time(), 2)
+    _atomic_write(fp, json.dumps(payload, indent=2) + "\n")
+    return payload
+
+
+def delete_space_data(card_id: str, spaces_dir: Optional[Path] = None) -> None:
+    try:
+        fp = _space_file_path(card_id, spaces_dir)
+        fp.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = False) -> Dict[str, Any]:
+    """Collect real local hardware, AitherMesh peers, live :8150 models, and daemon liveness."""
+    tmod = _load_telemetry_module()
+    if tmod is not None and hasattr(tmod, "collect_hearth_telemetry"):
+        try:
+            snap = tmod.collect_hearth_telemetry(models_dir=models_dir, force=force)
+            if isinstance(snap, dict):
+                # Ensure legacy top-level keys stay populated for backwards compatibility
+                mesh = snap.get("mesh") or {}
+                snap.setdefault("online_peers", int(mesh.get("online_peers") or 0))
+                return snap
+        except Exception:
+            pass
+
+    # Lightweight built-in fallback if awnix_hearth_telemetry.py is absent
     host = socket.gethostname() or "This PC"
     devices: List[Dict[str, Any]] = [
-        {"name": "This PC", "detail": host, "kind": "pc", "online": True},
+        {"id": "self", "name": "This PC", "detail": host, "kind": "pc", "ip": "127.0.0.1", "online": True, "self": True},
     ]
 
     if shutil.which("tailscale"):
@@ -354,7 +797,7 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None) -> Dict[str, Any]
                 ["tailscale", "status", "--json"],
                 text=True,
                 stderr=subprocess.DEVNULL,
-                timeout=1.4,
+                timeout=1.2,
             )
             ts = json.loads(raw or "{}")
             peers = ts.get("Peer") or {}
@@ -377,18 +820,24 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None) -> Dict[str, Any]
                         kind = "tablet"
                     elif "laptop" in hname.lower() or "awnix" in hname.lower():
                         kind = "laptop"
+                    elif "dgx" in hname.lower() or "spark" in hname.lower():
+                        kind = "dgx"
                     else:
-                        kind = "node"
+                        kind = "desktop"
                     devices.append({
+                        "id": sanitize_card_id(hname) or hname.lower(),
                         "name": hname,
                         "detail": ip or os_name or "AitherMesh",
                         "kind": kind,
+                        "ip": ip,
+                        "os": os_name,
                         "online": online,
+                        "self": False,
                     })
         except Exception:
             pass
 
-    devices.sort(key=lambda d: (0 if d["name"] == "This PC" else (1 if d["online"] else 2), d["name"].lower()))
+    devices.sort(key=lambda d: (0 if d.get("self") else (1 if d.get("online") else 2), str(d.get("name") or "").lower()))
 
     mdir = models_dir or MODELS_DIR
     local_files: List[str] = []
@@ -399,34 +848,53 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None) -> Dict[str, Any]
         except OSError:
             pass
 
+    router_up = _probe_port(8150, 0.08)
+    awzeal_up = _probe_port(10000, 0.08) or _probe_port(8124, 0.08)
     services = {
-        "awsh": _probe_port(10001),
-        "awdive": _probe_port(9452),
-        "a2ui": _probe_port(9454),
-        "awdesk": _probe_port(47931),
-        "aitherone": _probe_port(8224),
-        "aithermail": _probe_port(8205),
-        "fusion": _probe_port(8150),
-        "awzeal": _probe_port(10000),
+        "router": {"name": "router", "port": 8150, "up": router_up, "healthy": router_up},
+        "gateway": {"name": "gateway", "port": 8182, "up": _probe_port(8182, 0.08)},
+        "a2ui": {"name": "a2ui", "port": 9454, "up": _probe_port(9454, 0.08)},
+        "awsh": {"name": "awsh", "port": 10001, "up": _probe_port(10001, 0.08)},
+        "awdesk": {"name": "awdesk", "port": 47931, "up": _probe_port(47931, 0.08)},
+        "awzeal": {"name": "awzeal", "port": 10000, "up": awzeal_up},
+        "awdive": {"name": "awdive", "port": 9452, "up": _probe_port(9452, 0.08)},
     }
 
     models: List[Dict[str, Any]] = []
     for m in AITHER_MODEL_FAMILY:
         has_local = any(m["pattern"] in fn for fn in local_files)
-        ready = has_local or (m["id"] in ("aithergale", "aitherapex") and services["fusion"])
+        ready = has_local or (m["id"] in ("aithergale", "aitherapex") and router_up)
         models.append({
             **m,
             "local_weights": has_local,
+            "available": ready,
             "ready": ready,
+            "active_model": "",
             "status": "On this PC" if has_local else ("Mesh ready" if ready else "On AitherMesh"),
         })
 
+    online_peers = sum(1 for d in devices if not d.get("self") and d.get("online"))
+    total_peers = sum(1 for d in devices if not d.get("self"))
     return {
         "host": host,
-        "devices": devices[:5],
+        "devices": devices[:6],
         "services": services,
         "models": models,
-        "online_peers": sum(1 for d in devices if d["online"]),
+        "mesh": {
+            "connected": online_peers > 0,
+            "backend_state": "Running" if online_peers > 0 else "Standby",
+            "tailnet": "",
+            "online_peers": online_peers,
+            "total_peers": total_peers,
+            "nodes": [
+                {"id": "compute", "label": "compute", "role": "compute", "online": awzeal_up or router_up, "ip": "127.0.0.1"},
+                {"id": "storage", "label": "storage", "role": "storage", "online": True, "ip": "127.0.0.1"},
+                {"id": "models", "label": "models", "role": "models", "online": router_up or any(m["ready"] for m in models), "ip": "127.0.0.1"},
+            ],
+        },
+        "decisions_open": 0,
+        "active_agents": 0,
+        "online_peers": online_peers,
         "ts": round(time.time(), 2),
     }
 
@@ -500,7 +968,7 @@ def _send_control_cmd(command: str, sock_path: Path = SOCK_PATH) -> bool:
 
 
 class _ControlSocketServer:
-    def __init__(self, handler, sock_path: Path = SOCK_PATH) -> None:
+    def __init__(self, handler: Callable[[str], None], sock_path: Path = SOCK_PATH) -> None:
         self._handler = handler
         self._sock_path = sock_path
         self._stop = threading.Event()
@@ -553,6 +1021,414 @@ class _ControlSocketServer:
             pass
 
 
+# --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
+
+class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class HearthLocalWebServer:
+    """Loopback-only HTTP server for hearth-web/ static assets + SameSite/Origin-checked Spaces API."""
+
+    def __init__(
+        self,
+        web_dir: Optional[Path] = None,
+        port: int = DEFAULT_LOCAL_PORT,
+        *,
+        state_path: Optional[Path] = None,
+        spaces_dir: Optional[Path] = None,
+        home: Optional[Path] = None,
+        on_action: Optional[Callable[[List[str]], bool]] = None,
+    ) -> None:
+        self.web_dir = web_dir.resolve() if web_dir is not None else None
+        self.requested_port = int(port)
+        self.state_path = state_path or SEED_STATE_PATH
+        self.spaces_dir = spaces_dir or HEARTH_SPACES_DIR
+        self.home = home
+        self._on_action = on_action or _spawn_detached
+        self.port: int = 0
+        self._srv: Optional[_ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._state_lock = threading.Lock()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/" if self.port else ""
+
+    def _active_theme_id(self) -> str:
+        h = self.home or Path.home()
+        dg = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        if dg.is_file():
+            try:
+                obj = json.loads(dg.read_text(encoding="utf-8", errors="ignore"))
+                shell = str(obj.get("ui_shell") or "").strip().lower()
+                if shell in ("aitheros", "hearth", "zen", "uprizeos"):
+                    return shell
+            except Exception:
+                pass
+        return "hearth"
+
+    def _collect_spaces_map(self, cards: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for card in cards:
+            cid = sanitize_card_id(str(card.get("id") or ""))
+            if cid:
+                out[cid] = load_space_data(card, self.spaces_dir)
+        return out
+
+    def start(self) -> str:
+        if self._srv is not None:
+            return self.base_url
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _check_loopback_security(self, mutating: bool = False) -> bool:
+                host_hdr = str(self.headers.get("Host") or "").strip().lower()
+                if host_hdr:
+                    host_only = host_hdr.split(":")[0]
+                    if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                        self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
+                        return False
+                if mutating:
+                    origin = str(self.headers.get("Origin") or "").strip()
+                    if origin and not is_trusted_hearth_origin(origin):
+                        self._send_json({"ok": False, "error": "Cross-origin request rejected"}, code=403)
+                        return False
+                    fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if fetch_site == "cross-site":
+                        self._send_json({"ok": False, "error": "Cross-site request rejected"}, code=403)
+                        return False
+                return True
+
+            def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                origin = str(self.headers.get("Origin") or "").strip()
+                if origin and is_trusted_hearth_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", code: int = 200) -> None:
+                raw = text.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                raw = self.rfile.read(min(max(0, length), 262144)).decode("utf-8", errors="ignore")
+                if not raw.strip():
+                    return {}
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    self._send_json({"ok": False, "error": "Invalid JSON"}, code=400)
+                    return None
+                if not isinstance(obj, dict):
+                    self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                    return None
+                return obj
+
+            def do_OPTIONS(self) -> None:
+                origin = str(self.headers.get("Origin") or "").strip()
+                if origin and not is_trusted_hearth_origin(origin):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if not self._check_loopback_security(mutating=False):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                path_clean = parsed.path or "/"
+
+                if path_clean == "/health":
+                    self._send_json({
+                        "ok": True,
+                        "service": "awnix-hearth-desktop",
+                        "port": outer.port,
+                        "web_ready": bool(outer.web_dir and (outer.web_dir / "index.html").is_file()),
+                        "webkit": _WEBKIT_AVAILABLE,
+                    })
+                    return
+
+                if path_clean == "/api/state":
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        spaces = outer._collect_spaces_map(st.get("cards") or [])
+                    snap = collect_hearth_snapshot()
+                    self._send_json({
+                        "ok": True,
+                        "schema": st.get("schema", 2),
+                        "scene": st.get("scene", "seed"),
+                        "cards": st.get("cards") or [],
+                        "spaces": spaces,
+                        "telemetry": snap,
+                        "active_theme": outer._active_theme_id(),
+                    })
+                    return
+
+                if path_clean == "/api/telemetry":
+                    snap = collect_hearth_snapshot()
+                    self._send_json({"ok": True, "telemetry": snap})
+                    return
+
+                if path_clean == "/api/spaces":
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        cards = st.get("cards") or []
+                        spaces = outer._collect_spaces_map(cards)
+                    self._send_json({"ok": True, "cards": cards, "spaces": spaces})
+                    return
+
+                if path_clean.startswith("/api/spaces/"):
+                    raw_id = urllib.parse.unquote(path_clean[len("/api/spaces/"):]).strip("/")
+                    cid = sanitize_card_id(raw_id)
+                    if not cid:
+                        self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
+                        return
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        card = next((c for c in (st.get("cards") or []) if str(c.get("id") or "") == cid), None)
+                        if card is None:
+                            self._send_json({"ok": False, "error": "Space not found"}, code=404)
+                            return
+                        data = load_space_data(card, outer.spaces_dir)
+                    self._send_json({"ok": True, "card": card, "data": data})
+                    return
+
+                # Serve static files from hearth-web/
+                if outer.web_dir is None or not outer.web_dir.is_dir():
+                    self._send_text("hearth-web static assets not installed", code=404)
+                    return
+                rel = urllib.parse.unquote(path_clean.lstrip("/")) or "index.html"
+                candidate = (outer.web_dir / rel).resolve()
+                try:
+                    candidate.relative_to(outer.web_dir)
+                except ValueError:
+                    self._send_text("Forbidden", code=403)
+                    return
+                if candidate.is_dir():
+                    candidate = candidate / "index.html"
+                if not candidate.is_file():
+                    self._send_text("Not Found", code=404)
+                    return
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                if candidate.suffix == ".js":
+                    ctype = "application/javascript; charset=utf-8"
+                elif candidate.suffix == ".css":
+                    ctype = "text/css; charset=utf-8"
+                elif candidate.suffix == ".html":
+                    ctype = "text/html; charset=utf-8"
+                raw = candidate.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype or "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                if not self._check_loopback_security(mutating=True):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                path_clean = parsed.path or "/"
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                if path_clean in ("/api/grow", "/api/spaces"):
+                    prompt = " ".join(str(body.get("prompt") or body.get("title") or "").split()).strip()
+                    if not prompt:
+                        self._send_json({"ok": False, "error": "prompt is required"}, code=400)
+                        return
+                    allow_llm = bool(body.get("use_llm", True))
+                    with outer._state_lock:
+                        card, st = grow_seed_card(prompt, outer.state_path)
+                        space_data = synthesize_custom_space(prompt, card, allow_llm=allow_llm)
+                        saved_space = save_space_data(card["id"], space_data, outer.spaces_dir)
+                    if bool(body.get("spawn_window", False)):
+                        argv = resolve_hearth_action("a2ui.spawn", {"prompt": card["prompt"]}, home=outer.home)
+                        if argv:
+                            outer._on_action(argv)
+                    self._send_json({"ok": True, "card": card, "space": saved_space, "state": st})
+                    return
+
+                if path_clean == "/api/scene":
+                    sc = str(body.get("scene") or "seed").strip().lower()
+                    if sc not in VALID_SCENES:
+                        self._send_json({"ok": False, "error": "Invalid scene"}, code=400)
+                        return
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        if sc == "cards" and not (st.get("cards") or []):
+                            sc = "seed"
+                        st["scene"] = sc
+                        save_seed_state(st, outer.state_path)
+                    self._send_json({"ok": True, "state": st})
+                    return
+
+                if path_clean == "/api/plant-starters":
+                    with outer._state_lock:
+                        st = plant_starter_cards(outer.state_path)
+                        spaces = outer._collect_spaces_map(st.get("cards") or [])
+                    self._send_json({"ok": True, "state": st, "spaces": spaces})
+                    return
+
+                if path_clean == "/api/reset":
+                    with outer._state_lock:
+                        st = reset_seed_cards(outer.state_path)
+                    self._send_json({"ok": True, "state": st})
+                    return
+
+                if path_clean == "/api/action":
+                    act = str(body.get("action") or "").strip()
+                    pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                    argv = resolve_hearth_action(act, pl, home=outer.home)
+                    if not argv:
+                        self._send_json({"ok": False, "error": "Disallowed or invalid action"}, code=400)
+                        return
+                    launched = bool(outer._on_action(argv))
+                    self._send_json({"ok": True, "launched": launched, "argv": argv})
+                    return
+
+                self._send_json({"ok": False, "error": "Not found"}, code=404)
+
+            def do_PATCH(self) -> None:
+                if not self._check_loopback_security(mutating=True):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                path_clean = parsed.path or "/"
+                if not path_clean.startswith("/api/spaces/"):
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+                    return
+                raw_id = urllib.parse.unquote(path_clean[len("/api/spaces/"):]).strip("/")
+                cid = sanitize_card_id(raw_id)
+                if not cid:
+                    self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                with outer._state_lock:
+                    st = load_seed_state(outer.state_path)
+                    card = next((c for c in (st.get("cards") or []) if str(c.get("id") or "") == cid), None)
+                    if card is None:
+                        self._send_json({"ok": False, "error": "Space not found"}, code=404)
+                        return
+
+                    card_dirty = False
+                    if "pos" in body:
+                        pos = body.get("pos")
+                        if pos is None:
+                            card.pop("pos", None)
+                            card_dirty = True
+                        elif isinstance(pos, dict) and "nx" in pos and "ny" in pos:
+                            try:
+                                card["pos"] = {
+                                    "nx": max(0.0, min(1.0, float(pos["nx"]))),
+                                    "ny": max(0.0, min(1.0, float(pos["ny"]))),
+                                }
+                                card_dirty = True
+                            except (ValueError, TypeError):
+                                pass
+                    if isinstance(body.get("title"), str) and body["title"].strip():
+                        card["title"] = body["title"].strip()[:36]
+                        card_dirty = True
+                    if isinstance(body.get("summary"), str):
+                        card["summary"] = body["summary"].strip()[:120]
+                        card_dirty = True
+                    if card_dirty:
+                        save_seed_state(st, outer.state_path)
+
+                    if isinstance(body.get("data"), dict):
+                        saved_data = save_space_data(cid, body["data"], outer.spaces_dir)
+                    else:
+                        saved_data = load_space_data(card, outer.spaces_dir)
+
+                self._send_json({"ok": True, "card": card, "data": saved_data, "state": st})
+
+            def do_DELETE(self) -> None:
+                if not self._check_loopback_security(mutating=True):
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                path_clean = parsed.path or "/"
+                if not path_clean.startswith("/api/spaces/"):
+                    self._send_json({"ok": False, "error": "Not found"}, code=404)
+                    return
+                raw_id = urllib.parse.unquote(path_clean[len("/api/spaces/"):]).strip("/")
+                cid = sanitize_card_id(raw_id)
+                if not cid:
+                    self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
+                    return
+                with outer._state_lock:
+                    st = remove_seed_card(cid, outer.state_path)
+                    delete_space_data(cid, outer.spaces_dir)
+                self._send_json({"ok": True, "deleted": cid, "state": st})
+
+        try:
+            srv = _ThreadingHTTPServer(("127.0.0.1", self.requested_port), Handler)
+        except OSError:
+            srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._srv = srv
+        self.port = int(srv.server_address[1])
+        self._thread = threading.Thread(target=srv.serve_forever, name="hearth-http", daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._srv is not None:
+            try:
+                self._srv.shutdown()
+                self._srv.server_close()
+            except Exception:
+                pass
+            self._srv = None
+
+
+# --- GTK4 LayerShell Helper & Cairo Fallback ---
+
+def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> None:
+    LayerShell.init_for_window(win)
+    LayerShell.set_namespace(win, "awnix-hearth-desktop")
+    LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
+    # -1 ignores Waybar/bar exclusive zones so Hearth extends 100% edge-to-edge (0, 0, W, H)!
+    LayerShell.set_exclusive_zone(win, -1)
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+    for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+        LayerShell.set_anchor(win, edge, True)
+    if top_margin > 0:
+        LayerShell.set_margin(win, LayerShell.Edge.TOP, int(top_margin))
+    if bottom_margin > 0:
+        LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, int(bottom_margin))
+
+
 def _draw_rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float) -> None:
     r = max(0.0, min(r, w / 2.0, h / 2.0))
     cr.new_sub_path()
@@ -564,7 +1440,7 @@ def _draw_rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float
 
 
 def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
-    """Draw crisp high-contrast geometric artwork inside each grown Hearth Seed card."""
+    """Draw crisp high-contrast geometric artwork inside each grown Hearth Seed card (Cairo fallback)."""
     kind = str(card.get("kind") or "lines")
     ar, ag, ab = _hex_rgb(card.get("accent", "#f4a261"))
     sr, sg, sb = _hex_rgb(card.get("secondary", "#ffcf5c"))
@@ -575,7 +1451,7 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
         colors = [
             (ar, ag, ab, 0.96),
             (sr, sg, sb, 0.92),
-            (0.49, 0.78, 0.63, 0.90),
+            (0.79, 0.58, 0.42, 0.90),
         ]
         row_h = max(14.0, (h - 14.0) / 3.0)
         for i, (r, g, b, a) in enumerate(colors):
@@ -636,7 +1512,7 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
                     cr.set_source_rgba(0.22, 0.17, 0.14, 0.68)
                 cr.fill()
     elif kind == "progress":
-        fracs = [(0.84, ar, ag, ab), (0.64, sr, sg, sb), (0.50, 0.49, 0.78, 0.63), (0.91, 0.96, 0.81, 0.36)]
+        fracs = [(0.84, ar, ag, ab), (0.64, sr, sg, sb), (0.50, 0.88, 0.48, 0.37), (0.91, 1.0, 0.81, 0.36)]
         for i, (f, r, g, b) in enumerate(fracs):
             ry = 6.0 + i * 16.0
             _draw_rounded_rect(cr, 2.0, ry, w - 6.0, 8.0, 4.0)
@@ -660,9 +1536,184 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
             cr.fill()
 
 
+if _WEBKIT_AVAILABLE:
+
+    class HearthWebKitApp(Gtk.Application):
+        """Primary WebKitGTK 6.0 + LayerShell.BOTTOM Living Seed Desktop Host."""
+
+        def __init__(self, args: argparse.Namespace, *, local_url: str) -> None:
+            super().__init__(
+                application_id="com.aitherium.awnix.HearthDesktop",
+                flags=Gio.ApplicationFlags.NON_UNIQUE,
+            )
+            self.args = args
+            self._local_url = local_url
+            self._need_cairo_fallback = False
+            self.win: Optional[Gtk.ApplicationWindow] = None
+            self.webview: Optional[WebKit.WebView] = None
+            self.ctrl_srv: Optional[_ControlSocketServer] = None
+
+        def _dispatch_js_cmd(self, cmd: str, arg: str = "", extra: Optional[Dict[str, Any]] = None) -> None:
+            if self.webview is None:
+                return
+            payload: Dict[str, Any] = {"cmd": cmd, "arg": arg}
+            if extra:
+                payload.update(extra)
+            js = f"window.dispatchEvent(new CustomEvent('hearth:cmd', {{ detail: {json.dumps(payload)} }}));"
+            try:
+                self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
+            except Exception:
+                pass
+
+        def _handle_ctrl(self, raw: str) -> None:
+            parts = raw.strip().split(None, 1)
+            if not parts:
+                return
+            cmd = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+
+            if cmd == "scene" and arg.lower() in VALID_SCENES:
+                sc = arg.lower()
+                st = load_seed_state()
+                if sc == "cards" and not (st.get("cards") or []):
+                    sc = "seed"
+                st["scene"] = sc
+                save_seed_state(st)
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("scene", sc), False)[1])
+            elif cmd == "grow" and arg:
+                card, _st = grow_seed_card(arg)
+                space_data = synthesize_custom_space(arg, card, allow_llm=True)
+                save_space_data(card["id"], space_data)
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("grow", arg), False)[1])
+            elif cmd == "plant-starters":
+                st = plant_starter_cards()
+                for c in st.get("cards") or []:
+                    load_space_data(c)
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("plant-starters"), False)[1])
+            elif cmd == "reset":
+                reset_seed_cards()
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("reset"), False)[1])
+            elif cmd == "focus-prompt":
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("focus-prompt"), False)[1])
+            elif cmd == "reload":
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("reload"), False)[1])
+            elif cmd == "quit":
+                GLib.idle_add(lambda: (self.quit(), False)[1])
+
+        def do_activate(self) -> None:
+            if self.win is not None:
+                self.win.present()
+                return
+
+            if self.args.scene and self.args.scene in VALID_SCENES:
+                st = load_seed_state()
+                st["scene"] = self.args.scene
+                save_seed_state(st)
+
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+            win = Gtk.ApplicationWindow(application=self)
+            win.set_title("Aither Hearth — Family Seed Desktop")
+            win.set_decorated(False)
+            _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
+
+            session = WebKit.NetworkSession.new(str(DATA_DIR), str(CACHE_DIR))
+            ucm = WebKit.UserContentManager()
+            script = WebKit.UserScript(
+                NATIVE_BRIDGE_INJECT_JS,
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.START,
+                None,
+                None,
+            )
+            ucm.add_script(script)
+            ucm.register_script_message_handler("hearthOS")
+
+            def _on_script_msg(_ucm: Any, js_res: Any) -> None:
+                uri = self.webview.get_uri() if self.webview is not None else ""
+                if not is_trusted_hearth_origin(uri or ""):
+                    return
+                try:
+                    raw = js_res.to_string() if hasattr(js_res, "to_string") else str(js_res)
+                    msg = json.loads(raw)
+                except (ValueError, TypeError):
+                    return
+                if not isinstance(msg, dict):
+                    return
+                argv = resolve_hearth_action(str(msg.get("action") or ""), msg.get("payload"))
+                if argv:
+                    _spawn_detached(argv)
+
+            ucm.connect("script-message-received::hearthOS", _on_script_msg)
+
+            settings = WebKit.Settings()
+            settings.set_enable_javascript(True)
+            settings.set_enable_webgl(True)
+            settings.set_enable_smooth_scrolling(True)
+            settings.set_javascript_can_access_clipboard(True)
+            settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.ALWAYS)
+
+            webview = WebKit.WebView(
+                network_session=session,
+                user_content_manager=ucm,
+                settings=settings,
+            )
+            rgba = Gdk.RGBA()
+            rgba.parse("#040303")
+            webview.set_background_color(rgba)
+            webview.set_hexpand(True)
+            webview.set_vexpand(True)
+
+            def _on_load_failed(_wv: Any, _event: Any, _uri: str, _err: Any) -> bool:
+                if not self._need_cairo_fallback:
+                    print("[awnix-hearth-desktop] WebKit load failed; switching to GTK4 Cairo fallback", file=sys.stderr, flush=True)
+                    self._need_cairo_fallback = True
+                    GLib.idle_add(lambda: (self.quit(), False)[1])
+                return True
+
+            def _on_terminated(_wv: Any, _reason: Any) -> None:
+                GLib.timeout_add_seconds(2, lambda: (self.webview.load_uri(self._local_url) if self.webview else None, False)[1])
+
+            webview.connect("load-failed", _on_load_failed)
+            webview.connect("web-process-terminated", _on_terminated)
+
+            win.set_child(webview)
+            self.win = win
+            self.webview = webview
+
+            def _push_telemetry() -> bool:
+                def _worker() -> None:
+                    snap = collect_hearth_snapshot()
+                    def _apply() -> bool:
+                        if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                            self._dispatch_js_cmd("telemetry", "", {"telemetry": snap})
+                        return False
+                    GLib.idle_add(_apply)
+                threading.Thread(target=_worker, daemon=True).start()
+                return True
+
+            self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
+            self.ctrl_srv.start()
+            GLib.timeout_add(4500, _push_telemetry)
+            webview.load_uri(self._local_url)
+            win.present()
+
+        def reload_page(self) -> None:
+            if self.webview is not None:
+                self.webview.reload_bypass_cache()
+
+        def do_shutdown(self) -> None:
+            if self.ctrl_srv is not None:
+                self.ctrl_srv.stop()
+            Gtk.Application.do_shutdown(self)
+
+
 if _GTK_AVAILABLE:
 
     class HearthDesktopApp(Gtk.Application):
+        """Native GTK4 + Cairo fallback surface (automatically used if WebKit 6.0 is unavailable)."""
+
         def __init__(self, args: argparse.Namespace) -> None:
             super().__init__(
                 application_id="com.aitherium.awnix.HearthDesktop",
@@ -694,7 +1745,7 @@ if _GTK_AVAILABLE:
             if cmd == "scene" and arg.lower() in VALID_SCENES:
                 GLib.idle_add(lambda: (self.set_scene(arg.lower()), False)[1])
             elif cmd == "grow" and arg:
-                GLib.idle_add(lambda: (self._grow_prompt(arg, spawn_window=True), False)[1])
+                GLib.idle_add(lambda: (self._grow_prompt(arg, spawn_window=False), False)[1])
             elif cmd == "plant-starters":
                 GLib.idle_add(lambda: (self._plant_starters(), False)[1])
             elif cmd == "reset":
@@ -726,11 +1777,13 @@ if _GTK_AVAILABLE:
             if self.canvas is not None:
                 self.canvas.queue_draw()
 
-        def _grow_prompt(self, text: str, *, spawn_window: bool = True) -> None:
+        def _grow_prompt(self, text: str, *, spawn_window: bool = False) -> None:
             clean = " ".join(str(text or "").split()).strip()
             if not clean:
                 return
             card, st = grow_seed_card(clean)
+            space_data = synthesize_custom_space(clean, card, allow_llm=True)
+            save_space_data(card["id"], space_data)
             self.state = st
             self._rebuild_dynamic_views()
             if self.status_lbl is not None:
@@ -744,6 +1797,8 @@ if _GTK_AVAILABLE:
 
         def _plant_starters(self) -> None:
             self.state = plant_starter_cards()
+            for c in self.state.get("cards") or []:
+                load_space_data(c)
             self._rebuild_dynamic_views()
             if self.status_lbl is not None:
                 self.status_lbl.set_text("✿ Planted starter family spaces · 100% local")
@@ -770,11 +1825,12 @@ if _GTK_AVAILABLE:
         def _rebuild_dynamic_views(self) -> None:
             cards = list(self.state.get("cards") or [])
             scene = str(self.state.get("scene") or ("cards" if cards else "seed"))
-            show_rails = (scene == "cards" and len(cards) > 0)
+            show_left = scene == "cards" and len(cards) > 0
+            show_right = show_left or scene == "mesh"
             if self.left_rail is not None:
-                self.left_rail.set_visible(show_rails)
+                self.left_rail.set_visible(show_left)
             if self.right_rail is not None:
-                self.right_rail.set_visible(show_rails)
+                self.right_rail.set_visible(show_right)
             self._rebuild_leaves()
             self._rebuild_center()
             self._rebuild_devices()
@@ -814,7 +1870,6 @@ if _GTK_AVAILABLE:
             scene = str(self.state.get("scene") or ("cards" if cards else "seed"))
 
             if scene == "seed" or (scene == "cards" and not cards):
-                # Pure Video 1 / Video 2 opening: ONLY the quiet top headline + wide open cosmos around the glowing Seed!
                 wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
                 wrap.set_halign(Gtk.Align.CENTER)
                 wrap.set_valign(Gtk.Align.START)
@@ -872,16 +1927,17 @@ if _GTK_AVAILABLE:
                 svcs = self.snapshot.get("services") or {}
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                 srow.set_halign(Gtk.Align.CENTER)
-                for skey, slbl in (
-                    ("awzeal", "awzeal :10000"),
-                    ("fusion", "Router :8150"),
-                    ("a2ui", "A2UI :9454"),
-                    ("awdive", "awdive :9452"),
-                    ("awdesk", "awdesk :47931"),
-                    ("aitherone", "AitherOne :8224"),
-                    ("aithermail", "AitherMail :8205"),
+                for skey, alt_key, slbl in (
+                    ("router", "fusion", "Router :8150"),
+                    ("awzeal", "awzeal", "awzeal :10000"),
+                    ("a2ui", "a2ui", "A2UI :9454"),
+                    ("awsh", "awsh", "awsh :10001"),
+                    ("awdesk", "awdesk", "awdesk :47931"),
+                    ("gateway", "gateway", "Gateway :8182"),
+                    ("awdive", "awdive", "awdive :9452"),
                 ):
-                    up = bool(svcs.get(skey))
+                    raw_v = svcs.get(skey, svcs.get(alt_key))
+                    up = bool(raw_v.get("up")) if isinstance(raw_v, dict) else bool(raw_v)
                     pill = Gtk.Label(label=f"{'●' if up else '○'} {slbl}")
                     pill.add_css_class("hearth-svc-up" if up else "hearth-svc-off")
                     srow.append(pill)
@@ -895,7 +1951,6 @@ if _GTK_AVAILABLE:
                 self.center_host.append(wrap)
                 return
 
-            # Grown cards view — ONLY what you actually grew from your seed!
             outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
             outer.set_halign(Gtk.Align.CENTER)
             outer.set_valign(Gtk.Align.CENTER)
@@ -971,6 +2026,7 @@ if _GTK_AVAILABLE:
 
         def _remove_card(self, cid: str) -> None:
             self.state = remove_seed_card(cid)
+            delete_space_data(cid)
             self._rebuild_dynamic_views()
             if self.canvas is not None:
                 self.canvas.queue_draw()
@@ -979,7 +2035,7 @@ if _GTK_AVAILABLE:
             self._clear_box(self.devices_box)
             if self.devices_box is None:
                 return
-            icon_for = {"pc": "▣", "phone": "▯", "laptop": "◫", "tablet": "▭", "node": "◈"}
+            icon_for = {"pc": "▣", "desktop": "▣", "phone": "▯", "laptop": "◫", "tablet": "▭", "dgx": "◈", "node": "◈"}
             for dev in (self.snapshot.get("devices") or [])[:5]:
                 b = Gtk.Button()
                 b.add_css_class("hearth-device-card")
@@ -1000,7 +2056,7 @@ if _GTK_AVAILABLE:
                 row.append(ico)
                 row.append(col)
                 b.set_child(row)
-                b.set_tooltip_text(f"{dev.get('name')} ({dev.get('detail')}) — click for Control Center")
+                b.set_tooltip_text(f"{dev.get('name')} ({dev.get('detail') or dev.get('ip') or ''}) — click for Control Center")
                 b.connect("clicked", lambda *_: _spawn_detached(resolve_hearth_action("control-center") or []))
                 self.devices_box.append(b)
 
@@ -1012,18 +2068,7 @@ if _GTK_AVAILABLE:
             win = Gtk.ApplicationWindow(application=self)
             win.set_title("Aither Hearth — Family Seed Desktop")
             win.set_decorated(False)
-            LayerShell.init_for_window(win)
-            LayerShell.set_namespace(win, "awnix-hearth-desktop")
-            LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
-            # -1 ignores Waybar/bar exclusive zones so Hearth extends 100% edge-to-edge (0, 0, W, H)!
-            LayerShell.set_exclusive_zone(win, -1)
-            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
-            for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
-                LayerShell.set_anchor(win, edge, True)
-            if self.args.top_margin > 0:
-                LayerShell.set_margin(win, LayerShell.Edge.TOP, int(self.args.top_margin))
-            if self.args.bottom_margin > 0:
-                LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, int(self.args.bottom_margin))
+            _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
 
             css = Gtk.CssProvider()
             css.load_from_data("""
@@ -1072,21 +2117,14 @@ if _GTK_AVAILABLE:
                 font-size: 11px;
             }
             .hearth-card-act:hover { background: rgba(244, 162, 97, 0.20); color: #fffaf5; }
-            .hearth-card-preview-btn {
-                background: transparent;
-                border: none;
-                padding: 0;
-            }
+            .hearth-card-preview-btn { background: transparent; border: none; padding: 0; }
             .hearth-leaf {
                 background: rgba(10, 7, 6, 0.80);
                 border: 1px solid rgba(244, 162, 97, 0.24);
                 border-radius: 10px;
                 padding: 7px 11px;
             }
-            .hearth-leaf:hover {
-                background: rgba(244, 162, 97, 0.16);
-                border-color: rgba(255, 207, 92, 0.68);
-            }
+            .hearth-leaf:hover { background: rgba(244, 162, 97, 0.16); border-color: rgba(255, 207, 92, 0.68); }
             .hearth-leaf-dot { color: #ffcf5c; font-size: 8px; }
             .hearth-leaf-lbl { color: #f6ebe1; font-size: 12px; font-weight: 600; }
             .hearth-device-card {
@@ -1213,7 +2251,6 @@ if _GTK_AVAILABLE:
             self.canvas = canvas
 
             def _draw_bg(_area: Any, cr: Any, w: int, h: int) -> None:
-                # 1. Deep OLED warm-obsidian radial void (high contrast, zero washed-out haze!)
                 pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
                 pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
                 pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
@@ -1223,7 +2260,6 @@ if _GTK_AVAILABLE:
                 cr.rectangle(0, 0, w, h)
                 cr.fill()
 
-                # 2. Fine radial-fading micro dot-grid (vivid near center, pure deep black at perimeter)
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
                 max_d = max(1.0, math.hypot(cx_g, cy_g))
@@ -1242,7 +2278,6 @@ if _GTK_AVAILABLE:
                 is_empty_seed = (scene == "seed") or (scene == "cards" and not cards)
 
                 if is_empty_seed:
-                    # Pure Video 1 / Video 2 opening: radiant luminous Seed Core floating in open space!
                     cx, cy = w * 0.50, h * 0.48
                     for rr, alpha in ((360.0, 0.045), (235.0, 0.075), (125.0, 0.12)):
                         cr.arc(cx, cy, rr, 0, math.tau)
@@ -1250,7 +2285,6 @@ if _GTK_AVAILABLE:
                         cr.set_line_width(1.0)
                         cr.stroke()
 
-                    # Multi-pass high-contrast specular bloom
                     outer = cairo.RadialGradient(cx, cy, 4.0, cx, cy, 175.0)
                     outer.add_color_stop_rgba(0.0, 1.0, 0.86, 0.58, 0.36 + 0.06 * math.sin(ph))
                     outer.add_color_stop_rgba(0.28, 0.96, 0.62, 0.34, 0.18)
@@ -1260,7 +2294,6 @@ if _GTK_AVAILABLE:
                     cr.arc(cx, cy, 175.0, 0, math.tau)
                     cr.fill()
 
-                    # Crisp tilted orbital ellipse + glowing orbiting pearl
                     cr.save()
                     cr.translate(cx, cy)
                     cr.rotate(-0.34)
@@ -1279,7 +2312,6 @@ if _GTK_AVAILABLE:
                     cr.fill()
                     cr.restore()
 
-                    # Hot luminous seed core (layered amber -> gold -> pure white glint)
                     inner = cairo.RadialGradient(cx - 2.0, cy - 2.0, 1.0, cx, cy, 24.0)
                     inner.add_color_stop_rgba(0.0, 1.0, 0.99, 0.95, 1.0)
                     inner.add_color_stop_rgba(0.45, 1.0, 0.84, 0.46, 0.96)
@@ -1289,7 +2321,6 @@ if _GTK_AVAILABLE:
                     cr.arc(cx, cy, 24.0, 0, math.tau)
                     cr.fill()
 
-                    # Gentle floating warm firefly with dotted trail
                     for step_i in range(10, 0, -1):
                         t_p = ph * 0.55 - step_i * 0.07
                         tx = cx + math.cos(t_p) * 188.0 + math.sin(t_p * 2.0) * 24.0
@@ -1308,14 +2339,12 @@ if _GTK_AVAILABLE:
                     cr.fill()
                     return
 
-                # Grown state / AitherMesh state: glowing golden seed + growing stem on left + subtle roots
                 seed_x = 52.0
                 seed_y = h - 108.0
                 n_cards = max(1, min(9, len(cards)))
                 stem_h = min(h * 0.56, 86.0 + n_cards * 52.0)
                 top_y = max(108.0, seed_y - stem_h)
 
-                # Bottom AitherMesh constellation network (warm ember/gold nodes)
                 mesh_y_base = h - 46.0
                 mesh_nodes = [
                     (w * 0.16, mesh_y_base + 6),
@@ -1338,7 +2367,6 @@ if _GTK_AVAILABLE:
                     cr.set_source_rgba(1.0, 0.80, 0.44, pulse + (0.20 if scene == "mesh" else 0.0))
                     cr.fill()
 
-                # Glowing organic roots curving from the seed into the mesh nodes
                 for idx_r in (0, 1, 2, 3, 5):
                     tx, ty = mesh_nodes[idx_r]
                     cr.move_to(seed_x, seed_y + 6.0)
@@ -1347,7 +2375,6 @@ if _GTK_AVAILABLE:
                     cr.set_line_width(1.4 if scene == "cards" else 2.0)
                     cr.stroke()
 
-                # Rich warm aura behind the seed bulb
                 stem_glow = cairo.RadialGradient(seed_x, seed_y, 2.0, seed_x, seed_y, 90.0)
                 stem_glow.add_color_stop_rgba(0.0, 1.0, 0.88, 0.54, 0.48 + 0.08 * math.sin(ph))
                 stem_glow.add_color_stop_rgba(0.42, 0.96, 0.62, 0.34, 0.18)
@@ -1356,7 +2383,6 @@ if _GTK_AVAILABLE:
                 cr.arc(seed_x, seed_y, 90.0, 0, math.tau)
                 cr.fill()
 
-                # Multi-pass glowing organic stem (soft outer bloom + crisp warm-gold core)
                 sway = math.sin(ph * 0.45) * 4.0
                 for lw, col in ((6.0, (0.96, 0.64, 0.38, 0.16)), (2.4, (0.96, 0.68, 0.40, 0.92)), (1.0, (1.0, 0.94, 0.76, 0.90))):
                     cr.move_to(seed_x, seed_y)
@@ -1365,7 +2391,6 @@ if _GTK_AVAILABLE:
                     cr.set_line_width(lw)
                     cr.stroke()
 
-                # Luminous amber/sage leaf pairs along the stem (one per grown card)
                 for i in range(n_cards):
                     frac = (i + 1) / (n_cards + 1.0)
                     ly = seed_y - stem_h * frac
@@ -1380,7 +2405,6 @@ if _GTK_AVAILABLE:
                     cr.fill()
                     cr.restore()
 
-                # Blooming golden star-flower at crown once >= 5 spaces are grown
                 if n_cards >= 5:
                     for p_i in range(5):
                         ang = p_i * (math.tau / 5.0) + ph * 0.12
@@ -1393,7 +2417,6 @@ if _GTK_AVAILABLE:
                     cr.set_source_rgba(1.0, 0.98, 0.88, 0.98)
                     cr.fill()
 
-                # Radiant golden seed bulb at base
                 cr.arc(seed_x, seed_y, 8.0, 0, math.tau)
                 cr.set_source_rgba(1.0, 0.82, 0.40, 0.98)
                 cr.fill()
@@ -1401,7 +2424,6 @@ if _GTK_AVAILABLE:
                 cr.set_source_rgba(1.0, 0.99, 0.92, 1.0)
                 cr.fill()
 
-                # Calm warm swarm fireflies drifting around grown cards
                 for f_i in range(10):
                     fx = w * (0.20 + 0.60 * ((f_i * 0.37 + 0.11) % 1.0)) + math.cos(ph * 0.45 + f_i * 1.3) * 26.0
                     fy = h * (0.18 + 0.58 * ((f_i * 0.53 + 0.07) % 1.0)) + math.sin(ph * 0.55 + f_i * 1.7) * 18.0
@@ -1422,7 +2444,6 @@ if _GTK_AVAILABLE:
             shell.set_hexpand(True)
             shell.set_vexpand(True)
 
-            # Main Stage: Left rail (hidden when empty) | Center (Pure Seed / Grown Cards / Mesh) | Right rail (hidden when empty)
             mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=22)
             mid.set_hexpand(True)
             mid.set_vexpand(True)
@@ -1460,20 +2481,19 @@ if _GTK_AVAILABLE:
 
             shell.append(mid)
 
-            # Minimal Bottom Row: Quiet "● On this PC" menu | Centered Floating Prompt Pill | Quiet Privacy Caption
             bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             bot.set_valign(Gtk.Align.END)
 
             menu_btn = Gtk.MenuButton()
             menu_btn.add_css_class("hearth-local-badge")
-            menu_btn.set_label("● On this PC")
+            menu_btn.set_label("● On this PC ▾")
             menu_btn.set_tooltip_text("Seed actions, AitherMesh models, Living Overlay & desktop themes")
 
             pop = Gtk.Popover()
             pop.add_css_class("hearth-pop")
             pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
 
-            def _pop_act(lbl: str, cb) -> None:
+            def _pop_act(lbl: str, cb: Callable[[], None]) -> None:
                 b = Gtk.Button(label=lbl)
                 b.add_css_class("hearth-pop-item")
                 b.set_halign(Gtk.Align.FILL)
@@ -1482,12 +2502,12 @@ if _GTK_AVAILABLE:
                 b.connect("clicked", lambda *_: (pop.popdown(), cb()))
                 pop_box.append(b)
 
-            _pop_act("◈ AitherMesh & Local Models", lambda: self.set_scene("mesh" if self.state.get("scene") != "mesh" else ("cards" if self.state.get("cards") else "seed")))
+            _pop_act("◈ AitherMesh & Models", lambda: self.set_scene("mesh" if self.state.get("scene") != "mesh" else ("cards" if self.state.get("cards") else "seed")))
             _pop_act("✿ Plant Starter Family Spaces", self._plant_starters)
             _pop_act("◎ Reset to Empty Seed", self._reset_to_seed)
-            _pop_act("◎ Toggle Living Overlay (Super+Shift+D)", lambda: _spawn_detached(resolve_hearth_action("overlay.toggle") or []))
+            _pop_act("◎ Toggle Living Overlay", lambda: _spawn_detached(resolve_hearth_action("overlay.toggle") or []))
             _pop_act("↗ Full aitherium.com/os Hologram", lambda: _spawn_detached(resolve_hearth_action("overlay.web") or []))
-            _pop_act("◈ Switch to AitherOS (Enterprise)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
+            _pop_act("◈ Switch to AitherOS", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
             _pop_act("✦ Switch to Zen Mode", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
             _pop_act("▲ Switch to UprizeOS", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
             pop.set_child(pop_box)
@@ -1527,7 +2547,7 @@ if _GTK_AVAILABLE:
                 if not txt:
                     return
                 pentry.set_text("")
-                self._grow_prompt(txt, spawn_window=True)
+                self._grow_prompt(txt, spawn_window=False)
 
             pentry.connect("activate", _submit_prompt)
             psend.connect("clicked", _submit_prompt)
@@ -1570,15 +2590,89 @@ if _GTK_AVAILABLE:
             Gtk.Application.do_shutdown(self)
 
 
+def _run_self_test() -> int:
+    """Comprehensive non-GUI self-test of Hearth card logic, web assets, and loopback API CRUD."""
+    c = infer_card_from_prompt("a place for my recipes")
+    assert c["title"] == "Recipes" and c["kind"] == "tiles"
+    assert resolve_hearth_action("overlay.toggle") is not None
+    assert resolve_hearth_action("shell.switch", {"target": "hearth"}) is not None
+    assert is_trusted_hearth_origin("http://127.0.0.1:47942/") is True
+    assert is_trusted_hearth_origin("https://evil.example/") is False
+
+    web_dir = resolve_hearth_web_dir()
+    assert web_dir is not None and (web_dir / "index.html").is_file(), "hearth-web/index.html missing"
+    assert (web_dir / "hearth.css").is_file() and (web_dir / "hearth.js").is_file()
+
+    prev_offline = os.environ.get("AITHER_TEST_OFFLINE")
+    os.environ["AITHER_TEST_OFFLINE"] = "1"
+    try:
+        with tempfile.TemporaryDirectory(prefix="hearth-selftest-") as td:
+            tpath = Path(td)
+            srv = HearthLocalWebServer(
+                web_dir=web_dir,
+                port=0,
+                state_path=tpath / "hearth-seed.json",
+                spaces_dir=tpath / "hearth-spaces",
+                home=tpath,
+                on_action=lambda _argv: True,
+            )
+            base = srv.start().rstrip("/")
+            try:
+                def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    raw = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=raw,
+                        headers={"Content-Type": "application/json"} if raw is not None else {},
+                        method=method,
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                h_res = _req("GET", "/health")
+                assert h_res["ok"] is True and h_res["web_ready"] is True
+
+                st0 = _req("GET", "/api/state")
+                assert st0["ok"] is True and st0["scene"] == "seed" and st0["cards"] == []
+
+                g1 = _req("POST", "/api/grow", {"prompt": "a place for my recipes", "use_llm": False})
+                assert g1["ok"] is True and g1["card"]["id"] == "recipes"
+                assert (tpath / "hearth-spaces" / "recipes.json").is_file()
+
+                p1 = _req("PATCH", "/api/spaces/recipes", {
+                    "data": {"kind": "tiles", "items": [{"id": "x1", "title": "Chili", "done": True}]},
+                    "pos": {"nx": 0.25, "ny": 0.30},
+                })
+                assert p1["ok"] is True and p1["data"]["items"][0]["title"] == "Chili"
+
+                d1 = _req("DELETE", "/api/spaces/recipes")
+                assert d1["ok"] is True and d1["state"]["scene"] == "seed" and d1["state"]["cards"] == []
+                assert not (tpath / "hearth-spaces" / "recipes.json").exists()
+            finally:
+                srv.stop()
+    finally:
+        if prev_offline is None:
+            os.environ.pop("AITHER_TEST_OFFLINE", None)
+        else:
+            os.environ["AITHER_TEST_OFFLINE"] = prev_offline
+
+    print("awnix-hearth-desktop --self-test: PASS")
+    return 0
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="awnix-hearth-desktop — Aither Hearth Living Seed Desktop Surface")
     ap.add_argument("--scene", choices=sorted(VALID_SCENES), default="", help="Switch or start in scene (seed|cards|mesh)")
     ap.add_argument("--grow", default="", help="Grow a new space card from a prompt")
     ap.add_argument("--reset", action="store_true", help="Reset desktop back to a pure empty seed")
     ap.add_argument("--plant-starters", action="store_true", help="Plant optional starter family spaces")
+    ap.add_argument("--web-dir", default="", help=f"Path to local {HEARTH_WEB_DIR_NAME}/ static assets")
+    ap.add_argument("--port", type=int, default=DEFAULT_LOCAL_PORT, help=f"Loopback HTTP port (default: {DEFAULT_LOCAL_PORT})")
+    ap.add_argument("--serve-only", action="store_true", help="Run only the local loopback HTTP + Spaces API server")
+    ap.add_argument("--native-fallback", action="store_true", help="Run native GTK4 + Cairo fallback directly without WebKit")
     ap.add_argument("--top-margin", type=int, default=0, help="Top margin in pixels (default: 0 for full-screen edge-to-edge)")
     ap.add_argument("--bottom-margin", type=int, default=0, help="Bottom margin in pixels (default: 0 for full-screen edge-to-edge)")
-    ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 + Gtk4LayerShell runtime availability")
+    ap.add_argument("--check-runtime", action="store_true", help="Check WebKitGTK 6.0 / GTK4 + Gtk4LayerShell availability")
     ap.add_argument("--self-test", action="store_true", help="Run non-GUI self-test and exit")
     return ap.parse_args(argv)
 
@@ -1586,14 +2680,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.self_test:
-        c = infer_card_from_prompt("a place for my recipes")
-        assert c["title"] == "Recipes" and c["kind"] == "tiles"
-        assert resolve_hearth_action("overlay.toggle") is not None
-        assert resolve_hearth_action("shell.switch", {"target": "hearth"}) is not None
-        print("awnix-hearth-desktop --self-test: PASS")
-        return 0
+        return _run_self_test()
+
+    explicit_web_dir = Path(args.web_dir).expanduser() if getattr(args, "web_dir", "") else None
+    web_dir = resolve_hearth_web_dir(explicit_web_dir)
 
     if args.check_runtime:
+        if _WEBKIT_AVAILABLE and web_dir is not None:
+            print(
+                f"OK: WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + "
+                f"Gtk4LayerShell + hearth-web ({web_dir}) Hearth Living Desktop ready"
+            )
+            return 0
         if _GTK_AVAILABLE:
             print("OK: Native GTK4 + Cairo + Gtk4LayerShell Hearth Seed Desktop ready")
             return 0
@@ -1609,29 +2707,75 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.plant_starters:
         if _send_control_cmd("plant-starters"):
             return 0
-        plant_starter_cards()
+        st = plant_starter_cards()
+        for c in st.get("cards") or []:
+            load_space_data(c)
         return 0
 
     if args.grow:
         if _send_control_cmd(f"grow {args.grow}"):
             return 0
-        grow_seed_card(args.grow)
+        card, _st = grow_seed_card(args.grow)
+        save_space_data(card["id"], synthesize_custom_space(args.grow, card, allow_llm=True))
         return 0
 
     if args.scene and _send_control_cmd(f"scene {args.scene}"):
         return 0
 
+    local_srv: Optional[HearthLocalWebServer] = None
+    local_url = ""
+    if getattr(args, "serve_only", False) or (not args.native_fallback and _WEBKIT_AVAILABLE and web_dir is not None):
+        local_srv = HearthLocalWebServer(web_dir=web_dir, port=getattr(args, "port", DEFAULT_LOCAL_PORT))
+        local_url = local_srv.start()
+
+    if getattr(args, "serve_only", False):
+        print(json.dumps({
+            "ok": True,
+            "url": local_url,
+            "web_ready": bool(web_dir is not None),
+            "web_dir": str(web_dir or ""),
+        }), flush=True)
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if local_srv is not None:
+                local_srv.stop()
+        return 0
+
     if not _GTK_AVAILABLE:
+        if local_srv is not None:
+            local_srv.stop()
         print(f"awnix-hearth-desktop requires GTK4 + Gtk4LayerShell: {_GTK_IMPORT_ERROR}", file=sys.stderr)
         return 2
 
-    app = HearthDesktopApp(args)
     try:
-        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
-        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
-    except ValueError:
-        pass
-    return int(app.run([]))
+        if not args.native_fallback and _WEBKIT_AVAILABLE and web_dir is not None and local_url:
+            app = HearthWebKitApp(args, local_url=local_url)
+            try:
+                signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+                signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+                signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(app.reload_page))
+            except ValueError:
+                pass
+            rc = int(app.run([]))
+            if getattr(app, "_need_cairo_fallback", False):
+                fb_app = HearthDesktopApp(args)
+                return int(fb_app.run([]))
+            return rc
+
+        app_fb = HearthDesktopApp(args)
+        try:
+            signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app_fb.quit))
+            signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app_fb.quit))
+        except ValueError:
+            pass
+        return int(app_fb.run([]))
+    finally:
+        if local_srv is not None:
+            local_srv.stop()
 
 
 if __name__ == "__main__":

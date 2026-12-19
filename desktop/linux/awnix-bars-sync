@@ -1,22 +1,142 @@
 #!/usr/bin/env python3
-"""awnix-bars-sync — Synchronize Waybar config.jsonc & systemd services with desktop.json.
+"""awnix-bars-sync — Synchronize Waybar config.jsonc, theme CSS & systemd services with desktop.json.
 
 Supports:
   - top_bar_mode: "single" (32px unified bar -> waybar-unified.jsonc, stops Row 2 taskbar)
                   vs "dual" (30px top + 28px Row 2 taskbar -> waybar.jsonc)
   - layout_mode:  "zen" / "minimal" vs "command" / "desktop"
+  - ui_shell:     "aitheros" | "hearth" | "uprizeos" (reboot-safe 4-theme parity:
+                  Hearth keeps transparent single Waybar, zero 56px bottom reserve,
+                  starts awnix-hearth-desktop.service, and never spawns hotbar/rails)
 """
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
+
+HEARTH_ALIASES = frozenset({"hearth", "family", "seed", "aither-hearth"})
+UPRIZE_ALIASES = frozenset({"uprizeos", "uprize", "activity"})
+
+
+def normalize_ui_shell(raw: Any) -> str:
+    val = str(raw or "aitheros").strip().lower()
+    if val in HEARTH_ALIASES:
+        return "hearth"
+    if val in UPRIZE_ALIASES:
+        return "uprizeos"
+    return "aitheros"
+
+
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(dst: Path, text: str) -> None:
+    _atomic_write_bytes(dst, text.encode("utf-8"))
+
+
+def _hypr_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    rt = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    env.setdefault("XDG_RUNTIME_DIR", str(rt))
+    env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt / "hypr"
+        if hypr_dir.is_dir():
+            cands = sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+    return env
+
+
+def _focused_monitor_name(env: Optional[Dict[str, str]] = None) -> str:
+    if not shutil.which("hyprctl"):
+        return "eDP-1"
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            env=env or _hypr_env(),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        mons = json.loads(out or "[]")
+        if isinstance(mons, list):
+            for m in mons:
+                if isinstance(m, dict) and m.get("focused"):
+                    return str(m.get("name") or "eDP-1")
+            if mons and isinstance(mons[0], dict):
+                return str(mons[0].get("name") or "eDP-1")
+    except Exception:
+        pass
+    return "eDP-1"
+
+
+def _clear_bottom_reserve(monitor_name: Optional[str] = None) -> None:
+    """Ensure Hyprland monitor has zero bottom addreserved (never reserve 56px in Hearth or Zen)."""
+    if not shutil.which("hyprctl"):
+        return
+    env = _hypr_env()
+    mon = monitor_name or _focused_monitor_name(env)
+    subprocess.run(
+        ["hyprctl", "keyword", "monitor", f"{mon},addreserved,0,0,0,0"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _brand_waybar_text(raw_text: str, ui_shell: str = "", brand: str = "") -> str:
+    """Apply active shell/tenant badge to Waybar config.jsonc so cold boot preserves ✿ Hearth / ▲ UprizeOS / GargBot."""
+    sh = normalize_ui_shell(ui_shell) if ui_shell else ""
+    br = str(brand or "").strip()
+    is_garg = "garg" in br.lower()
+    if not is_garg and sh not in ("hearth", "uprizeos"):
+        return raw_text
+    try:
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            return raw_text
+        menu = parsed.get("custom/menu")
+        if isinstance(menu, dict):
+            if is_garg:
+                menu["format"] = f"◈ {br or 'GargBot'}"
+                menu["tooltip-format"] = f"{br or 'GargBot'} Launcher (Super+Space) · Right-click: Radial"
+            elif sh == "hearth":
+                menu["format"] = "✿ Hearth"
+                menu["tooltip-format"] = "Hearth Family Seed Launcher (Super+Space) · Right-click: Radial"
+            elif sh == "uprizeos":
+                menu["format"] = "▲ UprizeOS"
+                menu["tooltip-format"] = "UprizeOS Activity Launcher (Super+Space) · Right-click: Telescoping Radial"
+        awsh = parsed.get("custom/awsh")
+        if isinstance(awsh, dict):
+            label = (br or "GargBot") if is_garg else ("Hearth" if sh == "hearth" else "UprizeOS")
+            awsh["tooltip-format"] = f"Ask {label} (Super+A)"
+        return json.dumps(parsed, indent=4, ensure_ascii=False) + "\n"
+    except Exception:
+        return raw_text
 
 
 def resolve_waybar_source(top_bar_mode: str, home: Optional[Path] = None, script_dir: Optional[Path] = None) -> Optional[Path]:
@@ -34,7 +154,14 @@ def resolve_waybar_source(top_bar_mode: str, home: Optional[Path] = None, script
     return None
 
 
-def sync_waybar_files(top_bar_mode: str, home: Optional[Path] = None, script_dir: Optional[Path] = None) -> bool:
+def sync_waybar_files(
+    top_bar_mode: str,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+    *,
+    ui_shell: Optional[str] = None,
+    brand: Optional[str] = None,
+) -> bool:
     h = home or Path.home()
     wb_dir = h / ".config" / "waybar"
     wb_dir.mkdir(parents=True, exist_ok=True)
@@ -42,83 +169,320 @@ def sync_waybar_files(top_bar_mode: str, home: Optional[Path] = None, script_dir
     if src is None:
         return False
     dst = wb_dir / "config.jsonc"
-    data = src.read_bytes()
-    fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(wb_dir))
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, dst)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    eff_shell = ui_shell
+    eff_brand = brand
+    if eff_shell is None and eff_brand is None:
+        d_cfg = h / ".config" / "awnix" / "desktop.json"
+        if d_cfg.is_file():
+            st = read_desktop_state(d_cfg)
+            eff_shell = st.get("ui_shell", "")
+            eff_brand = st.get("brand", "")
+    raw_text = src.read_text(encoding="utf-8")
+    branded = _brand_waybar_text(raw_text, ui_shell=eff_shell or "", brand=eff_brand or "")
+    _atomic_write_text(dst, branded)
     return True
 
 
-def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
+def read_desktop_state(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
+    """Read full boot/layout/shell posture from desktop.json."""
     p = desktop_cfg or (Path.home() / ".config" / "awnix" / "desktop.json")
+    default_state: Dict[str, Any] = {
+        "is_zen": False,
+        "top_bar_mode": "dual",
+        "ui_shell": "aitheros",
+        "is_hearth": False,
+        "is_uprize": False,
+        "canvas_enabled": True,
+        "brand": "",
+        "modules": {},
+    }
     if not p.is_file():
-        return False, "dual"
+        return default_state
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(d, dict):
-            return False, "dual"
+            return default_state
+        ui_shell = normalize_ui_shell(d.get("ui_shell"))
+        is_hearth = ui_shell == "hearth"
+        is_uprize = ui_shell == "uprizeos"
         lm = str(d.get("layout_mode") or "").strip().lower()
-        mods = d.get("modules") or {}
+        mods = d.get("modules") if isinstance(d.get("modules"), dict) else {}
         is_zen = (lm in ("minimal", "zen")) or (
             d.get("layout_mode") is None
-            and isinstance(mods, dict)
+            and not is_hearth
             and not mods.get("left_rail", True)
             and not mods.get("mmo_hotbar", True)
         )
         tbm = str(d.get("top_bar_mode") or "dual").strip().lower()
         if tbm not in ("single", "dual"):
             tbm = "dual"
-        return is_zen, tbm
+        return {
+            "is_zen": is_zen,
+            "top_bar_mode": tbm,
+            "ui_shell": ui_shell,
+            "is_hearth": is_hearth,
+            "is_uprize": is_uprize,
+            "canvas_enabled": bool(mods.get("canvas", True)),
+            "brand": str(d.get("brand") or "").strip(),
+            "modules": dict(mods),
+        }
     except Exception:
-        return False, "dual"
+        return default_state
 
 
-def effective_bar_mode(is_zen: bool, top_bar_mode: str) -> str:
-    """Zen Mode stops Row 2 taskbar, so always use unified single bar with inline window tabs in Zen."""
-    return "single" if (top_bar_mode == "single" or is_zen) else "dual"
+def read_desktop_modes(desktop_cfg: Optional[Path] = None) -> tuple[bool, str]:
+    st = read_desktop_state(desktop_cfg)
+    return bool(st["is_zen"]), str(st["top_bar_mode"])
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    if "--no-sleep" not in (argv or sys.argv[1:]):
-        time.sleep(1.0)
-    is_zen, top_bar_mode = read_desktop_modes()
-    eff_mode = effective_bar_mode(is_zen, top_bar_mode)
-    sync_waybar_files(eff_mode)
+def effective_bar_mode(is_zen: bool, top_bar_mode: str, *, ui_shell: str = "") -> str:
+    """Zen Mode and Hearth Mode stop Row 2 taskbar, so always use unified single bar with inline window tabs."""
+    is_hearth = bool(ui_shell) and normalize_ui_shell(ui_shell) == "hearth"
+    return "single" if (top_bar_mode == "single" or is_zen or is_hearth) else "dual"
 
-    if shutil.which("systemctl"):
+
+def _load_aither_desktop_module(script_dir: Optional[Path] = None):
+    sdir = script_dir or Path(__file__).resolve().parent
+    for cand in (
+        sdir / "aither-desktop",
+        Path.home() / ".local" / "bin" / "aither-desktop",
+        Path("/usr/share/awnix/desktop/aither-desktop"),
+    ):
+        if cand.is_file():
+            try:
+                loader = importlib.machinery.SourceFileLoader("_awnix_bars_sync_ad", str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _fallback_hearth_waybar_css() -> str:
+    return """/* GENERATED by awnix-bars-sync (preset: hearth) */
+window#waybar {
+    background: transparent;
+    color: #fffaf5;
+    border-bottom: none;
+}
+window#waybar.unified {
+    min-height: 32px;
+}
+#custom-menu {
+    color: #f4a261;
+    background: rgba(244, 162, 97, 0.13);
+    border: 1px solid rgba(244, 162, 97, 0.42);
+    border-radius: 6px;
+}
+"""
+
+
+def ensure_hearth_waybar_css(home: Optional[Path] = None, script_dir: Optional[Path] = None) -> bool:
+    """Guarantee transparent borderless Hearth Waybar CSS exists and stays warm OLED amber/terracotta."""
+    h = home or Path.home()
+    theme_dir = h / ".config" / "awnix" / "theme"
+    wb_dir = h / ".config" / "waybar"
+    target_css = theme_dir / "waybar.css"
+    if target_css.is_file():
+        try:
+            cur = target_css.read_text(encoding="utf-8", errors="ignore")
+            if "preset: hearth" in cur and "background: transparent;" in cur and "border-bottom: none;" in cur:
+                return False
+        except OSError:
+            pass
+
+    css_text = ""
+    ad = _load_aither_desktop_module(script_dir)
+    if ad is not None and hasattr(ad, "render_waybar_css") and hasattr(ad, "LEGACY_PRESETS"):
+        try:
+            hearth_theme = {"preset": "hearth", **dict(ad.LEGACY_PRESETS["hearth"])}
+            css_text = str(ad.render_waybar_css(hearth_theme))
+        except Exception:
+            css_text = ""
+    if not css_text:
+        css_text = _fallback_hearth_waybar_css()
+
+    for dst in (
+        theme_dir / "waybar.css",
+        theme_dir / "waybar-unified.css",
+        wb_dir / "waybar.css",
+        wb_dir / "waybar-unified.css",
+    ):
+        _atomic_write_text(dst, css_text)
+    return True
+
+
+def _terminate_stray_processes(patterns: List[str]) -> List[int]:
+    """Terminate stray detached bar/rail processes matching patterns without spawning anything."""
+    killed: List[int] = []
+    if not patterns:
+        return killed
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return killed
+    my_pid = os.getpid()
+    for ln in out.splitlines():
+        parts = ln.strip().split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        cmd = parts[1]
+        if pid == my_pid or "awk" in cmd or "awnix-bars-sync" in cmd:
+            continue
+        if any(pat in cmd for pat in patterns):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except OSError:
+                pass
+    return killed
+
+
+def sync_boot_surfaces(
+    state: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+    sleep_fn=time.sleep,
+) -> Dict[str, Any]:
+    """Apply reboot-safe Waybar, reserve, and shell-surface convergence for the active desktop state."""
+    h = home or Path.home()
+    is_zen = bool(state.get("is_zen", False))
+    top_bar_mode = str(state.get("top_bar_mode") or "dual")
+    ui_shell = normalize_ui_shell(state.get("ui_shell"))
+    is_hearth = ui_shell == "hearth"
+    is_uprize = ui_shell == "uprizeos"
+    canvas_enabled = bool(state.get("canvas_enabled", True))
+    brand = str(state.get("brand") or "")
+
+    eff_mode = effective_bar_mode(is_zen, top_bar_mode, ui_shell=ui_shell)
+    sync_waybar_files(eff_mode, home=h, script_dir=script_dir, ui_shell=ui_shell, brand=brand)
+
+    actions: Dict[str, Any] = {
+        "ui_shell": ui_shell,
+        "is_zen": is_zen,
+        "effective_bar_mode": eff_mode,
+        "hearth_css_updated": False,
+        "stopped_units": [],
+        "started_units": [],
+        "killed_pids": [],
+        "cleared_bottom_reserve": False,
+    }
+
+    if is_hearth:
+        actions["hearth_css_updated"] = ensure_hearth_waybar_css(home=h, script_dir=script_dir)
+
+    has_systemctl = bool(shutil.which("systemctl"))
+    if has_systemctl:
+        stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service"]
+        if is_hearth:
+            stop_units.extend([
+                "awnix-mmo-hotbar.service",
+                "awnix-right-handle.service",
+                "awnix-desktop-canvas.service",
+                "awnix-uprize-desktop.service",
+            ])
+            if is_zen:
+                stop_units.append("awnix-hearth-desktop.service")
+        else:
+            stop_units.append("awnix-hearth-desktop.service")
+            if is_zen:
+                stop_units.extend([
+                    "awnix-mmo-hotbar.service",
+                    "awnix-right-handle.service",
+                    "awnix-desktop-canvas.service",
+                    "awnix-uprize-desktop.service",
+                ])
+            elif is_uprize:
+                stop_units.append("awnix-desktop-canvas.service")
+            else:
+                stop_units.append("awnix-uprize-desktop.service")
+
         subprocess.run(
-            ["systemctl", "--user", "stop", "awnix-waybar-top.service", "awnix-taskbar-top.service"],
+            ["systemctl", "--user", "stop", *stop_units],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        actions["stopped_units"] = stop_units
+
     if shutil.which("pkill"):
         subprocess.run(["pkill", "-x", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    time.sleep(0.25)
 
-    if shutil.which("systemctl"):
+    stray_patterns: List[str] = []
+    if is_hearth or is_zen:
+        stray_patterns.extend([
+            "awnix-mmo-hotbar",
+            "awnix-shell-mode --left-rail",
+            "awnix-shell-mode --right-handle",
+            "awnix-shell-mode --bottom-dock",
+        ])
+    if not is_hearth or is_zen:
+        stray_patterns.append("awnix-hearth-desktop")
+    if stray_patterns:
+        actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
+
+    if is_hearth or is_zen:
+        _clear_bottom_reserve()
+        actions["cleared_bottom_reserve"] = True
+
+    sleep_fn(0.25)
+
+    unified_flag = (h / ".config" / "awnix" / "unified-shell").is_file() or os.environ.get("AWKIT_UNIFIED_SHELL") == "1"
+    if has_systemctl and not unified_flag:
         subprocess.run(
             ["systemctl", "--user", "start", "awnix-waybar-top.service"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        if top_bar_mode != "single" and not is_zen:
-            time.sleep(0.4)
+        actions["started_units"].append("awnix-waybar-top.service")
+
+        if eff_mode == "dual":
+            sleep_fn(0.4)
             subprocess.run(
                 ["systemctl", "--user", "start", "awnix-taskbar-top.service"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
+            actions["started_units"].append("awnix-taskbar-top.service")
+
+    if has_systemctl and not is_zen and canvas_enabled:
+        if is_hearth:
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            actions["started_units"].append("awnix-hearth-desktop.service")
+        elif is_uprize and (h / ".local" / "bin" / "awnix-uprize-desktop").exists():
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            actions["started_units"].append("awnix-uprize-desktop.service")
+
+    return actions
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    no_sleep = "--no-sleep" in args
+    if not no_sleep:
+        time.sleep(1.0)
+    state = read_desktop_state()
+    sync_boot_surfaces(
+        state,
+        sleep_fn=(lambda _s: None) if no_sleep else time.sleep,
+    )
     return 0
 
 

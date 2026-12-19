@@ -139,6 +139,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-window-fx",
     "awnix-window-strip",
     "awnix_habit_graph.py",
+    "awnix_hearth_telemetry.py",
     "awnix_sso.py",
     "awnix_vision_predict.py",
     "awzeal-model-posture",
@@ -204,6 +205,7 @@ TOKENS_SUBDIR = "tokens"
 PACKS_SUBDIR = "packs"
 DESKTOP_GLOB = "*.desktop"
 UI_SUBDIR = "aitherone-ui"
+HEARTH_WEB_SUBDIR = "hearth-web"
 
 AITHER_ONE_RELOAD_TRIGGERS = frozenset({"awnix-aitherone-server", "aither-one.service"})
 ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
@@ -242,8 +244,8 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         ),
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
-    ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service"})),
-    ("awnix-os-overlay.service", frozenset({"awnix-os-overlay", "awnix-os-overlay.service"})),
+    ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service", "awnix_hearth_telemetry.py", "hearth-web"})),
+    ("awnix-os-overlay.service", frozenset({"awnix-os-overlay", "awnix-os-overlay.service", "awnix_hearth_telemetry.py"})),
     ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service"})),
     ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
@@ -1389,6 +1391,13 @@ def _collect_artifact_plan(
         for src in sorted(ui_src_dir.iterdir()):
             if src.is_file() and not src.name.startswith("."):
                 plan.append((src, ui_dst_dir / src.name, 0o644, "ui", f"ui/{src.name}"))
+
+    hearth_web_src_dir = source_linux_dir / HEARTH_WEB_SUBDIR
+    hearth_web_dst_dir = home / ".local" / "share" / "awnix" / HEARTH_WEB_SUBDIR
+    if hearth_web_src_dir.is_dir():
+        for src in sorted(hearth_web_src_dir.iterdir()):
+            if src.is_file() and not src.name.startswith("."):
+                plan.append((src, hearth_web_dst_dir / src.name, 0o644, "hearth-web", f"hearth-web/{src.name}"))
 
     for name in WAYBAR_FILES:
         if name == "config.jsonc" and top_bar_mode == "single":
@@ -2909,6 +2918,7 @@ def run_checkin(
     unchanged_count = 0
     systemd_changed = False
     aither_one_changed = False
+    hearth_web_changed = False
     wake_changed = False
     hypr_changed = False
 
@@ -2936,6 +2946,8 @@ def run_checkin(
             systemd_changed = True
         if dst.name in AITHER_ONE_RELOAD_TRIGGERS or group == "ui":
             aither_one_changed = True
+        if group == "hearth-web":
+            hearth_web_changed = True
         if dst.name in ("awnix-fleet-checkin", "awnix-fleet-checkin-wake.service"):
             wake_changed = True
         if group in ("hypr", "hypr-conf.d"):
@@ -3158,6 +3170,8 @@ def run_checkin(
         restart_triggers = set(changed_names)
         if uprizeos_web_sync.get("changed"):
             restart_triggers.add("uprizeos-web")
+        if hearth_web_changed:
+            restart_triggers.add("hearth-web")
 
         for unit_name, triggers in ACTIVE_UNIT_RESTART_TRIGGERS:
             if not (restart_triggers & triggers):
