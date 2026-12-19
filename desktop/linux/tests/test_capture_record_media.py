@@ -297,8 +297,11 @@ def test_awnix_media_viewer_range_streaming_security_gallery_and_selftest(tmp_pa
 
     # CLI --check-runtime & --self-test
     r_rt = subprocess.run([sys.executable, str(MEDIA_VIEWER_BIN), "--check-runtime"], capture_output=True, text=True, check=False)
-    assert r_rt.returncode == 0, r_rt.stderr
-    assert "WebKit" in r_rt.stdout
+    if importlib.util.find_spec("gi") is not None:
+        assert r_rt.returncode == 0, r_rt.stderr
+        assert "WebKit" in r_rt.stdout
+    else:
+        assert r_rt.returncode == 1 and "UNAVAILABLE" in r_rt.stderr
     r_st = subprocess.run([sys.executable, str(MEDIA_VIEWER_BIN), "--self-test"], capture_output=True, text=True, check=False)
     assert r_st.returncode == 0, r_st.stderr
 

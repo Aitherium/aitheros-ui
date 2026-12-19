@@ -514,8 +514,11 @@ def test_hearth_webkit_host_assets_loopback_crud_and_security(tmp_path: Path):
 
     # Runtime & self-test CLI checks
     r_rt = subprocess.run([sys.executable, str(HEARTH_DESKTOP), "--check-runtime"], capture_output=True, text=True, check=False)
-    assert r_rt.returncode == 0, r_rt.stderr
-    assert "WebKit" in r_rt.stdout and "hearth-web" in r_rt.stdout
+    if importlib.util.find_spec("gi") is not None and importlib.util.find_spec("cairo") is not None:
+        assert r_rt.returncode == 0, r_rt.stderr
+        assert "WebKit" in r_rt.stdout and "hearth-web" in r_rt.stdout
+    else:
+        assert r_rt.returncode == 1 and "UNAVAILABLE" in r_rt.stderr
 
 
 def test_bars_sync_reboot_safe_in_hearth_mode(tmp_path: Path, monkeypatch):

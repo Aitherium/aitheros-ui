@@ -327,7 +327,7 @@ def test_r2_unbranded_aitherium_pill_and_obsidian_mark_no_fedora_glyph():
 
     shell_mod = _load("awnix_shell_mode_acc", LINUX_DIR / "awnix-shell-mode")
 
-    # 1. Clean unbranded HOME: top-bar pill renders "Aitherium", left-rail companion stays "Aither"
+    # 1. Clean unbranded HOME: top-bar pill renders standalone "On This PC", left-rail companion stays "Aither"
     with tempfile.TemporaryDirectory(prefix="awnix-ws-unbranded-") as td:
         unbranded_home = Path(td)
         (unbranded_home / ".aither").mkdir(parents=True)
@@ -343,7 +343,8 @@ def test_r2_unbranded_aitherium_pill_and_obsidian_mark_no_fedora_glyph():
         )
         assert p1.returncode == 0, f"workspace-pill failed: {p1.stderr}"
         out1 = json.loads(p1.stdout.strip())
-        assert "Aitherium" in out1["text"], f"Expected unbranded top-bar pill to display Aitherium, got {out1}"
+        assert "On This PC" in out1["text"], f"Expected standalone top-bar pill to display On This PC, got {out1}"
+        assert out1.get("standalone") is True
 
         prof_unbranded = shell_mod.load_brand_profile(
             cfg_path=unbranded_home / ".config" / "awnix" / "desktop.json",
