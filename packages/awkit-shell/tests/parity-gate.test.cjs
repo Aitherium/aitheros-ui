@@ -156,7 +156,7 @@ test("canonical surfaces include DOCK 1/2 default hotbar, classifier winstrip, a
   const hyprRules = fs.readFileSync(awkit.HYPR_RULES_PATH, "utf8");
   for (const line of hyprRules.split(/\r?\n/)) {
     if (line.trim().startsWith("windowrulev2")) {
-      assert.match(line, /title:\^\(/, `Unscoped Desk windowrulev2: ${line}`);
+      assert.match(line, /(?:initialTitle|title):\^\(/, `Unscoped Desk windowrulev2: ${line}`);
     }
   }
 });
