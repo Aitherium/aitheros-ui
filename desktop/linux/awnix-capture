@@ -63,10 +63,14 @@ def _hypr_env() -> Dict[str, str]:
     return env
 
 
-def _notify(title: str, body: str = "") -> None:
+def _notify(title: str, body: str = "", icon: Optional[str] = None) -> None:
     try:
+        cmd = ["notify-send", "-a", "awnix-capture", "-t", "3200"]
+        if icon:
+            cmd.extend(["-i", str(icon)])
+        cmd.extend([title, body])
         subprocess.Popen(
-            ["notify-send", "-a", "awnix-capture", "-t", "3200", title, body],
+            cmd,
             env=_hypr_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -74,6 +78,151 @@ def _notify(title: str, body: str = "") -> None:
         )
     except Exception:
         pass
+
+
+def resolve_media_viewer_bin(home: Optional[Path] = None) -> Optional[Path]:
+    """Locate awnix-media-viewer (~/.local/bin -> sibling -> PATH)."""
+    h = home or Path.home()
+    for cand in (
+        h / ".local" / "bin" / "awnix-media-viewer",
+        Path(__file__).resolve().parent / "awnix-media-viewer",
+    ):
+        if cand.is_file():
+            return cand
+    found = shutil.which("awnix-media-viewer")
+    return Path(found) if found else None
+
+
+def launch_media_viewer(
+    target_path: Optional[Path] = None,
+    *,
+    gallery: bool = False,
+    tab: str = "screenshots",
+    home: Optional[Path] = None,
+) -> str:
+    """Open an image, video, or Gallery in native awnix-media-viewer (falling back cleanly to xdg-open/imv)."""
+    env = _hypr_env()
+    mv = resolve_media_viewer_bin(home=home)
+    if mv is not None:
+        if target_path is not None and not gallery:
+            argv = [str(mv), str(target_path)]
+        else:
+            safe_tab = tab if tab in ("screenshots", "recordings", "videos") else "screenshots"
+            argv = [str(mv), "--gallery", "--tab", safe_tab]
+        subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "awnix-media-viewer"
+    if target_path is not None:
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(target_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return "xdg-open"
+        if shutil.which("imv"):
+            subprocess.Popen(["imv", str(target_path)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return "imv"
+    elif gallery:
+        folder = (home or Path.home()) / "Pictures" / "Screenshots"
+        if folder.is_dir() and shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(folder)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return "xdg-open"
+    return "none"
+
+
+def _open_screenshots_folder(pic_path: Path) -> None:
+    env = _hypr_env()
+    folder = pic_path.parent if pic_path.parent.is_dir() else (Path.home() / "Pictures" / "Screenshots")
+    strata = Path.home() / ".local" / "bin" / "awnix-strata-files"
+    if strata.is_file():
+        subprocess.Popen([str(strata), str(folder)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", str(folder)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def _run_interactive_notify_saved(pic_path: Path, title: str = "Screenshot Saved & Copied") -> int:
+    """Display interactive capture notification (View | Annotate | Copy | Folder) and handle action."""
+    if not shutil.which("notify-send"):
+        return 0
+    body = f"{pic_path.name} · ~/Pictures/Screenshots"
+    cmd = [
+        "notify-send",
+        "-a", "awnix-capture",
+        "-t", "6500",
+        "-i", str(pic_path),
+        "-A", "view=View",
+        "-A", "annotate=Annotate",
+        "-A", "copy=Copy",
+        "-A", "folder=Folder",
+        title,
+        body,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=_hypr_env(),
+            text=True,
+            capture_output=True,
+            timeout=8.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            _notify(title, body, icon=str(pic_path))
+            return 0
+        chosen = (res.stdout or "").strip().lower()
+        if chosen == "view":
+            launch_media_viewer(pic_path)
+        elif chosen == "annotate":
+            launch_annotator(pic_path)
+        elif chosen == "copy":
+            _wl_copy_png(pic_path)
+        elif chosen == "folder":
+            _open_screenshots_folder(pic_path)
+    except subprocess.TimeoutExpired:
+        return 0
+    except Exception:
+        _notify(title, body, icon=str(pic_path))
+    return 0
+
+
+def _notify_capture_saved(pic_path: Path, title: str = "Screenshot Saved & Copied") -> None:
+    """Spawn detached interactive post-capture notification so the capture CLI exits immediately."""
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_notify-saved", str(pic_path), title],
+            env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        _notify(title, pic_path.name, icon=str(pic_path))
+
+
+def resolve_record_bin(home: Optional[Path] = None) -> str:
+    """Locate awnix-record (~/.local/bin -> sibling -> PATH)."""
+    h = home or Path.home()
+    for cand in (
+        h / ".local" / "bin" / "awnix-record",
+        Path(__file__).resolve().parent / "awnix-record",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("awnix-record") or str(h / ".local" / "bin" / "awnix-record")
+
+
+def build_record_handoff_cmd(
+    *,
+    rect_logical: Optional[Tuple[int, int, int, int]] = None,
+    mon: Optional[Dict[str, Any]] = None,
+    rec_bin: Optional[str] = None,
+    open_hud_when_empty: bool = True,
+) -> List[str]:
+    """Build clean post-grab-release awnix-record handoff command."""
+    exe = rec_bin or resolve_record_bin()
+    if rect_logical is not None and rect_logical[2] >= 6 and rect_logical[3] >= 6:
+        return [exe, "start", "--region", "--audio"]
+    if open_hud_when_empty:
+        return [exe, "hud"]
+    return [exe, "start", "--screen", "--audio"]
 
 
 def _wl_copy_text(text: str) -> bool:
@@ -623,46 +772,117 @@ def _load_gtk4():
     return Gdk, Gio, GLib, Gtk, layer_shell
 
 
-def _resolve_capture_darkglass() -> Dict[str, Any]:
-    acc = "#00E5FF"
-    kicker_brand = "AITHERIUM"
-    bg_deep = "#07080B"
-    bg_surface = "#0C0E13"
+def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve live DarkGlass theme tokens (Hearth amber / AitherOS cyan / UprizeOS emerald / GargBot gold)."""
+    h_dir = home or Path.home()
+    ui_shell = "aitheros"
     try:
-        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+        dc_p = h_dir / ".config" / "awnix" / "desktop.json"
+        if dc_p.is_file():
+            dc = json.loads(dc_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dc, dict):
+                raw_sh = str(dc.get("ui_shell") or "aitheros").strip().lower()
+                if raw_sh in ("hearth", "family", "seed", "aither-hearth"):
+                    ui_shell = "hearth"
+                elif raw_sh in ("uprizeos", "uprize", "activity", "spatial"):
+                    ui_shell = "uprizeos"
+    except Exception:
+        pass
+
+    shell_defaults: Dict[str, Dict[str, str]] = {
+        "hearth": {
+            "accent": "#F4A261",
+            "accent_alt": "#E07A5F",
+            "bg_deep": "#050404",
+            "bg_surface": "#110D0B",
+            "fg": "#FFFAF5",
+            "kicker_brand": "HEARTH",
+            "kicker_glyph": "✿",
+        },
+        "uprizeos": {
+            "accent": "#10B981",
+            "accent_alt": "#F97316",
+            "bg_deep": "#080A0C",
+            "bg_surface": "#141920",
+            "fg": "#F3F6F9",
+            "kicker_brand": "UPRIZEOS",
+            "kicker_glyph": "▲",
+        },
+        "aitheros": {
+            "accent": "#00E5FF",
+            "accent_alt": "#8B5CF6",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "fg": "#F1F5F9",
+            "kicker_brand": "AITHEROS",
+            "kicker_glyph": "◈",
+        },
+    }
+    base = dict(shell_defaults.get(ui_shell, shell_defaults["aitheros"]))
+    acc = base["accent"]
+    acc_alt = base["accent_alt"]
+    kicker_brand = base["kicker_brand"]
+    kicker_glyph = base["kicker_glyph"]
+    bg_deep = base["bg_deep"]
+    bg_surface = base["bg_surface"]
+    fg = base["fg"]
+    is_garg = False
+    try:
+        for p in (h_dir / ".aither/workspace.json", h_dir / ".aither/desk-tenant.json"):
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
                     blob = f"{d.get('slug','')} {d.get('tenant_id','')} {d.get('name','')} {d.get('brand','')}".lower()
                     if "garg" in blob:
+                        is_garg = True
                         acc = "#F4B740"
                         kicker_brand = "GARGBOT"
+                        kicker_glyph = "◈"
                         break
-                    raw_a = str(d.get("accent") or "").strip()
-                    if raw_a.startswith("#") and len(raw_a) == 7:
-                        acc = raw_a.upper()
-                        b = str(d.get("brand") or d.get("name") or "").strip()
-                        if b:
-                            kicker_brand = b.upper()
+                    if ui_shell == "aitheros":
+                        raw_a = str(d.get("accent") or "").strip()
+                        if raw_a.startswith("#") and len(raw_a) == 7:
+                            acc = raw_a.upper()
+                            b = str(d.get("brand") or d.get("name") or "").strip()
+                            if b:
+                                kicker_brand = b.upper()
     except Exception:
         pass
     try:
-        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        dg_p = h_dir / ".config/awnix/theme/darkglass-live.json"
         if dg_p.is_file():
             dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dg, dict):
+                dg_sh = str(dg.get("ui_shell") or dg.get("preset") or "").strip().lower()
+                if dg_sh in ("hearth", "aither-hearth", "family", "seed") and not is_garg:
+                    ui_shell = "hearth"
+                    kicker_brand = "HEARTH"
+                    kicker_glyph = "✿"
+                elif dg_sh == "uprizeos" and not is_garg:
+                    ui_shell = "uprizeos"
+                    kicker_brand = "UPRIZEOS"
+                    kicker_glyph = "▲"
                 raw_a = str(dg.get("accent") or "").strip()
                 if raw_a.startswith("#") and len(raw_a) == 7:
                     acc = raw_a.upper()
+                raw_aa = str(dg.get("accent_alt") or "").strip()
+                if raw_aa.startswith("#") and len(raw_aa) == 7:
+                    acc_alt = raw_aa.upper()
                 raw_kb = str(dg.get("kicker_brand") or "").strip()
-                if raw_kb and kicker_brand != "GARGBOT":
+                if raw_kb and not is_garg:
                     kicker_brand = raw_kb.upper()
+                raw_kg = str(dg.get("kicker_glyph") or "").strip()
+                if raw_kg and not is_garg:
+                    kicker_glyph = raw_kg
                 v_d = str(dg.get("bg_deep") or "").strip()
                 if v_d.startswith("#") and len(v_d) == 7:
                     bg_deep = v_d
                 v_s = str(dg.get("bg_surface") or "").strip()
                 if v_s.startswith("#") and len(v_s) == 7:
                     bg_surface = v_s
+                v_fg = str(dg.get("fg") or "").strip()
+                if v_fg.startswith("#") and len(v_fg) == 7:
+                    fg = v_fg
     except Exception:
         pass
     h = acc.lstrip("#")
@@ -670,8 +890,10 @@ def _resolve_capture_darkglass() -> Dict[str, Any]:
     dh = bg_deep.lstrip("#")
     dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
     return {
-        "accent": acc, "r": r, "g": g, "b": b,
-        "kicker_brand": kicker_brand, "bg_deep": bg_deep, "bg_surface": bg_surface,
+        "ui_shell": ui_shell,
+        "accent": acc, "accent_alt": acc_alt, "r": r, "g": g, "b": b,
+        "kicker_brand": kicker_brand, "kicker_glyph": kicker_glyph,
+        "bg_deep": bg_deep, "bg_surface": bg_surface, "fg": fg,
         "dr": dr, "dg": dg_c, "db": db,
     }
 
@@ -874,7 +1096,7 @@ def show_vision_popover(png_path: Path, initial_res: Optional[Dict[str, Any]] = 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         hdr_l.set_hexpand(True)
-        kl = Gtk.Label(label=f"◈ {dg_th['kicker_brand']} // VISION", xalign=0.0)
+        kl = Gtk.Label(label=f"{dg_th.get('kicker_glyph', '◈')} {dg_th['kicker_brand']} // VISION", xalign=0.0)
         kl.add_css_class("vp-kicker")
         tl = Gtk.Label(label="Aither Vision Analysis", xalign=0.0)
         tl.add_css_class("vp-title")
@@ -1103,9 +1325,27 @@ def _run_bar_overlay() -> int:
         pill_bar.set_valign(Gtk.Align.START)
         pill_bar.set_margin_top(18)
         overlay.add_overlay(pill_bar)
-        brand_lbl = Gtk.Label(label=f"◈ {dg_bar['kicker_brand']} // CAPTURE")
+        brand_lbl = Gtk.Label(label=f"{dg_bar.get('kicker_glyph', '◈')} {dg_bar['kicker_brand']} // CAPTURE")
         brand_lbl.add_css_class("cap-brand")
         pill_bar.append(brand_lbl)
+
+        acc_r = dg_bar["r"] / 255.0
+        acc_g = dg_bar["g"] / 255.0
+        acc_b = dg_bar["b"] / 255.0
+        deep_r = dg_bar["dr"] / 255.0
+        deep_g = dg_bar["dg"] / 255.0
+        deep_b = dg_bar["db"] / 255.0
+
+        def _dismiss_overlay() -> None:
+            # Release LayerShell.OVERLAY exclusive keyboard & pointer grabs before any post-action launches
+            try:
+                if layer_shell is not None and layer_shell.is_supported():
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            except Exception:
+                pass
+            win.set_visible(False)
+            win.close()
+            a.quit()
 
         def _set_tool(t: str) -> None:
             state["tool"] = t
@@ -1118,33 +1358,34 @@ def _run_bar_overlay() -> int:
 
         def _execute_action(action: str, rect_l: Optional[Tuple[int, int, int, int]]) -> None:
             target_png = _finish_with_crop(action, rect_l)
-            win.close()
             if target_png is None:
+                _dismiss_overlay()
                 return
             if action in ("region", "window", "screen"):
                 info = save_and_register_capture(target_png)
-                _notify("Screenshot Saved & Copied", Path(info["pictures_path"]).name)
+                state["post_action"] = ("notify_saved", Path(info["pictures_path"]), "Screenshot Saved & Copied")
             elif action == "annotate":
-                save_and_register_capture(target_png)
-                launch_annotator(target_png)
+                info = save_and_register_capture(target_png)
+                state["post_action"] = ("annotate", Path(info["pictures_path"]))
             elif action == "ocr":
                 save_and_register_capture(target_png, copy_clipboard=False)
-                run_ocr(target_png)
+                state["post_action"] = ("ocr", target_png)
             elif action == "vision":
-                save_and_register_capture(target_png)
-                state["post_action"] = ("vision", target_png)
+                info = save_and_register_capture(target_png)
+                state["post_action"] = ("vision", Path(info["pictures_path"]))
+            _dismiss_overlay()
 
         def _on_pill_click(action: str) -> None:
             if action == "screen":
                 _execute_action("screen", None)
                 return
             if action == "record":
-                win.close()
-                rec_bin = shutil.which("awnix-record") or str(Path.home() / ".local/bin/awnix-record")
-                args = [rec_bin, "start", "--audio"]
-                if state["rect"] is not None:
-                    args.append("--region")
-                subprocess.Popen(args, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                state["post_action"] = ("record", state["rect"])
+                _dismiss_overlay()
+                return
+            if action == "gallery":
+                state["post_action"] = ("gallery", None)
+                _dismiss_overlay()
                 return
             if action in ("annotate", "ocr", "vision") and state["rect"] is not None:
                 _execute_action(action, state["rect"])
@@ -1160,6 +1401,7 @@ def _run_bar_overlay() -> int:
             ("ocr", "OCR"),
             ("vision", "Ask Aither"),
             ("color", "Color"),
+            ("gallery", "Gallery"),
         ):
             btn = Gtk.Button(label=label)
             btn.add_css_class("cap-pill")
@@ -1169,7 +1411,7 @@ def _run_bar_overlay() -> int:
 
         cancel_b = Gtk.Button(label="Esc")
         cancel_b.add_css_class("cap-cancel")
-        cancel_b.connect("clicked", lambda _b: win.close())
+        cancel_b.connect("clicked", lambda _b: _dismiss_overlay())
         pill_bar.append(cancel_b)
         _set_tool("region")
 
@@ -1184,8 +1426,8 @@ def _run_bar_overlay() -> int:
             ctx.paint()
             ctx.restore()
 
-            # Dark dim overlay
-            ctx.set_source_rgba(0.02, 0.03, 0.05, 0.42)
+            # Dark dim overlay tinted to active DarkGlass background
+            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.44)
             ctx.rectangle(0, 0, w, h)
             ctx.fill()
 
@@ -1208,10 +1450,24 @@ def _run_bar_overlay() -> int:
                 ctx.paint()
                 ctx.restore()
 
-                ctx.set_source_rgba(0.0, 0.90, 1.0, 0.95)
-                ctx.set_line_width(1.5)
+                ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
+                ctx.set_line_width(1.75)
                 ctx.rectangle(rx + 0.5, ry + 0.5, max(1, rw - 1), max(1, rh - 1))
                 ctx.stroke()
+
+                # Compact W × H dimensions tag
+                dim_txt = f"{int(rw)} × {int(rh)}"
+                tag_w = max(62, len(dim_txt) * 7 + 14)
+                tag_x = min(w - tag_w - 6, max(6, rx))
+                tag_y = ry - 24 if ry >= 28 else ry + 6
+                ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.92)
+                ctx.rectangle(tag_x, tag_y, tag_w, 20)
+                ctx.fill()
+                ctx.set_source_rgba(acc_r, acc_g, acc_b, 1.0)
+                ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                ctx.set_font_size(11)
+                ctx.move_to(tag_x + 7, tag_y + 14)
+                ctx.show_text(dim_txt)
 
             # 4x Zoom Loupe near cursor
             hx, hy = state["hover"]
@@ -1233,8 +1489,8 @@ def _run_bar_overlay() -> int:
             ctx.paint()
             ctx.restore()
 
-            ctx.set_source_rgba(0.0, 0.90, 1.0, 0.95)
-            ctx.set_line_width(1.5)
+            ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
+            ctx.set_line_width(1.6)
             ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
             ctx.stroke()
             # Crosshair
@@ -1244,10 +1500,10 @@ def _run_bar_overlay() -> int:
             ctx.line_to(lx, ly + 8)
             ctx.stroke()
             # Hex tag under loupe
-            ctx.set_source_rgba(0.03, 0.04, 0.06, 0.92)
+            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.92)
             ctx.rectangle(lx - 34, ly + loupe_r + 6, 68, 20)
             ctx.fill()
-            ctx.set_source_rgba(0.0, 0.90, 1.0, 1.0)
+            ctx.set_source_rgba(acc_r, acc_g, acc_b, 1.0)
             ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             ctx.set_font_size(11)
             ctx.move_to(lx - 27, ly + loupe_r + 20)
@@ -1269,7 +1525,7 @@ def _run_bar_overlay() -> int:
                 hx = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
                 _wl_copy_text(hx)
                 _notify("Color Picked", hx)
-                win.close()
+                _dismiss_overlay()
                 return
             if state["tool"] == "window":
                 for wn in wins:
@@ -1312,7 +1568,7 @@ def _run_bar_overlay() -> int:
         canvas.add_controller(drag)
 
         kc = Gtk.EventControllerKey()
-        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (_dismiss_overlay(), True)[1] if kv == Gdk.KEY_Escape else False)
         win.add_controller(kc)
 
         win.present()
@@ -1333,8 +1589,27 @@ def _run_bar_overlay() -> int:
                 pid_file.unlink(missing_ok=True)
         except Exception:
             pass
-    if state["post_action"] and state["post_action"][0] == "vision":
-        return show_vision_popover(state["post_action"][1])
+
+    pa = state.get("post_action")
+    if pa:
+        kind = pa[0]
+        if kind == "notify_saved":
+            _notify_capture_saved(pa[1], pa[2])
+        elif kind == "annotate":
+            time.sleep(0.08)
+            launch_annotator(pa[1])
+        elif kind == "ocr":
+            run_ocr(pa[1])
+        elif kind == "vision":
+            return show_vision_popover(pa[1])
+        elif kind == "record":
+            # Wayland overlay surface is fully torn down; yield briefly before slurp/awnix-record grabs input
+            time.sleep(0.14)
+            cmd = build_record_handoff_cmd(rect_logical=pa[1], mon=mon, open_hud_when_empty=True)
+            subprocess.Popen(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        elif kind == "gallery":
+            time.sleep(0.06)
+            launch_media_viewer(None, gallery=True, tab="screenshots")
     return rc
 
 
@@ -1428,7 +1703,36 @@ def run_self_test() -> int:
         assert vis["ok"] and vis["backend"] == LOCAL_AGENT_URL
         assert len(seen_urls) == 3
 
-    print(json.dumps({"ok": True, "monitor": mon["name"], "pixel_hex": "#00E5FF", "vision_fallback": True}, indent=2))
+        # Theme resolution check across Hearth / AitherOS / UprizeOS
+        for sh, exp_acc, exp_glyph in (
+            ("hearth", "#F4A261", "✿"),
+            ("aitheros", "#00E5FF", "◈"),
+            ("uprizeos", "#10B981", "▲"),
+        ):
+            th_home = tmp / f"home-{sh}"
+            (th_home / ".config" / "awnix").mkdir(parents=True, exist_ok=True)
+            (th_home / ".config" / "awnix" / "desktop.json").write_text(
+                json.dumps({"ui_shell": sh, "layout_mode": "command"}),
+                encoding="utf-8",
+            )
+            dg = _resolve_capture_darkglass(home=th_home)
+            assert dg["accent"] == exp_acc, f"{sh}: expected {exp_acc}, got {dg['accent']}"
+            assert dg["kicker_glyph"] == exp_glyph
+
+        # Post-grab-release record handoff command builder check
+        hud_cmd = build_record_handoff_cmd(rect_logical=None, rec_bin="/bin/awnix-record", open_hud_when_empty=True)
+        assert hud_cmd == ["/bin/awnix-record", "hud"]
+        reg_cmd = build_record_handoff_cmd(rect_logical=(10, 20, 400, 300), rec_bin="/bin/awnix-record")
+        assert reg_cmd == ["/bin/awnix-record", "start", "--region", "--audio"]
+
+    print(json.dumps({
+        "ok": True,
+        "monitor": mon["name"],
+        "pixel_hex": "#00E5FF",
+        "vision_fallback": True,
+        "themes_verified": ["hearth", "aitheros", "uprizeos"],
+        "record_handoff": True,
+    }, indent=2))
     return 0
 
 
@@ -1436,11 +1740,28 @@ def main(argv: Sequence[str]) -> int:
     mode = argv[1] if len(argv) > 1 else "bar"
     if mode == "--self-test":
         return run_self_test()
+    if mode == "_notify-saved":
+        if len(argv) >= 3:
+            return _run_interactive_notify_saved(Path(argv[2]), argv[3] if len(argv) >= 4 else "Screenshot Saved & Copied")
+        return 0
     if mode in ("-h", "--help"):
         print(__doc__.strip())
         return 0
     if mode == "bar":
         return _run_bar_overlay()
+    if mode == "gallery":
+        arg2 = argv[2].strip() if len(argv) > 2 else ""
+        if arg2 in ("screenshots", "recordings", "videos"):
+            launched = launch_media_viewer(None, gallery=True, tab=arg2)
+        elif arg2:
+            launched = launch_media_viewer(Path(arg2).expanduser())
+        else:
+            launched = launch_media_viewer(None, gallery=True, tab="screenshots")
+        return 0 if launched != "none" else 1
+    if mode == "view":
+        target = Path(argv[2]).expanduser() if len(argv) > 2 else None
+        launched = launch_media_viewer(target, gallery=(target is None), tab="screenshots")
+        return 0 if launched != "none" else 1
 
     mon = get_focused_monitor()
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
@@ -1450,7 +1771,7 @@ def main(argv: Sequence[str]) -> int:
         if not capture_monitor_png(mon, tmp_png):
             return 1
         info = save_and_register_capture(tmp_png)
-        _notify("Screen Captured", Path(info["pictures_path"]).name)
+        _notify_capture_saved(Path(info["pictures_path"]), "Screen Captured")
         print(info["pictures_path"])
         return 0
 
@@ -1459,7 +1780,7 @@ def main(argv: Sequence[str]) -> int:
         if out is None:
             return 1
         info = save_and_register_capture(out)
-        _notify("Region Captured", Path(info["pictures_path"]).name)
+        _notify_capture_saved(Path(info["pictures_path"]), "Region Captured")
         print(info["pictures_path"])
         return 0
 
@@ -1491,7 +1812,7 @@ def main(argv: Sequence[str]) -> int:
         else:
             tmp_png.write_bytes(full_tmp.read_bytes())
         info = save_and_register_capture(tmp_png)
-        _notify("Window Captured", Path(info["pictures_path"]).name)
+        _notify_capture_saved(Path(info["pictures_path"]), "Window Captured")
         print(info["pictures_path"])
         return 0
 
@@ -1501,8 +1822,10 @@ def main(argv: Sequence[str]) -> int:
             if not capture_monitor_png(mon, tmp_png):
                 return 1
             out = tmp_png
-        save_and_register_capture(out)
-        launch_annotator(out)
+        info = save_and_register_capture(out)
+        saved_p = Path(info["pictures_path"])
+        launch_annotator(saved_p)
+        print(str(saved_p))
         return 0
 
     if mode == "ocr":
@@ -1519,15 +1842,19 @@ def main(argv: Sequence[str]) -> int:
         out = _capture_region_png(mon, tmp_png)
         if out is None:
             return 1
-        save_and_register_capture(out)
-        return show_vision_popover(out)
+        info = save_and_register_capture(out)
+        return show_vision_popover(Path(info["pictures_path"]))
 
     if mode == "color":
         return _cmd_color()
 
     if mode == "record":
-        rec_bin = shutil.which("awnix-record") or str(Path.home() / ".local/bin/awnix-record")
+        rec_bin = resolve_record_bin()
         extra = [a for a in argv[2:] if a]
+        if not extra:
+            return subprocess.run([rec_bin, "hud"], env=_hypr_env(), check=False).returncode
+        if extra[0] in ("hud", "start", "stop", "status", "toggle", "region", "replay-start", "replay-save"):
+            return subprocess.run([rec_bin, *extra], env=_hypr_env(), check=False).returncode
         if "--audio" not in extra:
             extra.append("--audio")
         return subprocess.run([rec_bin, "start", *extra], env=_hypr_env(), check=False).returncode

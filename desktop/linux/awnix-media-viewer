@@ -1,0 +1,2905 @@
+#!/usr/bin/env python3
+"""awnix-media-viewer — Native AitherOS Dark Glass Media Player, Image Viewer & Gallery.
+
+GTK4 + WebKitGTK 6.0 desktop media app adapting live to ~/.config/awnix/theme/darkglass-live.json
+(Hearth warm amber/terracotta, AitherOS cyan, UprizeOS emerald).
+
+Features:
+- Lightweight loopback HTTP server (127.0.0.1) with HTTP 206 Partial Content byte-range
+  streaming for smooth video seeking, strict path-traversal & cross-origin protection.
+- Images (PNG/JPG/WEBP/GIF/SVG/BMP/AVIF): pan & cursor-anchored wheel zoom, +/-/0/1/R rotate,
+  sibling filmstrip (Left/Right), wl-copy, swappy annotate, Reveal in Strata Files, Trash, metadata.
+- Videos (MP4/WEBM/MKV/MOV/AVI) & Audio (MP3/WAV/OGG/FLAC/M4A): custom Dark Glass transport
+  (Space play/pause, Left/Right +/-5s, ,/. frame-step, scrub bar, volume/mute M, speed 0.5x-2x,
+  loop L, fullscreen F, capture frame to PNG, Open in mpv, Convert to GIF via ffmpeg).
+- Built-in Gallery View: Screenshots, Recordings, and Videos tabs + quick Screenshot & Record buttons.
+- Clean exit when window closes (zero background resident CPU/RAM).
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import hashlib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import urllib.parse
+
+APP_ID = "com.aitherium.AwnixMediaViewer"
+APP_TITLE = "Aither Media Viewer"
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".avif"})
+VIDEO_EXTS = frozenset({".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"})
+AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".flac", ".m4a", ".opus"})
+ALL_MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS | AUDIO_EXTS
+
+MIME_OVERRIDES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".opus": "audio/opus",
+}
+
+FORBIDDEN_HOME_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".pki", ".kube", ".docker"})
+FORBIDDEN_SYS_PREFIXES = ("/etc", "/proc", "/sys", "/root", "/boot", "/dev")
+
+_GTK_AVAILABLE = False
+_WEBKIT_AVAILABLE = False
+_GTK_IMPORT_ERROR = ""
+_WEBKIT_IMPORT_ERROR = ""
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk  # type: ignore
+
+    _GTK_AVAILABLE = True
+    try:
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import WebKit  # type: ignore
+
+        _WEBKIT_AVAILABLE = True
+    except Exception as _wexc:
+        _WEBKIT_IMPORT_ERROR = str(_wexc)
+except Exception as _gexc:
+    _GTK_IMPORT_ERROR = str(_gexc)
+
+
+# --- Theme & Path Helpers ---
+
+
+def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
+    s = str(shell or "hearth").strip().lower()
+    if s == "aitheros":
+        return {
+            "ui_shell": "aitheros",
+            "name": "AitherOS",
+            "kicker_brand": "AITHEROS",
+            "kicker_glyph": "◈",
+            "bg_deep": "#05070c",
+            "bg_base": "#070b14",
+            "bg_surface": "#0d1422",
+            "bg_elevated": "#131d30",
+            "fg": "#f0f8ff",
+            "fg_dim": "#b8cde0",
+            "muted": "#6e86a0",
+            "accent": "#00e5ff",
+            "accent_alt": "#8b5cf6",
+            "good": "#52e5a8",
+            "warn": "#fbbf24",
+            "urgent": "#f87171",
+            "border": "#1d2d44",
+            "radius": 14,
+        }
+    if s == "uprizeos":
+        return {
+            "ui_shell": "uprizeos",
+            "name": "UprizeOS",
+            "kicker_brand": "UPRIZEOS",
+            "kicker_glyph": "▲",
+            "bg_deep": "#030508",
+            "bg_base": "#050b0c",
+            "bg_surface": "#0b1617",
+            "bg_elevated": "#112224",
+            "fg": "#eefcf6",
+            "fg_dim": "#b5dcd0",
+            "muted": "#6e998c",
+            "accent": "#34d399",
+            "accent_alt": "#38bdf8",
+            "good": "#34d399",
+            "warn": "#fbbf24",
+            "urgent": "#f87171",
+            "border": "#183330",
+            "radius": 14,
+        }
+    return {
+        "ui_shell": "hearth",
+        "name": "Hearth",
+        "kicker_brand": "HEARTH",
+        "kicker_glyph": "✿",
+        "bg_deep": "#040303",
+        "bg_base": "#090706",
+        "bg_surface": "#120e0b",
+        "bg_elevated": "#1c1511",
+        "fg": "#fffaf5",
+        "fg_dim": "#decbc0",
+        "muted": "#8b776b",
+        "accent": "#f4a261",
+        "accent_alt": "#e07a5f",
+        "good": "#7ec8a0",
+        "warn": "#ffcf5c",
+        "urgent": "#f26d5b",
+        "border": "#2a201a",
+        "radius": 14,
+    }
+
+
+def load_active_darkglass_theme(home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    p = h / ".config" / "awnix" / "theme" / "darkglass-live.json"
+    base = default_theme_for_shell("hearth")
+    mtime = 0.0
+    if p.is_file():
+        try:
+            mtime = p.stat().st_mtime
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                shell = str(raw.get("ui_shell") or raw.get("preset") or raw.get("id") or "hearth").strip().lower()
+                if shell in ("aitheros", "obsidian", "pro"):
+                    base = default_theme_for_shell("aitheros")
+                elif shell == "uprizeos":
+                    base = default_theme_for_shell("uprizeos")
+                else:
+                    base = default_theme_for_shell("hearth")
+                for key in (
+                    "ui_shell",
+                    "name",
+                    "kicker_brand",
+                    "kicker_glyph",
+                    "bg_deep",
+                    "bg_base",
+                    "bg_surface",
+                    "bg_elevated",
+                    "fg",
+                    "fg_dim",
+                    "muted",
+                    "accent",
+                    "accent_alt",
+                    "good",
+                    "warn",
+                    "urgent",
+                    "border",
+                    "radius",
+                ):
+                    if raw.get(key) not in (None, ""):
+                        base[key] = raw[key]
+                if raw.get("accent_primary") and not raw.get("accent"):
+                    base["accent"] = raw["accent_primary"]
+                if raw.get("accent_secondary") and not raw.get("accent_alt"):
+                    base["accent_alt"] = raw["accent_secondary"]
+        except Exception:
+            pass
+    base["mtime"] = mtime
+    return base
+
+
+def normalize_input_path(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("file://"):
+        parsed = urllib.parse.urlparse(text)
+        text = urllib.parse.unquote(parsed.path)
+    return text
+
+
+def classify_media_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    return "other"
+
+
+def media_mime_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in MIME_OVERRIDES:
+        return MIME_OVERRIDES[ext]
+    guess, _ = mimetypes.guess_type(str(path))
+    return guess or "application/octet-stream"
+
+
+def default_allowed_roots(home: Optional[Path] = None, extra_roots: Optional[Sequence[Path]] = None) -> List[Path]:
+    h = (home or Path.home()).resolve()
+    roots: List[Path] = [h, Path("/tmp").resolve(), Path("/var/tmp").resolve()]
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    try:
+        rt_p = Path(rt).resolve()
+        if rt_p.exists():
+            roots.append(rt_p)
+    except OSError:
+        pass
+    for er in extra_roots or ():
+        try:
+            roots.append(Path(er).expanduser().resolve())
+        except OSError:
+            pass
+    uniq: List[Path] = []
+    seen = set()
+    for r in roots:
+        rs = str(r)
+        if rs not in seen:
+            seen.add(rs)
+            uniq.append(r)
+    return uniq
+
+
+def validate_local_media_path(
+    raw_path: str,
+    *,
+    home: Optional[Path] = None,
+    allowed_roots: Optional[Sequence[Path]] = None,
+    require_media_ext: bool = True,
+    must_exist: bool = True,
+) -> Optional[Path]:
+    """Strictly validate a local media file path, blocking traversal & sensitive locations."""
+    cleaned = normalize_input_path(raw_path)
+    if not cleaned or "\x00" in cleaned:
+        return None
+    # Reject explicit path traversal segments before resolution
+    norm_parts = cleaned.replace("\\", "/").split("/")
+    if ".." in norm_parts:
+        return None
+    try:
+        p_raw = Path(cleaned).expanduser()
+        resolved = p_raw.resolve(strict=must_exist)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    r_str = str(resolved)
+    for pref in FORBIDDEN_SYS_PREFIXES:
+        if r_str == pref or r_str.startswith(pref + "/"):
+            return None
+
+    h_resolved = (home or Path.home()).resolve()
+    try:
+        rel_home = resolved.relative_to(h_resolved)
+        if rel_home.parts and rel_home.parts[0] in FORBIDDEN_HOME_DIRS:
+            return None
+        if len(rel_home.parts) >= 2 and rel_home.parts[0] == ".config" and rel_home.parts[1] in ("aither", "gcloud", "gh"):
+            if any("vault" in part.lower() or "token" in part.lower() or "secret" in part.lower() for part in rel_home.parts):
+                return None
+    except ValueError:
+        pass
+
+    roots = list(allowed_roots) if allowed_roots is not None else default_allowed_roots(home=h_resolved)
+    in_root = False
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve())
+            in_root = True
+            break
+        except ValueError:
+            continue
+    if not in_root:
+        return None
+
+    if must_exist and not resolved.is_file():
+        return None
+    if require_media_ext and resolved.suffix.lower() not in ALL_MEDIA_EXTS:
+        return None
+    return resolved
+
+
+def is_trusted_request(headers: Any) -> bool:
+    """Reject cross-origin / cross-site browser requests against loopback API."""
+    sfs = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return False
+    origin = str(headers.get("Origin") or "").strip()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False
+    return True
+
+
+def parse_byte_range(range_header: str, file_size: int) -> Tuple[Optional[Tuple[int, int]], bool]:
+    """Parse HTTP Range header.
+
+    Returns ``((start, end), invalid)`` where ``end`` is inclusive.
+    If no Range header is present, returns ``(None, False)``.
+    If Range is malformed or unsatisfiable, returns ``(None, True)``.
+    """
+    hdr = str(range_header or "").strip()
+    if not hdr:
+        return None, False
+    if file_size <= 0 or not hdr.lower().startswith("bytes="):
+        return None, True
+    spec = hdr[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None, True
+    s_part, e_part = spec.split("-", 1)
+    s_part = s_part.strip()
+    e_part = e_part.strip()
+    try:
+        if not s_part:
+            # Suffix range: bytes=-500
+            suffix = int(e_part)
+            if suffix <= 0:
+                return None, True
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+            return (start, end), False
+        start = int(s_part)
+        if start < 0 or start >= file_size:
+            return None, True
+        if not e_part:
+            end = file_size - 1
+        else:
+            end = int(e_part)
+            if end < start:
+                return None, True
+            end = min(end, file_size - 1)
+        return (start, end), False
+    except ValueError:
+        return None, True
+
+
+# --- Metadata, Thumbnails & Gallery Discovery ---
+
+
+def _probe_image_dimensions(path: Path) -> Tuple[Optional[int], Optional[int]]:
+    """Fast pure-Python image dimension probe for PNG, GIF, JPEG, WEBP, BMP."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(32)
+            if len(head) < 10:
+                return None, None
+            # PNG
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                w, h = struct.unpack(">II", head[16:24])
+                return int(w), int(h)
+            # GIF
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                w, h = struct.unpack("<HH", head[6:10])
+                return int(w), int(h)
+            # BMP
+            if head[:2] == b"BM" and len(head) >= 26:
+                w, h = struct.unpack("<ii", head[18:26])
+                return abs(int(w)), abs(int(h))
+            # WEBP
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                chunk = head[12:16]
+                if chunk == b"VP8X":
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return w, h
+                if chunk == b"VP8 " and len(head) >= 30:
+                    w, h = struct.unpack("<HH", head[26:30])
+                    return int(w & 0x3FFF), int(h & 0x3FFF)
+                if chunk == b"VP8L" and len(head) >= 25:
+                    b0, b1, b2, b3 = head[21:25]
+                    w = 1 + (((b1 & 0x3F) << 8) | b0)
+                    h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                    return int(w), int(h)
+            # JPEG
+            if head[:2] == b"\xff\xd8":
+                fh.seek(2)
+                while True:
+                    marker_start = fh.read(1)
+                    if not marker_start:
+                        break
+                    if marker_start != b"\xff":
+                        continue
+                    marker = fh.read(1)
+                    while marker == b"\xff":
+                        marker = fh.read(1)
+                    if not marker:
+                        break
+                    m = marker[0]
+                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+                        continue
+                    seg_len_b = fh.read(2)
+                    if len(seg_len_b) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_b)[0]
+                    if seg_len < 2:
+                        break
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = fh.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return int(w), int(h)
+                        break
+                    fh.seek(seg_len - 2, os.SEEK_CUR)
+    except OSError:
+        pass
+    return None, None
+
+
+def probe_media_metadata(path: Path) -> Dict[str, Any]:
+    st = path.stat()
+    kind = classify_media_kind(path)
+    meta: Dict[str, Any] = {
+        "path": str(path),
+        "name": path.name,
+        "dir": str(path.parent),
+        "kind": kind,
+        "ext": path.suffix.lower().lstrip("."),
+        "mime": media_mime_type(path),
+        "size": int(st.st_size),
+        "mtime": float(st.st_mtime),
+        "mtime_iso": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+        "width": None,
+        "height": None,
+        "duration": None,
+        "fps": None,
+        "vcodec": "",
+        "acodec": "",
+        "bitrate": None,
+    }
+    if kind == "image":
+        w, h = _probe_image_dimensions(path)
+        meta["width"] = w
+        meta["height"] = h
+        return meta
+
+    if kind in ("video", "audio") and shutil.which("ffprobe"):
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                doc = json.loads(res.stdout)
+                fmt = doc.get("format") or {}
+                if fmt.get("duration") not in (None, "", "N/A"):
+                    try:
+                        meta["duration"] = round(float(fmt["duration"]), 2)
+                    except ValueError:
+                        pass
+                if fmt.get("bit_rate") not in (None, "", "N/A"):
+                    try:
+                        meta["bitrate"] = int(fmt["bit_rate"])
+                    except ValueError:
+                        pass
+                for s in doc.get("streams") or []:
+                    ct = str(s.get("codec_type") or "")
+                    if ct == "video" and not meta["vcodec"]:
+                        meta["vcodec"] = str(s.get("codec_name") or "").upper()
+                        if s.get("width"):
+                            meta["width"] = int(s["width"])
+                        if s.get("height"):
+                            meta["height"] = int(s["height"])
+                        fr = str(s.get("avg_frame_rate") or s.get("r_frame_rate") or "")
+                        if "/" in fr:
+                            num_s, den_s = fr.split("/", 1)
+                            try:
+                                num, den = float(num_s), float(den_s)
+                                if den > 0 and num > 0:
+                                    meta["fps"] = round(num / den, 2)
+                            except ValueError:
+                                pass
+                    elif ct == "audio" and not meta["acodec"]:
+                        meta["acodec"] = str(s.get("codec_name") or "").upper()
+        except Exception:
+            pass
+    return meta
+
+
+def gallery_directories(home: Optional[Path] = None) -> Dict[str, Path]:
+    h = home or Path.home()
+    return {
+        "screenshots": h / "Pictures" / "Screenshots",
+        "recordings": h / "Videos" / "Recordings",
+        "videos": h / "Videos",
+    }
+
+
+def list_media_in_dir(
+    directory: Path,
+    *,
+    exts: Optional[frozenset[str]] = None,
+    limit: int = 160,
+) -> List[Dict[str, Any]]:
+    if not directory.is_dir():
+        return []
+    allowed_exts = exts or ALL_MEDIA_EXTS
+    entries: List[Tuple[float, Path, int]] = []
+    try:
+        with os.scandir(directory) as it:
+            for de in it:
+                if de.name.startswith("."):
+                    continue
+                try:
+                    if not de.is_file(follow_symlinks=True):
+                        continue
+                    p = Path(de.path)
+                    if p.suffix.lower() not in allowed_exts:
+                        continue
+                    st = de.stat(follow_symlinks=True)
+                    entries.append((float(st.st_mtime), p.resolve(), int(st.st_size)))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    out: List[Dict[str, Any]] = []
+    for mtime, rp, sz in entries[:limit]:
+        out.append(
+            {
+                "path": str(rp),
+                "name": rp.name,
+                "kind": classify_media_kind(rp),
+                "ext": rp.suffix.lower().lstrip("."),
+                "size": sz,
+                "mtime": mtime,
+                "mtime_iso": datetime.fromtimestamp(mtime).strftime("%b %d · %H:%M"),
+            }
+        )
+    return out
+
+
+def collect_gallery_payload(tab: str = "screenshots", home: Optional[Path] = None) -> Dict[str, Any]:
+    dirs = gallery_directories(home=home)
+    tab_norm = tab if tab in dirs else "screenshots"
+    tab_exts = {
+        "screenshots": IMAGE_EXTS,
+        "recordings": VIDEO_EXTS | IMAGE_EXTS,
+        "videos": VIDEO_EXTS | AUDIO_EXTS,
+    }
+    counts: Dict[str, int] = {}
+    items: List[Dict[str, Any]] = []
+    for k, d in dirs.items():
+        lst = list_media_in_dir(d, exts=tab_exts[k], limit=180)
+        counts[k] = len(lst)
+        if k == tab_norm:
+            items = lst
+    return {
+        "ok": True,
+        "tab": tab_norm,
+        "dir": str(dirs[tab_norm]),
+        "counts": counts,
+        "items": items,
+    }
+
+
+def list_siblings(target: Path, limit: int = 120) -> Dict[str, Any]:
+    kind = classify_media_kind(target)
+    exts = IMAGE_EXTS if kind == "image" else (VIDEO_EXTS | AUDIO_EXTS if kind in ("video", "audio") else ALL_MEDIA_EXTS)
+    items = list_media_in_dir(target.parent, exts=exts, limit=limit)
+    t_str = str(target.resolve())
+    idx = -1
+    for i, it in enumerate(items):
+        if it["path"] == t_str:
+            idx = i
+            break
+    if idx == -1 and target.is_file():
+        st = target.stat()
+        items.insert(
+            0,
+            {
+                "path": t_str,
+                "name": target.name,
+                "kind": kind,
+                "ext": target.suffix.lower().lstrip("."),
+                "size": int(st.st_size),
+                "mtime": float(st.st_mtime),
+                "mtime_iso": datetime.fromtimestamp(st.st_mtime).strftime("%b %d · %H:%M"),
+            },
+        )
+        idx = 0
+    return {"ok": True, "dir": str(target.parent), "index": idx, "items": items}
+
+
+def ensure_video_thumbnail(video_path: Path, cache_dir: Path) -> Optional[Path]:
+    """Generate and cache a 480px JPEG poster thumbnail for a video using ffmpeg."""
+    if not shutil.which("ffmpeg"):
+        return None
+    try:
+        st = video_path.stat()
+    except OSError:
+        return None
+    sig = hashlib.sha256(f"{video_path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")).hexdigest()[:24]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out = cache_dir / f"{sig}.jpg"
+    if out.is_file() and out.stat().st_size > 200:
+        return out
+    tmp = cache_dir / f".{sig}.{os.getpid()}.jpg"
+    for seek in ("0.5", "0"):
+        try:
+            r = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    seek,
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "4",
+                    str(tmp),
+                ],
+                capture_output=True,
+                timeout=8.0,
+                check=False,
+            )
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, out)
+                return out
+        except Exception:
+            pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+# --- Local Actions (Copy, Annotate, Reveal, Trash, Frame Capture, GIF, Launch) ---
+
+
+def _spawn_detached(argv: Sequence[str]) -> bool:
+    try:
+        subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_local_bin(name: str, home: Optional[Path] = None) -> Optional[str]:
+    h = home or Path.home()
+    cand = h / ".local" / "bin" / name
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    found = shutil.which(name)
+    return found
+
+
+def copy_media_to_clipboard(path: Path) -> Dict[str, Any]:
+    wl_copy = shutil.which("wl-copy")
+    if not wl_copy:
+        return {"ok": False, "error": "wl-copy not installed"}
+    kind = classify_media_kind(path)
+    try:
+        if kind == "image":
+            if path.suffix.lower() == ".png":
+                data = path.read_bytes()
+                proc = subprocess.Popen(
+                    [wl_copy, "--type", "image/png"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(data)
+                proc.stdin.close()
+                return {"ok": True, "mode": "image/png", "detail": "Copied image to clipboard"}
+            if shutil.which("ffmpeg"):
+                conv = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", str(path), "-f", "image2pipe", "-vcodec", "png", "-"],
+                    capture_output=True,
+                    timeout=6.0,
+                    check=False,
+                )
+                if conv.returncode == 0 and conv.stdout:
+                    proc = subprocess.Popen(
+                        [wl_copy, "--type", "image/png"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    assert proc.stdin is not None
+                    proc.stdin.write(conv.stdout)
+                    proc.stdin.close()
+                    return {"ok": True, "mode": "image/png", "detail": "Copied image to clipboard"}
+        proc = subprocess.Popen(
+            [wl_copy],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(str(path).encode("utf-8"))
+        proc.stdin.close()
+        return {"ok": True, "mode": "text/plain", "detail": "Copied file path to clipboard"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:140]}
+
+
+def move_to_trash(path: Path, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Safely move a file to the FreeDesktop Trash (never rm -rf)."""
+    gio_bin = shutil.which("gio")
+    if gio_bin and home is None:
+        r = subprocess.run([gio_bin, "trash", str(path)], capture_output=True, text=True, timeout=6.0, check=False)
+        if r.returncode == 0 and not path.exists():
+            return {"ok": True, "method": "gio"}
+
+    # Pure-Python XDG Trash fallback (and used in isolated tmp_path unit tests)
+    h = home or Path.home()
+    trash_files = h / ".local" / "share" / "Trash" / "files"
+    trash_info = h / ".local" / "share" / "Trash" / "info"
+    trash_files.mkdir(parents=True, exist_ok=True)
+    trash_info.mkdir(parents=True, exist_ok=True)
+    stem = path.stem
+    suf = path.suffix
+    dest_name = path.name
+    n = 1
+    while (trash_files / dest_name).exists() or (trash_info / f"{dest_name}.trashinfo").exists():
+        dest_name = f"{stem}.{n}{suf}"
+        n += 1
+    dest_file = trash_files / dest_name
+    info_file = trash_info / f"{dest_name}.trashinfo"
+    del_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    info_body = f"[Trash Info]\nPath={urllib.parse.quote(str(path))}\nDeletionDate={del_date}\n"
+    info_file.write_text(info_body, encoding="utf-8")
+    shutil.move(str(path), str(dest_file))
+    return {"ok": True, "method": "xdg-trash", "trash_path": str(dest_file)}
+
+
+def capture_video_frame(video_path: Path, time_s: float = 0.0, home: Optional[Path] = None) -> Dict[str, Any]:
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg not installed"}
+    h = home or Path.home()
+    shots_dir = h / "Pictures" / "Screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", video_path.stem)[:40] or "frame"
+    out_path = shots_dir / f"frame-{safe_stem}-{ts}.png"
+    seek = max(0.0, float(time_s))
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{seek:.3f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    if r.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        return {"ok": False, "error": (r.stderr or "ffmpeg frame capture failed").strip()[:160]}
+    copied = copy_media_to_clipboard(out_path).get("ok", False) if home is None else False
+    return {"ok": True, "output_path": str(out_path), "name": out_path.name, "copied": copied}
+
+
+def convert_video_to_gif(
+    video_path: Path,
+    *,
+    start_s: float = 0.0,
+    duration_s: float = 12.0,
+    width: int = 800,
+    fps: int = 12,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg not installed"}
+    h = home or Path.home()
+    out_dir = video_path.parent if os.access(video_path.parent, os.W_OK) else (h / "Videos" / "Recordings")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%H%M%S")
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", video_path.stem)[:48] or "clip"
+    out_path = out_dir / f"{safe_stem}-{ts}.gif"
+
+    seek = max(0.0, float(start_s))
+    dur = max(1.0, min(25.0, float(duration_s)))
+    w = max(240, min(1280, int(width)))
+    f = max(6, min(24, int(fps)))
+    vf = f"fps={f},scale={w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{seek:.2f}",
+            "-t",
+            f"{dur:.2f}",
+            "-i",
+            str(video_path),
+            "-vf",
+            vf,
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90.0,
+        check=False,
+    )
+    if r.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        return {"ok": False, "error": (r.stderr or "ffmpeg GIF conversion failed").strip()[:180]}
+    return {
+        "ok": True,
+        "output_path": str(out_path),
+        "name": out_path.name,
+        "size": int(out_path.stat().st_size),
+    }
+
+
+# --- Embedded Dark Glass Web UI ---
+
+VIEWER_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Aither Media Viewer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg-deep: #040303;
+    --bg-base: #090706;
+    --bg-surface: #120e0b;
+    --bg-elevated: #1c1511;
+    --fg: #fffaf5;
+    --fg-dim: #decbc0;
+    --muted: #8b776b;
+    --accent: #f4a261;
+    --accent-alt: #e07a5f;
+    --good: #7ec8a0;
+    --warn: #ffcf5c;
+    --urgent: #f26d5b;
+    --border: #2a201a;
+    --radius: 14px;
+    --accent-rgb: 244, 162, 97;
+    --glass: rgba(16, 12, 10, 0.80);
+    --glass-hi: rgba(28, 21, 17, 0.88);
+    --font-sans: "Inter", "Plus Jakarta Sans", "Cantarell", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 35%, var(--bg-surface) 0%, var(--bg-base) 42%, var(--bg-deep) 100%);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app-shell {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+    position: relative;
+  }
+
+  /* --- Top Dark Glass Bar --- */
+  .topbar {
+    height: 54px; flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 14px;
+    background: linear-gradient(180deg, rgba(10, 8, 7, 0.92), rgba(10, 8, 7, 0.68));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(18px);
+    z-index: 30;
+  }
+  .bar-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .bar-left { flex: 1 1 auto; }
+  .bar-right { flex: 0 0 auto; }
+
+  .brand-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 11px; border-radius: 999px;
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.30);
+    color: var(--fg); font-weight: 600; font-size: 12px; letter-spacing: 0.02em;
+    cursor: pointer; transition: background 140ms ease, border-color 140ms ease;
+  }
+  .brand-pill:hover { background: rgba(var(--accent-rgb), 0.22); border-color: rgba(var(--accent-rgb), 0.50); }
+  .brand-glyph { color: var(--accent); font-size: 14px; line-height: 1; }
+
+  .file-crumb {
+    display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: 4px;
+  }
+  .file-name {
+    font-weight: 500; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 34vw;
+  }
+  .file-idx {
+    font-family: var(--font-mono); font-size: 11px; color: var(--muted);
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    flex: 0 0 auto;
+  }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 32px; padding: 0 11px; border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.045);
+    color: var(--fg-dim); font-family: inherit; font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: all 140ms ease; white-space: nowrap;
+  }
+  .btn:hover {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(var(--accent-rgb), 0.42);
+    color: var(--fg);
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn.active, .btn.primary {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: rgba(var(--accent-rgb), 0.55);
+    color: var(--fg);
+  }
+  .btn.danger:hover {
+    background: rgba(242, 109, 91, 0.20);
+    border-color: rgba(242, 109, 91, 0.55);
+    color: #ffd7d1;
+  }
+  .btn.icon-only { width: 32px; padding: 0; font-size: 14px; }
+  .btn:disabled { opacity: 0.42; pointer-events: none; }
+  .btn-sep { width: 1px; height: 18px; background: rgba(255, 255, 255, 0.09); margin: 0 2px; }
+
+  .tab-bar {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px; border-radius: 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .tab-btn {
+    height: 26px; padding: 0 11px; border-radius: 9px; border: 1px solid transparent;
+    background: transparent; color: var(--fg-dim); font: inherit; font-size: 12px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all 140ms ease;
+  }
+  .tab-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.06); }
+  .tab-btn.active {
+    background: rgba(var(--accent-rgb), 0.22);
+    border-color: rgba(var(--accent-rgb), 0.48);
+    color: var(--fg);
+  }
+  .tab-cnt {
+    font-family: var(--font-mono); font-size: 10.5px; color: var(--accent);
+    opacity: 0.92;
+  }
+
+  /* --- Main Content Stage --- */
+  .stage-wrap {
+    flex: 1 1 auto; position: relative; min-height: 0; overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+
+  /* --- Image Stage --- */
+  .image-stage {
+    flex: 1 1 auto; position: relative; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    cursor: grab;
+    background-image:
+      radial-gradient(rgba(var(--accent-rgb), 0.065) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+  .image-stage.dragging { cursor: grabbing; }
+  .image-stage img {
+    max-width: none; max-height: none;
+    transform-origin: center center;
+    border-radius: 6px;
+    box-shadow: 0 22px 68px rgba(0, 0, 0, 0.65);
+    will-change: transform;
+    pointer-events: none;
+    transition: opacity 150ms ease;
+  }
+  .zoom-pill {
+    position: absolute; bottom: 14px; right: 16px;
+    padding: 5px 10px; border-radius: 999px;
+    background: var(--glass); border: 1px solid rgba(255, 255, 255, 0.10);
+    font-family: var(--font-mono); font-size: 11px; color: var(--fg-dim);
+    backdrop-filter: blur(12px); pointer-events: none;
+  }
+
+  .nav-arrow {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    width: 40px; height: 56px; border-radius: 12px;
+    background: rgba(12, 10, 9, 0.56); border: 1px solid rgba(255, 255, 255, 0.10);
+    color: var(--fg); font-size: 20px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(10px); opacity: 0.55; transition: all 150ms ease;
+    z-index: 10;
+  }
+  .nav-arrow:hover { opacity: 1; background: rgba(var(--accent-rgb), 0.24); border-color: rgba(var(--accent-rgb), 0.55); }
+  .nav-prev { left: 14px; }
+  .nav-next { right: 14px; }
+
+  /* --- Video / Audio Stage --- */
+  .media-stage {
+    flex: 1 1 auto; position: relative; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    background: #020202;
+  }
+  .media-stage video {
+    width: 100%; height: 100%; object-fit: contain;
+    background: #000; outline: none;
+  }
+  .audio-card {
+    display: flex; flex-direction: column; align-items: center; gap: 16px;
+    padding: 36px 48px; border-radius: 22px;
+    background: linear-gradient(145deg, rgba(var(--accent-rgb), 0.12), rgba(16, 13, 12, 0.85));
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    box-shadow: 0 24px 72px rgba(0, 0, 0, 0.6);
+    text-align: center; max-width: 520px;
+  }
+  .audio-orb {
+    width: 84px; height: 84px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 32px; color: var(--accent);
+    background: radial-gradient(circle, rgba(var(--accent-rgb), 0.30), rgba(var(--accent-rgb), 0.05));
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    box-shadow: 0 0 40px rgba(var(--accent-rgb), 0.25);
+  }
+  .audio-title { font-size: 16px; font-weight: 600; word-break: break-word; }
+  .audio-sub { font-size: 12px; color: var(--fg-dim); font-family: var(--font-mono); }
+
+  .codec-fallback {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    background: rgba(6, 5, 5, 0.90); backdrop-filter: blur(12px);
+    z-index: 15; text-align: center; padding: 24px;
+  }
+  .codec-fallback h3 { font-size: 16px; color: var(--fg); }
+  .codec-fallback p { color: var(--fg-dim); max-width: 440px; line-height: 1.5; }
+
+  /* --- Floating Dark Glass Video Transport Deck --- */
+  .player-deck {
+    position: absolute; left: 16px; right: 16px; bottom: 14px;
+    padding: 10px 14px 11px; border-radius: 16px;
+    background: rgba(12, 10, 9, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    backdrop-filter: blur(20px);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.62);
+    z-index: 20;
+    transition: opacity 220ms ease, transform 220ms ease;
+  }
+  .player-deck.dimmed { opacity: 0.12; transform: translateY(4px); }
+  .player-deck:hover, .player-deck.pinned { opacity: 1 !important; transform: translateY(0) !important; }
+
+  .scrub-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .time-lbl {
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-dim);
+    min-width: 46px; text-align: center;
+  }
+  .scrub-track {
+    flex: 1 1 auto; height: 18px; display: flex; align-items: center;
+    cursor: pointer; position: relative;
+  }
+  .scrub-rail {
+    width: 100%; height: 5px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.13); position: relative; overflow: hidden;
+  }
+  .scrub-buf {
+    position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+    background: rgba(255, 255, 255, 0.22); border-radius: 999px;
+  }
+  .scrub-fill {
+    position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--accent-alt));
+    border-radius: 999px;
+  }
+  .scrub-thumb {
+    position: absolute; top: 50%; left: 0%;
+    width: 13px; height: 13px; border-radius: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--fg); border: 2px solid var(--accent);
+    box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.75);
+    pointer-events: none;
+  }
+
+  .deck-controls {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .deck-left, .deck-right { display: flex; align-items: center; gap: 6px; }
+  .vol-slider {
+    width: 74px; accent-color: var(--accent); cursor: pointer;
+  }
+  .speed-select {
+    height: 30px; padding: 0 8px; border-radius: 9px;
+    background: rgba(255, 255, 255, 0.06); color: var(--fg);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    font-family: var(--font-mono); font-size: 11.5px; cursor: pointer;
+  }
+
+  /* --- Sibling Filmstrip + Metadata Footer --- */
+  .filmstrip {
+    flex: 0 0 auto; height: 76px;
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 14px; overflow-x: auto; overflow-y: hidden;
+    background: rgba(8, 6, 6, 0.88);
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .film-item {
+    flex: 0 0 auto; width: 92px; height: 58px; border-radius: 9px;
+    overflow: hidden; position: relative; cursor: pointer;
+    border: 1.5px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-surface); transition: all 140ms ease;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .film-item:hover { border-color: rgba(var(--accent-rgb), 0.55); transform: translateY(-1px); }
+  .film-item.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.28);
+  }
+  .film-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .film-badge {
+    position: absolute; right: 4px; bottom: 4px;
+    padding: 1px 5px; border-radius: 5px;
+    background: rgba(0, 0, 0, 0.72); color: var(--fg);
+    font-family: var(--font-mono); font-size: 9px; text-transform: uppercase;
+  }
+
+  .meta-footer {
+    flex: 0 0 auto; height: 32px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 14px;
+    background: rgba(6, 5, 5, 0.94);
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    font-family: var(--font-mono); font-size: 11px; color: var(--muted);
+  }
+  .meta-items { display: flex; align-items: center; gap: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .meta-hi { color: var(--fg-dim); }
+  .shortcuts-hint { opacity: 0.75; white-space: nowrap; }
+
+  /* --- Gallery View --- */
+  .gallery-view {
+    flex: 1 1 auto; overflow-y: auto; padding: 18px 20px 28px;
+  }
+  .gallery-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 14px; gap: 12px;
+  }
+  .gallery-dir { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+  .gallery-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 14px;
+  }
+  .g-card {
+    border-radius: var(--radius); overflow: hidden;
+    background: rgba(255, 255, 255, 0.032);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    cursor: pointer; transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    display: flex; flex-direction: column;
+  }
+  .g-card:hover {
+    transform: translateY(-2px);
+    border-color: rgba(var(--accent-rgb), 0.52);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  }
+  .g-thumb-wrap {
+    height: 138px; background: #070606; position: relative;
+    overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .g-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .g-play-dot {
+    position: absolute; width: 38px; height: 38px; border-radius: 50%;
+    background: rgba(8, 7, 7, 0.72); border: 1px solid rgba(var(--accent-rgb), 0.65);
+    color: var(--accent); display: flex; align-items: center; justify-content: center;
+    font-size: 15px; backdrop-filter: blur(8px);
+  }
+  .g-kind-pill {
+    position: absolute; top: 8px; right: 8px;
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(8, 7, 7, 0.78); border: 1px solid rgba(255, 255, 255, 0.12);
+    font-family: var(--font-mono); font-size: 10px; color: var(--accent);
+    text-transform: uppercase;
+  }
+  .g-info { padding: 10px 11px 11px; display: flex; flex-direction: column; gap: 4px; }
+  .g-name {
+    font-size: 12.5px; font-weight: 500; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .g-sub {
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: var(--font-mono); font-size: 10.5px; color: var(--muted);
+  }
+
+  .empty-state {
+    height: 60vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; text-align: center;
+    color: var(--fg-dim);
+  }
+  .empty-icon { font-size: 40px; color: var(--accent); opacity: 0.85; }
+  .empty-actions { display: flex; gap: 10px; margin-top: 6px; }
+
+  /* --- Toast --- */
+  .toast {
+    position: fixed; left: 50%; bottom: 52px; transform: translateX(-50%) translateY(14px);
+    padding: 9px 16px; border-radius: 12px;
+    background: rgba(18, 14, 12, 0.94);
+    border: 1px solid rgba(var(--accent-rgb), 0.48);
+    color: var(--fg); font-size: 12.5px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(16px);
+    opacity: 0; pointer-events: none; transition: all 180ms ease;
+    z-index: 100; display: flex; align-items: center; gap: 10px;
+  }
+  .toast.show { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }
+  .toast-act {
+    padding: 3px 9px; border-radius: 7px; border: 1px solid rgba(var(--accent-rgb), 0.55);
+    background: rgba(var(--accent-rgb), 0.22); color: var(--fg); cursor: pointer;
+    font: inherit; font-size: 11.5px; font-weight: 600;
+  }
+
+  [hidden] { display: none !important; }
+  ::-webkit-scrollbar { height: 6px; width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="bar-group bar-left">
+      <button id="btn-gallery" class="brand-pill" type="button" title="Toggle Media Gallery (G)">
+        <span id="brand-glyph" class="brand-glyph">✿</span>
+        <span id="btn-gallery-label">Gallery</span>
+      </button>
+
+      <div id="gallery-tabs" class="tab-bar" hidden>
+        <button class="tab-btn active" data-tab="screenshots" type="button">Screenshots <span class="tab-cnt" id="cnt-screenshots">0</span></button>
+        <button class="tab-btn" data-tab="recordings" type="button">Recordings <span class="tab-cnt" id="cnt-recordings">0</span></button>
+        <button class="tab-btn" data-tab="videos" type="button">Videos <span class="tab-cnt" id="cnt-videos">0</span></button>
+      </div>
+
+      <div id="file-crumb" class="file-crumb" hidden>
+        <span id="file-name" class="file-name"></span>
+        <span id="file-idx" class="file-idx" hidden></span>
+      </div>
+    </div>
+
+    <div class="bar-group bar-right">
+      <!-- Gallery actions -->
+      <div id="actions-gallery" class="bar-group" hidden>
+        <button id="btn-take-shot" class="btn primary" type="button" title="Open Capture & Screenshot Bar">📷 Screenshot</button>
+        <button id="btn-start-rec" class="btn" type="button" title="Open Screen Recorder HUD">⏺ Record</button>
+        <button id="btn-refresh" class="btn icon-only" type="button" title="Refresh gallery">↻</button>
+      </div>
+
+      <!-- Image actions -->
+      <div id="actions-image" class="bar-group" hidden>
+        <button id="btn-zoom-out" class="btn icon-only" type="button" title="Zoom out (-)">−</button>
+        <button id="btn-zoom-fit" class="btn" type="button" title="Fit to window (0)">Fit</button>
+        <button id="btn-zoom-100" class="btn" type="button" title="Actual size 100% (1)">100%</button>
+        <button id="btn-zoom-in" class="btn icon-only" type="button" title="Zoom in (+)">+</button>
+        <button id="btn-rotate" class="btn icon-only" type="button" title="Rotate 90° (R)">↻</button>
+        <span class="btn-sep"></span>
+        <button id="btn-img-copy" class="btn" type="button" title="Copy image to clipboard">📋 Copy</button>
+        <button id="btn-img-annotate" class="btn" type="button" title="Annotate in Swappy">✎ Annotate</button>
+      </div>
+
+      <!-- Video / Audio actions -->
+      <div id="actions-video" class="bar-group" hidden>
+        <button id="btn-vid-frame" class="btn" type="button" title="Capture current frame as PNG">📷 Frame</button>
+        <button id="btn-vid-gif" class="btn" type="button" title="Convert clip to GIF via ffmpeg">✨ To GIF</button>
+        <button id="btn-vid-mpv" class="btn" type="button" title="Open in mpv">▶ mpv</button>
+        <button id="btn-vid-copy" class="btn" type="button" title="Copy file path">📋 Copy</button>
+      </div>
+
+      <!-- Common viewer file actions -->
+      <div id="actions-file-common" class="bar-group" hidden>
+        <span class="btn-sep"></span>
+        <button id="btn-reveal" class="btn" type="button" title="Reveal in Strata Files">📂 Reveal</button>
+        <button id="btn-trash" class="btn danger icon-only" type="button" title="Move to Trash (Delete)">🗑</button>
+        <button id="btn-fullscreen" class="btn icon-only" type="button" title="Toggle Fullscreen (F)">⛶</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage-wrap">
+    <!-- Gallery View -->
+    <section id="gallery-view" class="gallery-view" hidden>
+      <div class="gallery-header">
+        <div id="gallery-dir" class="gallery-dir"></div>
+      </div>
+      <div id="gallery-grid" class="gallery-grid"></div>
+      <div id="gallery-empty" class="empty-state" hidden>
+        <div class="empty-icon">✿</div>
+        <div id="gallery-empty-title" style="font-size:15px;font-weight:600;">No media here yet</div>
+        <div style="font-size:12.5px;color:var(--muted);">Capture a screenshot or record your screen — it will appear here instantly.</div>
+        <div class="empty-actions">
+          <button id="btn-empty-shot" class="btn primary" type="button">📷 Take Screenshot</button>
+          <button id="btn-empty-rec" class="btn" type="button">⏺ Record Screen</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Image Viewer Stage -->
+    <section id="image-stage" class="image-stage" hidden>
+      <button id="btn-img-prev" class="nav-arrow nav-prev" type="button" title="Previous (←)">‹</button>
+      <img id="stage-img" alt="Media preview" draggable="false" />
+      <button id="btn-img-next" class="nav-arrow nav-next" type="button" title="Next (→)">›</button>
+      <div id="zoom-pill" class="zoom-pill">Fit</div>
+    </section>
+
+    <!-- Video / Audio Player Stage -->
+    <section id="media-stage" class="media-stage" hidden>
+      <video id="stage-video" playsinline preload="metadata"></video>
+      <div id="audio-card" class="audio-card" hidden>
+        <div class="audio-orb">♫</div>
+        <div id="audio-title" class="audio-title"></div>
+        <div id="audio-sub" class="audio-sub"></div>
+      </div>
+      <div id="codec-fallback" class="codec-fallback" hidden>
+        <h3>Playback codec unsupported in embedded player</h3>
+        <p id="codec-fallback-msg">This media container uses a codec that needs mpv for decoding.</p>
+        <button id="btn-fallback-mpv" class="btn primary" type="button">▶ Open in mpv</button>
+      </div>
+
+      <div id="player-deck" class="player-deck pinned">
+        <div class="scrub-row">
+          <span id="time-cur" class="time-lbl">0:00</span>
+          <div id="scrub-track" class="scrub-track" title="Seek">
+            <div class="scrub-rail">
+              <div id="scrub-buf" class="scrub-buf"></div>
+              <div id="scrub-fill" class="scrub-fill"></div>
+            </div>
+            <div id="scrub-thumb" class="scrub-thumb"></div>
+          </div>
+          <span id="time-dur" class="time-lbl">0:00</span>
+        </div>
+        <div class="deck-controls">
+          <div class="deck-left">
+            <button id="btn-play" class="btn primary icon-only" type="button" title="Play / Pause (Space)">▶</button>
+            <button id="btn-seek-back" class="btn" type="button" title="Back 5s (←)">−5s</button>
+            <button id="btn-seek-fwd" class="btn" type="button" title="Forward 5s (→)">+5s</button>
+            <button id="btn-frame-back" class="btn icon-only" type="button" title="Previous frame (,)">‹|</button>
+            <button id="btn-frame-fwd" class="btn icon-only" type="button" title="Next frame (.)">|›</button>
+          </div>
+          <div class="deck-right">
+            <button id="btn-mute" class="btn icon-only" type="button" title="Mute / Unmute (M)">🔊</button>
+            <input id="vol-slider" class="vol-slider" type="range" min="0" max="1" step="0.02" value="1" title="Volume" />
+            <select id="speed-select" class="speed-select" title="Playback speed">
+              <option value="0.5">0.5×</option>
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2.0×</option>
+            </select>
+            <button id="btn-loop" class="btn icon-only" type="button" title="Toggle Loop (L)">∞</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sibling Filmstrip -->
+    <div id="filmstrip" class="filmstrip" hidden></div>
+
+    <!-- Metadata Footer -->
+    <footer id="meta-footer" class="meta-footer" hidden>
+      <div id="meta-items" class="meta-items"></div>
+      <div id="shortcuts-hint" class="shortcuts-hint"></div>
+    </footer>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite">
+  <span id="toast-msg"></span>
+  <button id="toast-act" class="toast-act" type="button" hidden></button>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    mode: "gallery", // "gallery" | "image" | "video" | "audio"
+    galleryTab: "screenshots",
+    galleryItems: [],
+    currentPath: "",
+    currentMeta: null,
+    siblings: [],
+    siblingIndex: -1,
+    zoomMode: "fit", // "fit" | "manual"
+    scale: 1,
+    fitScale: 1,
+    tx: 0,
+    ty: 0,
+    rotation: 0,
+    dragging: false,
+    dragStartX: 0,
+    dragStartY: 0,
+    dragOrigTx: 0,
+    dragOrigTy: 0,
+    deckHideTimer: 0,
+    toastTimer: 0,
+    toastActionFn: null,
+    gifBusy: false,
+  };
+
+  const dom = {
+    brandGlyph: $("brand-glyph"),
+    btnGallery: $("btn-gallery"),
+    btnGalleryLabel: $("btn-gallery-label"),
+    galleryTabs: $("gallery-tabs"),
+    fileCrumb: $("file-crumb"),
+    fileName: $("file-name"),
+    fileIdx: $("file-idx"),
+    actionsGallery: $("actions-gallery"),
+    actionsImage: $("actions-image"),
+    actionsVideo: $("actions-video"),
+    actionsFileCommon: $("actions-file-common"),
+    galleryView: $("gallery-view"),
+    galleryDir: $("gallery-dir"),
+    galleryGrid: $("gallery-grid"),
+    galleryEmpty: $("gallery-empty"),
+    galleryEmptyTitle: $("gallery-empty-title"),
+    imageStage: $("image-stage"),
+    stageImg: $("stage-img"),
+    zoomPill: $("zoom-pill"),
+    btnImgPrev: $("btn-img-prev"),
+    btnImgNext: $("btn-img-next"),
+    mediaStage: $("media-stage"),
+    stageVideo: $("stage-video"),
+    audioCard: $("audio-card"),
+    audioTitle: $("audio-title"),
+    audioSub: $("audio-sub"),
+    codecFallback: $("codec-fallback"),
+    codecFallbackMsg: $("codec-fallback-msg"),
+    playerDeck: $("player-deck"),
+    timeCur: $("time-cur"),
+    timeDur: $("time-dur"),
+    scrubTrack: $("scrub-track"),
+    scrubBuf: $("scrub-buf"),
+    scrubFill: $("scrub-fill"),
+    scrubThumb: $("scrub-thumb"),
+    btnPlay: $("btn-play"),
+    btnMute: $("btn-mute"),
+    volSlider: $("vol-slider"),
+    speedSelect: $("speed-select"),
+    btnLoop: $("btn-loop"),
+    filmstrip: $("filmstrip"),
+    metaFooter: $("meta-footer"),
+    metaItems: $("meta-items"),
+    shortcutsHint: $("shortcuts-hint"),
+    toast: $("toast"),
+    toastMsg: $("toast-msg"),
+    toastAct: $("toast-act"),
+  };
+
+  function hexToRgb(hex) {
+    const clean = String(hex || "").trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+      return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)].join(", ");
+    }
+    return "244, 162, 97";
+  }
+
+  function applyTheme(theme) {
+    if (!theme || typeof theme !== "object") return;
+    const root = document.documentElement.style;
+    const map = {
+      "--bg-deep": theme.bg_deep,
+      "--bg-base": theme.bg_base,
+      "--bg-surface": theme.bg_surface,
+      "--bg-elevated": theme.bg_elevated,
+      "--fg": theme.fg,
+      "--fg-dim": theme.fg_dim,
+      "--muted": theme.muted,
+      "--accent": theme.accent,
+      "--accent-alt": theme.accent_alt,
+      "--good": theme.good,
+      "--warn": theme.warn,
+      "--urgent": theme.urgent,
+      "--border": theme.border,
+    };
+    for (const [k, v] of Object.entries(map)) {
+      if (v) root.setProperty(k, String(v));
+    }
+    if (theme.accent) root.setProperty("--accent-rgb", hexToRgb(theme.accent));
+    if (theme.radius) root.setProperty("--radius", `${Number(theme.radius) || 14}px`);
+    if (theme.kicker_glyph) dom.brandGlyph.textContent = String(theme.kicker_glyph);
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({ ok: false }));
+    if (!res.ok && data.ok !== false) return { ok: false, status: res.status, ...data };
+    return data;
+  }
+
+  function formatBytes(n) {
+    const v = Number(n || 0);
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+    if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function showToast(msg, actionLabel = "", actionFn = null, durationMs = 3400) {
+    dom.toastMsg.textContent = String(msg || "");
+    state.toastActionFn = actionFn || null;
+    if (actionLabel && actionFn) {
+      dom.toastAct.textContent = actionLabel;
+      dom.toastAct.hidden = false;
+    } else {
+      dom.toastAct.hidden = true;
+    }
+    dom.toast.classList.add("show");
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      dom.toast.classList.remove("show");
+    }, durationMs);
+  }
+
+  dom.toastAct.addEventListener("click", () => {
+    dom.toast.classList.remove("show");
+    if (typeof state.toastActionFn === "function") state.toastActionFn();
+  });
+
+  function mediaUrl(path) {
+    return `/media?path=${encodeURIComponent(path)}`;
+  }
+
+  function thumbUrl(path) {
+    return `/thumb?path=${encodeURIComponent(path)}`;
+  }
+
+  function setModeUi(mode) {
+    state.mode = mode;
+    const isGallery = mode === "gallery";
+    const isImage = mode === "image";
+    const isMedia = mode === "video" || mode === "audio";
+
+    dom.galleryTabs.hidden = !isGallery;
+    dom.actionsGallery.hidden = !isGallery;
+    dom.galleryView.hidden = !isGallery;
+
+    dom.fileCrumb.hidden = isGallery;
+    dom.actionsImage.hidden = !isImage;
+    dom.actionsVideo.hidden = !isMedia;
+    dom.actionsFileCommon.hidden = isGallery;
+
+    dom.imageStage.hidden = !isImage;
+    dom.mediaStage.hidden = !isMedia;
+    dom.filmstrip.hidden = isGallery || state.siblings.length <= 1;
+    dom.metaFooter.hidden = isGallery;
+
+    dom.btnGalleryLabel.textContent = isGallery ? "Aither Media" : "Gallery";
+    if (!isMedia) {
+      try {
+        dom.stageVideo.pause();
+        dom.stageVideo.removeAttribute("src");
+        dom.stageVideo.load();
+      } catch (_) {}
+    }
+    if (isImage) {
+      dom.shortcutsHint.textContent = "Scroll zoom · Drag pan · 0 Fit · 1 100% · R Rotate · ←/→ Step · F Fullscreen";
+    } else if (isMedia) {
+      dom.shortcutsHint.textContent = "Space Play · ←/→ ±5s · ,/. Frame · M Mute · L Loop · F Fullscreen";
+    }
+  }
+
+  // --- Gallery ---
+  async function loadGallery(tab = state.galleryTab) {
+    state.galleryTab = tab;
+    setModeUi("gallery");
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    const res = await api(`/api/gallery?tab=${encodeURIComponent(tab)}`);
+    if (!res || !res.ok) return;
+    if (res.counts) {
+      $("cnt-screenshots").textContent = String(res.counts.screenshots ?? 0);
+      $("cnt-recordings").textContent = String(res.counts.recordings ?? 0);
+      $("cnt-videos").textContent = String(res.counts.videos ?? 0);
+    }
+    dom.galleryDir.textContent = res.dir || "";
+    state.galleryItems = Array.isArray(res.items) ? res.items : [];
+    renderGalleryGrid();
+  }
+
+  function renderGalleryGrid() {
+    dom.galleryGrid.innerHTML = "";
+    if (!state.galleryItems.length) {
+      dom.galleryEmpty.hidden = false;
+      const titles = {
+        screenshots: "No screenshots yet",
+        recordings: "No screen recordings yet",
+        videos: "No videos in ~/Videos yet",
+      };
+      dom.galleryEmptyTitle.textContent = titles[state.galleryTab] || "No media here yet";
+      return;
+    }
+    dom.galleryEmpty.hidden = true;
+    const frag = document.createDocumentFragment();
+    for (const item of state.galleryItems) {
+      const card = document.createElement("div");
+      card.className = "g-card";
+      card.title = item.path;
+      const isVid = item.kind === "video";
+      const isAud = item.kind === "audio";
+      const thumbHtml = isAud
+        ? `<div class="g-play-dot">♫</div>`
+        : `<img src="${thumbUrl(item.path)}" loading="lazy" alt="" onerror="this.style.display='none'" />${isVid ? '<div class="g-play-dot">▶</div>' : ""}`;
+      card.innerHTML = `
+        <div class="g-thumb-wrap">
+          ${thumbHtml}
+          <span class="g-kind-pill">${item.ext || item.kind}</span>
+        </div>
+        <div class="g-info">
+          <div class="g-name"></div>
+          <div class="g-sub">
+            <span>${formatBytes(item.size)}</span>
+            <span>${item.mtime_iso || ""}</span>
+          </div>
+        </div>
+      `;
+      card.querySelector(".g-name").textContent = item.name;
+      card.addEventListener("click", () => openMediaFile(item.path));
+      frag.appendChild(card);
+    }
+    dom.galleryGrid.appendChild(frag);
+  }
+
+  // --- Image Transform Engine ---
+  function computeFitScale() {
+    const rect = dom.imageStage.getBoundingClientRect();
+    const nw = dom.stageImg.naturalWidth || 1;
+    const nh = dom.stageImg.naturalHeight || 1;
+    const rot90 = Math.abs(state.rotation % 180) === 90;
+    const effW = rot90 ? nh : nw;
+    const effH = rot90 ? nw : nh;
+    const padW = Math.max(120, rect.width - 48);
+    const padH = Math.max(120, rect.height - 40);
+    return Math.min(1.0, padW / effW, padH / effH);
+  }
+
+  function applyImageTransform() {
+    dom.stageImg.style.transform = `translate(${state.tx.toFixed(1)}px, ${state.ty.toFixed(1)}px) rotate(${state.rotation}deg) scale(${state.scale.toFixed(4)})`;
+    const pct = Math.round(state.scale * 100);
+    dom.zoomPill.textContent = state.zoomMode === "fit" ? `Fit · ${pct}%` : `${pct}%`;
+  }
+
+  function resetImageFit() {
+    state.zoomMode = "fit";
+    state.fitScale = computeFitScale();
+    state.scale = state.fitScale;
+    state.tx = 0;
+    state.ty = 0;
+    applyImageTransform();
+  }
+
+  function zoomImageTo(nextScale, anchorClientX = null, anchorClientY = null) {
+    const clamped = Math.max(0.08, Math.min(12.0, nextScale));
+    if (anchorClientX !== null && anchorClientY !== null) {
+      const rect = dom.imageStage.getBoundingClientRect();
+      const cx = anchorClientX - (rect.left + rect.width / 2);
+      const cy = anchorClientY - (rect.top + rect.height / 2);
+      const ratio = clamped / Math.max(0.01, state.scale);
+      state.tx = cx - (cx - state.tx) * ratio;
+      state.ty = cy - (cy - state.ty) * ratio;
+    }
+    state.zoomMode = "manual";
+    state.scale = clamped;
+    applyImageTransform();
+  }
+
+  dom.imageStage.addEventListener("wheel", (e) => {
+    if (state.mode !== "image") return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    zoomImageTo(state.scale * factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  dom.imageStage.addEventListener("pointerdown", (e) => {
+    if (state.mode !== "image" || e.target.closest("button")) return;
+    state.dragging = true;
+    state.dragStartX = e.clientX;
+    state.dragStartY = e.clientY;
+    state.dragOrigTx = state.tx;
+    state.dragOrigTy = state.ty;
+    dom.imageStage.classList.add("dragging");
+    dom.imageStage.setPointerCapture(e.pointerId);
+  });
+
+  dom.imageStage.addEventListener("pointermove", (e) => {
+    if (!state.dragging) return;
+    state.tx = state.dragOrigTx + (e.clientX - state.dragStartX);
+    state.ty = state.dragOrigTy + (e.clientY - state.dragStartY);
+    applyImageTransform();
+  });
+
+  const endDrag = () => {
+    if (!state.dragging) return;
+    state.dragging = false;
+    dom.imageStage.classList.remove("dragging");
+  };
+  dom.imageStage.addEventListener("pointerup", endDrag);
+  dom.imageStage.addEventListener("pointercancel", endDrag);
+  dom.imageStage.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button")) return;
+    if (state.zoomMode === "fit") zoomImageTo(1.0, e.clientX, e.clientY);
+    else resetImageFit();
+  });
+
+  // --- Video / Audio Transport ---
+  function updateTransportUi() {
+    const v = dom.stageVideo;
+    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    const cur = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+    dom.timeCur.textContent = formatTime(cur);
+    dom.timeDur.textContent = formatTime(dur);
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+    dom.scrubFill.style.width = `${pct}%`;
+    dom.scrubThumb.style.left = `${pct}%`;
+    if (v.buffered && v.buffered.length > 0 && dur > 0) {
+      const bEnd = v.buffered.end(v.buffered.length - 1);
+      dom.scrubBuf.style.width = `${Math.min(100, (bEnd / dur) * 100)}%`;
+    }
+    dom.btnPlay.textContent = v.paused ? "▶" : "⏸";
+    dom.btnMute.textContent = v.muted || v.volume === 0 ? "🔇" : (v.volume < 0.5 ? "🔉" : "🔊");
+    dom.btnLoop.classList.toggle("active", Boolean(v.loop));
+  }
+
+  function revealDeck() {
+    dom.playerDeck.classList.remove("dimmed");
+    if (state.deckHideTimer) clearTimeout(state.deckHideTimer);
+    if (state.mode === "video" && !dom.stageVideo.paused) {
+      dom.playerDeck.classList.remove("pinned");
+      state.deckHideTimer = setTimeout(() => {
+        if (!dom.stageVideo.paused && state.mode === "video") {
+          dom.playerDeck.classList.add("dimmed");
+        }
+      }, 2400);
+    } else {
+      dom.playerDeck.classList.add("pinned");
+    }
+  }
+
+  dom.mediaStage.addEventListener("pointermove", revealDeck);
+  dom.stageVideo.addEventListener("click", () => {
+    togglePlay();
+    revealDeck();
+  });
+  dom.stageVideo.addEventListener("dblclick", () => toggleFullscreen());
+  dom.stageVideo.addEventListener("timeupdate", updateTransportUi);
+  dom.stageVideo.addEventListener("loadedmetadata", () => {
+    dom.codecFallback.hidden = true;
+    updateTransportUi();
+  });
+  dom.stageVideo.addEventListener("play", () => { updateTransportUi(); revealDeck(); });
+  dom.stageVideo.addEventListener("pause", () => { updateTransportUi(); revealDeck(); });
+  dom.stageVideo.addEventListener("volumechange", updateTransportUi);
+  dom.stageVideo.addEventListener("progress", updateTransportUi);
+  dom.stageVideo.addEventListener("error", () => {
+    if (state.mode === "video" || state.mode === "audio") {
+      dom.codecFallback.hidden = false;
+      dom.codecFallbackMsg.textContent = `Embedded player could not decode ${state.currentMeta?.name || "this file"}. Launch mpv for full codec support.`;
+    }
+  });
+
+  function togglePlay() {
+    const v = dom.stageVideo;
+    if (v.paused) v.play().catch(() => {});
+    else v.pause();
+  }
+
+  function seekRelative(delta) {
+    const v = dom.stageVideo;
+    if (!Number.isFinite(v.duration) || v.duration <= 0) return;
+    v.currentTime = Math.max(0, Math.min(v.duration, (v.currentTime || 0) + delta));
+    updateTransportUi();
+    revealDeck();
+  }
+
+  function stepFrame(dir) {
+    const v = dom.stageVideo;
+    v.pause();
+    const fps = Number(state.currentMeta?.fps) || 30;
+    const dt = 1 / Math.max(10, Math.min(120, fps));
+    seekRelative(dir * dt);
+  }
+
+  let scrubbing = false;
+  function scrubFromClientX(clientX) {
+    const v = dom.stageVideo;
+    if (!Number.isFinite(v.duration) || v.duration <= 0) return;
+    const rect = dom.scrubTrack.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    v.currentTime = frac * v.duration;
+    updateTransportUi();
+  }
+  dom.scrubTrack.addEventListener("pointerdown", (e) => {
+    scrubbing = true;
+    dom.scrubTrack.setPointerCapture(e.pointerId);
+    scrubFromClientX(e.clientX);
+  });
+  dom.scrubTrack.addEventListener("pointermove", (e) => { if (scrubbing) scrubFromClientX(e.clientX); });
+  dom.scrubTrack.addEventListener("pointerup", () => { scrubbing = false; });
+
+  // --- Filmstrip & Metadata ---
+  function renderFilmstrip() {
+    dom.filmstrip.innerHTML = "";
+    const show = state.mode !== "gallery" && state.siblings.length > 1;
+    dom.filmstrip.hidden = !show;
+    dom.btnImgPrev.hidden = state.siblings.length <= 1;
+    dom.btnImgNext.hidden = state.siblings.length <= 1;
+    if (state.siblings.length > 1 && state.siblingIndex >= 0) {
+      dom.fileIdx.textContent = `${state.siblingIndex + 1} / ${state.siblings.length}`;
+      dom.fileIdx.hidden = false;
+    } else {
+      dom.fileIdx.hidden = true;
+    }
+    if (!show) return;
+
+    const frag = document.createDocumentFragment();
+    state.siblings.forEach((item, idx) => {
+      const el = document.createElement("div");
+      el.className = `film-item${idx === state.siblingIndex ? " active" : ""}`;
+      el.title = item.name;
+      el.innerHTML = item.kind === "audio"
+        ? `<span style="font-size:20px;color:var(--accent)">♫</span><span class="film-badge">${item.ext}</span>`
+        : `<img src="${thumbUrl(item.path)}" loading="lazy" alt="" onerror="this.style.display='none'" /><span class="film-badge">${item.ext}</span>`;
+      el.addEventListener("click", () => openMediaFile(item.path, false));
+      frag.appendChild(el);
+    });
+    dom.filmstrip.appendChild(frag);
+    const activeEl = dom.filmstrip.querySelector(".film-item.active");
+    if (activeEl) activeEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }
+
+  function renderMetaFooter(meta) {
+    if (!meta) return;
+    const parts = [];
+    if (meta.width && meta.height) parts.push(`<span class="meta-hi">${meta.width} × ${meta.height}</span>`);
+    if (meta.ext) parts.push(meta.ext.toUpperCase());
+    if (meta.vcodec) parts.push(meta.vcodec);
+    if (meta.fps) parts.push(`${meta.fps} fps`);
+    if (meta.acodec) parts.push(`♪ ${meta.acodec}`);
+    if (Number.isFinite(meta.duration)) parts.push(`<span class="meta-hi">${formatTime(meta.duration)}</span>`);
+    if (Number.isFinite(meta.size)) parts.push(formatBytes(meta.size));
+    if (meta.mtime_iso) parts.push(meta.mtime_iso);
+    dom.metaItems.innerHTML = parts.join(" · ");
+  }
+
+  async function openMediaFile(filePath, refreshSiblings = true) {
+    if (!filePath) return loadGallery();
+    state.currentPath = filePath;
+    const [metaRes, sibRes] = await Promise.all([
+      api(`/api/meta?path=${encodeURIComponent(filePath)}`),
+      refreshSiblings ? api(`/api/siblings?path=${encodeURIComponent(filePath)}`) : Promise.resolve(null),
+    ]);
+    if (!metaRes || !metaRes.ok) {
+      showToast(metaRes?.error || "Could not open media file");
+      return loadGallery();
+    }
+    state.currentMeta = metaRes;
+    if (sibRes && sibRes.ok) {
+      state.siblings = sibRes.items || [];
+      state.siblingIndex = sibRes.index ?? -1;
+    } else {
+      state.siblingIndex = state.siblings.findIndex((s) => s.path === filePath);
+    }
+
+    dom.fileName.textContent = metaRes.name || filePath;
+    document.title = `${metaRes.name || "Media"} — Aither Media Viewer`;
+    renderMetaFooter(metaRes);
+
+    if (metaRes.kind === "image") {
+      setModeUi("image");
+      state.rotation = 0;
+      dom.stageImg.style.opacity = "0";
+      dom.stageImg.onload = () => {
+        resetImageFit();
+        dom.stageImg.style.opacity = "1";
+      };
+      dom.stageImg.src = mediaUrl(filePath);
+    } else if (metaRes.kind === "video" || metaRes.kind === "audio") {
+      const isAudio = metaRes.kind === "audio";
+      setModeUi(metaRes.kind);
+      dom.codecFallback.hidden = true;
+      dom.audioCard.hidden = !isAudio;
+      dom.stageVideo.hidden = isAudio;
+      if (isAudio) {
+        dom.audioTitle.textContent = metaRes.name;
+        dom.audioSub.textContent = [metaRes.acodec, formatBytes(metaRes.size), Number.isFinite(metaRes.duration) ? formatTime(metaRes.duration) : ""].filter(Boolean).join(" · ");
+      }
+      dom.stageVideo.src = mediaUrl(filePath);
+      dom.stageVideo.playbackRate = Number(dom.speedSelect.value) || 1;
+      dom.stageVideo.play().catch(() => {});
+      revealDeck();
+    } else {
+      showToast("Unsupported file format — launching mpv");
+      api("/api/open-mpv", { method: "POST", body: JSON.stringify({ path: filePath }) });
+    }
+    renderFilmstrip();
+  }
+
+  function stepSibling(delta) {
+    if (state.siblings.length <= 1 || state.siblingIndex < 0) return;
+    const nextIdx = (state.siblingIndex + delta + state.siblings.length) % state.siblings.length;
+    openMediaFile(state.siblings[nextIdx].path, false);
+  }
+
+  async function toggleFullscreen() {
+    await api("/api/window", { method: "POST", body: JSON.stringify({ action: "toggle-fullscreen" }) });
+  }
+
+  // --- Toolbar & Control Event Bindings ---
+  dom.btnGallery.addEventListener("click", () => {
+    if (state.mode === "gallery" && state.currentPath) {
+      openMediaFile(state.currentPath, false);
+    } else {
+      loadGallery(state.galleryTab);
+    }
+  });
+
+  dom.galleryTabs.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-tab]");
+    if (btn) loadGallery(btn.dataset.tab);
+  });
+
+  const launchTool = async (tool) => {
+    const res = await api("/api/launch", { method: "POST", body: JSON.stringify({ tool }) });
+    if (!res.ok) showToast(res.error || `Could not launch ${tool}`);
+  };
+  $("btn-take-shot").addEventListener("click", () => launchTool("screenshot"));
+  $("btn-start-rec").addEventListener("click", () => launchTool("record"));
+  $("btn-empty-shot").addEventListener("click", () => launchTool("screenshot"));
+  $("btn-empty-rec").addEventListener("click", () => launchTool("record"));
+  $("btn-refresh").addEventListener("click", () => loadGallery(state.galleryTab));
+
+  $("btn-zoom-in").addEventListener("click", () => zoomImageTo(state.scale * 1.25));
+  $("btn-zoom-out").addEventListener("click", () => zoomImageTo(state.scale / 1.25));
+  $("btn-zoom-fit").addEventListener("click", resetImageFit);
+  $("btn-zoom-100").addEventListener("click", () => zoomImageTo(1.0));
+  $("btn-rotate").addEventListener("click", () => {
+    state.rotation = (state.rotation + 90) % 360;
+    if (state.zoomMode === "fit") resetImageFit();
+    else applyImageTransform();
+  });
+  dom.btnImgPrev.addEventListener("click", () => stepSibling(-1));
+  dom.btnImgNext.addEventListener("click", () => stepSibling(1));
+
+  const doCopy = async () => {
+    if (!state.currentPath) return;
+    const res = await api("/api/copy", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    showToast(res.ok ? (res.detail || "Copied") : (res.error || "Copy failed"));
+  };
+  $("btn-img-copy").addEventListener("click", doCopy);
+  $("btn-vid-copy").addEventListener("click", doCopy);
+
+  $("btn-img-annotate").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const res = await api("/api/annotate", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    showToast(res.ok ? "Opened in Swappy" : (res.error || "Swappy unavailable"));
+  });
+
+  $("btn-reveal").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const res = await api("/api/reveal", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    if (!res.ok) showToast(res.error || "Could not reveal file");
+  });
+
+  const openInMpv = async () => {
+    if (!state.currentPath) return;
+    dom.stageVideo.pause();
+    const res = await api("/api/open-mpv", { method: "POST", body: JSON.stringify({ path: state.currentPath }) });
+    showToast(res.ok ? "Opened in mpv" : (res.error || "mpv not installed"));
+  };
+  $("btn-vid-mpv").addEventListener("click", openInMpv);
+  $("btn-fallback-mpv").addEventListener("click", openInMpv);
+
+  $("btn-vid-frame").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const t = Number(dom.stageVideo.currentTime || 0);
+    const res = await api("/api/capture-frame", { method: "POST", body: JSON.stringify({ path: state.currentPath, time_s: t }) });
+    if (res.ok) {
+      showToast(`Saved frame ${res.name}${res.copied ? " · Copied" : ""}`, "View", () => openMediaFile(res.output_path, true), 4800);
+    } else {
+      showToast(res.error || "Frame capture failed");
+    }
+  });
+
+  $("btn-vid-gif").addEventListener("click", async () => {
+    if (!state.currentPath || state.gifBusy) return;
+    state.gifBusy = true;
+    const btn = $("btn-vid-gif");
+    btn.disabled = true;
+    btn.textContent = "⏳ GIF…";
+    const dur = Number.isFinite(dom.stageVideo.duration) ? dom.stageVideo.duration : 12;
+    const startS = dur <= 15 ? 0 : Math.max(0, Number(dom.stageVideo.currentTime || 0));
+    const clipDur = dur <= 15 ? dur : Math.min(12, Math.max(2, dur - startS));
+    showToast("Converting clip to GIF…", "", null, 8000);
+    try {
+      const res = await api("/api/convert-gif", {
+        method: "POST",
+        body: JSON.stringify({ path: state.currentPath, start_s: startS, duration_s: clipDur }),
+      });
+      if (res.ok) {
+        showToast(`Saved ${res.name} (${formatBytes(res.size)})`, "Open GIF", () => openMediaFile(res.output_path, true), 6000);
+      } else {
+        showToast(res.error || "GIF conversion failed");
+      }
+    } finally {
+      state.gifBusy = false;
+      btn.disabled = false;
+      btn.textContent = "✨ To GIF";
+    }
+  });
+
+  $("btn-trash").addEventListener("click", async () => {
+    if (!state.currentPath) return;
+    const doomed = state.currentPath;
+    const res = await api("/api/trash", { method: "POST", body: JSON.stringify({ path: doomed }) });
+    if (!res.ok) {
+      showToast(res.error || "Could not move to Trash");
+      return;
+    }
+    showToast("Moved to Trash");
+    const nextSib = state.siblings.filter((s) => s.path !== doomed);
+    state.siblings = nextSib;
+    if (nextSib.length > 0) {
+      const nextIdx = Math.min(Math.max(0, state.siblingIndex), nextSib.length - 1);
+      openMediaFile(nextSib[nextIdx].path, false);
+    } else {
+      state.currentPath = "";
+      loadGallery(state.galleryTab);
+    }
+  });
+
+  $("btn-fullscreen").addEventListener("click", toggleFullscreen);
+
+  dom.btnPlay.addEventListener("click", togglePlay);
+  $("btn-seek-back").addEventListener("click", () => seekRelative(-5));
+  $("btn-seek-fwd").addEventListener("click", () => seekRelative(5));
+  $("btn-frame-back").addEventListener("click", () => stepFrame(-1));
+  $("btn-frame-fwd").addEventListener("click", () => stepFrame(1));
+  dom.btnMute.addEventListener("click", () => { dom.stageVideo.muted = !dom.stageVideo.muted; });
+  dom.volSlider.addEventListener("input", () => {
+    dom.stageVideo.muted = false;
+    dom.stageVideo.volume = Number(dom.volSlider.value);
+  });
+  dom.speedSelect.addEventListener("change", () => {
+    dom.stageVideo.playbackRate = Number(dom.speedSelect.value) || 1;
+  });
+  dom.btnLoop.addEventListener("click", () => {
+    dom.stageVideo.loop = !dom.stageVideo.loop;
+    updateTransportUi();
+  });
+
+  // --- Keyboard Shortcuts ---
+  document.addEventListener("keydown", (e) => {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
+    const k = e.key;
+    if (k === "f" || k === "F") { e.preventDefault(); toggleFullscreen(); return; }
+    if (k === "g" || k === "G") { e.preventDefault(); dom.btnGallery.click(); return; }
+    if (k === "Escape") {
+      api("/api/window", { method: "POST", body: JSON.stringify({ action: "unfullscreen" }) });
+      return;
+    }
+
+    if (state.mode === "image") {
+      if (k === "ArrowLeft") { e.preventDefault(); stepSibling(-1); }
+      else if (k === "ArrowRight") { e.preventDefault(); stepSibling(1); }
+      else if (k === "+" || k === "=") { e.preventDefault(); zoomImageTo(state.scale * 1.25); }
+      else if (k === "-" || k === "_") { e.preventDefault(); zoomImageTo(state.scale / 1.25); }
+      else if (k === "0") { e.preventDefault(); resetImageFit(); }
+      else if (k === "1") { e.preventDefault(); zoomImageTo(1.0); }
+      else if (k === "r" || k === "R") {
+        e.preventDefault();
+        state.rotation = (state.rotation + 90) % 360;
+        if (state.zoomMode === "fit") resetImageFit();
+        else applyImageTransform();
+      } else if (k === "Delete") {
+        e.preventDefault();
+        $("btn-trash").click();
+      }
+    } else if (state.mode === "video" || state.mode === "audio") {
+      if (k === " ") { e.preventDefault(); togglePlay(); }
+      else if (k === "ArrowLeft") { e.preventDefault(); seekRelative(-5); }
+      else if (k === "ArrowRight") { e.preventDefault(); seekRelative(5); }
+      else if (k === ",") { e.preventDefault(); stepFrame(-1); }
+      else if (k === ".") { e.preventDefault(); stepFrame(1); }
+      else if (k === "m" || k === "M") { e.preventDefault(); dom.stageVideo.muted = !dom.stageVideo.muted; }
+      else if (k === "l" || k === "L") { e.preventDefault(); dom.stageVideo.loop = !dom.stageVideo.loop; updateTransportUi(); }
+      else if (k === "Delete") { e.preventDefault(); $("btn-trash").click(); }
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.mode === "image" && state.zoomMode === "fit") resetImageFit();
+  });
+
+  window.addEventListener("media:theme", (ev) => {
+    if (ev && ev.detail) applyTheme(ev.detail);
+  });
+
+  // Boot
+  (async () => {
+    const boot = await api("/api/bootstrap");
+    if (boot && boot.ok) {
+      applyTheme(boot.theme);
+      if (boot.initial_file) {
+        await openMediaFile(boot.initial_file, true);
+      } else {
+        await loadGallery(boot.initial_tab || "screenshots");
+      }
+    } else {
+      await loadGallery("screenshots");
+    }
+  })();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# --- Loopback HTTP Server (HTTP 206 Byte-Range + Strict Security) ---
+
+
+class MediaViewerServer:
+    """Loopback-only HTTP server for Aither Media Viewer with HTTP 206 Range streaming."""
+
+    def __init__(
+        self,
+        *,
+        port: int = 0,
+        home: Optional[Path] = None,
+        initial_file: Optional[Path] = None,
+        initial_tab: str = "screenshots",
+        allowed_roots: Optional[Sequence[Path]] = None,
+        on_window_action: Optional[Callable[[str], bool]] = None,
+        on_launch_tool: Optional[Callable[[str, List[str]], bool]] = None,
+    ) -> None:
+        self.home = (home or Path.home()).resolve()
+        self.initial_file = initial_file.resolve() if initial_file is not None else None
+        self.initial_tab = initial_tab if initial_tab in ("screenshots", "recordings", "videos") else "screenshots"
+        extra = [self.initial_file.parent] if self.initial_file is not None else []
+        self.allowed_roots = (
+            [Path(r).resolve() for r in allowed_roots]
+            if allowed_roots is not None
+            else default_allowed_roots(home=self.home, extra_roots=extra)
+        )
+        self.thumb_cache_dir = self.home / ".cache" / "awnix" / "media-thumbs"
+        self.on_window_action = on_window_action
+        self.on_launch_tool = on_launch_tool
+        self.requested_port = int(port)
+        self.bound_port = 0
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def _validate_path(self, raw: str, *, require_media_ext: bool = True) -> Optional[Path]:
+        return validate_local_media_path(
+            raw,
+            home=self.home,
+            allowed_roots=self.allowed_roots,
+            require_media_ext=require_media_ext,
+            must_exist=True,
+        )
+
+    def _spawn(self, label: str, argv: List[str]) -> bool:
+        if self.on_launch_tool is not None:
+            return bool(self.on_launch_tool(label, argv))
+        return _spawn_detached(argv)
+
+    def start(self) -> str:
+        srv_ref = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_bytes(self, code: int, ctype: str, data: bytes, *, head_only: bool = False) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(data)
+
+            def _read_json_body(self) -> Dict[str, Any]:
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return {}
+                if n <= 0 or n > 1_048_576:
+                    return {}
+                try:
+                    raw = self.rfile.read(n).decode("utf-8", errors="replace")
+                    obj = json.loads(raw)
+                    return obj if isinstance(obj, dict) else {}
+                except Exception:
+                    return {}
+
+            def _serve_file_with_ranges(self, fpath: Path, *, head_only: bool = False) -> None:
+                try:
+                    fsize = int(fpath.stat().st_size)
+                except OSError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found"})
+                    return
+
+                ctype = media_mime_type(fpath)
+                range_hdr = self.headers.get("Range") or ""
+                rng, invalid = parse_byte_range(range_hdr, fsize)
+                if invalid:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{fsize}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if rng is not None:
+                    start, end = rng
+                    length = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                else:
+                    start, length = 0, fsize
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+
+                if head_only or length <= 0:
+                    return
+
+                chunk_size = 262144
+                try:
+                    with fpath.open("rb") as fh:
+                        fh.seek(start)
+                        rem = length
+                        while rem > 0:
+                            buf = fh.read(min(chunk_size, rem))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            rem -= len(buf)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
+            def _handle_get_or_head(self, *, head_only: bool) -> None:
+                if not is_trusted_request(self.headers):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin request denied"})
+                    return
+
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+
+                if route in ("/", "/index.html"):
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        "text/html; charset=utf-8",
+                        VIEWER_HTML.encode("utf-8"),
+                        head_only=head_only,
+                    )
+                    return
+
+                if route == "/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "service": "awnix-media-viewer",
+                            "port": srv_ref.bound_port,
+                            "webkit": _WEBKIT_AVAILABLE,
+                            "theme": load_active_darkglass_theme(home=srv_ref.home).get("ui_shell", "hearth"),
+                        },
+                    )
+                    return
+
+                if route == "/api/bootstrap":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "theme": load_active_darkglass_theme(home=srv_ref.home),
+                            "initial_file": str(srv_ref.initial_file) if srv_ref.initial_file is not None else "",
+                            "initial_tab": srv_ref.initial_tab,
+                            "tools": {
+                                "mpv": bool(shutil.which("mpv")),
+                                "swappy": bool(shutil.which("swappy")),
+                                "wl_copy": bool(shutil.which("wl-copy")),
+                                "ffmpeg": bool(shutil.which("ffmpeg")),
+                                "ffprobe": bool(shutil.which("ffprobe")),
+                                "capture": bool(_resolve_local_bin("awnix-capture", home=srv_ref.home)),
+                                "record": bool(_resolve_local_bin("awnix-record", home=srv_ref.home)),
+                                "strata": bool(_resolve_local_bin("awnix-strata-files", home=srv_ref.home)),
+                            },
+                        },
+                    )
+                    return
+
+                if route == "/api/gallery":
+                    tab = (qs.get("tab") or ["screenshots"])[0]
+                    self._send_json(HTTPStatus.OK, collect_gallery_payload(tab=tab, home=srv_ref.home))
+                    return
+
+                if route == "/api/siblings":
+                    raw_p = (qs.get("path") or [""])[0]
+                    vp = srv_ref._validate_path(raw_p, require_media_ext=True)
+                    if vp is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                        return
+                    self._send_json(HTTPStatus.OK, list_siblings(vp))
+                    return
+
+                if route == "/api/meta":
+                    raw_p = (qs.get("path") or [""])[0]
+                    vp = srv_ref._validate_path(raw_p, require_media_ext=True)
+                    if vp is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                        return
+                    meta = probe_media_metadata(vp)
+                    meta["ok"] = True
+                    self._send_json(HTTPStatus.OK, meta)
+                    return
+
+                if route == "/media":
+                    raw_p = (qs.get("path") or [""])[0]
+                    vp = srv_ref._validate_path(raw_p, require_media_ext=True)
+                    if vp is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                        return
+                    self._serve_file_with_ranges(vp, head_only=head_only)
+                    return
+
+                if route == "/thumb":
+                    raw_p = (qs.get("path") or [""])[0]
+                    vp = srv_ref._validate_path(raw_p, require_media_ext=True)
+                    if vp is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                        return
+                    kind = classify_media_kind(vp)
+                    if kind == "image":
+                        self._serve_file_with_ranges(vp, head_only=head_only)
+                        return
+                    if kind == "video":
+                        th = ensure_video_thumbnail(vp, srv_ref.thumb_cache_dir)
+                        if th is not None:
+                            self._serve_file_with_ranges(th, head_only=head_only)
+                            return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "No thumbnail available"})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+            def do_GET(self) -> None:
+                self._handle_get_or_head(head_only=False)
+
+            def do_HEAD(self) -> None:
+                self._handle_get_or_head(head_only=True)
+
+            def do_POST(self) -> None:
+                if not is_trusted_request(self.headers):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin mutation rejected"})
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                body = self._read_json_body()
+
+                if route == "/api/window":
+                    act = str(body.get("action") or "").strip().lower()
+                    ok = bool(srv_ref.on_window_action(act)) if srv_ref.on_window_action else True
+                    self._send_json(HTTPStatus.OK, {"ok": ok, "action": act})
+                    return
+
+                if route == "/api/launch":
+                    tool = str(body.get("tool") or "").strip().lower()
+                    if tool == "screenshot":
+                        exe = _resolve_local_bin("awnix-capture", home=srv_ref.home)
+                        if not exe:
+                            self._send_json(HTTPStatus.OK, {"ok": False, "error": "awnix-capture not found"})
+                            return
+                        ok = srv_ref._spawn("screenshot", [exe, "bar"])
+                        self._send_json(HTTPStatus.OK, {"ok": ok, "tool": tool})
+                        return
+                    if tool == "record":
+                        exe = _resolve_local_bin("awnix-record", home=srv_ref.home)
+                        if not exe:
+                            self._send_json(HTTPStatus.OK, {"ok": False, "error": "awnix-record not found"})
+                            return
+                        ok = srv_ref._spawn("record", [exe, "hud"])
+                        self._send_json(HTTPStatus.OK, {"ok": ok, "tool": tool})
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Unknown tool"})
+                    return
+
+                # File-scoped actions
+                vp = srv_ref._validate_path(str(body.get("path") or ""), require_media_ext=True)
+                if vp is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                    return
+
+                if route == "/api/copy":
+                    self._send_json(HTTPStatus.OK, copy_media_to_clipboard(vp))
+                    return
+
+                if route == "/api/annotate":
+                    swappy = shutil.which("swappy")
+                    if not swappy:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "swappy not installed"})
+                        return
+                    ok = srv_ref._spawn("swappy", [swappy, "-f", str(vp)])
+                    self._send_json(HTTPStatus.OK, {"ok": ok})
+                    return
+
+                if route == "/api/reveal":
+                    strata = _resolve_local_bin("awnix-strata-files", home=srv_ref.home)
+                    if strata:
+                        ok = srv_ref._spawn("strata", [strata, str(vp.parent)])
+                        self._send_json(HTTPStatus.OK, {"ok": ok, "via": "awnix-strata-files"})
+                        return
+                    xdg = shutil.which("xdg-open")
+                    if xdg:
+                        ok = srv_ref._spawn("xdg-open", [xdg, str(vp.parent)])
+                        self._send_json(HTTPStatus.OK, {"ok": ok, "via": "xdg-open"})
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": False, "error": "No file manager available"})
+                    return
+
+                if route == "/api/open-mpv":
+                    mpv = shutil.which("mpv")
+                    if not mpv:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "mpv not installed"})
+                        return
+                    ok = srv_ref._spawn("mpv", [mpv, "--force-window=immediate", str(vp)])
+                    self._send_json(HTTPStatus.OK, {"ok": ok})
+                    return
+
+                if route == "/api/trash":
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    res = move_to_trash(vp, home=use_home)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if route == "/api/capture-frame":
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    time_s = float(body.get("time_s") or 0.0)
+                    res = capture_video_frame(vp, time_s=time_s, home=use_home)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if route == "/api/convert-gif":
+                    use_home = None if srv_ref.home == Path.home().resolve() else srv_ref.home
+                    res = convert_video_to_gif(
+                        vp,
+                        start_s=float(body.get("start_s") or 0.0),
+                        duration_s=float(body.get("duration_s") or 12.0),
+                        width=int(body.get("width") or 800),
+                        fps=int(body.get("fps") or 12),
+                        home=use_home,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+        class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = _ReuseThreadingHTTPServer(("127.0.0.1", self.requested_port), _Handler)
+        self.bound_port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+        self._thread.start()
+        return f"http://127.0.0.1:{self.bound_port}/"
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+
+
+# --- GTK4 + WebKitGTK 6.0 Desktop Window ---
+
+
+if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
+
+    class AwnixMediaViewerApp(Gtk.Application):
+        def __init__(self, args: argparse.Namespace, *, local_url: str, server: MediaViewerServer) -> None:
+            super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.args = args
+            self.local_url = local_url
+            self.server = server
+            self.win: Optional[Gtk.ApplicationWindow] = None
+            self.webview: Optional[Any] = None
+            self._is_fullscreen = False
+            self._last_theme_mtime = -1.0
+
+        def handle_window_action(self, action: str) -> bool:
+            def _run() -> bool:
+                if self.win is None:
+                    return False
+                if action == "fullscreen":
+                    self.win.fullscreen()
+                    self._is_fullscreen = True
+                elif action == "unfullscreen":
+                    self.win.unfullscreen()
+                    self._is_fullscreen = False
+                elif action == "toggle-fullscreen":
+                    if self._is_fullscreen:
+                        self.win.unfullscreen()
+                        self._is_fullscreen = False
+                    else:
+                        self.win.fullscreen()
+                        self._is_fullscreen = True
+                elif action == "close":
+                    self.win.close()
+                return False
+
+            GLib.idle_add(_run)
+            return True
+
+        def do_activate(self) -> None:
+            if self.win is not None:
+                self.win.present()
+                return
+
+            theme = load_active_darkglass_theme()
+            self._last_theme_mtime = float(theme.get("mtime") or 0.0)
+
+            win = Gtk.ApplicationWindow(application=self)
+            title = APP_TITLE
+            if self.server.initial_file is not None:
+                title = f"{self.server.initial_file.name} — {APP_TITLE}"
+            win.set_title(title)
+            win.set_default_size(1280, 820)
+
+            cache_root = Path.home() / ".cache" / "awnix" / "media-viewer-webkit"
+            data_root = Path.home() / ".local" / "share" / "awnix" / "media-viewer-webkit"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            data_root.mkdir(parents=True, exist_ok=True)
+
+            session = WebKit.NetworkSession.new(str(data_root), str(cache_root))
+            settings = WebKit.Settings()
+            settings.set_enable_javascript(True)
+            settings.set_enable_webgl(False)
+            settings.set_enable_media(True)
+            settings.set_enable_media_stream(False)
+            settings.set_media_playback_requires_user_gesture(False)
+            settings.set_enable_smooth_scrolling(True)
+            settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.ALWAYS)
+
+            webview = WebKit.WebView(network_session=session, settings=settings)
+            rgba = Gdk.RGBA()
+            if rgba.parse(str(theme.get("bg_deep") or "#040303")):
+                webview.set_background_color(rgba)
+            webview.set_hexpand(True)
+            webview.set_vexpand(True)
+
+            win.set_child(webview)
+            self.win = win
+            self.webview = webview
+            self.server.on_window_action = self.handle_window_action
+
+            def _watch_theme() -> bool:
+                if self.webview is None:
+                    return False
+                th = load_active_darkglass_theme()
+                mt = float(th.get("mtime") or 0.0)
+                if mt != self._last_theme_mtime:
+                    self._last_theme_mtime = mt
+                    payload = json.dumps(th)
+                    js = f"window.dispatchEvent(new CustomEvent('media:theme', {{ detail: {payload} }}));"
+                    try:
+                        self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
+                    except Exception:
+                        pass
+                return True
+
+            GLib.timeout_add(2500, _watch_theme)
+            webview.load_uri(self.local_url)
+            win.present()
+
+        def do_shutdown(self) -> None:
+            self.server.stop()
+            Gtk.Application.do_shutdown(self)
+
+
+# --- Self-Test & CLI ---
+
+
+def run_self_test() -> int:
+    import urllib.error
+    import urllib.request
+
+    with tempfile.TemporaryDirectory(prefix="awnix-media-viewer-test-") as td:
+        tmp = Path(td)
+        shots = tmp / "Pictures" / "Screenshots"
+        recs = tmp / "Videos" / "Recordings"
+        shots.mkdir(parents=True)
+        recs.mkdir(parents=True)
+
+        # Minimal valid 1x1 PNG (67 bytes)
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03"
+            b"\x08\x02\x00\x00\x00\xd0\x9d\x2d\x8a\x00\x00\x00\x0cIDATx\x9cc``\x00\x00\x00\x04\x00\x01"
+            b"\x0b\xe7\x02\x9d\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        img_p = shots / "sample-shot.png"
+        img_p.write_bytes(png_bytes)
+
+        vid_bytes = bytes(range(256)) * 16  # 4096 bytes for Range testing
+        vid_p = recs / "sample-clip.mp4"
+        vid_p.write_bytes(vid_bytes)
+
+        launched: List[Tuple[str, List[str]]] = []
+        srv = MediaViewerServer(
+            port=0,
+            home=tmp,
+            initial_file=img_p,
+            allowed_roots=[tmp],
+            on_launch_tool=lambda lbl, argv: (launched.append((lbl, argv)) or True),
+        )
+        base = srv.start().rstrip("/")
+        try:
+            def _req(method: str, path: str, body: Any = None, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Any, bytes]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Content-Type": "application/json"} if data is not None else {}
+                if headers:
+                    hdrs.update(headers)
+                req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=hdrs)
+                try:
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        return resp.status, resp.headers, resp.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.headers, exc.read()
+
+            # 1. Health & HTML
+            c, _, b = _req("GET", "/health")
+            assert c == 200 and json.loads(b)["ok"] is True
+            c, h, b = _req("GET", "/")
+            assert c == 200 and "text/html" in h.get("Content-Type", "") and b"Aither Media Viewer" in b
+
+            # 2. Gallery & Meta & Siblings
+            c, _, b = _req("GET", "/api/gallery?tab=screenshots")
+            gal = json.loads(b)
+            assert c == 200 and gal["counts"]["screenshots"] == 1 and gal["counts"]["recordings"] == 1
+
+            c, _, b = _req("GET", f"/api/meta?path={urllib.parse.quote(str(img_p))}")
+            meta = json.loads(b)
+            assert c == 200 and meta["width"] == 2 and meta["height"] == 3 and meta["kind"] == "image"
+
+            c, _, b = _req("GET", f"/api/siblings?path={urllib.parse.quote(str(img_p))}")
+            sib = json.loads(b)
+            assert c == 200 and sib["index"] == 0 and len(sib["items"]) == 1
+
+            # 3. HTTP 206 Partial Content Range streaming
+            c, h, b = _req("GET", f"/media?path={urllib.parse.quote(str(vid_p))}", headers={"Range": "bytes=100-199"})
+            assert c == 206, f"Expected 206, got {c}"
+            assert h.get("Content-Range") == f"bytes 100-199/{len(vid_bytes)}"
+            assert h.get("Accept-Ranges") == "bytes"
+            assert b == vid_bytes[100:200]
+
+            # Open-ended Range
+            c, h, b = _req("GET", f"/media?path={urllib.parse.quote(str(vid_p))}", headers={"Range": "bytes=4000-"})
+            assert c == 206 and b == vid_bytes[4000:]
+
+            # Suffix Range
+            c, h, b = _req("GET", f"/media?path={urllib.parse.quote(str(vid_p))}", headers={"Range": "bytes=-32"})
+            assert c == 206 and b == vid_bytes[-32:]
+
+            # Unsatisfiable Range -> 416
+            c, _, _ = _req("GET", f"/media?path={urllib.parse.quote(str(vid_p))}", headers={"Range": "bytes=99999-100000"})
+            assert c == 416
+
+            # 4. Security: path traversal, /etc/passwd, cross-origin rejected with 403
+            c, _, _ = _req("GET", "/media?path=/etc/passwd")
+            assert c == 403
+            c, _, _ = _req("GET", f"/media?path={urllib.parse.quote(str(shots) + '/../../etc/passwd')}")
+            assert c == 403
+            c, _, _ = _req("POST", "/api/trash", {"path": str(img_p)}, headers={"Origin": "https://evil.example"})
+            assert c == 403
+            c, _, _ = _req("POST", "/api/trash", {"path": str(img_p)}, headers={"Sec-Fetch-Site": "cross-site"})
+            assert c == 403
+
+            # 5. Safe XDG Trash
+            c, _, b = _req("POST", "/api/trash", {"path": str(img_p)})
+            assert c == 200 and json.loads(b)["ok"] is True and not img_p.exists()
+            assert (tmp / ".local" / "share" / "Trash" / "files" / "sample-shot.png").is_file()
+        finally:
+            srv.stop()
+
+    print("awnix-media-viewer --self-test: PASS")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="awnix-media-viewer",
+        description="Native AitherOS Dark Glass Media Player, Image Viewer & Gallery.",
+    )
+    ap.add_argument("target", nargs="?", default="", help="Optional media file or file:// URI to open")
+    ap.add_argument("--gallery", action="store_true", help="Open directly in Gallery view")
+    ap.add_argument("--tab", default="screenshots", choices=("screenshots", "recordings", "videos"), help="Initial Gallery tab")
+    ap.add_argument("--port", type=int, default=0, help="Loopback HTTP port (0 = ephemeral)")
+    ap.add_argument("--serve-only", action="store_true", help="Run loopback media server without GTK window")
+    ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 + WebKitGTK 6.0 + media tool availability")
+    ap.add_argument("--self-test", action="store_true", help="Run non-GUI loopback HTTP 206 + security + gallery self-test")
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.check_runtime:
+        tools = {t: bool(shutil.which(t)) for t in ("ffmpeg", "ffprobe", "mpv", "swappy", "wl-copy", "gio")}
+        if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
+            print(
+                f"OK: WebKit {WebKit.get_major_version()}.{WebKit.get_minor_version()} + "
+                f"GTK4 Aither Media Viewer ready (tools={','.join(k for k, v in tools.items() if v)})"
+            )
+            return 0
+        err = _WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR or "GTK4/WebKitGTK 6.0 unavailable"
+        print(f"UNAVAILABLE: {err}", file=sys.stderr)
+        return 1
+
+    initial_file: Optional[Path] = None
+    if args.target and not args.gallery:
+        norm = normalize_input_path(args.target)
+        cand = Path(norm).expanduser()
+        if cand.is_file():
+            initial_file = cand.resolve()
+
+    srv = MediaViewerServer(
+        port=args.port,
+        initial_file=initial_file,
+        initial_tab=args.tab,
+    )
+    local_url = srv.start()
+
+    if args.serve_only:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "url": local_url,
+                    "port": srv.bound_port,
+                    "initial_file": str(initial_file or ""),
+                }
+            ),
+            flush=True,
+        )
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.stop()
+        return 0
+
+    if not (_GTK_AVAILABLE and _WEBKIT_AVAILABLE):
+        srv.stop()
+        # Clean graceful fallback if WebKitGTK 6.0 is missing on a minimal host
+        if initial_file is not None:
+            kind = classify_media_kind(initial_file)
+            if kind in ("video", "audio") and shutil.which("mpv"):
+                os.execvp("mpv", ["mpv", "--force-window=immediate", str(initial_file)])
+            if kind == "image" and shutil.which("imv"):
+                os.execvp("imv", ["imv", str(initial_file)])
+        print(f"awnix-media-viewer requires GTK4 + WebKitGTK 6.0: {_WEBKIT_IMPORT_ERROR or _GTK_IMPORT_ERROR}", file=sys.stderr)
+        return 2
+
+    app = AwnixMediaViewerApp(args, local_url=local_url, server=srv)
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(app.quit))
+        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(app.quit))
+    except ValueError:
+        pass
+    try:
+        return int(app.run([]))
+    finally:
+        srv.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

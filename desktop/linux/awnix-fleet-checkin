@@ -103,6 +103,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-layout-mode",
     "awnix-magnify",
     "awnix-manual",
+    "awnix-media-viewer",
     "awnix-mesh-pill",
     "awnix-mission-control",
     "awnix-mission-control-server",
@@ -291,12 +292,116 @@ AWZEAL_SPECIALIST_LORAS: Tuple[Dict[str, Any], ...] = (
 )
 
 
+MEDIA_VIEWER_DESKTOP_ID = "awnix-media-viewer.desktop"
+MEDIA_VIEWER_MIME_TYPES: Tuple[str, ...] = (
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "video/x-matroska",
+)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sync_media_viewer_mime_defaults(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Idempotently register awnix-media-viewer.desktop as default XDG handler for images & videos."""
+    desktop_file = home / ".local" / "share" / "applications" / MEDIA_VIEWER_DESKTOP_ID
+    if not desktop_file.is_file():
+        return {"status": "skipped_not_installed", "updated": [], "desktop": MEDIA_VIEWER_DESKTOP_ID}
+
+    mimeapps = home / ".config" / "mimeapps.list"
+    existing_text = ""
+    if mimeapps.is_file():
+        try:
+            existing_text = mimeapps.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            existing_text = ""
+
+    lines = existing_text.splitlines()
+    out_lines: List[str] = []
+    in_defaults = False
+    saw_defaults = False
+    seen_mimes: set[str] = set()
+    updated: List[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_defaults:
+                for mt in MEDIA_VIEWER_MIME_TYPES:
+                    if mt not in seen_mimes:
+                        out_lines.append(f"{mt}={MEDIA_VIEWER_DESKTOP_ID}")
+                        seen_mimes.add(mt)
+                        updated.append(mt)
+            in_defaults = stripped == "[Default Applications]"
+            if in_defaults:
+                saw_defaults = True
+            out_lines.append(line)
+            continue
+
+        if in_defaults and "=" in stripped and not stripped.startswith("#"):
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key in MEDIA_VIEWER_MIME_TYPES:
+                seen_mimes.add(key)
+                if val != MEDIA_VIEWER_DESKTOP_ID:
+                    out_lines.append(f"{key}={MEDIA_VIEWER_DESKTOP_ID}")
+                    updated.append(key)
+                else:
+                    out_lines.append(line)
+                continue
+        out_lines.append(line)
+
+    if in_defaults:
+        for mt in MEDIA_VIEWER_MIME_TYPES:
+            if mt not in seen_mimes:
+                out_lines.append(f"{mt}={MEDIA_VIEWER_DESKTOP_ID}")
+                seen_mimes.add(mt)
+                updated.append(mt)
+
+    if not saw_defaults:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append("[Default Applications]")
+        for mt in MEDIA_VIEWER_MIME_TYPES:
+            out_lines.append(f"{mt}={MEDIA_VIEWER_DESKTOP_ID}")
+            updated.append(mt)
+
+    new_text = "\n".join(out_lines) + "\n"
+    if updated and not dry_run:
+        mimeapps.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mimeapps.parent / f".{mimeapps.name}.tmp.{os.getpid()}"
+        tmp.write_bytes(new_text.encode("utf-8"))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, mimeapps)
+        if home.resolve() == Path.home().resolve():
+            runner = run_cmd or _default_run_cmd
+            if shutil.which("xdg-mime"):
+                runner(["xdg-mime", "default", MEDIA_VIEWER_DESKTOP_ID, *MEDIA_VIEWER_MIME_TYPES], timeout=8)
+            if shutil.which("update-desktop-database"):
+                runner(["update-desktop-database", str(home / ".local" / "share" / "applications")], timeout=8)
+
+    return {
+        "status": "updated" if updated else "up_to_date",
+        "updated": updated,
+        "desktop": MEDIA_VIEWER_DESKTOP_ID,
+        "mimeapps": str(mimeapps),
+    }
 
 
 def sync_awdive(
@@ -3325,6 +3430,10 @@ def run_checkin(
     for dname in awdive_sync.get("changed") or []:
         changed_files.append(dname)
 
+    media_mime_sync = sync_media_viewer_mime_defaults(h, dry_run=dry_run, run_cmd=run_cmd)
+    if media_mime_sync.get("updated"):
+        changed_files.append("mimeapps.list")
+
     packs_sync, skills_sync = sync_tenant_packs_and_skills(
         h,
         cfg,
@@ -3385,6 +3494,7 @@ def run_checkin(
         "bootc": bootc_lane,
         "awzeal_loras": lora_sync,
         "awdive": awdive_sync,
+        "media_mime_defaults": media_mime_sync,
         "awsettings_pull": awsettings_pull,
     }
 
