@@ -41,8 +41,11 @@ def _load_mod(name: str, path: Path):
 def test_hearth_presets_and_theme_studio_aliases():
     presets = json.loads(PRESETS_JSON.read_text(encoding="utf-8"))
     assert "hearth" in presets["presets"]
-    assert presets["presets"]["hearth"]["accent"].lower() == "#52e5a8"
-    assert presets["presets"]["hearth"]["accentSecondary"].lower() == "#5cc8ff"
+    assert presets["presets"]["hearth"]["accent"].lower() == "#f4a261"
+    assert presets["presets"]["hearth"]["accentSecondary"].lower() == "#e07a5f"
+    # Distinct per-mode accents: Hearth warm amber != UprizeOS emerald != AitherOS cyan
+    assert presets["presets"]["hearth"]["accent"].lower() != presets["presets"]["uprizeos"]["accent"].lower()
+    assert presets["presets"]["hearth"]["accent"].lower() != presets["presets"]["obsidian"]["accent"].lower()
 
     studio = _load_mod("awnix_theme_studio_hearth", THEME_STUDIO)
     tmap = studio.get_theme_map()
@@ -77,7 +80,7 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     assert res_h["ui_shell"] == "hearth"
     assert res_h["theme_preset"] == "hearth"
     assert res_h["brand"] == "Hearth"
-    assert res_h["accent"].lower() == "#52e5a8"
+    assert res_h["accent"].lower() == "#f4a261"
 
     live_dg = json.loads((th_dir / "darkglass-live.json").read_text(encoding="utf-8"))
     assert live_dg["ui_shell"] == "hearth"
@@ -87,7 +90,8 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     hypr_ov = (tmp_path / ".config" / "hypr" / "conf.d" / "99-awnix-theme.conf").read_text(encoding="utf-8")
     assert "rounding = 14" in hypr_ov
     assert "gaps_in = 8" in hypr_ov
-    assert "border_size = 2" in hypr_ov
+    assert "border_size = 1" in hypr_ov
+    assert "f4a261" in hypr_ov
 
     wb_cfg = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
     assert wb_cfg["custom/menu"]["format"] == "✿ Hearth"
@@ -150,18 +154,35 @@ def test_os_overlay_and_web_hologram_dnd_opt_in(tmp_path: Path):
     ad.converge_desk_headless_config(home=tmp_path)
     assert json.loads(cast_p.read_text(encoding="utf-8"))["overlay"]["doNotDisturb"] is False
 
-    # Overlay theme loading & actions
+    # Overlay theme loading & actions + Desk/sidepanel filtering
     th_dir = tmp_path / ".config" / "awnix" / "theme"
     th_dir.mkdir(parents=True)
-    (th_dir / "darkglass-live.json").write_text(json.dumps({"ui_shell": "hearth", "accent": "#52e5a8", "kicker_brand": "HEARTH"}), encoding="utf-8")
+    (th_dir / "darkglass-live.json").write_text(json.dumps({"ui_shell": "hearth", "accent": "#f4a261", "kicker_brand": "HEARTH"}), encoding="utf-8")
     loaded = ov.load_active_overlay_theme(home=tmp_path)
     assert loaded["ui_shell"] == "hearth"
     assert loaded["kicker_glyph"] == "✿"
+    assert ov._is_overlay_or_chrome_window({"class": "Desk", "initialTitle": "AitherOS Aitheros Online", "title": "AitherOS — AI that runs on hardware you own"}) is True
+    assert ov._is_overlay_or_chrome_window({"class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "title": "awconnect"}) is True
+    assert ov._is_overlay_or_chrome_window({"class": "antigravity", "title": "My Workspace"}) is False
     assert ov.resolve_overlay_action("web.overlay", home=tmp_path)[-2:] == ["overlay", "web"]
     assert ov.resolve_overlay_action("shell.switch", {"target": "hearth"}, home=tmp_path)[-2:] == ["hearth", "--open"]
 
     r = subprocess.run([sys.executable, str(OS_OVERLAY), "--self-test"], capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
+
+
+def test_theme_studio_writes_hypr_dropin_and_clears_green_lockin(tmp_path: Path):
+    studio = _load_mod("awnix_theme_studio_dropin", THEME_STUDIO)
+    (tmp_path / ".config" / "hypr" / "conf.d").mkdir(parents=True)
+    (tmp_path / ".config" / "awnix" / "theme").mkdir(parents=True)
+    (tmp_path / ".config" / "Desk").mkdir(parents=True)
+    (tmp_path / ".aither").mkdir(parents=True)
+    res = studio.apply_theme("tokyo-night", home=tmp_path, rt_dir=tmp_path, live_reload=False, async_bg=False)
+    assert res["ok"] is True
+    dropin = (tmp_path / ".config" / "hypr" / "conf.d" / "99-awnix-theme.conf").read_text(encoding="utf-8")
+    assert "7aa2f7" in dropin
+    assert "52e5a8" not in dropin
+    assert "border_size = 1" in dropin
 
 
 def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
@@ -185,5 +206,8 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
     assert "awnix-hearth-desktop" in FLEET_CHECKIN.read_text(encoding="utf-8")
     assert "awnix-os-overlay" in FLEET_CHECKIN.read_text(encoding="utf-8")
     assert "Aitheros Online" in CORE_APPS_CONF.read_text(encoding="utf-8")
+    assert "initialTitle:^(.*Aitheros Online.*)$" in CORE_APPS_CONF.read_text(encoding="utf-8")
+    assert "move 0 0" in CORE_APPS_CONF.read_text(encoding="utf-8")
     assert "aither-desktop overlay toggle" in CORE_APPS_CONF.read_text(encoding="utf-8")
     assert "Aitheros Online" in UNIFIED_SHELL_CONF.read_text(encoding="utf-8")
+    assert "initialTitle:^(.*Aitheros Online.*)$" in UNIFIED_SHELL_CONF.read_text(encoding="utf-8")

@@ -212,3 +212,38 @@ def test_awconnect_shares_primary_chromium_profile_for_http_sidepanel(monkeypatc
     assert sm._needs_isolated_awconnect_profile("chrome-extension://hlmfknhcfhjjngckfpacgleffckpmphe/sidepanel.html") is True
     monkeypatch.setattr(sm, "_chromium_has_awconnect", lambda: True)
     assert sm._needs_isolated_awconnect_profile("chrome-extension://hlmfknhcfhjjngckfpacgleffckpmphe/sidepanel.html") is False
+
+
+def test_copilot_session_returns_local_tokens_only_on_same_origin_and_wires_desk_sso_shim(tmp_path: Path):
+    af = _write_auth(tmp_path)
+    (tmp_path / "daemon-token").write_text("dtok_local_123\n", encoding="utf-8")
+    (tmp_path / "harness_token").write_text("htok_local_456\n", encoding="utf-8")
+    nonce = "secret-nonce-xyz"
+
+    # Unverified request MUST NOT leak local tokens
+    unauth = mc._copilot_session_response({"Host": "127.0.0.1:9446"}, expected_nonce=nonce, auth_path=af)
+    assert unauth == {"authenticated": True, "token": None}
+    assert "adk_token" not in unauth
+    assert "harness_token" not in unauth
+
+    # Verified same-origin + nonce gets bearer + local adk/harness tokens
+    ok = mc._copilot_session_response(
+        {
+            "Host": "127.0.0.1:9446",
+            "Sec-Fetch-Site": "same-origin",
+            "Cookie": f"awnix_copilot_nonce={nonce}",
+        },
+        expected_nonce=nonce,
+        auth_path=af,
+    )
+    assert ok["token"] == "tok_test_device_flow_123"
+    assert ok["adk_token"] == "dtok_local_123"
+    assert ok["harness_token"] == "htok_local_456"
+
+    # Injected HTML shim exposes chrome.identity.aitherDeskSession and hydrates awc_auth / awc_adk_token
+    html_out = mc._inject_copilot_chrome_shim(b"<html><head><title>x</title></head><body></body></html>").decode("utf-8")
+    assert "aitherDeskSession" in html_out
+    assert "/api/copilot-session" in html_out
+    assert "awc_adk_token" in html_out
+    assert "awc_auth" in html_out
+    assert 'launchWebAuthFlow: function(){ return Promise.reject(new Error("standalone-app")); }' not in html_out

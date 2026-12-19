@@ -248,6 +248,47 @@ def _probe_port(port: int, timeout: float = 0.12) -> bool:
         return False
 
 
+def _format_window_label(cls: str, title: str) -> str:
+    """Produce a concise, readable pill label without mid-word truncation."""
+    cl = cls.strip().lower()
+    t = " ".join(title.split()).strip()
+    friendly = {
+        "antigravity": "Antigravity",
+        "awnix-awsh": "Terminal",
+        "foot": "Terminal",
+        "chromium-browser": "Browser",
+        "google-chrome": "Browser",
+        "firefox": "Firefox",
+        "awnix-strata-files": "Files",
+        "code": "VS Code",
+    }
+    base = friendly.get(cl)
+    if base and (not t or len(t) > 18):
+        return base
+    if len(t) <= 18:
+        return t or base or cls or "Window"
+    cut = t[:17].rsplit(" ", 1)[0]
+    return (cut if len(cut) >= 6 else t[:17]).rstrip(" -·:") + "…"
+
+
+def _is_overlay_or_chrome_window(cl: Dict[str, Any]) -> bool:
+    cls = str(cl.get("class") or "").strip().lower()
+    title = str(cl.get("title") or "").strip().lower()
+    init_title = str(cl.get("initialTitle") or "").strip().lower()
+    if cls in ("waybar", ""):
+        return True
+    if cls == "desk" and (
+        title in ("aither", "aitheros", "aither spirit")
+        or "aitheros online" in init_title
+        or "aitheros online" in title
+        or title.startswith("aitheros —")
+    ):
+        return True
+    if "copilot_sidepanel" in cls or "embed_taskbar" in cls:
+        return True
+    return False
+
+
 def collect_overlay_snapshot() -> Dict[str, Any]:
     """Collect live Hyprland windows, local services, and open awdesk decision count."""
     windows: List[Dict[str, Any]] = []
@@ -262,15 +303,16 @@ def collect_overlay_snapshot() -> Dict[str, Any]:
                 ws_id = int((cl.get("workspace") or {}).get("id") or 0)
                 if ws_id < 0:
                     continue
-                cls = str(cl.get("class") or "")
-                title = str(cl.get("title") or cls or "Window").strip()
-                if cls.lower() in ("waybar", "desk") and title.lower() in ("aither", "aitheros", "aither spirit"):
+                if _is_overlay_or_chrome_window(cl):
                     continue
+                cls = str(cl.get("class") or "")
+                raw_title = str(cl.get("title") or cls or "Window").strip()
                 addr = str(cl.get("address") or "")
                 windows.append({
                     "address": addr,
                     "class": cls,
-                    "title": title[:22],
+                    "title": _format_window_label(cls, raw_title),
+                    "full_title": raw_title,
                     "workspace": ws_id,
                     "active": addr == active_addr,
                 })
@@ -381,6 +423,7 @@ if _GTK_AVAILABLE:
             self.expanded: bool = bool(start_expanded)
             self.visible: bool = True
             self.theme: Dict[str, Any] = load_active_overlay_theme()
+            self._theme_mtime: float = THEME_LIVE_PATH.stat().st_mtime if THEME_LIVE_PATH.is_file() else 0.0
             self.snapshot: Dict[str, Any] = collect_overlay_snapshot()
             self.win: Optional[Gtk.ApplicationWindow] = None
             self.css_provider: Optional[Gtk.CssProvider] = None
@@ -404,88 +447,102 @@ if _GTK_AVAILABLE:
             muted = t.get("muted", "#64748b")
             return f"""
             window {{ background: transparent; color: {fg}; font-family: "Inter", "Noto Sans", sans-serif; }}
-            .ov-root {{ padding: 0 18px 10px 18px; }}
+            .ov-root {{ padding: 6px 14px 10px 14px; }}
             .ov-drawer {{
-                background: {_hex_rgba(bg, 0.90)};
-                border: 1px solid {_hex_rgba(acc, 0.34)};
-                border-radius: 18px;
-                padding: 16px 18px;
-                margin-bottom: 10px;
-                box-shadow: 0 16px 44px rgba(0, 0, 0, 0.58);
+                background: {_hex_rgba(bg, 0.94)};
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-top: 2px solid {_hex_rgba(acc, 0.65)};
+                border-radius: 16px;
+                padding: 14px 16px;
+                margin-top: 8px;
+                box-shadow: 0 18px 46px rgba(0, 0, 0, 0.64);
             }}
             .ov-dock {{
-                background: {_hex_rgba(bg, 0.88)};
-                border: 1px solid {_hex_rgba(acc, 0.36)};
+                background: {_hex_rgba(bg, 0.90)};
+                border: 1px solid rgba(255, 255, 255, 0.13);
                 border-radius: 999px;
-                padding: 6px 10px;
-                box-shadow: 0 10px 34px rgba(0, 0, 0, 0.56);
+                padding: 4px 8px;
+                box-shadow: 0 10px 30px rgba(0, 0, 0, 0.56);
             }}
             .ov-orb {{
-                background: linear-gradient(135deg, {_hex_rgba(acc, 0.28)}, {_hex_rgba(alt, 0.24)});
-                border: 1px solid {_hex_rgba(acc, 0.72)};
+                background: linear-gradient(135deg, {_hex_rgba(acc, 0.22)}, {_hex_rgba(alt, 0.18)});
+                border: 1px solid {_hex_rgba(acc, 0.52)};
                 border-radius: 999px;
                 color: {acc};
-                font-size: 16px;
+                font-size: 14px;
                 font-weight: 800;
-                min-width: 38px;
-                min-height: 38px;
+                min-width: 32px;
+                min-height: 32px;
                 padding: 0;
             }}
             .ov-orb:hover {{ background: {acc}; color: {bg}; }}
             .ov-prompt-box {{
                 background: {_hex_rgba(surf, 0.92)};
-                border: 1px solid {_hex_rgba(acc, 0.28)};
+                border: 1px solid rgba(255, 255, 255, 0.11);
                 border-radius: 999px;
-                padding: 2px 6px 2px 14px;
+                padding: 2px 5px 2px 12px;
             }}
-            .ov-prompt {{
+            .ov-prompt-box:focus-within {{
+                border-color: {_hex_rgba(acc, 0.58)};
+            }}
+            entry.ov-prompt,
+            entry.ov-prompt:focus,
+            entry.ov-prompt:focus-within,
+            entry.ov-prompt text {{
                 background: transparent;
+                background-image: none;
                 border: none;
                 box-shadow: none;
+                outline: none;
+                outline-width: 0;
+                outline-style: none;
                 color: {fg};
                 font-size: 12px;
-                min-width: 240px;
-                min-height: 30px;
+                min-width: 220px;
+                min-height: 26px;
+                padding: 0;
             }}
             .ov-go {{
-                background: {_hex_rgba(acc, 0.22)};
-                border: 1px solid {_hex_rgba(acc, 0.58)};
+                background: {_hex_rgba(acc, 0.18)};
+                border: 1px solid {_hex_rgba(acc, 0.45)};
                 border-radius: 999px;
                 color: {acc};
                 font-weight: 800;
-                min-width: 28px;
-                min-height: 28px;
+                min-width: 24px;
+                min-height: 24px;
                 padding: 0;
             }}
             .ov-go:hover {{ background: {acc}; color: {bg}; }}
             .ov-win-pill {{
-                background: {_hex_rgba(surf, 0.82)};
+                background: {_hex_rgba(surf, 0.80)};
                 border: 1px solid rgba(255, 255, 255, 0.09);
                 border-radius: 999px;
-                padding: 4px 11px;
+                padding: 3px 10px;
                 color: {fg};
                 font-size: 11px;
                 font-weight: 600;
+                min-height: 26px;
             }}
-            .ov-win-pill:hover {{ border-color: {_hex_rgba(acc, 0.55)}; background: {_hex_rgba(acc, 0.14)}; }}
+            .ov-win-pill:hover {{ border-color: {_hex_rgba(acc, 0.48)}; background: {_hex_rgba(acc, 0.12)}; }}
             .ov-win-pill.active {{
-                background: {_hex_rgba(acc, 0.18)};
-                border-color: {_hex_rgba(acc, 0.72)};
+                background: {_hex_rgba(acc, 0.14)};
+                border-color: {_hex_rgba(acc, 0.52)};
                 color: {acc};
             }}
             .ov-tool {{
-                background: {_hex_rgba(surf, 0.84)};
-                border: 1px solid rgba(255, 255, 255, 0.10);
+                background: {_hex_rgba(surf, 0.80)};
+                border: 1px solid rgba(255, 255, 255, 0.09);
                 border-radius: 999px;
-                padding: 5px 11px;
+                padding: 3px 10px;
                 color: {fg};
                 font-size: 11px;
                 font-weight: 600;
+                min-height: 26px;
             }}
-            .ov-tool:hover {{ border-color: {_hex_rgba(acc, 0.65)}; color: {acc}; }}
+            .ov-tool:hover {{ border-color: {_hex_rgba(acc, 0.55)}; color: {acc}; }}
             .ov-tool.accent {{
-                background: {_hex_rgba(acc, 0.18)};
-                border-color: {_hex_rgba(acc, 0.72)};
+                background: {_hex_rgba(acc, 0.16)};
+                border-color: {_hex_rgba(acc, 0.55)};
                 color: {acc};
             }}
             .ov-kicker {{ color: {acc}; font-size: 11px; font-weight: 800; letter-spacing: 0.12em; }}
@@ -497,7 +554,7 @@ if _GTK_AVAILABLE:
                 border-radius: 12px;
                 padding: 8px 11px;
             }}
-            .ov-tile:hover {{ border-color: {_hex_rgba(acc, 0.65)}; background: {_hex_rgba(acc, 0.12)}; }}
+            .ov-tile:hover {{ border-color: {_hex_rgba(acc, 0.60)}; background: {_hex_rgba(acc, 0.12)}; }}
             .ov-tile-t {{ color: {fg}; font-size: 12px; font-weight: 700; }}
             .ov-tile-s {{ color: {muted}; font-size: 10px; }}
             """
@@ -643,9 +700,10 @@ if _GTK_AVAILABLE:
             LayerShell.set_layer(win, LayerShell.Layer.TOP)
             LayerShell.set_exclusive_zone(win, 0)
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
-            # Anchor bottom only so everything above the floating hologram stays 100% click-through!
-            LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, True)
-            LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, 4)
+            # Anchor TOP-CENTER below the 32px Waybar (Dynamic Island style) so it NEVER covers
+            # bottom app composer/input bars (Antigravity, browsers, terminals) or collides with the MMO Hotbar!
+            LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
+            LayerShell.set_margin(win, LayerShell.Edge.TOP, 6)
 
             css = Gtk.CssProvider()
             self.css_provider = css
@@ -660,9 +718,9 @@ if _GTK_AVAILABLE:
             root.add_css_class("ov-root")
             root.set_halign(Gtk.Align.CENTER)
 
-            # Expandable floating aitherium.com/os Stage Drawer
+            # Expandable floating aitherium.com/os Stage Drawer (slides DOWN below the top pill)
             rev = Gtk.Revealer()
-            rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+            rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
             rev.set_transition_duration(160)
             rev.set_reveal_child(self.expanded)
             self.drawer_revealer = rev
@@ -747,10 +805,9 @@ if _GTK_AVAILABLE:
 
             drawer.append(shelves)
             rev.set_child(drawer)
-            root.append(rev)
 
-            # Floating Signature aitherium.com/os Bottom Hologram Dock
-            dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            # Floating Signature Top-Center Hologram Island Dock (dock sits above the SLIDE_DOWN drawer)
+            dock = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             dock.add_css_class("ov-dock")
             dock.set_halign(Gtk.Align.CENTER)
 
@@ -767,6 +824,7 @@ if _GTK_AVAILABLE:
             pentry = Gtk.Entry()
             pentry.add_css_class("ov-prompt")
             pentry.set_placeholder_text("Ask Aither or build anything locally…")
+            pentry.set_can_focus(True)
             self.prompt_entry = pentry
             pgo = Gtk.Button(label="↑")
             pgo.add_css_class("ov-go")
@@ -790,15 +848,15 @@ if _GTK_AVAILABLE:
             pgo.connect("clicked", _submit_bar)
 
             # Live native Hyprland window pills
-            win_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            win_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             self.win_strip = win_strip
             dock.append(win_strip)
 
-            # Right quick tools
+            # Right quick tools (clear compact labels instead of cryptic blank circles)
             for t_lbl, t_act, t_tip in (
-                ("◉", "voice.toggle", "Toggle Aither Voice (Alt+V)"),
-                ("◎", "awdive.toggle", "Toggle awdive Screen Agent (Ctrl+Space)"),
-                ("↗", "web.overlay", "Raise live aitherium.com/os/?mode=overlay web hologram"),
+                ("◉ Voice", "voice.toggle", "Toggle Aither Voice (Alt+V)"),
+                ("◎ Drive", "awdive.toggle", "Toggle awdive Screen Agent (Ctrl+Space)"),
+                ("↗ Web OS", "web.overlay", "Raise live aitherium.com/os/?mode=overlay web hologram"),
             ):
                 tb = Gtk.Button(label=t_lbl)
                 tb.add_css_class("ov-tool")
@@ -820,8 +878,11 @@ if _GTK_AVAILABLE:
             dock.append(hide_btn)
 
             root.append(dock)
+            root.append(rev)
             win.set_child(root)
             self.win = win
+            # Avoid auto-focusing the text entry on open (no stray focus ring until user clicks the prompt)
+            orb_btn.grab_focus()
 
             key_ctrl = Gtk.EventControllerKey.new()
             key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -845,6 +906,13 @@ if _GTK_AVAILABLE:
             def _refresh() -> bool:
                 if not self.visible:
                     return True
+                try:
+                    cur_mt = THEME_LIVE_PATH.stat().st_mtime if THEME_LIVE_PATH.is_file() else 0.0
+                    if cur_mt > self._theme_mtime + 1e-6:
+                        self._theme_mtime = cur_mt
+                        self._apply_css()
+                except OSError:
+                    pass
                 def _worker() -> None:
                     snap = collect_overlay_snapshot()
                     def _apply() -> bool:

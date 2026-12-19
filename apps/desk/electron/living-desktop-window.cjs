@@ -938,6 +938,10 @@ function createWindow() {
 
   // Keep the overlay inside the aitherium family; anything else goes to the system
   // browser instead of hijacking the overlay surface.
+  // Preserve stable window title on Linux so Hyprland transparent/noblur windowrules never drop off.
+  if (process.platform === "linux") {
+    win.on("page-title-updated", (event) => event.preventDefault());
+  }
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isAitheriumFamily(url)) return chatPopout.openHandlerAnswer(url, popoutBase());
     void shell.openExternal(url);

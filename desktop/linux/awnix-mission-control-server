@@ -8689,6 +8689,56 @@ _COPILOT_CHROME_SHIM_TAG = """<script id="awnix-copilot-chrome-shim">
       }
     };
   }
+  var _sessCache = null;
+  var _sessInflight = null;
+  function _parseExpMs(expStr){
+    if (typeof expStr === "number" && expStr > 0) return expStr > 1e12 ? expStr : expStr * 1000;
+    if (typeof expStr === "string" && expStr) {
+      var ms = Date.parse(expStr);
+      if (!isNaN(ms) && ms > 0) return ms;
+    }
+    return Date.now() + 24 * 3600 * 1000;
+  }
+  function _seedFromSession(d, targetArea){
+    if (!d || typeof d !== "object" || !targetArea) return;
+    var toSet = {};
+    if (typeof d.adk_token === "string" && d.adk_token) toSet.awc_adk_token = d.adk_token;
+    if (typeof d.harness_token === "string" && d.harness_token) toSet.awc_harness_token = d.harness_token;
+    if (typeof d.token === "string" && d.token) {
+      var u = (d.user && typeof d.user === "object") ? d.user : {};
+      var uname = String(u.username || u.email || u.id || "");
+      toSet.awc_auth = {
+        user_bearer: d.token,
+        expires_at: _parseExpMs(d.expires_at),
+        source: "desk",
+        user: {
+          id: String(u.id || u.user_id || ""),
+          username: uname,
+          display_name: String(u.display_name || u.name || uname || "Aither User"),
+          tenant_slug: String(u.tenant_slug || u.tenant_id || "")
+        }
+      };
+    }
+    if (Object.keys(toSet).length) { try { targetArea.set(toSet); } catch(_) {} }
+  }
+  function fetchLocalSession(force){
+    if (!force && _sessCache) return Promise.resolve(_sessCache);
+    if (!force && _sessInflight) return _sessInflight;
+    var p = fetch("/api/copilot-session", { credentials: "same-origin", cache: "no-store" })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){
+        if (d && typeof d === "object") {
+          _sessCache = d;
+          _seedFromSession(d, c.storage && c.storage.local);
+        }
+        return d || {};
+      })
+      .catch(function(){ return {}; })
+      .finally(function(){ if (_sessInflight === p) _sessInflight = null; });
+    _sessInflight = p;
+    return p;
+  }
+  window.__AWNIX_COPILOT_FETCH_SESSION__ = fetchLocalSession;
   if (!c.storage || !c.storage.local) {
     var onChanged = mkEvent();
     var localArea = mkArea(window.localStorage, "awnix_copilot_local:", "local", onChanged);
@@ -8698,6 +8748,24 @@ _COPILOT_CHROME_SHIM_TAG = """<script id="awnix-copilot-chrome-shim">
     if (!c.storage.session) c.storage.session = sessArea;
     if (!c.storage.sync) c.storage.sync = localArea;
     if (!c.storage.onChanged) c.storage.onChanged = onChanged;
+    var _bootReady = Promise.race([
+      fetchLocalSession(false),
+      new Promise(function(res){ setTimeout(function(){ res({}); }, 800); })
+    ]);
+    var _origLocalGet = localArea.get;
+    localArea.get = function(keys, cb){
+      var needBoot = false;
+      if (keys == null) needBoot = true;
+      else if (typeof keys === "string") needBoot = (keys === "awc_auth" || keys === "awc_adk_token" || keys === "awc_harness_token");
+      else if (Array.isArray(keys)) needBoot = keys.some(function(k){ return k === "awc_auth" || k === "awc_adk_token" || k === "awc_harness_token"; });
+      else if (typeof keys === "object") needBoot = ("awc_auth" in keys || "awc_adk_token" in keys || "awc_harness_token" in keys);
+      if (needBoot && !_sessCache) {
+        return _bootReady.then(function(){ return _origLocalGet(keys, cb); });
+      }
+      return _origLocalGet(keys, cb);
+    };
+  } else {
+    fetchLocalSession(false);
   }
   if (!c.runtime) c.runtime = {};
   if (!c.runtime.id) c.runtime.id = "awnix-local-copilot";
@@ -8739,10 +8807,23 @@ _COPILOT_CHROME_SHIM_TAG = """<script id="awnix-copilot-chrome-shim">
     getAll: function(cb){ if (typeof cb === "function") cb([]); return Promise.resolve([]); },
     onFocusChanged: mkEvent()
   };
+  var _aitherDeskSession = function(){
+    var fn = window.__AWNIX_COPILOT_FETCH_SESSION__;
+    if (typeof fn !== "function") return Promise.resolve({});
+    return fn(true).then(function(d){
+      if (d && typeof d.token === "string" && d.token) {
+        return { token: d.token, user: d.user || null, expires_at: d.expires_at || null };
+      }
+      return {};
+    });
+  };
   if (!c.identity) c.identity = {
     getRedirectURL: function(p){ return window.location.origin + "/copilot/" + String(p || "").replace(/^\\/+/, ""); },
-    launchWebAuthFlow: function(){ return Promise.reject(new Error("standalone-app")); }
-  };
+    aitherDeskSession: _aitherDeskSession,
+    launchWebAuthFlow: function(){ return Promise.reject(new Error("Sign in once via Workspace menu -> Sign In (or run adk login)")); }
+  }; else if (!c.identity.aitherDeskSession) {
+    try { c.identity.aitherDeskSession = _aitherDeskSession; } catch(_) {}
+  }
   if (!c.alarms) c.alarms = { create: function(){}, clear: function(){ return Promise.resolve(true); }, onAlarm: mkEvent() };
   if (!c.cookies) c.cookies = { get: function(){ return Promise.resolve(null); }, getAll: function(){ return Promise.resolve([]); } };
   if (!c.management) c.management = { getSelf: function(){ return Promise.resolve({ id: "awnix-local-copilot", installType: "normal" }); } };
@@ -8790,12 +8871,35 @@ def _read_copilot_auth(auth_path: Optional[Path] = None) -> Dict[str, Any]:
                     expires_at = expires_at or ad.get("expires_at")
     except Exception:
         tok = None
-    return {
+    adk_token: Optional[str] = None
+    harness_token: Optional[str] = None
+    try:
+        dt_p = af.parent / "daemon-token"
+        if dt_p.is_file():
+            raw_dt = dt_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_dt:
+                adk_token = raw_dt
+    except Exception:
+        adk_token = None
+    try:
+        ht_p = af.parent / "harness_token"
+        if ht_p.is_file():
+            raw_ht = ht_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_ht:
+                harness_token = raw_ht
+    except Exception:
+        harness_token = None
+    res: Dict[str, Any] = {
         "authenticated": bool(tok),
         "token": tok,
         "user": user_obj,
         "expires_at": expires_at,
     }
+    if adk_token:
+        res["adk_token"] = adk_token
+    if harness_token:
+        res["harness_token"] = harness_token
+    return res
 
 
 def _extract_cookie(cookie_header: str, name: str) -> str:
