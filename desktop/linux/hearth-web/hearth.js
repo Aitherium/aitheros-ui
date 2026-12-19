@@ -92,6 +92,7 @@
     composerMode: "grow", // "grow" | "drive" | "guide"
     driveOptimistic: null, // { state, label, expiresAt }
     focusedCardId: null,
+    expandedCardId: null,
     busyGrowing: false,
     headlineOverride: null,
     headlineTimer: null,
@@ -122,6 +123,7 @@
     rightRail: document.getElementById("right-rail"),
     leafList: document.getElementById("leaf-list"),
     devicesList: document.getElementById("devices-list"),
+    focusBackdrop: document.getElementById("focus-backdrop"),
     cardsStage: document.getElementById("cards-stage"),
     meshStage: document.getElementById("mesh-stage"),
     meshSeedSummary: document.getElementById("mesh-seed-summary"),
@@ -551,6 +553,83 @@
     spawnShockwave(soil.x, soil.y, 150, anim.theme.pri);
   }
 
+  function replaySeedIntro() {
+    collapseExpandedCard();
+    const sc = effectiveScene();
+    const ff = anim.firefly;
+    ff.trail = [];
+    ff.x = anim.w * 0.72;
+    ff.y = Math.max(96, anim.h * 0.24);
+    triggerFireflyPlanting();
+
+    if (sc === "mesh") {
+      setScene(state.cards.length ? "cards" : "seed");
+    }
+
+    if (state.cards.length > 0) {
+      anim.stemGrow = 0.04;
+      anim.constructions = [];
+      setTemporaryHeadline("It starts with a seed.", 1600);
+      setTimeout(() => {
+        if (state.cards.length > 0 && effectiveScene() === "cards") {
+          setTemporaryHeadline("Agents build what you ask for.", 2600);
+        }
+      }, 1500);
+      dom.cardsStage.querySelectorAll(".hearth-card").forEach((el) => {
+        el.classList.remove("materialized");
+        el.classList.add("constructing");
+      });
+      state.cards.forEach((card, idx) => {
+        triggerSwarmBuildForCard(card.id, 620 + idx * 140);
+      });
+    } else {
+      setTemporaryHeadline("It starts with a seed.", 2800);
+    }
+  }
+
+  function applyExpandedCardState() {
+    const expId = state.expandedCardId;
+    const sc = effectiveScene();
+    const hasExpanded = Boolean(expId && sc === "cards" && state.cards.some((c) => c.id === expId));
+    if (!hasExpanded) {
+      state.expandedCardId = null;
+    }
+    if (dom.focusBackdrop) {
+      dom.focusBackdrop.hidden = !hasExpanded;
+    }
+    dom.cardsStage.querySelectorAll(".hearth-card").forEach((el) => {
+      const cid = el.dataset.cardId;
+      const isExp = hasExpanded && cid === state.expandedCardId;
+      el.classList.toggle("expanded", isExp);
+      el.classList.toggle("dimmed", hasExpanded && !isExp);
+      const expBtn = el.querySelector('[data-act="expand"]');
+      if (expBtn) {
+        expBtn.textContent = isExp ? "⤡" : "⤢";
+        expBtn.title = isExp ? "Collapse back to grid (Esc)" : "Focus & expand space (double-click header)";
+      }
+    });
+    layoutCardsInStage();
+  }
+
+  function expandCard(cardId) {
+    const cid = cardId || (state.cards[0] && state.cards[0].id);
+    if (!cid || !state.cards.some((c) => c.id === cid)) return;
+    if (effectiveScene() !== "cards") {
+      setScene("cards");
+    }
+    state.expandedCardId = state.expandedCardId === cid ? null : cid;
+    state.focusedCardId = state.expandedCardId;
+    applyExpandedCardState();
+    renderLeftRail();
+  }
+
+  function collapseExpandedCard() {
+    if (!state.expandedCardId) return;
+    state.expandedCardId = null;
+    applyExpandedCardState();
+    renderLeftRail();
+  }
+
   // --- Auto-Layout & Drag Coordinates for Interactive Cards ---
   function computeAutoRect(index, total, stageW, stageH) {
     const count = Math.max(1, Math.min(9, total));
@@ -596,6 +675,23 @@
     cards.forEach((card, idx) => {
       const el = dom.cardsStage.querySelector(`.hearth-card[data-card-id="${CSS.escape(card.id)}"]`);
       if (!el) return;
+      if (state.expandedCardId === card.id) {
+        const ew = Math.round(Math.min(680, Math.max(360, stageRect.width * 0.72)));
+        const eh = Math.round(Math.min(500, Math.max(320, stageRect.height * 0.78)));
+        const eleft = Math.round(Math.max(8, (stageRect.width - ew) / 2));
+        const etop = Math.round(Math.max(6, (stageRect.height - eh) / 2));
+        el.style.left = `${eleft}px`;
+        el.style.top = `${etop}px`;
+        el.style.width = `${ew}px`;
+        el.style.height = `${eh}px`;
+        anim.cardRects.set(card.id, {
+          x: stageRect.left + eleft,
+          y: stageRect.top + etop,
+          w: ew,
+          h: eh,
+        });
+        return;
+      }
       const auto = computeAutoRect(idx, cards.length, stageRect.width, stageRect.height);
       let left = auto.x;
       let top = auto.y;
@@ -1183,7 +1279,7 @@
     let origTop = 0;
 
     handleEl.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button")) return;
+      if (e.button !== 0 || e.target.closest("button") || state.expandedCardId === card.id) return;
       dragging = true;
       startX = e.clientX;
       startY = e.clientY;
@@ -1212,6 +1308,9 @@
       try {
         handleEl.releasePointerCapture(e.pointerId);
       } catch (_) {}
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) < 4) {
+        return;
+      }
       const stageRect = dom.cardsStage.getBoundingClientRect();
       const left = parseFloat(cardEl.style.left || "0");
       const top = parseFloat(cardEl.style.top || "0");
@@ -1293,20 +1392,34 @@
       }
 
       const pipColor = state.activeTheme === "aitheros" ? anim.theme.hexPri : (card.accent || anim.theme.hexPri);
+      const isExp = state.expandedCardId === card.id;
       const head = document.createElement("div");
       head.className = "card-head";
       head.innerHTML = `
-        <span class="card-accent-pip" style="background:${escapeHtml(pipColor)}"></span>
-        <span class="card-title">${escapeHtml(card.title)}</span>
-        <span class="card-metric-badge" hidden></span>
-        <div class="card-actions">
-          <button type="button" class="card-act-btn card-drive-btn" data-act="drive" title="Ask Drive / Guide to help with ${escapeHtml(card.title)}">◎</button>
-          <button type="button" class="card-act-btn" data-act="popout" title="Open full dynamic app window">↗</button>
-          <button type="button" class="card-act-btn" data-act="prune" title="Remove ${escapeHtml(card.title)}">×</button>
+        <div class="card-head-top">
+          <span class="card-accent-pip" style="background:${escapeHtml(pipColor)}"></span>
+          <span class="card-title" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</span>
+          <div class="card-actions">
+            <button type="button" class="card-act-btn" data-act="expand" title="${isExp ? "Collapse back to grid (Esc)" : "Focus & expand space (double-click header)"}">${isExp ? "⤡" : "⤢"}</button>
+            <button type="button" class="card-act-btn card-drive-btn" data-act="drive" title="Ask Drive / Guide to help with ${escapeHtml(card.title)}">◎</button>
+            <button type="button" class="card-act-btn" data-act="popout" title="Open full dynamic app window">↗</button>
+            <button type="button" class="card-act-btn" data-act="prune" title="Remove ${escapeHtml(card.title)}">×</button>
+          </div>
+        </div>
+        <div class="card-head-meta">
+          <span class="card-metric-badge" hidden></span>
         </div>
       `;
 
       const badgeEl = head.querySelector(".card-metric-badge");
+      head.addEventListener("dblclick", (e) => {
+        if (e.target.closest("button")) return;
+        expandCard(card.id);
+      });
+      head.querySelector('[data-act="expand"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        expandCard(card.id);
+      });
       head.querySelector('[data-act="drive"]').addEventListener("click", (e) => {
         e.stopPropagation();
         const mode = e.shiftKey ? "drive" : "guide";
@@ -1341,7 +1454,7 @@
       attachCardDrag(card, cardEl, head);
     });
 
-    layoutCardsInStage();
+    applyExpandedCardState();
 
     newlyAddedIds.forEach((cid, i) => {
       triggerSwarmBuildForCard(cid, i * 160);
@@ -1555,6 +1668,9 @@
     const res = await api(`/api/spaces/${encodeURIComponent(cardId)}`, { method: "DELETE" });
     if (res && res.ok && res.state) {
       delete state.spaces[cardId];
+      if (state.expandedCardId === cardId) {
+        state.expandedCardId = null;
+      }
       state.cards = res.state.cards || [];
       state.scene = res.state.scene || (state.cards.length ? "cards" : "seed");
       renderScene([]);
@@ -1922,6 +2038,7 @@
       ff.y = lerp(ff.startY, -40, p);
       if (ff.prog >= 1) {
         ff.mode = "idle";
+        ff.trail = [];
       }
     } else if (showInSeed) {
       ff.mode = "drift";
@@ -2445,6 +2562,7 @@
       if (cmd === "plant-starters") plantStarters();
       else if (cmd === "auto-arrange") tidyLayout();
       else if (cmd === "swarm-pulse") triggerSwarmPulse();
+      else if (cmd === "replay-intro") replaySeedIntro();
       else if (cmd === "reset-seed") resetToEmptySeed();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
       return;
@@ -2527,9 +2645,19 @@
     }
   });
 
+  if (dom.focusBackdrop) {
+    dom.focusBackdrop.addEventListener("click", () => {
+      collapseExpandedCard();
+    });
+  }
+
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !dom.localPopover.hidden) {
-      togglePopover(false);
+    if (e.key === "Escape") {
+      if (state.expandedCardId) {
+        collapseExpandedCard();
+      } else if (!dom.localPopover.hidden) {
+        togglePopover(false);
+      }
     }
   });
 
@@ -2541,18 +2669,28 @@
       applyShellProfile(detail.shell_profile);
     }
     if (cmd === "scene" && detail.arg) {
+      collapseExpandedCard();
       setScene(String(detail.arg).toLowerCase());
     } else if (cmd === "grow" && detail.arg) {
+      collapseExpandedCard();
       hydrateFromServer(true);
       if (state.cards.length <= 1) triggerFireflyPlanting();
       setTemporaryHeadline("Agents build what you ask for.", 2600);
     } else if (cmd === "plant-starters") {
+      collapseExpandedCard();
       hydrateFromServer(true);
       triggerFireflyPlanting();
     } else if (cmd === "reset") {
+      collapseExpandedCard();
       state.cards = [];
       state.scene = "seed";
       renderScene([]);
+    } else if (cmd === "expand" || cmd === "focus") {
+      expandCard(String(detail.arg || "").trim());
+    } else if (cmd === "collapse") {
+      collapseExpandedCard();
+    } else if (cmd === "replay-intro") {
+      replaySeedIntro();
     } else if (cmd === "focus-prompt") {
       dom.promptInput.focus();
     } else if (cmd === "reload") {

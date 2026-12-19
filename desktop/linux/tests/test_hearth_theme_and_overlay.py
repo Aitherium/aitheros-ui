@@ -987,3 +987,89 @@ def test_drive_four_mode_shell_parity_and_self_heal(tmp_path: Path, monkeypatch)
     assert ad._match_daemon_argv(["/usr/bin/python3", "/tmp/awnix-hearth-desktop", "--grow", "recipes"], "awnix-hearth-desktop") is False
     assert ad._match_daemon_argv(["bash", "-lc", "echo awnix-hearth-desktop"], "awnix-hearth-desktop") is False
     assert ad._match_daemon_argv(["/usr/bin/python3", "-m", "pytest", "test_hearth.py"], "awnix-hearth-desktop") is False
+
+
+def test_p0_uprize_stage_telemetry_hearth_focus_replay_and_awdive_integrations(tmp_path: Path, monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    # 1. UprizeOS Spatial /api/stage + /api/telemetry + cross-origin 403 + --self-test
+    up = _load_mod("awnix_uprize_p0_test", UPRIZE_DESKTOP)
+    assert up.resolve_bridge_action("shell.switch", {"target": "hearth"}, home=tmp_path)[-2:] == ["stage", "hearth"]
+    assert up.resolve_bridge_action("shell.switch", {"target": "aitheros"}, home=tmp_path)[-2:] == ["stage", "aitheros"]
+
+    dispatched_stages = []
+    monkeypatch.setattr(
+        up,
+        "dispatch_stage_switch",
+        lambda body, **kw: (
+            (dispatched_stages.append(body.get("stage")) or {"ok": True, "stage": body.get("stage"), "launched": True})
+            if isinstance(body, dict) and body.get("stage") in ("hearth", "aitheros", "uprizeos", "zen")
+            else {"ok": False, "error": f"Invalid stage: {body}"}
+        ),
+    )
+
+    up_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    up_base = up_srv.start().rstrip("/")
+    try:
+        def _up_req(method: str, path: str, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if data is not None else {}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(f"{up_base}{path}", data=data, method=method, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        code, tel_res = _up_req("GET", "/api/telemetry")
+        assert code == 200 and tel_res["ok"] is True
+        tel_body = tel_res.get("telemetry") or tel_res
+        assert "drive" in tel_body
+
+        code, st_res = _up_req("POST", "/api/stage", {"stage": "hearth"})
+        assert code == 200 and st_res["ok"] is True
+        assert dispatched_stages == ["hearth"]
+
+        code, _ = _up_req("POST", "/api/stage", {"stage": "bogus-stage"})
+        assert code == 400
+
+        code, _ = _up_req("POST", "/api/stage", {"stage": "hearth"}, headers={"Origin": "https://evil.example"})
+        assert code == 403
+        code, _ = _up_req("POST", "/api/stage", {"stage": "hearth"}, headers={"Sec-Fetch-Site": "cross-site"})
+        assert code == 403
+    finally:
+        up_srv.stop()
+
+    r_up_st = subprocess.run([sys.executable, str(UPRIZE_DESKTOP), "--self-test"], capture_output=True, text=True, check=False)
+    assert r_up_st.returncode == 0, r_up_st.stderr
+
+    # 2. Hearth unclipped headers + Focus-Expand + Replay Seed Intro (#30 P1)
+    hd = _load_mod("awnix_hearth_p1_polish_test", HEARTH_DESKTOP)
+    assert hd.parse_args(["--expand", "first"]).expand == "first"
+    assert hd.parse_args(["--collapse"]).collapse is True
+    assert hd.parse_args(["--replay-intro"]).replay_intro is True
+
+    hw_html = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
+    hw_css = (HEARTH_WEB_DIR / "hearth.css").read_text(encoding="utf-8")
+    hw_js = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
+    assert "focus-backdrop" in hw_html
+    assert "Replay Seed Intro" in hw_html
+    assert ".card-head-top" in hw_css and ".card-head-meta" in hw_css
+    assert "replaySeedIntro" in hw_js
+
+    # 3. Live awdive :9452 5/5 integrations check (when daemon is running locally)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9452/status", timeout=1.5) as resp:
+            aw_st = json.loads(resp.read().decode("utf-8"))
+        if aw_st.get("ok"):
+            integ = aw_st.get("integrations") or {}
+            assert integ.get("online_count") == 5, f"Expected 5/5 integrations, got {integ}"
+            assert integ.get("total_services") == 5
+            assert (integ.get("services_online") or {}).get("awsh_agent") is True
+            vurl = str(aw_st.get("vision_url") or "")
+            assert "127.0.0.1:10000" in vurl or "127.0.0.1:8150" in vurl
+    except OSError:
+        pass

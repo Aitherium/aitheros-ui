@@ -352,7 +352,26 @@ input[type="number"] {
   background: currentColor;
 }
 
-/* Interactive Cards Canvas Stage */
+/* Interactive Cards Canvas Stage + Focus-Expand Backdrop */
+.focus-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: rgba(4, 3, 4, 0.72);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  animation: backdrop-fade-in 0.24s ease forwards;
+}
+
+.focus-backdrop[hidden] {
+  display: none !important;
+}
+
+@keyframes backdrop-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .cards-stage {
   position: absolute;
   top: 8px;
@@ -360,6 +379,7 @@ input[type="number"] {
   left: 284px;
   right: 218px;
   pointer-events: none;
+  z-index: 46;
 }
 
 .cards-stage[hidden] {
@@ -376,8 +396,8 @@ input[type="number"] {
   border-radius: 15px;
   box-shadow: var(--shadow-oled), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   overflow: hidden;
-  transition: box-shadow 0.22s ease, border-color 0.28s ease, background 0.35s ease, opacity 0.32s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: left, top, transform, opacity;
+  transition: left 0.30s cubic-bezier(0.22, 1, 0.36, 1), top 0.30s cubic-bezier(0.22, 1, 0.36, 1), width 0.30s cubic-bezier(0.22, 1, 0.36, 1), height 0.30s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.28s ease, background 0.35s ease, opacity 0.28s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: left, top, width, height, transform, opacity;
 }
 
 .hearth-card:hover,
@@ -385,6 +405,37 @@ input[type="number"] {
   background: var(--card-bg-hover);
   border-color: rgba(var(--glow-rgb), 0.58);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.85), 0 0 26px rgba(var(--accent-rgb), 0.14);
+}
+
+.hearth-card.expanded {
+  z-index: 50 !important;
+  background: var(--card-bg-hover);
+  border-color: rgba(var(--glow-rgb), 0.78);
+  box-shadow: 0 32px 86px rgba(0, 0, 0, 0.94), 0 0 42px rgba(var(--accent-rgb), 0.22);
+}
+
+.hearth-card.dimmed {
+  opacity: 0.22;
+  pointer-events: none;
+}
+
+.hearth-card.expanded .card-head {
+  cursor: default;
+  padding: 15px 18px 10px 18px;
+}
+
+.hearth-card.expanded .card-title {
+  font-size: 16px;
+}
+
+.hearth-card.expanded .card-body {
+  padding: 14px 18px 16px 18px;
+  gap: 10px;
+}
+
+.hearth-card.expanded .study-cell,
+.hearth-card.expanded .workout-tile {
+  height: 40px;
 }
 
 .hearth-card.dragging {
@@ -420,15 +471,33 @@ input[type="number"] {
 
 .card-head {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 13px 8px 14px;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px 8px 13px;
   cursor: grab;
   border-bottom: 1px solid rgba(var(--accent-rgb), 0.10);
 }
 
 .card-head:active {
   cursor: grabbing;
+}
+
+.card-head-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.card-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 14px;
+}
+
+.card-head-meta:empty {
+  display: none;
 }
 
 .card-accent-pip {
@@ -440,10 +509,12 @@ input[type="number"] {
 
 .card-title {
   flex: 1 1 auto;
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-bright);
   letter-spacing: -0.01em;
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -457,24 +528,29 @@ input[type="number"] {
   background: rgba(var(--accent-rgb), 0.12);
   border: 1px solid rgba(var(--accent-rgb), 0.26);
   border-radius: 999px;
-  padding: 2px 7px;
+  padding: 1.5px 8px;
   flex: 0 0 auto;
+}
+
+.card-metric-badge[hidden] {
+  display: none !important;
 }
 
 .card-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  flex: 0 0 auto;
 }
 
 .card-act-btn {
-  width: 22px;
-  height: 22px;
+  width: 21px;
+  height: 21px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1;
   display: inline-flex;
   align-items: center;

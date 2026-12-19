@@ -111,6 +111,7 @@ NATIVE_BRIDGE_INJECT_JS = """
     voice() { return invoke("awdive.voice", {}); },
     stopDrive() { return invoke("awdive.stop", {}); },
     toggleDrive() { return invoke("awdive.toggle", {}); },
+    switchStage(stage) { return invoke("shell.switch", { target: String(stage || "") }); },
   });
 })();
 """
@@ -402,11 +403,15 @@ def resolve_bridge_action(
         return [str(lbin / "awnix-radial"), "--rings"]
 
     if act == "shell.switch":
-        target = str(p.get("target") or "").strip().lower()
-        if target in ("aitheros", "hearth", "uprizeos"):
-            return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
-        if target == "zen":
-            return [str(lbin / "aither-desktop"), "set-layout", "zen"]
+        target = str(p.get("target") or p.get("stage") or "").strip().lower()
+        if target in ("hearth", "home", "seed", "family"):
+            return [str(lbin / "aither-desktop"), "stage", "hearth"]
+        if target in ("aitheros", "pro", "classic", "expanded"):
+            return [str(lbin / "aither-desktop"), "stage", "aitheros"]
+        if target in ("uprizeos", "uprize", "spatial", "3d"):
+            return [str(lbin / "aither-desktop"), "stage", "uprizeos"]
+        if target in ("zen", "minimal"):
+            return [str(lbin / "aither-desktop"), "stage", "zen"]
         return None
     if act == "overlay.toggle":
         return [str(lbin / "aither-desktop"), "overlay", "toggle"]
@@ -550,6 +555,110 @@ def dispatch_awdive_request(
         if argv and _spawn_detached(argv):
             return {"ok": True, "via": "cli", "action": act, "argv": argv}
         return {"ok": False, "action": act, "error": "awdive daemon unreachable"}
+
+
+_STAGE_ALIASES: Dict[str, str] = {
+    "hearth": "hearth",
+    "home": "hearth",
+    "seed": "hearth",
+    "family": "hearth",
+    "aitheros": "aitheros",
+    "pro": "aitheros",
+    "classic": "aitheros",
+    "expanded": "aitheros",
+    "uprizeos": "uprizeos",
+    "uprize": "uprizeos",
+    "spatial": "uprizeos",
+    "3d": "uprizeos",
+    "zen": "zen",
+    "minimal": "zen",
+}
+
+_TELEMETRY_MOD: Any = None
+_TELEMETRY_MOD_TRIED: bool = False
+
+
+def _load_hearth_telemetry_module() -> Any:
+    """Lazy-load sibling awnix_hearth_telemetry.py for unified live Drive & mesh telemetry."""
+    global _TELEMETRY_MOD, _TELEMETRY_MOD_TRIED
+    if _TELEMETRY_MOD_TRIED:
+        return _TELEMETRY_MOD
+    _TELEMETRY_MOD_TRIED = True
+    sdir = Path(__file__).resolve().parent
+    for cand in (
+        sdir / "awnix_hearth_telemetry.py",
+        Path.home() / ".local" / "bin" / "awnix_hearth_telemetry.py",
+        Path("/usr/share/awnix/desktop/awnix_hearth_telemetry.py"),
+    ):
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("_awnix_uprize_hearth_tel", str(cand))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["_awnix_uprize_hearth_tel"] = mod
+                    spec.loader.exec_module(mod)
+                    _TELEMETRY_MOD = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def collect_uprize_telemetry(*, force: bool = False) -> Dict[str, Any]:
+    """Return live Drive, service, and mesh telemetry via awnix_hearth_telemetry.py (with fast fallback)."""
+    mod = _load_hearth_telemetry_module()
+    if mod is not None:
+        fn = getattr(mod, "collect_hearth_telemetry", None)
+        if callable(fn):
+            try:
+                data = fn(force=force)
+                if isinstance(data, dict):
+                    out = dict(data)
+                    out.setdefault("ok", True)
+                    if not isinstance(out.get("drive"), dict):
+                        out["drive"] = fetch_awdive_status()
+                    return out
+            except Exception:
+                pass
+    drv = fetch_awdive_status()
+    return {
+        "ok": True,
+        "source": "uprize_fallback",
+        "drive": drv,
+        "services": {
+            "awdive": {
+                "name": "awdive",
+                "port": drv.get("port", 9452),
+                "up": bool(drv.get("up")),
+                "healthy": bool(drv.get("up")),
+                "detail": str(drv.get("state") or "offline"),
+            },
+        },
+        "ts": round(time.time(), 2),
+    }
+
+
+def dispatch_stage_switch(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+) -> Dict[str, Any]:
+    """Switch desktop progression stage (hearth|aitheros|uprizeos|zen) via aither-desktop stage."""
+    raw_target = str(body.get("stage") or body.get("target") or body.get("shell") or "").strip().lower()
+    resolved = _STAGE_ALIASES.get(raw_target)
+    if not resolved:
+        return {"ok": False, "error": f"unsupported stage: {raw_target or '(empty)'}"}
+    h = home or Path.home()
+    ad_bin = h / ".local" / "bin" / "aither-desktop"
+    if not ad_bin.is_file():
+        sib = Path(__file__).resolve().parent / "aither-desktop"
+        if sib.is_file():
+            ad_bin = sib
+    argv = [str(ad_bin), "stage", resolved]
+    spawn_fn = spawner if spawner is not None else _spawn_detached
+    ok = bool(spawn_fn(argv))
+    return {"ok": ok, "stage": resolved, "argv": argv}
 
 
 def collect_os_snapshot() -> Dict[str, Any]:
@@ -750,6 +859,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--check-runtime",
         action="store_true",
         help="Verify GTK4 + Gtk4LayerShell (+ optional WebKit 6.0) availability and exit",
+    )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run headless bridge, /api/stage, /api/drive, and /api/telemetry self-tests and exit",
     )
     return ap.parse_args(argv)
 
@@ -1180,6 +1294,10 @@ class UprizeLocalWebServer:
                 if path_clean == "/api/drive/status":
                     self._send_json({"ok": True, **fetch_awdive_status()})
                     return
+                if path_clean == "/api/telemetry":
+                    force_tel = "force=1" in (parsed.query or "")
+                    self._send_json(collect_uprize_telemetry(force=force_tel))
+                    return
                 if path_clean == "/api/uprize/bootstrap":
                     self._send_text(
                         "#!/usr/bin/env sh\nset -eu\ngit clone --depth 1 https://github.com/Aitherium/uprizeos.git \"$HOME/occupysaas-dev/uprizeos\" || true\ncd \"$HOME/occupysaas-dev/uprizeos\" && npm install && npm run dev\n"
@@ -1234,8 +1352,9 @@ class UprizeLocalWebServer:
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 origin = (self.headers.get("Origin") or "").strip()
-                if parsed.path == "/api/drive":
-                    if origin and not is_trusted_bridge_origin(origin):
+                sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if parsed.path in ("/api/drive", "/api/stage"):
+                    if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
                         return
                     length = int(self.headers.get("Content-Length") or 0)
@@ -1248,7 +1367,10 @@ class UprizeLocalWebServer:
                     if not isinstance(body, dict):
                         self._send_json({"ok": False, "error": "JSON object required"}, code=400)
                         return
-                    res = dispatch_awdive_request(body)
+                    if parsed.path == "/api/stage":
+                        res = dispatch_stage_switch(body)
+                    else:
+                        res = dispatch_awdive_request(body)
                     self._send_json(res, code=200 if res.get("ok") else 400)
                     return
                 if parsed.path != "/api/uprize/generate-ui":
@@ -2077,8 +2199,106 @@ if _WEBKIT_AVAILABLE:
             Gtk.Application.do_shutdown(self)
 
 
+def run_self_test() -> int:
+    """Headless self-test covering bridge allowlist, Drive/Stage/Telemetry endpoints, and 403 origin guards."""
+    checks: Dict[str, Any] = {}
+    all_ok = True
+
+    # 1. Bridge actions + origin allowlist
+    try:
+        assert is_trusted_bridge_origin("http://127.0.0.1:47940/") is True
+        assert is_trusted_bridge_origin("https://uprize.aitherium.com/") is True
+        assert is_trusted_bridge_origin("https://evil.example.com/") is False
+        assert resolve_bridge_action("shell.exec", {"cmd": "rm -rf /"}) is None
+        assert resolve_bridge_action("awdive.drive", {"prompt": "open terminal"})[1:] == ["run", "open terminal"]
+        assert resolve_bridge_action("awdive.guide", {"prompt": "show settings"})[1:] == ["guide", "show settings"]
+        assert resolve_bridge_action("awdive.voice", {})[1:] == ["voice"]
+        assert resolve_bridge_action("awdive.stop", {})[1:] == ["stop"]
+        assert resolve_bridge_action("shell.switch", {"target": "hearth"})[1:] == ["stage", "hearth"]
+        assert resolve_bridge_action("shell.switch", {"target": "aitheros"})[1:] == ["stage", "aitheros"]
+        assert resolve_bridge_action("shell.switch", {"target": "uprizeos"})[1:] == ["stage", "uprizeos"]
+        assert resolve_bridge_action("shell.switch", {"target": "zen"})[1:] == ["stage", "zen"]
+        captured: List[List[str]] = []
+        for stg in ("hearth", "aitheros", "uprizeos", "zen"):
+            r_stg = dispatch_stage_switch({"stage": stg}, spawner=lambda a: (captured.append(a), True)[1])
+            assert r_stg["ok"] is True and r_stg["stage"] == stg and r_stg["argv"][1:] == ["stage", stg]
+        assert dispatch_stage_switch({"stage": "evil"}, spawner=lambda _a: True)["ok"] is False
+        checks["bridge_and_stage"] = {"ok": True, "stages": len(captured)}
+    except Exception as exc:
+        checks["bridge_and_stage"] = {"ok": False, "error": str(exc)}
+        all_ok = False
+
+    # 2. Ephemeral loopback server: /health, /api/telemetry, /api/drive/status, /api/drive, /api/stage + 403 guards
+    srv = UprizeLocalWebServer(web_dir=resolve_local_web_dir(), port=0)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(base + "health", timeout=2.0) as r:
+            hj = json.loads(r.read().decode("utf-8"))
+            assert hj["ok"] is True
+        with urllib.request.urlopen(base + "api/telemetry", timeout=3.0) as r:
+            tj = json.loads(r.read().decode("utf-8"))
+            assert isinstance(tj.get("drive"), dict)
+        with urllib.request.urlopen(base + "api/drive/status", timeout=2.0) as r:
+            dj = json.loads(r.read().decode("utf-8"))
+            assert dj["ok"] is True and "state" in dj
+        # Loopback POST /api/drive {"action": "status"} -> 200
+        req_ok = urllib.request.Request(
+            base + "api/drive",
+            data=json.dumps({"action": "status"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base.rstrip("/")},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=2.0) as r:
+            rj = json.loads(r.read().decode("utf-8"))
+            assert rj["ok"] is True and rj["action"] == "status"
+        # Cross-origin POST /api/drive and /api/stage -> 403
+        for ep, payload in (
+            ("api/drive", {"action": "status"}),
+            ("api/stage", {"stage": "hearth"}),
+        ):
+            bad_req = urllib.request.Request(
+                base + ep,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example.com"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=2.0)
+                raise AssertionError(f"Expected 403 on cross-origin POST /{ep}")
+            except urllib.error.HTTPError as he:
+                assert he.code == 403
+        # Invalid stage -> 400
+        bad_stage = urllib.request.Request(
+            base + "api/stage",
+            data=json.dumps({"stage": "unknown_shell"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": base.rstrip("/")},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_stage, timeout=2.0)
+            raise AssertionError("Expected 400 on invalid stage")
+        except urllib.error.HTTPError as he:
+            assert he.code == 400
+        checks["loopback_api"] = {
+            "ok": True,
+            "web_ready": bool(hj.get("web_ready")),
+            "drive_up": bool((tj.get("drive") or {}).get("up")),
+            "drive_state": str((tj.get("drive") or {}).get("state") or "offline"),
+        }
+    except Exception as exc:
+        checks["loopback_api"] = {"ok": False, "error": str(exc)}
+        all_ok = False
+    finally:
+        srv.stop()
+
+    print(json.dumps({"ok": all_ok, "checks": checks}, indent=2))
+    return 0 if all_ok else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    if getattr(args, "self_test", False):
+        return run_self_test()
     if args.scene:
         sc = args.scene.strip().lower()
         _send_control_cmd(f"scene {sc}")

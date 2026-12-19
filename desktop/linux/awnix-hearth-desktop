@@ -1827,6 +1827,12 @@ if _WEBKIT_AVAILABLE:
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("reset"), False)[1])
             elif cmd == "focus-prompt":
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("focus-prompt"), False)[1])
+            elif cmd in ("expand", "focus"):
+                GLib.idle_add(lambda a=arg: (self._dispatch_js_cmd("expand", a), False)[1])
+            elif cmd == "collapse":
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("collapse"), False)[1])
+            elif cmd == "replay-intro":
+                GLib.idle_add(lambda: (self._dispatch_js_cmd("replay-intro"), False)[1])
             elif cmd == "reload":
                 prof = load_active_shell_profile()
                 GLib.idle_add(lambda p=prof: (self._dispatch_js_cmd("reload", "", {"shell_profile": p}), False)[1])
@@ -2933,6 +2939,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--grow", default="", help="Grow a new space card from a prompt")
     ap.add_argument("--reset", action="store_true", help="Reset desktop back to a pure empty seed")
     ap.add_argument("--plant-starters", action="store_true", help="Plant optional starter family spaces")
+    ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
+    ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
+    ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
     ap.add_argument("--web-dir", default="", help=f"Path to local {HEARTH_WEB_DIR_NAME}/ static assets")
     ap.add_argument("--port", type=int, default=DEFAULT_LOCAL_PORT, help=f"Loopback HTTP port (default: {DEFAULT_LOCAL_PORT})")
     ap.add_argument("--serve-only", action="store_true", help="Run only the local loopback HTTP + Spaces API server")
@@ -2987,6 +2996,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.scene and _send_control_cmd(f"scene {args.scene}"):
+        return 0
+
+    if args.expand:
+        cid = "" if args.expand.strip().lower() == "first" else args.expand.strip()
+        _send_control_cmd(f"expand {cid}".strip())
+        return 0
+
+    if args.collapse:
+        _send_control_cmd("collapse")
+        return 0
+
+    if args.replay_intro:
+        _send_control_cmd("replay-intro")
         return 0
 
     local_srv: Optional[HearthLocalWebServer] = None
