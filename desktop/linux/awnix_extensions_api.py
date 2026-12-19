@@ -301,12 +301,47 @@ def _build_items(packs: Dict[str, Any], skills: Dict[str, Any]) -> List[Dict[str
     for d in packs.get("local") or []:
         if d["id"] in seen_pack_ids:
             continue
+        seen_pack_ids.add(d["id"])
         kind = "agent" if d.get("type") == "agent" else "pack"
         items.append(_item(
             id=d["id"], name=d["name"], kind=kind, type=d.get("type") or "pack", status="installed",
             version=d.get("version", ""), description=d.get("description", ""), installed=True,
             actions=["info"], source="aither-packs-dir",
         ))
+    # Ensure curated sovereign Proton Suite packs are always discoverable in Packs / Shop
+    for curated in (
+        {
+            "id": "proton-suite",
+            "name": "proton-suite",
+            "type": "bundle",
+            "tier": "free",
+            "version": "2.0.0",
+            "description": "Proton Sovereign Suite — Mail/Bridge, Pass SoD, Drive Escrow (RKE004/SK004), Calendar, VPN & Lumo AI",
+        },
+        {
+            "id": "proton-dev",
+            "name": "proton-dev",
+            "type": "tool",
+            "tier": "free",
+            "version": "1.0.0",
+            "description": "Proton developer CLI pack — pass-cli, proton-drive, SoD vault tooling & escrow hooks",
+        },
+    ):
+        if curated["id"] not in seen_pack_ids:
+            seen_pack_ids.add(curated["id"])
+            items.append(_item(
+                id=curated["id"],
+                name=curated["name"],
+                kind="shop",
+                type=curated["type"],
+                tier=curated["tier"],
+                status="available",
+                version=curated["version"],
+                description=curated["description"],
+                installed=False,
+                actions=["install", "info"],
+                source="curated-sovereign",
+            ))
     seen_skill = set()
     for s in skills.get("parsed") or []:
         sid = re.sub(r"[^A-Za-z0-9._-]+", "-", s["name"]).strip("-")[:96] or "skill"
@@ -523,7 +558,10 @@ def _self_test() -> int:
             os.environ["PATH"] = saved_path
             invalidate_cache()
         assert res["ok"] is True and res["adk_available"] is False, res
-        assert res["counts"]["skills"] == 1 and res["items"][0]["description"] == "Demo", res
+        assert res["counts"]["skills"] == 1, res
+        by_id = {i["id"]: i for i in res["items"]}
+        assert by_id["demo-skill"]["description"] == "Demo", res
+        assert "proton-suite" in by_id and "proton-dev" in by_id, res
     print(json.dumps({"ok": True, "self_test": "awnix_extensions_api"}))
     return 0
 

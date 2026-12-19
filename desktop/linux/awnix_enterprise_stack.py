@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -62,6 +63,23 @@ DEFAULT_AWSH_AGENT_URL = "http://127.0.0.1:10001"
 MAIL_CONFIRM_TTL_S = 300.0
 _MAIL_TOKENS: Dict[str, Dict[str, Any]] = {}
 _MAIL_LOCK = threading.Lock()
+_PROTON_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_PROTON_LOCK = threading.Lock()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PROTON_ALLOWED_SETTINGS: Dict[str, str] = {
+    "lumo_enabled": "bool",
+    "lumo_default_model": "str",
+    "rke004_enabled": "bool",
+    "sk004_enabled": "bool",
+    "escrow_dir": "path",
+    "pat_rotation_days": "int",
+}
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?i)\b(sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|glpat-[a-z0-9_-]{12,}|akia[0-9a-z]{16}|xox[bap]-[a-z0-9-]{10,})"),
+    re.compile(r"(?i)(pass://|-----begin\s+[a-z ]*private\s+key|bearer\s+\S{8,}|password\s*=|token\s*=|secret\s*=|api_key\s*=)"),
+    re.compile(r"^[A-Fa-f0-9]{32,}$"),
+    re.compile(r"^[A-Za-z0-9+/=_-]{40,}$"),
+)
 PROBE_TIMEOUT_S = 0.8
 REST_TIMEOUT_S = 6.0
 STATUS_TTL_S = 3.0
@@ -1919,6 +1937,524 @@ def skydive_dispatch(
     }
 
 
+# ── M7: Proton Sovereign Suite (Mail/Bridge, Pass SoD, Drive Escrow, VPN, Lumo) ──
+
+def _strip_ansi(text: Any) -> str:
+    return _ANSI_RE.sub("", str(text or "")).strip()
+
+
+def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _which_in(name: str, home_dir: Path) -> str:
+    cand = home_dir / ".local" / "bin" / name
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which(name) or ""
+
+
+def _proton_env(home_dir: Path) -> Dict[str, str]:
+    env = dict(os.environ)
+    env["HOME"] = str(home_dir)
+    lb = str(home_dir / ".local" / "bin")
+    if lb not in env.get("PATH", "").split(":"):
+        env["PATH"] = f"{lb}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def _proton_defaults() -> Dict[str, Any]:
+    return {
+        "mirror_vault": "AitherSecrets-Mirror",
+        "breakglass_vault": "Aither-Breakglass",
+        "escrow_dir": "/my-files/AitherEscrow",
+        "drive_credentials_store": "pass",
+        "pat_rotation_days": 90,
+        "rke004_enabled": False,
+        "sk004_enabled": False,
+        "lumo_enabled": False,
+        "lumo_default_model": "lumo-max",
+        "lumo_base_url": "https://lumo-api.proton.me/v1",
+    }
+
+
+def _read_proton_settings_file(home_dir: Path) -> Tuple[Path, bool, Dict[str, Any]]:
+    cfg_path = home_dir / ".aither" / "proton.json"
+    defaults = _proton_defaults()
+    raw = _read_json(cfg_path)
+    present = cfg_path.is_file()
+    if raw:
+        for k in defaults:
+            if k in raw:
+                defaults[k] = raw[k]
+    return cfg_path, present, defaults
+
+
+def _looks_like_secret(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return False
+    for pat in _SECRET_VALUE_PATTERNS:
+        if pat.search(s):
+            return True
+    return False
+
+
+def _sanitize_doctor_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
+    checks = []
+    for chk in (doc.get("checks") or []):
+        if isinstance(chk, dict):
+            checks.append({
+                "name": str(chk.get("name") or ""),
+                "status": str(chk.get("status") or "unknown"),
+                "detail": _strip_ansi(chk.get("detail") or "")[:240],
+            })
+    return {
+        "ok": bool(doc.get("ok")),
+        "status": str(doc.get("status") or ("ok" if doc.get("ok") else "fail")),
+        "checks": checks,
+        "warnings": [_strip_ansi(w)[:240] for w in (doc.get("warnings") or [])],
+        "errors": [_strip_ansi(e)[:240] for e in (doc.get("errors") or [])],
+    }
+
+
+def _run_awsettings_proton(args: List[str], home_dir: Path, timeout: float = 8.0) -> Tuple[bool, Dict[str, Any], str]:
+    bin_path = _which_in("awsettings", home_dir)
+    if not bin_path:
+        return False, {}, "awsettings_not_installed"
+    try:
+        r = subprocess.run(
+            [bin_path, "proton", *args],
+            env=_proton_env(home_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, {}, "awsettings_timeout"
+    except Exception as exc:
+        return False, {}, str(exc)[:200]
+    raw = (r.stdout or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return r.returncode == 0, parsed, _strip_ansi(r.stderr or "")[:200]
+        except Exception:
+            pass
+    return r.returncode == 0, {}, _strip_ansi(r.stderr or r.stdout or f"exit {r.returncode}")[:200]
+
+
+def _detect_proton_vpn(home_dir: Path) -> Dict[str, Any]:
+    cli = _which_in("protonvpn-cli", home_dir) or _which_in("protonvpn", home_dir)
+    iface = ""
+    try:
+        net_dir = Path("/sys/class/net")
+        if net_dir.is_dir():
+            for p in sorted(net_dir.iterdir()):
+                if "proton" in p.name.lower() or p.name.lower().startswith("pvpn"):
+                    iface = p.name
+                    break
+    except OSError:
+        pass
+    return {"cli_installed": bool(cli), "interface": iface, "connected": bool(iface)}
+
+
+def _detect_proton_packs(home_dir: Path) -> Dict[str, Dict[str, Any]]:
+    packs: Dict[str, Dict[str, Any]] = {
+        "proton_suite": {"installed": False, "version": "2.0.0", "status": "available"},
+        "proton_dev": {"installed": False, "version": "1.0.0", "status": "available"},
+    }
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import awnix_extensions_api as ext  # type: ignore
+
+        inv = ext.list_extensions(kind="all", query="proton", home=home_dir)
+        for item in inv.get("items") or []:
+            iid = str(item.get("id") or "").lower()
+            if iid == "proton-suite":
+                packs["proton_suite"] = {
+                    "installed": bool(item.get("installed")),
+                    "version": str(item.get("version") or "2.0.0"),
+                    "status": str(item.get("status") or "available"),
+                }
+            elif iid == "proton-dev":
+                packs["proton_dev"] = {
+                    "installed": bool(item.get("installed")),
+                    "version": str(item.get("version") or "1.0.0"),
+                    "status": str(item.get("status") or "available"),
+                }
+    except Exception:
+        pass
+    return packs
+
+
+def _filter_pass_vaults(raw_vaults: Any, breakglass_vault: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Return metadata-only vault entries, hard-excluding breakglass_vault and any *breakglass* vault."""
+    bg_low = str(breakglass_vault or "Aither-Breakglass").strip().lower()
+    items = raw_vaults if isinstance(raw_vaults, list) else (
+        raw_vaults.get("vaults") if isinstance(raw_vaults, dict) and isinstance(raw_vaults.get("vaults"), list) else []
+    )
+    safe: List[Dict[str, Any]] = []
+    excluded: List[str] = [breakglass_vault or "Aither-Breakglass"]
+    for v in items:
+        if isinstance(v, str):
+            name = v.strip()
+            vid = name
+            icnt = None
+        elif isinstance(v, dict):
+            name = str(v.get("name") or v.get("title") or "").strip()
+            vid = str(v.get("vault_id") or v.get("id") or v.get("share_id") or name).strip()
+            icnt = v.get("item_count") if isinstance(v.get("item_count"), int) else None
+        else:
+            continue
+        if not name:
+            continue
+        low = name.lower()
+        if low == bg_low or "breakglass" in low:
+            if name not in excluded:
+                excluded.append(name)
+            continue
+        entry: Dict[str, Any] = {"id": vid, "name": name}
+        if icnt is not None:
+            entry["item_count"] = icnt
+        safe.append(entry)
+    return safe, excluded
+
+
+def get_proton_status(home: Optional[Any] = None, *, force_refresh: bool = False) -> Dict[str, Any]:
+    """Unified Proton Sovereign Suite status (3s cache, non-blocking, zero raw secrets)."""
+    home_dir = _home(home)
+    cache_key = str(home_dir)
+    now = time.monotonic()
+    with _PROTON_LOCK:
+        hit = _PROTON_CACHE.get(cache_key)
+        if hit and not force_refresh and (now - hit[0]) < STATUS_TTL_S:
+            return json.loads(json.dumps(hit[1]))
+
+    cfg_path, cfg_present, settings = _read_proton_settings_file(home_dir)
+    aw_ok, aw_status, _aw_err = _run_awsettings_proton(["status", "--json"], home_dir, timeout=6.0)
+    _doc_ok, aw_doctor, _doc_err = _run_awsettings_proton(["doctor", "--json"], home_dir, timeout=6.0)
+
+    if aw_status and isinstance(aw_status.get("settings"), dict):
+        for k in settings:
+            if k in aw_status["settings"]:
+                settings[k] = aw_status["settings"][k]
+    cfg_meta = aw_status.get("config") if isinstance(aw_status.get("config"), dict) else {
+        "path": str(cfg_path), "present": cfg_present, "errors": [],
+    }
+    mirror_v = str(settings.get("mirror_vault") or "AitherSecrets-Mirror")
+    bg_v = str(settings.get("breakglass_vault") or "Aither-Breakglass")
+    sod_ok = bool(mirror_v.strip()) and bool(bg_v.strip()) and mirror_v.strip().lower() != bg_v.strip().lower()
+    vault_sep = aw_status.get("vault_separation") if isinstance(aw_status.get("vault_separation"), dict) else {
+        "ok": sod_ok,
+        "mirror_vault": mirror_v,
+        "breakglass_vault": bg_v,
+        "detail": f"{mirror_v} != {bg_v}" if sod_ok else "SoD violation: mirror_vault == breakglass_vault",
+    }
+
+    raw_pass = aw_status.get("pass_cli") if isinstance(aw_status.get("pass_cli"), dict) else {}
+    pass_bin = _which_in("pass-cli", home_dir)
+    pass_cli = {
+        "installed": bool(raw_pass.get("installed")) if "installed" in raw_pass else bool(pass_bin),
+        "version": str(raw_pass.get("version") or ""),
+        "authenticated": bool(raw_pass.get("authenticated", False)),
+        "email": str(raw_pass.get("email") or ""),
+        "error": _strip_ansi(raw_pass.get("error") or "")[:240],
+    }
+
+    raw_drive = aw_status.get("proton_drive") if isinstance(aw_status.get("proton_drive"), dict) else {}
+    drive_bin = _which_in("proton-drive", home_dir)
+    proton_drive = {
+        "installed": bool(raw_drive.get("installed")) if "installed" in raw_drive else bool(drive_bin),
+        "version": str(raw_drive.get("version") or ""),
+        "error": _strip_ansi(raw_drive.get("error") or "")[:240],
+    }
+
+    raw_cs = aw_status.get("credentials_store") if isinstance(aw_status.get("credentials_store"), dict) else {}
+    credentials_store = {
+        "configured": str(raw_cs.get("configured") or settings.get("drive_credentials_store") or "pass"),
+        "ready": bool(raw_cs.get("ready", False)),
+        "pass_installed": bool(raw_cs.get("pass_installed", bool(_which_in("pass", home_dir)))),
+        "pass_version": str(raw_cs.get("pass_version") or ""),
+    }
+
+    mail_url = _clean_url(os.environ.get("AITHERMAIL_URL")) or DEFAULT_AITHERMAIL_URL
+    mail_parsed = urllib.parse.urlparse(mail_url)
+    mail_up = _tcp_open(mail_parsed.hostname or "127.0.0.1", mail_parsed.port or 8205, timeout=0.25)
+    imap_up = _tcp_open("127.0.0.1", 1143, timeout=0.2)
+    smtp_up = _tcp_open("127.0.0.1", 1025, timeout=0.2)
+    mail_info = {
+        "aithermail_url": mail_url,
+        "aithermail_up": mail_up,
+        "bridge_imap_up": imap_up,
+        "bridge_smtp_up": smtp_up,
+        "proton_mail_bin": _which_in("proton-mail", home_dir),
+        "awnix_proton_mail_bin": _which_in("awnix-proton-mail", home_dir),
+    }
+
+    vpn_info = _detect_proton_vpn(home_dir)
+    doctor = _sanitize_doctor_doc(aw_doctor) if aw_doctor else {
+        "ok": bool(sod_ok and pass_cli["installed"] and proton_drive["installed"]),
+        "status": "ok" if (sod_ok and pass_cli["authenticated"]) else "warn",
+        "checks": [
+            {"name": "vault_separation", "status": "ok" if sod_ok else "fail", "detail": str(vault_sep.get("detail") or "")},
+        ],
+        "warnings": [],
+        "errors": [],
+    }
+
+    payload = {
+        "ok": True,
+        "config": {"path": str(cfg_meta.get("path") or cfg_path), "present": bool(cfg_meta.get("present")), "errors": list(cfg_meta.get("errors") or [])},
+        "settings": settings,
+        "vault_separation": vault_sep,
+        "pass_cli": pass_cli,
+        "proton_drive": proton_drive,
+        "credentials_store": credentials_store,
+        "mail": mail_info,
+        "vpn": vpn_info,
+        "calendar": {"web_url": "https://calendar.proton.me", "bridge_available": bool(imap_up or mail_up)},
+        "lumo": {
+            "enabled": bool(settings.get("lumo_enabled")),
+            "default_model": str(settings.get("lumo_default_model") or "lumo-max"),
+            "base_url": str(settings.get("lumo_base_url") or "https://lumo-api.proton.me/v1"),
+        },
+        "packs": _detect_proton_packs(home_dir),
+        "doctor": doctor,
+        "checked_at": _now_iso(),
+    }
+    with _PROTON_LOCK:
+        _PROTON_CACHE[cache_key] = (time.monotonic(), payload)
+    return json.loads(json.dumps(payload))
+
+
+def update_proton_setting(key: str, value: Any, home: Optional[Any] = None) -> Dict[str, Any]:
+    """Allowlisted Proton setting update (`awsettings proton set`), rejecting secret shapes & SoD violations."""
+    home_dir = _home(home)
+    raw_k = str(key or "").strip().lower()
+    if raw_k.startswith("proton."):
+        raw_k = raw_k[len("proton."):]
+
+    # Hard SoD refusal on vault keys or any value referencing breakglass
+    if raw_k in ("mirror_vault", "breakglass_vault"):
+        return {"ok": False, "http_status": 403, "key": raw_k, "error": "sod_violation: vault separation keys cannot be modified via UI"}
+    if "breakglass" in str(value or "").lower():
+        return {"ok": False, "http_status": 403, "key": raw_k, "error": "sod_violation: breakglass vault cannot be referenced"}
+
+    if raw_k not in PROTON_ALLOWED_SETTINGS:
+        return {
+            "ok": False,
+            "http_status": 400,
+            "key": raw_k,
+            "error": f"setting_not_allowed (allowed: {', '.join(sorted(PROTON_ALLOWED_SETTINGS))})",
+        }
+
+    if _looks_like_secret(value):
+        return {"ok": False, "http_status": 400, "key": raw_k, "error": "secret_shape_rejected: never store secrets in proton settings"}
+
+    kind = PROTON_ALLOWED_SETTINGS[raw_k]
+    coerced: Any = value
+    if kind == "bool":
+        if isinstance(value, bool):
+            coerced = value
+        elif isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on"):
+            coerced = True
+        elif isinstance(value, str) and value.strip().lower() in ("false", "0", "no", "off"):
+            coerced = False
+        else:
+            return {"ok": False, "http_status": 400, "key": raw_k, "error": "boolean value required"}
+    elif kind == "int":
+        try:
+            coerced = int(value)
+        except (TypeError, ValueError):
+            return {"ok": False, "http_status": 400, "key": raw_k, "error": "integer value required"}
+        if coerced < 7 or coerced > 365:
+            return {"ok": False, "http_status": 400, "key": raw_k, "error": "pat_rotation_days must be 7..365"}
+    elif kind == "path":
+        coerced = str(value or "").strip()
+        if not coerced.startswith("/") or ".." in coerced or len(coerced) > 160:
+            return {"ok": False, "http_status": 400, "key": raw_k, "error": "escrow_dir must be a clean absolute path without '..'"}
+    else:
+        coerced = str(value or "").strip()
+        if not coerced or len(coerced) > 80 or not re.match(r"^[A-Za-z0-9._:/-]+$", coerced):
+            return {"ok": False, "http_status": 400, "key": raw_k, "error": "invalid setting value"}
+
+    # Verify SoD still holds in current config before mutating
+    cfg_path, _present, cur = _read_proton_settings_file(home_dir)
+    if str(cur.get("mirror_vault") or "").strip().lower() == str(cur.get("breakglass_vault") or "").strip().lower():
+        return {"ok": False, "http_status": 403, "key": raw_k, "error": "sod_violation: mirror_vault equals breakglass_vault"}
+
+    cli_val = json.dumps(coerced) if isinstance(coerced, (bool, int)) else str(coerced)
+    aw_bin = _which_in("awsettings", home_dir)
+    if aw_bin:
+        ok_s, _doc, err_s = _run_awsettings_proton(["set", raw_k, cli_val], home_dir, timeout=6.0)
+        if not ok_s:
+            low_e = err_s.lower()
+            code = 403 if "sod" in low_e or "breakglass" in low_e else 400
+            return {"ok": False, "http_status": code, "key": raw_k, "error": err_s or "awsettings_set_failed"}
+    else:
+        # Clean atomic fallback when awsettings isn't installed in isolated homes
+        cur[raw_k] = coerced
+        _write_secret(cfg_path, json.dumps(cur, indent=2) + "\n", mode=0o600)
+
+    with _PROTON_LOCK:
+        _PROTON_CACHE.pop(str(home_dir), None)
+    _p, _pr, updated = _read_proton_settings_file(home_dir)
+    return {"ok": True, "http_status": 200, "key": raw_k, "value": coerced, "settings": updated}
+
+
+def proton_pass_vaults(home: Optional[Any] = None) -> Dict[str, Any]:
+    """Metadata-only Proton Pass vault list, hard-excluding Aither-Breakglass and never returning secrets."""
+    home_dir = _home(home)
+    _p, _pr, settings = _read_proton_settings_file(home_dir)
+    bg_vault = str(settings.get("breakglass_vault") or "Aither-Breakglass")
+    pcli = _which_in("pass-cli", home_dir)
+    if not pcli:
+        return {"ok": True, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": [bg_vault], "error": "pass-cli not installed"}
+    try:
+        r = subprocess.run(
+            [pcli, "vault", "list", "--output", "json"],
+            env=_proton_env(home_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+    except Exception as exc:
+        return {"ok": False, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": [bg_vault], "error": str(exc)[:200]}
+
+    out_txt = (r.stdout or "").strip()
+    err_txt = _strip_ansi(r.stderr or out_txt)[:240]
+    if r.returncode != 0:
+        unauth = "authenticated" in err_txt.lower() or "no session" in err_txt.lower() or "login" in err_txt.lower()
+        return {
+            "ok": True if unauth else False,
+            "authenticated": False,
+            "auth_required": True,
+            "vaults": [],
+            "excluded_vaults": [bg_vault],
+            "error": "pass-cli login required" if unauth else err_txt,
+        }
+    try:
+        parsed = json.loads(out_txt) if out_txt else []
+    except Exception:
+        parsed = []
+    vaults, excluded = _filter_pass_vaults(parsed, bg_vault)
+    return {"ok": True, "authenticated": True, "auth_required": False, "vaults": vaults, "excluded_vaults": excluded}
+
+
+def proton_drive_list(path: Optional[str] = None, home: Optional[Any] = None) -> Dict[str, Any]:
+    """List Proton Drive escrow/folder contents via `proton-drive filesystem list` (honest auth_required if logged out)."""
+    home_dir = _home(home)
+    _p, _pr, settings = _read_proton_settings_file(home_dir)
+    target = str(path or settings.get("escrow_dir") or "/my-files/AitherEscrow").strip()
+    if ".." in target or not target.startswith("/"):
+        return {"ok": False, "http_status": 400, "authenticated": False, "auth_required": False, "path": target, "entries": [], "error": "invalid_path"}
+
+    dbin = _which_in("proton-drive", home_dir)
+    if not dbin:
+        return {"ok": True, "authenticated": False, "auth_required": True, "path": target, "entries": [], "error": "proton-drive not installed"}
+    env = _proton_env(home_dir)
+    env["GPG_TTY"] = ""
+    env["DISPLAY"] = ""
+    env["WAYLAND_DISPLAY"] = ""
+    try:
+        r = subprocess.run(
+            [dbin, "filesystem", "list", target],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": True,
+            "authenticated": False,
+            "auth_required": True,
+            "path": target,
+            "entries": [],
+            "error": "proton-drive auth login required",
+        }
+    except Exception as exc:
+        return {"ok": False, "authenticated": False, "auth_required": True, "path": target, "entries": [], "error": str(exc)[:200]}
+
+    out_txt = _strip_ansi(r.stdout or "")
+    err_txt = _strip_ansi(r.stderr or out_txt)[:240]
+    if r.returncode != 0:
+        unauth = any(tok in err_txt.lower() for tok in ("login", "auth", "session", "credential", "gpg", "not signed", "pinentry", "store"))
+        return {
+            "ok": True if unauth else False,
+            "authenticated": False,
+            "auth_required": True,
+            "path": target,
+            "entries": [],
+            "error": "proton-drive auth login required" if unauth else err_txt,
+        }
+    entries: List[Dict[str, Any]] = []
+    for ln in out_txt.splitlines():
+        s = ln.strip()
+        if not s or s.lower().startswith(("name ", "----")):
+            continue
+        is_dir = s.endswith("/")
+        entries.append({"name": s.rstrip("/"), "type": "folder" if is_dir else "file"})
+    return {"ok": True, "authenticated": True, "auth_required": False, "path": target, "entries": entries[:200]}
+
+
+def proton_mail_inbox(
+    limit: int = 15,
+    query: str = "",
+    home: Optional[Any] = None,
+    mail_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Query live AitherMail (:8205) inbox/search; returns honest `offline` when unreachable (never fabricates mail)."""
+    home_dir = _home(home)
+    base = _clean_url(mail_url) or _clean_url(os.environ.get("AITHERMAIL_URL")) or DEFAULT_AITHERMAIL_URL
+    lim = max(1, min(100, int(limit or 15)))
+    q = str(query or "").strip()
+    qs = f"?limit={lim}" + (f"&q={urllib.parse.quote(q)}" if q else "")
+    for ep in (f"/api/mail/inbox{qs}", f"/api/messages{qs}"):
+        r = _http("GET", f"{base}{ep}", home_dir, timeout=PROBE_TIMEOUT_S)
+        if r["status"] is None:
+            return {"ok": True, "online": False, "status": "offline", "url": base, "messages": [], "count": 0, "error": r.get("error") or "aithermail_offline"}
+        if r["status"] == 200:
+            msgs = _rest_list(r.get("body"), "messages")[:lim]
+            return {"ok": True, "online": True, "status": "ok", "url": base, "messages": msgs, "count": len(msgs)}
+    return {"ok": True, "online": False, "status": "offline", "url": base, "messages": [], "count": 0, "error": "aithermail_unavailable"}
+
+
+def proton_doctor_run(home: Optional[Any] = None) -> Dict[str, Any]:
+    """Fresh uncached `awsettings proton doctor --json` execution."""
+    home_dir = _home(home)
+    with _PROTON_LOCK:
+        _PROTON_CACHE.pop(str(home_dir), None)
+    _ok_cli, raw_doc, err = _run_awsettings_proton(["doctor", "--json"], home_dir, timeout=8.0)
+    if raw_doc:
+        san = _sanitize_doctor_doc(raw_doc)
+        return {**san, "ok": True, "doctor_ok": san["ok"], "checked_at": _now_iso()}
+    st = get_proton_status(home=home_dir, force_refresh=True)
+    doc = st.get("doctor") or {}
+    return {
+        "ok": True,
+        "doctor_ok": bool(doc.get("ok")),
+        "status": str(doc.get("status") or "warn"),
+        "checks": list(doc.get("checks") or []),
+        "warnings": list(doc.get("warnings") or []),
+        "errors": list(doc.get("errors") or ([err] if err else [])),
+        "checked_at": _now_iso(),
+    }
+
+
 # ── self-test & CLI ──────────────────────────────────────────────────────────
 
 def _self_test() -> int:
@@ -2009,6 +2545,27 @@ def _self_test() -> int:
             assert g2["summary"]["a2a_tasks"] == 1 and any(n["kind"] == "a2a_task" for n in g2["nodes"]), g2["summary"]
             sd = skydive_dispatch("skydive", task="Inspect CRM", home=h, obscura_url="http://127.0.0.1:9")
             assert sd["ok"] and sd["target"] == "skydive" and sd["reachable"] is False, sd
+
+            # M7 Proton Suite checks (SoD, Breakglass exclusion, secret-shape rejection, offline honesty)
+            ps = get_proton_status(home=h, force_refresh=True)
+            assert ps["ok"] and ps["vault_separation"]["ok"] is True, ps
+            assert update_proton_setting("lumo_enabled", True, home=h)["http_status"] == 200
+            assert update_proton_setting("pat_rotation_days", 60, home=h)["http_status"] == 200
+            assert update_proton_setting("unknown_key", "x", home=h)["http_status"] == 400
+            assert update_proton_setting("lumo_default_model", "sk-live-secret1234567890", home=h)["http_status"] == 400
+            assert update_proton_setting("escrow_dir", "/my-files/Aither-Breakglass", home=h)["http_status"] == 403
+            assert update_proton_setting("mirror_vault", "Aither-Breakglass", home=h)["http_status"] == 403
+            safe_v, excl_v = _filter_pass_vaults(
+                [{"id": "v1", "name": "AitherSecrets-Mirror", "item_count": 4, "secret": "never"},
+                 {"id": "v2", "name": "Aither-Breakglass", "item_count": 2},
+                 {"id": "v3", "name": "Team-Breakglass-Backup"}],
+                "Aither-Breakglass",
+            )
+            assert [v["name"] for v in safe_v] == ["AitherSecrets-Mirror"] and "secret" not in safe_v[0], safe_v
+            assert "Aither-Breakglass" in excl_v and "Team-Breakglass-Backup" in excl_v, excl_v
+            assert proton_drive_list("/my-files/../etc", home=h)["ok"] is False
+            mi = proton_mail_inbox(home=h, mail_url="http://127.0.0.1:9")
+            assert mi["ok"] and mi["online"] is False and mi["status"] == "offline" and mi["messages"] == [], mi
     finally:
         if saved_nexus is None:
             os.environ.pop("AITHER_NEXUS_URL", None)
@@ -2021,6 +2578,9 @@ def _self_test() -> int:
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return _self_test()
+    if "--proton-json" in argv:
+        print(json.dumps(get_proton_status(), indent=2))
+        return 0
     if "--graph" in argv:
         print(json.dumps(get_beadspace_enterprise_graph(), indent=2))
         return 0

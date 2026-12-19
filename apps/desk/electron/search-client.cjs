@@ -357,6 +357,62 @@ function postJson(urlStr, body, { timeoutMs = 15_000, signal = null } = {}) {
   });
 }
 
+/** Pure-Node JSON GET helper for loopback services (AitherMail :8205, etc.). */
+function getJson(urlStr, { timeoutMs = 5_000, signal = null } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+      return;
+    }
+    let parsed;
+    try { parsed = new URL(urlStr); } catch (err) { reject(err); return; }
+    const transport = parsed.protocol === "https:" ? https : http;
+    const req = transport.request({
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "GET",
+      headers: { Accept: "application/json" },
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (c) => {
+        total += c.length;
+        if (total <= 4 * 1024 * 1024) chunks.push(c);
+      });
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let data = null;
+        try { data = JSON.parse(text); } catch { /* non-json */ }
+        if (res.statusCode >= 400) {
+          const detail = (data && (data.detail || data.error)) || text.slice(0, 200);
+          reject(new Error(`HTTP ${res.statusCode}: ${detail}`));
+          return;
+        }
+        if (data == null || typeof data !== "object") {
+          reject(new Error("service answered non-JSON"));
+          return;
+        }
+        resolve(data);
+      });
+    });
+    const onAbort = () => {
+      req.destroy(Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" }));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.on("timeout", () => req.destroy(new Error(`request timed out after ${timeoutMs} ms`)));
+    req.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    req.on("close", () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    });
+    req.end();
+  });
+}
+
 function normalizeHttpSearchAnswer(mode, q, data) {
   const rawResults = Array.isArray(data && data.results)
     ? data.results
@@ -754,6 +810,6 @@ function createSearchClient({
 
 module.exports = {
   DEFAULT_SEARCH_URL, DEFAULT_BROWSER_URL, DEPTHS, DISCOVER_DOMAINS, MODES, cleanQuery, createDiscoveryWorker,
-  createSearchClient, discoverCard, parseJsonOut, postJson, reportView, resolveBrowserUrl, resolveSearchUrl,
+  createSearchClient, discoverCard, getJson, parseJsonOut, postJson, reportView, resolveBrowserUrl, resolveSearchUrl,
   resultRow, DISCOVER_WORKER_SCRIPT,
 };

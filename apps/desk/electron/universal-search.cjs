@@ -62,8 +62,11 @@ const WALK_LIMITS = Object.freeze({ maxDepth: 4, maxEntries: 4_000, maxMs: 2_500
 const WALK_SKIP = /^(\.|node_modules$|\$recycle\.bin$|appdata$|system volume information$|__pycache__$)/i;
 const WSEARCH_ENV = "AWDESK_WSEARCH_SQL";
 const DEFAULT_NEXUS_URL = "http://127.0.0.1:8225";
+const DEFAULT_MAIL_URL = "http://127.0.0.1:8205";
 const MEMORY_TIMEOUT_MS = 2_000;
 const GRAPH_TIMEOUT_MS = 2_500;
+const PROTON_TIMEOUT_MS = 1_800;
+const DEFAULT_BREAKGLASS_VAULT = "Aither-Breakglass";
 
 /** The groups in their tie-break order (lower first when two groups score alike). */
 const GROUPS = Object.freeze([
@@ -80,6 +83,18 @@ const GROUPS = Object.freeze([
   Object.freeze({ id: "agents", label: "Agents, tools & skills", priority: 5 }),
   Object.freeze({ id: "memory", label: "Memory & Brain", priority: 6 }),
   Object.freeze({ id: "graph", label: "Code Graph", priority: 7 }),
+  Object.freeze({ id: "proton", label: "Proton Suite", priority: 8 }),
+]);
+
+/** Static Proton Suite sovereign app & service actions surfaced in Alt+Space. */
+const PROTON_ACTIONS = Object.freeze([
+  Object.freeze({ title: "Proton Mail", subtitle: "Proton Suite · Sovereign E2E email client (awnix-proton-mail)", target: "proton:app:mail", keywords: "proton mail email inbox message bridge" }),
+  Object.freeze({ title: "AitherMail", subtitle: "Proton Suite · Local mail hub & Proton Bridge (:8205)", target: "proton:service:aithermail", keywords: "aithermail mail bridge imap smtp inbox" }),
+  Object.freeze({ title: "Proton Pass", subtitle: "Proton Suite · Zero-knowledge vault manager (SoD enforced)", target: "proton:app:pass", keywords: "proton pass vault password manager sod" }),
+  Object.freeze({ title: "Proton Drive Escrow", subtitle: "Proton Suite · Encrypted Drive & RKE004/SK004 key escrow", target: "proton:app:drive", keywords: "proton drive escrow rke004 sk004 backup files" }),
+  Object.freeze({ title: "Proton Calendar", subtitle: "Proton Suite · Encrypted schedule & calendar", target: "proton:app:calendar", keywords: "proton calendar schedule events" }),
+  Object.freeze({ title: "Proton VPN", subtitle: "Proton Suite · Sovereign WireGuard VPN tunnel", target: "proton:app:vpn", keywords: "proton vpn wireguard privacy tunnel" }),
+  Object.freeze({ title: "Proton Lumo", subtitle: "Proton Suite · Private zero-log AI assistant", target: "proton:app:lumo", keywords: "proton lumo ai private assistant" }),
 ]);
 
 /** What the host OS's apps are called on a row ("Windows app · Accessories"). */
@@ -980,6 +995,171 @@ function graphProvider({
   };
 }
 
+/** Read configured breakglass vault name from ~/.aither/proton.json (metadata only). */
+function readBreakglassVault(configPath = null, fsImpl = fs) {
+  try {
+    const p = configPath || path.join(require("node:os").homedir(), ".aither", "proton.json");
+    if (!fsImpl.existsSync(p)) return DEFAULT_BREAKGLASS_VAULT;
+    const raw = JSON.parse(fsImpl.readFileSync(p, "utf8"));
+    const bg = raw && typeof raw.breakglass_vault === "string" ? raw.breakglass_vault.trim() : "";
+    return bg || DEFAULT_BREAKGLASS_VAULT;
+  } catch {
+    return DEFAULT_BREAKGLASS_VAULT;
+  }
+}
+
+/** True when a vault name is the breakglass vault (hard-excluded by SoD). */
+function isBreakglassVault(name, breakglassName = DEFAULT_BREAKGLASS_VAULT) {
+  const n = norm(name).trim();
+  if (!n) return true;
+  const bg = norm(breakglassName || DEFAULT_BREAKGLASS_VAULT).trim();
+  return n === bg || n === "aither-breakglass" || n.includes("breakglass");
+}
+
+/**
+ * Fail-soft Proton Suite provider:
+ *   1. Proton Suite app/service actions (Mail, AitherMail, Pass, Drive Escrow, Calendar, VPN, Lumo).
+ *   2. Live AitherMail (:8205) inbox search when reachable (fail-soft, tight timeout).
+ *   3. Safe Proton Pass vault metadata via `pass-cli vault list --output json`:
+ *      - Metadata ONLY (name + item count); NEVER secret/password/token/note values.
+ *      - Hard-excludes `Aither-Breakglass` (and any configured `breakglass_vault`).
+ *      - Drops any text flagged as credential-shaped by `looksSecret`.
+ */
+function protonProvider({
+  mailUrl = DEFAULT_MAIL_URL,
+  httpGetJson = (...a) => require("./search-client.cjs").getJson(...a),
+  execFile = require("node:child_process").execFile,
+  env = process.env,
+  fsImpl = fs,
+  protonConfigPath = null,
+  looksSecret = (t) => require("./clipboard-sync.cjs").looksSecret(t),
+  timeoutMs = PROTON_TIMEOUT_MS,
+  limit = 15,
+} = {}) {
+  const baseMail = String(mailUrl || DEFAULT_MAIL_URL).replace(/\/+$/, "");
+  const safeText = (t) => {
+    const s = String(t == null ? "" : t);
+    if (!s.trim()) return "";
+    try { return looksSecret(s) ? "" : s; } catch { return ""; }
+  };
+
+  return {
+    id: "proton", fast: false,
+    search: async (q, { signal = null } = {}) => {
+      if (signal && signal.aborted) return { ok: false, reason: SUPERSEDED };
+      const qn = norm(q);
+      const notes = [];
+      const items = [];
+
+      // 1. Proton Suite app & service actions (always available offline)
+      for (const act of PROTON_ACTIONS) {
+        const titleScore = matchScore(act.title, q);
+        const kwScore = matchScore(act.keywords, q);
+        const score = Math.max(titleScore, kwScore > 0 ? Math.min(55, kwScore) : 0);
+        if (score > 0) {
+          items.push({
+            title: act.title,
+            subtitle: act.subtitle,
+            kind: "proton-app",
+            target: act.target,
+            score,
+          });
+        }
+      }
+
+      // 2. Live AitherMail (:8205) inbox search (fail-soft)
+      const mailTask = (async () => {
+        try {
+          const data = await httpGetJson(
+            `${baseMail}/mail/inbox?limit=${encodeURIComponent(String(limit))}`,
+            { timeoutMs, signal },
+          );
+          const rows = Array.isArray(data)
+            ? data
+            : (Array.isArray(data && data.messages) ? data.messages
+              : (Array.isArray(data && data.items) ? data.items : []));
+          const out = [];
+          for (let i = 0; i < rows.length; i += 1) {
+            const m = rows[i];
+            if (!m || typeof m !== "object") continue;
+            const subj = safeText(m.subject || m.title || "(no subject)");
+            const from = safeText(m.sender || m.from || m.from_email || "");
+            const preview = safeText(m.snippet || m.preview || "");
+            if (!subj) continue;
+            const hay = norm(`${subj} ${from} ${preview}`);
+            const direct = matchScore(subj, q);
+            const matched = direct > 0 || hay.includes(qn) || matchScore("proton mail inbox", q) >= 60;
+            if (!matched) continue;
+            const id = String(m.id || m.message_id || i);
+            out.push({
+              title: clipLabel(subj, 160),
+              subtitle: `Proton Mail${from ? ` · ${clipLabel(from, 60)}` : ""}${preview ? ` · ${clipLabel(preview, 90)}` : ""}`,
+              kind: "proton-mail",
+              target: `proton:mail:${id}`,
+              score: Math.max(direct, hay.includes(qn) ? 58 : 42),
+            });
+          }
+          return out;
+        } catch (err) {
+          if (isAbort(err)) return { aborted: true };
+          notes.push(`AitherMail unavailable (${clipLabel((err && err.message) || err, 80)})`);
+          return [];
+        }
+      })();
+
+      // 3. Safe Proton Pass vault metadata (NEVER secrets, hard-excluding Aither-Breakglass)
+      const passTask = (async () => {
+        const res = await execJsonCli(
+          execFile,
+          "pass-cli",
+          ["vault", "list", "--output", "json"],
+          { timeoutMs, signal, env },
+        );
+        if (res.aborted) return { aborted: true };
+        if (!res.ok) {
+          notes.push(`Proton Pass unavailable (${clipLabel(res.reason, 80)})`);
+          return [];
+        }
+        const breakglass = readBreakglassVault(protonConfigPath, fsImpl);
+        const vaults = Array.isArray(res.data)
+          ? res.data
+          : (Array.isArray(res.data && res.data.vaults) ? res.data.vaults : []);
+        const out = [];
+        for (let i = 0; i < vaults.length; i += 1) {
+          const v = vaults[i];
+          if (!v || typeof v !== "object") continue;
+          const rawName = String(v.name || v.title || "").trim();
+          if (!rawName || isBreakglassVault(rawName, breakglass)) continue;
+          const name = safeText(rawName);
+          if (!name) continue;
+          const count = Number.isFinite(Number(v.item_count)) ? Number(v.item_count)
+            : (Number.isFinite(Number(v.items_count)) ? Number(v.items_count) : null);
+          const wantsPass = matchScore("proton pass vault", q) >= 60 || matchScore("vault", q) >= 60;
+          const nameScore = matchScore(name, q);
+          const score = Math.max(nameScore, wantsPass ? 48 : 0);
+          if (score <= 0) continue;
+          const vid = String(v.vault_id || v.share_id || v.id || name);
+          out.push({
+            title: clipLabel(name, 140),
+            subtitle: `Proton Pass Vault · metadata only${count != null ? ` · ${count} item${count === 1 ? "" : "s"}` : ""}`,
+            kind: "proton-vault",
+            target: `proton:vault:${vid}`,
+            score,
+          });
+        }
+        return out;
+      })();
+
+      const [mailItems, passItems] = await Promise.all([mailTask, passTask]);
+      if ((mailItems && mailItems.aborted) || (passItems && passItems.aborted) || (signal && signal.aborted)) {
+        return { ok: false, reason: SUPERSEDED };
+      }
+      items.push(...(Array.isArray(mailItems) ? mailItems : []), ...(Array.isArray(passItems) ? passItems : []));
+      return { ok: true, items, ...(notes.length ? { note: notes.join("; ") } : {}) };
+    },
+  };
+}
+
 /** The chat prompt for a query, optionally about one discovered card. */
 function chatPrompt(query, item = null) {
   const q = cleanTerm(query);
@@ -992,8 +1172,9 @@ function chatPrompt(query, item = null) {
 }
 
 /**
- * The desk's universal search: the registry pre-loaded with the nine providers
- * (including local memory via AitherNexus+awm and local code graph via awgraph).
+ * The desk's universal search: the registry pre-loaded with the ten providers
+ * (including local memory via AitherNexus+awm, code graph via awgraph, and
+ * sovereign Proton Suite via AitherMail+pass-cli metadata).
  * Every dependency is injectable; main passes the Electron clipboard reader and the
  * live palette context.
  */
@@ -1001,7 +1182,10 @@ function createUniversalSearch({
   searchClient = null,
   execFile = require("node:child_process").execFile,
   httpPostJson = (...a) => require("./search-client.cjs").postJson(...a),
+  httpGetJson = (...a) => require("./search-client.cjs").getJson(...a),
   nexusUrl = DEFAULT_NEXUS_URL,
+  mailUrl = DEFAULT_MAIL_URL,
+  protonConfigPath = null,
   memoryScope = "*:*:*",
   graphPath = null,
   platform = process.platform,
@@ -1026,6 +1210,7 @@ function createUniversalSearch({
   registry.register(agentsProvider({ discover: (q, o) => client.discover(q, { signal: (o && o.signal) || null, ...(o && o.k ? { k: o.k } : {}) }) }));
   registry.register(memoryProvider({ nexusUrl, httpPostJson, execFile, env, scope: memoryScope }));
   registry.register(graphProvider({ execFile, env, graphPath }));
+  registry.register(protonProvider({ mailUrl, httpGetJson, execFile, env, fsImpl, protonConfigPath }));
   return {
     registry,
     history,
@@ -1036,9 +1221,10 @@ function createUniversalSearch({
 
 module.exports = {
   GROUPS, SHOW, SUPERSEDED, WSEARCH_ENV, WSEARCH_SCRIPT, PROVIDER_TIMEOUT_MS, APPS_FOLDER_PREFIX, DISCOVER_KIND, DISCOVER_KINDS,
-  DEFAULT_NEXUS_URL, MEMORY_TIMEOUT_MS, GRAPH_TIMEOUT_MS,
+  DEFAULT_NEXUS_URL, DEFAULT_MAIL_URL, DEFAULT_BREAKGLASS_VAULT, MEMORY_TIMEOUT_MS, GRAPH_TIMEOUT_MS, PROTON_TIMEOUT_MS, PROTON_ACTIONS,
   aitherAppsProvider, appTitle, hostAppLabel, appsProvider, loadStartApps, parseStartApps, actionsProvider, agentsProvider,
-  memoryProvider, graphProvider, capList, chatPrompt, clipLabel, cleanTerm, clipboardProvider, createClipHistory,
+  memoryProvider, graphProvider, protonProvider, readBreakglassVault, isBreakglassVault,
+  capList, chatPrompt, clipLabel, cleanTerm, clipboardProvider, createClipHistory,
   createProviderRegistry, createUniversalSearch, encodedCommand, errorLine, isAbort, filesProvider, filesRoots, itemKey,
   likeEscape, matchScore, mergeGroups, readableStderr, queryWindowsSearch, rankItems, runProviders, scanShortcuts, screenshotsProvider,
   sqlString, startMenuDirs, walkFiles, windowsSearchSql,

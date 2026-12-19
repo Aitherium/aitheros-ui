@@ -473,13 +473,14 @@ test("Windows Search and adk discover pass the signal to execFile and read an ab
   assert.equal(spawned, 0, "an already-aborted run spawns nothing");
 });
 
-test("the universal search wires the signal through files, agents, memory and graph to their children", async () => {
+test("the universal search wires the signal through files, agents, memory, graph and proton to their children", async () => {
   const signals = [];
   const execFile = (cmd, _a, o, cb) => { signals.push([cmd, o.signal || null]); setImmediate(() => cb(null, "[]", "")); };
   const empty = tmp("us-sig-");
   const s = us.createUniversalSearch({
     execFile,
     httpPostJson: async () => ({ results: [] }),
+    httpGetJson: async () => ({ messages: [] }),
     platform: "win32",
     env: { APPDATA: empty, ProgramData: empty },
     roots: () => [],
@@ -492,7 +493,7 @@ test("the universal search wires the signal through files, agents, memory and gr
   assert.deepEqual(atCreation.map(([c, sig]) => [c, sig]), [["powershell.exe", null]]);
   const ctl = new AbortController();
   await s.run("notepad", { phase: "all", signal: ctl.signal });
-  assert.deepEqual(signals.map(([c]) => c).sort(), ["adk", "awgraph", "awm", "powershell.exe"]);
+  assert.deepEqual(signals.map(([c]) => c).sort(), ["adk", "awgraph", "awm", "pass-cli", "powershell.exe"]);
   for (const [, sig] of signals) assert.equal(sig, ctl.signal);
 });
 
@@ -828,4 +829,80 @@ test("graphProvider maps awgraph query --json rows and integrates into createUni
   assert.equal(gGroup.label, "Code Graph");
   assert.equal(gGroup.items[0].title, "createSearchClient");
   assert.match(gGroup.items[0].subtitle, /\[function\] apps\/desk\/electron\/search-client\.cjs:392/);
+});
+
+// ── M7: Proton Sovereign Suite provider (Mail :8205 + Suite actions + SoD Pass metadata) ──
+
+test("protonProvider surfaces Suite actions, live AitherMail :8205 matches, and safe Pass vault metadata while hard-excluding Aither-Breakglass", async () => {
+  const cfgDir = tmp("us-proton-");
+  const cfgPath = path.join(cfgDir, "proton.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    mirror_vault: "AitherSecrets-Mirror",
+    breakglass_vault: "Aither-Breakglass",
+  }));
+  const gotUrls = [];
+  const p = us.protonProvider({
+    mailUrl: "http://127.0.0.1:8205",
+    protonConfigPath: cfgPath,
+    httpGetJson: async (url) => {
+      gotUrls.push(url);
+      return {
+        messages: [
+          { id: "msg-1", subject: "Proton Detether Proposal", sender: "ops@acme.test", snippet: "Ready for review" },
+          { id: "msg-secret", subject: "ghp_" + "A".repeat(36), sender: "leak@acme.test", snippet: "should be dropped" },
+        ],
+      };
+    },
+    execFile: (cmd, args, _o, cb) => {
+      assert.equal(cmd, "pass-cli");
+      assert.deepEqual(args, ["vault", "list", "--output", "json"]);
+      setImmediate(() => cb(null, JSON.stringify({
+        vaults: [
+          { name: "AitherSecrets-Mirror", vault_id: "v-mirror", item_count: 12, password: "NEVER-EXPOSE-PASSWORD", token: "ghp_secret" },
+          { name: "Aither-Breakglass", vault_id: "v-bg", item_count: 4 },
+          { name: "Custom-Breakglass-Vault", vault_id: "v-bg2", item_count: 2 },
+        ],
+      }), ""));
+    },
+  });
+  assert.equal(p.id, "proton");
+  assert.equal(p.fast, false);
+
+  const res = await p.search("proton");
+  assert.equal(res.ok, true);
+  assert.match(gotUrls[0], /^http:\/\/127\.0\.0\.1:8205\/mail\/inbox\?limit=/);
+
+  const titles = res.items.map((i) => i.title);
+  for (const appName of ["Proton Mail", "Proton Pass", "Proton Drive Escrow", "Proton Calendar", "Proton VPN", "Proton Lumo"]) {
+    assert.ok(titles.includes(appName), `missing Proton Suite action: ${appName}`);
+  }
+  assert.ok(titles.includes("Proton Detether Proposal"), "live AitherMail match surfaced");
+  assert.ok(!titles.some((t) => t.startsWith("ghp_")), "credential-shaped mail subject dropped");
+
+  const vaults = res.items.filter((i) => i.kind === "proton-vault");
+  assert.deepEqual(vaults.map((v) => v.title), ["AitherSecrets-Mirror"], "Aither-Breakglass and any breakglass vault are hard-excluded");
+  assert.match(vaults[0].subtitle, /metadata only · 12 items/);
+  const serialized = JSON.stringify(res.items);
+  assert.equal(serialized.includes("NEVER-EXPOSE-PASSWORD"), false, "no raw password ever leaves protonProvider");
+  assert.equal(serialized.includes("Aither-Breakglass"), false, "breakglass vault never appears anywhere");
+});
+
+test("protonProvider fails soft when AitherMail :8205 and pass-cli are offline, still returning Suite actions", async () => {
+  const p = us.protonProvider({
+    httpGetJson: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:8205"); },
+    execFile: (_c, _a, _o, cb) => setImmediate(() => cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "Error: This operation requires an authenticated client")),
+  });
+  const res = await p.search("aithermail");
+  assert.equal(res.ok, true);
+  assert.ok(res.items.some((i) => i.title === "AitherMail" && i.target === "proton:service:aithermail"));
+  assert.match(res.note, /AitherMail unavailable/);
+  assert.match(res.note, /Proton Pass unavailable/);
+});
+
+test("isBreakglassVault enforces SoD for default, custom, and substring breakglass names", () => {
+  assert.equal(us.isBreakglassVault("Aither-Breakglass"), true);
+  assert.equal(us.isBreakglassVault("aither-breakglass"), true);
+  assert.equal(us.isBreakglassVault("Org-Emergency-Breakglass"), true);
+  assert.equal(us.isBreakglassVault("Custom-BG", "Custom-BG"), true);
+  assert.equal(us.isBreakglassVault("AitherSecrets-Mirror", "Aither-Breakglass"), false);
 });

@@ -562,3 +562,121 @@ def test_m5_mcp_to_ui_hearth_uprize_cp2_bridges_and_hygiene(tmp_path: Path, monk
         assert "/run/user/1000" not in txt, f"/run/user/1000 in {p}"
         assert "Aether" not in txt, f"Aether in {p}"
         assert "EventSequenceState.CLAIMED" not in txt, f"CLAIMED in {p}"
+
+
+# ---------------------------------------------------------------------------
+# M7: Full Proton Sovereign Suite (SoD, Breakglass Exclusion, Bridges & A2UI)
+# ---------------------------------------------------------------------------
+
+
+def test_m7_proton_sovereign_suite_sod_security_bridges_and_a2ui_preset(tmp_path: Path, monkeypatch):
+    ent = _load_mod("awnix_enterprise_stack_m7", ENT_STACK)
+    a2ui = _load_mod("awnix_a2ui_m7", A2UI_BIN)
+    hd = _load_mod("awnix_hearth_m7", HEARTH_BIN)
+    up = _load_mod("awnix_uprize_m7", UPRIZE_BIN)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1. Status + allowlisted settings + strict SoD & secret-shape refusal
+    st = ent.get_proton_status(home=tmp_path)
+    assert st["ok"] is True
+    assert "settings" in st and "vault_separation" in st and "mail" in st and "lumo" in st
+    assert "BEGIN PRIVATE KEY" not in json.dumps(st)
+
+    ok_set = ent.update_proton_setting("lumo_enabled", True, home=tmp_path)
+    assert ok_set["ok"] is True and ok_set["http_status"] == 200
+
+    ok_rke = ent.update_proton_setting("proton.rke004_enabled", True, home=tmp_path)
+    assert ok_rke["ok"] is True and ok_rke["http_status"] == 200
+
+    # Secret shapes must be rejected (400)
+    bad_sec = ent.update_proton_setting("lumo_default_model", "sk-live-secret1234567890abcdef", home=tmp_path)
+    assert bad_sec["ok"] is False and bad_sec["http_status"] == 400
+
+    # SoD / Aither-Breakglass references must be rejected (403)
+    bad_sod = ent.update_proton_setting("escrow_dir", "/my-files/Aither-Breakglass", home=tmp_path)
+    assert bad_sod["ok"] is False and bad_sod["http_status"] == 403
+
+    # Unknown / disallowed keys must be rejected (400 or 403)
+    bad_key = ent.update_proton_setting("breakglass_vault", "AitherSecrets-Mirror", home=tmp_path)
+    assert bad_key["ok"] is False and bad_key["http_status"] in (400, 403)
+
+    # Pass vaults metadata-only & hard-excludes Aither-Breakglass
+    pv = ent.proton_pass_vaults(home=tmp_path)
+    assert pv["ok"] is True
+    for v in pv.get("vaults") or []:
+        assert "breakglass" not in str(v.get("name") or "").lower()
+        assert "password" not in v and "secret" not in v
+
+    # Drive traversal rejected
+    drv_bad = ent.proton_drive_list(path="/my-files/../etc/passwd", home=tmp_path)
+    assert drv_bad["ok"] is False
+
+    # Mail inbox offline honesty (zero fabricated messages)
+    mail_off = ent.proton_mail_inbox(home=tmp_path, mail_url="http://127.0.0.1:1")
+    assert mail_off["ok"] is True and mail_off["online"] is False and mail_off["messages"] == []
+
+    # 2. A2UI proton preset + proton-suite / proton-dev MCP-UI projection
+    p_spec = a2ui.build_window_spec("open proton", app="proton", home=tmp_path)
+    assert p_spec.get("status") == "ready" and "Proton" in json.dumps(p_spec)
+    proj_p = a2ui.project_mcp_ui_spec({"pack": "proton-suite"}, home=tmp_path, projection_path=tmp_path / "p.json")
+    assert proj_p["kind"] == "mcp_ui" and proj_p["tools"]
+
+    # 3. Stub :9454 returning spec-only JSON -> verify #96 UprizeOS bridge synthesizes a2uiSource!
+    class _A2uiSpecOnlyStub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            raw = json.dumps({
+                "ok": True,
+                "spec": proj_p,
+                "window": {"id": proj_p["id"]},
+                "hotbar_actions": proj_p.get("hotbar_actions") or [],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    a2ui_stub, a2ui_url = _start_stub(_A2uiSpecOnlyStub)
+    monkeypatch.setattr(up, "A2UI_HOST_URL", a2ui_url)
+
+    hearth_srv = hd.HearthLocalWebServer(
+        web_dir=LINUX_DIR / "hearth-web",
+        port=0,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+        home=tmp_path,
+        on_action=lambda _argv: True,
+    )
+    uprize_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    h_base = hearth_srv.start().rstrip("/")
+    u_base = uprize_srv.start().rstrip("/")
+    try:
+        # Hearth /api/proton/* + SoD 403 + secret 400 + CSRF 403
+        assert _http_json(f"{h_base}/api/proton/status")[0] == 200
+        assert _http_json(f"{h_base}/api/proton/pass/vaults")[0] == 200
+        assert _http_json(f"{h_base}/api/proton/settings", method="POST", body={"key": "escrow_dir", "value": "Aither-Breakglass"})[0] == 403
+        assert _http_json(f"{h_base}/api/proton/settings", method="POST", body={"key": "lumo_default_model", "value": "ghp_1234567890abcdef1234567890abcdef1234"})[0] == 400
+        assert _http_json(f"{h_base}/api/proton/settings", method="POST", body={"key": "lumo_enabled", "value": True}, headers={"Origin": "https://evil.example"})[0] == 403
+
+        # UprizeOS /api/proton/* + SoD 403 + secret 400 + CSRF 403
+        assert _http_json(f"{u_base}/api/proton/status")[0] == 200
+        assert _http_json(f"{u_base}/api/proton/pass/vaults")[0] == 200
+        assert _http_json(f"{u_base}/api/proton/settings", method="POST", body={"key": "escrow_dir", "value": "Aither-Breakglass"})[0] == 403
+        assert _http_json(f"{u_base}/api/proton/settings", method="POST", body={"key": "lumo_default_model", "value": "sk-proj-secret1234567890abcdef1234"})[0] == 400
+        assert _http_json(f"{u_base}/api/proton/settings", method="POST", body={"key": "lumo_enabled", "value": True}, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+
+        # #96 Regression test: UprizeOS POST /api/mcp-ui/project against live spec-only :9454 MUST synthesize a2uiSource!
+        c_proj, r_proj = _http_json(f"{u_base}/api/mcp-ui/project", method="POST", body={"pack": "proton-suite"})
+        assert c_proj == 200 and r_proj["ok"] is True
+        assert r_proj.get("via") == "a2ui-host"
+        assert isinstance(r_proj.get("a2uiSource"), str) and "createSurface" in r_proj["a2uiSource"]
+        assert isinstance(r_proj.get("a2ui_messages"), list) and len(r_proj["a2ui_messages"]) >= 2
+    finally:
+        hearth_srv.stop()
+        uprize_srv.stop()
+        a2ui_stub.shutdown()
+        a2ui_stub.server_close()

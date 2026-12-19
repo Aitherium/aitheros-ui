@@ -855,7 +855,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|salescompel|zeroauthy|mcp-ui|search|research|close-drawers) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|brain|extensions|salescompel|zeroauthy|proton|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1210,6 +1210,7 @@ PLATFORM_API_PREFIXES = (
     "/api/a2a/",
     "/api/mcp-ui/",
     "/api/skydive/",
+    "/api/proton/",
 )
 ZEROAUTHY_CALLBACK_PATH = "/api/enterprise/zeroauthy/callback"
 EXTENSION_KINDS = frozenset({"all", "packs", "skills", "agents", "shop"})
@@ -1880,21 +1881,56 @@ def _proxy_nexus_json(method: str, path: str, body: Optional[Dict[str, Any]] = N
     return code, doc
 
 
-def _fallback_mcp_ui_projection(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Synthesize a clean A2UI v0.9 Basic-catalog form/action card when :9454 is unreachable."""
-    pack = _clean_str(body.get("pack") or body.get("awpack") or body.get("tool") or "mcp-tool", 80)
-    tool_name = _clean_str(body.get("tool_name") or body.get("tool") or f"{pack}.run", 80)
-    schema = body.get("schema") if isinstance(body.get("schema"), dict) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+A2UI_BASIC_CATALOG_ID = "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
+
+
+def _fallback_mcp_ui_projection(body: Dict[str, Any], *, spec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Synthesize a valid A2UI v0.9 Basic-catalog form/action surface from a live spec or schema."""
+    spec_dict = spec if isinstance(spec, dict) else {}
+    pack = _clean_str(spec_dict.get("pack") or body.get("pack") or body.get("awpack") or body.get("tool") or "mcp-tool", 80)
+    tools = spec_dict.get("tools") if isinstance(spec_dict.get("tools"), list) else []
+    first_tool = tools[0] if tools and isinstance(tools[0], dict) else {}
+    tool_name = _clean_str(
+        body.get("tool_name")
+        or body.get("tool")
+        or first_tool.get("name")
+        or f"{pack}.run",
+        80,
+    )
+    props: Dict[str, Dict[str, Any]] = {}
+    spec_fields = spec_dict.get("fields") if isinstance(spec_dict.get("fields"), list) else []
+    if not spec_fields and isinstance(first_tool.get("fields"), list):
+        spec_fields = first_tool["fields"]
+    for f in spec_fields[:8]:
+        if not isinstance(f, dict):
+            continue
+        fname = _clean_str(f.get("name"), 64)
+        if not fname:
+            continue
+        props[fname] = {
+            "title": _clean_str(f.get("label") or fname, 64),
+            "type": str(f.get("type") or ("boolean" if f.get("widget") == "checkbox" else "string")).lower(),
+            "default": f.get("default"),
+            "enum": f.get("enum") if isinstance(f.get("enum"), list) else [],
+            "description": _clean_str(f.get("description") or "", 120),
+        }
+    if not props:
+        schema = body.get("schema") if isinstance(body.get("schema"), dict) else {}
+        raw_props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        for k, v in list(raw_props.items())[:8]:
+            if isinstance(v, dict):
+                props[str(k)] = v
     if not props:
         props = {
             "query": {"type": "string", "title": "Query / Input", "description": f"Input for {tool_name}"},
             "dry_run": {"type": "boolean", "title": "Dry run (preview first)"},
         }
-    surf_id = f"mcp_{re.sub(r'[^a-z0-9]+', '_', tool_name.lower()).strip('_') or 'tool'}"
+    surf_id = _clean_str(spec_dict.get("id") or "", 64) or f"mcp_{re.sub(r'[^a-z0-9]+', '_', tool_name.lower()).strip('_') or 'tool'}"
+    title_text = _clean_str(spec_dict.get("title") or f"MCP Tool · {tool_name}", 120)
+    sub_text = _clean_str(spec_dict.get("subtitle") or spec_dict.get("summary") or f"Projected from {pack} · A2UI v0.9", 160)
     comps: List[Dict[str, Any]] = [
-        {"id": "title", "component": "Text", "variant": "h2", "text": f"MCP Tool · {tool_name}"},
-        {"id": "sub", "component": "Text", "variant": "caption", "text": f"Projected from {pack} · A2UI v0.9"},
+        {"id": "title", "component": "Text", "variant": "h2", "text": title_text},
+        {"id": "sub", "component": "Text", "variant": "caption", "text": sub_text},
     ]
     data_model: Dict[str, Any] = {"pack": pack, "tool": tool_name}
     child_ids = ["title", "sub"]
@@ -1910,10 +1946,12 @@ def _fallback_mcp_ui_projection(body: Dict[str, Any]) -> Dict[str, Any]:
             comps.append({"id": cid, "component": "CheckBox", "label": lbl, "value": {"path": f"/{fname}"}})
         elif isinstance(fmeta.get("enum"), list) and fmeta["enum"]:
             opts = [{"label": str(v), "value": str(v)} for v in fmeta["enum"][:12]]
-            data_model[fname] = str(fmeta.get("default") or opts[0]["value"])
+            default_val = fmeta.get("default")
+            data_model[fname] = str(default_val if default_val is not None else opts[0]["value"])
             comps.append({"id": cid, "component": "ChoicePicker", "label": lbl, "value": {"path": f"/{fname}"}, "options": opts})
         else:
-            data_model[fname] = str(fmeta.get("default") or "")
+            default_val = fmeta.get("default")
+            data_model[fname] = "" if default_val is None else str(default_val)
             comps.append({
                 "id": cid,
                 "component": "TextField",
@@ -1923,23 +1961,25 @@ def _fallback_mcp_ui_projection(body: Dict[str, Any]) -> Dict[str, Any]:
             })
         child_ids.append(cid)
     btn_id = "btn_run"
+    btn_label = _clean_str(first_tool.get("label") or f"Invoke {tool_name}", 64)
+    ctx_map = {k: {"path": f"/{k}"} for k in list(data_model.keys())[:10]}
     comps.append({
         "id": btn_id,
         "component": "Button",
-        "text": f"Invoke {tool_name}",
-        "action": {"name": "mcp.invoke", "context": [{"key": k, "value": {"path": f"/{k}"}} for k in list(data_model.keys())[:10]]},
+        "text": btn_label,
+        "action": {"event": {"name": "mcp.invoke", "context": ctx_map}},
     })
     child_ids.append(btn_id)
     comps.insert(0, {"id": "root", "component": "Column", "children": child_ids})
     f_actions.append({"key": "F1", "id": btn_id, "label": f"Run {tool_name}", "actionName": "mcp.invoke"})
     a2ui_messages = [
-        {"version": "v0.9", "createSurface": {"surfaceId": surf_id, "catalogId": "basic"}},
+        {"version": "v0.9", "createSurface": {"surfaceId": surf_id, "catalogId": A2UI_BASIC_CATALOG_ID}},
         {"version": "v0.9", "updateComponents": {"surfaceId": surf_id, "components": comps}},
         {"version": "v0.9", "updateDataModel": {"surfaceId": surf_id, "value": data_model}},
     ]
     return {
         "ok": True,
-        "via": "local-fallback",
+        "via": "a2ui-host" if spec_dict else "local-fallback",
         "pack": pack,
         "tool": tool_name,
         "surfaceId": surf_id,
@@ -2124,6 +2164,16 @@ def _platform_route_m4_m5(
         if 200 <= code < 300 and doc.get("ok") is not False:
             doc.setdefault("ok", True)
             doc.setdefault("via", "a2ui-host")
+            has_src = isinstance(doc.get("a2uiSource"), str) and bool(doc["a2uiSource"].strip())
+            has_msgs = isinstance(doc.get("a2ui_messages"), list) and bool(doc["a2ui_messages"])
+            if not has_src and not has_msgs:
+                spec_obj = doc.get("spec") if isinstance(doc.get("spec"), dict) else None
+                synth = _fallback_mcp_ui_projection(body, spec=spec_obj)
+                doc["surfaceId"] = synth["surfaceId"]
+                doc["a2uiSource"] = synth["a2uiSource"]
+                doc["a2ui_messages"] = synth["a2ui_messages"]
+                if not isinstance(doc.get("hotbar_actions"), list) or not doc["hotbar_actions"]:
+                    doc["hotbar_actions"] = synth["hotbar_actions"]
             return code, doc
         return 200, _fallback_mcp_ui_projection(body)
 
@@ -2157,6 +2207,82 @@ def _platform_route_m4_m5(
         if target == "awdive":
             res = dispatch_awdive_request({"action": "drive", "prompt": task}, spawner=spawner)
             return (200 if res.get("ok") else 503), {**res, "target": "awdive"}
+        return _platform_payload(inv)
+
+    # ── M7: Proton Sovereign Suite (zero raw secrets, strict SoD, breakglass hard-excluded) ──
+    if path == "/api/proton/status" and m == "GET":
+        inv = platform_invoke(ENTERPRISE_MODULE, ("get_proton_status",))
+        return _platform_payload(inv)
+
+    if path == "/api/proton/settings" and m == "POST":
+        raw_key = _clean_str(body.get("key"), 80)
+        key = raw_key[7:] if raw_key.lower().startswith("proton.") else raw_key
+        key_low = key.lower()
+        val = body.get("value")
+        val_str = str(val if val is not None else "")
+        if key_low in ("mirror_vault", "breakglass_vault", "drive_credentials_store") or "breakglass" in key_low or "breakglass" in val_str.lower():
+            return 403, {"ok": False, "error": "sod_violation", "detail": "Vault separation and breakglass policy cannot be modified from UI"}
+        if key_low not in ("lumo_enabled", "lumo_default_model", "rke004_enabled", "sk004_enabled", "escrow_dir", "pat_rotation_days"):
+            return 400, {"ok": False, "error": "invalid_setting_key"}
+        if re.search(r"(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{12,}|pat_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{16,}\.)", val_str):
+            return 400, {"ok": False, "error": "secret_shape_rejected"}
+        if key_low == "escrow_dir" and ".." in val_str:
+            return 400, {"ok": False, "error": "invalid_escrow_dir"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("update_proton_setting",),
+            positional=(key_low, val),
+            named={"key": key_low, "value": val},
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            http_c = int(res.get("http_status") or (200 if res.get("ok") is not False else 400))
+            return http_c, res
+        return _platform_payload(inv)
+
+    if path == "/api/proton/pass/vaults" and m == "GET":
+        inv = platform_invoke(ENTERPRISE_MODULE, ("proton_pass_vaults",))
+        code, doc = _platform_payload(inv)
+        if isinstance(doc.get("vaults"), list):
+            safe_vaults = []
+            for v in doc["vaults"]:
+                if not isinstance(v, dict):
+                    continue
+                vname = str(v.get("name") or "")
+                if "breakglass" in vname.lower():
+                    continue
+                safe_vaults.append({k: v[k] for k in ("id", "name", "item_count") if k in v})
+            doc["vaults"] = safe_vaults
+        return code, doc
+
+    if path == "/api/proton/drive/list" and m == "GET":
+        subpath = _clean_str((query.get("path") or [""])[0], 256)
+        if ".." in subpath:
+            return 400, {"ok": False, "error": "invalid_path"}
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("proton_drive_list",),
+            positional=(subpath or None,),
+            named={"path": subpath or None},
+        )
+        return _platform_payload(inv)
+
+    if path == "/api/proton/mail/inbox" and m == "GET":
+        try:
+            limit = max(1, min(100, int((query.get("limit") or ["15"])[0])))
+        except Exception:
+            limit = 15
+        qtext = _clean_str((query.get("q") or [""])[0], 160)
+        inv = platform_invoke(
+            ENTERPRISE_MODULE,
+            ("proton_mail_inbox",),
+            positional=(limit, qtext),
+            named={"limit": limit, "query": qtext},
+        )
+        return _platform_payload(inv)
+
+    if path == "/api/proton/doctor" and m in ("POST", "GET"):
+        inv = platform_invoke(ENTERPRISE_MODULE, ("proton_doctor_run",))
         return _platform_payload(inv)
 
     return None
@@ -3686,6 +3812,35 @@ def a2a_delegate(agent, prompt, workspace="default"):
 def skydive_dispatch(target="awdive", task="", url=""):
     return {"ok": True, "target": target, "task": task, "url": url}
 
+def get_proton_status(home=None):
+    return {
+        "ok": True,
+        "settings": {"mirror_vault": "AitherSecrets-Mirror", "breakglass_vault": "Aither-Breakglass", "lumo_enabled": False, "rke004_enabled": False, "sk004_enabled": False, "escrow_dir": "/my-files/AitherEscrow", "pat_rotation_days": 90},
+        "vault_separation": {"ok": True, "mirror_vault": "AitherSecrets-Mirror", "breakglass_vault": "Aither-Breakglass", "detail": "AitherSecrets-Mirror != Aither-Breakglass"},
+        "pass_cli": {"installed": True, "version": "2.8.2", "authenticated": False},
+        "proton_drive": {"installed": True, "version": "0.9.0"},
+        "mail": {"aithermail_url": "http://127.0.0.1:8205", "aithermail_up": False, "bridge_imap_up": False, "bridge_smtp_up": False},
+        "vpn": {"cli_installed": False, "connected": False},
+        "calendar": {"web_url": "https://calendar.proton.me", "bridge_available": False},
+        "lumo": {"enabled": False, "default_model": "lumo-max", "base_url": "https://lumo-api.proton.me/v1"},
+        "doctor": {"ok": True, "status": "ok", "checks": [{"name": "vault_separation", "status": "ok", "detail": "ok"}]},
+    }
+
+def update_proton_setting(key, value, home=None):
+    return {"ok": True, "http_status": 200, "key": key, "value": value, "settings": {key: value}}
+
+def proton_pass_vaults(home=None):
+    return {"ok": True, "authenticated": True, "auth_required": False, "vaults": [{"id": "v1", "name": "AitherSecrets-Mirror", "item_count": 4}, {"id": "bg", "name": "Aither-Breakglass", "item_count": 2}], "excluded_vaults": ["Aither-Breakglass"]}
+
+def proton_drive_list(path=None, home=None):
+    return {"ok": True, "authenticated": False, "auth_required": True, "path": path or "/my-files/AitherEscrow", "entries": []}
+
+def proton_mail_inbox(limit=15, query="", home=None, mail_url=None):
+    return {"ok": True, "online": False, "status": "offline", "url": "http://127.0.0.1:8205", "messages": [], "count": 0}
+
+def proton_doctor_run(home=None):
+    return {"ok": True, "doctor_ok": True, "status": "ok", "checks": [{"name": "vault_separation", "status": "ok", "detail": "ok"}], "warnings": [], "errors": []}
+
 def get_beadspace_enterprise_graph(home=None):
     return {
         "ok": True,
@@ -3928,6 +4083,26 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         assert _req("POST", "api/a2a/delegate", {"agent": "atlas", "prompt": "x"}, headers={"Origin": "https://evil.example.com"})[0] == 403
         assert _req("POST", "api/skydive/run", {"target": "skydive", "task": "x"}, headers={"Origin": "https://evil.example.com"})[0] == 403
 
+        # M7 Proton Sovereign Suite (zero raw secrets, strict SoD, breakglass excluded)
+        c, d = _req("GET", "api/proton/status")
+        assert c == 200 and d["vault_separation"]["ok"] is True, d
+        c, d = _req("POST", "api/proton/settings", {"key": "lumo_enabled", "value": True})
+        assert c == 200 and d["key"] == "lumo_enabled" and d["value"] is True, d
+        assert _req("POST", "api/proton/settings", {"key": "lumo_default_model", "value": "sk-1234567890abcdef"})[0] == 400
+        assert _req("POST", "api/proton/settings", {"key": "breakglass_vault", "value": "AitherSecrets-Mirror"})[0] == 403
+        assert _req("POST", "api/proton/settings", {"key": "escrow_dir", "value": "/my-files/Aither-Breakglass"})[0] == 403
+        assert _req("POST", "api/proton/settings", {"key": "unknown_key", "value": "x"})[0] == 400
+        c, d = _req("GET", "api/proton/pass/vaults")
+        assert c == 200 and all("breakglass" not in v["name"].lower() for v in d["vaults"]), d
+        assert _req("GET", "api/proton/drive/list?path=../secret")[0] == 400
+        c, d = _req("GET", "api/proton/drive/list")
+        assert c == 200 and d["path"] == "/my-files/AitherEscrow", d
+        c, d = _req("GET", "api/proton/mail/inbox?limit=10")
+        assert c == 200 and d["status"] == "offline", d
+        c, d = _req("POST", "api/proton/doctor", {})
+        assert c == 200 and d["doctor_ok"] is True, d
+        assert _req("GET", "api/proton/status", headers={"Origin": "https://evil.example.com"})[0] == 403
+
         # Guards: cross-origin, cross-site fetch metadata, DNS-rebinding Host, preflight
         for ep in ("api/brain/status", "api/enterprise/salescompel/deals", "api/extensions"):
             assert _req("GET", ep, headers={"Origin": "https://evil.example.com"})[0] == 403
@@ -3951,7 +4126,7 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
         # Graceful degradation when a backend module is absent
         miss = platform_invoke("awnix_definitely_missing_module", ("anything",))
         assert miss["ok"] is False and miss["available"] is False
-        return {"ok": True, "endpoints": 39, "guards": "loopback-only", "pkce": "S256"}
+        return {"ok": True, "endpoints": 45, "guards": "loopback-only", "pkce": "S256"}
     finally:
         srv.stop()
         upstream.shutdown()

@@ -170,6 +170,7 @@
     btnExtRefresh: document.getElementById("btn-ext-refresh"),
     extList: document.getElementById("ext-list"),
     extPosturePane: document.getElementById("ext-posture-pane"),
+    extProtonPane: document.getElementById("ext-proton-pane"),
     postureHwTitle: document.getElementById("posture-hw-title"),
     postureActiveBadge: document.getElementById("posture-active-badge"),
     postureHwMeta: document.getElementById("posture-hw-meta"),
@@ -2721,7 +2722,7 @@
   }
 
   function setExtTab(tab) {
-    const t = ["packs", "skills", "agents", "shop", "models"].includes(tab) ? tab : "packs";
+    const t = ["packs", "skills", "agents", "shop", "models", "proton"].includes(tab) ? tab : "packs";
     state.extTab = t;
     if (dom.extTabs) {
       dom.extTabs.querySelectorAll(".drawer-tab").forEach((btn) => {
@@ -2731,11 +2732,15 @@
       });
     }
     const isModels = t === "models";
-    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels;
-    if (dom.extList) dom.extList.hidden = isModels;
+    const isProton = t === "proton";
+    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isProton;
+    if (dom.extList) dom.extList.hidden = isModels || isProton;
     if (dom.extPosturePane) dom.extPosturePane.hidden = !isModels;
+    if (dom.extProtonPane) dom.extProtonPane.hidden = !isProton;
     if (isModels) {
       loadPosturePlan();
+    } else if (isProton) {
+      loadProtonSuitePane();
     } else {
       loadExtensions(t, state.extQuery);
     }
@@ -2982,6 +2987,161 @@
     } finally {
       if (dom.btnPostureAutoTune) dom.btnPostureAutoTune.disabled = false;
     }
+  }
+
+  async function toggleProtonSetting(key, nextValue) {
+    const res = await api("/api/proton/settings", {
+      method: "POST",
+      body: JSON.stringify({ key, value: nextValue }),
+    });
+    if (res && res.ok) {
+      showHearthToast(`Proton ${key} -> ${String(nextValue)}`);
+      loadProtonSuitePane();
+    } else {
+      showHearthToast((res && res.error) || `Could not update ${key}`);
+    }
+  }
+
+  async function loadProtonSuitePane() {
+    if (!dom.extProtonPane) return;
+    dom.extProtonPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-desc">Checking sovereign Proton Suite posture…</div></div>';
+    const [st, vaultsRes, driveRes, mailRes] = await Promise.all([
+      api("/api/proton/status"),
+      api("/api/proton/pass/vaults"),
+      api("/api/proton/drive/list"),
+      api("/api/proton/mail/inbox?limit=5"),
+    ]);
+    if (!st) {
+      dom.extProtonPane.innerHTML = '<div class="ext-item-card"><div class="ext-item-name">Proton Suite Standby</div><div class="ext-item-desc">Unable to reach local Proton status endpoint.</div></div>';
+      return;
+    }
+
+    const settings = st.settings || {};
+    const sod = st.vault_separation || {};
+    const passCli = st.pass_cli || {};
+    const drive = st.proton_drive || {};
+    const mail = st.mail || {};
+    const vpn = st.vpn || {};
+    const cal = st.calendar || {};
+    const lumo = st.lumo || {};
+    const doc = st.doctor || {};
+
+    const lumoOn = Boolean(lumo.enabled ?? settings.lumo_enabled);
+    const lumoModel = String(lumo.default_model || settings.lumo_default_model || "lumo-max");
+    const rkeOn = Boolean(settings.rke004_enabled);
+    const skOn = Boolean(settings.sk004_enabled);
+    const sodOk = Boolean(sod.ok !== false);
+    const vaults = Array.isArray(vaultsRes && vaultsRes.vaults) ? vaultsRes.vaults : [];
+    const entries = Array.isArray(driveRes && driveRes.entries) ? driveRes.entries : [];
+    const msgs = Array.isArray(mailRes && mailRes.messages) ? mailRes.messages : [];
+
+    dom.extProtonPane.innerHTML = "";
+
+    // 1. Sovereign Overview, Doctor & Launchers
+    const ov = document.createElement("div");
+    ov.className = "ext-item-card";
+    ov.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">🛡 Proton Suite · Sovereign Privacy</span>
+        <span class="ext-badge">${sodOk ? "SoD Verified" : "SoD Check"}</span>
+      </div>
+      <div class="ext-item-desc">${escapeHtml(sod.detail || "AitherSecrets-Mirror != Aither-Breakglass")} · Doctor: ${escapeHtml(doc.status || "ready")} (${Number(doc.warnings || 0)}w / ${Number(doc.errors || 0)}e)</div>
+      <div class="ext-item-foot">
+        <div class="brain-hit-actions">
+          <button type="button" class="drawer-primary-btn proton-open-mail">✉ Proton Mail</button>
+          <button type="button" class="drawer-ghost-btn proton-open-aithermail">◈ AitherMail</button>
+          <button type="button" class="drawer-ghost-btn proton-run-doctor">↻ Doctor</button>
+        </div>
+      </div>
+    `;
+    ov.querySelector(".proton-open-mail").addEventListener("click", () => invokeNativeAction("app.open", { app: "proton-mail" }));
+    ov.querySelector(".proton-open-aithermail").addEventListener("click", () => invokeNativeAction("app.open", { app: "mail" }));
+    ov.querySelector(".proton-run-doctor").addEventListener("click", async (ev) => {
+      const b = ev.currentTarget;
+      b.disabled = true;
+      b.textContent = "Checking…";
+      const dr = await api("/api/proton/doctor", { method: "POST", body: JSON.stringify({}) });
+      b.disabled = false;
+      b.textContent = "↻ Doctor";
+      showHearthToast(dr && dr.ok ? `Proton Doctor: ${dr.status || "ok"} (${dr.warnings || 0}w, ${dr.errors || 0}e)` : "Proton Doctor failed");
+      loadProtonSuitePane();
+    });
+    dom.extProtonPane.appendChild(ov);
+
+    // 2. Mail & Bridge
+    const mc = document.createElement("div");
+    mc.className = "ext-item-card";
+    const mailBadge = mailRes && mailRes.online ? `${msgs.length} msgs` : (mail.bridge_imap_up ? "Bridge Up" : "Standby");
+    mc.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">✉ Mail &amp; Proton Bridge</span>
+        <span class="ext-badge">${escapeHtml(mailBadge)}</span>
+      </div>
+      <div class="ext-item-desc">AitherMail :8205 ${mail.aithermail_up ? "Online" : "Offline"} · IMAP :1143 ${mail.bridge_imap_up ? "Up" : "Standby"} · SMTP :1025 ${mail.bridge_smtp_up ? "Up" : "Standby"}</div>
+    `;
+    dom.extProtonPane.appendChild(mc);
+
+    // 3. Pass & Separation-of-Duties (metadata-only, Aither-Breakglass excluded)
+    const pc = document.createElement("div");
+    pc.className = "ext-item-card";
+    const vaultPills = vaults.length
+      ? vaults.slice(0, 6).map((v) => `<span class="ladder-chip present">${escapeHtml(v.name || v.id || "Vault")}</span>`).join("")
+      : `<span class="ext-item-meta">${passCli.authenticated ? "No mirror vaults" : "Sign in via pass-cli to list mirror vaults"} · Aither-Breakglass hard-excluded</span>`;
+    pc.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">🔑 Proton Pass · SoD</span>
+        <span class="ext-badge">${escapeHtml(passCli.version ? `v${passCli.version}` : (passCli.installed ? "Installed" : "Missing"))}</span>
+      </div>
+      <div class="ext-item-desc">Mirror: ${escapeHtml(settings.mirror_vault || "AitherSecrets-Mirror")} · Breakglass excluded · Zero secrets exposed</div>
+      <div class="proton-vault-pills">${vaultPills}</div>
+    `;
+    dom.extProtonPane.appendChild(pc);
+
+    // 4. Drive & RKE004 / SK004 Encrypted Escrow
+    const dc = document.createElement("div");
+    dc.className = "ext-item-card";
+    dc.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">☁ Proton Drive · Escrow</span>
+        <span class="ext-badge">${escapeHtml(drive.version ? `v${drive.version}` : (drive.installed ? "Installed" : "Missing"))}</span>
+      </div>
+      <div class="ext-item-desc">Escrow dir: ${escapeHtml(settings.escrow_dir || "/my-files/AitherEscrow")} · ${entries.length ? `${entries.length} entries` : (driveRes && driveRes.auth_required ? "Auth required" : "Ready")}</div>
+      <div class="proton-toggle-row">
+        <span class="proton-toggle-label">RKE004 Recovery Escrow</span>
+        <button type="button" class="proton-toggle-btn${rkeOn ? " on" : ""}" data-pkey="rke004_enabled">${rkeOn ? "ON" : "OFF"}</button>
+      </div>
+      <div class="proton-toggle-row">
+        <span class="proton-toggle-label">SK004 Secret-Key Escrow</span>
+        <button type="button" class="proton-toggle-btn${skOn ? " on" : ""}" data-pkey="sk004_enabled">${skOn ? "ON" : "OFF"}</button>
+      </div>
+    `;
+    dc.querySelector('[data-pkey="rke004_enabled"]').addEventListener("click", () => toggleProtonSetting("rke004_enabled", !rkeOn));
+    dc.querySelector('[data-pkey="sk004_enabled"]').addEventListener("click", () => toggleProtonSetting("sk004_enabled", !skOn));
+    dom.extProtonPane.appendChild(dc);
+
+    // 5. Calendar, VPN & Lumo AI
+    const lc = document.createElement("div");
+    lc.className = "ext-item-card";
+    lc.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">✦ Calendar · VPN · Lumo AI</span>
+        <span class="ext-badge">${vpn.connected ? `VPN ${escapeHtml(vpn.interface || "Up")}` : "VPN Standby"}</span>
+      </div>
+      <div class="ext-item-desc">Calendar: ${cal.bridge_available ? "Bridge Ready" : "Web Ready"} · VPN CLI: ${vpn.cli_installed ? "Installed" : "Standby"} · Model: ${escapeHtml(lumoModel)}</div>
+      <div class="proton-toggle-row">
+        <span class="proton-toggle-label">Proton Lumo AI</span>
+        <div class="brain-hit-actions">
+          <button type="button" class="proton-toggle-btn proton-lumo-model" title="Cycle Lumo default model">${escapeHtml(lumoModel)}</button>
+          <button type="button" class="proton-toggle-btn${lumoOn ? " on" : ""}" data-pkey="lumo_enabled">${lumoOn ? "ON" : "OFF"}</button>
+        </div>
+      </div>
+    `;
+    lc.querySelector('[data-pkey="lumo_enabled"]').addEventListener("click", () => toggleProtonSetting("lumo_enabled", !lumoOn));
+    lc.querySelector(".proton-lumo-model").addEventListener("click", () => {
+      const nextModel = lumoModel === "lumo-max" ? "lumo-fast" : "lumo-max";
+      toggleProtonSetting("lumo_default_model", nextModel);
+    });
+    dom.extProtonPane.appendChild(lc);
   }
 
   function setBrainScope(scope) {
@@ -3602,6 +3762,7 @@
       else if (cmd === "replay-intro") replaySeedIntro();
       else if (cmd === "reset-seed") resetToEmptySeed();
       else if (cmd === "open-extensions") openExtensionsDrawer();
+      else if (cmd === "open-proton") openExtensionsDrawer("proton");
       else if (cmd === "open-brain") openBrainDrawer();
       else if (cmd === "toggle-mesh") setScene(effectiveScene() === "mesh" ? (state.cards.length ? "cards" : "seed") : "mesh");
       return;

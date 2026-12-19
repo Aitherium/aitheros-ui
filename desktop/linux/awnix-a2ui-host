@@ -110,6 +110,22 @@ INTEGRATION_PRESETS: Dict[str, Dict[str, Any]] = {
             {"label": "Focus 3D Globe Canvas", "cmd": "~/.local/bin/awnix-desktop-canvas --mode uprizeos --view globe"},
         ],
     },
+    "proton": {
+        "title": "Proton Suite — Sovereign Privacy & Escrow",
+        "kind": "integration",
+        "accent": "#8B5CF6",
+        "subtitle": "Mail & Bridge · Pass SoD · Drive RKE004/SK004 · Calendar/VPN · Lumo AI",
+        "summary": "Sovereign Proton Suite desk with strict Separation-of-Duties (AitherSecrets-Mirror != Aither-Breakglass), Drive escrow, and Lumo AI.",
+        "sections": [
+            {"heading": "Sovereign Privacy Posture", "items": ["Mail & Bridge: AitherMail :8205 / Bridge :1143·:1025", "Pass SoD: Mirror != Breakglass (metadata-only, breakglass excluded)", "Drive Escrow: RKE004 / SK004 encrypted backups", "Lumo AI: Privacy-first inference toggle"]},
+            {"heading": "Quick Actions", "items": ["Launch Proton Mail / AitherMail", "Run awsettings proton doctor", "Toggle Lumo AI or RKE004/SK004 escrow"]},
+        ],
+        "actions": [
+            {"label": "Open Proton Mail", "cmd": "~/.local/bin/awnix-proton-mail"},
+            {"label": "Open AitherMail", "cmd": "~/.local/bin/awnix-open-app https://127.0.0.1:8205/ aither-mail"},
+            {"label": "Proton Doctor", "cmd": "foot --title='Proton Doctor' -e bash -lc 'awsettings proton doctor; exec bash'"},
+        ],
+    },
 }
 
 
@@ -239,6 +255,42 @@ def _enrich_enterprise_preset(app_key: str, preset: Dict[str, Any], *, home: Opt
             sections = [live_section] + sections[1:]
             extra_meta["deal_count"] = len(deals)
             extra_meta["pipeline_total"] = total_val
+
+        elif app_key == "proton":
+            pst = mod.get_proton_status(home=home) if hasattr(mod, "get_proton_status") else {}
+            if isinstance(pst, dict) and pst:
+                settings = pst.get("settings") if isinstance(pst.get("settings"), dict) else {}
+                sod = pst.get("sod") or pst.get("vault_separation") or {}
+                sod_ok = bool(sod.get("ok", True)) if isinstance(sod, dict) else True
+                mail_obj = pst.get("mail") if isinstance(pst.get("mail"), dict) else {}
+                bridge_obj = pst.get("bridge") if isinstance(pst.get("bridge"), dict) else {}
+                pass_obj = pst.get("pass_cli") or pst.get("pass") or {}
+                drive_obj = pst.get("drive") or pst.get("proton_drive") or {}
+                lumo_obj = pst.get("lumo") if isinstance(pst.get("lumo"), dict) else {}
+                lumo_on = bool(lumo_obj.get("enabled", settings.get("lumo_enabled", False)))
+                rke_on = bool(settings.get("rke004_enabled", False))
+                sk_on = bool(settings.get("sk004_enabled", False))
+                mail_up = bool(mail_obj.get("reachable") or mail_obj.get("aithermail_up"))
+                bridge_up = bool(
+                    mail_obj.get("bridge_imap_up")
+                    or mail_obj.get("bridge_smtp_up")
+                    or bridge_obj.get("imap_up")
+                    or bridge_obj.get("smtp_up")
+                    or bridge_obj.get("reachable")
+                )
+                pass_ver = str(pass_obj.get("version") or ("installed" if pass_obj.get("installed") else "missing"))
+                drive_ver = str(drive_obj.get("version") or ("installed" if drive_obj.get("installed") else "missing"))
+                subtitle = f"Proton Suite · SoD {'OK' if sod_ok else 'CHECK'} · Lumo {'ON' if lumo_on else 'OFF'} · RKE004 {'ON' if rke_on else 'OFF'}"
+                summary = f"Live Proton Suite: AitherMail {'Online' if mail_up else 'Standby'}, Bridge {'Up' if bridge_up else 'Standby'}, pass-cli {pass_ver}, proton-drive {drive_ver}."
+                live_items = [
+                    f"Separation of Duties: {'Verified' if sod_ok else 'Warning'} ({sod.get('detail') or 'Mirror != Breakglass'})",
+                    f"Mail / Bridge: AitherMail {'Live :8205' if mail_up else 'Standby'} · Bridge {'Live' if bridge_up else 'Standby'}",
+                    f"Pass CLI: {pass_ver} ({'Authenticated' if pass_obj.get('authenticated') else 'Sign-in required'}) · Breakglass excluded",
+                    f"Drive Escrow: proton-drive {drive_ver} · RKE004={'ON' if rke_on else 'OFF'} · SK004={'ON' if sk_on else 'OFF'}",
+                    f"Lumo AI: {'Enabled' if lumo_on else 'Disabled'} ({settings.get('lumo_default_model') or 'lumo-max'})",
+                ]
+                sections = [{"heading": "Live Proton Suite Posture", "items": live_items}] + sections[1:]
+                extra_meta["proton_sod_ok"] = sod_ok
     except Exception:
         pass
 
@@ -438,7 +490,7 @@ def build_window_spec(
         preset = INTEGRATION_PRESETS[app_key]
         enriched = (
             _enrich_enterprise_preset(app_key, preset, home=home)
-            if app_key in ("zeroauthy", "salescompel")
+            if app_key in ("zeroauthy", "salescompel", "proton")
             else {
                 "subtitle": preset["subtitle"],
                 "summary": preset["summary"],
@@ -596,6 +648,78 @@ _BUILTIN_MCP_PACK_SCHEMAS: Dict[str, List[Dict[str, Any]]] = {
                 "properties": {
                     "deal_id": {"type": "string", "description": "Optional SalesCompel deal id"},
                     "context": {"type": "string", "description": "Proposal goals & scope"},
+                },
+            },
+        },
+    ],
+    "proton-suite": [
+        {
+            "name": "proton.status",
+            "description": "Inspect live Proton Suite posture (Mail/Bridge, Pass SoD, Drive escrow, VPN, Lumo AI — zero raw secrets)",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "proton.doctor",
+            "description": "Run awsettings proton doctor diagnostics and Separation-of-Duties verification",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "proton.pass_vaults",
+            "description": "List Proton Pass vault metadata (hard-excluding Aither-Breakglass, zero secret values)",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "proton.drive_list",
+            "description": "List encrypted Proton Drive / escrow directory entries",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "default": "/my-files/AitherEscrow", "description": "Remote Proton Drive path"},
+                },
+            },
+        },
+        {
+            "name": "proton.set_setting",
+            "description": "Update an allowlisted Proton Suite setting (Lumo AI, RKE004, SK004, escrow_dir, pat_rotation_days)",
+            "inputSchema": {
+                "type": "object",
+                "required": ["key", "value"],
+                "properties": {
+                    "key": {"type": "string", "enum": ["lumo_enabled", "lumo_default_model", "rke004_enabled", "sk004_enabled", "escrow_dir", "pat_rotation_days"]},
+                    "value": {"type": "string", "description": "New setting value"},
+                },
+            },
+        },
+    ],
+    "proton-dev": [
+        {
+            "name": "proton_dev.doctor",
+            "description": "Verify Proton Pass CLI, Proton Drive credentials store, and SoD separation for dev workflows",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "proton_dev.pat_audit",
+            "description": "Check Personal Access Token rotation window and expiry metadata (zero raw tokens)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "warn_days": {"type": "integer", "default": 14, "description": "Expiry warning threshold in days"},
+                },
+            },
+        },
+        {
+            "name": "proton_dev.escrow_status",
+            "description": "Inspect RKE004 / SK004 encrypted Drive escrow readiness",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "proton_dev.lumo_route",
+            "description": "Toggle or configure privacy-first Proton Lumo AI default model",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lumo_enabled": {"type": "boolean", "default": False},
+                    "lumo_default_model": {"type": "string", "enum": ["lumo-max", "lumo-fast"], "default": "lumo-max"},
                 },
             },
         },

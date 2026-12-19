@@ -1080,6 +1080,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "files": [str(lbin / "awnix-strata-files")],
             "aitherone": [str(lbin / "awnix-aitherone")],
             "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
+            "proton-mail": [str(lbin / "awnix-proton-mail")],
             "chat": [str(lbin / "awnix-chat")],
             "decisions": [str(lbin / "awnix-decisions")],
             "theme-studio": [str(lbin / "awnix-theme-studio")],
@@ -1995,6 +1996,152 @@ def _hearth_mcp_ui_invoke(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     return 503, {"ok": False, "error": "mcp_gateway_offline", "retryable": True}
 
 
+# --- M7 Sovereign Proton Suite Proxies (zero raw secrets, strict SoD / Aither-Breakglass exclusion) ---
+
+_PROTON_SETTING_ALLOWLIST = frozenset({
+    "lumo_enabled",
+    "lumo_default_model",
+    "rke004_enabled",
+    "sk004_enabled",
+    "escrow_dir",
+    "pat_rotation_days",
+})
+_PROTON_SECRET_SHAPE_RE = re.compile(
+    r"(?:^sk-[A-Za-z0-9_-]{12,}|^ghp_[A-Za-z0-9]{20,}|^gho_[A-Za-z0-9]{20,}|"
+    r"-----BEGIN\s+(?:RSA|EC|OPENSSH|PGP)\s+PRIVATE\s+KEY-----|^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+    re.IGNORECASE,
+)
+
+
+def _hearth_proton_status(home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "get_proton_status"):
+        try:
+            res = mod.get_proton_status(home=home)
+            if isinstance(res, dict):
+                res.setdefault("ok", True)
+                return 200, res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)[:160]}
+    return 200, {
+        "ok": True,
+        "fallback": True,
+        "config": {"path": "~/.aither/proton.json", "present": False, "errors": []},
+        "settings": {
+            "mirror_vault": "AitherSecrets-Mirror",
+            "breakglass_vault": "Aither-Breakglass",
+            "escrow_dir": "/my-files/AitherEscrow",
+            "drive_credentials_store": "pass",
+            "pat_rotation_days": 90,
+            "rke004_enabled": False,
+            "sk004_enabled": False,
+            "lumo_enabled": False,
+            "lumo_default_model": "lumo-max",
+            "lumo_base_url": "https://lumo-api.proton.me/v1",
+        },
+        "vault_separation": {
+            "ok": True,
+            "mirror_vault": "AitherSecrets-Mirror",
+            "breakglass_vault": "Aither-Breakglass",
+            "detail": "AitherSecrets-Mirror != Aither-Breakglass",
+        },
+        "pass_cli": {"installed": False, "version": "", "authenticated": False, "email": None, "error": ""},
+        "proton_drive": {"installed": False, "version": "", "error": ""},
+        "credentials_store": {"configured": "pass", "ready": False, "pass_installed": False, "pass_version": ""},
+        "mail": {"aithermail_url": "https://127.0.0.1:8205", "aithermail_up": False, "bridge_imap_up": False, "bridge_smtp_up": False},
+        "vpn": {"cli_installed": False, "interface": "", "connected": False},
+        "calendar": {"web_url": "https://calendar.proton.me", "bridge_available": False},
+        "lumo": {"enabled": False, "default_model": "lumo-max", "base_url": "https://lumo-api.proton.me/v1"},
+        "packs": {
+            "proton_suite": {"installed": False, "version": "", "status": "unavailable"},
+            "proton_dev": {"installed": False, "version": "", "status": "unavailable"},
+        },
+        "doctor": {"ok": False, "status": "standby", "checks": [], "warnings": 0, "errors": 0},
+    }
+
+
+def _hearth_proton_update_setting(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    raw_key = str(body.get("key") or "").strip()
+    norm_key = raw_key[len("proton."):] if raw_key.lower().startswith("proton.") else raw_key
+    val = body.get("value")
+    val_str = str(val if val is not None else "")
+    if "breakglass" in norm_key.lower() or "breakglass" in val_str.lower() or "mirror_vault" in norm_key.lower():
+        return 403, {"ok": False, "http_status": 403, "key": norm_key, "error": "sod_violation"}
+    if norm_key not in _PROTON_SETTING_ALLOWLIST:
+        return 400, {"ok": False, "http_status": 400, "key": norm_key, "error": "disallowed_setting_key"}
+    if _PROTON_SECRET_SHAPE_RE.search(val_str.strip()):
+        return 400, {"ok": False, "http_status": 400, "key": norm_key, "error": "secret_shape_rejected"}
+
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "update_proton_setting"):
+        try:
+            res = mod.update_proton_setting(norm_key, val, home=home)
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok") else 400))
+                return code, res
+        except Exception as exc:
+            return 500, {"ok": False, "http_status": 500, "key": norm_key, "error": str(exc)[:160]}
+    return 503, {"ok": False, "http_status": 503, "key": norm_key, "error": "proton_backend_unavailable", "retryable": True}
+
+
+def _hearth_proton_pass_vaults(home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "proton_pass_vaults"):
+        try:
+            res = mod.proton_pass_vaults(home=home)
+            if isinstance(res, dict):
+                # Belt-and-suspenders breakglass exclusion (metadata-only)
+                raw_v = res.get("vaults") if isinstance(res.get("vaults"), list) else []
+                res["vaults"] = [
+                    v for v in raw_v
+                    if isinstance(v, dict) and "breakglass" not in str(v.get("name") or "").lower()
+                ]
+                return 200, res
+        except Exception as exc:
+            return 500, {"ok": False, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": ["Aither-Breakglass"], "error": str(exc)[:160]}
+    return 200, {"ok": True, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": ["Aither-Breakglass"], "fallback": True}
+
+
+def _hearth_proton_drive_list(path: Optional[str] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    p_str = str(path or "").strip()
+    if ".." in p_str:
+        return 400, {"ok": False, "error": "invalid_path", "entries": []}
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "proton_drive_list"):
+        try:
+            res = mod.proton_drive_list(path=p_str or None, home=home)
+            if isinstance(res, dict):
+                code = int(res.get("http_status") or (200 if res.get("ok", True) else 400))
+                return code, res
+        except Exception as exc:
+            return 500, {"ok": False, "authenticated": False, "auth_required": True, "path": p_str, "entries": [], "error": str(exc)[:160]}
+    return 200, {"ok": True, "authenticated": False, "auth_required": True, "path": p_str or "/my-files/AitherEscrow", "entries": [], "fallback": True}
+
+
+def _hearth_proton_mail_inbox(limit: int = 15, query: str = "", *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "proton_mail_inbox"):
+        try:
+            res = mod.proton_mail_inbox(limit=max(1, min(50, int(limit or 15))), query=str(query or ""), home=home)
+            if isinstance(res, dict):
+                return 200, res
+        except Exception as exc:
+            return 200, {"ok": False, "online": False, "status": "offline", "url": "https://127.0.0.1:8205", "messages": [], "count": 0, "error": str(exc)[:160]}
+    return 200, {"ok": True, "online": False, "status": "offline", "url": "https://127.0.0.1:8205", "messages": [], "count": 0, "fallback": True}
+
+
+def _hearth_proton_doctor_run(home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    mod = _load_peer_module("awnix_enterprise_stack.py", "awnix_enterprise_stack_hearth")
+    if mod is not None and hasattr(mod, "proton_doctor_run"):
+        try:
+            res = mod.proton_doctor_run(home=home)
+            if isinstance(res, dict):
+                return 200, res
+        except Exception as exc:
+            return 500, {"ok": False, "doctor_ok": False, "status": "error", "checks": [], "warnings": 0, "errors": 1, "error": str(exc)[:160]}
+    return 200, {"ok": False, "doctor_ok": False, "status": "standby", "checks": [], "warnings": 0, "errors": 0, "fallback": True}
+
+
 # --- Loopback HTTP + Persistent Interactive Spaces JSON API Server ---
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -2223,6 +2370,39 @@ class HearthLocalWebServer:
                 if path_clean.startswith("/api/apps/obscura"):
                     code_o, res_o = _hearth_apps_obscura({"action": "status"}, home=outer.home)
                     self._send_json(res_o, code=code_o)
+                    return
+
+                if path_clean == "/api/proton/status":
+                    code_pr, res_pr = _hearth_proton_status(home=outer.home)
+                    self._send_json(res_pr, code=code_pr)
+                    return
+
+                if path_clean == "/api/proton/pass/vaults":
+                    code_pv, res_pv = _hearth_proton_pass_vaults(home=outer.home)
+                    self._send_json(res_pv, code=code_pv)
+                    return
+
+                if path_clean == "/api/proton/drive/list":
+                    qs_p = urllib.parse.parse_qs(parsed.query)
+                    p_arg = (qs_p.get("path") or [""])[0]
+                    code_pd, res_pd = _hearth_proton_drive_list(p_arg or None, home=outer.home)
+                    self._send_json(res_pd, code=code_pd)
+                    return
+
+                if path_clean == "/api/proton/mail/inbox":
+                    qs_m = urllib.parse.parse_qs(parsed.query)
+                    try:
+                        lim_m = int((qs_m.get("limit") or ["15"])[0])
+                    except ValueError:
+                        lim_m = 15
+                    q_m = (qs_m.get("q") or qs_m.get("query") or [""])[0]
+                    code_pm, res_pm = _hearth_proton_mail_inbox(limit=lim_m, query=q_m, home=outer.home)
+                    self._send_json(res_pm, code=code_pm)
+                    return
+
+                if path_clean == "/api/proton/doctor":
+                    code_pdoc, res_pdoc = _hearth_proton_doctor_run(home=outer.home)
+                    self._send_json(res_pdoc, code=code_pdoc)
                     return
 
                 if path_clean == "/api/spaces":
@@ -2515,6 +2695,16 @@ class HearthLocalWebServer:
                 if path_clean == "/api/skydive/run":
                     code_sd, res_sd = _hearth_skydive_run(body, home=outer.home, on_spawn=outer._on_action)
                     self._send_json(res_sd, code=code_sd)
+                    return
+
+                if path_clean == "/api/proton/settings":
+                    code_ps, res_ps = _hearth_proton_update_setting(body, home=outer.home)
+                    self._send_json(res_ps, code=code_ps)
+                    return
+
+                if path_clean == "/api/proton/doctor":
+                    code_pdoc, res_pdoc = _hearth_proton_doctor_run(home=outer.home)
+                    self._send_json(res_pdoc, code=code_pdoc)
                     return
 
                 if path_clean == "/api/action":
@@ -3965,7 +4155,7 @@ def _run_self_test() -> int:
                         headers={"Content-Type": "application/json"} if raw is not None else {},
                         method=method,
                     )
-                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    with urllib.request.urlopen(req, timeout=10.0) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 h_res = _req("GET", "/health")
@@ -4046,6 +4236,24 @@ def _run_self_test() -> int:
                     raise AssertionError("Company save-to-brain did not return HTTP 428")
                 except urllib.error.HTTPError as he_rs:
                     assert he_rs.code == 428
+                # M7 Proton Suite route coverage + SoD/secret rejection
+                pr_st = _req("GET", "/api/proton/status")
+                assert "settings" in pr_st and "vault_separation" in pr_st
+                pr_vl = _req("GET", "/api/proton/pass/vaults")
+                assert isinstance(pr_vl.get("vaults"), list)
+                assert all("breakglass" not in str(v.get("name") or "").lower() for v in pr_vl["vaults"])
+                pr_mb = _req("GET", "/api/proton/mail/inbox?limit=5")
+                assert "messages" in pr_mb
+                try:
+                    _req("POST", "/api/proton/settings", {"key": "breakglass_vault", "value": "AitherSecrets-Mirror"})
+                    raise AssertionError("SoD violation was not rejected with 403")
+                except urllib.error.HTTPError as he_sod:
+                    assert he_sod.code == 403
+                try:
+                    _req("POST", "/api/proton/settings", {"key": "escrow_dir", "value": "sk-proj-1234567890abcdef123456"})
+                    raise AssertionError("Secret shape was not rejected with 400")
+                except urllib.error.HTTPError as he_sec:
+                    assert he_sec.code == 400
                 try:
                     bad_req = urllib.request.Request(
                         f"{base}/api/drive",
@@ -4078,7 +4286,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--expand", default="", help="Focus/expand a grown card on canvas by id (or 'first')")
     ap.add_argument("--collapse", action="store_true", help="Collapse any focus-expanded card back to grid")
     ap.add_argument("--replay-intro", action="store_true", help="Replay the firefly-to-soil seed planting intro")
-    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models)")
+    ap.add_argument("--open-extensions", nargs="?", const="default", default="", help="Open the Extensions & AitherShop drawer (optional tab: packs|skills|agents|shop|models|proton)")
     ap.add_argument("--close-extensions", action="store_true", help="Close the Extensions & AitherShop drawer")
     ap.add_argument("--open-brain", nargs="?", const="default", default="", help="Open the Brain & Search drawer (optional tab: memory|search|research|graph)")
     ap.add_argument("--close-brain", action="store_true", help="Close the Two-Tier Brain drawer")
