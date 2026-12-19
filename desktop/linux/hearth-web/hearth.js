@@ -112,8 +112,12 @@
 
   const COMPOSER_MODES = {
     grow: {
-      placeholder: "What do you want this to be?",
-      sendTitle: "Grow from your seed (Enter)",
+      placeholder: "What do you want this to be? (or say 'search ...' / '! open ...')",
+      sendTitle: "Grow from your seed, search via AitherSearch, or Drive (Enter)",
+    },
+    search: {
+      placeholder: "Search local AitherSearch (:8114) / awfind (or 'deep research ...')...",
+      sendTitle: "Search locally via AitherSearch / awfind (Enter)",
     },
     drive: {
       placeholder: "Tell Drive what to do on your screen...",
@@ -1869,10 +1873,11 @@
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-selected", String(isAct));
     });
+    const isDriveLike = (m === "drive" || m === "guide");
     if (dom.driveTargetToggle) {
-      dom.driveTargetToggle.hidden = (m === "grow");
+      dom.driveTargetToggle.hidden = !isDriveLike;
     }
-    if (m !== "grow" && state.driveTarget === "skydive" && dom.promptInput) {
+    if (isDriveLike && state.driveTarget === "skydive" && dom.promptInput) {
       dom.promptInput.placeholder = m === "guide"
         ? "Ask AitherSkyDive (4B-Omni/Obscura) to guide a web or app flow..."
         : "Tell AitherSkyDive (4B-Omni/Obscura) what to automate...";
@@ -4100,6 +4105,23 @@
     invokeNativeAction("control-center", {});
   });
 
+  async function dispatchComposerSearch(rawQuery) {
+    const raw = String(rawQuery || "").trim();
+    const isDeep = /^(deep\s+research|research:|r:)\s*/i.test(raw);
+    const cleaned = raw
+      .replace(/^(deep\s+research|research:|r:|search\s+the\s+web\s+for|search\s+for|search|web:|w:|s:|look\s+up|find\s+online)\s*/i, "")
+      .trim() || raw;
+    await openBrainDrawer(isDeep ? "research" : "web");
+    if (dom.brainSearchInput) {
+      dom.brainSearchInput.value = cleaned;
+    }
+    if (isDeep) {
+      startDeepResearch(cleaned);
+    } else {
+      runWebSearch(cleaned, false);
+    }
+  }
+
   dom.promptForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = dom.promptInput.value.trim();
@@ -4108,6 +4130,8 @@
         dispatchDriveAction("toggle");
       } else if (state.composerMode === "guide") {
         dispatchDriveAction("guide");
+      } else if (state.composerMode === "search") {
+        openBrainDrawer("web");
       }
       return;
     }
@@ -4116,6 +4140,13 @@
       dispatchDriveAction("drive", val);
     } else if (state.composerMode === "guide") {
       dispatchDriveAction("guide", val);
+    } else if (state.composerMode === "search") {
+      dispatchComposerSearch(val);
+    } else if (/^(deep\s+research|research:|r:|search\s+the\s+web|search\s+for|search\s+|web:|w:|s:|look\s+up\s+|find\s+online\s+)/i.test(val)) {
+      dispatchComposerSearch(val);
+    } else if (/^(!\s*|drive:\s*|computer:\s*|click\s+|scroll\s+|go\s+to\s+https?:)/i.test(val)) {
+      const nlGoal = val.replace(/^(!|drive:|computer:)\s*/i, "").trim() || val;
+      dispatchDriveAction("drive", nlGoal);
     } else {
       growFromPrompt(val);
     }

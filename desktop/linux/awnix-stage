@@ -887,12 +887,31 @@ def pair_window_onto_stage(addr: str) -> Dict[str, Any]:
 
 
 def cycle_staged_window(direction: int = 1) -> Dict[str, Any]:
-    """Swap active stage window with next (+1) or prev (-1) staged window on current workspace."""
+    """Swap active stage window with next (+1) or prev (-1) staged window on current workspace.
+
+    If no windows are parked in `special:stage-<ws>` but >=2 windows are active on stage
+    (e.g. a 2-up side-by-side pair), rotates focus & top z-order between them cleanly.
+    """
     aw_ws = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    _, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
     if not staged_wins:
+        if len(active_wins) >= 2:
+            aw = hypr_json(["activewindow"]) or {}
+            cur_addr = str(aw.get("address") or "")
+            addrs = [str(c["address"]) for c in active_wins]
+            idx = addrs.index(cur_addr) if cur_addr in addrs else 0
+            nxt_idx = (idx + (1 if direction >= 0 else -1)) % len(active_wins)
+            target = active_wins[nxt_idx]
+            taddr = str(target["address"])
+            hypr_batch([
+                f"dispatch focuswindow address:{taddr}",
+                f"dispatch alterzorder top,address:{taddr}",
+            ])
+            _, title = clean_app_label(str(target.get("class") or ""), str(target.get("title") or ""))
+            _osd("⇄ Stage Focus", title)
+            return {"ok": True, "active": [taddr], "staged_count": 0}
         return {"ok": False, "reason": "no_staged_windows"}
     target = staged_wins[0] if direction >= 0 else staged_wins[-1]
     res = stage_workspace(ws_id, focus_addr=str(target["address"]))
@@ -1410,6 +1429,21 @@ def _run_daemon() -> int:
     lock_fh.write(f"{os.getpid()}\n")
     lock_fh.flush()
 
+    # Wait briefly for Wayland compositor socket on early graphical-session boot so Gdk.Display never returns None
+    for _ in range(30):
+        wd = os.environ.get("WAYLAND_DISPLAY") or ""
+        if wd and (RUNTIME_DIR / wd).exists():
+            break
+        found_wd = ""
+        for cand in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not cand.name.endswith(".lock") and cand.is_socket():
+                found_wd = cand.name
+                break
+        if found_wd:
+            os.environ["WAYLAND_DISPLAY"] = found_wd
+            break
+        time.sleep(0.5)
+
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -1461,8 +1495,12 @@ def _run_daemon() -> int:
             stage_css = stage_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
         css = Gtk.CssProvider()
         css.load_from_data(stage_css.encode("utf-8"))
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            print("[awnix-stage] Gdk.Display.get_default() is None — exiting for systemd retry", flush=True)
+            os._exit(1)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            disp, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
         win = Gtk.ApplicationWindow(application=a)
