@@ -89,6 +89,23 @@
             </button>
 
             <div class="pop-divider"></div>
+            <div class="pop-section-row">
+              <span class="pop-section-label">Screen Agent (Drive)</span>
+              <span id="pop-drive-badge" class="pop-drive-badge">Standby</span>
+            </div>
+            <div class="pop-drive-row">
+              <button type="button" class="pop-drive-btn" data-drive="drive" title="Drive — let Aither act on your screen">◎ Drive</button>
+              <button type="button" class="pop-drive-btn" data-drive="guide" title="Guide — step-by-step on-screen help">◎ Guide</button>
+              <button type="button" class="pop-drive-btn" data-drive="voice" title="Voice — talk to Drive hands-free">
+                <svg class="mini-mic-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>
+                <span>Voice</span>
+              </button>
+            </div>
+            <button type="button" id="pop-drive-stop" class="pop-item pop-drive-stop" data-drive="stop" role="menuitem" hidden>
+              <span class="pop-ico">■</span><span>Stop Screen Agent</span>
+            </button>
+
+            <div class="pop-divider"></div>
             <div class="pop-section-label">Workspace Mode</div>
             <div class="pop-mode-grid">
               <button type="button" class="pop-mode-btn active" data-shell="hearth" title="Home · Start with a seed">
@@ -119,19 +136,38 @@
         </div>
       </div>
 
-      <form id="prompt-form" class="prompt-pill" autocomplete="off">
-        <input
-          id="prompt-input"
-          class="prompt-input"
-          type="text"
-          maxlength="240"
-          placeholder="What do you want this to be?"
-          aria-label="What do you want this to be?"
-        />
-        <button type="submit" id="prompt-send" class="prompt-send" title="Grow from your seed (Enter)" aria-label="Grow space">
-          ↑
-        </button>
-      </form>
+      <div class="composer-stack">
+        <!-- Calm live status whisper when Drive / Guide / Voice is active (hidden when idle) -->
+        <div id="drive-whisper" class="drive-whisper" role="status" aria-live="polite" hidden>
+          <span class="drive-whisper-dot" id="drive-whisper-dot"></span>
+          <span class="drive-whisper-text" id="drive-whisper-text">◎ Driving…</span>
+          <button type="button" id="btn-drive-stop" class="drive-stop-btn" title="Stop Drive immediately">Stop</button>
+        </div>
+
+        <form id="prompt-form" class="prompt-pill" autocomplete="off" data-mode="grow">
+          <div id="composer-modes" class="composer-modes" role="tablist" aria-label="Composer mode">
+            <button type="button" class="cmode-btn active" data-cmode="grow" role="tab" aria-selected="true" title="Grow a local interactive space on your seed">✿ Grow</button>
+            <button type="button" class="cmode-btn" data-cmode="drive" role="tab" aria-selected="false" title="Drive — let Aither handle tasks on your screen hands-free">
+              <span class="cmode-dot" id="drive-ready-dot"></span>◎ Drive
+            </button>
+            <button type="button" class="cmode-btn" data-cmode="guide" role="tab" aria-selected="false" title="Guide — highlight and walk you through steps without moving your mouse">◎ Guide</button>
+          </div>
+          <input
+            id="prompt-input"
+            class="prompt-input"
+            type="text"
+            maxlength="240"
+            placeholder="What do you want this to be?"
+            aria-label="What do you want this to be?"
+          />
+          <button type="button" id="btn-drive-voice" class="prompt-mic" title="Voice barge-in with Drive (Ctrl+Alt+Space)" aria-label="Voice command for Drive">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>
+          </button>
+          <button type="submit" id="prompt-send" class="prompt-send" title="Grow from your seed (Enter)" aria-label="Send prompt">
+            ↑
+          </button>
+        </form>
+      </div>
 
       <div id="privacy-caption" class="privacy-caption">100% local · No account · Yours</div>
     </footer>

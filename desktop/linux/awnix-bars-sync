@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -317,31 +318,201 @@ def ensure_hearth_waybar_css(home: Optional[Path] = None, script_dir: Optional[P
     return True
 
 
-def _terminate_stray_processes(patterns: List[str]) -> List[int]:
-    """Terminate stray detached bar/rail processes matching patterns without spawning anything."""
+_DAEMON_EXCLUDED_WRAPPERS = frozenset({
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+    "pytest", "py.test", "git", "awgit", "grep", "egrep", "fgrep", "rg",
+    "awk", "gawk", "mawk", "sed", "timeout", "sudo", "strace", "ltrace",
+    "systemctl", "journalctl", "cat", "less", "more", "head", "tail",
+    "vim", "nvim", "vi", "nano", "code", "pgrep", "pkill", "ps",
+})
+
+_DAEMON_ONESHOT_FLAGS = frozenset({
+    "--self-test", "--check-runtime", "--help", "-h", "--version", "-v",
+    "--reset", "--grow", "--scene", "--plant-starters", "--reload",
+    "--focus-prompt", "--status", "--bench", "--set-mode", "--dry-run",
+    "--list", "--probe", "--once", "--print", "--dump", "--test",
+})
+
+_DAEMON_ONESHOT_SUBCMDS = frozenset({
+    "status", "reload", "help", "version", "self-test", "check-runtime",
+    "grow", "reset", "scene", "stop", "toggle", "show", "hide", "set-ui",
+    "set-layout", "awdive-pill", "awdive-toggle", "awdive-drive",
+    "awdive-guide", "awdive-voice", "awdive-stop",
+})
+
+
+def _match_daemon_argv(
+    argv: List[str],
+    exe_name: str,
+    *,
+    required_args: tuple[str, ...] = (),
+) -> bool:
+    """Return True ONLY when argv launches the resident daemon `exe_name` (never shells, pytest, git, grep, or one-shot CLI flags)."""
+    if not argv or not exe_name:
+        return False
+    target = Path(str(exe_name)).name
+    exe0 = Path(str(argv[0])).name.lower()
+    if not exe0 or exe0 in _DAEMON_EXCLUDED_WRAPPERS:
+        return False
+
+    prog_name = ""
+    prog_args: List[str] = []
+    if exe0 == "python" or exe0.startswith("python3") or exe0.startswith("python2"):
+        idx = 1
+        while idx < len(argv):
+            tok = str(argv[idx])
+            if tok in ("-c", "-m"):
+                return False
+            if tok in ("-W", "-X"):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            prog_name = Path(tok).name
+            prog_args = [str(x) for x in argv[idx + 1 :]]
+            break
+    elif exe0 == "env":
+        idx = 1
+        while idx < len(argv) and (str(argv[idx]).startswith("-") or "=" in str(argv[idx])):
+            idx += 1
+        if idx < len(argv):
+            return _match_daemon_argv(argv[idx:], target, required_args=required_args)
+        return False
+    else:
+        prog_name = Path(str(argv[0])).name
+        prog_args = [str(x) for x in argv[1:]]
+
+    if prog_name != target:
+        return False
+
+    req_tuple = tuple(str(r) for r in required_args if str(r))
+    if req_tuple:
+        for req in req_tuple:
+            if req not in prog_args:
+                return False
+
+    req_low = {r.split("=", 1)[0].strip().lower() for r in req_tuple}
+    for a in prog_args:
+        a_key = a.split("=", 1)[0].strip().lower()
+        if a_key in _DAEMON_ONESHOT_FLAGS and a_key not in req_low:
+            return False
+    if prog_args:
+        first_arg = prog_args[0].strip().lower()
+        if not first_arg.startswith("-") and first_arg in _DAEMON_ONESHOT_SUBCMDS and first_arg not in req_low:
+            return False
+    return True
+
+
+def _terminate_stray_processes(patterns: List[str], *, proc_root: Optional[Path] = None) -> List[int]:
+    """Terminate ONLY resident daemon bar/rail processes matching patterns (never shells, pytest, git, grep, or one-shot CLI calls)."""
     killed: List[int] = []
     if not patterns:
         return killed
-    try:
-        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
-    except Exception:
+    parsed_specs: List[tuple[str, tuple[str, ...]]] = []
+    for pat in patterns:
+        parts = str(pat or "").strip().split()
+        if parts:
+            parsed_specs.append((Path(parts[0]).name, tuple(parts[1:])))
+    if not parsed_specs:
         return killed
+    root = proc_root or Path("/proc")
     my_pid = os.getpid()
-    for ln in out.splitlines():
-        parts = ln.strip().split(None, 1)
-        if len(parts) < 2 or not parts[0].isdigit():
+    parent_pid = os.getppid()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return killed
+    for entry in entries:
+        if not entry.name.isdigit():
             continue
-        pid = int(parts[0])
-        cmd = parts[1]
-        if pid == my_pid or "awk" in cmd or "awnix-bars-sync" in cmd:
+        pid = int(entry.name)
+        if pid in (my_pid, parent_pid):
             continue
-        if any(pat in cmd for pat in patterns):
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00")]
+        while argv and argv[-1] == "":
+            argv.pop()
+        if any(_match_daemon_argv(argv, exe_n, required_args=req_a) for exe_n, req_a in parsed_specs):
             try:
                 os.kill(pid, signal.SIGTERM)
                 killed.append(pid)
             except OSError:
                 pass
     return killed
+
+
+def _sync_awdive_theme_boot(
+    state: Dict[str, Any],
+    *,
+    port: Optional[int] = None,
+    timeout: float = 0.25,
+) -> bool:
+    """Best-effort non-blocking POST /sync-theme to awdive (:9452) after boot surface convergence."""
+    eff_port = int(
+        port
+        or os.environ.get("AWDIVE_PORT")
+        or os.environ.get("AWNIX_AWDIVE_PORT")
+        or os.environ.get("AWNIX_AITHERDIVE_PORT")
+        or 9452
+    )
+    ui_shell = normalize_ui_shell(state.get("ui_shell"))
+    is_zen = bool(state.get("is_zen", False))
+    if ui_shell == "hearth":
+        payload: Dict[str, Any] = {
+            "ui_shell": "hearth",
+            "preset": "hearth",
+            "layout_mode": "zen" if is_zen else "command",
+            "brand_name": "Zen · Hearth" if is_zen else "✿ Hearth",
+            "kicker_brand": "ZEN · HEARTH" if is_zen else "HEARTH",
+            "kicker_glyph": "✦" if is_zen else "✿",
+            "bg_deep": "#050404",
+            "bg_base": "#090706",
+            "accent": "#f4a261",
+            "accent_alt": "#e07a5f",
+        }
+    elif ui_shell == "uprizeos":
+        payload = {
+            "ui_shell": "uprizeos",
+            "preset": "uprizeos",
+            "layout_mode": "zen" if is_zen else "command",
+            "brand_name": "Zen · UprizeOS" if is_zen else "▲ UprizeOS",
+            "kicker_brand": "ZEN · UPRIZEOS" if is_zen else "UPRIZEOS",
+            "kicker_glyph": "✦" if is_zen else "▲",
+            "bg_deep": "#080a0c",
+            "bg_base": "#0e1115",
+            "accent": "#10b981",
+            "accent_alt": "#f97316",
+        }
+    else:
+        payload = {
+            "ui_shell": "aitheros",
+            "preset": "aitherium-obsidian",
+            "layout_mode": "zen" if is_zen else "command",
+            "brand_name": "Zen Mode" if is_zen else "◈ AitherOS",
+            "kicker_brand": "ZEN" if is_zen else "AITHEROS",
+            "kicker_glyph": "✦" if is_zen else "◈",
+            "bg_deep": "#07080b",
+            "bg_base": "#090b10",
+            "accent": "#00e5ff",
+            "accent_alt": "#8b5cf6",
+        }
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{eff_port}/sync-theme",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
 
 
 def sync_boot_surfaces(
@@ -478,6 +649,11 @@ def sync_boot_surfaces(
                 check=False,
             )
             actions["started_units"].append("awnix-uprize-desktop.service")
+
+    if home is None or h.resolve() == Path.home().resolve():
+        actions["awdive_theme_synced"] = _sync_awdive_theme_boot(state)
+    else:
+        actions["awdive_theme_synced"] = False
 
     return actions
 

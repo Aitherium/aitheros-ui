@@ -1117,32 +1117,39 @@ tooltip label {{
     padding: 0 7px;
     margin: 2px 2px;
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.035);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: {_rgba(bg_surface, 0.58) if is_hearth_bar else "rgba(255, 255, 255, 0.035)"};
+    border: 1px solid {_rgba(accent, 0.22) if is_hearth_bar else "rgba(255, 255, 255, 0.08)"};
     color: {fg_dim};
     font-family: "JetBrains Mono", "Inter", monospace;
     font-size: 8.6pt;
     font-weight: 500;
 }}
 #custom-calm:hover, #custom-trio:hover, #custom-sysops:hover, #custom-device:hover, #custom-awdive:hover {{
-    background: rgba(255, 255, 255, 0.08);
-    border-color: {_rgba(accent, 0.45)};
+    background: {_rgba(accent, 0.14) if is_hearth_bar else "rgba(255, 255, 255, 0.08)"};
+    border-color: {_rgba(accent, 0.52 if is_hearth_bar else 0.45)};
     color: {fg};
 }}
 #custom-awdive.ready {{
     color: {fg};
-    border-color: {_rgba(accent, 0.28)};
+    background: {_rgba(bg_surface, 0.68) if is_hearth_bar else "rgba(255, 255, 255, 0.045)"};
+    border-color: {_rgba(accent, 0.36 if is_hearth_bar else 0.28)};
 }}
 #custom-awdive.driving {{
     color: {accent};
-    background: {_rgba(accent, 0.16)};
-    border-color: {_rgba(accent, 0.65)};
+    background: {_rgba(accent, 0.18 if is_hearth_bar else 0.16)};
+    border-color: {_rgba(accent, 0.72 if is_hearth_bar else 0.65)};
     font-weight: 700;
 }}
 #custom-awdive.guiding {{
     color: {good};
-    background: {_rgba(good, 0.14)};
-    border-color: {_rgba(good, 0.55)};
+    background: {_rgba(good, 0.16 if is_hearth_bar else 0.14)};
+    border-color: {_rgba(good, 0.62 if is_hearth_bar else 0.55)};
+    font-weight: 700;
+}}
+#custom-awdive.listening {{
+    color: {accent_alt};
+    background: {_rgba(accent_alt, 0.18 if is_hearth_bar else 0.16)};
+    border-color: {_rgba(accent_alt, 0.68 if is_hearth_bar else 0.60)};
     font-weight: 700;
 }}
 #custom-awdive.paused {{
@@ -1153,6 +1160,8 @@ tooltip label {{
 }}
 #custom-awdive.offline {{
     color: {muted};
+    background: {_rgba(bg_deep, 0.45) if is_hearth_bar else "rgba(255, 255, 255, 0.025)"};
+    border-color: {_rgba(muted, 0.24) if is_hearth_bar else "rgba(255, 255, 255, 0.07)"};
 }}
 #custom-calm.calm {{
     color: {good};
@@ -2414,16 +2423,218 @@ def apply_theme(
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
         )
     if theme_dir is None:
-        _poke_hearth_desktop("reload")
+        if h.resolve() == HOME.resolve():
+            _poke_hearth_desktop("reload")
+            _sync_awdive_theme(theme, home=h)
         return
 
 
-def _proc_running(pattern: str) -> Optional[int]:
+_DAEMON_EXCLUDED_WRAPPERS = frozenset({
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+    "pytest", "py.test", "git", "awgit", "grep", "egrep", "fgrep", "rg",
+    "awk", "gawk", "mawk", "sed", "timeout", "sudo", "strace", "ltrace",
+    "systemctl", "journalctl", "cat", "less", "more", "head", "tail",
+    "vim", "nvim", "vi", "nano", "code", "pgrep", "pkill", "ps",
+})
+
+_DAEMON_ONESHOT_FLAGS = frozenset({
+    "--self-test", "--check-runtime", "--help", "-h", "--version", "-v",
+    "--reset", "--grow", "--scene", "--plant-starters", "--reload",
+    "--focus-prompt", "--status", "--bench", "--set-mode", "--dry-run",
+    "--list", "--probe", "--once", "--print", "--dump", "--test",
+})
+
+_DAEMON_ONESHOT_SUBCMDS = frozenset({
+    "status", "reload", "help", "version", "self-test", "check-runtime",
+    "grow", "reset", "scene", "stop", "toggle", "show", "hide", "set-ui",
+    "set-layout", "awdive-pill", "awdive-toggle", "awdive-drive",
+    "awdive-guide", "awdive-voice", "awdive-stop",
+})
+
+
+def _read_proc_argv(pid: int) -> Optional[List[str]]:
+    """Read raw NUL-separated argv from /proc/<pid>/cmdline."""
     try:
-        out = subprocess.check_output(["pgrep", "-f", pattern], text=True, stderr=subprocess.DEVNULL).strip()
-        if out:
-            return int(out.splitlines()[0])
-    except Exception:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return parts if parts else None
+
+
+def _match_daemon_argv(
+    argv: List[str],
+    exe_name: str,
+    *,
+    required_args: Tuple[str, ...] = (),
+) -> bool:
+    """Return True ONLY when argv launches the resident daemon `exe_name` (never shells, pytest, git, grep, or one-shot CLI invocations)."""
+    if not argv or not exe_name:
+        return False
+    target = Path(str(exe_name)).name
+    exe0 = Path(str(argv[0])).name.lower()
+    if not exe0 or exe0 in _DAEMON_EXCLUDED_WRAPPERS:
+        return False
+
+    prog_name = ""
+    prog_args: List[str] = []
+    if exe0 == "python" or exe0.startswith("python3") or exe0.startswith("python2"):
+        idx = 1
+        while idx < len(argv):
+            tok = str(argv[idx])
+            if tok in ("-c", "-m"):
+                # `python3 -m pytest ...` or `python3 -c "...awnix-hearth-desktop..."` is never a resident daemon
+                return False
+            if tok in ("-W", "-X"):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            prog_name = Path(tok).name
+            prog_args = [str(x) for x in argv[idx + 1 :]]
+            break
+    elif exe0 == "env":
+        idx = 1
+        while idx < len(argv) and (str(argv[idx]).startswith("-") or "=" in str(argv[idx])):
+            idx += 1
+        if idx < len(argv):
+            return _match_daemon_argv(argv[idx:], target, required_args=required_args)
+        return False
+    else:
+        prog_name = Path(str(argv[0])).name
+        prog_args = [str(x) for x in argv[1:]]
+
+    if prog_name != target:
+        return False
+
+    req_tuple = tuple(str(r) for r in required_args if str(r))
+    if req_tuple:
+        for req in req_tuple:
+            if req not in prog_args:
+                return False
+
+    req_low = {r.split("=", 1)[0].strip().lower() for r in req_tuple}
+    for a in prog_args:
+        a_key = a.split("=", 1)[0].strip().lower()
+        if a_key in _DAEMON_ONESHOT_FLAGS and a_key not in req_low:
+            return False
+    if prog_args:
+        first_arg = prog_args[0].strip().lower()
+        if not first_arg.startswith("-") and first_arg in _DAEMON_ONESHOT_SUBCMDS and first_arg not in req_low:
+            return False
+
+    return True
+
+
+def _daemon_proc_pids(
+    exe_name: str,
+    *,
+    required_args: Tuple[str, ...] = (),
+    proc_root: Optional[Path] = None,
+) -> List[int]:
+    """Return all live PIDs matching resident daemon `exe_name` (excluding self and parent)."""
+    root = proc_root or Path("/proc")
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    pids: List[int] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (my_pid, parent_pid):
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00")]
+        while argv and argv[-1] == "":
+            argv.pop()
+        if _match_daemon_argv(argv, exe_name, required_args=required_args):
+            pids.append(pid)
+    pids.sort()
+    return pids
+
+
+def _daemon_proc_running(
+    exe_name: str,
+    *,
+    required_args: Tuple[str, ...] = (),
+    proc_root: Optional[Path] = None,
+) -> Optional[int]:
+    """Return the first live resident daemon PID matching `exe_name`, or None."""
+    pids = _daemon_proc_pids(exe_name, required_args=required_args, proc_root=proc_root)
+    return pids[0] if pids else None
+
+
+def _terminate_daemon_procs(
+    exe_name: str,
+    *,
+    required_args: Tuple[str, ...] = (),
+    sig: int = signal.SIGTERM,
+) -> List[int]:
+    """Send SIGTERM strictly to matching resident daemon PIDs (never one-shot CLI tools or shells)."""
+    killed: List[int] = []
+    for pid in _daemon_proc_pids(exe_name, required_args=required_args):
+        try:
+            os.kill(pid, sig)
+            killed.append(pid)
+        except OSError:
+            pass
+    return killed
+
+
+def _parse_daemon_pattern(pattern: str) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    """Parse an awnix daemon pattern like 'awnix-hearth-desktop' or 'awnix-shell-mode --left-rail'."""
+    cleaned = str(pattern or "").strip().lstrip("^").rstrip("$").strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split()
+    head = Path(parts[0]).name
+    if re.fullmatch(r"awnix-[a-z0-9_-]+", head):
+        return (head, tuple(parts[1:]))
+    return None
+
+
+def _proc_running(pattern: str) -> Optional[int]:
+    """Return first matching resident daemon PID; uses strict argv matcher for awnix-* daemons."""
+    parsed = _parse_daemon_pattern(pattern)
+    if parsed is not None:
+        return _daemon_proc_running(parsed[0], required_args=parsed[1])
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = None
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in (my_pid, parent_pid):
+                continue
+            argv = _read_proc_argv(pid)
+            if not argv:
+                continue
+            exe0 = Path(argv[0]).name.lower()
+            if exe0 in _DAEMON_EXCLUDED_WRAPPERS:
+                continue
+            joined = " ".join(argv)
+            if (rx.search(joined) if rx is not None else (pattern in joined)):
+                return pid
+    except OSError:
         pass
     return None
 
@@ -2963,6 +3174,134 @@ def set_unified_shell_mode(
     }
 
 
+_AWDIVE_HEALTH_STATE: Dict[str, float] = {
+    "first_unhealthy_ts": 0.0,
+    "last_restart_ts": 0.0,
+}
+
+
+def _wayland_display_socket_exists(env: Optional[Dict[str, str]] = None) -> bool:
+    """Return True when the active Wayland display socket exists under $XDG_RUNTIME_DIR."""
+    e = env if env is not None else _hypr_env()
+    rt = Path(e.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    wd = str(e.get("WAYLAND_DISPLAY") or "").strip()
+    if wd:
+        cand = Path(wd) if os.path.isabs(wd) else (rt / wd)
+        if cand.exists():
+            return True
+    try:
+        for entry in rt.glob("wayland-*"):
+            if not entry.name.endswith(".lock") and entry.exists():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _awdive_port_healthy(port: Optional[int] = None, timeout: float = 0.25) -> bool:
+    """Probe live awdive HTTP /health endpoint on loopback."""
+    eff_port = int(
+        port
+        or os.environ.get("AWDIVE_PORT")
+        or os.environ.get("AWNIX_AWDIVE_PORT")
+        or os.environ.get("AWNIX_AITHERDIVE_PORT")
+        or 9452
+    )
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{eff_port}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
+def _check_and_heal_awdive(
+    *,
+    now: Optional[float] = None,
+    unhealthy_grace_s: float = 15.0,
+    cooldown_s: float = 60.0,
+    port: Optional[int] = None,
+    unit: str = "awdive.service",
+    state: Optional[Dict[str, float]] = None,
+    unit_active_fn: Optional[Any] = None,
+    wayland_ready_fn: Optional[Any] = None,
+    health_fn: Optional[Any] = None,
+    restart_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Self-heal wedged awdive.service if active while :9452 refuses connections >15s after Wayland is up."""
+    st = state if state is not None else _AWDIVE_HEALTH_STATE
+    ts = time.monotonic() if now is None else float(now)
+    is_active = bool((unit_active_fn or _unit_active)(unit))
+    if not is_active:
+        st["first_unhealthy_ts"] = 0.0
+        return {"ok": False, "active": False, "healthy": False, "restarted": False, "reason": "unit_inactive"}
+
+    wl_ready = bool((wayland_ready_fn or _wayland_display_socket_exists)())
+    if not wl_ready:
+        st["first_unhealthy_ts"] = 0.0
+        return {"ok": False, "active": True, "healthy": False, "restarted": False, "reason": "wayland_not_ready"}
+
+    healthy = bool((health_fn or (lambda: _awdive_port_healthy(port)))())
+    if healthy:
+        st["first_unhealthy_ts"] = 0.0
+        return {"ok": True, "active": True, "healthy": True, "restarted": False, "reason": "healthy"}
+
+    first_bad = float(st.get("first_unhealthy_ts") or 0.0)
+    if first_bad <= 0.0:
+        st["first_unhealthy_ts"] = ts
+        return {
+            "ok": False,
+            "active": True,
+            "healthy": False,
+            "restarted": False,
+            "reason": "grace_period",
+            "unhealthy_for_s": 0.0,
+        }
+
+    unhealthy_for = max(0.0, ts - first_bad)
+    if unhealthy_for < float(unhealthy_grace_s):
+        return {
+            "ok": False,
+            "active": True,
+            "healthy": False,
+            "restarted": False,
+            "reason": "grace_period",
+            "unhealthy_for_s": round(unhealthy_for, 2),
+        }
+
+    last_restart = float(st.get("last_restart_ts") or 0.0)
+    if last_restart > 0.0 and (ts - last_restart) < float(cooldown_s):
+        return {
+            "ok": False,
+            "active": True,
+            "healthy": False,
+            "restarted": False,
+            "reason": "cooldown",
+            "unhealthy_for_s": round(unhealthy_for, 2),
+            "cooldown_remaining_s": round(float(cooldown_s) - (ts - last_restart), 2),
+        }
+
+    st["last_restart_ts"] = ts
+    st["first_unhealthy_ts"] = 0.0
+    if restart_fn is not None:
+        restart_fn(unit)
+    elif shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "restart", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return {
+        "ok": False,
+        "active": True,
+        "healthy": False,
+        "restarted": True,
+        "reason": "restarted_wedged",
+        "unhealthy_for_s": round(unhealthy_for, 2),
+    }
+
+
 def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
@@ -3131,9 +3470,11 @@ def reconcile_modules(cfg: Dict[str, Any], *, cfg_dir: Optional[Path] = None) ->
                     pass
         st["right_rail"] = want_right_handle and bool(mods.get("right_rail", True)) and bool(rh_pid)
 
-    # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge on native awnix
+    # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge & wedged awdive self-heal on native awnix
     if not unified and cfg_dir is None:
         _ensure_headless_awdesk_bridge()
+        awdive_hlth = _check_and_heal_awdive()
+        st["awdive"] = bool(awdive_hlth.get("healthy"))
     if mods.get("fairy_pin", True):
         _enforce_fairy_pins()
         st["fairy_pin"] = True
@@ -3454,6 +3795,13 @@ def run_daemon() -> int:
                         apply_topbar_mode(state["config"], reload_services=True)
                     if layout_changed or ui_shell_changed or isinstance(data.get("modules"), dict):
                         apply_monitor_reserved_for_cfg(state["config"])
+                    if theme_changed or ui_shell_changed or layout_changed:
+                        _cfg_snap = copy.deepcopy(state["config"])
+                        threading.Thread(
+                            target=lambda _c=_cfg_snap: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
+                            daemon=True,
+                            name="aither-awdive-theme-sync",
+                        ).start()
                     state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
@@ -3471,6 +3819,12 @@ def run_daemon() -> int:
                         apply_monitor_reserved_for_cfg(state["config"])
                         state["modules"] = reconcile_modules(state["config"])
                         watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
+                        _cfg_zen = copy.deepcopy(state["config"])
+                        threading.Thread(
+                            target=lambda _c=_cfg_zen: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
+                            daemon=True,
+                            name="zen-awdive-sync",
+                        ).start()
                         threading.Thread(
                             target=lambda: apply_overlay_command("web", live=True),
                             daemon=True,
@@ -3703,23 +4057,20 @@ def apply_layout_command(
                         ],
                         check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
-            try:
-                out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
-                for ln in out_ps.splitlines():
-                    if (
-                        any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-shell-mode --bottom-dock", "awnix-mmo-hotbar", "awnix-hearth-desktop", "awnix-uprize-desktop"))
-                        and "awk" not in ln
-                    ):
-                        try:
-                            os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            is_real_home = (theme_dir is None) and ((eff_home is None) or (eff_home.resolve() == HOME.resolve()))
+            if is_real_home:
+                for d_exe, d_req in (
+                    ("awnix-shell-mode", ("--left-rail",)),
+                    ("awnix-shell-mode", ("--right-handle",)),
+                    ("awnix-shell-mode", ("--bottom-dock",)),
+                    ("awnix-mmo-hotbar", ()),
+                    ("awnix-hearth-desktop", ()),
+                    ("awnix-uprize-desktop", ()),
+                ):
+                    _terminate_daemon_procs(d_exe, required_args=d_req)
             _close_embed_taskbar_windows()
             # Zen Mode IS distraction-free single Waybar + real transparent https://aitherium.com/os/?mode=overlay
             apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
-            is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
             if is_real_home:
                 apply_overlay_command("web", cfg_path=cfg_path, home=eff_home, live=True)
             if shutil.which("notify-send"):
@@ -3760,19 +4111,14 @@ def apply_layout_command(
                         ["systemctl", "--user", "stop", "awnix-mmo-hotbar.service", "awnix-right-handle.service"],
                         check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
-                try:
-                    out_ps = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
-                    for ln in out_ps.splitlines():
-                        if (
-                            any(k in ln for k in ("awnix-shell-mode --left-rail", "awnix-shell-mode --right-handle", "awnix-shell-mode --bottom-dock", "awnix-mmo-hotbar"))
-                            and "awk" not in ln
-                        ):
-                            try:
-                                os.kill(int(ln.strip().split()[0]), signal.SIGTERM)
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
+                if is_real_home and theme_dir is None:
+                    for d_exe, d_req in (
+                        ("awnix-shell-mode", ("--left-rail",)),
+                        ("awnix-shell-mode", ("--right-handle",)),
+                        ("awnix-shell-mode", ("--bottom-dock",)),
+                        ("awnix-mmo-hotbar", ()),
+                    ):
+                        _terminate_daemon_procs(d_exe, required_args=d_req)
                 apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
             else:
                 want_act = (cur_shell in ("uprizeos", "uprize", "activity")) or bool(cfg.get("activity_verbs_in_aitheros", False))
@@ -3789,7 +4135,8 @@ def apply_layout_command(
         res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
         if res is None:
             apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
-        _sync_awdive_theme()
+        if theme_dir is None and (eff_home is None or eff_home.resolve() == HOME.resolve()):
+            _sync_awdive_theme(resolve_theme_dict(cfg), cfg=cfg, home=eff_home)
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -4312,19 +4659,129 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
     return restarted
 
 
-def _sync_awdive_theme() -> None:
-    """Push instant 0ms OS theme/shell/Zen sync to pre-warmed awdive daemon (:9452) across all 3 UIs."""
+def build_awdive_theme_payload(
+    theme: Optional[Dict[str, Any]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build full 4-mode (hearth|aitheros|uprizeos|zen) palette & brand payload for awdive :9452 /sync-theme."""
+    h = home or HOME
+    eff_cfg = cfg
+    if eff_cfg is None:
+        eff_cfg = load_config(h / ".config" / "awnix" / "desktop.json")
+    raw_shell = str((eff_cfg or {}).get("ui_shell") or "aitheros").strip().lower()
+    if raw_shell in ("hearth", "family", "seed", "aither-hearth"):
+        ui_shell = "hearth"
+    elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
+        ui_shell = "uprizeos"
+    else:
+        ui_shell = "aitheros"
+
+    is_zen = is_zen_mode(eff_cfg)
+    base_theme = resolve_theme_dict(eff_cfg)
+    eff_theme = copy.deepcopy(base_theme)
+    if isinstance(theme, dict):
+        eff_theme.update(theme)
+    preset = str(eff_theme.get("preset") or ("hearth" if ui_shell == "hearth" else ("uprizeos" if ui_shell == "uprizeos" else "aitherium-obsidian"))).strip().lower()
+    # Ensure Hearth preset palette stays warm OLED amber/terracotta unless user selected another explicit preset
+    if ui_shell == "hearth" and preset in ("", "aitheros", "aitherium-obsidian", "uprizeos"):
+        preset = "hearth"
+        eff_theme.update(copy.deepcopy(PRESETS["hearth"]))
+        eff_theme["preset"] = "hearth"
+    elif ui_shell == "uprizeos" and preset in ("", "aitheros", "aitherium-obsidian", "hearth"):
+        preset = "uprizeos"
+        eff_theme.update(copy.deepcopy(PRESETS["uprizeos"]))
+        eff_theme["preset"] = "uprizeos"
+    elif ui_shell == "aitheros" and preset in ("", "hearth", "uprizeos"):
+        preset = "aitherium-obsidian"
+        eff_theme.update(copy.deepcopy(PRESETS["aitherium-obsidian"]))
+        eff_theme["preset"] = "aitherium-obsidian"
+
+    binfo = resolve_brand_info(eff_cfg, home=h)
+    is_branded = bool(binfo and binfo.get("is_branded") and binfo.get("brand"))
+    if is_zen:
+        if ui_shell == "hearth":
+            brand_name = "Zen · Hearth"
+            kicker_brand = "ZEN · HEARTH"
+        elif ui_shell == "uprizeos":
+            brand_name = "Zen · UprizeOS"
+            kicker_brand = "ZEN · UPRIZEOS"
+        elif is_branded:
+            brand_name = f"Zen · {binfo['brand']}"
+            kicker_brand = f"ZEN · {str(binfo['brand']).upper()}"
+        else:
+            brand_name = "Zen Mode"
+            kicker_brand = "ZEN"
+        kicker_glyph = "✦"
+    elif ui_shell == "hearth":
+        brand_name = "✿ Hearth"
+        kicker_brand = "HEARTH"
+        kicker_glyph = "✿"
+    elif ui_shell == "uprizeos":
+        brand_name = "▲ UprizeOS"
+        kicker_brand = "UPRIZEOS"
+        kicker_glyph = "▲"
+    elif is_branded:
+        brand_name = str(binfo["brand"])
+        kicker_brand = str(binfo["brand"]).upper()
+        kicker_glyph = "◈"
+    else:
+        brand_name = "◈ AitherOS"
+        kicker_brand = "AITHEROS"
+        kicker_glyph = "◈"
+
+    payload: Dict[str, Any] = {
+        "source": "aither-desktop",
+        "preset": preset,
+        "ui_shell": ui_shell,
+        "layout_mode": "zen" if is_zen else "command",
+        "brand_name": brand_name,
+        "os_brand": brand_name,
+        "kicker_brand": kicker_brand,
+        "kicker_glyph": kicker_glyph,
+    }
+    for k in (
+        "bg_deep", "bg_base", "bg_surface", "bg_elevated",
+        "fg", "fg_dim", "muted", "accent", "accent_alt",
+        "good", "warn", "urgent", "border", "opacity", "radius",
+    ):
+        if k in eff_theme:
+            payload[k] = eff_theme[k]
+    payload["accent_primary"] = str(payload.get("accent") or "#00e5ff")
+    payload["accent_secondary"] = str(payload.get("accent_alt") or payload["accent_primary"])
+    return payload
+
+
+def _sync_awdive_theme(
+    theme: Optional[Dict[str, Any]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    port: Optional[int] = None,
+    timeout: float = 0.4,
+) -> bool:
+    """Push instant 0ms 4-mode (Hearth/AitherOS/UprizeOS/Zen) theme & brand sync to awdive daemon (:9452)."""
+    eff_port = int(
+        port
+        or os.environ.get("AWDIVE_PORT")
+        or os.environ.get("AWNIX_AWDIVE_PORT")
+        or os.environ.get("AWNIX_AITHERDIVE_PORT")
+        or 9452
+    )
     try:
+        payload = build_awdive_theme_payload(theme, cfg, home=home)
+        raw = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
-            "http://127.0.0.1:9452/sync-theme",
-            data=b"{}",
+            f"http://127.0.0.1:{eff_port}/sync-theme",
+            data=raw,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=0.35):
-            pass
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
     except Exception:
-        pass
+        return False
 
 
 def _sync_activity_hotbar_state(active: bool, *, home: Path, lbin: Path) -> None:
@@ -4509,7 +4966,8 @@ def apply_ui_shell(
         )
         want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
-        _sync_awdive_theme()
+        if theme_dir is None and h.resolve() == HOME.resolve():
+            _sync_awdive_theme(theme_dict, cfg=cfg, home=h)
         # Dismiss any Zen-mode aitherium.com/os/?mode=overlay window cleanly when entering Hearth/AitherOS/UprizeOS
         if h.resolve() == HOME.resolve():
             _close_web_overlay_windows()

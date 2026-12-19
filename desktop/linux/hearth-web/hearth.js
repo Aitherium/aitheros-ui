@@ -89,11 +89,28 @@
     telemetry: null,
     activeTheme: "hearth",
     shellProfile: null,
+    composerMode: "grow", // "grow" | "drive" | "guide"
+    driveOptimistic: null, // { state, label, expiresAt }
     focusedCardId: null,
     busyGrowing: false,
     headlineOverride: null,
     headlineTimer: null,
     swarmBoostUntil: 0,
+  };
+
+  const COMPOSER_MODES = {
+    grow: {
+      placeholder: "What do you want this to be?",
+      sendTitle: "Grow from your seed (Enter)",
+    },
+    drive: {
+      placeholder: "Tell Drive what to do on your screen...",
+      sendTitle: "Run hands-free with Drive (Enter)",
+    },
+    guide: {
+      placeholder: "Ask Guide to walk you through anything...",
+      sendTitle: "Start step-by-step Guide (Enter)",
+    },
   };
 
   const dom = {
@@ -118,7 +135,15 @@
     btnLocalMenu: document.getElementById("btn-local-menu"),
     localPopover: document.getElementById("local-popover"),
     localBadgeText: document.getElementById("local-badge-text"),
+    popDriveBadge: document.getElementById("pop-drive-badge"),
+    popDriveStop: document.getElementById("pop-drive-stop"),
     stageToggle: document.getElementById("stage-toggle"),
+    composerModes: document.getElementById("composer-modes"),
+    driveReadyDot: document.getElementById("drive-ready-dot"),
+    driveWhisper: document.getElementById("drive-whisper"),
+    driveWhisperText: document.getElementById("drive-whisper-text"),
+    btnDriveStop: document.getElementById("btn-drive-stop"),
+    btnDriveVoice: document.getElementById("btn-drive-voice"),
     promptForm: document.getElementById("prompt-form"),
     promptInput: document.getElementById("prompt-input"),
     promptSend: document.getElementById("prompt-send"),
@@ -1275,12 +1300,27 @@
         <span class="card-title">${escapeHtml(card.title)}</span>
         <span class="card-metric-badge" hidden></span>
         <div class="card-actions">
+          <button type="button" class="card-act-btn card-drive-btn" data-act="drive" title="Ask Drive / Guide to help with ${escapeHtml(card.title)}">◎</button>
           <button type="button" class="card-act-btn" data-act="popout" title="Open full dynamic app window">↗</button>
           <button type="button" class="card-act-btn" data-act="prune" title="Remove ${escapeHtml(card.title)}">×</button>
         </div>
       `;
 
       const badgeEl = head.querySelector(".card-metric-badge");
+      head.querySelector('[data-act="drive"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        const mode = e.shiftKey ? "drive" : "guide";
+        setComposerMode(mode);
+        const r = cardEl.getBoundingClientRect();
+        spawnShockwave(r.left + r.width / 2, r.top + r.height / 2, 110, anim.theme.hi);
+        dom.promptInput.value = `Help me with ${card.title}`;
+        dom.promptInput.focus();
+        dom.promptInput.select();
+        dom.privacyCaption.textContent = `◎ Press Enter for ${mode === "drive" ? "Drive" : "Guide"} on ${card.title}`;
+        setTimeout(() => {
+          dom.privacyCaption.textContent = "100% local · No account · Yours";
+        }, 3600);
+      });
       head.querySelector('[data-act="popout"]').addEventListener("click", (e) => {
         e.stopPropagation();
         invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title });
@@ -1593,6 +1633,7 @@
       : [];
     renderScene(newlyAdded);
     updateLocalBadge();
+    renderDriveState();
   }
 
   async function refreshTelemetry() {
@@ -1607,6 +1648,157 @@
       renderMeshStage();
     }
     updateLocalBadge();
+    renderDriveState();
+  }
+
+  // --- Drive (awdive) Native Hearth Integration ---
+  function setComposerMode(mode) {
+    const m = COMPOSER_MODES[mode] ? mode : "grow";
+    state.composerMode = m;
+    if (dom.promptForm) {
+      dom.promptForm.dataset.mode = m;
+    }
+    const spec = COMPOSER_MODES[m];
+    if (dom.promptInput) {
+      dom.promptInput.placeholder = spec.placeholder;
+      dom.promptInput.setAttribute("aria-label", spec.placeholder);
+    }
+    if (dom.promptSend) {
+      dom.promptSend.title = spec.sendTitle;
+    }
+    document.querySelectorAll(".cmode-btn").forEach((btn) => {
+      const isAct = btn.dataset.cmode === m;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+    });
+  }
+
+  function resolveDriveSnapshot() {
+    const tel = state.telemetry || {};
+    const rawDrive = tel.drive && typeof tel.drive === "object" ? tel.drive : null;
+    const svcDive = tel.services && tel.services.awdive;
+    const svcUp = typeof svcDive === "object" && svcDive !== null ? Boolean(svcDive.up) : Boolean(svcDive);
+
+    let dState = String((rawDrive && rawDrive.state) || (svcUp ? "ready" : "offline")).toLowerCase();
+    let up = rawDrive ? Boolean(rawDrive.up) : svcUp;
+    const stepNum = rawDrive && Number.isFinite(Number(rawDrive.step)) ? Number(rawDrive.step) : 0;
+    const statusText = String((rawDrive && rawDrive.status_text) || "").trim();
+    const goal = String((rawDrive && rawDrive.goal) || "").trim();
+    const mode = String((rawDrive && rawDrive.mode) || "").toLowerCase();
+    let detail = statusText || (stepNum > 0 ? `Step ${stepNum}${goal ? " · " + goal : ""}` : goal);
+
+    if (state.driveOptimistic && Date.now() < state.driveOptimistic.expiresAt) {
+      if (dState === "ready" || dState === "idle" || dState === "offline") {
+        dState = state.driveOptimistic.state;
+        detail = state.driveOptimistic.label || detail;
+      } else {
+        state.driveOptimistic = null;
+      }
+    }
+
+    return { up, state: dState, mode, step: detail, goal };
+  }
+
+  function renderDriveState() {
+    const d = resolveDriveSnapshot();
+    const activeStates = new Set(["driving", "guiding", "listening", "paused", "running", "acting", "thinking"]);
+    const isActive = activeStates.has(d.state);
+
+    if (dom.driveReadyDot) {
+      dom.driveReadyDot.classList.toggle("up", d.up || isActive);
+    }
+    if (dom.btnDriveVoice) {
+      dom.btnDriveVoice.classList.toggle("listening", d.state === "listening");
+    }
+    if (dom.popDriveStop) {
+      dom.popDriveStop.hidden = !isActive;
+    }
+    if (dom.popDriveBadge) {
+      const labelMap = {
+        driving: "Driving",
+        acting: "Driving",
+        running: "Driving",
+        thinking: "Thinking",
+        guiding: "Guiding",
+        listening: "Listening",
+        paused: "Paused",
+        ready: "Ready",
+        idle: "Ready",
+        offline: "Standby",
+      };
+      dom.popDriveBadge.textContent = labelMap[d.state] || (d.up ? "Ready" : "Standby");
+      dom.popDriveBadge.classList.toggle("ready", d.up && !isActive);
+      dom.popDriveBadge.classList.toggle("active", isActive);
+    }
+
+    if (dom.driveWhisper && dom.driveWhisperText) {
+      if (!isActive) {
+        dom.driveWhisper.hidden = true;
+      } else {
+        const prefix =
+          d.state === "guiding" || d.mode === "guide"
+            ? "◎ Guiding"
+            : d.state === "listening"
+              ? "◎ Listening"
+              : d.state === "paused"
+                ? "◎ Drive paused"
+                : "◎ Driving";
+        const detail = d.step || d.goal || (d.state === "listening" ? "Speak your command…" : "Working on your screen…");
+        dom.driveWhisperText.textContent = `${prefix} · ${detail}`;
+        dom.driveWhisper.hidden = false;
+      }
+    }
+  }
+
+  async function dispatchDriveAction(action, promptText = "") {
+    const act = String(action || "toggle").toLowerCase();
+    const cleanPrompt = String(promptText || "").trim();
+    const origin = effectiveScene() === "seed"
+      ? { x: anim.w * 0.5, y: seedCenterY() }
+      : seedSoilPos();
+    spawnShockwave(origin.x, origin.y, 165, act === "guide" ? anim.theme.sec : anim.theme.hi);
+
+    if (act === "stop") {
+      state.driveOptimistic = null;
+    } else if (act === "drive" || act === "guide" || act === "voice") {
+      const optState = act === "guide" ? "guiding" : act === "voice" ? "listening" : "driving";
+      state.driveOptimistic = {
+        state: optState,
+        label: cleanPrompt || (act === "voice" ? "Speak your command…" : "Starting…"),
+        expiresAt: Date.now() + 7000,
+      };
+    }
+    renderDriveState();
+
+    try {
+      const res = await api("/api/drive", {
+        method: "POST",
+        body: JSON.stringify({ action: act, prompt: cleanPrompt }),
+      });
+      if (res && res.ok) {
+        if (act === "stop") {
+          dom.privacyCaption.textContent = "◎ Drive stopped · 100% local";
+        } else if (act === "drive" || act === "guide") {
+          dom.privacyCaption.textContent = `◎ ${act === "guide" ? "Guide" : "Drive"} active · 100% local`;
+        } else if (act === "voice") {
+          dom.privacyCaption.textContent = "◎ Drive listening for voice…";
+        }
+        setTimeout(() => {
+          dom.privacyCaption.textContent = "100% local · No account · Yours";
+        }, 3800);
+      } else {
+        state.driveOptimistic = null;
+        renderDriveState();
+        dom.privacyCaption.textContent = (res && res.error) ? `◎ ${res.error}` : "◎ Drive standby";
+        setTimeout(() => {
+          dom.privacyCaption.textContent = "100% local · No account · Yours";
+        }, 3600);
+      }
+    } catch (_) {
+      state.driveOptimistic = null;
+      renderDriveState();
+    }
+    setTimeout(refreshTelemetry, 700);
   }
 
   function updateLocalBadge() {
@@ -2258,12 +2450,53 @@
       return;
     }
 
+    const driveBtn = e.target.closest("[data-drive]");
+    if (driveBtn) {
+      togglePopover(false);
+      const dAct = driveBtn.dataset.drive;
+      if (dAct === "drive") {
+        setComposerMode("drive");
+        dispatchDriveAction("toggle");
+        dom.promptInput.focus();
+      } else if (dAct === "guide") {
+        setComposerMode("guide");
+        dispatchDriveAction("guide");
+        dom.promptInput.focus();
+      } else if (dAct === "voice") {
+        dispatchDriveAction("voice");
+      } else if (dAct === "stop") {
+        dispatchDriveAction("stop");
+      }
+      return;
+    }
+
     const modeBtn = e.target.closest("[data-shell]");
     if (modeBtn) {
       togglePopover(false);
       switchWorkspaceMode(modeBtn.dataset.shell);
     }
   });
+
+  if (dom.composerModes) {
+    dom.composerModes.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-cmode]");
+      if (!btn) return;
+      setComposerMode(btn.dataset.cmode);
+      dom.promptInput.focus();
+    });
+  }
+
+  if (dom.btnDriveVoice) {
+    dom.btnDriveVoice.addEventListener("click", () => {
+      dispatchDriveAction("voice");
+    });
+  }
+
+  if (dom.btnDriveStop) {
+    dom.btnDriveStop.addEventListener("click", () => {
+      dispatchDriveAction("stop");
+    });
+  }
 
   dom.btnBackSeed.addEventListener("click", () => {
     setScene(state.cards.length ? "cards" : "seed");
@@ -2276,9 +2509,22 @@
   dom.promptForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = dom.promptInput.value.trim();
-    if (!val) return;
+    if (!val) {
+      if (state.composerMode === "drive") {
+        dispatchDriveAction("toggle");
+      } else if (state.composerMode === "guide") {
+        dispatchDriveAction("guide");
+      }
+      return;
+    }
     dom.promptInput.value = "";
-    growFromPrompt(val);
+    if (state.composerMode === "drive") {
+      dispatchDriveAction("drive", val);
+    } else if (state.composerMode === "guide") {
+      dispatchDriveAction("guide", val);
+    } else {
+      growFromPrompt(val);
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -2320,6 +2566,7 @@
       renderDevicesRail();
       if (effectiveScene() === "mesh") renderMeshStage();
       updateLocalBadge();
+      renderDriveState();
     }
   });
 

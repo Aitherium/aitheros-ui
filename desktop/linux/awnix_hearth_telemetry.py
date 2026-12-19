@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import copy
+import http.client
 import json
 import os
 import platform
@@ -42,6 +43,7 @@ TAILSCALE_CMD_TIMEOUT_S = 0.25
 
 VALID_DEVICE_KINDS = ("pc", "laptop", "desktop", "dgx", "phone", "tablet")
 VALID_MESH_ROLES = ("compute", "storage", "models", "peer")
+VALID_DRIVE_STATES = ("ready", "driving", "guiding", "listening", "paused", "offline")
 
 AITHER_MODEL_TIERS: Tuple[Dict[str, Any], ...] = (
     {
@@ -149,6 +151,38 @@ def _http_get_json(
     headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, int, Any, Optional[float]]:
     t0 = time.perf_counter()
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme == "http" and parsed_url.hostname:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = http.client.HTTPConnection(
+                parsed_url.hostname,
+                parsed_url.port or 80,
+                timeout=timeout,
+            )
+            path = parsed_url.path or "/"
+            if parsed_url.query:
+                path = f"{path}?{parsed_url.query}"
+            conn.request("GET", path, headers=headers or {})
+            resp = conn.getresponse()
+            status = int(resp.status)
+            raw = resp.read().decode("utf-8", errors="ignore")
+            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if not raw.strip():
+                return True, status, None, dt_ms
+            try:
+                return True, status, json.loads(raw), dt_ms
+            except json.JSONDecodeError:
+                return True, status, raw.strip()[:200], dt_ms
+        except Exception:
+            return False, 0, None, None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     req = urllib.request.Request(url, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -695,25 +729,110 @@ def _parse_awzeal(
     }
 
 
-def _probe_awdive() -> Dict[str, Any]:
-    up, code, data, ms = _http_get_json("http://127.0.0.1:9452/health")
-    healthy = False
-    detail = "offline"
-    if up:
-        if isinstance(data, dict):
-            healthy = code == 200 and bool(data.get("ok", True))
-            detail = str(data.get("mode") or data.get("status") or "ready")
-        else:
-            healthy = code == 200
-            detail = f"http {code}"
-    return {
-        "name": "awdive",
+def _parse_awdive(
+    health_res: Tuple[bool, int, Any, Optional[float]],
+    status_res: Tuple[bool, int, Any, Optional[float]],
+) -> Dict[str, Any]:
+    up_h, code_h, data_h, ms_h = health_res
+    up_s, code_s, data_s, ms_s = status_res
+    up = up_h or up_s
+    hd = data_h if isinstance(data_h, dict) else {}
+    sd = data_s if isinstance(data_s, dict) else {}
+
+    healthy = bool(
+        (up_h and code_h == 200 and hd.get("ok", True))
+        or (up_s and code_s == 200 and sd.get("ok", True))
+    )
+
+    if not up:
+        drive: Dict[str, Any] = {
+            "up": False,
+            "state": "offline",
+            "mode": "drive",
+            "step": 0,
+            "goal": "",
+            "port": 9452,
+            "listening": False,
+            "paused": False,
+            "hud_visible": False,
+            "ui_shell": "",
+            "accent": "",
+            "status_text": "",
+        }
+        return {
+            "service": {
+                "name": "awdive",
+                "port": 9452,
+                "url": "http://127.0.0.1:9452",
+                "up": False,
+                "healthy": False,
+                "latency_ms": None,
+                "detail": "offline",
+            },
+            "drive": drive,
+        }
+
+    phase = str(sd.get("phase") or hd.get("phase") or "idle").strip().lower()
+    mode = str(sd.get("mode") or hd.get("mode") or "drive").strip().lower()
+    if mode not in ("drive", "guide", "background"):
+        mode = "drive"
+    try:
+        step = int(sd.get("step") if sd.get("step") is not None else (hd.get("step") or 0))
+    except (TypeError, ValueError):
+        step = 0
+    goal = str(sd.get("goal") or hd.get("goal") or "").strip()
+    active = bool(sd["active"] if "active" in sd else hd.get("active", False))
+    paused = bool(
+        (sd["paused_takeover"] if "paused_takeover" in sd else hd.get("paused_takeover", False))
+        or phase == "paused_takeover"
+    )
+    listening = bool(sd["listening"] if "listening" in sd else hd.get("listening", False))
+    hud_visible = bool(sd["hud_visible"] if "hud_visible" in sd else hd.get("hud_visible", False))
+    ui_shell = str(hd.get("ui_shell") or sd.get("ui_shell") or "").strip()
+    accent = str(hd.get("accent") or sd.get("accent") or "").strip()
+    status_text = str(sd.get("status_text") or hd.get("status_text") or "").strip()
+
+    if paused:
+        state = "paused"
+    elif listening:
+        state = "listening"
+    elif active or phase in ("seeing", "acting", "awaiting_confirm"):
+        state = "guiding" if mode == "guide" else "driving"
+    else:
+        state = "ready"
+
+    if state in ("driving", "guiding") and step > 0:
+        detail = f"{state} · step {step}"
+    elif state == "ready":
+        detail = f"ready · {mode}"
+    else:
+        detail = state
+
+    drive = {
+        "up": True,
+        "state": state,
+        "mode": mode,
+        "step": step,
+        "goal": goal,
         "port": 9452,
-        "url": "http://127.0.0.1:9452",
-        "up": up,
-        "healthy": healthy,
-        "latency_ms": ms,
-        "detail": detail,
+        "listening": listening,
+        "paused": paused,
+        "hud_visible": hud_visible,
+        "ui_shell": ui_shell,
+        "accent": accent,
+        "status_text": status_text,
+    }
+    return {
+        "service": {
+            "name": "awdive",
+            "port": 9452,
+            "url": "http://127.0.0.1:9452",
+            "up": True,
+            "healthy": healthy,
+            "latency_ms": ms_h if ms_h is not None else ms_s,
+            "detail": detail,
+        },
+        "drive": drive,
     }
 
 
@@ -1054,7 +1173,7 @@ def collect_hearth_telemetry(
     token = _read_local_daemon_token(resolved_home)
     scan_dirs = [resolved_mdir] if resolved_mdir is not None else _default_model_dirs(resolved_home)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=14) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
         fut_ts = ex.submit(_read_tailscale_status)
         fut_rmodels = ex.submit(_http_get_json, "http://127.0.0.1:8150/v1/models")
         fut_rhealth = ex.submit(_http_get_json, "http://127.0.0.1:8150/health")
@@ -1074,7 +1193,8 @@ def collect_hearth_telemetry(
         fut_awdesk_d = ex.submit(_http_get_json, "http://127.0.0.1:47931/decisions")
         fut_awzeal_10k = ex.submit(_http_get_json, "http://127.0.0.1:10000/health")
         fut_awzeal_8124 = ex.submit(_http_get_json, "http://127.0.0.1:8124/health")
-        fut_awdive = ex.submit(_probe_awdive)
+        fut_awdive_h = ex.submit(_http_get_json, "http://127.0.0.1:9452/health")
+        fut_awdive_s = ex.submit(_http_get_json, "http://127.0.0.1:9452/status")
         fut_gguf = ex.submit(_scan_gguf_dirs, scan_dirs)
         fut_fleet = ex.submit(_load_known_fleet_peers, resolved_home)
 
@@ -1085,7 +1205,7 @@ def collect_hearth_telemetry(
         awsh_info = _parse_awsh(fut_awsh_h.result(), fut_awsh_a.result() if fut_awsh_a else None)
         awdesk_info = _parse_awdesk(fut_awdesk_h.result(), fut_awdesk_d.result())
         awzeal_info = _parse_awzeal(fut_awzeal_10k.result(), fut_awzeal_8124.result())
-        awdive_svc = fut_awdive.result()
+        awdive_info = _parse_awdive(fut_awdive_h.result(), fut_awdive_s.result())
         local_ggufs = fut_gguf.result()
         known_peers = fut_fleet.result()
 
@@ -1096,7 +1216,7 @@ def collect_hearth_telemetry(
         "awsh": awsh_info["service"],
         "awdesk": awdesk_info["service"],
         "awzeal": awzeal_info["service"],
-        "awdive": awdive_svc,
+        "awdive": awdive_info["service"],
     }
 
     self_tailnet_hint, self_aliases = _load_self_hints(resolved_home)
@@ -1131,6 +1251,7 @@ def collect_hearth_telemetry(
         "services": services,
         "services_up": sum(1 for s in services.values() if s["up"]),
         "services_total": len(services),
+        "drive": awdive_info["drive"],
         "mesh": mesh,
         "decisions_open": int(awdesk_info["decisions_open"]),
         "active_agents": active_agents,
@@ -1160,6 +1281,8 @@ def get_overlay_telemetry_summary(
         "active_tier_params": active_tier_obj["params"] if active_tier_obj else "",
         "router_ready": bool(snap["services"]["router"]["up"]),
         "awzeal_ready": bool(snap["services"]["awzeal"]["up"]),
+        "awdive_ready": bool(snap["services"]["awdive"]["up"]),
+        "drive": snap["drive"],
         "decisions_open": snap["decisions_open"],
         "mesh_connected": bool(snap["mesh"]["connected"]),
         "mesh_state": snap["mesh"]["backend_state"],

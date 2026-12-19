@@ -1448,6 +1448,79 @@ body[data-shell="aitheros"] .stage-toggle {
   margin: 5px 6px;
 }
 
+.pop-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 8px;
+}
+
+.pop-drive-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(var(--accent-rgb), 0.16);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.pop-drive-badge.ready,
+.pop-drive-badge.active {
+  color: var(--gold);
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--glow-rgb), 0.44);
+}
+
+.pop-drive-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px 4px 2px 4px;
+}
+
+.pop-drive-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(var(--accent-rgb), 0.20);
+  border-radius: 9px;
+  padding: 6px 5px;
+  color: var(--text-soft);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.pop-drive-btn:hover {
+  background: rgba(var(--accent-rgb), 0.18);
+  border-color: rgba(var(--glow-rgb), 0.56);
+  color: var(--text-bright);
+}
+
+.mini-mic-svg {
+  width: 12px;
+  height: 12px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.pop-drive-stop {
+  color: var(--terracotta);
+}
+
+.pop-drive-stop .pop-ico {
+  color: var(--terracotta);
+}
+
 /* Reconciled 2x2 Unified 4-Mode Grid inside Popover */
 .pop-mode-grid {
   display: grid;
@@ -1498,10 +1571,87 @@ body[data-shell="aitheros"] .stage-toggle {
   color: var(--text-soft);
 }
 
-/* Bottom-Center Prompt Pill */
-.prompt-pill {
+/* Bottom-Center Composer Stack (Quiet Drive Whisper + Integrated Grow/Drive/Guide/Voice Pill) */
+.composer-stack {
+  position: relative;
   justify-self: center;
-  width: min(560px, 46vw);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.drive-whisper {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: min(620px, 48vw);
+  background: var(--card-bg-hover);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(var(--glow-rgb), 0.48);
+  border-radius: 999px;
+  padding: 5px 7px 5px 13px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.78), 0 0 22px rgba(var(--accent-rgb), 0.18);
+  pointer-events: auto;
+  animation: whisper-in 0.24s ease forwards;
+}
+
+.drive-whisper[hidden] {
+  display: none !important;
+}
+
+@keyframes whisper-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.drive-whisper-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--gold);
+  box-shadow: 0 0 10px rgba(var(--glow-rgb), 0.85);
+  animation: drive-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes drive-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.48; transform: scale(0.84); }
+}
+
+.drive-whisper-text {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-stop-btn {
+  flex: 0 0 auto;
+  background: rgba(var(--sec-rgb), 0.20);
+  border: 1px solid rgba(var(--sec-rgb), 0.52);
+  border-radius: 999px;
+  padding: 3px 10px;
+  color: var(--text-bright);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.drive-stop-btn:hover {
+  background: var(--terracotta);
+  border-color: var(--terracotta);
+  color: var(--bg-void);
+}
+
+.prompt-pill {
+  width: min(690px, 50vw);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1509,14 +1659,74 @@ body[data-shell="aitheros"] .stage-toggle {
   backdrop-filter: blur(16px);
   border: 1px solid rgba(var(--accent-rgb), 0.42);
   border-radius: 999px;
-  padding: 6px 7px 6px 20px;
+  padding: 5px 6px 5px 6px;
   box-shadow: 0 14px 44px rgba(0, 0, 0, 0.78), 0 0 28px rgba(var(--accent-rgb), 0.10);
   transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.35s ease;
+}
+
+.prompt-pill[data-mode="drive"] {
+  border-color: rgba(var(--glow-rgb), 0.62);
+}
+
+.prompt-pill[data-mode="guide"] {
+  border-color: rgba(var(--sec-rgb), 0.56);
 }
 
 .prompt-pill:focus-within {
   border-color: rgba(var(--glow-rgb), 0.80);
   box-shadow: 0 14px 44px rgba(0, 0, 0, 0.84), 0 0 36px rgba(var(--accent-rgb), 0.22);
+}
+
+.composer-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(var(--accent-rgb), 0.16);
+  flex: 0 0 auto;
+}
+
+.cmode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 5px 9px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.cmode-btn:hover {
+  color: var(--text-bright);
+  background: rgba(var(--accent-rgb), 0.10);
+}
+
+.cmode-btn.active {
+  background: rgba(var(--accent-rgb), 0.20);
+  border-color: rgba(var(--glow-rgb), 0.50);
+  color: var(--gold);
+}
+
+.cmode-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.cmode-dot.up {
+  background: var(--gold);
+  box-shadow: 0 0 7px rgba(var(--glow-rgb), 0.85);
 }
 
 .prompt-input {
@@ -1525,6 +1735,7 @@ body[data-shell="aitheros"] .stage-toggle {
   background: transparent;
   border: none;
   outline: none;
+  padding: 0 4px;
   color: var(--text-bright);
   font-family: var(--font-sans);
   font-size: 13.5px;
@@ -1534,6 +1745,53 @@ body[data-shell="aitheros"] .stage-toggle {
 
 .prompt-input::placeholder {
   color: var(--text-muted);
+}
+
+.prompt-mic {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb), 0.24);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.15s ease;
+}
+
+.prompt-mic svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.prompt-mic:hover {
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: rgba(var(--glow-rgb), 0.58);
+  color: var(--gold);
+}
+
+.prompt-mic.listening {
+  background: rgba(var(--sec-rgb), 0.24);
+  border-color: var(--gold);
+  color: var(--gold);
+  box-shadow: 0 0 18px rgba(var(--glow-rgb), 0.36);
+  animation: drive-pulse 1.2s ease-in-out infinite;
+}
+
+.card-drive-btn {
+  color: var(--amber);
+}
+
+.card-drive-btn:hover {
+  color: var(--gold);
 }
 
 .prompt-send {

@@ -173,6 +173,67 @@ def _launch_detached(cmd: List[str]) -> None:
         pass
 
 
+def probe_awdive_status(port: Optional[int] = None, timeout: float = 0.22) -> Dict[str, Any]:
+    """Query live awdive Screen Agent daemon (:9452) status without blocking UI."""
+    eff_port = int(
+        port
+        or os.environ.get("AWDIVE_PORT")
+        or os.environ.get("AWNIX_AWDIVE_PORT")
+        or os.environ.get("AWNIX_AITHERDIVE_PORT")
+        or 9452
+    )
+    fallback: Dict[str, Any] = {
+        "up": False,
+        "state": "offline",
+        "mode": "drive",
+        "step": 0,
+        "goal": "",
+        "listening": False,
+        "paused": False,
+        "hud_visible": False,
+        "ui_shell": "",
+        "os_brand": "",
+        "port": eff_port,
+    }
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{eff_port}/status", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if not isinstance(raw, dict) or not raw.get("ok"):
+                return fallback
+            active = bool(raw.get("active"))
+            paused = bool(raw.get("paused_takeover"))
+            listening = bool(raw.get("listening"))
+            mode = str(raw.get("mode") or "drive").strip().lower()
+            step = int(raw.get("step") or 0)
+            goal = str(raw.get("goal") or "").strip()
+            if paused:
+                st = "paused"
+            elif active and mode == "guide":
+                st = "guiding"
+            elif active:
+                st = "driving"
+            elif listening:
+                st = "listening"
+            else:
+                st = "ready"
+            return {
+                "up": True,
+                "state": st,
+                "mode": mode,
+                "step": step,
+                "goal": goal,
+                "listening": listening,
+                "paused": paused,
+                "hud_visible": bool(raw.get("hud_visible")),
+                "ui_shell": str(raw.get("ui_shell") or "").strip().lower(),
+                "os_brand": str(raw.get("os_brand") or "").strip(),
+                "port": eff_port,
+            }
+    except Exception:
+        return fallback
+
+
 def _run_cmd(cmd: List[str], timeout: float = 2.0) -> Tuple[int, str]:
     try:
         res = subprocess.run(
@@ -2482,6 +2543,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "auth": auth_hw,
             "microsec": microsec,
         },
+        "awdive": probe_awdive_status(),
         "mdm": mdm,
     }
 
@@ -2501,6 +2563,19 @@ def _default_telemetry() -> Dict[str, Any]:
         "audio": {"sink_vol": 50, "sink_muted": False, "mic_vol": 50, "mic_muted": False, "sinks": [], "sources": [], "streams": []},
         "display": {"brightness": 80, "nightlight": False, "monitors": [], "top_bar_mode": read_top_bar_mode(), "kbd_backlight": {"available": False, "kind": "", "level": 0, "max": 3, "device": ""}, "timezone": get_timezone_status()},
         "hardware": {"battery": read_battery_summary(), "snapshot": {"ok": False}, "auth": {"fingerprint_available": False, "enrolled_fingers": [], "hidraw_count": 0, "fido2_tokens": []}, "microsec": read_microsec_shield_fast()},
+        "awdive": {
+            "up": False,
+            "state": "offline",
+            "mode": "drive",
+            "step": 0,
+            "goal": "",
+            "listening": False,
+            "paused": False,
+            "hud_visible": False,
+            "ui_shell": "",
+            "os_brand": "",
+            "port": 9452,
+        },
         "mdm": {
             "policy": read_device_policy(),
             "mesh_target": read_mesh_target(),
@@ -4688,6 +4763,30 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 farow.append(fabtn)
                 body_box.append(farow)
 
+                _section_lbl("DRIVE · SCREEN AGENT & VOICE (Ctrl+Space)")
+                dive_ai = snap.get("awdive") if isinstance(snap.get("awdive"), dict) else {}
+                dive_ai_state = str(dive_ai.get("state") or "offline")
+                dive_ai_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                dive_ai_row.set_homogeneous(True)
+                for dalbl, dacmd, dahi in (
+                    ("◎ Drive", [_resolve_bin("awnix-shell-mode"), "awdive-drive"], dive_ai_state == "driving"),
+                    ("◎ Guide", [_resolve_bin("awnix-shell-mode"), "awdive-guide"], dive_ai_state == "guiding"),
+                    ("🎙 Voice", [_resolve_bin("awnix-shell-mode"), "awdive-voice"], dive_ai_state == "listening"),
+                    ("■ Stop", [_resolve_bin("awnix-shell-mode"), "awdive-stop"], False),
+                ):
+                    dab = Gtk.Button(label=dalbl)
+                    dab.add_css_class("cc-pill")
+                    if dahi:
+                        dab.add_css_class("accent")
+                    elif dalbl == "■ Stop" and dive_ai_state in ("driving", "guiding", "listening", "paused"):
+                        dab.add_css_class("danger")
+                    if dalbl == "■ Stop":
+                        dab.connect("clicked", lambda _b, _c=dacmd: (_launch_detached(_c), GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])))
+                    else:
+                        dab.connect("clicked", lambda _b, _c=dacmd: (_launch_detached(_c), _hide_window()))
+                    dive_ai_row.append(dab)
+                body_box.append(dive_ai_row)
+
                 if au["sinks"]:
                     _section_lbl("OUTPUT DEVICES")
                     for s in au["sinks"][:4]:
@@ -4962,16 +5061,45 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     body_box.append(av_cc_btn)
 
                 _section_lbl("REAL-TIME SCREEN AGENT · AWDIVE (Ctrl+Space)")
+                dive_st = snap.get("awdive") if isinstance(snap.get("awdive"), dict) else {}
+                d_state = str(dive_st.get("state") or "offline")
+                d_step = int(dive_st.get("step") or 0)
+                d_goal = str(dive_st.get("goal") or "").strip()
+                d_status_map = {
+                    "ready": f"● Drive Ready (:{dive_st.get('port', 9452)}) · Works across Hearth, AitherOS, UprizeOS & Zen",
+                    "driving": f"◎ Driving screen{f' · step {d_step}' if d_step else ''}{f' · {d_goal[:40]}' if d_goal else ''}",
+                    "guiding": f"◎ Guiding on-screen{f' · step {d_step}' if d_step else ''}{f' · {d_goal[:40]}' if d_goal else ''}",
+                    "listening": "🎙 Listening for voice command (full-duplex barge-in)",
+                    "paused": "⏸ Paused (Mouse Takeover) — Esc×2 or Stop to clear",
+                    "offline": "○ Drive Standby — click Drive, Guide, or Voice to wake",
+                }
+                dive_meta_lbl = Gtk.Label(label=d_status_map.get(d_state, d_status_map["offline"]))
+                dive_meta_lbl.set_xalign(0.0)
+                dive_meta_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                dive_meta_lbl.add_css_class("cc-sub")
+                body_box.append(dive_meta_lbl)
+
                 dive_cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 dive_cc_row.set_homogeneous(True)
-                for d_lbl, d_cmd in (
-                    ("◎ Toggle HUD", [_resolve_bin("awnix-shell-mode"), "awdive-toggle"]),
-                    ("◎ Guide Mode", [_resolve_bin("awnix-shell-mode"), "awdive-guide"]),
-                    ("🎙 Voice", [_resolve_bin("awnix-shell-mode"), "awdive-voice"]),
+                d_busy = d_state in ("driving", "guiding", "listening", "paused")
+                for d_lbl, d_cmd, d_tip, d_hi in (
+                    ("◎ Drive", [_resolve_bin("awnix-shell-mode"), "awdive-drive"], "Open Drive HUD to automate tasks on screen (Ctrl+Space)", d_state == "driving"),
+                    ("◎ Guide", [_resolve_bin("awnix-shell-mode"), "awdive-guide"], "Guide Mode — on-screen annotations without moving the mouse (Ctrl+Shift+Space)", d_state == "guiding"),
+                    ("🎙 Voice", [_resolve_bin("awnix-shell-mode"), "awdive-voice"], "Speak directly to Drive with full-duplex barge-in (Ctrl+Alt+Space)", d_state == "listening"),
+                    ("■ Stop", [_resolve_bin("awnix-shell-mode"), "awdive-stop"], "Stop active Drive / Guide / Voice session (Esc×2)", False),
                 ):
                     db = Gtk.Button(label=d_lbl)
+                    db.set_tooltip_text(d_tip)
                     db.add_css_class("cc-pill")
-                    db.connect("clicked", lambda _b, _c=d_cmd: (_launch_detached(_c), _hide_window()))
+                    if d_hi:
+                        db.add_css_class("accent")
+                    elif d_lbl == "■ Stop" and d_busy:
+                        db.add_css_class("danger")
+                    if d_lbl == "■ Stop":
+                        db.set_sensitive(d_busy or bool(dive_st.get("up")))
+                        db.connect("clicked", lambda _b, _c=d_cmd: (_launch_detached(_c), GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])))
+                    else:
+                        db.connect("clicked", lambda _b, _c=d_cmd: (_launch_detached(_c), _hide_window()))
                     dive_cc_row.append(db)
                 body_box.append(dive_cc_row)
 

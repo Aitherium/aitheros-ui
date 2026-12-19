@@ -777,13 +777,115 @@ def _pango_escape(text: str) -> str:
     return html.escape(str(text or ""), quote=False)
 
 
+def _read_desktop_shell_state(home: Optional[Path] = None) -> tuple[str, bool, str]:
+    """Read (ui_shell, is_zen, brand) from ~/.config/awnix/desktop.json without throwing."""
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "desktop.json"
+    if not cfg_p.is_file():
+        return ("aitheros", False, "")
+    try:
+        dc = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+        if not isinstance(dc, dict):
+            return ("aitheros", False, "")
+        raw_sh = str(dc.get("ui_shell") or "aitheros").strip().lower()
+        if raw_sh in ("hearth", "family", "seed", "aither-hearth"):
+            ui_shell = "hearth"
+        elif raw_sh in ("uprizeos", "uprize", "activity", "spatial"):
+            ui_shell = "uprizeos"
+        else:
+            ui_shell = "aitheros"
+        lm = str(dc.get("layout_mode") or "").strip().lower()
+        mods = dc.get("modules") if isinstance(dc.get("modules"), dict) else {}
+        is_zen = lm in ("minimal", "zen") or (
+            not lm
+            and ui_shell != "hearth"
+            and isinstance(mods, dict)
+            and not mods.get("left_rail", True)
+            and not mods.get("mmo_hotbar", True)
+        )
+        brand = str(dc.get("brand") or "").strip()
+        return (ui_shell, is_zen, brand)
+    except Exception:
+        return ("aitheros", False, "")
+
+
+def _resolve_awdive_brand(
+    st: Optional[Dict[str, Any]],
+    *,
+    home: Optional[Path] = None,
+    prefer_disk: bool = False,
+) -> tuple[str, str, bool]:
+    """Resolve (display_brand, ui_shell, is_zen) ensuring Hearth renders '✿ Hearth' (never stale 'AitherOS')."""
+    st_dict = st if isinstance(st, dict) else {}
+    st_shell = str(st_dict.get("ui_shell") or "").strip().lower()
+    st_layout = str(st_dict.get("layout_mode") or "").strip().lower()
+    st_brand = str(st_dict.get("os_brand") or st_dict.get("brand_name") or "").strip()
+    st_kicker = str(st_dict.get("kicker_brand") or "").strip()
+
+    disk_shell, disk_zen, disk_brand = ("aitheros", False, "")
+    should_read_disk = prefer_disk or (home is not None) or (not st_shell and not st_brand and not st_kicker)
+    if should_read_disk:
+        disk_shell, disk_zen, disk_brand = _read_desktop_shell_state(home)
+
+    st_brand_low = st_brand.lower()
+    st_kicker_low = st_kicker.lower()
+    is_zen = (
+        st_layout in ("zen", "minimal")
+        or "zen" in st_brand_low
+        or "zen" in st_kicker_low
+        or (should_read_disk and disk_zen and not st_layout)
+    )
+
+    _generic_aither = frozenset({
+        "", "aitheros", "◈ aitheros", "aither", "aitherium",
+        "aitherium-obsidian", "obsidian", "darkglass", "default",
+    })
+
+    if st_shell in ("hearth", "family", "seed", "aither-hearth") or "hearth" in st_brand_low or "hearth" in st_kicker_low:
+        ui_shell = "hearth"
+    elif st_shell in ("uprizeos", "uprize", "activity", "spatial") or "uprize" in st_brand_low or "uprize" in st_kicker_low:
+        ui_shell = "uprizeos"
+    elif should_read_disk and disk_shell == "hearth" and (st_brand_low in _generic_aither or st_brand_low in ("hearth", "✿ hearth")):
+        ui_shell = "hearth"
+    elif should_read_disk and disk_shell == "uprizeos" and st_brand_low in _generic_aither:
+        ui_shell = "uprizeos"
+    elif st_shell in ("aitheros", "classic", "pro"):
+        ui_shell = "aitheros"
+    elif should_read_disk and st_brand_low in _generic_aither:
+        ui_shell = disk_shell
+    else:
+        ui_shell = "aitheros"
+
+    if is_zen:
+        if ui_shell == "hearth":
+            brand = "✦ Zen · Hearth"
+        elif ui_shell == "uprizeos":
+            brand = "✦ Zen · UprizeOS"
+        else:
+            brand = "✦ Zen Mode"
+    elif ui_shell == "hearth":
+        brand = "✿ Hearth"
+    elif ui_shell == "uprizeos":
+        brand = "▲ UprizeOS"
+    else:
+        custom = st_brand if st_brand_low not in _generic_aither else disk_brand
+        if custom and custom.lower() not in _generic_aither:
+            brand = custom if any(custom.startswith(g) for g in ("✿", "◈", "▲", "✦")) else f"◈ {custom}"
+        else:
+            brand = "◈ AitherOS"
+
+    return (brand, ui_shell, is_zen)
+
+
 def awdive_pill_payload(
     *,
     status_data: Optional[Dict[str, Any]] = None,
     port: int = 9452,
     timeout: float = 0.35,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Return Waybar JSON payload for custom/awdive shared across AitherOS, Zen Mode, and UprizeOS."""
+    """Return Waybar JSON payload for custom/awdive shared across Hearth, AitherOS, UprizeOS, and Zen Mode."""
+    live_poll = status_data is None
     st = status_data
     if st is None:
         try:
@@ -793,75 +895,125 @@ def awdive_pill_payload(
         except Exception:
             st = None
 
+    brand, ui_shell, _is_zen = _resolve_awdive_brand(st, home=home, prefer_disk=live_poll)
+
     if not st or not st.get("ok"):
         return {
             "text": "◎ Dive",
             "class": "offline",
             "tooltip": _pango_escape(
-                "awdive Screen Agent (Standby)\n"
+                f"awdive · {brand} · Standby\n"
                 "Left-click: Start & Open HUD (Ctrl+Space)\n"
                 "Right-click: Guide Mode (Ctrl+Shift+Space)\n"
                 "Middle-click: Voice Command (Ctrl+Alt+Space)"
             ),
             "running": False,
+            "active": False,
+            "listening": False,
+            "mode": "drive",
+            "brand": brand,
+            "ui_shell": ui_shell,
         }
 
     active = bool(st.get("active"))
     paused = bool(st.get("paused_takeover"))
+    listening = bool(st.get("listening"))
     mode = str(st.get("mode") or "drive").strip().lower()
     step = int(st.get("step") or 0)
-    brand = str(st.get("os_brand") or st.get("kicker_brand") or "AitherOS").strip()
+    goal = str(st.get("goal") or "").strip()
     privacy = bool(st.get("privacy_mask", True))
     scope = str(st.get("scope_window") or "").strip()
 
     if paused:
-        text = "⏸ Dive"
+        text = "⏸ Drive"
         cls = "paused"
         state_desc = "Paused (Mouse Takeover)"
     elif active and mode == "guide":
         text = f"◎ Guide{f' · {step}' if step else ''}"
         cls = "guiding"
-        state_desc = f"Guiding on-screen (step {step})"
+        state_desc = f"Guiding on-screen{f' (step {step})' if step else ''}"
     elif active:
-        text = f"● Dive{f' · {step}' if step else ''}"
+        text = f"◎ Drive{f' · {step}' if step else ''}"
         cls = "driving"
-        state_desc = f"Driving screen (step {step}) — Click or Esc×2 to stop"
+        state_desc = f"Driving screen{f' (step {step})' if step else ''} — Click or Esc×2 to stop"
+    elif listening:
+        text = "🎙 Listen"
+        cls = "listening"
+        state_desc = "Listening for voice command"
     else:
-        text = "◎ Dive"
+        text = "◉ Dive"
         cls = "ready"
         state_desc = "Ready"
 
+    goal_line = f"\nGoal: {goal[:72]}" if goal else ""
     scope_line = f" · Scope: {scope}" if scope else ""
     shield_line = "Privacy Shield: ON" if privacy else "Privacy Shield: OFF"
     return {
         "text": text,
         "class": cls,
         "tooltip": _pango_escape(
-            f"awdive · {brand} · {state_desc}\n"
+            f"awdive · {brand} · {state_desc}{goal_line}\n"
             f"{shield_line}{scope_line}\n"
-            "Left-click: Toggle HUD / Stop (Ctrl+Space) · Right: Guide · Middle: Voice"
+            "Left-click: Drive / Stop (Ctrl+Space) · Right: Guide · Middle: Voice"
         ),
         "running": True,
         "active": active,
+        "listening": listening,
         "mode": mode,
+        "step": step,
+        "goal": goal,
+        "brand": brand,
+        "ui_shell": ui_shell,
     }
 
 
-def _invoke_awdive(action: str) -> int:
-    """Invoke shared awdive CLI / daemon across AitherOS, Zen Mode, and UprizeOS."""
+def _invoke_awdive(action: str, prompt: str = "") -> int:
+    """Invoke shared awdive CLI / daemon across Hearth, AitherOS, UprizeOS, and Zen Mode."""
     act = action.strip().lower()
-    if act not in ("toggle", "guide", "voice", "stop"):
+    if act not in ("toggle", "drive", "guide", "voice", "stop"):
         return 2
+    clean_prompt = " ".join(str(prompt or "").split())[:400]
     aw_bin = Path.home() / ".local" / "bin" / "awdive"
     if not aw_bin.is_file():
         aw_bin = Path(shutil.which("awdive") or str(aw_bin))
+    if act == "drive":
+        try:
+            body_obj: Dict[str, Any] = {"prompt": clean_prompt, "goal": clean_prompt} if clean_prompt else {}
+            req = urllib.request.Request(
+                "http://127.0.0.1:9452/drive",
+                data=json.dumps(body_obj).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.6):
+                subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return 0
+        except Exception:
+            pass
     if aw_bin.is_file():
-        _launch(f"{shlex.quote(str(aw_bin))} {act}")
+        if act == "drive":
+            if clean_prompt:
+                _launch(f"{shlex.quote(str(aw_bin))} run {shlex.quote(clean_prompt)}")
+            else:
+                _launch(f"{shlex.quote(str(aw_bin))} toggle")
+        elif act == "guide" and clean_prompt:
+            _launch(f"{shlex.quote(str(aw_bin))} guide {shlex.quote(clean_prompt)}")
+        else:
+            _launch(f"{shlex.quote(str(aw_bin))} {act}")
     else:
         try:
+            if act == "drive":
+                ep = "drive"
+                body_obj = {"prompt": clean_prompt, "goal": clean_prompt} if clean_prompt else {}
+            elif act == "guide":
+                ep = "guide"
+                body_obj = {"prompt": clean_prompt, "goal": clean_prompt, "mode": "guide"} if clean_prompt else {}
+            else:
+                ep = act
+                body_obj = {}
             req = urllib.request.Request(
-                f"http://127.0.0.1:9452/{act}",
-                data=b"{}",
+                f"http://127.0.0.1:9452/{ep}",
+                data=json.dumps(body_obj).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -8582,24 +8734,42 @@ def _run_workspace_menu_popup() -> int:
             av_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-activity-verbs toggle"), a.quit()))
             card.append(av_btn)
 
-        # 3c. Shared awdive real-time screen agent (identical engine across AitherOS, Zen Mode, and UprizeOS)
+        # 3c. Shared awdive real-time screen agent (identical engine across Hearth, AitherOS, UprizeOS, and Zen Mode)
+        dive_live = awdive_pill_payload(timeout=0.18)
+        dive_cls = str(dive_live.get("class") or "offline")
+        dive_state_tag = {
+            "ready": "READY",
+            "driving": "DRIVING",
+            "guiding": "GUIDING",
+            "listening": "LISTENING",
+            "paused": "PAUSED",
+            "offline": "STANDBY",
+        }.get(dive_cls, "READY")
         dive_hdr = Gtk.Label()
         dive_hdr.set_xalign(0.0)
-        dive_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>SCREEN AGENT · AWDIVE (Ctrl+Space)</span>")
+        dive_hdr.set_markup(
+            f"<span foreground='#64748B' size='x-small' weight='bold'>SCREEN AGENT · AWDIVE (Ctrl+Space) · {dive_state_tag}</span>"
+        )
         card.append(dive_hdr)
         dive_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         dive_row.set_homogeneous(True)
-        for dlbl, dact, dtip in (
-            ("◎ Drive", "awdive-toggle", "Toggle awdive real-time HUD / instant stop (Ctrl+Space)"),
-            ("◎ Guide", "awdive-guide", "Guide Mode — live on-screen annotations without moving mouse (Ctrl+Shift+Space)"),
-            ("🎙 Voice", "awdive-voice", "Speak directly to awdive with full-duplex barge-in (Ctrl+Alt+Space)"),
+        for dlbl, dact, dtip, d_hi in (
+            ("◎ Drive", "awdive-toggle", "Toggle awdive real-time Drive HUD / instant stop (Ctrl+Space)", dive_cls == "driving"),
+            ("◎ Guide", "awdive-guide", "Guide Mode — live on-screen annotations without moving mouse (Ctrl+Shift+Space)", dive_cls == "guiding"),
+            ("🎙 Voice", "awdive-voice", "Speak directly to awdive with full-duplex barge-in (Ctrl+Alt+Space)", dive_cls == "listening"),
         ):
             db = Gtk.Button(label=dlbl)
             db.set_tooltip_text(dtip)
-            db.add_css_class("user-action-btn")
+            db.add_css_class("primary-pill" if d_hi else "user-action-btn")
             db.connect("clicked", lambda *_, _act=dact: (_launch(f"{_lbin('awnix-shell-mode')} {_act}"), a.quit()))
             dive_row.append(db)
         card.append(dive_row)
+        if dive_cls in ("driving", "guiding", "listening", "paused"):
+            stop_dive_btn = Gtk.Button(label="■ Stop Active Drive Session (Esc×2)")
+            stop_dive_btn.set_hexpand(True)
+            stop_dive_btn.add_css_class("user-action-btn")
+            stop_dive_btn.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-shell-mode')} awdive-stop"), a.quit()))
+            card.append(stop_dive_btn)
 
         # 4. Quick actions
         act_hdr = Gtk.Label()
@@ -8762,8 +8932,10 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd == "awdive-toggle":
         return _invoke_awdive("toggle")
+    if cmd == "awdive-drive":
+        return _invoke_awdive("drive", " ".join(argv[2:]).strip())
     if cmd == "awdive-guide":
-        return _invoke_awdive("guide")
+        return _invoke_awdive("guide", " ".join(argv[2:]).strip())
     if cmd == "awdive-voice":
         return _invoke_awdive("voice")
     if cmd == "awdive-stop":

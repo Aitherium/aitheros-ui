@@ -28,6 +28,7 @@ UNIFIED_SHELL_CONF = REPO_ROOT / "packages" / "awkit-shell" / "linux" / "70-awki
 HEARTH_TELEMETRY = LINUX_DIR / "awnix_hearth_telemetry.py"
 HEARTH_WEB_DIR = LINUX_DIR / "hearth-web"
 BARS_SYNC = LINUX_DIR / "awnix-bars-sync"
+UPRIZE_DESKTOP = LINUX_DIR / "awnix-uprize-desktop"
 PRESETS_JSON = REPO_ROOT / "tokens" / "presets.json"
 
 
@@ -702,3 +703,287 @@ def test_fleet_checkin_manifest_includes_hearth_web_and_telemetry(tmp_path: Path
     assert "awnix_hearth_telemetry.py" in triggers["awnix-hearth-desktop.service"]
     assert "hearth-web" in triggers["awnix-hearth-desktop.service"]
     assert "awnix-os-overlay.service" not in triggers
+
+    # sync_awdive prefers local ~/dev/awdive checkout when present (never clobbers local fixes with stale remote)
+    dev_aw = tmp_path / "dev" / "awdive"
+    (dev_aw / "awdive").mkdir(parents=True)
+    (dev_aw / "bin").mkdir(parents=True)
+    (dev_aw / "awdive" / "__init__.py").write_text("# test\n", encoding="utf-8")
+    (dev_aw / "bin" / "awdive").write_text("#!/bin/sh\n", encoding="utf-8")
+    res_aw = fc.sync_awdive(tmp_path, dry_run=True)
+    assert res_aw.get("status") in ("converged", "up_to_date")
+    assert "awdive/bin/awdive" in (res_aw.get("changed") or [])
+
+
+def test_drive_telemetry_and_hearth_api_drive_crud_security(tmp_path: Path, monkeypatch):
+    import http.server
+    import threading
+    import urllib.error
+    import urllib.request
+
+    # 1. Telemetry drive schema + overlay summary
+    tel = _load_mod("awnix_hearth_telemetry_drive_test", HEARTH_TELEMETRY)
+    tel.clear_telemetry_cache()
+    snap = tel.collect_hearth_telemetry(models_dir=tmp_path, force=True, home=tmp_path)
+    assert "drive" in snap and isinstance(snap["drive"], dict)
+    for k in ("up", "state", "mode", "step", "goal", "port", "listening", "paused", "hud_visible", "ui_shell", "accent", "status_text"):
+        assert k in snap["drive"], f"Missing telemetry.drive key: {k}"
+    assert snap["drive"]["state"] in ("ready", "driving", "guiding", "listening", "paused", "offline")
+    assert snap["drive"]["port"] == 9452
+    ov_sum = tel.get_overlay_telemetry_summary(force=False)
+    assert "awdive_ready" in ov_sum and "drive" in ov_sum
+
+    # 2. Mock loopback awdive :9452 server for Hearth /api/drive tests
+    received = []
+
+    class _MockAwdiveHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def _send(self, obj, code=200):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path in ("/health", "/status"):
+                self._send({
+                    "ok": True,
+                    "service": "awdive",
+                    "port": 9452,
+                    "active": False,
+                    "mode": "drive",
+                    "step": 0,
+                    "goal": "",
+                    "listening": False,
+                    "paused_takeover": False,
+                    "hud_visible": False,
+                    "ui_shell": "hearth",
+                    "accent": "#f4a261",
+                    "status_text": "Ready",
+                })
+                return
+            self._send({"ok": False}, 404)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
+            received.append((self.path, body))
+            self._send({"ok": True, "endpoint": self.path, "echo": body})
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockAwdiveHandler)
+    mock_port = mock_srv.server_address[1]
+    t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    t.start()
+
+    hd = _load_mod("awnix_hearth_desktop_drive_api_test", HEARTH_DESKTOP)
+    monkeypatch.setenv("AWDIVE_LOCAL_URL", f"http://127.0.0.1:{mock_port}")
+    srv = hd.HearthLocalWebServer(
+        web_dir=HEARTH_WEB_DIR,
+        port=0,
+        state_path=tmp_path / "seed.json",
+        spaces_dir=tmp_path / "spaces",
+        home=tmp_path,
+    )
+    base = srv.start().rstrip("/")
+    try:
+        def _req(method: str, path: str, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if data is not None else {}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        # GET /api/drive status
+        code, st_res = _req("GET", "/api/drive")
+        assert code == 200 and st_res["ok"] is True
+
+        # POST /api/drive across drive / guide / voice / stop
+        code, d_res = _req("POST", "/api/drive", {"action": "drive", "prompt": "open family calendar"})
+        assert code == 200 and d_res["ok"] is True
+        code, g_res = _req("POST", "/api/drive", {"action": "guide", "prompt": "show me how to add a recipe"})
+        assert code == 200 and g_res["ok"] is True
+        code, v_res = _req("POST", "/api/drive", {"action": "voice"})
+        assert code == 200 and v_res["ok"] is True
+        code, s_res = _req("POST", "/api/drive", {"action": "stop"})
+        assert code == 200 and s_res["ok"] is True
+
+        paths_hit = [p for p, _ in received]
+        assert "/drive" in paths_hit and "/guide" in paths_hit and "/voice" in paths_hit and "/stop" in paths_hit
+
+        # Invalid action -> 400; cross-origin / cross-site -> 403
+        code, _ = _req("POST", "/api/drive", {"action": "rm-rf"})
+        assert code == 400
+        code, _ = _req("POST", "/api/drive", {"action": "drive", "prompt": "evil"}, headers={"Origin": "https://evil.example"})
+        assert code == 403
+        code, _ = _req("POST", "/api/drive", {"action": "drive", "prompt": "evil"}, headers={"Sec-Fetch-Site": "cross-site"})
+        assert code == 403
+    finally:
+        srv.stop()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+    # 3. Verify Hearth web assets include integrated Grow/Drive/Guide composer + Voice + whisper + per-card action
+    hw_html = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
+    hw_js = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
+    assert "btn-drive-voice" in hw_html
+    assert "drive-whisper" in hw_html
+    assert "/api/drive" in hw_js
+
+
+def test_drive_four_mode_shell_parity_and_self_heal(tmp_path: Path, monkeypatch):
+    import http.server
+    import threading
+    import urllib.error
+    import urllib.request
+
+    # 1. awnix-shell-mode awdive_pill_payload() across Hearth / AitherOS / UprizeOS / Zen + states
+    sm = _load_mod("awnix_shell_mode_drive_test", SHELL_MODE)
+    cfg_dir = tmp_path / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "desktop.json").write_text(json.dumps({"ui_shell": "hearth", "layout_mode": "desktop"}), encoding="utf-8")
+
+    # Even if status reports stale os_brand="AitherOS", Hearth desktop.json overrides to ✿ Hearth!
+    p_hearth = sm.awdive_pill_payload(
+        status_data={"ok": True, "active": False, "os_brand": "AitherOS", "ui_shell": "hearth", "mode": "drive"},
+        home=tmp_path,
+    )
+    assert "Hearth" in p_hearth["brand"]
+    assert p_hearth["ui_shell"] == "hearth"
+    assert p_hearth["class"] == "ready"
+
+    p_drive = sm.awdive_pill_payload(
+        status_data={"ok": True, "active": True, "mode": "drive", "step": 3, "goal": "book dinner", "ui_shell": "hearth"},
+        home=tmp_path,
+    )
+    assert p_drive["class"] == "driving" and "3" in p_drive["text"]
+
+    p_guide = sm.awdive_pill_payload(
+        status_data={"ok": True, "active": True, "mode": "guide", "step": 2, "goal": "add recipe", "ui_shell": "aitheros"},
+        home=tmp_path,
+    )
+    assert p_guide["class"] == "guiding" and "2" in p_guide["text"]
+
+    p_listen = sm.awdive_pill_payload(
+        status_data={"ok": True, "active": False, "listening": True, "mode": "drive", "ui_shell": "uprizeos"},
+        home=tmp_path,
+    )
+    assert p_listen["class"] == "listening"
+
+    p_paused = sm.awdive_pill_payload(
+        status_data={"ok": True, "active": True, "paused_takeover": True, "mode": "drive", "ui_shell": "hearth"},
+        home=tmp_path,
+    )
+    assert p_paused["class"] == "paused"
+
+    p_off = sm.awdive_pill_payload(status_data={}, home=tmp_path)
+    assert p_off["class"] == "offline" and "Hearth" in p_off["brand"]
+
+    # 2. aither-desktop build_awdive_theme_payload + _sync_awdive_theme + _check_and_heal_awdive
+    ad = _load_mod("aither_desktop_drive_test", AITHER_DESKTOP)
+    pl_h = ad.build_awdive_theme_payload(cfg={"ui_shell": "hearth", "layout_mode": "desktop"}, home=tmp_path)
+    assert pl_h["ui_shell"] == "hearth" and pl_h["accent"].lower() == "#f4a261"
+    pl_a = ad.build_awdive_theme_payload(cfg={"ui_shell": "aitheros", "layout_mode": "command"}, home=tmp_path)
+    assert pl_a["ui_shell"] == "aitheros" and pl_a["accent"].lower() == "#00e5ff"
+    pl_u = ad.build_awdive_theme_payload(cfg={"ui_shell": "uprizeos", "layout_mode": "command"}, home=tmp_path)
+    assert pl_u["ui_shell"] == "uprizeos" and pl_u["accent"].lower() == "#10b981"
+    pl_z = ad.build_awdive_theme_payload(cfg={"ui_shell": "hearth", "layout_mode": "zen"}, home=tmp_path)
+    assert pl_z["layout_mode"] == "zen"
+
+    synced_payloads = []
+
+    class _SyncHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
+            synced_payloads.append((self.path, body))
+            raw = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    sync_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SyncHandler)
+    sync_port = sync_srv.server_address[1]
+    threading.Thread(target=sync_srv.serve_forever, daemon=True).start()
+    try:
+        ok_sync = ad._sync_awdive_theme(cfg={"ui_shell": "hearth", "layout_mode": "desktop"}, home=tmp_path, port=sync_port)
+        assert ok_sync is True
+        assert synced_payloads and synced_payloads[-1][0] == "/sync-theme"
+        assert synced_payloads[-1][1]["ui_shell"] == "hearth"
+        assert synced_payloads[-1][1]["accent"].lower() == "#f4a261"
+    finally:
+        sync_srv.shutdown()
+        sync_srv.server_close()
+
+    # Wedged-daemon self-heal: 15s grace -> restart -> 60s cooldown
+    heal_state = {"first_unhealthy_ts": 0.0, "last_restart_ts": 0.0}
+    restarts = []
+    r1 = ad._check_and_heal_awdive(
+        now=100.0, state=heal_state, unit_active_fn=lambda _u: True, wayland_ready_fn=lambda: True,
+        health_fn=lambda: False, restart_fn=lambda u: restarts.append(u) or True,
+    )
+    assert r1["restarted"] is False and len(restarts) == 0
+    r2 = ad._check_and_heal_awdive(
+        now=110.0, state=heal_state, unit_active_fn=lambda _u: True, wayland_ready_fn=lambda: True,
+        health_fn=lambda: False, restart_fn=lambda u: restarts.append(u) or True,
+    )
+    assert r2["restarted"] is False and len(restarts) == 0
+    r3 = ad._check_and_heal_awdive(
+        now=116.0, state=heal_state, unit_active_fn=lambda _u: True, wayland_ready_fn=lambda: True,
+        health_fn=lambda: False, restart_fn=lambda u: restarts.append(u) or True,
+    )
+    assert r3["restarted"] is True and restarts == ["awdive.service"]
+    r4 = ad._check_and_heal_awdive(
+        now=140.0, state=heal_state, unit_active_fn=lambda _u: True, wayland_ready_fn=lambda: True,
+        health_fn=lambda: False, restart_fn=lambda u: restarts.append(u) or True,
+    )
+    assert r4["restarted"] is False and len(restarts) == 1  # cooldown honored
+
+    # 3. UprizeOS Spatial Drive/Guide/Voice/Stop bridge actions + origin-checked /api/drive
+    up = _load_mod("awnix_uprize_desktop_drive_test", UPRIZE_DESKTOP)
+    assert up.resolve_bridge_action("awdive.drive", {"prompt": "open music"}, home=tmp_path) is not None
+    assert up.resolve_bridge_action("awdive.guide", {"prompt": "walk me through"}, home=tmp_path) is not None
+    assert up.resolve_bridge_action("awdive.voice", {}, home=tmp_path) is not None
+    assert up.resolve_bridge_action("awdive.stop", {}, home=tmp_path) is not None
+    assert up.resolve_bridge_action("awdive.toggle", {}, home=tmp_path) is not None
+
+    up_srv = up.UprizeLocalWebServer(web_dir=None, port=0)
+    up_base = up_srv.start().rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{up_base}/api/drive/status", timeout=2.0) as resp:
+            assert resp.status == 200
+            assert "ok" in json.loads(resp.read().decode("utf-8"))
+        req_bad = urllib.request.Request(
+            f"{up_base}/api/drive",
+            data=json.dumps({"action": "drive", "prompt": "evil"}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        try:
+            urllib.request.urlopen(req_bad, timeout=2.0)
+            assert False, "Expected 403 for cross-origin POST /api/drive"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+    finally:
+        up_srv.stop()
+
+    # 4. Strict daemon matcher regression test (#26): never SIGTERM --self-test / --check-runtime / shells / pytest
+    assert ad._match_daemon_argv(["/usr/bin/python3", "/usr/local/bin/awnix-hearth-desktop"], "awnix-hearth-desktop") is True
+    assert ad._match_daemon_argv(["/usr/bin/python3", "/tmp/awnix-hearth-desktop", "--self-test"], "awnix-hearth-desktop") is False
+    assert ad._match_daemon_argv(["/usr/bin/python3", "/tmp/awnix-hearth-desktop", "--check-runtime"], "awnix-hearth-desktop") is False
+    assert ad._match_daemon_argv(["/usr/bin/python3", "/tmp/awnix-hearth-desktop", "--grow", "recipes"], "awnix-hearth-desktop") is False
+    assert ad._match_daemon_argv(["bash", "-lc", "echo awnix-hearth-desktop"], "awnix-hearth-desktop") is False
+    assert ad._match_daemon_argv(["/usr/bin/python3", "-m", "pytest", "test_hearth.py"], "awnix-hearth-desktop") is False

@@ -308,10 +308,25 @@ def sync_awdive(
     repo_dir: Optional[Path] = None,
     timeout_s: int = 30,
 ) -> Dict[str, Any]:
-    """Idempotently install/converge Aitherium/awdive across AitherOS, Zen Mode, and UprizeOS."""
-    src_repo = repo_dir or (home / ".local" / "share" / "awnix" / "repos" / "awdive")
+    """Idempotently install/converge Aitherium/awdive across Hearth, AitherOS, Zen Mode, and UprizeOS."""
+    local_dev_repo = home / "dev" / "awdive"
+    use_local_dev = (
+        repo_dir is None
+        and (local_dev_repo / "awdive").is_dir()
+        and (local_dev_repo / "bin" / "awdive").is_file()
+    )
+    src_repo = repo_dir or (local_dev_repo if use_local_dev else (home / ".local" / "share" / "awnix" / "repos" / "awdive"))
     git_rev = ""
-    if repo_dir is None:
+    if repo_dir is None and use_local_dev:
+        try:
+            r_rev = subprocess.run(
+                ["git", "-C", str(src_repo), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            git_rev = (r_rev.stdout or "").strip()
+        except Exception:
+            git_rev = ""
+    elif repo_dir is None:
         try:
             if (src_repo / ".git").is_dir():
                 r_fetch = subprocess.run(
@@ -3297,7 +3312,8 @@ def run_checkin(
         changed_files.append(f"loras/{lname}")
 
     awdive_repo_cfg = str(cfg.get("awdive_repo_url") or "").strip()
-    if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin):
+    has_local_awdive_dev = (h / "dev" / "awdive" / "awdive").is_dir() and (h / "dev" / "awdive" / "bin" / "awdive").is_file()
+    if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin or has_local_awdive_dev):
         awdive_sync = sync_awdive(
             h,
             dry_run=dry_run,

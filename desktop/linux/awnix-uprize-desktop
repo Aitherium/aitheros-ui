@@ -92,19 +92,25 @@ html, body, [data-uprize-os] {
 NATIVE_BRIDGE_INJECT_JS = """
 (() => {
   if (window.uprizeNative) return;
+  function invoke(action, payload) {
+    try {
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.uprizeOS;
+      if (!handler) return false;
+      handler.postMessage(JSON.stringify({ action: String(action || ""), payload: payload || {} }));
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
   window.uprizeNative = Object.freeze({
     platform: "awnix-wayland-layershell",
-    version: 1,
-    invoke(action, payload) {
-      try {
-        const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.uprizeOS;
-        if (!handler) return false;
-        handler.postMessage(JSON.stringify({ action: String(action || ""), payload: payload || {} }));
-        return true;
-      } catch (_err) {
-        return false;
-      }
-    },
+    version: 2,
+    invoke,
+    drive(prompt) { return invoke("awdive.drive", prompt ? { prompt: String(prompt) } : {}); },
+    guide(prompt) { return invoke("awdive.guide", prompt ? { prompt: String(prompt) } : {}); },
+    voice() { return invoke("awdive.voice", {}); },
+    stopDrive() { return invoke("awdive.stop", {}); },
+    toggleDrive() { return invoke("awdive.toggle", {}); },
   });
 })();
 """
@@ -314,6 +320,12 @@ def resolve_bridge_action(
             "awbeam": [str(lbin / "awbeam")],
             "awcast": [str(lbin / "adk"), "mesh", "stream", "connect", "--webui"],
             "awdive": [str(lbin / "awdive"), "toggle"],
+            "drive": [str(lbin / "awdive"), "toggle"],
+            "awdive-drive": [str(lbin / "awdive"), "toggle"],
+            "guide": [str(lbin / "awdive"), "guide"],
+            "awdive-guide": [str(lbin / "awdive"), "guide"],
+            "awdive-voice": [str(lbin / "awdive"), "voice"],
+            "awdive-stop": [str(lbin / "awdive"), "stop"],
             "fusion": [str(lbin / "awnix-open-app"), "https://aitherium.com/?app=fusion", "fusion-center"],
             "fusion-center": [str(lbin / "awnix-open-app"), "https://aitherium.com/?app=fusion", "fusion-center"],
             "microsec": [str(lbin / "awnix-open-app"), "https://app.aitherium.com/microsec", "aither-microsec"],
@@ -362,6 +374,27 @@ def resolve_bridge_action(
     if act == "a2ui.prompt":
         return [str(lbin / "awnix-a2ui-host"), "prompt"]
 
+    if act in ("awdive.toggle", "drive.toggle"):
+        return [str(lbin / "awdive"), "toggle"]
+
+    if act in ("awdive.drive", "drive.run", "drive.start"):
+        prompt = " ".join(str(p.get("prompt") or p.get("goal") or "").split())[:400]
+        if prompt:
+            return [str(lbin / "awdive"), "run", prompt]
+        return [str(lbin / "awdive"), "toggle"]
+
+    if act in ("awdive.guide", "drive.guide"):
+        prompt = " ".join(str(p.get("prompt") or p.get("goal") or "").split())[:400]
+        if prompt:
+            return [str(lbin / "awdive"), "guide", prompt]
+        return [str(lbin / "awdive"), "guide"]
+
+    if act in ("awdive.voice", "drive.voice"):
+        return [str(lbin / "awdive"), "voice"]
+
+    if act in ("awdive.stop", "drive.stop"):
+        return [str(lbin / "awdive"), "stop"]
+
     if act == "voice.toggle":
         return [str(lbin / "awnix-voice"), "toggle"]
 
@@ -403,6 +436,120 @@ def _probe_port(port: int, timeout: float = 0.15) -> bool:
             return True
     except OSError:
         return False
+
+
+def _awdive_port(port: Optional[int] = None) -> int:
+    return int(
+        port
+        or os.environ.get("AWDIVE_PORT")
+        or os.environ.get("AWNIX_AWDIVE_PORT")
+        or os.environ.get("AWNIX_AITHERDIVE_PORT")
+        or 9452
+    )
+
+
+def fetch_awdive_status(port: Optional[int] = None, timeout: float = 0.22) -> Dict[str, Any]:
+    """Query live awdive Screen Agent daemon (:9452) status with instant offline fallback."""
+    eff_port = _awdive_port(port)
+    fallback: Dict[str, Any] = {
+        "up": False,
+        "state": "offline",
+        "active": False,
+        "mode": "drive",
+        "step": 0,
+        "goal": "",
+        "port": eff_port,
+        "listening": False,
+        "paused": False,
+        "hud_visible": False,
+        "ui_shell": "",
+        "os_brand": "",
+        "accent": "",
+        "status_text": "Standby",
+    }
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{eff_port}/status", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if not isinstance(raw, dict) or not raw.get("ok"):
+                return fallback
+            active = bool(raw.get("active"))
+            paused = bool(raw.get("paused_takeover"))
+            listening = bool(raw.get("listening"))
+            mode = str(raw.get("mode") or "drive").strip().lower()
+            step = int(raw.get("step") or 0)
+            goal = str(raw.get("goal") or "").strip()
+            if paused:
+                st = "paused"
+            elif active and mode == "guide":
+                st = "guiding"
+            elif active:
+                st = "driving"
+            elif listening:
+                st = "listening"
+            else:
+                st = "ready"
+            return {
+                "up": True,
+                "state": st,
+                "active": active,
+                "mode": mode,
+                "step": step,
+                "goal": goal,
+                "port": eff_port,
+                "listening": listening,
+                "paused": paused,
+                "hud_visible": bool(raw.get("hud_visible")),
+                "ui_shell": str(raw.get("ui_shell") or "").strip().lower(),
+                "os_brand": str(raw.get("os_brand") or "").strip(),
+                "accent": str(raw.get("accent") or "").strip(),
+                "status_text": str(raw.get("status_text") or st.title()),
+            }
+    except Exception:
+        return fallback
+
+
+def dispatch_awdive_request(
+    body: Dict[str, Any],
+    *,
+    port: Optional[int] = None,
+    home: Optional[Path] = None,
+    timeout: float = 0.65,
+) -> Dict[str, Any]:
+    """Dispatch a Drive/Guide/Voice/Stop/Toggle/Status request to awdive :9452 with CLI fallback."""
+    act = str(body.get("action") or "toggle").strip().lower()
+    if act not in ("drive", "guide", "voice", "toggle", "stop", "status"):
+        return {"ok": False, "error": f"unsupported drive action: {act}"}
+    eff_port = _awdive_port(port)
+    if act == "status":
+        return {"ok": True, "action": "status", **fetch_awdive_status(port=eff_port, timeout=min(timeout, 0.35))}
+
+    prompt = " ".join(str(body.get("prompt") or body.get("goal") or "").split())[:400]
+    post_payload: Dict[str, Any] = {}
+    if act in ("drive", "guide") and prompt:
+        post_payload = {"prompt": prompt, "goal": prompt}
+    elif act == "stop" and body.get("clear_annotations"):
+        post_payload = {"clear_annotations": True}
+    elif act == "voice" and body.get("state") is not None:
+        post_payload = {"state": str(body.get("state"))}
+
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{eff_port}/{act}",
+            data=json.dumps(post_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                return {"ok": bool(raw.get("ok", True)), "via": "http", "action": act, **raw}
+            return {"ok": True, "via": "http", "action": act}
+    except Exception:
+        argv = resolve_bridge_action(f"awdive.{act}", {"prompt": prompt}, home=home)
+        if argv and _spawn_detached(argv):
+            return {"ok": True, "via": "cli", "action": act, "argv": argv}
+        return {"ok": False, "action": act, "error": "awdive daemon unreachable"}
 
 
 def collect_os_snapshot() -> Dict[str, Any]:
@@ -449,9 +596,10 @@ def collect_os_snapshot() -> Dict[str, Any]:
             })
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
+    drive_st = fetch_awdive_status()
     services = {
         "awsh": _probe_port(10001),
-        "awdive": _probe_port(9452),
+        "awdive": bool(drive_st.get("up")),
         "a2ui": _probe_port(9454),
         "contextd": _probe_port(9447),
         "mission_control": _probe_port(9446),
@@ -471,6 +619,7 @@ def collect_os_snapshot() -> Dict[str, Any]:
         "activeWorkspace": active_ws,
         "activeApp": active_app,
         "services": services,
+        "drive": drive_st,
         "ts": round(time.time(), 2),
     }
 
@@ -1028,6 +1177,9 @@ class UprizeLocalWebServer:
                         },
                     })
                     return
+                if path_clean == "/api/drive/status":
+                    self._send_json({"ok": True, **fetch_awdive_status()})
+                    return
                 if path_clean == "/api/uprize/bootstrap":
                     self._send_text(
                         "#!/usr/bin/env sh\nset -eu\ngit clone --depth 1 https://github.com/Aitherium/uprizeos.git \"$HOME/occupysaas-dev/uprizeos\" || true\ncd \"$HOME/occupysaas-dev/uprizeos\" && npm install && npm run dev\n"
@@ -1081,6 +1233,24 @@ class UprizeLocalWebServer:
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
+                origin = (self.headers.get("Origin") or "").strip()
+                if parsed.path == "/api/drive":
+                    if origin and not is_trusted_bridge_origin(origin):
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403)
+                        return
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(min(max(0, length), 16384)).decode("utf-8", errors="ignore")
+                    try:
+                        body = json.loads(raw or "{}")
+                    except ValueError:
+                        self._send_json({"ok": False, "error": "Invalid JSON"}, code=400)
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                        return
+                    res = dispatch_awdive_request(body)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
                 if parsed.path != "/api/uprize/generate-ui":
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
@@ -1464,11 +1634,11 @@ if _GTK_AVAILABLE:
                 self.scene_btns[sc_key] = sb
                 top.append(sb)
 
-            ov_btn = Gtk.Button(label="◎ OS Overlay")
-            ov_btn.add_css_class("up-pill")
-            ov_btn.set_tooltip_text("Toggle AitherOS Living Overlay (Super+Shift+D)")
-            ov_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("overlay.toggle", {}) or []))
-            top.append(ov_btn)
+            zen_btn = Gtk.Button(label="✦ Zen")
+            zen_btn.add_css_class("up-pill")
+            zen_btn.set_tooltip_text("Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay")
+            zen_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("shell.switch", {"target": "zen"}) or []))
+            top.append(zen_btn)
 
             hearth_btn = Gtk.Button(label="✿ Hearth")
             hearth_btn.add_css_class("up-pill")
@@ -1508,6 +1678,41 @@ if _GTK_AVAILABLE:
             prow.append(pentry)
             prow.append(pgo)
             panel.append(prow)
+
+            drive_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            drive_lbl = Gtk.Label(label="SCREEN AGENT · DRIVE", xalign=0.0)
+            drive_lbl.add_css_class("up-sec-hdr")
+            drive_bar.append(drive_lbl)
+            drive_sp = Gtk.Box()
+            drive_sp.set_hexpand(True)
+            drive_bar.append(drive_sp)
+
+            def _trigger_drive(act_name: str) -> None:
+                txt = pentry.get_text().strip() if act_name in ("drive", "guide") else ""
+                if txt and act_name in ("drive", "guide"):
+                    pentry.set_text("")
+                status_lbl.set_text(
+                    f"◎ Drive ({act_name}){f': {txt[:56]}' if txt else ' — syncing with awdive :9452'}"
+                )
+                threading.Thread(
+                    target=lambda _a=act_name, _t=txt: dispatch_awdive_request({"action": _a, "prompt": _t}),
+                    daemon=True,
+                ).start()
+
+            drive_btns: Dict[str, Gtk.Button] = {}
+            for d_key, d_lbl, d_tip in (
+                ("drive", "◎ Drive", "Let Drive perform the prompt (or open Drive HUD) on screen (Ctrl+Space)"),
+                ("guide", "◎ Guide", "Guide Mode — step-by-step on-screen highlights without moving mouse (Ctrl+Shift+Space)"),
+                ("voice", "🎙 Voice", "Full-duplex voice barge-in with Drive (Ctrl+Alt+Space)"),
+                ("stop", "■ Stop", "Stop active Drive / Guide / Voice session (Esc×2)"),
+            ):
+                db = Gtk.Button(label=d_lbl)
+                db.add_css_class("up-pill")
+                db.set_tooltip_text(d_tip)
+                db.connect("clicked", lambda _b, k=d_key: _trigger_drive(k))
+                drive_btns[d_key] = db
+                drive_bar.append(db)
+            panel.append(drive_bar)
 
             status_lbl = Gtk.Label(label="● Local AitherOS services live · Dynamic AI Windows project onto F1–F10", xalign=0.0)
             status_lbl.add_css_class("up-status")
@@ -1603,12 +1808,25 @@ if _GTK_AVAILABLE:
                                 cb.connect("clicked", lambda _b, addr=cl["address"]: _spawn_detached(resolve_bridge_action("window.focus", {"address": addr}) or []))
                                 self.ws_box.append(cb)
                         svcs = snap.get("services") or {}
+                        drv = snap.get("drive") if isinstance(snap.get("drive"), dict) else {}
+                        drv_state = str(drv.get("state") or ("ready" if svcs.get("awdive") else "offline")).upper()
+                        drv_step = int(drv.get("step") or 0)
+                        for k_btn, b_widget in drive_btns.items():
+                            is_hi = (
+                                (k_btn == "drive" and drv_state == "DRIVING")
+                                or (k_btn == "guide" and drv_state == "GUIDING")
+                                or (k_btn == "voice" and drv_state == "LISTENING")
+                            )
+                            if is_hi:
+                                b_widget.add_css_class("active")
+                            else:
+                                b_widget.remove_css_class("active")
                         up_n = sum(1 for v in svcs.values() if v)
                         if self.status_lbl is not None:
                             self.status_lbl.set_text(
                                 f"● {up_n}/{len(svcs)} local AitherOS daemons active · "
                                 f"A2UI :9454 {'UP' if svcs.get('a2ui') else 'STANDBY'} · "
-                                f"awdive :9452 {'UP' if svcs.get('awdive') else 'OFFLINE'}"
+                                f"Drive :9452 {drv_state}{f' · step {drv_step}' if drv_step else ''}"
                             )
                         return False
                     GLib.idle_add(_apply)
@@ -1631,7 +1849,7 @@ if _GTK_AVAILABLE:
         def do_shutdown(self) -> None:
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
-            super().do_shutdown()
+            Gtk.Application.do_shutdown(self)
 
 
 if _WEBKIT_AVAILABLE:
@@ -1856,7 +2074,7 @@ if _WEBKIT_AVAILABLE:
         def do_shutdown(self) -> None:
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
-            super().do_shutdown()
+            Gtk.Application.do_shutdown(self)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

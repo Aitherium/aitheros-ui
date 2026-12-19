@@ -67,6 +67,8 @@ for _lib in (
         continue
 
 DEFAULT_LOCAL_PORT = int(os.environ.get("HEARTH_LOCAL_PORT", "47942"))
+AWDIVE_LOCAL_URL = os.environ.get("AWDIVE_LOCAL_URL", "http://127.0.0.1:9452").rstrip("/")
+VALID_DRIVE_ACTIONS = frozenset({"drive", "guide", "voice", "toggle", "stop", "status"})
 HEARTH_WEB_DIR_NAME = "hearth-web"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-hearth-desktop.sock"
@@ -894,6 +896,15 @@ def collect_hearth_snapshot(models_dir: Optional[Path] = None, *, force: bool = 
         },
         "decisions_open": 0,
         "active_agents": 0,
+        "drive": {
+            "up": bool(services["awdive"]["up"]),
+            "state": "ready" if services["awdive"]["up"] else "offline",
+            "mode": "drive",
+            "step": 0,
+            "goal": "",
+            "port": 9452,
+            "status_text": "",
+        },
         "online_peers": online_peers,
         "ts": round(time.time(), 2),
     }
@@ -1053,6 +1064,16 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return [str(lbin / "aither-desktop"), "overlay", "web"]
     if act == "control-center":
         return [str(lbin / "awnix-control-center")]
+    if act.startswith("drive."):
+        sub = act.split(".", 1)[1]
+        cli_map = {
+            "drive": [str(lbin / "awnix-shell-mode"), "awdive-toggle"],
+            "toggle": [str(lbin / "awnix-shell-mode"), "awdive-toggle"],
+            "guide": [str(lbin / "awnix-shell-mode"), "awdive-guide"],
+            "voice": [str(lbin / "awnix-shell-mode"), "awdive-voice"],
+            "stop": [str(lbin / "awnix-shell-mode"), "awdive-stop"],
+        }
+        return cli_map.get(sub)
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
         mapping = {
@@ -1066,6 +1087,79 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         }
         return mapping.get(app)
     return None
+
+
+def dispatch_hearth_drive(
+    action: str,
+    prompt: str = "",
+    *,
+    awdive_url: Optional[str] = None,
+    home: Optional[Path] = None,
+    on_spawn: Optional[Callable[[List[str]], bool]] = None,
+    timeout: float = 1.4,
+) -> Dict[str, Any]:
+    """Dispatch a Hearth Drive/Guide/Voice/Stop/Status request to awdive :9452 with CLI fallback."""
+    act = str(action or "status").strip().lower()
+    if act not in VALID_DRIVE_ACTIONS:
+        return {"ok": False, "error": f"Invalid drive action: {act}"}
+
+    clean_prompt = " ".join(str(prompt or "").split())[:420]
+    base = (awdive_url or os.environ.get("AWDIVE_LOCAL_URL") or AWDIVE_LOCAL_URL).rstrip("/")
+    parsed_u = urllib.parse.urlparse(base)
+    if (parsed_u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return {"ok": False, "error": "Non-loopback awdive endpoint rejected"}
+
+    skip_http = os.environ.get("AITHER_TEST_OFFLINE") == "1" and awdive_url is None
+    if act == "status":
+        if not skip_http:
+            for ep in ("/status", "/health"):
+                try:
+                    req = urllib.request.Request(f"{base}{ep}", headers={"Accept": "application/json"}, method="GET")
+                    with urllib.request.urlopen(req, timeout=min(0.6, timeout)) as resp:
+                        body = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                    if isinstance(body, dict):
+                        return {"ok": True, "transport": "http", "action": "status", "up": True, "awdive": body}
+                except Exception:
+                    continue
+        return {"ok": True, "transport": "offline", "action": "status", "up": False, "state": "offline"}
+
+    if not skip_http:
+        payload_obj: Dict[str, Any] = {}
+        if clean_prompt and act in ("drive", "guide"):
+            payload_obj = {"prompt": clean_prompt, "goal": clean_prompt}
+        try:
+            raw = json.dumps(payload_obj).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/{act}",
+                data=raw,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_obj = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            return {
+                "ok": bool(resp_obj.get("ok", True)) if isinstance(resp_obj, dict) else True,
+                "transport": "http",
+                "action": act,
+                "prompt": clean_prompt,
+                "awdive": resp_obj if isinstance(resp_obj, dict) else {},
+            }
+        except Exception:
+            pass
+
+    # Graceful fallback to awnix-shell-mode awdive-*
+    argv = resolve_hearth_action(f"drive.{act}", {}, home=home)
+    if not argv:
+        return {"ok": False, "error": f"No fallback for drive action: {act}"}
+    spawner = on_spawn or _spawn_detached
+    launched = bool(spawner(argv))
+    return {
+        "ok": launched,
+        "transport": "cli-fallback",
+        "action": act,
+        "prompt": clean_prompt,
+        "argv": argv,
+    }
 
 
 def _spawn_detached(argv: List[str]) -> bool:
@@ -1323,6 +1417,11 @@ class HearthLocalWebServer:
                     self._send_json({"ok": True, "telemetry": snap, "shell_profile": profile})
                     return
 
+                if path_clean == "/api/drive":
+                    res = dispatch_hearth_drive("status", home=outer.home, on_spawn=outer._on_action)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
+                    return
+
                 if path_clean == "/api/spaces":
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
@@ -1430,6 +1529,13 @@ class HearthLocalWebServer:
                     with outer._state_lock:
                         st = reset_seed_cards(outer.state_path)
                     self._send_json({"ok": True, "state": st})
+                    return
+
+                if path_clean == "/api/drive":
+                    act = str(body.get("action") or "toggle").strip().lower()
+                    prompt_val = str(body.get("prompt") or body.get("goal") or "").strip()
+                    res = dispatch_hearth_drive(act, prompt_val, home=outer.home, on_spawn=outer._on_action)
+                    self._send_json(res, code=200 if res.get("ok") else 400)
                     return
 
                 if path_clean == "/api/action":
@@ -2793,6 +2899,22 @@ def _run_self_test() -> int:
                 d1 = _req("DELETE", "/api/spaces/recipes")
                 assert d1["ok"] is True and d1["state"]["scene"] == "seed" and d1["state"]["cards"] == []
                 assert not (tpath / "hearth-spaces" / "recipes.json").exists()
+
+                drv_st = _req("GET", "/api/drive")
+                assert drv_st["ok"] is True and drv_st["action"] == "status"
+                drv_go = _req("POST", "/api/drive", {"action": "guide", "prompt": "show me recipes"})
+                assert drv_go["ok"] is True and drv_go["action"] == "guide"
+                try:
+                    bad_req = urllib.request.Request(
+                        f"{base}/api/drive",
+                        data=b'{"action":"drive","prompt":"evil"}',
+                        headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(bad_req, timeout=2.0)
+                    raise AssertionError("Cross-origin /api/drive was not rejected")
+                except urllib.error.HTTPError as he:
+                    assert he.code == 403
             finally:
                 srv.stop()
     finally:
