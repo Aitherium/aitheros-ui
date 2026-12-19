@@ -1,0 +1,14 @@
+[Unit]
+Description=Aither Hearth Family Seed Desktop Surface (GTK4 LayerShell BOTTOM)
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=WAYLAND_DISPLAY=wayland-1
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-1}" ] && exit 0; sleep 0.5; done'
+ExecStart=%h/.local/bin/awnix-hearth-desktop
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

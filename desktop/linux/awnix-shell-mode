@@ -1156,22 +1156,23 @@ def _resolve_darkglass_tokens(brand: Optional[Dict[str, Any]] = None, home: Opti
     ui_shell_low = str(live.get("ui_shell") or desk.get("ui_shell") or "").strip().lower()
     preset_low = str(live.get("preset") or desk_theme.get("preset") or "").strip().lower()
     is_uprize_shell = ui_shell_low in ("uprizeos", "uprize", "activity") or preset_low == "uprizeos"
+    is_hearth_shell = ui_shell_low in ("hearth", "family", "seed", "aither-hearth") or preset_low in ("hearth", "aither-hearth")
 
     tokens: Dict[str, Any] = {
-        "tenant": "uprizeos" if is_uprize_shell else "aitherium",
-        "kicker_brand": "UPRIZEOS" if is_uprize_shell else "AITHERIUM",
-        "bg_deep": "#080A0C" if is_uprize_shell else "#07080B",
-        "bg_surface": "#141920" if is_uprize_shell else "#0C0E13",
-        "bg_elevated": "#1D2530" if is_uprize_shell else "#141824",
-        "accent": "#10B981" if is_uprize_shell else "#00E5FF",
-        "accent_alt": "#F97316" if is_uprize_shell else "#8B5CF6",
-        "good": "#34D399",
-        "warn": "#F59E0B",
-        "urgent": "#F87171",
-        "fg": "#F1F5F9",
-        "fg_dim": "#CBD5E1",
-        "muted": "#64748B",
-        "border": "#1F2937" if is_uprize_shell else "#1E2433",
+        "tenant": "uprizeos" if is_uprize_shell else ("hearth" if is_hearth_shell else "aitherium"),
+        "kicker_brand": "UPRIZEOS" if is_uprize_shell else ("HEARTH" if is_hearth_shell else "AITHERIUM"),
+        "bg_deep": "#080A0C" if is_uprize_shell else ("#060C12" if is_hearth_shell else "#07080B"),
+        "bg_surface": "#141920" if is_uprize_shell else ("#101F2C" if is_hearth_shell else "#0C0E13"),
+        "bg_elevated": "#1D2530" if is_uprize_shell else ("#162A3A" if is_hearth_shell else "#141824"),
+        "accent": "#10B981" if is_uprize_shell else ("#52E5A8" if is_hearth_shell else "#00E5FF"),
+        "accent_alt": "#F97316" if is_uprize_shell else ("#5CC8FF" if is_hearth_shell else "#8B5CF6"),
+        "good": "#52E5A8" if is_hearth_shell else "#34D399",
+        "warn": "#F6C967" if is_hearth_shell else "#F59E0B",
+        "urgent": "#E87A64" if is_hearth_shell else "#F87171",
+        "fg": "#F0F7FA" if is_hearth_shell else "#F1F5F9",
+        "fg_dim": "#BFD3DE" if is_hearth_shell else "#CBD5E1",
+        "muted": "#6C8799" if is_hearth_shell else "#64748B",
+        "border": "#1F2937" if is_uprize_shell else ("#1F3B4D" if is_hearth_shell else "#1E2433"),
     }
     raw_kb = str(live.get("kicker_brand") or "").strip()
     if raw_kb:
@@ -8526,35 +8527,63 @@ def _run_workspace_menu_popup() -> int:
             wb.connect("clicked", lambda *_, tgt=w: _do_switch(tgt))
             card.append(wb)
 
-        # 3. Three Distinct Desktop UI Modes (AitherOS Classic · Zen Mode · UprizeOS)
+        # 3. Four Side-by-Side Desktop UI Modes (AitherOS · Hearth Family · Zen Mode · UprizeOS) + Living Overlay
         cur_ui_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
         is_uprize_ui = cur_ui_shell in ("uprizeos", "uprize", "activity")
+        is_hearth_ui = cur_ui_shell in ("hearth", "family", "seed", "aither-hearth")
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP UI MODE · Super+Shift+A</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP THEMES &amp; MODES · Super+Shift+A</span>")
         card.append(ui_hdr)
 
-        ui_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        ui_row.set_homogeneous(True)
-        is_aith_active = (not is_uprize_ui) and (not is_zen)
+        ui_grid = Gtk.Grid()
+        ui_grid.set_column_homogeneous(True)
+        ui_grid.set_column_spacing(6)
+        ui_grid.set_row_spacing(6)
+        is_aith_active = (not is_uprize_ui) and (not is_hearth_ui) and (not is_zen)
+        is_hearth_active = is_hearth_ui and (not is_zen)
         is_uprize_active = is_uprize_ui and (not is_zen)
+
         btn_ui_aith = Gtk.Button(label=("✓ " if is_aith_active else "") + "◈ AitherOS")
-        btn_ui_aith.set_tooltip_text("Classic AitherOS Command Cockpit (distinct classic hotbar + cyan Obsidian)")
+        btn_ui_aith.set_tooltip_text("Enterprise AitherOS Command Cockpit (cyan Obsidian Dark Glass)")
         btn_ui_aith.add_css_class("primary-pill" if is_aith_active else "user-action-btn")
         btn_ui_aith.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui aitheros"), a.quit()))
+
+        btn_ui_hearth = Gtk.Button(label=("✓ " if is_hearth_active else "") + "✿ Hearth")
+        btn_ui_hearth.set_tooltip_text("Hearth / Family Seed Desktop Theme (bioluminescent sprout, Living Seed cards, 100% local)")
+        btn_ui_hearth.add_css_class("primary-pill" if is_hearth_active else "user-action-btn")
+        btn_ui_hearth.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui hearth --open"), a.quit()))
+
         btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
         btn_zen.set_tooltip_text("Zero-distraction fullscreen workspace with single 32px unified top bar (Super+Shift+A)")
         btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
         btn_zen.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout zen"), a.quit()))
+
         btn_ui_up = Gtk.Button(label=("✓ " if is_uprize_active else "") + "▲ UprizeOS")
         btn_ui_up.set_tooltip_text("Full-OS UprizeOS Spatial AI Desktop (emerald Obsidian + Activity Verbs + Spatial UI)")
         btn_ui_up.add_css_class("primary-pill" if is_uprize_active else "user-action-btn")
         btn_ui_up.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui uprizeos --open"), a.quit()))
-        ui_row.append(btn_ui_aith)
-        ui_row.append(btn_zen)
-        ui_row.append(btn_ui_up)
-        card.append(ui_row)
+
+        ui_grid.attach(btn_ui_aith, 0, 0, 1, 1)
+        ui_grid.attach(btn_ui_hearth, 1, 0, 1, 1)
+        ui_grid.attach(btn_zen, 0, 1, 1, 1)
+        ui_grid.attach(btn_ui_up, 1, 1, 1, 1)
+        card.append(ui_grid)
+
+        ov_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ov_row.set_homogeneous(True)
+        btn_ov_nat = Gtk.Button(label="◎ Living Overlay")
+        btn_ov_nat.set_tooltip_text("Toggle transparent aitherium.com/os-style Living Desktop Overlay (Super+Shift+D)")
+        btn_ov_nat.add_css_class("user-action-btn")
+        btn_ov_nat.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} overlay toggle"), a.quit()))
+        btn_ov_web = Gtk.Button(label="↗ aitherium.com/os")
+        btn_ov_web.set_tooltip_text("Raise live Electron https://aitherium.com/os/?mode=overlay hologram (Super+Alt+6)")
+        btn_ov_web.add_css_class("user-action-btn")
+        btn_ov_web.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} overlay web"), a.quit()))
+        ov_row.append(btn_ov_nat)
+        ov_row.append(btn_ov_web)
+        card.append(ov_row)
 
         # 3b. Opt-in option: allow UprizeOS Activity Verbs on Classic AitherOS hotbar (OFF by default)
         if not is_uprize_ui:

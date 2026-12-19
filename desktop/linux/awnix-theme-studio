@@ -48,12 +48,62 @@ LEGACY_THEME_ALIASES: Dict[str, str] = {
     "aitherium-dark-glass": "aitherium-obsidian",
     "obsidian-cyan": "aitherium-obsidian",
     "obsidian": "aitherium-obsidian",
+    "aither-hearth": "hearth",
+    "hearth-family": "hearth",
+    "family": "hearth",
+    "seed": "hearth",
+    "uprize": "uprizeos",
     "gruvbox-dark": "gruvbox",
     "rose-pine-dark": "rose-pine",
     "catppuccin": "catppuccin-mocha",
     "solarized": "solarized-dark",
     "light": "daylight",
 }
+
+SHELL_EXTRA_THEMES: List[Dict[str, Any]] = [
+    {
+        "id": "hearth",
+        "name": "Aither Hearth (Family)",
+        "is_light": False,
+        "bg_deep": "#060c12",
+        "bg_base": "#0a141e",
+        "bg_surface": "#101f2c",
+        "bg_elevated": "#162a3a",
+        "fg": "#f0f7fa",
+        "fg_dim": "#bfd3de",
+        "muted": "#6c8799",
+        "accent": "#52e5a8",
+        "accent_alt": "#5cc8ff",
+        "good": "#52e5a8",
+        "warn": "#f6c967",
+        "urgent": "#e87a64",
+        "border": "#1f3b4d",
+        "opacity": 0.94,
+        "radius": 14,
+        "wallpaper": {"top": "#060c12", "mid": "#0c1925", "bottom": "#08121b", "glow": "#52e5a8", "accent_orb": "#5cc8ff"},
+    },
+    {
+        "id": "uprizeos",
+        "name": "UprizeOS Spatial",
+        "is_light": False,
+        "bg_deep": "#080a0c",
+        "bg_base": "#0e1115",
+        "bg_surface": "#141920",
+        "bg_elevated": "#1d2530",
+        "fg": "#f3f6f9",
+        "fg_dim": "#cbd5e1",
+        "muted": "#7b8794",
+        "accent": "#10b981",
+        "accent_alt": "#f97316",
+        "good": "#34d399",
+        "warn": "#f59e0b",
+        "urgent": "#fb7185",
+        "border": "#1f2937",
+        "opacity": 0.94,
+        "radius": 12,
+        "wallpaper": {"top": "#080a0c", "mid": "#0e151a", "bottom": "#0a0e12", "glow": "#10b981", "accent_orb": "#f97316"},
+    },
+]
 
 BUILTIN_THEMES: List[Dict[str, Any]] = [
     {
@@ -326,8 +376,13 @@ def load_themes(tokens_path: Optional[Path] = None) -> List[Dict[str, Any]]:
 
 
 def get_theme_map(themes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
-    items = themes if themes is not None else load_themes()
-    return {str(t["id"]): t for t in items if isinstance(t, dict) and t.get("id")}
+    items = list(themes) if themes is not None else load_themes()
+    out = {str(t["id"]): t for t in items if isinstance(t, dict) and t.get("id")}
+    for ext in SHELL_EXTRA_THEMES:
+        eid = str(ext.get("id") or "")
+        if eid and eid not in out:
+            out[eid] = ext
+    return out
 
 
 def resolve_theme_id(raw_id: str, themes: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
@@ -1459,7 +1514,12 @@ def warm_wallpaper_cache(cache_dir: Optional[Path] = None, tokens_path: Optional
 
 def run_bench() -> int:
     warm_wallpaper_cache()
-    themes = load_themes()
+    themes = list(load_themes())
+    seen_tids = {str(t.get("id") or "") for t in themes}
+    for ext in SHELL_EXTRA_THEMES:
+        if ext["id"] not in seen_tids:
+            themes.insert(1, ext)
+            seen_tids.add(ext["id"])
     initial = get_current_theme_id()
     results = []
     for t in themes:
@@ -1473,8 +1533,15 @@ def run_bench() -> int:
 
 
 def run_self_test() -> int:
-    themes = load_themes()
-    assert len(themes) == 12, f"Expected 12 themes, got {len(themes)}"
+    base_themes = load_themes()
+    assert len(base_themes) == 12, f"Expected 12 base themes, got {len(base_themes)}"
+    themes = list(base_themes)
+    seen_tids = {str(t.get("id") or "") for t in themes}
+    for ext in SHELL_EXTRA_THEMES:
+        if ext["id"] not in seen_tids:
+            themes.insert(1, ext)
+            seen_tids.add(ext["id"])
+    assert "hearth" in seen_tids, "Expected hearth family theme to be registered"
     required = {
         "id", "name", "is_light", "bg_deep", "bg_base", "bg_surface", "bg_elevated",
         "fg", "fg_dim", "muted", "accent", "accent_alt", "good", "warn", "urgent",
@@ -1533,7 +1600,12 @@ def run_studio_ui() -> int:
     except Exception:
         LayerShell = None
 
-    themes = load_themes()
+    themes = list(load_themes())
+    seen_tids = {str(t.get("id") or "") for t in themes}
+    for ext in SHELL_EXTRA_THEMES:
+        if ext["id"] not in seen_tids:
+            themes.insert(1, ext)
+            seen_tids.add(ext["id"])
     initial_raw_theme = read_desktop_theme_raw()
     initial_id = get_current_theme_id()
     cur_theme_obj = next((t for t in themes if t["id"] == initial_id), themes[0])
@@ -1952,7 +2024,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not act:
         return run_studio_ui()
     if act == "list":
-        themes = load_themes()
+        themes = list(load_themes())
+        seen_tids = {str(t.get("id") or "") for t in themes}
+        for ext in SHELL_EXTRA_THEMES:
+            if ext["id"] not in seen_tids:
+                themes.insert(1, ext)
+                seen_tids.add(ext["id"])
         if args.json:
             print(json.dumps(themes, indent=2))
         else:

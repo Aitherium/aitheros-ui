@@ -370,9 +370,13 @@ def resolve_bridge_action(
 
     if act == "shell.switch":
         target = str(p.get("target") or "").strip().lower()
-        if target in ("aitheros", "uprizeos"):
-            return [str(lbin / "aither-desktop"), "set-ui", target]
+        if target in ("aitheros", "hearth", "uprizeos"):
+            return [str(lbin / "aither-desktop"), "set-ui", target, "--open"]
+        if target == "zen":
+            return [str(lbin / "aither-desktop"), "set-layout", "zen"]
         return None
+    if act == "overlay.toggle":
+        return [str(lbin / "aither-desktop"), "overlay", "toggle"]
 
     return None
 
@@ -1459,6 +1463,18 @@ if _GTK_AVAILABLE:
                 sb.connect("clicked", lambda _b, s=sc_key: self.set_scene(s))
                 self.scene_btns[sc_key] = sb
                 top.append(sb)
+
+            ov_btn = Gtk.Button(label="◎ OS Overlay")
+            ov_btn.add_css_class("up-pill")
+            ov_btn.set_tooltip_text("Toggle AitherOS Living Overlay (Super+Shift+D)")
+            ov_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("overlay.toggle", {}) or []))
+            top.append(ov_btn)
+
+            hearth_btn = Gtk.Button(label="✿ Hearth")
+            hearth_btn.add_css_class("up-pill")
+            hearth_btn.set_tooltip_text("Switch to Aither Hearth (Family Seed Desktop)")
+            hearth_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("shell.switch", {"target": "hearth"}) or []))
+            top.append(hearth_btn)
 
             sw_btn = Gtk.Button(label="◈ AitherOS")
             sw_btn.add_css_class("up-pill")

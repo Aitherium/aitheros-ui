@@ -2871,6 +2871,8 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         tenant_slug = "gargbot"
     elif tenant_slug != "gargbot" and (preset == "uprizeos" or ui_shell_low in ("uprizeos", "uprize", "activity")):
         tenant_slug = "uprizeos"
+    elif tenant_slug != "gargbot" and (preset in ("hearth", "aither-hearth") or ui_shell_low in ("hearth", "family", "seed", "aither-hearth")):
+        tenant_slug = "hearth"
 
     if tenant_slug == "gargbot":
         brand_name = "GargBot"
@@ -2906,6 +2908,24 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "good": "#34D399",
             "warn": "#F59E0B",
             "urgent": "#FB7185",
+            "radius": 14,
+        }
+    elif tenant_slug == "hearth":
+        brand_name = "Hearth"
+        brand_kicker = "HEARTH // FAMILY CONTROL CENTER"
+        defaults = {
+            "bg_deep": "#060C12",
+            "bg_base": "#0A141E",
+            "bg_surface": "#101F2C",
+            "bg_elevated": "#162A3A",
+            "fg": "#F0F7FA",
+            "fg_dim": "#BFD3DE",
+            "muted": "#6C8799",
+            "accent": "#52E5A8",
+            "accent_alt": "#5CC8FF",
+            "good": "#52E5A8",
+            "warn": "#F6C967",
+            "urgent": "#E87A64",
             "radius": 14,
         }
     else:
@@ -4906,22 +4926,38 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     dcfg_cc = {}
                 cc_shell = str(dcfg_cc.get("ui_shell") or "aitheros").strip().lower()
                 cc_is_uprize = cc_shell in ("uprizeos", "uprize", "activity")
+                cc_is_hearth = cc_shell in ("hearth", "family", "seed", "aither-hearth")
                 cc_is_zen = str(dcfg_cc.get("layout_mode") or "command").strip().lower() in ("zen", "minimal")
                 cc_av_opt = bool(dcfg_cc.get("activity_verbs_in_aitheros", False))
-                ui_m_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                ui_m_row.set_homogeneous(True)
-                for lbl_m, is_act_m, cmd_m in (
-                    ("◈ AitherOS", (not cc_is_uprize) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
+                ui_m_grid = Gtk.Grid()
+                ui_m_grid.set_column_homogeneous(True)
+                ui_m_grid.set_column_spacing(6)
+                ui_m_grid.set_row_spacing(6)
+                for idx_m, (lbl_m, is_act_m, cmd_m) in enumerate((
+                    ("◈ AitherOS", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
+                    ("✿ Hearth", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
                     ("✦ Zen Mode", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),
                     ("▲ UprizeOS", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
-                ):
+                )):
                     mb = Gtk.Button(label=lbl_m)
                     mb.add_css_class("cc-pill")
                     if is_act_m:
                         mb.add_css_class("accent")
                     mb.connect("clicked", lambda _b, _c=cmd_m: (_launch_detached(_c), _hide_window()))
-                    ui_m_row.append(mb)
-                body_box.append(ui_m_row)
+                    ui_m_grid.attach(mb, idx_m % 2, idx_m // 2, 1, 1)
+                body_box.append(ui_m_grid)
+
+                ov_cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                ov_cc_row.set_homogeneous(True)
+                for o_lbl, o_cmd in (
+                    ("◎ Living Overlay (Super+Shift+D)", [_resolve_bin("aither-desktop"), "overlay", "toggle"]),
+                    ("↗ aitherium.com/os Hologram", [_resolve_bin("aither-desktop"), "overlay", "web"]),
+                ):
+                    ob = Gtk.Button(label=o_lbl)
+                    ob.add_css_class("cc-pill")
+                    ob.connect("clicked", lambda _b, _c=o_cmd: (_launch_detached(_c), _hide_window()))
+                    ov_cc_row.append(ob)
+                body_box.append(ov_cc_row)
                 if not cc_is_uprize:
                     av_cc_btn = Gtk.Button(
                         label=f"AitherOS Hotbar Activity Verbs: {'ON' if cc_av_opt else 'OFF (Option)'}"
