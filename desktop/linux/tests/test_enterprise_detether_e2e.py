@@ -387,11 +387,48 @@ def test_m4a_m5_enterprise_detether_aitherone_artcraft_obscura_aithermail_a2a_sk
         assert graph["ok"] is True
         assert any(n.get("source") == "a2a" or "atlas" in str(n.get("assignee") or "").lower() for n in graph["nodes"])
 
-        # 7. SkyDive vs awdive dispatch
-        sd1 = ent.skydive_dispatch(target="skydive", task="Inspect Salesforce export", url="https://crm.example", home=tmp_path)
-        assert sd1["ok"] is True and sd1["target"] == "skydive"
-        sd2 = ent.skydive_dispatch(target="awdive", task="Open terminal", home=tmp_path)
-        assert sd2["ok"] is True and sd2["target"] == "awdive"
+        # 7. SkyDive vs awdive dispatch — hermetic: NEVER drive the live desktop (:9452) or live Obscura (:3000)
+        drive_goals: List[Dict[str, Any]] = []
+
+        class _AwdiveStub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def _send(self, payload: Dict[str, Any], code: int = 200) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                self._send({"ok": True, "service": "awdive-stub"})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                drive_goals.append(json.loads(self.rfile.read(n).decode("utf-8") or "{}"))
+                self._send({"ok": True, "accepted": True}, code=202)
+
+        dive_srv, dive_url = _start_stub(_AwdiveStub)
+        closed_obscura = "http://127.0.0.1:1"
+        try:
+            # Offline Obscura + URL => honest not-dispatched (never fabricated)
+            sd1 = ent.skydive_dispatch(target="skydive", task="Inspect Salesforce export", url="https://crm.example", home=tmp_path, obscura_url=closed_obscura)
+            assert sd1["target"] == "skydive" and sd1["ok"] is False and sd1["dispatched"] is False
+            # No URL => status-only SkyDive readiness
+            sd1b = ent.skydive_dispatch(target="skydive", task="Readiness check", home=tmp_path, obscura_url=closed_obscura)
+            assert sd1b["ok"] is True and sd1b["dispatched"] is False
+            # awdive drive goes ONLY to the local stub
+            sd2 = ent.skydive_dispatch(target="awdive", task="Open terminal", home=tmp_path, awdive_url=dive_url)
+            assert sd2["ok"] is True and sd2["target"] == "awdive" and sd2["dispatched"] is True
+            assert drive_goals and drive_goals[-1].get("goal") == "Open terminal"
+            # awdive offline => honest 'awdive_offline', never dispatched
+            sd3 = ent.skydive_dispatch(target="awdive", task="Open terminal", home=tmp_path, awdive_url="http://127.0.0.1:1")
+            assert sd3["ok"] is False and sd3["dispatched"] is False
+        finally:
+            dive_srv.shutdown()
+            dive_srv.server_close()
     finally:
         nx_srv.shutdown()
         nx_srv.server_close()
@@ -473,6 +510,12 @@ def test_m5_mcp_to_ui_hearth_uprize_cp2_bridges_and_hygiene(tmp_path: Path, monk
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AITHER_NEXUS_URL", nx_base)
+    # Hermetic: bridges must never drive the live desktop (:9452), live Obscura (:3000) or live AitherMail (:8205)
+    monkeypatch.setenv("AWDIVE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWDIVE_LOCAL_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("AITHER_OBSCURA_URL", "http://127.0.0.1:1")
+    if hasattr(up, "AWDIVE_LOCAL_URL"):
+        monkeypatch.setattr(up, "AWDIVE_LOCAL_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(hd, "NEXUS_BASE_URL", nx_base)
     if hasattr(up, "NEXUS_BASE_URL"):
         monkeypatch.setattr(up, "NEXUS_BASE_URL", nx_base)
