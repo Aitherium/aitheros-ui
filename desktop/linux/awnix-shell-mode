@@ -6078,9 +6078,75 @@ def _read_tailscale_summary() -> Tuple[bool, bool, str, int, int]:
         return (True, False, "", 0, 0)
 
 
+def _read_mem_pressure_brief() -> Dict[str, Any]:
+    """Read lightweight /proc/meminfo, /proc/swaps (zram0), and /proc/pressure/memory summary (<1ms)."""
+    avail_pct = 100.0
+    zram_pct = 0.0
+    psi_some = 0.0
+    psi_full = 0.0
+    try:
+        mi: Dict[str, int] = {}
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                toks = v.strip().split()
+                if toks and toks[0].isdigit():
+                    mi[k.strip()] = int(toks[0])
+        tot = max(1, mi.get("MemTotal", 0))
+        avail = mi.get("MemAvailable", mi.get("MemFree", 0))
+        avail_pct = round((avail * 100.0) / tot, 1)
+    except OSError:
+        pass
+    try:
+        ztot = 0
+        zused = 0
+        for ln in Path("/proc/swaps").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) >= 4 and "zram" in parts[0].lower() and parts[2].isdigit() and parts[3].isdigit():
+                ztot += int(parts[2])
+                zused += int(parts[3])
+        if ztot > 0:
+            zram_pct = round((zused * 100.0) / ztot, 1)
+    except OSError:
+        pass
+    try:
+        for ln in Path("/proc/pressure/memory").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.strip().split()
+            if not parts:
+                continue
+            vals = {}
+            for tok in parts[1:]:
+                if "=" in tok:
+                    tk, tv = tok.split("=", 1)
+                    try:
+                        vals[tk] = float(tv)
+                    except ValueError:
+                        pass
+            if parts[0] == "some":
+                psi_some = round(vals.get("avg10", 0.0), 1)
+            elif parts[0] == "full":
+                psi_full = round(vals.get("avg10", 0.0), 1)
+    except OSError:
+        pass
+    if avail_pct < 8.0 or zram_pct >= 85.0 or psi_full >= 15.0:
+        level = "hard"
+    elif avail_pct < 15.0 or zram_pct >= 70.0 or psi_some >= 25.0:
+        level = "soft"
+    else:
+        level = "normal"
+    return {
+        "level": level,
+        "avail_pct": avail_pct,
+        "zram_pct": zram_pct,
+        "psi_some": psi_some,
+        "psi_full": psi_full,
+    }
+
+
 def sysops_pill_payload() -> Dict[str, str]:
-    """Unified Model Posture + Agent Stack + HW + Pulse pill."""
+    """Unified Model Posture + Agent Stack + HW + Memory Guard + Pulse pill."""
     used, tot, pct, temp_c = _read_hw_telemetry()
+    mem_p = _read_mem_pressure_brief()
     posture = _read_active_posture()
     m_up = _probe_tcp_port(10000)
     a_up = _probe_tcp_port(10001)
@@ -6093,9 +6159,10 @@ def sysops_pill_payload() -> Dict[str, str]:
 
     hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
     heart = "♡" if pulse_ok else "♥"
-    if pct >= 90 or temp_c >= 88 or (not a_up):
+    p_lvl = str(mem_p.get("level") or "normal")
+    if pct >= 90 or temp_c >= 88 or (not a_up) or p_lvl == "hard":
         cls = "crit"
-    elif pct >= 75 or temp_c >= 75 or (not m_up) or (not pulse_ok):
+    elif pct >= 75 or temp_c >= 75 or (not m_up) or (not pulse_ok) or p_lvl == "soft":
         cls = "warn"
     else:
         cls = "ok"
@@ -6105,9 +6172,15 @@ def sysops_pill_payload() -> Dict[str, str]:
         if ts_up
         else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
     )
+    mem_guard_line = (
+        f"MemGuard: {p_lvl.upper()} · Avail {mem_p['avail_pct']:.0f}% · "
+        f"zram {mem_p['zram_pct']:.0f}% · PSI {mem_p['psi_some']:.1f}/{mem_p['psi_full']:.1f} "
+        "(Super+Ctrl+Shift+Bksp: Hard Relief)\n"
+    )
     tip = (
         f"aw* Living OS Spine · Posture: {posture} · Pulse: {pulse_lbl}\n"
         f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
+        f"{mem_guard_line}"
         f"{ts_line}"
         f"awzeal (:10000): {'UP' if m_up else 'DOWN'} · awdk/Agent (:10001): {'UP' if a_up else 'DOWN'} · "
         f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
@@ -7335,7 +7408,30 @@ def _run_topbar_pulldown(kind: str) -> int:
 
             # --- TAB 1: STACK & HW (Composed aw* Living OS Spine) ---
             p_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            _stab_sub(p_stack, f"HARDWARE · RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · {temp_c}°C")
+            mem_p = _read_mem_pressure_brief()
+            _stab_sub(
+                p_stack,
+                f"HARDWARE · RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · zram {mem_p['zram_pct']:.0f}% · {temp_c}°C",
+            )
+            mem_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            mem_row.set_homogeneous(True)
+            b_msoft = Gtk.Button(label="⚡ Free RAM (Soft)")
+            b_msoft.set_tooltip_text("Gracefully stop idle Media-Hub Podman addons via aither-desktop mem-relief")
+            b_msoft.add_css_class("primary-pill" if mem_p["level"] != "normal" else "user-action-btn")
+            b_msoft.connect(
+                "clicked",
+                lambda *_: (_launch(f"{shlex.quote(_lbin('aither-desktop'))} mem-relief"), a.quit()),
+            )
+            b_mhard = Gtk.Button(label="🛑 Hard Relief")
+            b_mhard.set_tooltip_text("Emergency hard relief: stop addons + standby daemons + drain awzeal (Super+Ctrl+Shift+Backspace)")
+            b_mhard.add_css_class("user-action-btn")
+            b_mhard.connect(
+                "clicked",
+                lambda *_: (_launch(f"{shlex.quote(_lbin('aither-desktop'))} mem-relief --hard"), a.quit()),
+            )
+            mem_row.append(b_msoft)
+            mem_row.append(b_mhard)
+            p_stack.append(mem_row)
             _stab_sub(p_stack, "AW* LIVING OS SPINE")
             dive_up = _probe_tcp_port(9452)
             stt_up = _probe_tcp_port(10004)
@@ -8883,6 +8979,13 @@ def main(argv: List[str]) -> int:
     if cmd == "sysops-pill":
         print(json.dumps(sysops_pill_payload()))
         return 0
+    if cmd == "mem-relief":
+        extra = ["--hard"] if "--hard" in argv[2:] else []
+        if "--dry-run" in argv[2:]:
+            extra.append("--dry-run")
+        r = subprocess.run([_lbin("aither-desktop"), "mem-relief", *extra], check=False)
+        subprocess.run(["pkill", "-RTMIN+9", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return int(r.returncode)
     if cmd == "trio-pill":
         print(json.dumps(trio_pill_payload()))
         return 0

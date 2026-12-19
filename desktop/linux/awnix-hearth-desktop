@@ -1646,6 +1646,47 @@ class HearthLocalWebServer:
 
 # --- GTK4 LayerShell Helper & Cairo Fallback ---
 
+def _is_desktop_occluded() -> bool:
+    """Return True when the active Hyprland workspace has a tiled or fullscreen window covering BOTTOM."""
+    if not shutil.which("hyprctl"):
+        return False
+    try:
+        ws_raw = subprocess.check_output(
+            ["hyprctl", "activeworkspace", "-j"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.35,
+        )
+        ws = json.loads(ws_raw or "{}")
+        if not isinstance(ws, dict):
+            return False
+        if ws.get("hasfullscreen"):
+            return True
+        if int(ws.get("windows") or 0) <= 0:
+            return False
+        ws_id = int(ws.get("id") or 0)
+        cl_raw = subprocess.check_output(
+            ["hyprctl", "clients", "-j"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.35,
+        )
+        for cl in json.loads(cl_raw or "[]"):
+            if not isinstance(cl, dict) or not cl.get("mapped"):
+                continue
+            c_ws = int((cl.get("workspace") or {}).get("id") or 0)
+            if c_ws != ws_id:
+                continue
+            if not cl.get("floating"):
+                return True
+            sz = cl.get("size") or [0, 0]
+            if len(sz) >= 2 and int(sz[0] or 0) * int(sz[1] or 0) >= 1400000:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> None:
     LayerShell.init_for_window(win)
     LayerShell.set_namespace(win, "awnix-hearth-desktop")
@@ -1923,6 +1964,7 @@ if _WEBKIT_AVAILABLE:
             self.webview = webview
 
             last_profile_sig: List[Any] = [None]
+            occluded_state: List[Optional[bool]] = [None]
 
             def _watch_shell_theme() -> bool:
                 prof = load_active_shell_profile()
@@ -1938,7 +1980,31 @@ if _WEBKIT_AVAILABLE:
                         self._dispatch_js_cmd("shell", prof["stage"], {"shell_profile": prof})
                 return True
 
+            def _watch_occlusion() -> bool:
+                def _worker() -> None:
+                    occ = _is_desktop_occluded()
+                    if occ != occluded_state[0]:
+                        occluded_state[0] = occ
+                        def _apply() -> bool:
+                            if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                                self._dispatch_js_cmd("visibility", "", {"occluded": occ})
+                            return False
+                        GLib.idle_add(_apply)
+                threading.Thread(target=_worker, daemon=True).start()
+                return True
+
+            def _on_load_changed(_wv: Any, load_event: Any) -> None:
+                if load_event == WebKit.LoadEvent.FINISHED:
+                    if occluded_state[0] is not None:
+                        self._dispatch_js_cmd("visibility", "", {"occluded": bool(occluded_state[0])})
+                    else:
+                        _watch_occlusion()
+
+            webview.connect("load-changed", _on_load_changed)
+
             def _push_telemetry() -> bool:
+                if occluded_state[0] is True:
+                    return True
                 def _worker() -> None:
                     snap = collect_hearth_snapshot()
                     prof = load_active_shell_profile()
@@ -1952,8 +2018,10 @@ if _WEBKIT_AVAILABLE:
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
-            GLib.timeout_add(1200, _watch_shell_theme)
-            GLib.timeout_add(4500, _push_telemetry)
+            _watch_occlusion()
+            GLib.timeout_add(1500, _watch_shell_theme)
+            GLib.timeout_add(2000, _watch_occlusion)
+            GLib.timeout_add(8000, _push_telemetry)
             webview.load_uri(self._local_url)
             win.present()
 
@@ -1983,6 +2051,9 @@ if _GTK_AVAILABLE:
                 self.state["scene"] = args.scene
             self.snapshot: Dict[str, Any] = collect_hearth_snapshot()
             self.phase: float = 0.0
+            self._is_occluded: bool = False
+            self._bg_cache_surface: Any = None
+            self._bg_cache_size: Tuple[int, int] = (0, 0)
             self.win: Optional[Gtk.ApplicationWindow] = None
             self.canvas: Optional[Gtk.DrawingArea] = None
             self.prompt_entry: Optional[Gtk.Entry] = None
@@ -2508,15 +2579,19 @@ if _GTK_AVAILABLE:
             canvas.set_vexpand(True)
             self.canvas = canvas
 
-            def _draw_bg(_area: Any, cr: Any, w: int, h: int) -> None:
+            def _get_bg_surface(w: int, h: int) -> Any:
+                if self._bg_cache_surface is not None and self._bg_cache_size == (w, h):
+                    return self._bg_cache_surface
+                surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, w), max(1, h))
+                bcr = cairo.Context(surf)
                 pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
                 pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
                 pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
                 pat.add_color_stop_rgba(0.70, 0.016, 0.012, 0.010, 1.0)
                 pat.add_color_stop_rgba(1.0, 0.008, 0.006, 0.006, 1.0)
-                cr.set_source(pat)
-                cr.rectangle(0, 0, w, h)
-                cr.fill()
+                bcr.set_source(pat)
+                bcr.rectangle(0, 0, w, h)
+                bcr.fill()
 
                 step = 34
                 cx_g, cy_g = w * 0.50, h * 0.48
@@ -2526,9 +2601,17 @@ if _GTK_AVAILABLE:
                     for gy in range(17, h, step):
                         dist = math.hypot(dx, gy - cy_g) / max_d
                         alpha = max(0.015, 0.085 * ((1.0 - min(1.0, dist)) ** 1.6))
-                        cr.set_source_rgba(0.96, 0.72, 0.46, alpha)
-                        cr.arc(gx, gy, 0.95, 0, math.tau)
-                        cr.fill()
+                        bcr.set_source_rgba(0.96, 0.72, 0.46, alpha)
+                        bcr.arc(gx, gy, 0.95, 0, math.tau)
+                        bcr.fill()
+                self._bg_cache_surface = surf
+                self._bg_cache_size = (w, h)
+                return surf
+
+            def _draw_bg(_area: Any, cr: Any, w: int, h: int) -> None:
+                # Blit pre-rendered radial OLED void + dot-grid in a single C call
+                cr.set_source_surface(_get_bg_surface(w, h), 0, 0)
+                cr.paint()
 
                 ph = self.phase
                 cards = list(self.state.get("cards") or [])
@@ -2816,7 +2899,19 @@ if _GTK_AVAILABLE:
 
             self._rebuild_dynamic_views()
 
+            def _watch_occlusion() -> bool:
+                def _worker() -> None:
+                    occ = _is_desktop_occluded()
+                    if occ != self._is_occluded:
+                        self._is_occluded = occ
+                        if not occ and self.canvas is not None:
+                            GLib.idle_add(lambda: (self.canvas.queue_draw() if self.canvas else None, False)[1])
+                threading.Thread(target=_worker, daemon=True).start()
+                return True
+
             def _refresh_snapshot() -> bool:
+                if self._is_occluded:
+                    return True
                 def _worker() -> None:
                     snap = collect_hearth_snapshot()
                     def _apply() -> bool:
@@ -2830,15 +2925,19 @@ if _GTK_AVAILABLE:
                 return True
 
             def _anim_tick() -> bool:
-                self.phase += 0.032
+                if self._is_occluded:
+                    return True
+                self.phase += 0.065
                 if self.canvas is not None:
                     self.canvas.queue_draw()
                 return True
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
-            GLib.timeout_add(4500, _refresh_snapshot)
-            GLib.timeout_add(45, _anim_tick)
+            _watch_occlusion()
+            GLib.timeout_add(2000, _watch_occlusion)
+            GLib.timeout_add(8000, _refresh_snapshot)
+            GLib.timeout_add(95, _anim_tick)
             win.present()
 
         def do_shutdown(self) -> None:
@@ -3013,7 +3112,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     local_srv: Optional[HearthLocalWebServer] = None
     local_url = ""
-    if getattr(args, "serve_only", False) or (not args.native_fallback and _WEBKIT_AVAILABLE and web_dir is not None):
+    if getattr(args, "serve_only", False) or web_dir is not None:
         local_srv = HearthLocalWebServer(web_dir=web_dir, port=getattr(args, "port", DEFAULT_LOCAL_PORT))
         local_url = local_srv.start()
 

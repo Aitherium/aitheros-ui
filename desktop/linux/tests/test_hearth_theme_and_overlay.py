@@ -1073,3 +1073,91 @@ def test_p0_uprize_stage_telemetry_hearth_focus_replay_and_awdive_integrations(t
             assert "127.0.0.1:10000" in vurl or "127.0.0.1:8150" in vurl
     except OSError:
         pass
+
+
+def test_memory_pressure_guard_relief_and_hearth_cpu_limits(tmp_path: Path):
+    ad = _load_mod("aither_desktop_memguard_test", AITHER_DESKTOP)
+
+    # 1. get_memory_pressure_status thresholds (normal / soft / hard)
+    mi_ok = tmp_path / "meminfo_ok"
+    sw_ok = tmp_path / "swaps_ok"
+    ps_ok = tmp_path / "psi_ok"
+    mi_ok.write_text("MemTotal:       32000000 kB\nMemAvailable:   16000000 kB\nMemFree:         4000000 kB\n", encoding="utf-8")
+    sw_ok.write_text("Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t8000000\t1000000\t100\n", encoding="utf-8")
+    ps_ok.write_text("some avg10=1.20 avg60=0.80 avg300=0.50 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n", encoding="utf-8")
+    st_ok = ad.get_memory_pressure_status(meminfo_path=mi_ok, swaps_path=sw_ok, psi_path=ps_ok)
+    assert st_ok["level"] == "normal"
+
+    mi_soft = tmp_path / "meminfo_soft"
+    mi_soft.write_text("MemTotal:       32000000 kB\nMemAvailable:    4000000 kB\n", encoding="utf-8")
+    st_soft = ad.get_memory_pressure_status(meminfo_path=mi_soft, swaps_path=sw_ok, psi_path=ps_ok)
+    assert st_soft["level"] == "soft"
+
+    mi_hard = tmp_path / "meminfo_hard"
+    mi_hard.write_text("MemTotal:       32000000 kB\nMemAvailable:    2000000 kB\n", encoding="utf-8")
+    st_hard = ad.get_memory_pressure_status(meminfo_path=mi_hard, swaps_path=sw_ok, psi_path=ps_ok)
+    assert st_hard["level"] == "hard"
+
+    # 2. run_memory_relief(dry_run=True) soft & hard
+    fake_active = {"aitheros-addon-blender-studio.service", "aither-world-model.service", "awzeal-v2-5070.service"}
+    stopped = []
+    drained = []
+    res_soft = ad.run_memory_relief(
+        "soft",
+        dry_run=True,
+        home=tmp_path,
+        unit_active_fn=lambda u: u in fake_active,
+        stop_unit_fn=lambda u: stopped.append(u) or True,
+        drain_gpu_fn=lambda: drained.append(True) or True,
+        mem_status_fn=lambda: st_soft,
+        notify=False,
+    )
+    assert res_soft["ok"] is True and res_soft["dry_run"] is True
+    assert stopped == [] and drained == []
+    assert "aitheros-addon-blender-studio.service" in res_soft["would_stop_units"]
+
+    res_hard = ad.run_memory_relief(
+        "hard",
+        dry_run=True,
+        home=tmp_path,
+        unit_active_fn=lambda u: u in fake_active,
+        stop_unit_fn=lambda u: stopped.append(u) or True,
+        drain_gpu_fn=lambda: drained.append(True) or True,
+        mem_status_fn=lambda: st_hard,
+        notify=False,
+    )
+    assert res_hard["ok"] is True and res_hard["dry_run"] is True
+    assert stopped == [] and drained == []
+    assert "aither-world-model.service" in res_hard["would_stop_units"]
+    assert res_hard["would_drain_awzeal"] is True
+
+    # 3. apply_user_memory_guards writes cgroup drop-ins & compositor protection
+    res_g = ad.apply_user_memory_guards(home=tmp_path, reload_systemd=False)
+    assert res_g["ok"] is True
+    ad_drop = tmp_path / ".config" / "systemd" / "user" / "aither-desktop.service.d" / "20-awnix-memguard.conf"
+    assert ad_drop.is_file()
+    ad_txt = ad_drop.read_text(encoding="utf-8")
+    assert "OOMScoreAdjust=-900" in ad_txt
+    assert "ManagedOOMPreference=omit" in ad_txt
+    addon_drop = tmp_path / ".config" / "systemd" / "user" / "aitheros-addon-blender-studio.service.d" / "20-awnix-memguard.conf"
+    assert addon_drop.is_file()
+    addon_txt = addon_drop.read_text(encoding="utf-8")
+    assert "MemoryHigh=" in addon_txt and "MemoryMax=" in addon_txt and "ManagedOOMMemoryPressure=kill" in addon_txt
+
+    # 4. Emergency hotkey in awnix-user.conf + Hearth service CPU/RAM guardrails & occlusion pause
+    uc_txt = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "SUPER CTRL SHIFT, BackSpace, exec, $HOME/.local/bin/aither-desktop mem-relief --hard" in uc_txt
+
+    hs_txt = HEARTH_SERVICE.read_text(encoding="utf-8")
+    assert "MemoryHigh=384M" in hs_txt
+    assert "MemoryMax=640M" in hs_txt
+    assert "CPUQuota=35%" in hs_txt
+    assert "KillMode=process" in hs_txt
+    assert "WAYLAND_DISPLAY" in hs_txt
+
+    hd_txt = HEARTH_DESKTOP.read_text(encoding="utf-8")
+    assert "_is_desktop_occluded" in hd_txt
+    assert "_get_bg_surface" in hd_txt
+    hj_txt = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
+    assert "isAnimationPaused" in hj_txt
+    assert "scheduleNextFrame" in hj_txt

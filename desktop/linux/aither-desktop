@@ -3174,6 +3174,416 @@ def set_unified_shell_mode(
     }
 
 
+_MEM_SOFT_UNITS: Tuple[str, ...] = (
+    "aitheros-addon-blender-studio.service",
+    "aitheros-addon-remotion-renderer.service",
+    "aitheros-addon-media-forge.service",
+    "aitheros-addon-darkmatter-engine.service",
+    "aitheros-addon-voice-cloner.service",
+    "aitheros-addon-eusyra-relay.service",
+    "awzeal-sana-local.service",
+)
+
+_MEM_HARD_STANDBY_UNITS: Tuple[str, ...] = (
+    "aither-world-model.service",
+    "aither-worldmodel-v2-fast.service",
+    "aither-standby-github-runner.service",
+    "aither-shop-backend-standby.service",
+    "aither-shop-frontend-standby.service",
+    "aither-plutus-mirror.service",
+    "aither-modelforge.service",
+)
+
+_MEM_PROTECTED_UNITS: Tuple[str, ...] = (
+    "aither-desktop.service",
+    "awnix-waybar-top.service",
+    "awnix-stage.service",
+)
+
+_MEM_GUARD_LIMITS: Dict[str, Tuple[str, str]] = {
+    "aitheros-addon-blender-studio.service": ("1536M", "2560M"),
+    "aitheros-addon-remotion-renderer.service": ("1536M", "2560M"),
+    "aitheros-addon-media-forge.service": ("1536M", "2560M"),
+    "aitheros-addon-darkmatter-engine.service": ("1024M", "2048M"),
+    "aitheros-addon-voice-cloner.service": ("1024M", "2048M"),
+    "aitheros-addon-eusyra-relay.service": ("1024M", "2048M"),
+    "awzeal-sana-local.service": ("1536M", "2560M"),
+    "aither-world-model.service": ("768M", "1280M"),
+    "aither-worldmodel-v2-fast.service": ("768M", "1280M"),
+    "aither-standby-github-runner.service": ("1024M", "2048M"),
+    "aither-shop-backend-standby.service": ("512M", "1024M"),
+    "aither-shop-frontend-standby.service": ("512M", "1024M"),
+    "aither-plutus-mirror.service": ("512M", "1024M"),
+    "aither-modelforge.service": ("768M", "1536M"),
+    "awzeal-v2-5070.service": ("9G", "11G"),
+}
+
+_MEM_GUARD_STATE: Dict[str, Any] = {
+    "last_relief_ts": 0.0,
+    "last_level": "normal",
+    "last_result": None,
+}
+
+
+def get_memory_pressure_status(
+    *,
+    meminfo_path: Optional[Path] = None,
+    swaps_path: Optional[Path] = None,
+    psi_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read /proc/meminfo, /proc/swaps (zram0), and /proc/pressure/memory (PSI some/full avg10)."""
+    mi_p = meminfo_path or Path("/proc/meminfo")
+    sw_p = swaps_path or Path("/proc/swaps")
+    ps_p = psi_path or Path("/proc/pressure/memory")
+
+    mi: Dict[str, int] = {}
+    try:
+        for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ":" not in ln:
+                continue
+            k, rest = ln.split(":", 1)
+            toks = rest.strip().split()
+            if toks and toks[0].isdigit():
+                mi[k.strip()] = int(toks[0])
+    except OSError:
+        pass
+
+    mem_total_kb = max(1, int(mi.get("MemTotal", 0)))
+    mem_avail_kb = int(mi.get("MemAvailable", mi.get("MemFree", 0)))
+    mem_used_kb = max(0, mem_total_kb - mem_avail_kb)
+    mem_avail_pct = round((mem_avail_kb * 100.0) / mem_total_kb, 2)
+    mem_used_pct = round((mem_used_kb * 100.0) / mem_total_kb, 2)
+
+    zram_total_kb = 0
+    zram_used_kb = 0
+    swap_total_kb = int(mi.get("SwapTotal", 0))
+    swap_used_kb = max(0, swap_total_kb - int(mi.get("SwapFree", 0)))
+    try:
+        for ln in sw_p.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+                if "zram" in parts[0].lower():
+                    zram_total_kb += int(parts[2])
+                    zram_used_kb += int(parts[3])
+    except OSError:
+        pass
+    if zram_total_kb <= 0 and swap_total_kb > 0:
+        zram_total_kb = swap_total_kb
+        zram_used_kb = swap_used_kb
+    zram_used_pct = round((zram_used_kb * 100.0) / zram_total_kb, 2) if zram_total_kb > 0 else 0.0
+
+    psi_some_avg10 = 0.0
+    psi_some_avg60 = 0.0
+    psi_full_avg10 = 0.0
+    psi_full_avg60 = 0.0
+    try:
+        for ln in ps_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.strip().split()
+            if not parts:
+                continue
+            kind = parts[0].lower()
+            vals: Dict[str, float] = {}
+            for tok in parts[1:]:
+                if "=" in tok:
+                    tk, tv = tok.split("=", 1)
+                    try:
+                        vals[tk] = float(tv)
+                    except ValueError:
+                        pass
+            if kind == "some":
+                psi_some_avg10 = vals.get("avg10", 0.0)
+                psi_some_avg60 = vals.get("avg60", 0.0)
+            elif kind == "full":
+                psi_full_avg10 = vals.get("avg10", 0.0)
+                psi_full_avg60 = vals.get("avg60", 0.0)
+    except OSError:
+        pass
+
+    hard_triggers: List[str] = []
+    soft_triggers: List[str] = []
+    if mem_avail_pct < 8.0:
+        hard_triggers.append(f"mem_available={mem_avail_pct:.1f}%<8%")
+    elif mem_avail_pct < 15.0:
+        soft_triggers.append(f"mem_available={mem_avail_pct:.1f}%<15%")
+    if zram_used_pct >= 85.0:
+        hard_triggers.append(f"zram={zram_used_pct:.1f}%>=85%")
+    elif zram_used_pct >= 70.0:
+        soft_triggers.append(f"zram={zram_used_pct:.1f}%>=70%")
+    if psi_full_avg10 >= 15.0:
+        hard_triggers.append(f"psi_full_avg10={psi_full_avg10:.1f}%>=15%")
+    if psi_some_avg10 >= 25.0:
+        soft_triggers.append(f"psi_some_avg10={psi_some_avg10:.1f}%>=25%")
+
+    if hard_triggers:
+        level = "hard"
+    elif soft_triggers:
+        level = "soft"
+    else:
+        level = "normal"
+
+    return {
+        "ok": True,
+        "level": level,
+        "pressure": level,
+        "triggers": hard_triggers + soft_triggers,
+        "mem_total_mib": round(mem_total_kb / 1024.0, 1),
+        "mem_available_mib": round(mem_avail_kb / 1024.0, 1),
+        "mem_used_mib": round(mem_used_kb / 1024.0, 1),
+        "mem_available_pct": mem_avail_pct,
+        "mem_used_pct": mem_used_pct,
+        "zram_total_mib": round(zram_total_kb / 1024.0, 1),
+        "zram_used_mib": round(zram_used_kb / 1024.0, 1),
+        "zram_used_pct": zram_used_pct,
+        "psi_some_avg10": round(psi_some_avg10, 2),
+        "psi_some_avg60": round(psi_some_avg60, 2),
+        "psi_full_avg10": round(psi_full_avg10, 2),
+        "psi_full_avg60": round(psi_full_avg60, 2),
+    }
+
+
+def _drain_awzeal_gpu(port: int = 10000, timeout: float = 2.0) -> bool:
+    """Drain resident awzeal-v2-5070 cleanly via POST /v1/gpu/drain before stopping on hard memory pressure."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/v1/gpu/drain",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
+def _stop_user_unit_bounded(unit: str, timeout: float = 12.0) -> bool:
+    """Stop a user systemd unit with bounded timeout so a stuck Podman healthcheck never stalls relief."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "stop", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def run_memory_relief(
+    level: str = "soft",
+    *,
+    dry_run: bool = False,
+    home: Optional[Path] = None,
+    unit_active_fn: Optional[Any] = None,
+    stop_unit_fn: Optional[Any] = None,
+    drain_gpu_fn: Optional[Any] = None,
+    mem_status_fn: Optional[Any] = None,
+    notify: bool = True,
+) -> Dict[str, Any]:
+    """Proactively shed idle optional Media-Hub addons (soft) and standby services + awzeal drain (hard)."""
+    eff_level = "hard" if str(level or "soft").strip().lower() == "hard" else "soft"
+    h = home or HOME
+    is_active = unit_active_fn or _unit_active
+    stop_unit = stop_unit_fn or _stop_user_unit_bounded
+    drain_gpu = drain_gpu_fn or _drain_awzeal_gpu
+    get_status = mem_status_fn or get_memory_pressure_status
+
+    before = get_status()
+    migrator_active = bool(is_active("aithermesh-migrator.service"))
+    watchdog_active = bool(is_active("aithermesh-watchdog.timer"))
+
+    soft_candidates = [u for u in _MEM_SOFT_UNITS if bool(is_active(u))]
+    hard_candidates = [u for u in _MEM_HARD_STANDBY_UNITS if bool(is_active(u))] if eff_level == "hard" else []
+    awzeal_active = bool(is_active("awzeal-v2-5070.service")) if eff_level == "hard" else False
+
+    stopped_units: List[str] = []
+    failed_units: List[str] = []
+    would_stop_units: List[str] = list(soft_candidates) + list(hard_candidates)
+    awzeal_drained = False
+    awzeal_stopped = False
+
+    if not dry_run:
+        # Record intentional shed state so fleet/migrator tooling sees relief-shed units
+        try:
+            shed_path = h / ".local" / "state" / "awnix" / "mem-relief-shed.json"
+            _atomic_write(
+                shed_path,
+                json.dumps(
+                    {
+                        "ts": time.time(),
+                        "level": eff_level,
+                        "migrator_active": migrator_active,
+                        "units": would_stop_units,
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+        except Exception:
+            pass
+
+        for unit in soft_candidates:
+            if stop_unit(unit):
+                stopped_units.append(unit)
+            else:
+                failed_units.append(unit)
+
+        if eff_level == "hard":
+            for unit in hard_candidates:
+                if stop_unit(unit):
+                    stopped_units.append(unit)
+                else:
+                    failed_units.append(unit)
+            if awzeal_active:
+                awzeal_drained = bool(drain_gpu())
+                mid_status = get_status()
+                if mid_status.get("level") == "hard" or float(mid_status.get("mem_available_pct", 100.0)) < 12.0:
+                    if stop_unit("awzeal-v2-5070.service"):
+                        awzeal_stopped = True
+                        stopped_units.append("awzeal-v2-5070.service")
+
+    after = get_status()
+    reclaimed_mib = round(max(0.0, float(after.get("mem_available_mib", 0.0)) - float(before.get("mem_available_mib", 0.0))), 1)
+
+    if notify and not dry_run and (stopped_units or awzeal_drained):
+        if shutil.which("notify-send"):
+            title = f"Aither Memory Guard ({eff_level.upper()} relief)"
+            body = (
+                f"Shed {len(stopped_units)} idle unit(s) · "
+                f"MemAvailable {before.get('mem_available_mib', 0):.0f} -> {after.get('mem_available_mib', 0):.0f} MiB "
+                f"(+{reclaimed_mib:.0f} MiB)"
+            )
+            subprocess.Popen(
+                [
+                    "notify-send",
+                    "-a",
+                    "AitherMemGuard",
+                    "-t",
+                    "3200",
+                    "-h",
+                    "string:x-canonical-private-synchronous:awnix-mem-relief",
+                    title,
+                    body,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        if shutil.which("pkill"):
+            subprocess.run(["pkill", "-RTMIN+9", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "ok": True,
+        "level": eff_level,
+        "dry_run": bool(dry_run),
+        "migrator_active": migrator_active,
+        "watchdog_active": watchdog_active,
+        "migrator_checked": True,
+        "stopped_units": stopped_units,
+        "failed_units": failed_units,
+        "would_stop_units": would_stop_units,
+        "awzeal_active": awzeal_active,
+        "awzeal_drained": awzeal_drained,
+        "awzeal_stopped": awzeal_stopped,
+        "would_drain_awzeal": bool(dry_run and awzeal_active),
+        "reclaimed_mib": reclaimed_mib,
+        "before": before,
+        "after": after,
+        "ts": round(time.time(), 2),
+    }
+
+
+def apply_user_memory_guards(
+    *,
+    home: Optional[Path] = None,
+    reload_systemd: bool = True,
+) -> Dict[str, Any]:
+    """Write ~/.config/systemd/user/<unit>.d/20-awnix-memguard.conf drop-ins for cgroup limits & compositor protection."""
+    h = home or HOME
+    user_dir = h / ".config" / "systemd" / "user"
+    written: List[str] = []
+    guarded_units: List[str] = []
+    protected_units: List[str] = []
+
+    for unit, (mem_high, mem_max) in _MEM_GUARD_LIMITS.items():
+        dropin = user_dir / f"{unit}.d" / "20-awnix-memguard.conf"
+        content = (
+            "# GENERATED by aither-desktop mem-guard-apply\n"
+            "[Service]\n"
+            "MemoryAccounting=yes\n"
+            f"MemoryHigh={mem_high}\n"
+            f"MemoryMax={mem_max}\n"
+            "ManagedOOMMemoryPressure=kill\n"
+            "ManagedOOMSwap=kill\n"
+        )
+        _atomic_write(dropin, content)
+        written.append(str(dropin))
+        guarded_units.append(unit)
+
+    for unit in _MEM_PROTECTED_UNITS:
+        dropin = user_dir / f"{unit}.d" / "20-awnix-memguard.conf"
+        content = (
+            "# GENERATED by aither-desktop mem-guard-apply\n"
+            "[Service]\n"
+            "OOMScoreAdjust=-900\n"
+            "ManagedOOMPreference=omit\n"
+        )
+        _atomic_write(dropin, content)
+        written.append(str(dropin))
+        protected_units.append(unit)
+
+    reloaded = False
+    if reload_systemd and shutil.which("systemctl") and (home is None or h.resolve() == HOME.resolve()):
+        r = subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        reloaded = r.returncode == 0
+
+    return {
+        "ok": True,
+        "user_systemd_dir": str(user_dir),
+        "guarded_units": guarded_units,
+        "protected_units": protected_units,
+        "written": written,
+        "reloaded": reloaded,
+    }
+
+
+def _maybe_proactive_memory_relief(
+    *,
+    now: Optional[float] = None,
+    cooldown_s: float = 60.0,
+    state: Optional[Dict[str, Any]] = None,
+    status_fn: Optional[Any] = None,
+    relief_fn: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run proactive soft/hard memory shedding from daemon loop with 60s cooldown (fast escalation soft->hard)."""
+    st = state if state is not None else _MEM_GUARD_STATE
+    ts = time.monotonic() if now is None else float(now)
+    mem = (status_fn or get_memory_pressure_status)()
+    lvl = str(mem.get("level") or "normal")
+    if lvl not in ("soft", "hard"):
+        st["last_level"] = "normal"
+        return None
+    last_ts = float(st.get("last_relief_ts") or 0.0)
+    last_lvl = str(st.get("last_level") or "normal")
+    escalating = (lvl == "hard" and last_lvl != "hard")
+    min_wait = 10.0 if escalating else float(cooldown_s)
+    if last_ts > 0.0 and (ts - last_ts) < min_wait:
+        return None
+    st["last_relief_ts"] = ts
+    st["last_level"] = lvl
+    res = (relief_fn or run_memory_relief)(level=lvl, dry_run=False, notify=True)
+    st["last_result"] = res
+    return res
+
+
 _AWDIVE_HEALTH_STATE: Dict[str, float] = {
     "first_unhealthy_ts": 0.0,
     "last_restart_ts": 0.0,
@@ -3638,6 +4048,10 @@ def run_daemon() -> int:
                 with lock:
                     body = get_progression_stage_status(state["config"])
                 self._send(200, json.dumps(body).encode())
+            elif path == "/mem-status":
+                body = get_memory_pressure_status()
+                body["last_relief"] = _MEM_GUARD_STATE.get("last_result")
+                self._send(200, json.dumps(body).encode())
             elif path == "/darkglass-themes.css":
                 css = DARKGLASS_CSS.read_text(encoding="utf-8") if DARKGLASS_CSS.is_file() else render_darkglass_css(resolve_theme_dict(state["config"]))
                 self._send(200, css.encode("utf-8"), "text/css; charset=utf-8")
@@ -3696,6 +4110,13 @@ def run_daemon() -> int:
                 return
             if not isinstance(data, dict):
                 self._send(400, b'{"error":"expected json object"}')
+                return
+
+            if path == "/mem-relief":
+                lvl = "hard" if (bool(data.get("hard")) or str(data.get("level") or "").strip().lower() == "hard") else "soft"
+                dry = bool(data.get("dry_run", False))
+                res = run_memory_relief(level=lvl, dry_run=dry, notify=not dry)
+                self._send(200, json.dumps(res).encode())
                 return
 
             with lock:
@@ -3930,6 +4351,8 @@ def run_daemon() -> int:
                         _enforce_fairy_pins()
                     if tick % 20 == 0:
                         state["modules"] = reconcile_modules(state["config"])
+                if tick % 10 == 0:
+                    _maybe_proactive_memory_relief()
             except Exception:
                 pass
 
@@ -5228,6 +5651,12 @@ def main(argv: List[str]) -> int:
     p_us.add_argument("action", choices=["on", "off", "status"])
     p_ws = sub.add_parser("set-workspace")
     p_ws.add_argument("target")
+    sub.add_parser("mem-status")
+    p_mr = sub.add_parser("mem-relief")
+    p_mr.add_argument("--hard", action="store_true", help="Hard relief: also drain/stop awzeal-v2-5070 and non-essential standby services")
+    p_mr.add_argument("--dry-run", action="store_true", help="Report what would be shed without stopping any unit")
+    p_mg = sub.add_parser("mem-guard-apply")
+    p_mg.add_argument("--no-reload", action="store_true", help="Write drop-in files without calling systemctl --user daemon-reload")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -5363,6 +5792,20 @@ def main(argv: List[str]) -> int:
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(json.dumps({"ok": True, "workspace": ws_rec}, indent=2))
         return 0
+    if args.cmd == "mem-status":
+        out = get_memory_pressure_status()
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.cmd == "mem-relief":
+        lvl = "hard" if bool(getattr(args, "hard", False)) else "soft"
+        dry = bool(getattr(args, "dry_run", False))
+        out = run_memory_relief(level=lvl, dry_run=dry, notify=not dry)
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
+    if args.cmd == "mem-guard-apply":
+        out = apply_user_memory_guards(reload_systemd=not bool(getattr(args, "no_reload", False)))
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
     if args.cmd in ("enable", "disable"):
         val = args.cmd == "enable"
         res = _api("POST", "/config", {"modules": {args.module: val}})

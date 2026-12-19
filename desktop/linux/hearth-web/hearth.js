@@ -156,12 +156,16 @@
   const anim = {
     w: window.innerWidth,
     h: window.innerHeight,
-    dpr: Math.min(window.devicePixelRatio || 1, 2),
+    dpr: Math.min(window.devicePixelRatio || 1, 1.25),
     bottomPad: 0,
     theme: { ...STAGE_THEMES.hearth },
     themeSig: "hearth:0:#f4a261",
     t: 0,
     lastTs: performance.now(),
+    lastInteractionAt: performance.now(),
+    occluded: false,
+    rafId: 0,
+    idleTimer: 0,
     dotCache: null,
     stemGrow: 0,
     stemTarget: 0,
@@ -482,7 +486,7 @@
   function resizeCanvas() {
     anim.w = window.innerWidth;
     anim.h = window.innerHeight;
-    anim.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    anim.dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     dom.canvas.width = Math.max(1, Math.round(anim.w * anim.dpr));
     dom.canvas.height = Math.max(1, Math.round(anim.h * anim.dpr));
     rebuildDotCache();
@@ -512,6 +516,7 @@
     ff.startX = ff.x;
     ff.startY = ff.y;
     ff.prog = 0;
+    bumpActivity();
   }
 
   function spawnShockwave(x, y, maxR = 128, rgb = null) {
@@ -523,6 +528,7 @@
       rgb: Array.isArray(rgb) ? rgb : anim.theme.hi,
       alpha: 0.92,
     });
+    bumpActivity();
   }
 
   function triggerSwarmBuildForCard(cardId, delayMs = 0) {
@@ -544,6 +550,7 @@
       motes,
       revealed: false,
     });
+    bumpActivity();
   }
 
   function triggerSwarmPulse() {
@@ -2487,9 +2494,64 @@
     }
   }
 
-  // --- Main Animation Frame ---
+  // --- Power-Aware Main Animation Loop (pauses when hidden/occluded; <=12fps calm idle, 60fps active) ---
+  function isAnimationPaused() {
+    return Boolean(document.hidden || anim.occluded);
+  }
+
+  function isHighActivity(now) {
+    return (
+      now - anim.lastInteractionAt < 4000 ||
+      anim.constructions.length > 0 ||
+      anim.shockwaves.length > 0 ||
+      now < anim.swarmBoostUntil ||
+      anim.firefly.mode === "planting" ||
+      anim.firefly.mode === "departing"
+    );
+  }
+
+  function stopAnimLoop() {
+    if (anim.rafId) {
+      cancelAnimationFrame(anim.rafId);
+      anim.rafId = 0;
+    }
+    if (anim.idleTimer) {
+      clearTimeout(anim.idleTimer);
+      anim.idleTimer = 0;
+    }
+  }
+
+  function scheduleNextFrame(now) {
+    stopAnimLoop();
+    if (isAnimationPaused()) return;
+    if (isHighActivity(now)) {
+      anim.rafId = requestAnimationFrame(tick);
+    } else {
+      anim.idleTimer = setTimeout(() => {
+        anim.idleTimer = 0;
+        if (!isAnimationPaused()) {
+          anim.rafId = requestAnimationFrame(tick);
+        }
+      }, 85);
+    }
+  }
+
+  function bumpActivity() {
+    const now = performance.now();
+    anim.lastInteractionAt = now;
+    if (!isAnimationPaused() && !anim.rafId) {
+      if (anim.idleTimer) {
+        clearTimeout(anim.idleTimer);
+        anim.idleTimer = 0;
+      }
+      anim.lastTs = now;
+      anim.rafId = requestAnimationFrame(tick);
+    }
+  }
+
   function tick(now) {
-    const dt = Math.min(0.05, Math.max(0.001, (now - anim.lastTs) / 1000));
+    anim.rafId = 0;
+    const dt = Math.min(0.12, Math.max(0.001, (now - anim.lastTs) / 1000));
     anim.lastTs = now;
     anim.t += dt;
 
@@ -2525,7 +2587,7 @@
 
     drawShockwaves(dt);
     ctx.restore();
-    requestAnimationFrame(tick);
+    scheduleNextFrame(now);
   }
 
   // --- Popover, Progression Toggle & Event Wiring ---
@@ -2699,6 +2761,17 @@
       const origin = effectiveScene() === "seed" ? { x: anim.w * 0.5, y: seedCenterY() } : seedSoilPos();
       spawnShockwave(origin.x, origin.y, 240, anim.theme.hi);
       renderScene([]);
+    } else if (cmd === "visibility") {
+      const nextOcc = Boolean(detail.occluded);
+      if (nextOcc !== anim.occluded) {
+        anim.occluded = nextOcc;
+        if (nextOcc) {
+          stopAnimLoop();
+        } else {
+          bumpActivity();
+          refreshTelemetry();
+        }
+      }
     } else if (cmd === "telemetry" && detail.telemetry) {
       state.telemetry = detail.telemetry;
       renderDevicesRail();
@@ -2708,12 +2781,30 @@
     }
   });
 
-  window.addEventListener("resize", resizeCanvas);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopAnimLoop();
+    } else {
+      bumpActivity();
+      refreshTelemetry();
+    }
+  });
+  window.addEventListener("pointerdown", bumpActivity, { passive: true });
+  window.addEventListener("pointermove", bumpActivity, { passive: true });
+  window.addEventListener("keydown", bumpActivity, { passive: true });
+  window.addEventListener("resize", () => {
+    resizeCanvas();
+    bumpActivity();
+  });
 
   // Boot
   resizeCanvas();
   initSwarmMotes(48);
   hydrateFromServer(false);
-  setInterval(refreshTelemetry, 5000);
-  requestAnimationFrame(tick);
+  setInterval(() => {
+    if (!isAnimationPaused()) {
+      refreshTelemetry();
+    }
+  }, 8000);
+  anim.rafId = requestAnimationFrame(tick);
 })();
