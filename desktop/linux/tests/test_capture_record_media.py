@@ -276,9 +276,10 @@ def test_awnix_media_viewer_range_streaming_security_gallery_and_selftest(tmp_pa
         except urllib.error.HTTPError as exc:
             assert exc.code == 416
 
-        # 3. Path traversal & cross-origin -> 403
+        # 3. Path traversal & cross-origin -> 403 (including /media-web)
         for bad_url, hdrs in (
             (f"{base}/media?path=%2Fetc%2Fpasswd", {}),
+            (f"{base}/media-web?path=%2Fetc%2Fpasswd", {}),
             (f"{base}/api/gallery?tab=screenshots", {"Origin": "https://evil.example"}),
             (f"{base}/api/gallery?tab=screenshots", {"Sec-Fetch-Site": "cross-site"}),
         ):
@@ -289,6 +290,10 @@ def test_awnix_media_viewer_range_streaming_security_gallery_and_selftest(tmp_pa
                 assert exc.code == 403
     finally:
         srv.stop()
+
+    assert "VP8" in mv.WEBKIT_NATIVE_VIDEO_CODECS and "VP9" in mv.WEBKIT_NATIVE_VIDEO_CODECS
+    mv_src = MEDIA_VIEWER_BIN.read_text(encoding="utf-8")
+    assert 'preload="auto"' in mv_src and "/media-web" in mv_src
 
     # CLI --check-runtime & --self-test
     r_rt = subprocess.run([sys.executable, str(MEDIA_VIEWER_BIN), "--check-runtime"], capture_output=True, text=True, check=False)

@@ -46,6 +46,10 @@ IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp"
 VIDEO_EXTS = frozenset({".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"})
 AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".flac", ".m4a", ".opus"})
 ALL_MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS | AUDIO_EXTS
+# Video codecs reliably decoded inside sandboxed WebKitGTK 6.0 on Fedora ffmpeg-free hosts
+WEBKIT_NATIVE_VIDEO_CODECS = frozenset({"VP8", "VP9", "THEORA"})
+_WEB_VIDEO_LOCKS_GUARD = threading.Lock()
+_WEB_VIDEO_LOCKS: Dict[str, threading.Lock] = {}
 
 MIME_OVERRIDES: Dict[str, str] = {
     ".png": "image/png",
@@ -532,6 +536,11 @@ def probe_media_metadata(path: Path) -> Dict[str, Any]:
                         meta["acodec"] = str(s.get("codec_name") or "").upper()
         except Exception:
             pass
+    if kind == "video":
+        vc = str(meta.get("vcodec") or "").upper()
+        meta["web_playable"] = (not vc) or (vc in WEBKIT_NATIVE_VIDEO_CODECS)
+    else:
+        meta["web_playable"] = True
     return meta
 
 
@@ -642,7 +651,7 @@ def list_siblings(target: Path, limit: int = 120) -> Dict[str, Any]:
 
 
 def ensure_video_thumbnail(video_path: Path, cache_dir: Path) -> Optional[Path]:
-    """Generate and cache a 480px JPEG poster thumbnail for a video using ffmpeg."""
+    """Generate and cache a crisp JPEG poster thumbnail for a video using ffmpeg."""
     if not shutil.which("ffmpeg"):
         return None
     try:
@@ -670,7 +679,7 @@ def ensure_video_thumbnail(video_path: Path, cache_dir: Path) -> Optional[Path]:
                     "-frames:v",
                     "1",
                     "-vf",
-                    "scale=480:-2",
+                    "scale='min(960,iw)':-2",
                     "-q:v",
                     "4",
                     str(tmp),
@@ -680,6 +689,84 @@ def ensure_video_thumbnail(video_path: Path, cache_dir: Path) -> Optional[Path]:
                 check=False,
             )
             if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, out)
+                return out
+        except Exception:
+            pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+def ensure_web_playable_video(
+    video_path: Path,
+    cache_dir: Path,
+    *,
+    max_duration_s: float = 180.0,
+) -> Optional[Path]:
+    """Transcode & cache non-WebKit-native video codecs (e.g. H.264 on Fedora ffmpeg-free) to VP8/Opus WebM."""
+    if not shutil.which("ffmpeg"):
+        return None
+    try:
+        st = video_path.stat()
+    except OSError:
+        return None
+
+    meta = probe_media_metadata(video_path)
+    if meta.get("web_playable"):
+        return video_path
+    dur = meta.get("duration")
+    if isinstance(dur, (int, float)) and dur > max_duration_s:
+        return None
+
+    sig = hashlib.sha256(f"vp8:{video_path}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")).hexdigest()[:24]
+    with _WEB_VIDEO_LOCKS_GUARD:
+        lock = _WEB_VIDEO_LOCKS.setdefault(sig, threading.Lock())
+
+    with lock:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out = cache_dir / f"{sig}.webm"
+        if out.is_file() and out.stat().st_size > 512:
+            return out
+        tmp = cache_dir / f".{sig}.{os.getpid()}.webm"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            "fps=30,scale='min(1600,iw)':-2:flags=fast_bilinear",
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "12",
+            "-threads",
+            "8",
+            "-slices",
+            "4",
+            "-lag-in-frames",
+            "0",
+            "-b:v",
+            "2800k",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            str(tmp),
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=60.0, check=False)
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 512:
                 os.replace(tmp, out)
                 return out
         except Exception:
@@ -1385,7 +1472,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 
     <!-- Video / Audio Player Stage -->
     <section id="media-stage" class="media-stage" hidden>
-      <video id="stage-video" playsinline preload="metadata"></video>
+      <video id="stage-video" autoplay playsinline preload="auto"></video>
       <div id="audio-card" class="audio-card" hidden>
         <div class="audio-orb">♫</div>
         <div id="audio-title" class="audio-title"></div>
@@ -1479,6 +1566,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     toastTimer: 0,
     toastActionFn: null,
     gifBusy: false,
+    videoWebFallbackTried: false,
+    autoPlayPending: false,
   };
 
   const dom = {
@@ -1617,6 +1706,10 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 
   function mediaUrl(path) {
     return `/media?path=${encodeURIComponent(path)}`;
+  }
+
+  function mediaWebUrl(path) {
+    return `/media-web?path=${encodeURIComponent(path)}`;
   }
 
   function thumbUrl(path) {
@@ -1843,14 +1936,52 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   dom.stageVideo.addEventListener("dblclick", () => toggleFullscreen());
   dom.stageVideo.addEventListener("timeupdate", updateTransportUi);
   dom.stageVideo.addEventListener("loadedmetadata", () => {
+    if (state.mode === "video" && dom.stageVideo.videoWidth === 0 && !state.videoWebFallbackTried && state.currentPath) {
+      state.videoWebFallbackTried = true;
+      dom.stageVideo.src = mediaWebUrl(state.currentPath);
+      dom.stageVideo.play().catch(() => {});
+      return;
+    }
     dom.codecFallback.hidden = true;
     updateTransportUi();
+  });
+  function attemptAutoPlay() {
+    if (!state.autoPlayPending) return;
+    if (state.mode !== "video" && state.mode !== "audio") return;
+    const p = dom.stageVideo.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        state.autoPlayPending = false;
+      }).catch(() => {});
+    } else if (!dom.stageVideo.paused) {
+      state.autoPlayPending = false;
+    }
+  }
+  window.__awnixAutoPlay = attemptAutoPlay;
+
+  dom.stageVideo.addEventListener("loadeddata", () => {
+    dom.codecFallback.hidden = true;
+    updateTransportUi();
+    attemptAutoPlay();
+  });
+  dom.stageVideo.addEventListener("canplay", () => {
+    updateTransportUi();
+    attemptAutoPlay();
+  });
+  dom.stageVideo.addEventListener("canplaythrough", () => {
+    attemptAutoPlay();
   });
   dom.stageVideo.addEventListener("play", () => { updateTransportUi(); revealDeck(); });
   dom.stageVideo.addEventListener("pause", () => { updateTransportUi(); revealDeck(); });
   dom.stageVideo.addEventListener("volumechange", updateTransportUi);
   dom.stageVideo.addEventListener("progress", updateTransportUi);
   dom.stageVideo.addEventListener("error", () => {
+    if (state.mode === "video" && !state.videoWebFallbackTried && state.currentPath) {
+      state.videoWebFallbackTried = true;
+      dom.stageVideo.src = mediaWebUrl(state.currentPath);
+      dom.stageVideo.play().catch(() => {});
+      return;
+    }
     if (state.mode === "video" || state.mode === "audio") {
       dom.codecFallback.hidden = false;
       dom.codecFallbackMsg.textContent = `Embedded player could not decode ${state.currentMeta?.name || "this file"}. Launch mpv for full codec support.`;
@@ -1858,6 +1989,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   });
 
   function togglePlay() {
+    state.autoPlayPending = false;
     const v = dom.stageVideo;
     if (v.paused) v.play().catch(() => {});
     else v.pause();
@@ -1980,11 +2112,24 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       dom.audioCard.hidden = !isAudio;
       dom.stageVideo.hidden = isAudio;
       if (isAudio) {
+        dom.stageVideo.removeAttribute("poster");
         dom.audioTitle.textContent = metaRes.name;
         dom.audioSub.textContent = [metaRes.acodec, formatBytes(metaRes.size), Number.isFinite(metaRes.duration) ? formatTime(metaRes.duration) : ""].filter(Boolean).join(" · ");
+        state.videoWebFallbackTried = true;
+        dom.stageVideo.src = mediaUrl(filePath);
+      } else {
+        dom.stageVideo.poster = thumbUrl(filePath);
+        const useTranscoded = metaRes.web_playable === false;
+        state.videoWebFallbackTried = useTranscoded;
+        if (useTranscoded) {
+          showToast(`Preparing smooth ${metaRes.vcodec || "video"} playback…`, "", null, 2400);
+          dom.stageVideo.src = mediaWebUrl(filePath);
+        } else {
+          dom.stageVideo.src = mediaUrl(filePath);
+        }
       }
-      dom.stageVideo.src = mediaUrl(filePath);
       dom.stageVideo.playbackRate = Number(dom.speedSelect.value) || 1;
+      state.autoPlayPending = true;
       dom.stageVideo.play().catch(() => {});
       revealDeck();
     } else {
@@ -2242,6 +2387,7 @@ class MediaViewerServer:
             else default_allowed_roots(home=self.home, extra_roots=extra)
         )
         self.thumb_cache_dir = self.home / ".cache" / "awnix" / "media-thumbs"
+        self.web_cache_dir = self.home / ".cache" / "awnix" / "media-web"
         self.on_window_action = on_window_action
         self.on_launch_tool = on_launch_tool
         self.requested_port = int(port)
@@ -2444,6 +2590,23 @@ class MediaViewerServer:
                     self._serve_file_with_ranges(vp, head_only=head_only)
                     return
 
+                if route == "/media-web":
+                    raw_p = (qs.get("path") or [""])[0]
+                    vp = srv_ref._validate_path(raw_p, require_media_ext=True)
+                    if vp is None:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or disallowed media path"})
+                        return
+                    kind = classify_media_kind(vp)
+                    if kind == "video":
+                        playable = ensure_web_playable_video(vp, srv_ref.web_cache_dir)
+                        if playable is not None:
+                            self._serve_file_with_ranges(playable, head_only=head_only)
+                            return
+                        self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Codec requires mpv"})
+                        return
+                    self._serve_file_with_ranges(vp, head_only=head_only)
+                    return
+
                 if route == "/thumb":
                     raw_p = (qs.get("path") or [""])[0]
                     vp = srv_ref._validate_path(raw_p, require_media_ext=True)
@@ -2583,6 +2746,18 @@ class MediaViewerServer:
         self.bound_port = int(self._httpd.server_address[1])
         self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         self._thread.start()
+        if self.initial_file is not None and classify_media_kind(self.initial_file) == "video":
+            target_v = self.initial_file
+            threading.Thread(
+                target=ensure_video_thumbnail,
+                args=(target_v, self.thumb_cache_dir),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=ensure_web_playable_video,
+                args=(target_v, self.web_cache_dir),
+                daemon=True,
+            ).start()
         return f"http://127.0.0.1:{self.bound_port}/"
 
     def stop(self) -> None:
@@ -2665,7 +2840,41 @@ if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
             settings.set_enable_smooth_scrolling(True)
             settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.ALWAYS)
 
-            webview = WebKit.WebView(network_session=session, settings=settings)
+            policies = WebKit.WebsitePolicies(autoplay=WebKit.AutoplayPolicy.ALLOW)
+            webview = WebKit.WebView(network_session=session, settings=settings, website_policies=policies)
+
+            def _on_decide_policy(_wv: Any, decision: Any, decision_type: Any) -> bool:
+                if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                    decision.use_with_policies(policies)
+                    return True
+                return False
+
+            webview.connect("decide-policy", _on_decide_policy)
+
+            def _kick_autoplay() -> bool:
+                if self.webview is None:
+                    return False
+                try:
+                    self.webview.evaluate_javascript(
+                        "window.__awnixAutoPlay && window.__awnixAutoPlay()",
+                        -1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                except Exception:
+                    pass
+                return False
+
+            def _on_load_changed(_wv: Any, load_event: Any) -> None:
+                if load_event == WebKit.LoadEvent.FINISHED and self.server.initial_file is not None:
+                    if classify_media_kind(self.server.initial_file) in ("video", "audio"):
+                        for delay_ms in (450, 1400, 3200):
+                            GLib.timeout_add(delay_ms, _kick_autoplay)
+
+            webview.connect("load-changed", _on_load_changed)
             rgba = Gdk.RGBA()
             if rgba.parse(str(theme.get("bg_deep") or "#040303")):
                 webview.set_background_color(rgba)
