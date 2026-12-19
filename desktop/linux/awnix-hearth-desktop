@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """
-awnix-hearth-desktop — True LayerShell.BOTTOM Aither Hearth (Family Seed) Desktop Surface.
+awnix-hearth-desktop — Full-Screen Edge-to-Edge LayerShell.BOTTOM Aither Hearth Seed Desktop.
 
-Renders the calm, bioluminescent Hearth / Family Living Seed desktop directly on
-Hyprland's LayerShell.BOTTOM layer behind all open windows across every workspace:
-  - Deep midnight slate-teal radial canvas (#060c12 -> #0e1d2a) with fine dot-grid
-  - Left rail ("Your seed"): animated glowing golden seed bulb sprouting a luminous
-    emerald-mint vine (#52e5a8) with interactive leaf labels for every grown space
-  - Center stage: switchable between
-      * `cards` (Living Seed Family Cards — Recipes, Invoices, Study planner, Budget,
-        Journal, Workouts, plus any custom cards you grow from the prompt bar)
-      * `seed`  (Blank Canvas — pure glowing orbital seed orb until you ask)
-      * `mesh`  (AitherMesh Roots — live local & mesh model family: AitherBits 4B,
-        AitherZeal 35B, AitherGale 95B/422B, AitherApex 552B)
-  - Right rail ("Devices"): live local PC + AitherMesh/Tailscale peer status
-  - Bottom floating prompt pill ("What do you want this to be?"): grows a new leaf
-    and glass card persistently in ~/.config/awnix/hearth-seed.json and spawns a real
-    local Dynamic AI Window via awnix-a2ui-host (100% local, zero cloud required)
+Starts at a pure, serene glowing seed across the ENTIRE monitor (0, 0, full W×H, flowing
+seamlessly underneath the transparent floating Hearth Waybar with zero enterprise hotbar
+or side rails):
+  - Empty Seed state (default on first launch):
+      "An empty canvas. Nothing here until you ask."
+      Deep OLED warm-ink void (#040303 -> #120b07 radial glow), fine fading micro-dot grid,
+      multi-pass specular glowing Seed Core with orbital ring & golden pearl, plus a single
+      floating prompt bar ("What do you want this to be?") and quiet "● On this PC" menu.
+  - Growing Seed state (appears organically the moment YOU ask for something):
+      The seed roots into the lower-left and grows a luminous amber-gold/sage stem leaf by
+      leaf for each space you ask for, materializing high-contrast OLED glass cards on the
+      canvas and spawning live 100% local interactive apps via `awnix-a2ui-host`.
+  - AitherMesh Roots view (from the quiet "● On this PC" menu):
+      Visualizes live local & mesh model tiers (AitherBits 4B, AitherZeal 35B, AitherGale
+      422B, AitherApex 552B) and local service health.
 
 Control socket ($XDG_RUNTIME_DIR/awnix-hearth-desktop.sock):
-  - scene <cards|seed|mesh>
+  - scene <seed|cards|mesh>
   - grow <prompt>
+  - plant-starters
+  - reset
   - focus-prompt
   - reload
   - quit
@@ -83,24 +85,26 @@ except Exception as _gexc:  # pragma: no cover - headless CI without GTK4
     _GTK_AVAILABLE = False
     _GTK_IMPORT_ERROR = str(_gexc)
 
-VALID_SCENES = frozenset({"cards", "seed", "mesh"})
+VALID_SCENES = frozenset({"seed", "cards", "mesh"})
 
-DEFAULT_SEED_CARDS: List[Dict[str, Any]] = [
+# Optional starter spaces — NEVER dumped onto a fresh seed automatically;
+# available on demand via the quiet "● On this PC" menu ("Plant starter spaces").
+STARTER_SEED_CARDS: List[Dict[str, Any]] = [
     {
         "id": "recipes",
         "title": "Recipes",
         "kind": "tiles",
-        "accent": "#d97757",
-        "secondary": "#2d7a80",
+        "accent": "#f4a261",
+        "secondary": "#e07a5f",
         "prompt": "Build a warm local family recipe book with ingredients, prep timers, and meal tags",
-        "summary": "Dinner ideas · Pantry staples · Saved family favorites",
+        "summary": "Dinner ideas · Pantry staples · Family favorites",
     },
     {
         "id": "invoices",
         "title": "Invoices",
         "kind": "bars",
-        "accent": "#5cc8ff",
-        "secondary": "#52e5a8",
+        "accent": "#ffcf5c",
+        "secondary": "#f4a261",
         "prompt": "Build a clean household bills and invoices tracker with due dates and paid toggles",
         "summary": "Monthly bills · Receipts · Paid status",
     },
@@ -108,8 +112,8 @@ DEFAULT_SEED_CARDS: List[Dict[str, Any]] = [
         "id": "study-planner",
         "title": "Study planner",
         "kind": "calendar",
-        "accent": "#d97757",
-        "secondary": "#5cc8ff",
+        "accent": "#e07a5f",
+        "secondary": "#ffcf5c",
         "prompt": "Build an interactive weekly study and homework planner grid with subject blocks",
         "summary": "Weekly blocks · Reading goals · Exam prep",
     },
@@ -117,8 +121,8 @@ DEFAULT_SEED_CARDS: List[Dict[str, Any]] = [
         "id": "budget",
         "title": "Budget",
         "kind": "progress",
-        "accent": "#5cc8ff",
-        "secondary": "#2d7a80",
+        "accent": "#f4a261",
+        "secondary": "#7ec8a0",
         "prompt": "Build a local private family budget planner with category limits and savings goals",
         "summary": "Groceries · Utilities · Family savings",
     },
@@ -126,8 +130,8 @@ DEFAULT_SEED_CARDS: List[Dict[str, Any]] = [
         "id": "journal",
         "title": "Journal",
         "kind": "lines",
-        "accent": "#f6c967",
-        "secondary": "#d97757",
+        "accent": "#ffcf5c",
+        "secondary": "#e07a5f",
         "prompt": "Build a calm local daily family journal and gratitude notebook saved offline",
         "summary": "Daily notes · Moments · Private on this PC",
     },
@@ -135,12 +139,14 @@ DEFAULT_SEED_CARDS: List[Dict[str, Any]] = [
         "id": "workouts",
         "title": "Workouts",
         "kind": "heatmap",
-        "accent": "#52e5a8",
-        "secondary": "#d97757",
+        "accent": "#7ec8a0",
+        "secondary": "#f4a261",
         "prompt": "Build a family workout and movement streak tracker with daily check-ins",
         "summary": "Movement streaks · Walks · Weekly check-ins",
     },
 ]
+# Backwards-compatible alias for tests/importers
+DEFAULT_SEED_CARDS = STARTER_SEED_CARDS
 
 AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
     {
@@ -148,7 +154,7 @@ AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
         "name": "AitherBits",
         "params": "4B",
         "tier": "phone · laptop",
-        "accent": "#5cc8ff",
+        "accent": "#ffcf5c",
         "pattern": "aitherbits",
     },
     {
@@ -156,7 +162,7 @@ AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
         "name": "AitherZeal",
         "params": "35B",
         "tier": "your own GPU",
-        "accent": "#52e5a8",
+        "accent": "#f4a261",
         "pattern": "aitherzeal",
     },
     {
@@ -164,7 +170,7 @@ AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
         "name": "AitherGale",
         "params": "422B",
         "tier": "on the mesh",
-        "accent": "#f6c967",
+        "accent": "#e07a5f",
         "pattern": "aithergale",
     },
     {
@@ -172,7 +178,7 @@ AITHER_MODEL_FAMILY: List[Dict[str, str]] = [
         "name": "AitherApex",
         "params": "552B",
         "tier": "on the mesh",
-        "accent": "#a78bfa",
+        "accent": "#d8a8ff",
         "pattern": "aitherapex",
     },
 ]
@@ -193,7 +199,7 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _hex_rgb(hex_color: str, fallback: Tuple[float, float, float] = (0.32, 0.90, 0.66)) -> Tuple[float, float, float]:
+def _hex_rgb(hex_color: str, fallback: Tuple[float, float, float] = (0.96, 0.64, 0.38)) -> Tuple[float, float, float]:
     s = str(hex_color or "").strip().lstrip("#")
     if len(s) == 6:
         try:
@@ -222,17 +228,17 @@ def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or f"seed-{int(time.time()) % 10000}"
 
     if any(k in low for k in ("recipe", "meal", "dinner", "cook", "grocery", "pantry", "food")):
-        kind, accent, secondary = "tiles", "#d97757", "#2d7a80"
+        kind, accent, secondary = "tiles", "#f4a261", "#e07a5f"
     elif any(k in low for k in ("invoice", "bill", "tax", "expense", "finance", "money")):
-        kind, accent, secondary = "bars", "#5cc8ff", "#52e5a8"
+        kind, accent, secondary = "bars", "#ffcf5c", "#f4a261"
     elif any(k in low for k in ("study", "homework", "school", "class", "schedule", "calendar", "chore")):
-        kind, accent, secondary = "calendar", "#d97757", "#5cc8ff"
+        kind, accent, secondary = "calendar", "#e07a5f", "#ffcf5c"
     elif any(k in low for k in ("budget", "saving", "goal", "trip", "vacation", "allowance")):
-        kind, accent, secondary = "progress", "#5cc8ff", "#2d7a80"
+        kind, accent, secondary = "progress", "#f4a261", "#7ec8a0"
     elif any(k in low for k in ("workout", "run", "gym", "habit", "streak", "health", "garden")):
-        kind, accent, secondary = "heatmap", "#52e5a8", "#d97757"
+        kind, accent, secondary = "heatmap", "#7ec8a0", "#f4a261"
     else:
-        kind, accent, secondary = "lines", "#f6c967", "#52e5a8"
+        kind, accent, secondary = "lines", "#ffcf5c", "#f4a261"
 
     return {
         "id": slug,
@@ -241,36 +247,43 @@ def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
         "accent": accent,
         "secondary": secondary,
         "prompt": clean or f"Build an interactive local workspace for {title}",
-        "summary": "Grown from your seed · 100% local on this PC",
+        "summary": "Grown from your seed · 100% local",
     }
 
 
 def load_seed_state(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load persisted seed spaces. Starts cleanly at an empty seed (`cards=[]`, `scene='seed'`)."""
     p = state_path or SEED_STATE_PATH
     if p.is_file():
         try:
             raw = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict) and isinstance(raw.get("cards"), list):
-                scene = str(raw.get("scene") or "cards").strip().lower()
-                if scene not in VALID_SCENES:
-                    scene = "cards"
                 cards = [c for c in raw["cards"] if isinstance(c, dict) and c.get("title")]
-                return {"schema": 1, "scene": scene, "cards": cards}
+                scene = str(raw.get("scene") or ("cards" if cards else "seed")).strip().lower()
+                if scene not in VALID_SCENES:
+                    scene = "cards" if cards else "seed"
+                if scene == "cards" and not cards:
+                    scene = "seed"
+                return {"schema": 2, "scene": scene, "cards": cards}
         except Exception:
             pass
     return {
-        "schema": 1,
-        "scene": "cards",
-        "cards": [dict(c) for c in DEFAULT_SEED_CARDS],
+        "schema": 2,
+        "scene": "seed",
+        "cards": [],
     }
 
 
 def save_seed_state(state: Dict[str, Any], state_path: Optional[Path] = None) -> None:
     p = state_path or SEED_STATE_PATH
+    cards = list(state.get("cards") or [])
+    scene = str(state.get("scene") or ("cards" if cards else "seed"))
+    if scene == "cards" and not cards:
+        scene = "seed"
     payload = {
-        "schema": 1,
-        "scene": str(state.get("scene") or "cards"),
-        "cards": list(state.get("cards") or []),
+        "schema": 2,
+        "scene": scene,
+        "cards": cards,
         "updated_at": round(time.time(), 2),
     }
     _atomic_write(p, json.dumps(payload, indent=2) + "\n")
@@ -282,7 +295,6 @@ def grow_seed_card(prompt: str, state_path: Optional[Path] = None) -> Tuple[Dict
     card = infer_card_from_prompt(prompt)
     cards = [c for c in st.get("cards", []) if str(c.get("id") or "") != card["id"]]
     cards.append(card)
-    # Keep up to 9 cards visible cleanly on the canvas
     if len(cards) > 9:
         cards = cards[-9:]
     st["cards"] = cards
@@ -294,15 +306,28 @@ def grow_seed_card(prompt: str, state_path: Optional[Path] = None) -> Tuple[Dict
 def remove_seed_card(card_id: str, state_path: Optional[Path] = None) -> Dict[str, Any]:
     st = load_seed_state(state_path)
     st["cards"] = [c for c in st.get("cards", []) if str(c.get("id") or "") != str(card_id)]
+    if not st["cards"]:
+        st["scene"] = "seed"
+    save_seed_state(st, state_path)
+    return st
+
+
+def plant_starter_cards(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    st = {
+        "schema": 2,
+        "scene": "cards",
+        "cards": [dict(c) for c in STARTER_SEED_CARDS],
+    }
     save_seed_state(st, state_path)
     return st
 
 
 def reset_seed_cards(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return to a pure, empty glowing seed canvas."""
     st = {
-        "schema": 1,
-        "scene": "cards",
-        "cards": [dict(c) for c in DEFAULT_SEED_CARDS],
+        "schema": 2,
+        "scene": "seed",
+        "cards": [],
     }
     save_seed_state(st, state_path)
     return st
@@ -539,19 +564,18 @@ def _draw_rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float
 
 
 def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
-    """Draw the crisp geometric miniature illustration inside each Hearth Seed card."""
+    """Draw crisp high-contrast geometric artwork inside each grown Hearth Seed card."""
     kind = str(card.get("kind") or "lines")
-    ar, ag, ab = _hex_rgb(card.get("accent", "#52e5a8"))
-    sr, sg, sb = _hex_rgb(card.get("secondary", "#5cc8ff"))
+    ar, ag, ab = _hex_rgb(card.get("accent", "#f4a261"))
+    sr, sg, sb = _hex_rgb(card.get("secondary", "#ffcf5c"))
     cr.set_source_rgba(0, 0, 0, 0)
     cr.paint()
 
     if kind == "tiles":
-        # Recipes-style stacked warm square tiles + crisp checklist lines
         colors = [
-            (ar, ag, ab, 0.92),
-            (sr, sg, sb, 0.88),
-            (0.18, 0.48, 0.52, 0.88),
+            (ar, ag, ab, 0.96),
+            (sr, sg, sb, 0.92),
+            (0.49, 0.78, 0.63, 0.90),
         ]
         row_h = max(14.0, (h - 14.0) / 3.0)
         for i, (r, g, b, a) in enumerate(colors):
@@ -562,25 +586,24 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
             cr.fill()
             bar_w = (w - sz - 18.0) * (0.86 if i == 0 else (0.64 if i == 1 else 0.74))
             _draw_rounded_rect(cr, sz + 12.0, ry + 3.0, max(24.0, bar_w), 4.5, 2.2)
-            cr.set_source_rgba(0.86, 0.93, 0.96, 0.78)
+            cr.set_source_rgba(1.0, 0.97, 0.94, 0.88)
             cr.fill()
             _draw_rounded_rect(cr, sz + 12.0, ry + 11.0, max(18.0, bar_w * 0.56), 3.5, 1.8)
-            cr.set_source_rgba(0.45, 0.58, 0.66, 0.45)
+            cr.set_source_rgba(0.65, 0.55, 0.48, 0.55)
             cr.fill()
     elif kind == "bars":
-        # Invoices-style top metric lines + glowing cyan/mint mini bar chart
         for i in range(3):
             ry = 4.0 + i * 11.0
             cr.arc(7.0, ry + 3.0, 2.6, 0, math.tau)
-            cr.set_source_rgba(sr if i < 2 else ar, sg if i < 2 else ag, sb if i < 2 else ab, 0.9)
+            cr.set_source_rgba(sr if i < 2 else ar, sg if i < 2 else ag, sb if i < 2 else ab, 0.95)
             cr.fill()
             _draw_rounded_rect(cr, 16.0, ry + 1.0, (w - 64.0) * (0.72 - i * 0.14), 3.8, 1.9)
-            cr.set_source_rgba(0.75, 0.85, 0.90, 0.48)
+            cr.set_source_rgba(0.84, 0.76, 0.70, 0.54)
             cr.fill()
             _draw_rounded_rect(cr, w - 36.0, ry + 1.0, 32.0, 3.8, 1.9)
-            cr.set_source_rgba(0.88, 0.95, 0.98, 0.78)
+            cr.set_source_rgba(1.0, 0.97, 0.94, 0.88)
             cr.fill()
-        heights = [0.35, 0.62, 0.46, 0.82, 0.94, 0.58]
+        heights = [0.38, 0.66, 0.48, 0.85, 0.96, 0.62]
         bw = 10.0
         gap = 6.0
         base_y = h - 4.0
@@ -589,12 +612,11 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
             bx = 6.0 + i * (bw + gap)
             _draw_rounded_rect(cr, bx, base_y - bh, bw, bh, 2.5)
             if i == 4:
-                cr.set_source_rgba(sr, sg, sb, 0.95)
+                cr.set_source_rgba(sr, sg, sb, 0.98)
             else:
-                cr.set_source_rgba(ar, ag, ab, 0.78)
+                cr.set_source_rgba(ar, ag, ab, 0.84)
             cr.fill()
     elif kind in ("calendar", "heatmap"):
-        # Study planner / Workouts glowing 7x3 tile grid
         cols, rows = 7, 3
         gap = 5.0
         cw = min(22.0, (w - gap * (cols - 1) - 4.0) / cols)
@@ -607,36 +629,34 @@ def _draw_card_preview(cr: Any, w: int, h: int, card: Dict[str, Any]) -> None:
                 y = 4.0 + r_i * (ch + gap)
                 _draw_rounded_rect(cr, x, y, cw, ch, 3.5)
                 if (c_i, r_i) in hot:
-                    cr.set_source_rgba(ar, ag, ab, 0.88)
+                    cr.set_source_rgba(ar, ag, ab, 0.94)
                 elif (c_i, r_i) in cool:
-                    cr.set_source_rgba(sr, sg, sb, 0.78)
+                    cr.set_source_rgba(sr, sg, sb, 0.84)
                 else:
-                    cr.set_source_rgba(0.18, 0.30, 0.38, 0.46)
+                    cr.set_source_rgba(0.22, 0.17, 0.14, 0.68)
                 cr.fill()
     elif kind == "progress":
-        # Budget layered glowing progress bars
-        fracs = [(0.82, ar, ag, ab), (0.64, sr, sg, sb), (0.48, 0.32, 0.90, 0.66), (0.91, 0.85, 0.47, 0.34)]
+        fracs = [(0.84, ar, ag, ab), (0.64, sr, sg, sb), (0.50, 0.49, 0.78, 0.63), (0.91, 0.96, 0.81, 0.36)]
         for i, (f, r, g, b) in enumerate(fracs):
             ry = 6.0 + i * 16.0
             _draw_rounded_rect(cr, 2.0, ry, w - 6.0, 8.0, 4.0)
-            cr.set_source_rgba(0.14, 0.24, 0.31, 0.65)
+            cr.set_source_rgba(0.18, 0.14, 0.11, 0.82)
             cr.fill()
             _draw_rounded_rect(cr, 2.0, ry, max(16.0, (w - 6.0) * f), 8.0, 4.0)
-            cr.set_source_rgba(r, g, b, 0.88)
+            cr.set_source_rgba(r, g, b, 0.94)
             cr.fill()
     else:
-        # Journal calm horizontal writing bars with warm seed dot markers
         widths = [0.84, 0.62, 0.90, 0.54, 0.76]
         for i, frac in enumerate(widths):
             ry = 5.0 + i * 13.0
             cr.arc(6.0, ry + 3.0, 2.4, 0, math.tau)
             if i % 2 == 0:
-                cr.set_source_rgba(ar, ag, ab, 0.92)
+                cr.set_source_rgba(ar, ag, ab, 0.96)
             else:
-                cr.set_source_rgba(sr, sg, sb, 0.72)
+                cr.set_source_rgba(sr, sg, sb, 0.78)
             cr.fill()
             _draw_rounded_rect(cr, 15.0, ry + 1.0, max(24.0, (w - 20.0) * frac), 4.2, 2.1)
-            cr.set_source_rgba(0.84, 0.92, 0.96, 0.76 if i % 2 == 0 else 0.46)
+            cr.set_source_rgba(1.0, 0.97, 0.94, 0.86 if i % 2 == 0 else 0.52)
             cr.fill()
 
 
@@ -658,12 +678,12 @@ if _GTK_AVAILABLE:
             self.canvas: Optional[Gtk.DrawingArea] = None
             self.prompt_entry: Optional[Gtk.Entry] = None
             self.status_lbl: Optional[Gtk.Label] = None
+            self.left_rail: Optional[Gtk.Box] = None
+            self.right_rail: Optional[Gtk.Box] = None
             self.leaf_box: Optional[Gtk.Box] = None
             self.center_host: Optional[Gtk.Box] = None
             self.devices_box: Optional[Gtk.Box] = None
-            self.scene_btns: Dict[str, Gtk.Button] = {}
             self.ctrl_srv: Optional[_ControlSocketServer] = None
-            self._hovered_card_idx: int = -1
 
         def _handle_ctrl(self, raw: str) -> None:
             parts = raw.strip().split(None, 1)
@@ -675,6 +695,10 @@ if _GTK_AVAILABLE:
                 GLib.idle_add(lambda: (self.set_scene(arg.lower()), False)[1])
             elif cmd == "grow" and arg:
                 GLib.idle_add(lambda: (self._grow_prompt(arg, spawn_window=True), False)[1])
+            elif cmd == "plant-starters":
+                GLib.idle_add(lambda: (self._plant_starters(), False)[1])
+            elif cmd == "reset":
+                GLib.idle_add(lambda: (self._reset_to_seed(), False)[1])
             elif cmd == "focus-prompt":
                 GLib.idle_add(self._focus_prompt)
             elif cmd == "reload":
@@ -693,14 +717,11 @@ if _GTK_AVAILABLE:
             return False
 
         def set_scene(self, scene: str) -> None:
-            sc = scene if scene in VALID_SCENES else "cards"
+            sc = scene if scene in VALID_SCENES else "seed"
+            if sc == "cards" and not (self.state.get("cards") or []):
+                sc = "seed"
             self.state["scene"] = sc
             save_seed_state(self.state)
-            for k, btn in self.scene_btns.items():
-                if k == sc:
-                    btn.add_css_class("active")
-                else:
-                    btn.remove_css_class("active")
             self._rebuild_dynamic_views()
             if self.canvas is not None:
                 self.canvas.queue_draw()
@@ -711,18 +732,31 @@ if _GTK_AVAILABLE:
                 return
             card, st = grow_seed_card(clean)
             self.state = st
-            for k, btn in self.scene_btns.items():
-                if k == "cards":
-                    btn.add_css_class("active")
-                else:
-                    btn.remove_css_class("active")
             self._rebuild_dynamic_views()
             if self.status_lbl is not None:
-                self.status_lbl.set_text(f"✿ Grew '{card['title']}' from your seed · 100% local on this PC")
+                self.status_lbl.set_text(f"✿ Grew '{card['title']}' · 100% local on this PC")
             if spawn_window:
                 argv = resolve_hearth_action("a2ui.spawn", {"prompt": card["prompt"]})
                 if argv:
                     _spawn_detached(argv)
+            if self.canvas is not None:
+                self.canvas.queue_draw()
+
+        def _plant_starters(self) -> None:
+            self.state = plant_starter_cards()
+            self._rebuild_dynamic_views()
+            if self.status_lbl is not None:
+                self.status_lbl.set_text("✿ Planted starter family spaces · 100% local")
+            if self.canvas is not None:
+                self.canvas.queue_draw()
+
+        def _reset_to_seed(self) -> None:
+            self.state = reset_seed_cards()
+            self._rebuild_dynamic_views()
+            if self.status_lbl is not None:
+                self.status_lbl.set_text("100% local · No account · Yours")
+            if self.canvas is not None:
+                self.canvas.queue_draw()
 
         def _clear_box(self, box: Optional[Gtk.Box]) -> None:
             if box is None:
@@ -734,6 +768,13 @@ if _GTK_AVAILABLE:
                 ch = nxt
 
         def _rebuild_dynamic_views(self) -> None:
+            cards = list(self.state.get("cards") or [])
+            scene = str(self.state.get("scene") or ("cards" if cards else "seed"))
+            show_rails = (scene == "cards" and len(cards) > 0)
+            if self.left_rail is not None:
+                self.left_rail.set_visible(show_rails)
+            if self.right_rail is not None:
+                self.right_rail.set_visible(show_rails)
             self._rebuild_leaves()
             self._rebuild_center()
             self._rebuild_devices()
@@ -743,8 +784,7 @@ if _GTK_AVAILABLE:
             if self.leaf_box is None:
                 return
             cards = list(self.state.get("cards") or [])
-            # Display newest at top just like the growing stem in the concept video
-            for idx, card in enumerate(reversed(cards)):
+            for card in reversed(cards):
                 row = Gtk.Button()
                 row.add_css_class("hearth-leaf")
                 row.set_hexpand(True)
@@ -757,7 +797,7 @@ if _GTK_AVAILABLE:
                 inner.append(dot)
                 inner.append(lbl)
                 row.set_child(inner)
-                row.set_tooltip_text(f"Open {card.get('title')} locally via Aither A2UI")
+                row.set_tooltip_text(f"Open {card.get('title')} locally")
                 row.connect(
                     "clicked",
                     lambda _b, c=card: _spawn_detached(
@@ -765,53 +805,37 @@ if _GTK_AVAILABLE:
                     ),
                 )
                 self.leaf_box.append(row)
-            if not cards:
-                empty = Gtk.Label(label="Plant your first idea below ↓", xalign=0.0)
-                empty.add_css_class("hearth-muted")
-                self.leaf_box.append(empty)
 
         def _rebuild_center(self) -> None:
             self._clear_box(self.center_host)
             if self.center_host is None:
                 return
-            scene = str(self.state.get("scene") or "cards")
+            cards = list(self.state.get("cards") or [])
+            scene = str(self.state.get("scene") or ("cards" if cards else "seed"))
 
-            if scene == "seed":
-                # Pure Video 1 serene empty canvas with centered orb breathing room
-                wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            if scene == "seed" or (scene == "cards" and not cards):
+                # Pure Video 1 / Video 2 opening: ONLY the quiet top headline + wide open cosmos around the glowing Seed!
+                wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
                 wrap.set_halign(Gtk.Align.CENTER)
-                wrap.set_valign(Gtk.Align.CENTER)
+                wrap.set_valign(Gtk.Align.START)
+                wrap.set_margin_top(68)
                 wrap.set_vexpand(True)
                 t1 = Gtk.Label(label="An empty canvas. Nothing here until you ask.")
-                t1.add_css_class("hearth-hero-title")
-                t2 = Gtk.Label(label="No apps inside. Local agents grow whatever your home needs.")
-                t2.add_css_class("hearth-hero-sub")
+                t1.add_css_class("hearth-seed-headline")
                 wrap.append(t1)
-                wrap.append(t2)
-                spacer = Gtk.Box()
-                spacer.set_size_request(1, 210)
-                wrap.append(spacer)
-                btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                btn_row.set_halign(Gtk.Align.CENTER)
-                for sample in ("a place for my recipes", "track household bills", "a study planner"):
-                    sb = Gtk.Button(label=f"+ {sample}")
-                    sb.add_css_class("hearth-chip")
-                    sb.connect("clicked", lambda _b, s=sample: self._grow_prompt(s, spawn_window=True))
-                    btn_row.append(sb)
-                wrap.append(btn_row)
                 self.center_host.append(wrap)
                 return
 
             if scene == "mesh":
-                wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+                wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
                 wrap.set_halign(Gtk.Align.CENTER)
                 wrap.set_valign(Gtk.Align.CENTER)
                 wrap.set_vexpand(True)
-                wrap.set_size_request(860, -1)
+                wrap.set_size_request(880, -1)
 
                 t1 = Gtk.Label(label="The Aither family. From your PC to the mesh.")
                 t1.add_css_class("hearth-hero-title")
-                t2 = Gtk.Label(label="Keep it 100% local for free — or tap into AitherMesh when you want bigger models.")
+                t2 = Gtk.Label(label="Keep it 100% local for free — or reach into AitherMesh when you want bigger models.")
                 t2.add_css_class("hearth-hero-sub")
                 wrap.append(t1)
                 wrap.append(t2)
@@ -845,7 +869,6 @@ if _GTK_AVAILABLE:
                     mrow.append(mcard)
                 wrap.append(mrow)
 
-                # Local sovereign services row
                 svcs = self.snapshot.get("services") or {}
                 srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
                 srow.set_halign(Gtk.Align.CENTER)
@@ -863,41 +886,39 @@ if _GTK_AVAILABLE:
                     pill.add_css_class("hearth-svc-up" if up else "hearth-svc-off")
                     srow.append(pill)
                 wrap.append(srow)
+
+                back_b = Gtk.Button(label="← Back to your seed")
+                back_b.add_css_class("hearth-chip")
+                back_b.set_halign(Gtk.Align.CENTER)
+                back_b.connect("clicked", lambda *_: self.set_scene("cards" if cards else "seed"))
+                wrap.append(back_b)
                 self.center_host.append(wrap)
                 return
 
-            # Default `cards` scene (Video 2 — 3x2 Family Seed Cards)
-            cards = list(self.state.get("cards") or [])
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            # Grown cards view — ONLY what you actually grew from your seed!
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
             outer.set_halign(Gtk.Align.CENTER)
             outer.set_valign(Gtk.Align.CENTER)
             outer.set_vexpand(True)
 
-            hdr_title = Gtk.Label(label="One spine. Everything grows from your seed.")
+            hdr_title = Gtk.Label(
+                label="No apps inside. Agents build what you ask for."
+                if len(cards) <= 2
+                else "One spine. Everything grows from your seed."
+            )
             hdr_title.add_css_class("hearth-hero-title")
-            hdr_sub = Gtk.Label(label="100% local · No account required · Click any card to open its live workspace")
-            hdr_sub.add_css_class("hearth-hero-sub")
             outer.append(hdr_title)
-            outer.append(hdr_sub)
-
-            if not cards:
-                empty_btn = Gtk.Button(label="✿ Restore Starter Family Spaces (Recipes, Budget, Study, Journal)")
-                empty_btn.add_css_class("hearth-chip")
-                empty_btn.connect("clicked", lambda *_: (self._reset_defaults()))
-                outer.append(empty_btn)
-                self.center_host.append(outer)
-                return
 
             grid = Gtk.Grid()
             grid.set_column_homogeneous(True)
-            grid.set_column_spacing(14)
-            grid.set_row_spacing(14)
-            cols = 3 if len(cards) >= 3 else max(1, len(cards))
+            grid.set_column_spacing(16)
+            grid.set_row_spacing(16)
+            cols = min(3, max(1, len(cards)))
 
             for idx, card in enumerate(cards[:9]):
                 cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
                 cbox.add_css_class("hearth-card")
-                cbox.set_size_request(252, 168)
+                cbox.set_size_request(264, 174)
 
                 top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 tlbl = Gtk.Label(label=str(card.get("title") or "Space"), xalign=0.0)
@@ -914,7 +935,7 @@ if _GTK_AVAILABLE:
                 )
                 rm_b = Gtk.Button(label="×")
                 rm_b.add_css_class("hearth-card-act")
-                rm_b.set_tooltip_text(f"Prune {card.get('title')} from desktop")
+                rm_b.set_tooltip_text(f"Prune {card.get('title')}")
                 rm_b.connect("clicked", lambda _b, cid=str(card.get("id") or ""): self._remove_card(cid))
                 top.append(tlbl)
                 top.append(open_b)
@@ -926,7 +947,7 @@ if _GTK_AVAILABLE:
                 preview_btn.set_hexpand(True)
                 preview_btn.set_vexpand(True)
                 da = Gtk.DrawingArea()
-                da.set_size_request(216, 78)
+                da.set_size_request(228, 84)
                 da.set_hexpand(True)
                 da.set_vexpand(True)
                 da.set_draw_func(lambda _a, cr, w, h, c=card: _draw_card_preview(cr, w, h, c))
@@ -951,10 +972,8 @@ if _GTK_AVAILABLE:
         def _remove_card(self, cid: str) -> None:
             self.state = remove_seed_card(cid)
             self._rebuild_dynamic_views()
-
-        def _reset_defaults(self) -> None:
-            self.state = reset_seed_cards()
-            self._rebuild_dynamic_views()
+            if self.canvas is not None:
+                self.canvas.queue_draw()
 
         def _rebuild_devices(self) -> None:
             self._clear_box(self.devices_box)
@@ -996,164 +1015,190 @@ if _GTK_AVAILABLE:
             LayerShell.init_for_window(win)
             LayerShell.set_namespace(win, "awnix-hearth-desktop")
             LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
+            # -1 ignores Waybar/bar exclusive zones so Hearth extends 100% edge-to-edge (0, 0, W, H)!
             LayerShell.set_exclusive_zone(win, -1)
             LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
             for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
                 LayerShell.set_anchor(win, edge, True)
-            LayerShell.set_margin(win, LayerShell.Edge.TOP, max(0, int(self.args.top_margin)))
-            LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, max(0, int(self.args.bottom_margin)))
+            if self.args.top_margin > 0:
+                LayerShell.set_margin(win, LayerShell.Edge.TOP, int(self.args.top_margin))
+            if self.args.bottom_margin > 0:
+                LayerShell.set_margin(win, LayerShell.Edge.BOTTOM, int(self.args.bottom_margin))
 
             css = Gtk.CssProvider()
             css.load_from_data("""
-            window { background: #0d0a09; color: #faf5f0; font-family: "Inter", "Noto Sans", sans-serif; }
-            .hearth-shell { padding: 18px 26px 18px 26px; }
-            .hearth-brand { color: #f4a261; font-weight: 800; font-size: 13px; letter-spacing: 0.14em; }
-            .hearth-brand-sub { color: #9c8a7c; font-size: 11px; }
-            .hearth-rail-title { color: #d6c8bc; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; margin-bottom: 6px; }
-            .hearth-hero-title { color: #faf5f0; font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
-            .hearth-hero-sub { color: #9c8a7c; font-size: 12px; margin-bottom: 6px; }
-            .hearth-pill {
-                background: rgba(30, 24, 20, 0.82);
-                border: 1px solid rgba(244, 162, 97, 0.22);
-                border-radius: 999px;
-                padding: 5px 12px;
-                color: #dfd3c8;
-                font-size: 11px;
-                font-weight: 600;
+            window {
+                background: #040303;
+                background-image: none;
+                color: #fffaf5;
+                font-family: "Inter", "Noto Sans", sans-serif;
             }
-            .hearth-pill:hover { background: rgba(45, 36, 30, 0.94); border-color: rgba(244, 162, 97, 0.58); color: #ffffff; }
-            .hearth-pill.active {
-                background: rgba(244, 162, 97, 0.18);
-                border-color: rgba(244, 162, 97, 0.72);
-                color: #f4a261;
+            button {
+                background-image: none;
+                box-shadow: none;
+                text-shadow: none;
             }
+            .hearth-shell { padding: 42px 32px 26px 32px; }
+            .hearth-seed-headline {
+                color: rgba(255, 248, 240, 0.88);
+                font-size: 24px;
+                font-weight: 400;
+                letter-spacing: -0.015em;
+            }
+            .hearth-rail-title { color: #b9a496; font-size: 12px; font-weight: 600; letter-spacing: 0.03em; margin-bottom: 6px; }
+            .hearth-hero-title { color: #fffaf5; font-size: 22px; font-weight: 500; letter-spacing: -0.01em; }
+            .hearth-hero-sub { color: #9c8678; font-size: 12px; margin-bottom: 4px; }
             .hearth-card {
-                background: rgba(25, 20, 17, 0.86);
-                border: 1px solid rgba(244, 162, 97, 0.22);
-                border-radius: 14px;
-                padding: 12px 14px;
+                background: rgba(11, 8, 7, 0.92);
+                border: 1px solid rgba(244, 162, 97, 0.34);
+                border-radius: 15px;
+                padding: 13px 15px;
+                box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
             }
             .hearth-card:hover {
-                background: rgba(35, 28, 23, 0.94);
-                border-color: rgba(244, 162, 97, 0.62);
+                background: rgba(18, 13, 10, 0.97);
+                border-color: rgba(255, 207, 92, 0.72);
             }
-            .hearth-card-title { color: #faf5f0; font-size: 13px; font-weight: 700; }
-            .hearth-card-sub { color: #8c7b6e; font-size: 10px; }
+            .hearth-card-title { color: #fffaf5; font-size: 13.5px; font-weight: 700; }
+            .hearth-card-sub { color: #8c7769; font-size: 10px; }
             .hearth-card-act {
                 background: transparent;
                 border: none;
-                color: #9c8a7c;
-                padding: 1px 5px;
+                color: #8c7769;
+                padding: 1px 6px;
                 min-height: 20px;
                 min-width: 20px;
                 border-radius: 6px;
                 font-size: 11px;
             }
-            .hearth-card-act:hover { background: rgba(244, 162, 97, 0.18); color: #faf5f0; }
+            .hearth-card-act:hover { background: rgba(244, 162, 97, 0.20); color: #fffaf5; }
             .hearth-card-preview-btn {
                 background: transparent;
                 border: none;
                 padding: 0;
-                box-shadow: none;
             }
             .hearth-leaf {
-                background: rgba(25, 20, 17, 0.72);
-                border: 1px solid rgba(244, 162, 97, 0.20);
+                background: rgba(10, 7, 6, 0.80);
+                border: 1px solid rgba(244, 162, 97, 0.24);
                 border-radius: 10px;
-                padding: 7px 10px;
+                padding: 7px 11px;
             }
             .hearth-leaf:hover {
-                background: rgba(244, 162, 97, 0.15);
-                border-color: rgba(244, 162, 97, 0.65);
+                background: rgba(244, 162, 97, 0.16);
+                border-color: rgba(255, 207, 92, 0.68);
             }
-            .hearth-leaf-dot { color: #f4a261; font-size: 9px; }
-            .hearth-leaf-lbl { color: #f0e6dc; font-size: 12px; font-weight: 600; }
+            .hearth-leaf-dot { color: #ffcf5c; font-size: 8px; }
+            .hearth-leaf-lbl { color: #f6ebe1; font-size: 12px; font-weight: 600; }
             .hearth-device-card {
-                background: rgba(25, 20, 17, 0.82);
-                border: 1px solid rgba(244, 162, 97, 0.22);
+                background: rgba(11, 8, 7, 0.88);
+                border: 1px solid rgba(244, 162, 97, 0.28);
                 border-radius: 12px;
-                padding: 9px 11px;
+                padding: 9px 12px;
             }
-            .hearth-device-card:hover { border-color: rgba(244, 162, 97, 0.60); background: rgba(36, 29, 24, 0.92); }
-            .hearth-device-ico { color: #e07a5f; font-size: 17px; }
-            .hearth-device-name { color: #faf5f0; font-size: 12px; font-weight: 700; }
-            .hearth-device-on { color: #f4a261; font-size: 10px; font-weight: 600; }
-            .hearth-device-off { color: #8c7b6e; font-size: 10px; }
+            .hearth-device-card:hover { border-color: rgba(255, 207, 92, 0.68); background: rgba(20, 14, 11, 0.96); }
+            .hearth-device-ico { color: #f4a261; font-size: 16px; }
+            .hearth-device-name { color: #fffaf5; font-size: 12px; font-weight: 700; }
+            .hearth-device-on { color: #ffcf5c; font-size: 10px; font-weight: 600; }
+            .hearth-device-off { color: #7c695d; font-size: 10px; }
             .hearth-prompt-wrap {
-                background: rgba(22, 17, 14, 0.92);
-                border: 1px solid rgba(244, 162, 97, 0.34);
+                background: rgba(9, 7, 6, 0.94);
+                border: 1px solid rgba(244, 162, 97, 0.44);
                 border-radius: 999px;
-                padding: 5px 8px 5px 18px;
+                padding: 6px 8px 6px 20px;
+                box-shadow: 0 12px 40px rgba(0, 0, 0, 0.72), 0 0 24px rgba(244, 162, 97, 0.10);
             }
             .hearth-prompt {
                 background: transparent;
+                background-image: none;
                 border: none;
                 box-shadow: none;
-                outline: none;
-                color: #faf5f0;
-                font-size: 13px;
-                min-height: 32px;
+                color: #fffaf5;
+                font-size: 13.5px;
+                min-height: 34px;
             }
-            .hearth-prompt:focus { outline: none; box-shadow: none; border: none; }
             .hearth-send {
-                background: rgba(244, 162, 97, 0.22);
-                border: 1px solid rgba(244, 162, 97, 0.62);
+                background: #f4a261;
+                border: 1px solid #ffcf5c;
                 border-radius: 999px;
-                color: #f4a261;
-                font-weight: 800;
+                color: #090706;
+                font-weight: 900;
+                font-size: 14px;
                 min-width: 34px;
                 min-height: 34px;
                 padding: 0;
             }
-            .hearth-send:hover { background: #f4a261; border-color: #f4a261; color: #16100c; }
+            .hearth-send:hover { background: #ffcf5c; border-color: #fff2cc; color: #050404; }
             .hearth-local-badge {
-                background: rgba(25, 20, 17, 0.82);
-                border: 1px solid rgba(244, 162, 97, 0.28);
+                background: rgba(10, 7, 6, 0.86);
+                border: 1px solid rgba(244, 162, 97, 0.30);
                 border-radius: 999px;
-                padding: 6px 12px;
-                color: #e6cbb0;
+                padding: 6px 13px;
+                color: #e9d7c9;
                 font-size: 11px;
                 font-weight: 600;
             }
-            .hearth-mesh-card {
-                background: rgba(25, 20, 17, 0.88);
-                border: 1px solid rgba(244, 162, 97, 0.24);
+            .hearth-local-badge:hover { border-color: rgba(255, 207, 92, 0.72); color: #fffaf5; }
+            popover.hearth-pop > contents {
+                background: rgba(11, 8, 7, 0.97);
+                border: 1px solid rgba(244, 162, 97, 0.36);
                 border-radius: 14px;
-                padding: 16px;
+                padding: 8px;
+                box-shadow: 0 14px 40px rgba(0, 0, 0, 0.75);
             }
-            .hearth-model-size { color: #faf5f0; font-size: 28px; font-weight: 700; }
-            .hearth-dot-ok { color: #f4a261; font-size: 11px; }
-            .hearth-dot-idle { color: #8c7b6e; font-size: 11px; }
-            .hearth-status-tag { color: #e07a5f; font-size: 11px; font-weight: 600; margin-top: 4px; }
+            .hearth-pop-item {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 7px 11px;
+                color: #f3e6dc;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            .hearth-pop-item:hover {
+                background: rgba(244, 162, 97, 0.16);
+                border-color: rgba(244, 162, 97, 0.42);
+                color: #fffaf5;
+            }
+            .hearth-mesh-card {
+                background: rgba(11, 8, 7, 0.94);
+                border: 1px solid rgba(244, 162, 97, 0.34);
+                border-radius: 15px;
+                padding: 18px;
+                box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+            }
+            .hearth-model-size { color: #fffaf5; font-size: 30px; font-weight: 700; }
+            .hearth-dot-ok { color: #ffcf5c; font-size: 11px; }
+            .hearth-dot-idle { color: #7c695d; font-size: 11px; }
+            .hearth-status-tag { color: #f4a261; font-size: 11px; font-weight: 600; margin-top: 4px; }
             .hearth-svc-up {
-                background: rgba(244, 162, 97, 0.14);
-                border: 1px solid rgba(244, 162, 97, 0.40);
+                background: rgba(244, 162, 97, 0.15);
+                border: 1px solid rgba(244, 162, 97, 0.45);
                 border-radius: 999px;
                 padding: 4px 10px;
-                color: #f4a261;
+                color: #ffcf5c;
                 font-size: 10px;
                 font-weight: 600;
             }
             .hearth-svc-off {
-                background: rgba(30, 24, 20, 0.65);
-                border: 1px solid rgba(140, 123, 110, 0.25);
+                background: rgba(16, 12, 10, 0.72);
+                border: 1px solid rgba(139, 119, 107, 0.24);
                 border-radius: 999px;
                 padding: 4px 10px;
-                color: #8c7b6e;
+                color: #7c695d;
                 font-size: 10px;
             }
             .hearth-chip {
-                background: rgba(30, 24, 20, 0.86);
-                border: 1px solid rgba(244, 162, 97, 0.30);
+                background: rgba(14, 10, 8, 0.90);
+                border: 1px solid rgba(244, 162, 97, 0.36);
                 border-radius: 999px;
-                padding: 6px 14px;
-                color: #f0dfd0;
-                font-size: 11px;
+                padding: 7px 15px;
+                color: #f6e7db;
+                font-size: 11.5px;
                 font-weight: 600;
             }
-            .hearth-chip:hover { background: rgba(244, 162, 97, 0.18); border-color: #f4a261; }
-            .hearth-muted { color: #8c7b6e; font-size: 11px; }
-            .hearth-status { color: #c4ab97; font-size: 11px; }
+            .hearth-chip:hover { background: rgba(244, 162, 97, 0.20); border-color: #ffcf5c; color: #fffaf5; }
+            .hearth-muted { color: #8b776b; font-size: 11px; }
+            .hearth-status { color: #8c7769; font-size: 11px; }
             """.encode("utf-8"))
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(),
@@ -1168,123 +1213,159 @@ if _GTK_AVAILABLE:
             self.canvas = canvas
 
             def _draw_bg(_area: Any, cr: Any, w: int, h: int) -> None:
-                # 1. Warm charcoal-hearth radial background
-                pat = cairo.RadialGradient(w * 0.50, h * 0.44, 24.0, w * 0.50, h * 0.50, max(w, h) * 0.72)
-                pat.add_color_stop_rgba(0.0, 0.125, 0.090, 0.072, 1.0)
-                pat.add_color_stop_rgba(0.55, 0.075, 0.056, 0.047, 1.0)
-                pat.add_color_stop_rgba(1.0, 0.051, 0.039, 0.035, 1.0)
+                # 1. Deep OLED warm-obsidian radial void (high contrast, zero washed-out haze!)
+                pat = cairo.RadialGradient(w * 0.50, h * 0.47, 12.0, w * 0.50, h * 0.48, max(w, h) * 0.64)
+                pat.add_color_stop_rgba(0.0, 0.082, 0.048, 0.032, 1.0)
+                pat.add_color_stop_rgba(0.32, 0.036, 0.023, 0.017, 1.0)
+                pat.add_color_stop_rgba(0.70, 0.016, 0.012, 0.010, 1.0)
+                pat.add_color_stop_rgba(1.0, 0.008, 0.006, 0.006, 1.0)
                 cr.set_source(pat)
                 cr.rectangle(0, 0, w, h)
                 cr.fill()
 
-                # 2. Subtle warm atmospheric dot-grid matrix
-                step = 32
-                cr.set_source_rgba(0.95, 0.68, 0.44, 0.055)
-                for gx in range(16, w, step):
-                    for gy in range(16, h, step):
-                        cr.arc(gx, gy, 1.05, 0, math.tau)
+                # 2. Fine radial-fading micro dot-grid (vivid near center, pure deep black at perimeter)
+                step = 34
+                cx_g, cy_g = w * 0.50, h * 0.48
+                max_d = max(1.0, math.hypot(cx_g, cy_g))
+                for gx in range(17, w, step):
+                    dx = gx - cx_g
+                    for gy in range(17, h, step):
+                        dist = math.hypot(dx, gy - cy_g) / max_d
+                        alpha = max(0.015, 0.085 * ((1.0 - min(1.0, dist)) ** 1.6))
+                        cr.set_source_rgba(0.96, 0.72, 0.46, alpha)
+                        cr.arc(gx, gy, 0.95, 0, math.tau)
                         cr.fill()
 
                 ph = self.phase
-                scene = str(self.state.get("scene") or "cards")
+                cards = list(self.state.get("cards") or [])
+                scene = str(self.state.get("scene") or ("cards" if cards else "seed"))
+                is_empty_seed = (scene == "seed") or (scene == "cards" and not cards)
 
-                if scene == "seed":
-                    # Warm candlelight orbital seed + terracotta satellite
+                if is_empty_seed:
+                    # Pure Video 1 / Video 2 opening: radiant luminous Seed Core floating in open space!
                     cx, cy = w * 0.50, h * 0.48
-                    for rr, alpha in ((220.0, 0.07), (135.0, 0.11), (66.0, 0.16)):
+                    for rr, alpha in ((360.0, 0.045), (235.0, 0.075), (125.0, 0.12)):
                         cr.arc(cx, cy, rr, 0, math.tau)
-                        cr.set_source_rgba(0.96, 0.64, 0.38, alpha)
+                        cr.set_source_rgba(0.96, 0.66, 0.38, alpha)
                         cr.set_line_width(1.0)
                         cr.stroke()
-                    glow = cairo.RadialGradient(cx, cy, 2.0, cx, cy, 92.0)
-                    glow.add_color_stop_rgba(0.0, 1.0, 0.82, 0.56, 0.42 + 0.08 * math.sin(ph))
-                    glow.add_color_stop_rgba(0.42, 0.90, 0.49, 0.35, 0.16)
-                    glow.add_color_stop_rgba(1.0, 0.08, 0.05, 0.04, 0.0)
-                    cr.set_source(glow)
-                    cr.arc(cx, cy, 92.0, 0, math.tau)
+
+                    # Multi-pass high-contrast specular bloom
+                    outer = cairo.RadialGradient(cx, cy, 4.0, cx, cy, 175.0)
+                    outer.add_color_stop_rgba(0.0, 1.0, 0.86, 0.58, 0.36 + 0.06 * math.sin(ph))
+                    outer.add_color_stop_rgba(0.28, 0.96, 0.62, 0.34, 0.18)
+                    outer.add_color_stop_rgba(0.65, 0.85, 0.42, 0.25, 0.05)
+                    outer.add_color_stop_rgba(1.0, 0.02, 0.01, 0.01, 0.0)
+                    cr.set_source(outer)
+                    cr.arc(cx, cy, 175.0, 0, math.tau)
                     cr.fill()
-                    # Tilted orbital ellipse
+
+                    # Crisp tilted orbital ellipse + glowing orbiting pearl
                     cr.save()
                     cr.translate(cx, cy)
                     cr.rotate(-0.34)
-                    cr.scale(1.0, 0.42)
-                    cr.arc(0, 0, 56.0, 0, math.tau)
-                    cr.set_source_rgba(0.96, 0.64, 0.38, 0.48)
-                    cr.set_line_width(1.5)
+                    cr.scale(1.0, 0.40)
+                    cr.arc(0, 0, 68.0, 0, math.tau)
+                    cr.set_source_rgba(1.0, 0.84, 0.54, 0.68)
+                    cr.set_line_width(1.8)
                     cr.stroke()
-                    # Orbiting warm amber satellite dot
-                    sx = math.cos(ph * 0.85) * 56.0
-                    sy = math.sin(ph * 0.85) * 56.0
+                    sx = math.cos(ph * 0.80) * 68.0
+                    sy = math.sin(ph * 0.80) * 68.0
+                    cr.arc(sx, sy, 10.5, 0, math.tau)
+                    cr.set_source_rgba(0.96, 0.62, 0.34, 0.28)
+                    cr.fill()
                     cr.arc(sx, sy, 5.2, 0, math.tau)
-                    cr.set_source_rgba(0.88, 0.48, 0.37, 0.95)
+                    cr.set_source_rgba(1.0, 0.90, 0.65, 0.98)
                     cr.fill()
                     cr.restore()
-                    # Warm golden seed core
-                    cr.arc(cx, cy, 14.0, 0, math.tau)
-                    cr.set_source_rgba(0.96, 0.72, 0.42, 0.96)
+
+                    # Hot luminous seed core (layered amber -> gold -> pure white glint)
+                    inner = cairo.RadialGradient(cx - 2.0, cy - 2.0, 1.0, cx, cy, 24.0)
+                    inner.add_color_stop_rgba(0.0, 1.0, 0.99, 0.95, 1.0)
+                    inner.add_color_stop_rgba(0.45, 1.0, 0.84, 0.46, 0.96)
+                    inner.add_color_stop_rgba(0.85, 0.96, 0.58, 0.32, 0.72)
+                    inner.add_color_stop_rgba(1.0, 0.88, 0.42, 0.25, 0.0)
+                    cr.set_source(inner)
+                    cr.arc(cx, cy, 24.0, 0, math.tau)
                     cr.fill()
-                    cr.arc(cx - 2.0, cy - 2.0, 6.5, 0, math.tau)
-                    cr.set_source_rgba(1.0, 0.95, 0.86, 0.95)
+
+                    # Gentle floating warm firefly with dotted trail
+                    for step_i in range(10, 0, -1):
+                        t_p = ph * 0.55 - step_i * 0.07
+                        tx = cx + math.cos(t_p) * 188.0 + math.sin(t_p * 2.0) * 24.0
+                        ty = cy + math.sin(t_p * 1.3) * 86.0 - 28.0
+                        cr.arc(tx, ty, 1.3, 0, math.tau)
+                        cr.set_source_rgba(1.0, 0.86, 0.54, (1.0 - step_i / 11.0) * 0.34)
+                        cr.fill()
+                    fx = cx + math.cos(ph * 0.55) * 188.0 + math.sin(ph * 1.1) * 24.0
+                    fy = cy + math.sin(ph * 0.55 * 1.3) * 86.0 - 28.0
+                    fglow = cairo.RadialGradient(fx, fy, 1.0, fx, fy, 20.0)
+                    fglow.add_color_stop_rgba(0.0, 1.0, 0.97, 0.86, 0.96)
+                    fglow.add_color_stop_rgba(0.4, 1.0, 0.82, 0.44, 0.44)
+                    fglow.add_color_stop_rgba(1.0, 0.96, 0.62, 0.34, 0.0)
+                    cr.set_source(fglow)
+                    cr.arc(fx, fy, 20.0, 0, math.tau)
                     cr.fill()
                     return
 
-                # Glowing golden seed + warm amber-gold sprout vine on left rail
-                seed_x = 46.0
-                seed_y = h - 122.0
-                n_cards = max(1, min(9, len(self.state.get("cards") or [])))
-                stem_h = min(h * 0.56, 120.0 + n_cards * 42.0)
-                top_y = max(112.0, seed_y - stem_h)
+                # Grown state / AitherMesh state: glowing golden seed + growing stem on left + subtle roots
+                seed_x = 52.0
+                seed_y = h - 108.0
+                n_cards = max(1, min(9, len(cards)))
+                stem_h = min(h * 0.56, 86.0 + n_cards * 52.0)
+                top_y = max(108.0, seed_y - stem_h)
 
-                # Bottom AitherMesh constellation network (warm terracotta-amber mesh lines)
-                mesh_y_base = h - 54.0
+                # Bottom AitherMesh constellation network (warm ember/gold nodes)
+                mesh_y_base = h - 46.0
                 mesh_nodes = [
-                    (w * 0.16, mesh_y_base + 8),
+                    (w * 0.16, mesh_y_base + 6),
                     (w * 0.28, mesh_y_base - 10),
-                    (w * 0.40, mesh_y_base + 12),
+                    (w * 0.40, mesh_y_base + 10),
                     (w * 0.52, mesh_y_base - 8),
-                    (w * 0.64, mesh_y_base + 10),
-                    (w * 0.76, mesh_y_base - 12),
-                    (w * 0.86, mesh_y_base + 6),
+                    (w * 0.64, mesh_y_base + 8),
+                    (w * 0.76, mesh_y_base - 10),
+                    (w * 0.86, mesh_y_base + 4),
                 ]
-                cr.set_source_rgba(0.96, 0.64, 0.38, 0.13 if scene == "cards" else 0.24)
+                cr.set_source_rgba(0.96, 0.64, 0.38, 0.14 if scene == "cards" else 0.28)
                 cr.set_line_width(1.0)
                 for i in range(len(mesh_nodes) - 1):
                     cr.move_to(mesh_nodes[i][0], mesh_nodes[i][1])
                     cr.line_to(mesh_nodes[i + 1][0], mesh_nodes[i + 1][1])
                     cr.stroke()
                 for idx_m, (mx, my) in enumerate(mesh_nodes):
-                    pulse = 0.22 + 0.10 * math.sin(ph + idx_m * 0.9)
-                    cr.arc(mx, my, 4.0 if idx_m % 2 == 0 else 3.0, 0, math.tau)
-                    cr.set_source_rgba(0.96, 0.64, 0.38, pulse + (0.18 if scene == "mesh" else 0.0))
+                    pulse = 0.28 + 0.14 * math.sin(ph + idx_m * 0.9)
+                    cr.arc(mx, my, 4.0 if idx_m % 2 == 0 else 2.8, 0, math.tau)
+                    cr.set_source_rgba(1.0, 0.80, 0.44, pulse + (0.20 if scene == "mesh" else 0.0))
                     cr.fill()
 
-                # Warm amber-gold roots curving from the seed into the AitherMesh nodes
+                # Glowing organic roots curving from the seed into the mesh nodes
                 for idx_r in (0, 1, 2, 3, 5):
                     tx, ty = mesh_nodes[idx_r]
                     cr.move_to(seed_x, seed_y + 6.0)
-                    cr.curve_to(seed_x + 28.0, seed_y + 46.0, tx - 48.0, ty - 26.0, tx, ty)
-                    cr.set_source_rgba(0.92, 0.58, 0.36, 0.22 if scene == "cards" else 0.48)
+                    cr.curve_to(seed_x + 30.0, seed_y + 44.0, tx - 50.0, ty - 24.0, tx, ty)
+                    cr.set_source_rgba(0.96, 0.64, 0.38, 0.22 if scene == "cards" else 0.54)
                     cr.set_line_width(1.4 if scene == "cards" else 2.0)
                     cr.stroke()
 
-                # Soft hearthlight amber aura behind the growing stem
-                stem_glow = cairo.RadialGradient(seed_x, seed_y, 3.0, seed_x, seed_y, 76.0)
-                stem_glow.add_color_stop_rgba(0.0, 0.98, 0.78, 0.44, 0.36 + 0.06 * math.sin(ph))
-                stem_glow.add_color_stop_rgba(0.45, 0.88, 0.48, 0.35, 0.15)
-                stem_glow.add_color_stop_rgba(1.0, 0.08, 0.05, 0.04, 0.0)
+                # Rich warm aura behind the seed bulb
+                stem_glow = cairo.RadialGradient(seed_x, seed_y, 2.0, seed_x, seed_y, 90.0)
+                stem_glow.add_color_stop_rgba(0.0, 1.0, 0.88, 0.54, 0.48 + 0.08 * math.sin(ph))
+                stem_glow.add_color_stop_rgba(0.42, 0.96, 0.62, 0.34, 0.18)
+                stem_glow.add_color_stop_rgba(1.0, 0.02, 0.01, 0.01, 0.0)
                 cr.set_source(stem_glow)
-                cr.arc(seed_x, seed_y, 76.0, 0, math.tau)
+                cr.arc(seed_x, seed_y, 90.0, 0, math.tau)
                 cr.fill()
 
-                # Warm golden-amber organic stem
-                sway = math.sin(ph * 0.45) * 4.5
-                cr.move_to(seed_x, seed_y)
-                cr.curve_to(seed_x - 8.0 + sway, seed_y - stem_h * 0.35, seed_x + 9.0 - sway, seed_y - stem_h * 0.72, seed_x, top_y)
-                cr.set_source_rgba(0.96, 0.64, 0.38, 0.86)
-                cr.set_line_width(2.4)
-                cr.stroke()
+                # Multi-pass glowing organic stem (soft outer bloom + crisp warm-gold core)
+                sway = math.sin(ph * 0.45) * 4.0
+                for lw, col in ((6.0, (0.96, 0.64, 0.38, 0.16)), (2.4, (0.96, 0.68, 0.40, 0.92)), (1.0, (1.0, 0.94, 0.76, 0.90))):
+                    cr.move_to(seed_x, seed_y)
+                    cr.curve_to(seed_x - 8.0 + sway, seed_y - stem_h * 0.35, seed_x + 9.0 - sway, seed_y - stem_h * 0.72, seed_x, top_y)
+                    cr.set_source_rgba(*col)
+                    cr.set_line_width(lw)
+                    cr.stroke()
 
-                # Warm amber-gold leaf pairs along the stem
+                # Luminous amber/sage leaf pairs along the stem (one per grown card)
                 for i in range(n_cards):
                     frac = (i + 1) / (n_cards + 1.0)
                     ly = seed_y - stem_h * frac
@@ -1293,105 +1374,62 @@ if _GTK_AVAILABLE:
                     cr.save()
                     cr.translate(lx, ly)
                     cr.rotate(side * 0.55)
-                    cr.scale(1.0, 0.50)
-                    cr.arc(side * 12.0, 0.0, 12.0, 0, math.tau)
-                    cr.set_source_rgba(0.92, 0.56, 0.36, 0.78)
+                    cr.scale(1.0, 0.48)
+                    cr.arc(side * 13.0, 0.0, 12.5, 0, math.tau)
+                    cr.set_source_rgba(0.96, 0.68, 0.40, 0.86)
                     cr.fill()
                     cr.restore()
 
-                # Golden crown flower when >= 5 cards exist (Video 2 bloom beat!)
+                # Blooming golden star-flower at crown once >= 5 spaces are grown
                 if n_cards >= 5:
                     for p_i in range(5):
                         ang = p_i * (math.tau / 5.0) + ph * 0.12
-                        px = seed_x + math.cos(ang) * 9.0
-                        py = top_y + math.sin(ang) * 9.0
-                        cr.arc(px, py, 5.2, 0, math.tau)
-                        cr.set_source_rgba(0.96, 0.79, 0.40, 0.85)
+                        px = seed_x + math.cos(ang) * 9.5
+                        py = top_y + math.sin(ang) * 9.5
+                        cr.arc(px, py, 5.4, 0, math.tau)
+                        cr.set_source_rgba(1.0, 0.81, 0.38, 0.92)
                         cr.fill()
-                    cr.arc(seed_x, top_y, 4.2, 0, math.tau)
-                    cr.set_source_rgba(1.0, 0.96, 0.82, 0.95)
+                    cr.arc(seed_x, top_y, 4.4, 0, math.tau)
+                    cr.set_source_rgba(1.0, 0.98, 0.88, 0.98)
                     cr.fill()
 
-                # Golden glowing seed bulb at base
-                cr.arc(seed_x, seed_y, 7.2, 0, math.tau)
-                cr.set_source_rgba(0.96, 0.79, 0.40, 0.95)
+                # Radiant golden seed bulb at base
+                cr.arc(seed_x, seed_y, 8.0, 0, math.tau)
+                cr.set_source_rgba(1.0, 0.82, 0.40, 0.98)
                 cr.fill()
-                cr.arc(seed_x - 1.5, seed_y - 1.5, 3.0, 0, math.tau)
-                cr.set_source_rgba(1.0, 0.97, 0.86, 0.96)
+                cr.arc(seed_x - 1.5, seed_y - 1.5, 3.4, 0, math.tau)
+                cr.set_source_rgba(1.0, 0.99, 0.92, 1.0)
                 cr.fill()
 
-                # Calm drifting swarm fireflies ("48 agents. One swarm.")
-                for f_i in range(14):
-                    fx = w * (0.20 + 0.62 * ((f_i * 0.37 + 0.11) % 1.0)) + math.cos(ph * 0.45 + f_i * 1.3) * 28.0
-                    fy = h * (0.18 + 0.60 * ((f_i * 0.53 + 0.07) % 1.0)) + math.sin(ph * 0.55 + f_i * 1.7) * 20.0
-                    bright = 0.30 + 0.25 * math.sin(ph * 1.2 + f_i * 2.1)
-                    if f_i % 3 == 0:
-                        r_c, g_c, b_c = 0.96, 0.79, 0.40
-                    else:
-                        r_c, g_c, b_c = 0.36, 0.82, 0.98
-                    cr.arc(fx, fy, 7.5, 0, math.tau)
-                    cr.set_source_rgba(r_c, g_c, b_c, bright * 0.22)
+                # Calm warm swarm fireflies drifting around grown cards
+                for f_i in range(10):
+                    fx = w * (0.20 + 0.60 * ((f_i * 0.37 + 0.11) % 1.0)) + math.cos(ph * 0.45 + f_i * 1.3) * 26.0
+                    fy = h * (0.18 + 0.58 * ((f_i * 0.53 + 0.07) % 1.0)) + math.sin(ph * 0.55 + f_i * 1.7) * 18.0
+                    bright = 0.35 + 0.28 * math.sin(ph * 1.2 + f_i * 2.1)
+                    r_c, g_c, b_c = (1.0, 0.82, 0.44) if f_i % 2 == 0 else (0.94, 0.52, 0.38)
+                    cr.arc(fx, fy, 8.0, 0, math.tau)
+                    cr.set_source_rgba(r_c, g_c, b_c, bright * 0.24)
                     cr.fill()
-                    cr.arc(fx, fy, 2.3, 0, math.tau)
-                    cr.set_source_rgba(r_c, g_c, b_c, bright + 0.35)
+                    cr.arc(fx, fy, 2.2, 0, math.tau)
+                    cr.set_source_rgba(1.0, 0.96, 0.86, bright + 0.32)
                     cr.fill()
 
             canvas.set_draw_func(_draw_bg)
             overlay.set_child(canvas)
 
-            shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             shell.add_css_class("hearth-shell")
             shell.set_hexpand(True)
             shell.set_vexpand(True)
 
-            # Top Header Row (clean, minimal, respects native 32px Waybar above)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            brand_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            bl = Gtk.Label(label="✿ AITHER HEARTH · FAMILY SEED", xalign=0.0)
-            bl.add_css_class("hearth-brand")
-            sl = Gtk.Label(label="Start with a seed · 100% local · Nothing here until you ask", xalign=0.0)
-            sl.add_css_class("hearth-brand-sub")
-            brand_col.append(bl)
-            brand_col.append(sl)
-            top.append(brand_col)
-
-            top_sp = Gtk.Box()
-            top_sp.set_hexpand(True)
-            top.append(top_sp)
-
-            cur_sc = str(self.state.get("scene") or "cards")
-            for sc_key, sc_lbl in (("cards", "✿ Seed Spaces"), ("seed", "◎ Blank Canvas"), ("mesh", "◈ AitherMesh")):
-                sb = Gtk.Button(label=sc_lbl)
-                sb.add_css_class("hearth-pill")
-                if sc_key == cur_sc:
-                    sb.add_css_class("active")
-                sb.connect("clicked", lambda _b, s=sc_key: self.set_scene(s))
-                self.scene_btns[sc_key] = sb
-                top.append(sb)
-
-            ov_btn = Gtk.Button(label="◎ OS Overlay")
-            ov_btn.add_css_class("hearth-pill")
-            ov_btn.set_tooltip_text("Toggle AitherOS Living Overlay (Super+Shift+D)")
-            ov_btn.connect("clicked", lambda *_: _spawn_detached(resolve_hearth_action("overlay.toggle") or []))
-            top.append(ov_btn)
-
-            for m_lbl, m_target in (("◈ AitherOS", "aitheros"), ("✦ Zen", "zen"), ("▲ UprizeOS", "uprizeos")):
-                mb = Gtk.Button(label=m_lbl)
-                mb.add_css_class("hearth-pill")
-                mb.set_tooltip_text(f"Switch desktop theme to {m_target}")
-                mb.connect("clicked", lambda _b, t=m_target: _spawn_detached(resolve_hearth_action("shell.switch", {"target": t}) or []))
-                top.append(mb)
-
-            shell.append(top)
-
-            # Main 3-Column Stage: Left ("Your seed") | Center (Cards / Seed / Mesh) | Right ("Devices")
-            mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+            # Main Stage: Left rail (hidden when empty) | Center (Pure Seed / Grown Cards / Mesh) | Right rail (hidden when empty)
+            mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=22)
             mid.set_hexpand(True)
             mid.set_vexpand(True)
 
             left_rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            left_rail.set_size_request(196, -1)
-            left_rail.set_margin_start(44)
+            left_rail.set_size_request(194, -1)
+            left_rail.set_margin_start(48)
             left_rail.set_valign(Gtk.Align.CENTER)
             lr_hdr = Gtk.Label(label="Your seed", xalign=0.0)
             lr_hdr.add_css_class("hearth-rail-title")
@@ -1399,6 +1437,7 @@ if _GTK_AVAILABLE:
             leaf_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
             self.leaf_box = leaf_box
             left_rail.append(leaf_box)
+            self.left_rail = left_rail
             mid.append(left_rail)
 
             center_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -1416,19 +1455,44 @@ if _GTK_AVAILABLE:
             devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             self.devices_box = devices_box
             right_rail.append(devices_box)
+            self.right_rail = right_rail
             mid.append(right_rail)
 
             shell.append(mid)
 
-            # Bottom Bar: Left Privacy Badge | Center Floating Prompt Pill | Right Status
+            # Minimal Bottom Row: Quiet "● On this PC" menu | Centered Floating Prompt Pill | Quiet Privacy Caption
             bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             bot.set_valign(Gtk.Align.END)
 
-            local_btn = Gtk.Button(label="● On this PC · 100% local")
-            local_btn.add_css_class("hearth-local-badge")
-            local_btn.set_tooltip_text("Click to view local models & AitherMesh roots")
-            local_btn.connect("clicked", lambda *_: self.set_scene("mesh" if self.state.get("scene") != "mesh" else "cards"))
-            bot.append(local_btn)
+            menu_btn = Gtk.MenuButton()
+            menu_btn.add_css_class("hearth-local-badge")
+            menu_btn.set_label("● On this PC")
+            menu_btn.set_tooltip_text("Seed actions, AitherMesh models, Living Overlay & desktop themes")
+
+            pop = Gtk.Popover()
+            pop.add_css_class("hearth-pop")
+            pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+            def _pop_act(lbl: str, cb) -> None:
+                b = Gtk.Button(label=lbl)
+                b.add_css_class("hearth-pop-item")
+                b.set_halign(Gtk.Align.FILL)
+                if isinstance(b.get_child(), Gtk.Label):
+                    b.get_child().set_xalign(0.0)
+                b.connect("clicked", lambda *_: (pop.popdown(), cb()))
+                pop_box.append(b)
+
+            _pop_act("◈ AitherMesh & Local Models", lambda: self.set_scene("mesh" if self.state.get("scene") != "mesh" else ("cards" if self.state.get("cards") else "seed")))
+            _pop_act("✿ Plant Starter Family Spaces", self._plant_starters)
+            _pop_act("◎ Reset to Empty Seed", self._reset_to_seed)
+            _pop_act("◎ Toggle Living Overlay (Super+Shift+D)", lambda: _spawn_detached(resolve_hearth_action("overlay.toggle") or []))
+            _pop_act("↗ Full aitherium.com/os Hologram", lambda: _spawn_detached(resolve_hearth_action("overlay.web") or []))
+            _pop_act("◈ Switch to AitherOS (Enterprise)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
+            _pop_act("✦ Switch to Zen Mode", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
+            _pop_act("▲ Switch to UprizeOS", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
+            pop.set_child(pop_box)
+            menu_btn.set_popover(pop)
+            bot.append(menu_btn)
 
             bot_sp1 = Gtk.Box()
             bot_sp1.set_hexpand(True)
@@ -1436,7 +1500,7 @@ if _GTK_AVAILABLE:
 
             prompt_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             prompt_wrap.add_css_class("hearth-prompt-wrap")
-            prompt_wrap.set_size_request(540, -1)
+            prompt_wrap.set_size_request(560, -1)
             pentry = Gtk.Entry()
             pentry.add_css_class("hearth-prompt")
             pentry.set_hexpand(True)
@@ -1444,7 +1508,7 @@ if _GTK_AVAILABLE:
             self.prompt_entry = pentry
             psend = Gtk.Button(label="↑")
             psend.add_css_class("hearth-send")
-            psend.set_tooltip_text("Grow a new space from your seed (Enter)")
+            psend.set_tooltip_text("Grow this from your seed (Enter)")
             prompt_wrap.append(pentry)
             prompt_wrap.append(psend)
             bot.append(prompt_wrap)
@@ -1453,7 +1517,7 @@ if _GTK_AVAILABLE:
             bot_sp2.set_hexpand(True)
             bot.append(bot_sp2)
 
-            status_lbl = Gtk.Label(label="● 100% local · No account · Yours", xalign=1.0)
+            status_lbl = Gtk.Label(label="100% local · No account · Yours", xalign=1.0)
             status_lbl.add_css_class("hearth-status")
             self.status_lbl = status_lbl
             bot.append(status_lbl)
@@ -1508,10 +1572,12 @@ if _GTK_AVAILABLE:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="awnix-hearth-desktop — Aither Hearth Living Seed Desktop Surface")
-    ap.add_argument("--scene", choices=sorted(VALID_SCENES), default="", help="Switch or start in scene (cards|seed|mesh)")
+    ap.add_argument("--scene", choices=sorted(VALID_SCENES), default="", help="Switch or start in scene (seed|cards|mesh)")
     ap.add_argument("--grow", default="", help="Grow a new space card from a prompt")
-    ap.add_argument("--top-margin", type=int, default=32, help="Top Waybar margin in pixels")
-    ap.add_argument("--bottom-margin", type=int, default=56, help="Bottom hotbar margin in pixels")
+    ap.add_argument("--reset", action="store_true", help="Reset desktop back to a pure empty seed")
+    ap.add_argument("--plant-starters", action="store_true", help="Plant optional starter family spaces")
+    ap.add_argument("--top-margin", type=int, default=0, help="Top margin in pixels (default: 0 for full-screen edge-to-edge)")
+    ap.add_argument("--bottom-margin", type=int, default=0, help="Bottom margin in pixels (default: 0 for full-screen edge-to-edge)")
     ap.add_argument("--check-runtime", action="store_true", help="Check GTK4 + Gtk4LayerShell runtime availability")
     ap.add_argument("--self-test", action="store_true", help="Run non-GUI self-test and exit")
     return ap.parse_args(argv)
@@ -1533,6 +1599,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         print(f"UNAVAILABLE: {_GTK_IMPORT_ERROR}", file=sys.stderr)
         return 1
+
+    if args.reset:
+        if _send_control_cmd("reset"):
+            return 0
+        reset_seed_cards()
+        return 0
+
+    if args.plant_starters:
+        if _send_control_cmd("plant-starters"):
+            return 0
+        plant_starter_cards()
+        return 0
 
     if args.grow:
         if _send_control_cmd(f"grow {args.grow}"):

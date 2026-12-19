@@ -42,7 +42,7 @@ def test_unified_shell_toggle_writes_flag_and_scoped_hypr_rules(tmp_path: Path, 
     # Every rule must be scoped to specific @aitherium/awkit-shell titles (never bare class:^(desk|Desk)$)
     for line in rules.splitlines():
         if line.strip().startswith("windowrulev2"):
-            assert "title:^(" in line, f"Unscoped Desk windowrule found: {line}"
+            assert ("title:^(" in line or "initialTitle:^(" in line), f"Unscoped Desk windowrule found: {line}"
     assert "AitherOS Top Bar" in rules
     assert "AitherOS 2D MMO Hotbar" in rules
     assert "AitherOS Window Strip" in rules

@@ -96,6 +96,17 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     wb_cfg = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
     assert wb_cfg["custom/menu"]["format"] == "✿ Hearth"
 
+    # Full-screen OLED Hearth chrome: transparent borderless Waybar + enterprise rails/hotbar hidden
+    wb_css = (th_dir / "waybar.css").read_text(encoding="utf-8")
+    assert "background: transparent;" in wb_css
+    assert "border-bottom: none;" in wb_css
+    d_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    assert d_cfg["modules"]["mmo_hotbar"] is False
+    assert d_cfg["modules"]["left_rail"] is False
+    assert d_cfg["modules"]["right_rail"] is False
+    assert d_cfg["modules"]["bottom_dock"] is False
+    assert d_cfg["modules"]["canvas"] is True
+
     # Procedural Hearth wallpaper is a valid PNG
     png = ad.render_theme_wallpaper_png({"preset": "hearth", **ad.LEGACY_PRESETS["hearth"]}, width=160, height=100)
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
@@ -105,6 +116,9 @@ def test_aither_desktop_hearth_side_by_side_switching(tmp_path: Path):
     assert res_u["ui_shell"] == "uprizeos"
     res_a = ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     assert res_a["ui_shell"] == "aitheros"
+    d_cfg_a = json.loads(cfg_p.read_text(encoding="utf-8"))
+    assert d_cfg_a["modules"]["mmo_hotbar"] is True
+    assert d_cfg_a["modules"]["left_rail"] is True
     res_z = ad.apply_layout_command("zen", cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, live=False)
     assert res_z["zen"] is True
 
@@ -113,16 +127,25 @@ def test_hearth_seed_desktop_growth_and_actions(tmp_path: Path):
     hd = _load_mod("awnix_hearth_desktop_mod", HEARTH_DESKTOP)
     st_path = tmp_path / "hearth-seed.json"
 
+    # Pure empty seed by default ("An empty canvas. Nothing here until you ask.")
     init = hd.load_seed_state(st_path)
-    assert len(init["cards"]) == 6
-    assert {c["title"] for c in init["cards"]} >= {"Recipes", "Invoices", "Study planner", "Budget", "Journal", "Workouts"}
+    assert init["cards"] == []
+    assert init["scene"] == "seed"
 
     card, after = hd.grow_seed_card("a family meal planner for weeknights", st_path)
     assert card["kind"] == "tiles"
+    assert after["scene"] == "cards"
     assert any(c["id"] == card["id"] for c in after["cards"])
 
+    # Removing the final card returns cleanly to the empty seed state
     after_rm = hd.remove_seed_card(card["id"], st_path)
-    assert all(c["id"] != card["id"] for c in after_rm["cards"])
+    assert after_rm["cards"] == []
+    assert after_rm["scene"] == "seed"
+
+    # Explicit starter family spaces planting works on demand
+    planted = hd.plant_starter_cards(st_path)
+    assert len(planted["cards"]) == 6
+    assert {c["title"] for c in planted["cards"]} >= {"Recipes", "Invoices", "Study planner", "Budget", "Journal", "Workouts"}
 
     assert hd.resolve_hearth_action("a2ui.spawn", {"prompt": "family chores"}, home=tmp_path) is not None
     assert hd.resolve_hearth_action("shell.switch", {"target": "aitheros"}, home=tmp_path)[-2:] == ["aitheros", "--open"]
@@ -162,8 +185,12 @@ def test_os_overlay_and_web_hologram_dnd_opt_in(tmp_path: Path):
     assert loaded["ui_shell"] == "hearth"
     assert loaded["kicker_glyph"] == "✿"
     assert ov._is_overlay_or_chrome_window({"class": "Desk", "initialTitle": "AitherOS Aitheros Online", "title": "AitherOS — AI that runs on hardware you own"}) is True
+    assert ov._is_overlay_or_chrome_window({"class": "Desk", "title": "Needs you"}) is True
     assert ov._is_overlay_or_chrome_window({"class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "title": "awconnect"}) is True
     assert ov._is_overlay_or_chrome_window({"class": "antigravity", "title": "My Workspace"}) is False
+    # Duplicate Electron Desk "Needs you" pill must be muted on awnix so it never overlaps Waybar top-right
+    assert "title:^(Needs you)$" in (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert '"Needs you"' in AITHER_DESKTOP.read_text(encoding="utf-8")
     assert ov.resolve_overlay_action("web.overlay", home=tmp_path)[-2:] == ["overlay", "web"]
     assert ov.resolve_overlay_action("shell.switch", {"target": "hearth"}, home=tmp_path)[-2:] == ["hearth", "--open"]
 
