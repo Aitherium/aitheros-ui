@@ -40,8 +40,8 @@ except Exception:
     _available_timezones = None
 
 
-VALID_TABS = ("wifi", "bluetooth", "audio", "display")
-ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system")
+VALID_TABS = ("wifi", "bluetooth", "audio", "display", "gaming")
+ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system", "gaming")
 DOMAIN_TAB_MAP = {
     "fleet": "wifi",
     "network": "wifi",
@@ -55,12 +55,16 @@ DOMAIN_TAB_MAP = {
     "timezone": "display",
     "clock": "display",
     "date": "display",
+    "gaming": "gaming",
+    "game": "gaming",
+    "steamos": "gaming",
 }
 TAB_DOMAIN_MAP = {
     "wifi": "fleet",
     "bluetooth": "fairies",
     "audio": "local_ai",
     "display": "system",
+    "gaming": "gaming",
 }
 MESH_TARGETS = ("auto", "dgx-spark", "pc", "awnix0", "optiplex", "phone")
 MESH_TARGET_LABELS = {
@@ -3699,12 +3703,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         tab_bar.set_homogeneous(True)
         tab_btns: Dict[str, Gtk.Button] = {}
         tab_counts: Dict[str, Gtk.Label] = {}
-        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System"}
+        tab_titles = {"wifi": "Fleet", "bluetooth": "Fairies", "audio": "Local AI", "display": "System", "gaming": "Gaming"}
         tab_tips = {
             "wifi": "Wi-Fi Networks, AitherMesh & Device Link (1)",
             "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth (2)",
             "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
             "display": "System · Hearth Consent, Wear Palette & Display (4)",
+            "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
         }
 
         # Single Body ScrolledWindow (ZERO nested ScrolledWindows — eliminates GTK4 0x0 child allocation bug!)
@@ -3822,6 +3827,14 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             tab_counts["bluetooth"].set_text(str(sum(1 for d in (bt_snap.get("devices") or []) if d.get("connected"))))
             tab_counts["audio"].set_text(f"{au_snap.get('sink_vol', 0)}%")
             tab_counts["display"].set_text(f"{dp_snap.get('brightness', 80)}%")
+            _gm_active = False
+            try:
+                _gm_p = Path.home() / ".aither" / "gaming-gpu-handoff.json"
+                if _gm_p.exists():
+                    _gm_active = int(json.loads(_gm_p.read_text(encoding="utf-8")).get("refcount", 0)) > 0
+            except Exception:
+                _gm_active = False
+            tab_counts["gaming"].set_text("ON" if _gm_active else ("NT" if os.path.exists("/dev/ntsync") else "GPU"))
 
             status_pill.remove_css_class("warn")
             status_pill.remove_css_class("muted")
@@ -5268,47 +5281,6 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     pal_row.append(pb)
                 body_box.append(pal_row)
 
-                _section_lbl("GAMING & STEAMOS MODE")
-                ntsync_ok = os.path.exists("/dev/ntsync")
-                gpu_ok = os.path.exists("/dev/nvidiactl")
-                gm_ref = 0
-                try:
-                    _gm_p = Path.home() / ".aither" / "gaming-gpu-handoff.json"
-                    if _gm_p.exists():
-                        gm_ref = int(json.loads(_gm_p.read_text(encoding="utf-8")).get("refcount", 0))
-                except Exception:
-                    gm_ref = 0
-                gm_status = (
-                    f"dGPU: {'NVIDIA Ready' if gpu_ok else 'iGPU'} · "
-                    f"ntsync: {'ON' if ntsync_ok else 'OFF'} · "
-                    f"VRAM Handoff: {'ACTIVE' if gm_ref > 0 else 'Ready'}"
-                )
-                gm_lbl = Gtk.Label(label=gm_status)
-                gm_lbl.set_xalign(0.0)
-                gm_lbl.add_css_class("cc-sub")
-                body_box.append(gm_lbl)
-
-                gm_launch_btn = Gtk.Button(label="󰊗  Launch SteamOS Game Mode (Gamescope)")
-                gm_launch_btn.add_css_class("cc-pill")
-                gm_launch_btn.add_css_class("accent")
-                gm_launch_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-gamemode")]), _hide_window()))
-                body_box.append(gm_launch_btn)
-
-                gm_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
-                gm_grid.set_column_homogeneous(True)
-                gm_apps = [
-                    ("Steam", [_resolve_bin("awnix-apps"), "launch", "com.valvesoftware.Steam"]),
-                    ("Heroic (Epic/GOG)", [_resolve_bin("awnix-apps"), "launch", "com.heroicgameslauncher.hgl"]),
-                    ("Moonlight (5090)", [_resolve_bin("awnix-apps"), "launch", "com.moonlight_stream.Moonlight"]),
-                    ("ProtonUp-Qt", [_resolve_bin("awnix-apps"), "launch", "net.davidotek.pupgui2"]),
-                ]
-                for gi, (glbl, gcmd) in enumerate(gm_apps):
-                    gb = Gtk.Button(label=glbl)
-                    gb.add_css_class("cc-pill")
-                    gb.connect("clicked", lambda _b, _c=gcmd: (_launch_detached(_c), _hide_window()))
-                    gm_grid.attach(gb, gi % 2, gi // 2, 1, 1)
-                body_box.append(gm_grid)
-
                 _section_lbl("MICROSEC SHIELD")
                 ms = hw.get("microsec") or read_microsec_shield_fast()
                 ms_lbl = Gtk.Label(label=str(ms.get("label") or "Pending · 0 rules"))
@@ -5358,6 +5330,52 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     qb.connect("clicked", lambda _b, _c=cmd: (_launch_detached(_c), _hide_window()))
                     qgrid.attach(qb, i % 2, i // 2, 1, 1)
                 body_box.append(qgrid)
+
+            elif cur == "gaming":
+                _section_lbl("STEAMOS GAME MODE")
+                ntsync_ok = os.path.exists("/dev/ntsync")
+                gpu_ok = os.path.exists("/dev/nvidiactl")
+                gm_ref = 0
+                yielded_units = []
+                try:
+                    _gm_p = Path.home() / ".aither" / "gaming-gpu-handoff.json"
+                    if _gm_p.exists():
+                        _gm_d = json.loads(_gm_p.read_text(encoding="utf-8"))
+                        gm_ref = int(_gm_d.get("refcount", 0))
+                        yielded_units = list(_gm_d.get("yielded_units") or [])
+                except Exception:
+                    gm_ref = 0
+                gm_status = (
+                    f"dGPU: {'RTX 5070 Ready' if gpu_ok else 'iGPU'} · "
+                    f"Kernel ntsync: {'ON' if ntsync_ok else 'OFF'} · "
+                    f"VRAM Handoff: {'ACTIVE (' + str(len(yielded_units)) + ' yielded)' if gm_ref > 0 else 'Ready'}"
+                )
+                gm_lbl = Gtk.Label(label=gm_status)
+                gm_lbl.set_xalign(0.0)
+                gm_lbl.add_css_class("cc-sub")
+                body_box.append(gm_lbl)
+
+                gm_launch_btn = Gtk.Button(label="Launch SteamOS Game Mode (Gamescope)")
+                gm_launch_btn.add_css_class("cc-pill")
+                gm_launch_btn.add_css_class("accent")
+                gm_launch_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-gamemode")]), _hide_window()))
+                body_box.append(gm_launch_btn)
+
+                _section_lbl("LAUNCHERS & STREAMING")
+                gm_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                gm_grid.set_column_homogeneous(True)
+                gm_apps = [
+                    ("Steam", [_resolve_bin("awnix-apps"), "launch", "com.valvesoftware.Steam"]),
+                    ("Heroic (Epic / GOG)", [_resolve_bin("awnix-apps"), "launch", "com.heroicgameslauncher.hgl"]),
+                    ("Moonlight (5090 Stream)", [_resolve_bin("awnix-apps"), "launch", "com.moonlight_stream.Moonlight"]),
+                    ("ProtonUp-Qt (GE-Proton)", [_resolve_bin("awnix-apps"), "launch", "net.davidotek.pupgui2"]),
+                ]
+                for gi, (glbl, gcmd) in enumerate(gm_apps):
+                    gb = Gtk.Button(label=glbl)
+                    gb.add_css_class("cc-pill")
+                    gb.connect("clicked", lambda _b, _c=gcmd: (_launch_detached(_c), _hide_window()))
+                    gm_grid.attach(gb, gi % 2, gi // 2, 1, 1)
+                body_box.append(gm_grid)
 
             if vadj is not None and prev_scroll_y > 0:
                 GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
@@ -5442,6 +5460,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 Gdk.KEY_2: "bluetooth",
                 Gdk.KEY_3: "audio",
                 Gdk.KEY_4: "display",
+                Gdk.KEY_5: "gaming",
             }
             if keyval in tab_keys:
                 state["active_tab"] = tab_keys[keyval]
