@@ -399,3 +399,134 @@ test("pins + ink verbs: an approved phone can push a pin; the pairing gate still
   assert.deepEqual(pushed, ["https://youtu.be/dQw4w9WgXcQ"]);
   link.closeAll();
 });
+
+test("zero-account offline LAN QR pairing: pairs with body.pub + Ed25519 sig + single-use code when Identity is unreachable, persists trustMode local-qr, and fails open on reconnect", async () => {
+  const k = phoneKey();
+  const thief = phoneKey();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "phone-link-localqr-"));
+  let identityMode = "offline-throw";
+  const makeLink = () => createPhoneLink({
+    dataDir,
+    deskId: () => DESK,
+    deskName: "awnix0",
+    enrollment: async () => {
+      if (identityMode === "offline-throw") throw new Error("ENETUNREACH idp.aitherium.com");
+      if (identityMode === "unknown") return { status: "unknown", error: "not cloud-enrolled" };
+      if (identityMode === "removed") return { status: "removed" };
+      return { status: "unknown" };
+    },
+    approve: async () => false,
+    actions: {
+      state: async () => ({ ok: true, mode: "local" }),
+      "phone.apps.sync": async (a) => ({ ok: true, got: (a.apps || []).length }),
+    },
+  });
+
+  const link = makeLink();
+  const meshInfo = await link.ensureMesh({
+    host: "127.0.0.1",
+    port: 0,
+    ifaces: {
+      wlp192s0: [{ family: "IPv4", address: "192.168.1.241", internal: false }],
+      podman0: [{ family: "IPv4", address: "10.88.0.1", internal: false }],
+      tailscale0: [{ family: "IPv4", address: "100.64.0.3", internal: false }],
+    },
+  });
+  assert.equal(meshInfo.listening, true);
+  assert.deepEqual(meshInfo.lanAddrs, ["192.168.1.241"]);
+  assert.equal(meshInfo.meshAddr, "100.64.0.3");
+  const port = meshInfo.port;
+
+  try {
+    // 1. Unpinned request without QR pairing is still strictly rejected (403)
+    const unpinnedHello = await meshCall(port, "/link/hello", { header: hello(k, "phone-local-1"), body: { pub: k.pub } });
+    assert.equal(unpinnedHello.status, 403);
+
+    const issued = link.issuePairCode({ ttlMs: 60_000 });
+
+    // 2. Malformed pub is rejected with 400 and does NOT consume the QR code
+    const badPub = await meshCall(port, "/link/pair-qr", {
+      header: hello(k, "phone-local-1"),
+      body: { code: issued.code, pub: "not-a-valid-key", model: "Pixel 10 Pro" },
+    });
+    assert.equal(badPub.status, 400);
+    assert.ok(link.pairCodeStatus(), "malformed pub must not consume pair code");
+
+    // 3. Wrong code is rejected with 403
+    const badCode = await meshCall(port, "/link/pair-qr", {
+      header: hello(k, "phone-local-1"),
+      body: { code: "000000000000000000000000", pub: k.pub, model: "Pixel 10 Pro" },
+    });
+    assert.equal(badCode.status, 403);
+
+    // 4. Wrong signature for the presented pub is rejected with 401 and does NOT consume the QR code
+    const badSig = await meshCall(port, "/link/pair-qr", {
+      header: hello(thief, "phone-local-1"),
+      body: { code: issued.code, pub: k.pub, model: "Pixel 10 Pro" },
+    });
+    assert.equal(badSig.status, 401);
+    assert.ok(link.pairCodeStatus(), "bad sig must not burn the active QR code");
+
+    // 5. Valid offline local-QR pair succeeds with Identity throwing/unreachable
+    const paired = await meshCall(port, "/link/pair-qr", {
+      header: hello(k, "phone-local-1"),
+      body: { code: issued.code, pub: k.pub, model: "Pixel 10 Pro" },
+    });
+    assert.equal(paired.status, 200);
+    assert.equal(paired.body.state, "approved");
+    assert.equal(paired.body.trust_mode, "local-qr");
+    assert.equal(paired.body.screen_path, "/link/screen");
+
+    // Verify phones.json persisted trustMode: "local-qr" with mode 0600
+    const pinRow = link.pinned()["phone-local-1"];
+    assert.equal(pinRow.pub, k.pub);
+    assert.equal(pinRow.model, "Pixel 10 Pro");
+    assert.equal(pinRow.trustMode, "local-qr");
+    const phonesFile = path.join(dataDir, "phone-link", "phones.json");
+    assert.equal(fs.statSync(phonesFile).mode & 0o777, 0o600);
+
+    // 6. Single-use: replaying the same code fails with 403
+    const replayCode = await meshCall(port, "/link/pair-qr", {
+      header: hello(k, "phone-local-1"),
+      body: { code: issued.code, pub: k.pub, model: "Pixel 10 Pro" },
+    });
+    assert.equal(replayCode.status, 403);
+
+    // 7. Immediate /link/do works on the established session
+    const doOk = await meshCall(port, "/link/do", {
+      header: hello(k, "phone-local-1"),
+      body: { action: "phone.apps.sync", args: { apps: [{ pkg: "com.whatsapp", label: "WhatsApp" }] } },
+    });
+    assert.equal(doOk.status, 200);
+    assert.equal(doOk.body.got, 1);
+  } finally {
+    link.closeAll();
+  }
+
+  // 8. After restart, local-qr pinned phone stays fail-open when Identity returns unknown/offline
+  identityMode = "unknown";
+  const restarted = makeLink();
+  const port2 = await restarted.openMesh("127.0.0.1", 0);
+  try {
+    const hi = await meshCall(port2, "/link/hello", { header: hello(k, "phone-local-1") });
+    assert.equal(hi.status, 200);
+    assert.equal(hi.body.state, "approved");
+    const st = await meshCall(port2, "/link/do", { header: hello(k, "phone-local-1"), body: { action: "state" } });
+    assert.equal(st.status, 200);
+    assert.equal(st.body.mode, "local");
+  } finally {
+    restarted.closeAll();
+  }
+
+  // 9. Explicit Identity status === "removed" still unpins and rejects with 403
+  identityMode = "removed";
+  const revoked = makeLink();
+  const port3 = await revoked.openMesh("127.0.0.1", 0);
+  try {
+    const gone = await meshCall(port3, "/link/hello", { header: hello(k, "phone-local-1") });
+    assert.equal(gone.status, 403);
+    assert.deepEqual(revoked.pinned(), {});
+  } finally {
+    revoked.closeAll();
+  }
+});

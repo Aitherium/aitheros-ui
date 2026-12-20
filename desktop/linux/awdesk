@@ -36,6 +36,8 @@ Usage:
   awdesk decisions | cards [--json]
                               Open native Decisions Inbox (or print JSON from :47931)
   awdesk fleet [--json]       Open Fleet Control window (or print /fleet/status JSON)
+  awdesk phone [open|status|qr|apps|launch <pkg>]
+                              Control Aither Virtual Phone Twin & Phone Link (:47931 / :47938)
   awdesk speak <text...>      Speak a message through the Desk avatar / AitherVoice
   awdesk start [args...]      Launch the Electron binary directly (e.g. --background)
   awdesk --help | -h          Show this help
@@ -196,6 +198,143 @@ PY
             exit $?
         fi
         _launch_gui
+        ;;
+    phone)
+        shift || true
+        sub="${1:-open}"
+        case "$sub" in
+            open)
+                shift || true
+                if _bridge_alive; then
+                    _bridge_call POST /phone/open '{}'
+                    exit $?
+                fi
+                _launch_gui
+                ;;
+            status)
+                shift || true
+                want_json=0
+                [ "${1:-}" = "--json" ] && want_json=1
+                python3 - "$AWDESK_BRIDGE_URL" "$want_json" <<'PY'
+import json, sys, urllib.request
+
+base, want_json = sys.argv[1].rstrip("/"), sys.argv[2] == "1"
+try:
+    with urllib.request.urlopen(base + "/phone/status", timeout=2.5) as r:
+        data = json.loads(r.read().decode("utf-8"))
+except Exception as exc:
+    if want_json:
+        print(json.dumps({"ok": False, "status": "offline", "error": str(exc)}))
+    else:
+        print(f"awdesk phone: offline ({base})")
+    sys.exit(1)
+
+if want_json:
+    print(json.dumps(data, indent=2))
+    sys.exit(0)
+
+lans = ",".join(data.get("lanAddrs") or []) or "none"
+mesh = data.get("meshAddr") or "none"
+port = data.get("port") or 47938
+listening = "listening" if data.get("meshListening") else "stopped"
+print(
+    f"awdesk phone: status={data.get('status')} model={data.get('model')} "
+    f"| mirror={data.get('mirrorState')} | apps={data.get('appsCount', 0)} "
+    f"| notifications={data.get('notificationsCount', 0)} "
+    f"| link={listening} ({lans}; mesh={mesh}; port={port})"
+)
+PY
+                exit $?
+                ;;
+            qr)
+                shift || true
+                want_json=0
+                refresh=0
+                for a in "$@"; do
+                    [ "$a" = "--json" ] && want_json=1
+                    [ "$a" = "--refresh" ] && refresh=1
+                done
+                route="/phone/qr"
+                [ "$refresh" = "1" ] && route="/phone/qr?refresh=1"
+                raw="$(_bridge_call POST "$route" '{}')" || exit $?
+                if [ "$want_json" = "1" ]; then
+                    printf '%s\n' "$raw"
+                    exit 0
+                fi
+                python3 - "$raw" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+lans = ",".join(d.get("lanAddrs") or []) or "none"
+print(f"Phone Link QR ({d.get('deskName') or d.get('deskId')}):")
+print(f"  URI:   {d.get('uri') or d.get('text')}")
+print(f"  Code:  {d.get('code')}")
+print(f"  LAN:   {lans}  Mesh: {d.get('meshAddr') or 'none'}  Port: {d.get('port', 47938)}")
+PY
+                exit 0
+                ;;
+            apps)
+                shift || true
+                want_json=0
+                refresh=0
+                for a in "$@"; do
+                    [ "$a" = "--json" ] && want_json=1
+                    [ "$a" = "--refresh" ] && refresh=1
+                done
+                route="/phone/apps"
+                [ "$refresh" = "1" ] && route="/phone/apps?refresh=1"
+                raw="$(_bridge_call GET "$route")" || exit $?
+                if [ "$want_json" = "1" ]; then
+                    printf '%s\n' "$raw"
+                    exit 0
+                fi
+                python3 - "$raw" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+apps = d.get("apps") or []
+if not apps:
+    print("No synced phone apps cached yet.")
+    sys.exit(0)
+for a in apps:
+    print(f"{a.get('label', a.get('pkg'))}\t{a.get('pkg')}\t[{a.get('category', 'other')}]")
+PY
+                exit 0
+                ;;
+            launch)
+                shift || true
+                pkg="${1:-}"
+                if [ -z "$pkg" ]; then
+                    echo "Usage: awdesk phone launch <android.package.name>" >&2
+                    exit 2
+                fi
+                payload="$(python3 - "$pkg" <<'PY'
+import json, sys
+print(json.dumps({"pkg": sys.argv[1], "openPanel": True}))
+PY
+)"
+                if ! _bridge_alive; then
+                    desk_bin="$(_find_desk_bin || true)"
+                    if [ -n "$desk_bin" ]; then
+                        nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+                        i=0
+                        while [ "$i" -lt 25 ]; do
+                            _bridge_alive && break
+                            sleep 0.2
+                            i=$((i + 1))
+                        done
+                    fi
+                fi
+                _bridge_call POST /phone/app/open "$payload"
+                exit $?
+                ;;
+            -h|--help|help)
+                echo "Usage: awdesk phone [open|status [--json]|qr [--refresh] [--json]|apps [--refresh] [--json]|launch <pkg>]"
+                exit 0
+                ;;
+            *)
+                echo "awdesk phone: unknown subcommand '$sub' (expected: open|status|qr|apps|launch <pkg>)" >&2
+                exit 2
+                ;;
+        esac
         ;;
     speak)
         shift || true

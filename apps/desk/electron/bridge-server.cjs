@@ -680,6 +680,9 @@ function createBridgeServer({
   // Switchable Encasing OS Shell (Win32 SHAppBarMessage / Wayland layer-shell):
   // GET /shell/status, POST /shell/on | /shell/off | /shell/toggle.
   shellHandler = null,
+  // Phone Link / Virtual Phone Twin loopback sync API (`/phone/*` + WS `/phone/stream`).
+  phoneHandler = null,
+  phoneStreamUpgrade = null,
   // Fairy Fly-Over Active-Context Reading:
   // GET /orb/context (cached active context), POST /orb/read-context (fly + UIA snapshot).
   orbContextHandler = null,
@@ -1078,6 +1081,118 @@ function createBridgeServer({
           if (response.headersSent) return;
           const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
           response.writeHead(status, { "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
+        });
+      return;
+    }
+
+    if (request.url === "/phone" || request.url.startsWith("/phone/") || request.url.startsWith("/phone?")) {
+      if (!deskOriginAllowed(origin)) {
+        response.writeHead(403);
+        response.end();
+        return;
+      }
+      const cors = origin
+        ? { "access-control-allow-origin": origin, vary: "Origin" }
+        : {};
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...cors,
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type",
+        });
+        response.end();
+        return;
+      }
+      if (phoneHandler == null) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "phone link unavailable" }));
+        return;
+      }
+      const parsedUrl = new URL(request.url, "http://127.0.0.1");
+      const sub = parsedUrl.pathname.slice("/phone".length).replace(/^\/+/, "");
+      const allowedMethods = {
+        status: ["GET"],
+        open: ["POST"],
+        qr: ["GET", "POST"],
+        apps: ["GET"],
+        "app/open": ["POST"],
+        notifications: ["GET"],
+        action: ["POST"],
+        "pin-desktop": ["POST"],
+        snapshot: ["GET"],
+      }[sub];
+      if (!allowedMethods) {
+        response.writeHead(404, { ...cors, "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: `unknown phone route "/phone/${sub}"` }));
+        return;
+      }
+      if (!allowedMethods.includes(request.method)) {
+        response.writeHead(405, { ...cors, allow: allowedMethods.join(", ") });
+        response.end();
+        return;
+      }
+      const maxBytes = sub === "pin-desktop" ? 256 * 1024 : MAX_BODY_BYTES;
+      const readOptionalJson = () => new Promise((resolve, reject) => {
+        if (request.method !== "POST") return resolve({});
+        let bytes = 0;
+        const chunks = [];
+        request.on("data", (chunk) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) {
+            const err = new Error("Request body is too large");
+            err.code = "BODY_TOO_LARGE";
+            reject(err);
+            request.resume();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        request.on("end", () => {
+          if (bytes > maxBytes) return;
+          const text = Buffer.concat(chunks).toString("utf8").trim();
+          if (!text) return resolve({});
+          try {
+            const parsed = JSON.parse(text);
+            resolve(parsed && typeof parsed === "object" ? parsed : {});
+          } catch {
+            const err = new Error("Request body is not valid JSON");
+            err.code = "INVALID_JSON";
+            reject(err);
+          }
+        });
+        request.on("error", reject);
+      });
+      readOptionalJson()
+        .then((body) => phoneHandler({
+          route: sub,
+          method: request.method,
+          query: Object.fromEntries(parsedUrl.searchParams.entries()),
+          body,
+        }))
+        .then((result) => {
+          if (result && result._raw && Buffer.isBuffer(result.buffer)) {
+            response.writeHead(result.status || 200, {
+              ...cors,
+              "content-type": result.contentType || "application/octet-stream",
+              "cache-control": "no-store",
+            });
+            response.end(result.buffer);
+            return;
+          }
+          const statusCode = (result && Number.isInteger(result._status) && result._status) || 200;
+          let out = result ?? { ok: true };
+          if (out && typeof out === "object" && Object.prototype.hasOwnProperty.call(out, "_status")) {
+            out = { ...out };
+            delete out._status;
+          }
+          response.writeHead(statusCode, { ...cors, "content-type": "application/json", "cache-control": "no-store" });
+          response.end(JSON.stringify(out));
+        })
+        .catch((error) => {
+          if (response.headersSent) return;
+          const status = error?.code === "BODY_TOO_LARGE" ? 413 : error?.code === "INVALID_JSON" ? 400 : 500;
+          response.writeHead(status, { ...cors, "content-type": "application/json" });
           response.end(JSON.stringify({ ok: false, error: error?.message || String(error) }));
         });
       return;
@@ -2122,6 +2237,25 @@ function createBridgeServer({
   }
 
   const server = http.createServer((request, response) => handleRequest(request, response, null));
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = String(req.url || "").split("?")[0];
+    if (
+      pathname === "/phone/stream"
+      && typeof phoneStreamUpgrade === "function"
+      && hostAllowed(req.headers.host, null)
+      && deskOriginAllowed(req.headers.origin)
+    ) {
+      Promise.resolve(phoneStreamUpgrade(req, socket, head)).catch(() => {
+        try { socket.destroy(); } catch { /* gone */ }
+      });
+      return;
+    }
+    try {
+      const code = pathname === "/phone/stream" ? "403 Forbidden" : "404 Not Found";
+      socket.write(`HTTP/1.1 ${code}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+    } catch { /* gone */ }
+  });
 
   return {
     getLastStateEvent: () => lastStateEvent,

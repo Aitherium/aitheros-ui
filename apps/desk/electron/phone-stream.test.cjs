@@ -223,3 +223,141 @@ test("POST /link/pair-qr pairs an enrolled phone over Wi-Fi/LAN with a single-us
     link.closeAll();
   }
 });
+
+test("apps.list + apps.sync persist to mode-600 apps-cache.json and Desktop Anywhere viewer WS receives config+keyframe and forwards input", async () => {
+  const k = phoneKey();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "phone-stream-apps-"));
+  const http = require("node:http");
+  const hub = createPhoneStreamHub({ dataDir });
+  const link = createPhoneLink({
+    dataDir,
+    deskId: () => DESK,
+    deskName: "awnix0",
+    enrollment: async () => ({ status: "unknown", error: "offline" }),
+    approve: async () => false,
+    actions: { state: async () => ({ ok: true }) },
+    onUpgrade: (req, socket, head, ctx) => hub.handleUpgrade(req, socket, head, ctx),
+  });
+
+  const viewerServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  viewerServer.on("upgrade", (req, socket, head) => hub.handleViewerUpgrade(req, socket, head));
+  await new Promise((resolve) => viewerServer.listen(0, "127.0.0.1", resolve));
+  const viewerPort = viewerServer.address().port;
+
+  const port = await link.openMesh("127.0.0.1", 0);
+  const sockets = [];
+  const waitFor = async (pred, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+  };
+
+  try {
+    // Pair offline zero-account via body.pub
+    const issued = link.issuePairCode({ ttlMs: 60_000 });
+    const pairRes = await fetch(`http://127.0.0.1:${port}/link/pair-qr`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-aither-device-hello": makeHello(k, "phone-local-ws") },
+      body: JSON.stringify({ code: issued.code, pub: k.pub, model: "Pixel 10 Pro Fold" }),
+    });
+    assert.equal(pairRes.status, 200);
+
+    // Connect phone over WS /link/screen
+    const phoneWs = await openRawWs(port, { hello: makeHello(k, "phone-local-ws") });
+    sockets.push(phoneWs.sock);
+    assert.equal(phoneWs.status, 101);
+
+    const phoneReceived = [];
+    const phoneParser = createWsParser(({ opcode, payload }) => {
+      if (opcode === 0x1) phoneReceived.push(JSON.parse(payload.toString("utf8")));
+    });
+    phoneWs.sock.on("data", phoneParser);
+    if (phoneWs.rest.length) phoneParser(phoneWs.rest);
+
+    // Phone sends hello -> PC automatically asks for apps.list
+    phoneWs.sock.write(encodeClientWsFrame(0x1, JSON.stringify({
+      kind: "hello",
+      model: "Pixel 10 Pro Fold",
+      width: 1080,
+      height: 2340,
+      capabilities: { screen: true, control: true, notifications: true, apps: true },
+    })));
+    await waitFor(() => phoneReceived.some((m) => m.kind === "apps.list"));
+    assert.ok(phoneReceived.some((m) => m.kind === "apps.list"), "PC should send apps.list after hello");
+
+    // Phone replies with apps.sync (including one malformed package that must be filtered out)
+    const tinyPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+    phoneWs.sock.write(encodeClientWsFrame(0x1, JSON.stringify({
+      kind: "apps.sync",
+      apps: [
+        { pkg: "com.whatsapp", label: "WhatsApp", category: "messaging", iconB64: tinyPngB64 },
+        { pkg: "com.spotify.music", label: "Spotify", category: "media", iconB64: "" },
+        { pkg: "../evil;rm -rf", label: "Bad", category: "other" },
+      ],
+    })));
+    await waitFor(() => hub.listApps("phone-local-ws").apps.length === 2);
+
+    const listed = hub.listApps("phone-local-ws");
+    assert.deepEqual(listed.apps.map((a) => a.pkg), ["com.spotify.music", "com.whatsapp"]);
+    assert.equal(listed.apps[1].iconB64, tinyPngB64);
+
+    // Verify mode-600 disk cache + reload in a brand-new hub instance
+    const cacheFile = path.join(dataDir, "phone-link", "apps-cache.json");
+    assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
+    const reloadedHub = createPhoneStreamHub({ dataDir });
+    assert.deepEqual(reloadedHub.listApps().apps.map((a) => a.pkg), ["com.spotify.music", "com.whatsapp"]);
+
+    // Phone sends H.264 SPS/PPS config + IDR keyframe + JPEG snapshot
+    const sps = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f]);
+    const idr = Buffer.from([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+    phoneWs.sock.write(encodeClientWsFrame(0x2, encodeVideoPacket({ config: true, key: false, pts: 10, width: 1080, height: 2340, data: sps })));
+    phoneWs.sock.write(encodeClientWsFrame(0x2, encodeVideoPacket({ config: false, key: true, pts: 20, width: 1080, height: 2340, data: idr })));
+    phoneWs.sock.write(encodeClientWsFrame(0x1, JSON.stringify({
+      kind: "screen.snapshot",
+      jpegB64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+      width: 1080,
+      height: 2340,
+    })));
+    await waitFor(() => {
+      const snap = hub.latestSnapshot();
+      return snap.hasConfig && snap.hasKeyframe && snap.hasImage;
+    });
+
+    const snap = hub.latestSnapshot();
+    assert.equal(snap.available, true);
+    assert.equal(snap.mime, "image/jpeg");
+    assert.deepEqual(Buffer.from(snap.h264ConfigB64, "base64"), sps);
+    assert.deepEqual(Buffer.from(snap.keyframeB64, "base64"), idr);
+
+    // Desktop Anywhere browser viewer connects to WS relay: immediately gets session + config + IDR
+    const viewerWs = await openRawWs(viewerPort, { path: "/phone/stream" });
+    sockets.push(viewerWs.sock);
+    assert.equal(viewerWs.status, 101);
+
+    const viewerText = [];
+    const viewerBin = [];
+    const viewerParser = createWsParser(({ opcode, payload }) => {
+      if (opcode === 0x1) viewerText.push(JSON.parse(payload.toString("utf8")));
+      else if (opcode === 0x2) viewerBin.push(parseVideoPacket(payload));
+    });
+    viewerWs.sock.on("data", viewerParser);
+    if (viewerWs.rest.length) viewerParser(viewerWs.rest);
+
+    await waitFor(() => viewerText.some((m) => m.kind === "session") && viewerBin.length >= 2);
+    assert.equal(viewerBin[0].config, true);
+    assert.equal(viewerBin[1].key, true);
+
+    // Viewer sends open-app + touch over WS relay -> phone receives them!
+    viewerWs.sock.write(encodeClientWsFrame(0x1, JSON.stringify({ kind: "open-app", pkg: "com.whatsapp" })));
+    viewerWs.sock.write(encodeClientWsFrame(0x1, JSON.stringify({ kind: "touch", action: 0, x: 300, y: 600 })));
+    await waitFor(() => phoneReceived.some((m) => m.kind === "open-app" && m.pkg === "com.whatsapp")
+      && phoneReceived.some((m) => m.kind === "touch" && m.x === 300));
+    assert.ok(phoneReceived.some((m) => m.kind === "open-app" && m.pkg === "com.whatsapp"));
+    assert.ok(phoneReceived.some((m) => m.kind === "touch" && m.x === 300 && m.y === 600));
+  } finally {
+    for (const s of sockets) try { s.destroy(); } catch { /* ignore */ }
+    hub.closeAll();
+    link.closeAll();
+    if (typeof viewerServer.closeAllConnections === "function") viewerServer.closeAllConnections();
+    viewerServer.close();
+  }
+});

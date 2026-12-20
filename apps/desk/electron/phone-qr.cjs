@@ -346,9 +346,11 @@ function makeAitherPairQr({ deskId, deskName = "", addrs = [], meshAddr = "", po
     deskId: String(deskId || ""),
     deskName: String(deskName || ""),
     addrs: cleanAddrs,
+    lanAddrs: cleanAddrs,
     meshAddr: String(meshAddr || ""),
     port: Number(port) || 47938,
     code: String(code || ""),
+    uri: text,
     text,
     qrDataUrl: encodeQrSvg(text),
   };

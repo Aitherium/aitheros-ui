@@ -19,17 +19,129 @@
  *       [11..12] uint16 height (big-endian)
  *       [13..]  bytes   raw H.264 Annex-B NAL payload
  *   - Phone -> PC text JSON frames:
- *       hello | screen-state | notify.push | notify.removed | notify.sync | clipboard
+ *       hello | screen-state | notify.push | notify.removed | notify.sync | clipboard | apps.sync | screen.snapshot
  *   - PC -> Phone text JSON frames:
  *       screen.start | screen.stop | touch | scroll | key | text | clipboard |
- *       back | home | recents | notifications | rotate | power | open-app | notify.cmd
+ *       back | home | recents | notifications | rotate | power | open-app | notify.cmd | apps.list
  */
 
 const nodeCrypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const VIDEO_HEADER_BYTES = 13;
+const PKG_RE = /^[A-Za-z][A-Za-z0-9_.]*$/;
+const B64_RE = /^[A-Za-z0-9+/=]+$/;
+const MAX_APPS = 300;
+const MAX_ICON_B64 = 96 * 1024;
+const MAX_VIEWER_BACKPRESSURE = 512 * 1024;
+
+function normalizeAppEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const pkg = String(raw.pkg || raw.packageName || "").trim().slice(0, 160);
+  if (!PKG_RE.test(pkg)) return null;
+  const fallbackLabel = pkg.split(".").pop() || pkg;
+  // eslint-disable-next-line no-control-regex -- strip control chars from display label
+  const rawLabel = String(raw.label || raw.name || fallbackLabel).replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  const label = rawLabel || fallbackLabel;
+  const category = String(raw.category || "other").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "other";
+  let iconB64 = "";
+  if (typeof raw.iconB64 === "string" && raw.iconB64) {
+    const stripped = raw.iconB64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+    if (stripped.length <= MAX_ICON_B64 && B64_RE.test(stripped)) iconB64 = stripped;
+  }
+  return { pkg, label, category, iconB64 };
+}
+
+function normalizeAppsList(list) {
+  if (!Array.isArray(list)) return [];
+  const byPkg = new Map();
+  for (const item of list) {
+    const norm = normalizeAppEntry(item);
+    if (!norm) continue;
+    byPkg.set(norm.pkg, norm);
+    if (byPkg.size >= MAX_APPS) break;
+  }
+  return [...byPkg.values()].sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+}
+
+/** Persistent mode-600 phone app drawer cache (`<dataDir>/phone-link/apps-cache.json`). */
+class AppsCacheStore {
+  constructor(file) {
+    this.file = file || "";
+    this.data = this._load();
+  }
+
+  _load() {
+    if (!this.file) return { lastDeviceId: "", byDevice: {} };
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.byDevice && typeof parsed.byDevice === "object") {
+        const byDevice = {};
+        for (const [id, entry] of Object.entries(parsed.byDevice)) {
+          if (!entry || typeof entry !== "object") continue;
+          byDevice[id] = {
+            deviceId: String(entry.deviceId || id),
+            model: String(entry.model || "Phone").slice(0, 60),
+            source: String(entry.source || "cache"),
+            updatedAt: Number(entry.updatedAt) || 0,
+            apps: normalizeAppsList(entry.apps),
+          };
+        }
+        return { lastDeviceId: String(parsed.lastDeviceId || ""), byDevice };
+      }
+    } catch { /* no cache yet */ }
+    return { lastDeviceId: "", byDevice: {} };
+  }
+
+  _save() {
+    if (!this.file) return;
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const tmp = `${this.file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
+    } catch { /* best-effort persistence */ }
+  }
+
+  set(deviceId, rawApps, { model = "Phone", source = "phone", updatedAt = Date.now() } = {}) {
+    const id = String(deviceId || "_default").slice(0, 96);
+    const apps = normalizeAppsList(rawApps);
+    this.data.byDevice[id] = {
+      deviceId: id,
+      model: String(model || "Phone").slice(0, 60),
+      source: String(source || "phone"),
+      updatedAt: Number(updatedAt) || Date.now(),
+      apps,
+    };
+    this.data.lastDeviceId = id;
+    this._save();
+    return this.data.byDevice[id];
+  }
+
+  get(deviceId = "") {
+    const id = String(deviceId || "").trim();
+    if (id && this.data.byDevice[id]) return this.data.byDevice[id];
+    if (this.data.lastDeviceId && this.data.byDevice[this.data.lastDeviceId]) {
+      return this.data.byDevice[this.data.lastDeviceId];
+    }
+    const first = Object.values(this.data.byDevice)[0];
+    return first || { deviceId: "", model: "", source: "none", updatedAt: 0, apps: [] };
+  }
+
+  clear(deviceId) {
+    const id = String(deviceId || "").trim();
+    if (!id || !this.data.byDevice[id]) return false;
+    delete this.data.byDevice[id];
+    if (this.data.lastDeviceId === id) {
+      this.data.lastDeviceId = Object.keys(this.data.byDevice)[0] || "";
+    }
+    this._save();
+    return true;
+  }
+}
 
 function wsAcceptKey(clientKey) {
   return nodeCrypto.createHash("sha1").update(String(clientKey || "").trim() + WS_GUID).digest("base64");
@@ -203,16 +315,26 @@ function rejectUpgrade(socket, status, reason) {
  * Live zero-ADB phone stream & control hub.
  */
 function createPhoneStreamHub({
+  dataDir = "",
   onEvent = () => {},
   onNotifyPush = () => {},
   onNotifyRemoved = () => {},
   onNotifySync = () => {},
+  onAppsSync = () => {},
   onChange = () => {},
   now = () => Date.now(),
 } = {}) {
-  /** deviceId -> { deviceId, model, transport, socket, connectedAt, lastSeenAt, live, width, height, capabilities, send } */
+  /** deviceId -> { deviceId, model, transport, socket, connectedAt, lastSeenAt, live, width, height, capabilities } */
   const peers = new Map();
+  /** Desktop Anywhere browser viewer WebSocket sockets */
+  const viewers = new Set();
+  const appsStore = new AppsCacheStore(dataDir ? path.join(dataDir, "phone-link", "apps-cache.json") : "");
   let activeDeviceId = "";
+  let frameSeq = 0;
+  let lastConfig = null; // { data: Buffer, width, height, pts, deviceId, at }
+  let lastKeyframe = null; // { data: Buffer, width, height, pts, deviceId, at }
+  let lastJpeg = null; // { data: Buffer, mime, width, height, deviceId, at }
+  let externalMeta = { deviceId: "", model: "", state: "stopped", width: 0, height: 0 };
 
   function activePeer(deviceId = "") {
     if (deviceId && peers.has(deviceId)) return peers.get(deviceId);
@@ -221,8 +343,50 @@ function createPhoneStreamHub({
     return first || null;
   }
 
+  function broadcastViewerText(obj) {
+    if (!viewers.size) return;
+    const frame = encodeWsFrame(0x1, JSON.stringify(obj));
+    for (const sock of [...viewers]) {
+      if (sock.destroyed) { viewers.delete(sock); continue; }
+      if (sock.writableLength > MAX_VIEWER_BACKPRESSURE) continue;
+      try { sock.write(frame); } catch { viewers.delete(sock); }
+    }
+  }
+
+  function broadcastViewerBinary(packetBuf, { critical = false } = {}) {
+    if (!viewers.size) return;
+    const frame = encodeWsFrame(0x2, packetBuf);
+    for (const sock of [...viewers]) {
+      if (sock.destroyed) { viewers.delete(sock); continue; }
+      if (!critical && sock.writableLength > MAX_VIEWER_BACKPRESSURE) continue;
+      try { sock.write(frame); } catch { viewers.delete(sock); }
+    }
+  }
+
+  function recordVideoPacket(pkt, deviceId = "") {
+    frameSeq += 1;
+    const at = now();
+    const rawBuf = Buffer.isBuffer(pkt.data) ? pkt.data : Buffer.from(pkt.data || []);
+    const wireBuf = encodeVideoPacket({
+      config: Boolean(pkt.config),
+      key: Boolean(pkt.key),
+      pts: pkt.pts,
+      width: pkt.width,
+      height: pkt.height,
+      data: rawBuf,
+    });
+    if (pkt.config) {
+      lastConfig = { data: rawBuf, wire: wireBuf, width: pkt.width || 0, height: pkt.height || 0, pts: pkt.pts || 0, deviceId, at };
+    }
+    if (pkt.key) {
+      lastKeyframe = { data: rawBuf, wire: wireBuf, width: pkt.width || 0, height: pkt.height || 0, pts: pkt.pts || 0, deviceId, at };
+    }
+    broadcastViewerBinary(wireBuf, { critical: Boolean(pkt.config || pkt.key) });
+  }
+
   function status() {
     const p = activePeer();
+    const cachedApps = appsStore.get(p ? p.deviceId : "");
     if (!p) {
       return {
         connected: false,
@@ -233,7 +397,10 @@ function createPhoneStreamHub({
         transport: "",
         width: 0,
         height: 0,
-        capabilities: { screen: false, control: false, notifications: false },
+        appsCount: cachedApps.apps.length,
+        frameSeq,
+        viewers: viewers.size,
+        capabilities: { screen: false, control: false, notifications: false, apps: false },
       };
     }
     return {
@@ -245,6 +412,9 @@ function createPhoneStreamHub({
       transport: p.transport,
       width: p.width,
       height: p.height,
+      appsCount: cachedApps.apps.length,
+      frameSeq,
+      viewers: viewers.size,
       capabilities: { ...p.capabilities },
     };
   }
@@ -273,6 +443,142 @@ function createPhoneStreamHub({
     }
   }
 
+  function requestApps(deviceId = "") {
+    return sendControl({ kind: "apps.list" }, deviceId);
+  }
+
+  function syncApps(deviceId, rawApps, { model = "", source = "phone" } = {}) {
+    const p = activePeer(deviceId);
+    const id = String(deviceId || (p && p.deviceId) || "_default");
+    const entry = appsStore.set(id, rawApps, {
+      model: model || (p && p.model) || "Phone",
+      source,
+      updatedAt: now(),
+    });
+    broadcastViewerText({ kind: "apps.sync", deviceId: entry.deviceId, apps: entry.apps, updatedAt: entry.updatedAt });
+    onChange();
+    return entry;
+  }
+
+  function listApps(deviceId = "") {
+    const p = activePeer(deviceId);
+    const entry = appsStore.get(deviceId || (p && p.deviceId) || "");
+    return {
+      deviceId: entry.deviceId,
+      model: entry.model,
+      source: entry.source,
+      updatedAt: entry.updatedAt,
+      apps: entry.apps.map((a) => ({ ...a })),
+    };
+  }
+
+  function setSnapshotImage({ data, mime = "image/jpeg", width = 0, height = 0, deviceId = "" } = {}) {
+    let buf = null;
+    if (Buffer.isBuffer(data)) buf = data;
+    else if (typeof data === "string" && data) {
+      const cleaned = data.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+      if (cleaned && cleaned.length <= MAX_FRAME_BYTES && B64_RE.test(cleaned)) {
+        buf = Buffer.from(cleaned, "base64");
+      }
+    }
+    if (!buf || !buf.length || buf.length > MAX_FRAME_BYTES) return false;
+    const cleanMime = mime === "image/png" ? "image/png" : "image/jpeg";
+    const p = activePeer(deviceId);
+    lastJpeg = {
+      data: buf,
+      mime: cleanMime,
+      width: Number(width) || (p && p.width) || externalMeta.width || 0,
+      height: Number(height) || (p && p.height) || externalMeta.height || 0,
+      deviceId: String(deviceId || (p && p.deviceId) || externalMeta.deviceId || ""),
+      at: now(),
+    };
+    broadcastViewerText({
+      kind: "screen.snapshot",
+      mime: lastJpeg.mime,
+      width: lastJpeg.width,
+      height: lastJpeg.height,
+      imageB64: lastJpeg.data.toString("base64"),
+      updatedAt: lastJpeg.at,
+    });
+    return true;
+  }
+
+  function latestSnapshot() {
+    const p = activePeer();
+    const width = (p && p.width) || (lastKeyframe && lastKeyframe.width) || (lastJpeg && lastJpeg.width) || externalMeta.width || 0;
+    const height = (p && p.height) || (lastKeyframe && lastKeyframe.height) || (lastJpeg && lastJpeg.height) || externalMeta.height || 0;
+    const state = p ? (p.live ? "live" : "ready") : externalMeta.state;
+    const updatedAt = Math.max(
+      (lastKeyframe && lastKeyframe.at) || 0,
+      (lastJpeg && lastJpeg.at) || 0,
+      (lastConfig && lastConfig.at) || 0,
+    );
+    return {
+      ok: true,
+      available: Boolean(lastKeyframe || lastJpeg),
+      deviceId: (p && p.deviceId) || externalMeta.deviceId || (lastKeyframe && lastKeyframe.deviceId) || "",
+      model: (p && p.model) || externalMeta.model || "",
+      state,
+      live: state === "live",
+      width,
+      height,
+      frameSeq,
+      viewers: viewers.size,
+      hasConfig: Boolean(lastConfig),
+      hasKeyframe: Boolean(lastKeyframe),
+      hasImage: Boolean(lastJpeg),
+      mime: lastJpeg ? lastJpeg.mime : "",
+      updatedAt,
+      h264ConfigB64: lastConfig ? lastConfig.data.toString("base64") : "",
+      keyframeB64: lastKeyframe ? lastKeyframe.data.toString("base64") : "",
+      imageB64: lastJpeg ? lastJpeg.data.toString("base64") : "",
+    };
+  }
+
+  function latestSnapshotBuffer() {
+    if (!lastJpeg || !lastJpeg.data) return null;
+    return { buffer: lastJpeg.data, mime: lastJpeg.mime, width: lastJpeg.width, height: lastJpeg.height, updatedAt: lastJpeg.at };
+  }
+
+  /** Forward external (e.g. ADB scrcpy) video session/frames into the Desktop Anywhere relay & snapshot cache. */
+  function ingestExternalEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "session") {
+      externalMeta = {
+        ...externalMeta,
+        model: String(ev.deviceName || externalMeta.model || "Phone"),
+        width: Number(ev.width) || externalMeta.width || 1080,
+        height: Number(ev.height) || externalMeta.height || 2340,
+        state: "live",
+      };
+      broadcastViewerText({
+        kind: "session",
+        deviceId: externalMeta.deviceId,
+        model: externalMeta.model,
+        state: "live",
+        width: externalMeta.width,
+        height: externalMeta.height,
+        frameSeq,
+      });
+    } else if (ev.type === "status") {
+      externalMeta = {
+        ...externalMeta,
+        deviceId: String(ev.serial || ev.deviceId || externalMeta.deviceId || ""),
+        state: String(ev.state || "stopped"),
+      };
+      broadcastViewerText({ kind: "screen-state", live: externalMeta.state === "live", state: externalMeta.state, width: externalMeta.width, height: externalMeta.height });
+    } else if (ev.type === "frame" && ev.data) {
+      recordVideoPacket({
+        config: Boolean(ev.config),
+        key: Boolean(ev.key),
+        pts: Number(ev.pts) || 0,
+        width: externalMeta.width || 1080,
+        height: externalMeta.height || 2340,
+        data: ev.data,
+      }, externalMeta.deviceId);
+    }
+  }
+
   function startScreen(opts = {}, deviceId = "") {
     return sendControl({
       kind: "screen.start",
@@ -287,6 +593,7 @@ function createPhoneStreamHub({
     if (p) {
       p.live = false;
       onEvent({ type: "status", state: "stopped", mode: "native", deviceId: p.deviceId });
+      broadcastViewerText({ kind: "screen-state", live: false, state: "stopped", deviceId: p.deviceId });
       onChange();
     }
     return sendControl({ kind: "screen.stop" }, deviceId);
@@ -313,6 +620,87 @@ function createPhoneStreamHub({
     const p = activePeer(deviceId);
     if (!p || !cmd || typeof cmd !== "object") return false;
     return sendControl({ ...cmd, cmd: cmd.cmd || cmd.kind || "dismiss", kind: "notify.cmd" }, p.deviceId);
+  }
+
+  /**
+   * Desktop Anywhere browser viewer WebSocket relay (mounted on loopback `:47931/phone/stream`).
+   * Immediately replays the latest H.264 config + keyframe (or snapshot) and forwards viewer
+   * touch/scroll/nav/open-app JSON events back to the active phone.
+   */
+  function handleViewerUpgrade(req, socket, head, { onInput = null, onControl = null } = {}) {
+    const wsKey = req && req.headers && req.headers["sec-websocket-key"];
+    if (typeof wsKey !== "string" || !wsKey.trim()) return rejectUpgrade(socket, 400, "Bad Request");
+    const accept = wsAcceptKey(wsKey);
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      + "Upgrade: websocket\r\n"
+      + "Connection: Upgrade\r\n"
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    if (typeof socket.setNoDelay === "function") socket.setNoDelay(true);
+    viewers.add(socket);
+
+    try {
+      const st = status();
+      socket.write(encodeWsFrame(0x1, JSON.stringify({
+        kind: "session",
+        ...st,
+        appsCount: listApps().apps.length,
+        hasConfig: Boolean(lastConfig),
+        hasKeyframe: Boolean(lastKeyframe),
+        hasImage: Boolean(lastJpeg),
+      })));
+      if (lastConfig && lastConfig.wire) socket.write(encodeWsFrame(0x2, lastConfig.wire));
+      if (lastKeyframe && lastKeyframe.wire) socket.write(encodeWsFrame(0x2, lastKeyframe.wire));
+      if (lastJpeg && lastJpeg.data && !st.live) {
+        socket.write(encodeWsFrame(0x1, JSON.stringify({
+          kind: "screen.snapshot",
+          mime: lastJpeg.mime,
+          width: lastJpeg.width,
+          height: lastJpeg.height,
+          imageB64: lastJpeg.data.toString("base64"),
+          updatedAt: lastJpeg.at,
+        })));
+      }
+    } catch { /* socket closed immediately */ }
+
+    const parser = createWsParser(({ opcode, payload }) => {
+      if (opcode === 0x8) {
+        try { socket.write(encodeWsFrame(0x8, Buffer.alloc(0))); } catch { /* ignore */ }
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        try { socket.write(encodeWsFrame(0xa, payload)); } catch { /* ignore */ }
+        return;
+      }
+      if (opcode !== 0x1) return;
+      let msg;
+      try { msg = JSON.parse(payload.toString("utf8")); } catch { return; }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.kind === "screen.start") {
+        if (typeof onControl === "function") onControl(msg);
+        else startScreen(msg);
+      } else if (msg.kind === "screen.stop") {
+        if (typeof onControl === "function") onControl(msg);
+        else stopScreen();
+      } else if (msg.kind === "apps.list") {
+        requestApps();
+      } else if (typeof onInput === "function") {
+        onInput(msg);
+      } else {
+        sendInput(msg);
+      }
+    }, () => {
+      try { socket.destroy(); } catch { /* ignore */ }
+    });
+
+    const cleanup = () => { viewers.delete(socket); };
+    socket.on("data", parser);
+    socket.on("close", cleanup);
+    socket.on("error", cleanup);
+    if (head && head.length) parser(head);
+    return true;
   }
 
   async function handleUpgrade(req, socket, head, { transport = "mesh", authenticate, modelFor = () => "Phone" } = {}) {
@@ -358,7 +746,7 @@ function createPhoneStreamHub({
       live: false,
       width: 0,
       height: 0,
-      capabilities: { screen: true, control: false, notifications: false },
+      capabilities: { screen: true, control: false, notifications: false, apps: true },
     };
     peers.set(who.deviceId, peer);
     activeDeviceId = who.deviceId;
@@ -391,16 +779,34 @@ function createPhoneStreamHub({
         if (pkt.height) peer.height = pkt.height;
         if (!peer.live || dimsChanged) {
           peer.live = true;
-          onEvent({
+          const sessionEv = {
             type: "session",
             deviceName: peer.model,
             width: peer.width || 1080,
             height: peer.height || 2340,
             mode: "native",
-          });
+          };
+          onEvent(sessionEv);
           onEvent({ type: "status", state: "live", mode: "native", deviceId: peer.deviceId });
+          broadcastViewerText({
+            kind: "session",
+            deviceId: peer.deviceId,
+            model: peer.model,
+            state: "live",
+            width: peer.width || 1080,
+            height: peer.height || 2340,
+            frameSeq,
+          });
           onChange();
         }
+        recordVideoPacket({
+          config: pkt.config,
+          key: pkt.key,
+          pts: pkt.pts,
+          width: peer.width || pkt.width || 1080,
+          height: peer.height || pkt.height || 2340,
+          data: pkt.data,
+        }, peer.deviceId);
         onEvent({
           type: "frame",
           config: pkt.config,
@@ -423,8 +829,16 @@ function createPhoneStreamHub({
               screen: msg.capabilities.screen !== false,
               control: Boolean(msg.capabilities.control),
               notifications: Boolean(msg.capabilities.notifications),
+              apps: msg.capabilities.apps !== false,
             };
           }
+          if (Array.isArray(msg.apps)) {
+            const synced = syncApps(peer.deviceId, msg.apps, { model: peer.model, source: "wireless" });
+            void Promise.resolve(onAppsSync(synced.apps, meta())).catch(() => {});
+          } else {
+            requestApps(peer.deviceId);
+          }
+          broadcastViewerText({ kind: "session", ...status() });
           onChange();
         } else if (msg.kind === "screen-state") {
           const wasLive = peer.live;
@@ -437,7 +851,15 @@ function createPhoneStreamHub({
           if (wasLive !== peer.live) {
             onEvent({ type: "status", state: peer.live ? "live" : "stopped", mode: "native", deviceId: peer.deviceId });
           }
+          broadcastViewerText({ kind: "screen-state", live: peer.live, state: peer.live ? "live" : "stopped", width: peer.width, height: peer.height, deviceId: peer.deviceId });
           onChange();
+        } else if (msg.kind === "apps.sync" && Array.isArray(msg.apps)) {
+          const synced = syncApps(peer.deviceId, msg.apps, { model: peer.model, source: "wireless" });
+          void Promise.resolve(onAppsSync(synced.apps, meta())).catch(() => {});
+        } else if (msg.kind === "screen.snapshot") {
+          const b64 = msg.jpegB64 || msg.pngB64 || msg.imageB64 || msg.data || "";
+          const mime = msg.mime || (msg.pngB64 ? "image/png" : "image/jpeg");
+          setSnapshotImage({ data: b64, mime, width: msg.width || peer.width, height: msg.height || peer.height, deviceId: peer.deviceId });
         } else if (msg.kind === "notify.push" && msg.notification) {
           void Promise.resolve(onNotifyPush(msg.notification, meta())).catch(() => {});
         } else if (msg.kind === "notify.removed" && msg.key) {
@@ -461,6 +883,7 @@ function createPhoneStreamHub({
           activeDeviceId = next || "";
         }
         if (wasLive) onEvent({ type: "status", state: "stopped", mode: "native", deviceId: who.deviceId });
+        broadcastViewerText({ kind: "screen-state", live: false, state: "stopped", deviceId: who.deviceId });
         onChange();
       }
     };
@@ -476,29 +899,45 @@ function createPhoneStreamHub({
       try { p.socket.destroy(); } catch { /* ignore */ }
     }
     peers.clear();
+    for (const v of viewers) {
+      try { v.destroy(); } catch { /* ignore */ }
+    }
+    viewers.clear();
     activeDeviceId = "";
   }
 
   return {
     handleUpgrade,
+    handleViewerUpgrade,
     status,
     connectedPhones,
     sendControl,
     startScreen,
     stopScreen,
     sendInput,
+    requestApps,
+    syncApps,
+    listApps,
+    latestSnapshot,
+    latestSnapshotBuffer,
+    setSnapshotImage,
+    ingestExternalEvent,
+    viewerCount: () => viewers.size,
     pushNotifyCommand,
     closeAll,
   };
 }
 
 module.exports = {
+  AppsCacheStore,
   VIDEO_HEADER_BYTES,
   createPhoneStreamHub,
   createWsParser,
   encodeClientWsFrame,
   encodeVideoPacket,
   encodeWsFrame,
+  normalizeAppEntry,
+  normalizeAppsList,
   parseVideoPacket,
   wsAcceptKey,
 };

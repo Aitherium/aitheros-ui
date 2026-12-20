@@ -42,6 +42,11 @@ let waitingForKey = true;
 let screenW = 1080;
 let screenH = 2340;
 let pointerDown = false;
+let activeTab = "overview";
+let appsQuery = "";
+let quickPkgVal = "";
+let lastState = null;
+let lastSnapAt = 0;
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -86,6 +91,16 @@ function ensureDecoder(configBytes) {
         }
         ctx.drawImage(frame, 0, 0);
         frame.close();
+        const t = Date.now();
+        if (window.aitherPhone && typeof window.aitherPhone.pushSnapshot === "function" && t - lastSnapAt >= 1500) {
+          lastSnapAt = t;
+          try {
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+            if (dataUrl && dataUrl.startsWith("data:image/jpeg;base64,")) {
+              window.aitherPhone.pushSnapshot(dataUrl, canvas.width, canvas.height);
+            }
+          } catch { /* ignore snapshot failure */ }
+        }
       },
       error: () => {
         resetDecoder();
@@ -239,7 +254,116 @@ for (const b of navButtons) {
   });
 }
 
+function renderAppsDrawer(s) {
+  const wrap = document.createElement("div");
+  const allApps = Array.isArray(s.apps) ? s.apps : [];
+
+  const bar = el("div", "apps-bar");
+  const search = document.createElement("input");
+  search.id = "apps-search";
+  search.type = "search";
+  search.placeholder = `Search ${allApps.length} phone apps…`;
+  search.value = appsQuery;
+  const refreshBtn = el("button", "", s.busy === "apps-refresh" ? "Syncing…" : "Refresh");
+  refreshBtn.disabled = Boolean(s.busy);
+  refreshBtn.addEventListener("click", () => window.aitherPhone.act("apps-refresh"));
+  bar.append(search, refreshBtn);
+  wrap.append(bar);
+
+  const gridHost = el("div", "");
+  const renderGrid = () => {
+    gridHost.replaceChildren();
+    const q = appsQuery.trim().toLowerCase();
+    const filtered = q
+      ? allApps.filter((a) =>
+        String(a.label || "").toLowerCase().includes(q)
+        || String(a.pkg || "").toLowerCase().includes(q)
+        || String(a.category || "").toLowerCase().includes(q))
+      : allApps;
+
+    if (!filtered.length) {
+      const empty = el("div", "card");
+      empty.append(el("div", "empty", allApps.length
+        ? `No phone apps match "${appsQuery}".`
+        : "No phone apps synced yet. Pair your phone over QR (or connect ADB) and click Refresh — synced apps stay cached here across reconnects."));
+      gridHost.append(empty);
+      return;
+    }
+
+    const grid = el("div", "apps-grid");
+    for (const app of filtered) {
+      const tile = el("div", "app-tile");
+      const head = el("div", "app-head");
+      head.title = `Open ${app.label} in Virtual Phone`;
+      if (app.iconB64) {
+        const img = document.createElement("img");
+        img.className = "app-icon";
+        img.alt = app.label;
+        img.src = `data:image/png;base64,${app.iconB64}`;
+        head.append(img);
+      } else {
+        const mono = String(app.label || app.pkg || "?").trim().slice(0, 2).toUpperCase();
+        head.append(el("div", "app-icon", mono));
+      }
+      const meta = el("div", "app-meta");
+      meta.append(el("div", "app-name", app.label || app.pkg));
+      meta.append(el("div", "app-pkg", app.pkg));
+      head.append(meta);
+      head.addEventListener("click", () => window.aitherPhone.act("app-open", { pkg: app.pkg }));
+
+      const acts = el("div", "app-acts");
+      const openBtn = el("button", "primary", "Open");
+      openBtn.disabled = Boolean(s.busy);
+      openBtn.addEventListener("click", () => window.aitherPhone.act("app-open", { pkg: app.pkg }));
+      const pinBtn = el("button", "", "Pin to Desktop");
+      pinBtn.disabled = Boolean(s.busy);
+      pinBtn.title = "Create a native desktop launcher for this phone app";
+      pinBtn.addEventListener("click", () => window.aitherPhone.act("app-pin", { pkg: app.pkg, label: app.label, iconB64: app.iconB64 || "" }));
+      acts.append(openBtn, pinBtn);
+
+      tile.append(head, acts);
+      grid.append(tile);
+    }
+    gridHost.append(grid);
+  };
+
+  search.addEventListener("input", () => {
+    appsQuery = search.value;
+    renderGrid();
+  });
+  renderGrid();
+  wrap.append(gridHost);
+
+  // Direct package launch / desktop pin bar (works even before apps.sync populates the list)
+  wrap.append(el("h2", "", "Launch or pin by Android package"));
+  const qCard = el("div", "card");
+  const qRow = el("div", "wifi-row");
+  const pkgInp = document.createElement("input");
+  pkgInp.id = "quick-pkg";
+  pkgInp.placeholder = "com.whatsapp";
+  pkgInp.value = quickPkgVal;
+  pkgInp.addEventListener("input", () => { quickPkgVal = pkgInp.value; });
+  const qOpen = el("button", "primary", "Launch");
+  qOpen.disabled = Boolean(s.busy);
+  qOpen.addEventListener("click", () => {
+    const pkg = pkgInp.value.trim();
+    if (pkg) window.aitherPhone.act("app-open", { pkg });
+  });
+  const qPin = el("button", "", "Pin to Desktop");
+  qPin.disabled = Boolean(s.busy);
+  qPin.addEventListener("click", () => {
+    const pkg = pkgInp.value.trim();
+    if (pkg) window.aitherPhone.act("app-pin", { pkg });
+  });
+  qRow.append(pkgInp, qOpen, qPin);
+  qCard.append(qRow);
+  wrap.append(qCard);
+
+  return wrap;
+}
+
 function render(s) {
+  lastState = s;
   root.dataset.status = s.status;
   const mirrorState = (s.mirror && s.mirror.state) || "stopped";
   root.dataset.mirror = mirrorState;
@@ -266,16 +390,21 @@ function render(s) {
     }
   }
 
-  // Preserve Advanced ADB inputs + open state across refreshes
+  // Preserve Advanced ADB inputs + open state + search focus across refreshes
   const oldHost = document.getElementById("wifi-host")?.value || "";
   const oldCode = document.getElementById("wifi-code")?.value || "";
   const advWasOpen = Boolean(document.getElementById("adv-adb")?.open);
+  const activeElId = document.activeElement && document.activeElement.id;
+  const caretPos = document.activeElement && typeof document.activeElement.selectionStart === "number"
+    ? document.activeElement.selectionStart
+    : null;
 
   side.replaceChildren();
   const h = el("h1");
   h.append(el("span", "dot"), document.createTextNode(s.headline));
   side.append(h, el("p", "next", s.next));
   if (s.error) side.append(el("p", "err", s.error));
+  if (s.lastPinned) side.append(el("p", "ok-note", `Pinned desktop launcher: ${s.lastPinned}`));
 
   const acts = el("div", "acts");
   for (const v of s.verbs) {
@@ -286,6 +415,29 @@ function render(s) {
     acts.append(b);
   }
   side.append(acts);
+
+  // Tab switcher: Overview & Alerts | Apps Drawer
+  const appsCount = Array.isArray(s.apps) ? s.apps.length : (Number(s.appsCount) || 0);
+  const notifsCount = Array.isArray(s.notifications) ? s.notifications.length : 0;
+  const tabs = el("div", "tabs");
+  const ovTab = el("button", `tab-btn${activeTab === "overview" ? " active" : ""}`, `Overview & Alerts (${notifsCount})`);
+  ovTab.addEventListener("click", () => { activeTab = "overview"; render(lastState); });
+  const appsTab = el("button", `tab-btn${activeTab === "apps" ? " active" : ""}`, `Apps (${appsCount})`);
+  appsTab.addEventListener("click", () => { activeTab = "apps"; render(lastState); });
+  tabs.append(ovTab, appsTab);
+  side.append(tabs);
+
+  if (activeTab === "apps") {
+    side.append(renderAppsDrawer(s));
+    if (activeElId === "apps-search" || activeElId === "quick-pkg") {
+      const target = document.getElementById(activeElId);
+      if (target) {
+        target.focus();
+        if (caretPos !== null) try { target.setSelectionRange(caretPos, caretPos); } catch { /* ignore */ }
+      }
+    }
+    return;
+  }
 
   // Reachable direct-link transports (LAN + Tailscale + Cloudflare Tunnel — zero mDNS!)
   if (s.network) {

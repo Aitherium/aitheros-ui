@@ -8385,6 +8385,7 @@ let phoneNotifications = null;
 let phoneQr = null;
 let phonePairQr = null;
 let syncPhoneMeshRef = null;
+let ensurePhoneMeshRef = null;
 
 function phoneTrayRows() {
   if (!phoneUsb || !phoneLink) return [];
@@ -8462,6 +8463,9 @@ function buildAitherPhoneQr({ refresh = false } = {}) {
 /** The "Phone connected" toast, the tray row and the app all land here: ALWAYS a visible outcome. */
 async function openThisPhone(serial) {
   const panel = require("./phone-panel.cjs");
+  if (typeof ensurePhoneMeshRef === "function") {
+    await ensurePhoneMeshRef().catch(() => null);
+  }
   panel.openPhonePanel(serial);
   const phones = phoneUsb ? phoneUsb.phones() : [];
   const phone = (serial && phones.find((p) => p.serial === serial)) || phones[0] || null;
@@ -8486,6 +8490,7 @@ function phoneSnapshot(serial, ctx = {}) {
     deviceId,
     model: (row && row.model) || "Phone",
     approvedAt: (row && row.approvedAt) || "",
+    trustMode: (row && row.trustMode) || "enrolled",
   }));
   const ifaces = require("node:os").networkInterfaces();
   const meshInfo = phoneLink ? phoneLink.meshAddress() : null;
@@ -8498,6 +8503,7 @@ function phoneSnapshot(serial, ctx = {}) {
   if (!picked && !(wireless && wireless.connected) && phoneLink && (!phonePairQr || !phoneLink.pairCodeStatus())) {
     buildAitherPhoneQr({ refresh: true });
   }
+  const cachedApps = phoneStream ? phoneStream.listApps((wireless && wireless.deviceId) || activeSerial || "") : { apps: [] };
   return require("./phone-panel.cjs").describePhone({
     phone: picked,
     phones: allPhones,
@@ -8507,35 +8513,81 @@ function phoneSnapshot(serial, ctx = {}) {
     link: phoneLink ? phoneLink.links().find((l) => l.serial === activeSerial) : undefined,
     mirror: phoneMirror ? phoneMirror.status() : null,
     notifications: phoneNotifications ? phoneNotifications.listActive() : [],
+    apps: cachedApps.apps || [],
     qr: !picked && !(wireless && wireless.connected) ? phonePairQr : null,
     adbQr: phoneQr ? phoneQr.snapshot() : null,
-    busy: ctx.busy, error: ctx.error, lastCapture: ctx.lastCapture,
+    busy: ctx.busy, error: ctx.error, lastCapture: ctx.lastCapture, lastPinned: ctx.lastPinned,
   });
 }
 
-async function openVirtualPhoneApp({ serial = "", pkg = "" } = {}) {
+async function openVirtualPhoneApp({ serial = "", pkg = "", openPanel = true } = {}) {
   const panel = require("./phone-panel.cjs");
+  if (typeof ensurePhoneMeshRef === "function") {
+    await ensurePhoneMeshRef().catch(() => null);
+  }
   if (phoneStream && phoneStream.status().connected) {
-    panel.openPhonePanel("");
+    if (openPanel) panel.openPhonePanel("");
     if (pkg) phoneStream.sendInput({ kind: "open-app", pkg });
     if (phoneStream.status().state !== "live") phoneStream.startScreen();
-    return { ok: true, wireless: true };
+    return { ok: true, wireless: true, pkg };
   }
   const phones = phoneUsb ? phoneUsb.phones().filter((p) => p.state === "device") : [];
   const target = (serial && phones.find((p) => p.serial === serial)) || phones[0] || null;
-  panel.openPhonePanel(target ? target.serial : serial);
+  if (openPanel) panel.openPhonePanel(target ? target.serial : serial);
   if (!target || !phoneMirror) return { ok: false, error: "Open Aither on your phone (or scan the QR) to connect Virtual Phone." };
   const st = phoneMirror.status();
   if (st.state === "live" && st.serial === target.serial) {
     if (pkg) phoneMirror.input({ kind: "start-app", pkg });
-    return { ok: true, serial: target.serial };
+    return { ok: true, serial: target.serial, pkg };
   }
   const r = await phoneMirror.start(target.serial, { mode: "virtual", startApp: pkg });
   if (!r.ok && pkg) await phoneUsb.openPackage(target.serial, pkg).catch(() => {});
   return r;
 }
 
+async function refreshPhoneApps(serial = "") {
+  const panel = require("./phone-panel.cjs");
+  const wireless = phoneStream ? phoneStream.status() : null;
+  if (wireless && wireless.connected && phoneStream) {
+    phoneStream.requestApps(wireless.deviceId);
+    // Give the connected phone a brief window to reply with apps.sync
+    const before = phoneStream.listApps(wireless.deviceId).updatedAt;
+    const deadline = Date.now() + 350;
+    while (Date.now() < deadline) {
+      if (phoneStream.listApps(wireless.deviceId).updatedAt > before) break;
+      await new Promise((r) => setTimeout(r, 35));
+    }
+    return { ...phoneStream.listApps(wireless.deviceId), requested: true };
+  }
+  const phones = phoneUsb ? phoneUsb.phones().filter((p) => p.state === "device") : [];
+  const target = (serial && phones.find((p) => p.serial === serial)) || phones[0] || null;
+  if (target && phoneUsb) {
+    const r = await panel.listAdbApps(phoneUsb.adbBin(), target.serial);
+    if (r.ok && phoneStream) {
+      const synced = phoneStream.syncApps(target.serial, r.apps, { model: target.model, source: "adb" });
+      return { ...synced, requested: true };
+    }
+    if (r.ok) return { deviceId: target.serial, model: target.model, source: "adb", updatedAt: Date.now(), apps: r.apps, requested: true };
+  }
+  return phoneStream ? { ...phoneStream.listApps(""), requested: false } : { deviceId: "", model: "", source: "none", updatedAt: 0, apps: [], requested: false };
+}
+
+function sendPhoneInputEvent(ev) {
+  if (!ev || typeof ev !== "object") return false;
+  if (phoneStream && phoneStream.status().connected && phoneStream.status().state === "live") {
+    return phoneStream.sendInput(ev);
+  }
+  if (phoneMirror && phoneMirror.status().state === "live") {
+    return phoneMirror.input(ev);
+  }
+  if (phoneStream && phoneStream.status().connected) {
+    return phoneStream.sendInput(ev);
+  }
+  return false;
+}
+
 async function phoneAct(serial, verb, arg = {}) {
+  const panel = require("./phone-panel.cjs");
   const allPhones = phoneUsb ? phoneUsb.phones() : [];
   const picked = (serial && allPhones.find((p) => p.serial === serial)) || allPhones[0] || null;
   const activeSerial = (picked && picked.serial) || serial || "";
@@ -8550,11 +8602,45 @@ async function phoneAct(serial, verb, arg = {}) {
         phoneStream.closeAll();
       }
       if (link && link.deviceId) phoneLink.forget(link.deviceId);
+      if (arg && arg.deviceId && phoneLink) phoneLink.forget(String(arg.deviceId));
       if (activeSerial) await unlinkPhone(activeSerial);
       return { ok: true };
     case "open-app": {
+      if (arg && arg.pkg) {
+        return openVirtualPhoneApp({ serial: activeSerial, pkg: String(arg.pkg).trim(), openPanel: arg.openPanel !== false });
+      }
+      if (!activeSerial) return { ok: false, error: "No USB/ADB phone attached" };
       const r = await phoneUsb.launch(activeSerial);
       return r.ok ? { ok: true } : { ok: false, error: "Aither would not open on the phone. Is the app installed?" };
+    }
+    case "app-open": {
+      const pkg = String((arg && arg.pkg) || "").trim();
+      if (!pkg) return { ok: false, error: "package name required" };
+      return openVirtualPhoneApp({ serial: activeSerial, pkg, openPanel: arg.openPanel !== false });
+    }
+    case "apps-refresh": {
+      const r = await refreshPhoneApps(activeSerial);
+      return { ok: true, count: (r.apps || []).length, source: r.source, requested: Boolean(r.requested) };
+    }
+    case "app-pin": {
+      const pkg = String((arg && arg.pkg) || "").trim();
+      if (!pkg) return { ok: false, error: "package name required" };
+      let label = String((arg && arg.label) || "").trim();
+      let iconB64 = typeof (arg && arg.iconB64) === "string" ? arg.iconB64 : "";
+      if ((!label || !iconB64) && phoneStream) {
+        const match = (phoneStream.listApps().apps || []).find((a) => a.pkg === pkg);
+        if (match) {
+          if (!label) label = match.label || "";
+          if (!iconB64) iconB64 = match.iconB64 || "";
+        }
+      }
+      return panel.pinPhoneAppDesktop({ pkg, label, iconB64 });
+    }
+    case "clipboard-push": {
+      const text = String((arg && arg.text) ?? "").slice(0, 65536);
+      if (!text) return { ok: false, error: "empty clipboard text" };
+      const sent = sendPhoneInputEvent({ kind: "clipboard", text, paste: arg.paste !== false });
+      return sent ? { ok: true, pushed: true } : { ok: false, error: "No connected phone to receive clipboard" };
     }
     case "mirror-start":
       if (wireless && wireless.connected) {
@@ -8587,6 +8673,7 @@ async function phoneAct(serial, verb, arg = {}) {
       return { ok: true };
     }
     case "qr-refresh":
+      if (typeof ensurePhoneMeshRef === "function") await ensurePhoneMeshRef().catch(() => null);
       buildAitherPhoneQr({ refresh: true });
       return { ok: true };
     case "adb-qr-start":
@@ -8605,6 +8692,8 @@ async function phoneAct(serial, verb, arg = {}) {
       if (!text) return { ok: false, error: "empty reply" };
       if (phoneNotifications && arg && arg.cardId) {
         await answerDeckCard(String(arg.cardId), "reply", null, text);
+      } else if (phoneStream && arg && arg.key) {
+        phoneStream.pushNotifyCommand("", { key: String(arg.key), kind: "reply", text });
       }
       return { ok: true };
     }
@@ -8615,6 +8704,7 @@ async function phoneAct(serial, verb, arg = {}) {
     case "capture": {
       const r = await phoneUsb.screencap(activeSerial);
       if (!r.ok) return { ok: false, error: `Could not capture the screen: ${r.error}` };
+      if (phoneStream) phoneStream.setSnapshotImage({ data: r.png, mime: "image/png", deviceId: activeSerial });
       const dir = path.join(app.getPath("downloads"), "From phone");
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, `phone-screen-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
@@ -8717,6 +8807,14 @@ function phoneLinkActions() {
     "phone.notify.removed": async (a) => (phoneNotifications ? phoneNotifications.removed(a && a.key) : { ok: true }),
     "phone.notify.sync": async (a, meta) => (phoneNotifications ? phoneNotifications.syncSnapshot(a && a.notifications, meta) : { ok: true }),
     "phone.commands.poll": async (_a, meta) => (phoneNotifications ? phoneNotifications.pollCommands(meta && meta.deviceId) : { ok: true, commands: [] }),
+    "phone.apps.sync": async (a, meta) => {
+      if (!phoneStream) return { ok: false, error: "phone stream unavailable" };
+      const synced = phoneStream.syncApps((meta && meta.deviceId) || "", (a && a.apps) || [], {
+        model: (meta && meta.model) || "Phone",
+        source: (meta && meta.transport) || "http",
+      });
+      return { ok: true, count: synced.apps.length };
+    },
   };
 }
 
@@ -8750,6 +8848,7 @@ function startPhoneLink() {
   });
 
   phoneStream = createPhoneStreamHub({
+    dataDir: app.getPath("userData"),
     onEvent: (ev) => {
       if (ev.type === "clipboard" && ev.text) {
         try { require("electron").clipboard.writeText(String(ev.text).slice(0, 64 * 1024)); } catch { /* ignore */ }
@@ -8761,6 +8860,7 @@ function startPhoneLink() {
     onNotifyPush: (notif, meta) => (phoneNotifications ? phoneNotifications.push(notif, meta) : null),
     onNotifyRemoved: (key) => (phoneNotifications ? phoneNotifications.removed(key) : null),
     onNotifySync: (list, meta) => (phoneNotifications ? phoneNotifications.syncSnapshot(list, meta) : null),
+    onAppsSync: () => { void panel.refreshPhonePanel(); },
     onChange: () => {
       if (tray) refreshTrayMenu();
       void panel.refreshPhonePanel();
@@ -8788,30 +8888,42 @@ function startPhoneLink() {
     onUpgrade: (req, socket, head, ctx) => phoneStream.handleUpgrade(req, socket, head, ctx),
     onChange: () => { syncPhoneMesh(); if (tray) refreshTrayMenu(); void panel.refreshPhonePanel(); },
   });
-  // Direct LAN + Tailscale + Tunnel listener on 0.0.0.0:47938 whenever any phone is paired OR
-  // a QR pairing code is active. Strictly authenticated by Ed25519 X-Aither-Device-Hello (or
-  // one-time QR pair code + Ed25519). Zero mDNS, works across firewalls and routers.
+  // Direct LAN + Tailscale + Tunnel listener on 0.0.0.0:47938 whenever Phone Link is active
+  // (or a QR pair code is issued, or phones are pinned). Strictly authenticated by Ed25519
+  // X-Aither-Device-Hello (or one-time QR pair code + Ed25519). Zero mDNS.
   const { meshAddressOf, lanAddressesOf } = require("./phone-link.cjs");
   let meshBusy = false;
+  async function ensurePhoneMesh() {
+    if (process.env.AWDESK_PHONE_MESH === "0" || !phoneLink) {
+      return { listening: false, port: MESH_PORT, lanAddrs: [], meshAddr: "" };
+    }
+    try {
+      const info = await phoneLink.ensureMesh({ host: "0.0.0.0", port: MESH_PORT });
+      void panel.refreshPhonePanel();
+      return info;
+    } catch (e) {
+      console.warn(`[desk] phone link: no LAN/mesh listener on 0.0.0.0:${MESH_PORT}: ${e?.message || e}`);
+      const ifaces = require("node:os").networkInterfaces();
+      return {
+        listening: Boolean(phoneLink.meshAddress()),
+        port: (phoneLink.meshAddress() && phoneLink.meshAddress().port) || MESH_PORT,
+        lanAddrs: lanAddressesOf(ifaces),
+        meshAddr: meshAddressOf(ifaces) || "",
+      };
+    }
+  }
   function syncPhoneMesh() {
     if (meshBusy) return;
     const disabled = process.env.AWDESK_PHONE_MESH === "0";
-    const ifaces = require("node:os").networkInterfaces();
-    const tailscaleAddr = disabled ? null : meshAddressOf(ifaces);
-    const lanAddrs = disabled ? [] : lanAddressesOf(ifaces);
-    const hasNet = Boolean(tailscaleAddr || lanAddrs.length);
-    const want = hasNet && Boolean(Object.keys(phoneLink.pinned()).length || phoneLink.pairCodeStatus());
-    const have = phoneLink.meshAddress();
-    if (have && !want) phoneLink.closeMesh();
-    else if (want && !have) {
-      meshBusy = true;
-      const listenHost = "0.0.0.0";
-      phoneLink.openMesh(listenHost, MESH_PORT, { advertiseHost: tailscaleAddr || lanAddrs[0] || "127.0.0.1" })
-        .catch((e) => console.warn(`[desk] phone link: no LAN/mesh listener on ${listenHost}:${MESH_PORT}: ${e?.message || e}`))
-        .finally(() => { meshBusy = false; void panel.refreshPhonePanel(); });
+    if (disabled) {
+      if (phoneLink.meshAddress()) phoneLink.closeMesh();
+      return;
     }
+    meshBusy = true;
+    void ensurePhoneMesh().finally(() => { meshBusy = false; });
   }
   syncPhoneMeshRef = syncPhoneMesh;
+  ensurePhoneMeshRef = ensurePhoneMesh;
   syncPhoneMesh();
   setInterval(syncPhoneMesh, 60_000).unref?.();
   phoneUsb = createPhoneUsb({
@@ -8843,6 +8955,7 @@ function startPhoneLink() {
         try { require("electron").clipboard.writeText(String(ev.text).slice(0, 64 * 1024)); } catch { /* ignore */ }
         return;
       }
+      if (phoneStream) phoneStream.ingestExternalEvent(ev);
       panel.sendPhoneVideo(ev);
       if (ev.type === "status") void panel.refreshPhonePanel();
     },
@@ -8861,24 +8974,23 @@ function startPhoneLink() {
   panel.configurePhonePanel({
     snapshot: phoneSnapshot,
     act: phoneAct,
-    input: (ev) => {
-      if (phoneStream && phoneStream.status().connected && phoneStream.status().state === "live") {
-        return phoneStream.sendInput(ev);
+    input: sendPhoneInputEvent,
+    onSnapshotFrame: (frame) => {
+      if (phoneStream && frame && frame.dataUrl) {
+        phoneStream.setSnapshotImage({
+          data: frame.dataUrl,
+          mime: "image/jpeg",
+          width: Number(frame.width) || 0,
+          height: Number(frame.height) || 0,
+        });
       }
-      if (phoneMirror && phoneMirror.status().state === "live") {
-        return phoneMirror.input(ev);
-      }
-      if (phoneStream && phoneStream.status().connected) {
-        return phoneStream.sendInput(ev);
-      }
-      return false;
     },
     onClosed: () => {
       if (phoneMirror) void phoneMirror.stop();
-      if (phoneStream && phoneStream.status().state === "live") phoneStream.stopScreen();
+      if (phoneStream && phoneStream.status().state === "live" && phoneStream.viewerCount() === 0) {
+        phoneStream.stopScreen();
+      }
       if (phoneQr) phoneQr.stop();
-      if (phoneLink) phoneLink.clearPairCode();
-      phonePairQr = null;
     },
   });
   phoneUsb.start();
@@ -11006,6 +11118,36 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           createCommandWindow(getFleetControl(), { createFleetWindow });
           return { ok: true, opened: true };
         }
+      },
+      phoneHandler: require("./phone-panel.cjs").createPhoneBridgeHandler({
+        snapshot: () => phoneSnapshot(""),
+        ensureMesh: () => (typeof ensurePhoneMeshRef === "function" ? ensurePhoneMeshRef() : Promise.resolve({ listening: false, port: 47938, lanAddrs: [], meshAddr: "" })),
+        openPanel: (serial) => openThisPhone(serial),
+        buildQr: ({ refresh }) => buildAitherPhoneQr({ refresh }),
+        getApps: ({ refresh }) => (refresh ? refreshPhoneApps("") : Promise.resolve(phoneStream ? phoneStream.listApps("") : { apps: [], deviceId: "", model: "", source: "none", updatedAt: 0 })),
+        openApp: (opts) => openVirtualPhoneApp(opts),
+        getNotifications: () => (phoneNotifications ? phoneNotifications.listActive() : []),
+        act: (verb, arg) => phoneAct("", verb, arg),
+        sendInput: sendPhoneInputEvent,
+        pinDesktop: (opts) => require("./phone-panel.cjs").pinPhoneAppDesktop(opts),
+        getSnapshot: () => (phoneStream ? phoneStream.latestSnapshot() : { ok: true, available: false }),
+        getSnapshotBuffer: () => (phoneStream ? phoneStream.latestSnapshotBuffer() : null),
+        getDeskId: () => kvLendRuntime?.identity?.enrolled()?.deviceId || require("./device-identity.cjs").defaultDeviceId(),
+        getDeskName: () => require("node:os").hostname(),
+        getStreamStatus: () => (phoneStream ? phoneStream.status() : null),
+      }),
+      phoneStreamUpgrade: (req, socket, head) => {
+        if (!phoneStream) {
+          try { socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"); socket.destroy(); } catch { /* gone */ }
+          return false;
+        }
+        return phoneStream.handleViewerUpgrade(req, socket, head, {
+          onInput: sendPhoneInputEvent,
+          onControl: (msg) => {
+            if (msg.kind === "screen.start") void phoneAct("", "mirror-start");
+            else if (msg.kind === "screen.stop") void phoneAct("", "mirror-stop");
+          },
+        });
       },
     });
     try {

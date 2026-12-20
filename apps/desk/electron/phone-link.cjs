@@ -26,6 +26,7 @@
 const nodeCrypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 
 const HELLO_DOMAIN = "aither-kvholder-hello/1";
@@ -58,6 +59,8 @@ const ACTIONS = Object.freeze(new Set([
   "pin.add", "pin.list", "pin.close", "gif.pin", "ink.toggle",
   // Phone notifications -> Fairies -> Decision Cards (2026-11-27): replaces Phone Link.
   "phone.notify.push", "phone.notify.removed", "phone.notify.sync", "phone.commands.poll",
+  // Virtual Phone Twin app drawer sync (2026-12-20)
+  "phone.apps.sync",
 ]));
 
 function audienceOf(deskId) {
@@ -196,13 +199,17 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
     return { code: pairCode.code, expiresAt: pairCode.expiresAt };
   }
 
-  function consumePairCode(candidate) {
+  function verifyPairCode(candidate) {
     const active = pairCodeStatus();
     if (!active) return false;
     const a = Buffer.from(active.code, "utf8");
     const b = Buffer.from(String(candidate || "").trim(), "utf8");
     if (a.length !== b.length) return false;
-    if (!nodeCrypto.timingSafeEqual(a, b)) return false;
+    return nodeCrypto.timingSafeEqual(a, b);
+  }
+
+  function consumePairCode(candidate) {
+    if (!verifyPairCode(candidate)) return false;
     pairCode = null;
     return true;
   }
@@ -215,12 +222,46 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
     return true;
   }
 
-  /** Who signed this request: {deviceId, pinned} or {error, status}. */
-  async function authenticate(header) {
+  function validateHelloBasics(header) {
     const h = parseHelloHeader(header);
     if (!h) return { status: 401, error: "a signed device hello is required" };
     if (String(h.relay).toLowerCase() !== audienceOf(deskId())) return { status: 401, error: "hello is for another desk" };
     if (Math.abs(now() / 1000 - h.ts) > CLOCK_SKEW_S) return { status: 401, error: "phone clock is off (or the hello is old)" };
+    return { h };
+  }
+
+  /**
+   * Zero-account / offline LAN QR authentication for POST /link/pair-qr:
+   * the phone supplies its 64-hex Ed25519 `pub` key in the JSON body, signs
+   * X-Aither-Device-Hello with that exact key, and presents the active single-use
+   * timing-safe QR `code`. Never burns the QR code on a bad signature or replay.
+   */
+  function authenticateLocalQr(header, body) {
+    const rawPub = body && (body.pub !== undefined ? body.pub : body.seal_pubkey);
+    const pub = String(rawPub || "").trim().toLowerCase();
+    if (!PUB_HEX.test(pub)) {
+      return { status: 400, error: "bad device public key (expected 64-hex Ed25519 key)" };
+    }
+    const base = validateHelloBasics(header);
+    if (base.error) return base;
+    const { h } = base;
+    if (!verifyPairCode(body && body.code)) {
+      return { status: 403, error: "QR pairing code expired or invalid — click New QR code on the PC" };
+    }
+    if (!verifySig(pub, helloMessage(h.relay, h.device_id, h.ts, h.nonce), h.sig)) {
+      return { status: 401, error: "bad device signature" };
+    }
+    if (!rememberNonce(h.nonce)) {
+      return { status: 401, error: "replayed hello" };
+    }
+    return { deviceId: h.device_id, pub, pinned: false, trustMode: "local-qr" };
+  }
+
+  /** Who signed this request: {deviceId, pub, pinned, trustMode} or {error, status}. */
+  async function authenticate(header) {
+    const base = validateHelloBasics(header);
+    if (base.error) return base;
+    const { h } = base;
     const id = h.device_id;
     const pinned = pins.get(id);
     let pub = pinned ? pinned.pub : "";
@@ -229,7 +270,16 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
       // the unsigned header names the device, so an unpinned id's Identity answer is cached
       // (60 s, 32 ids): a phone app spraying made-up ids cannot spawn adk per request
       const hit = !pinned && lookups.get(id);
-      const e = hit && now() - hit.at < LOOKUP_TTL_MS ? hit.e : await enrollment(id);
+      let e;
+      if (hit && now() - hit.at < LOOKUP_TTL_MS) {
+        e = hit.e;
+      } else {
+        try {
+          e = (await enrollment(id)) || { status: "unknown", error: "identity unreachable" };
+        } catch (err) {
+          e = { status: "unknown", error: String((err && err.message) || err || "identity unreachable").slice(0, 120) };
+        }
+      }
       if (!pinned && !(hit && hit.e === e)) {
         if (lookups.size >= 32) lookups.delete(lookups.keys().next().value);
         lookups.set(id, { e, at: now() });
@@ -249,11 +299,18 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
       } else if (!pinned) {
         return { status: 403, error: `cannot confirm this phone is enrolled (${e.error || "identity unreachable"}); link it once while online` };
       }
+      // Note: already-pinned phones (including zero-account `trustMode: "local-qr"` phones)
+      // stay fail-open whenever cloud Identity is unreachable or has no record for them.
     }
     if (!verifySig(pub, helloMessage(h.relay, id, h.ts, h.nonce), h.sig)) return { status: 401, error: "bad device signature" };
     if (!rememberNonce(h.nonce)) return { status: 401, error: "replayed hello" };
     const still = pins.get(id);
-    return { deviceId: id, pub, pinned: Boolean(still && still.pub === pub) };
+    return {
+      deviceId: id,
+      pub,
+      pinned: Boolean(still && still.pub === pub),
+      trustMode: (still && still.trustMode) || "enrolled",
+    };
   }
 
   function ask(serial, deviceId, pub, model) {
@@ -302,7 +359,16 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
     } catch (e) {
       return send(e.status || 400, { error: e.message });
     }
-    const who = await authenticate(req.headers["x-aither-device-hello"]);
+    const hasBodyPub = Boolean(
+      route === "/link/pair-qr"
+      && body
+      && typeof body === "object"
+      && ((body.pub !== undefined && body.pub !== null && body.pub !== "")
+        || (body.seal_pubkey !== undefined && body.seal_pubkey !== null && body.seal_pubkey !== "")),
+    );
+    const who = hasBodyPub
+      ? authenticateLocalQr(req.headers["x-aither-device-hello"], body)
+      : await authenticate(req.headers["x-aither-device-hello"]);
     if (who.error) return send(who.status, { error: who.error });
     if (entry && entry.deviceId && entry.deviceId !== who.deviceId) {
       return send(409, { error: "another phone is linked on this cable" });
@@ -316,8 +382,10 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
       if (!consumePairCode(code)) {
         return send(403, { error: "QR pairing code expired or invalid — click New QR code on the PC" });
       }
+      const trustMode = who.trustMode === "local-qr" ? "local-qr" : "enrolled";
       const model = String((body && body.model) || (entry && entry.model) || (pins.get(who.deviceId) && pins.get(who.deviceId).model) || "Phone").slice(0, 60);
-      pins.pin(who.deviceId, { pub: who.pub, model, approvedAt: new Date(now()).toISOString() });
+      pins.pin(who.deviceId, { pub: who.pub, model, approvedAt: new Date(now()).toISOString(), trustMode });
+      checkedAt.set(who.deviceId, now());
       if (entry) entry.deviceId = who.deviceId;
       else sessions.set(who.deviceId, { at: now(), transport });
       onChange();
@@ -327,6 +395,7 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
         desk_id: deskId(),
         name: deskName,
         transport,
+        trust_mode: trustMode,
         screen_path: "/link/screen",
         ...(where ? { mesh: where } : {}),
       });
@@ -410,20 +479,50 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
    * The desk on LAN + mesh (0.0.0.0 or tailnet address, MESH_PORT): reachable from a phone on
    * Wi-Fi/LAN, Tailscale, and the Aither tunnel's proxy. Approved phones + one-time QR pair only.
    */
+  let meshOpening = null;
   function openMesh(host, port = MESH_PORT, { advertiseHost = "" } = {}) {
-    if (mesh) return Promise.resolve(mesh.port);
+    if (mesh) {
+      if (advertiseHost && advertiseHost !== mesh.advertiseHost) mesh.advertiseHost = advertiseHost;
+      return Promise.resolve(mesh.port);
+    }
+    if (meshOpening) return meshOpening;
     const server = http.createServer((req, res) => {
       handle({ kind: "mesh" }, req, res).catch(() => { try { res.writeHead(500); res.end(); } catch { /* gone */ } });
     });
     attachUpgrade(server, "mesh");
-    return new Promise((resolve, reject) => {
-      server.once("error", reject);
+    meshOpening = new Promise((resolve, reject) => {
+      server.once("error", (err) => {
+        meshOpening = null;
+        reject(err);
+      });
       server.listen(port, host, () => {
         mesh = { server, host, advertiseHost: advertiseHost || host, port: server.address().port };
+        meshOpening = null;
         onChange();
         resolve(mesh.port);
       });
     });
+    return meshOpening;
+  }
+
+  /**
+   * Ensure the LAN/Tailscale Phone Link server (:47938) is listening immediately and
+   * advertising the live LAN IPv4 (e.g. 192.168.1.241) + Tailscale IP if present.
+   */
+  async function ensureMesh({ host = "0.0.0.0", port = MESH_PORT, ifaces = null } = {}) {
+    const netIfaces = ifaces || os.networkInterfaces();
+    const lanAddrs = lanAddressesOf(netIfaces);
+    const meshAddr = meshAddressOf(netIfaces) || "";
+    const advertiseHost = meshAddr || lanAddrs[0] || "127.0.0.1";
+    const boundPort = await openMesh(host, port, { advertiseHost });
+    return {
+      listening: Boolean(mesh),
+      port: boundPort,
+      host: (mesh && mesh.host) || host,
+      advertiseHost: (mesh && mesh.advertiseHost) || advertiseHost,
+      lanAddrs,
+      meshAddr,
+    };
   }
 
   function closeMesh() {
@@ -472,6 +571,7 @@ function createPhoneLink({ dataDir, deskId, deskName = "", enrollment, approve, 
     closeFor,
     forget,
     openMesh,
+    ensureMesh,
     closeMesh,
     meshAddress,
     issuePairCode,
@@ -540,7 +640,7 @@ function meshAddressOf(ifaces) {
 /** Non-virtual private LAN IPv4 addresses (Wi-Fi / Ethernet) reachable by a phone on the same router. */
 function lanAddressesOf(ifaces) {
   const out = [];
-  const skipName = /vethernet|wsl|docker|hyper-v|loopback|tailscale|wireguard|zerotier|vbox|vmware/i;
+  const skipName = /vethernet|wsl|docker|podman|cni-|virbr|br-|hyper-v|loopback|tailscale|wireguard|zerotier|vbox|vmware/i;
   for (const [name, list] of Object.entries(ifaces || {})) {
     if (skipName.test(name)) continue;
     for (const a of list || []) {
