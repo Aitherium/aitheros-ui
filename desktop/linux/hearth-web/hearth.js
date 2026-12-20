@@ -436,7 +436,7 @@
           highlight: "#ffcf5c",
         },
       });
-      setTemporaryHeadline("Returning to Hearth Seed…", 2200);
+      setTemporaryHeadline("Returning to HomeOS · Hearth Seed…", 2200);
     } else if (t === "zen") {
       spawnShockwave(origin.x, origin.y, 210, anim.theme.hi);
       setTemporaryHeadline("Entering Zen Mode (aitherium.com/os)…", 2200);
