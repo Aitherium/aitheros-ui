@@ -51,6 +51,12 @@ def _http_text(url: str) -> Tuple[int, str]:
         return resp.status, resp.read().decode("utf-8")
 
 
+def _http_bytes(url: str) -> Tuple[int, bytes, str, Dict[str, str]]:
+    with urllib.request.urlopen(url, timeout=3.0) as resp:
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.status, resp.read(), resp.headers.get("Content-Type") or "", hdrs
+
+
 @pytest.fixture()
 def mock_awdesk():
     """Spin up a lightweight loopback HTTP server implementing the :47931 /phone/* contract."""
@@ -72,6 +78,17 @@ def mock_awdesk():
 
         def do_GET(self):
             recorded.append(("GET", self.path, {}))
+            if self.path == "/phone/snapshot?raw=1":
+                jpg = b"\xff\xd8\xff\xd9"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg)))
+                self.end_headers()
+                self.wfile.write(jpg)
+                return
+            if self.path == "/phone/snapshot":
+                self._send(200, {"ok": True, "available": True, "streamPath": "/phone/stream", "width": 1080, "height": 2400})
+                return
             if self.path == "/phone/status":
                 self._send(
                     200,
@@ -303,7 +320,11 @@ def test_pin_phone_app_desktop_entry_and_sanitization(tmp_path: Path, mock_awdes
 
 def test_console_ui_phone_routes_live_and_offline(mock_awdesk, monkeypatch, tmp_path: Path):
     base_url, _ = mock_awdesk
+    canonical_html = "<!doctype html><html><head><title>Canonical Phone Twin</title></head><body>CANONICAL_PHONE_TWIN_UI</body></html>"
+    canonical_file = tmp_path / "phone_twin.html"
+    canonical_file.write_text(canonical_html, encoding="utf-8")
     monkeypatch.setenv("AWDESK_PHONE_BASE_URL", base_url)
+    monkeypatch.setenv("AWDK_PHONE_TWIN_HTML", str(canonical_file))
     cu = _load_script("awnix_console_ui_test", LINUX_DIR / "awnix-console-ui")
     pl = cu._phonelink()
 
@@ -320,8 +341,14 @@ def test_console_ui_phone_routes_live_and_offline(mock_awdesk, monkeypatch, tmp_
         code, html = _http_text(f"{base}/")
         assert code == 200
         assert 'data-tab="phone"' in html
-        assert "Phone App Drawer" in html
-        assert "ph-notifs-list" in html
+        assert 'id="phone-twin-frame"' in html
+        assert "/phone-twin?apiBase=/api/phone&amp;wsBase=ws://127.0.0.1:8362/desk/phone" in html
+
+        code, shared_bytes, ctype, hdrs = _http_bytes(f"{base}/phone-twin")
+        assert code == 200
+        assert "text/html" in ctype
+        assert shared_bytes.decode("utf-8") == canonical_html
+        assert hdrs.get("x-frame-options", "").upper() != "DENY"
 
         code, st = _http_json(f"{base}/api/phone/status")
         assert code == 200 and st["ok"] is True and st["model"] == "Pixel 9 Pro"
@@ -351,6 +378,12 @@ def test_console_ui_phone_routes_live_and_offline(mock_awdesk, monkeypatch, tmp_
         assert code == 200 and pin["ok"] is True
         assert (tmp_path / ".local/share/applications/aither-phone-com-whatsapp.desktop").is_file()
 
+        code, snap = _http_json(f"{base}/api/phone/snapshot")
+        assert code == 200 and snap["available"] is True and snap["streamPath"] == "/phone/stream"
+
+        code, snap_raw, snap_ct, _ = _http_bytes(f"{base}/api/phone/snapshot?raw=1")
+        assert code == 200 and "image/jpeg" in snap_ct and snap_raw == b"\xff\xd8\xff\xd9"
+
         # Fail-soft when awdesk is offline -> still HTTP 200 clean JSON
         monkeypatch.setenv("AWDESK_PHONE_BASE_URL", f"http://127.0.0.1:{_free_port()}")
         code, off = _http_json(f"{base}/api/phone/status")
@@ -362,7 +395,11 @@ def test_console_ui_phone_routes_live_and_offline(mock_awdesk, monkeypatch, tmp_
 
 def test_remote_desktop_anywhere_phone_routes_and_view(mock_awdesk, monkeypatch, tmp_path: Path):
     base_url, _ = mock_awdesk
+    canonical_html = "<!doctype html><html><head><title>Canonical Phone Twin</title></head><body>CANONICAL_PHONE_TWIN_UI</body></html>"
+    canonical_file = tmp_path / "phone_twin.html"
+    canonical_file.write_text(canonical_html, encoding="utf-8")
     monkeypatch.setenv("AWDESK_PHONE_BASE_URL", base_url)
+    monkeypatch.setenv("AWDK_PHONE_TWIN_HTML", str(canonical_file))
     rm = _load_script("awnix_remote_test", LINUX_DIR / "awnix-remote")
     pl = rm._phonelink()
 
@@ -378,12 +415,17 @@ def test_remote_desktop_anywhere_phone_routes_and_view(mock_awdesk, monkeypatch,
         code, html = _http_text(f"{base}/phone")
         assert code == 200
         assert "Virtual Phone Twin" in html
-        assert "Phone App Drawer" in html
-        assert "phNav('back')" in html
-        assert "phNav('home')" in html
-        assert "phNav('recents')" in html
-        assert "phPushClip()" in html
         assert "Toggle Desktop View" in html
+        assert 'id="mode-desktop-btn"' in html
+        assert 'id="mode-split-btn"' in html
+        assert 'id="phone-twin-frame"' in html
+        assert "/phone-twin?apiBase=/api/phone&amp;wsBase=ws://127.0.0.1:8362/desk/phone" in html
+
+        code, shared_bytes, ctype, hdrs = _http_bytes(f"{base}/phone-twin")
+        assert code == 200
+        assert "text/html" in ctype
+        assert shared_bytes.decode("utf-8") == canonical_html
+        assert hdrs.get("x-frame-options", "").upper() != "DENY"
 
         code, st = _http_json(f"{base}/api/phone/status")
         assert code == 200 and st["ok"] is True and st["model"] == "Pixel 9 Pro"
@@ -403,6 +445,12 @@ def test_remote_desktop_anywhere_phone_routes_and_view(mock_awdesk, monkeypatch,
         code, pin = _http_json(f"{base}/api/phone/pin-desktop", method="POST", payload={"pkg": "org.mozilla.firefox", "label": "Firefox"})
         assert code == 200 and pin["ok"] is True
 
+        code, snap = _http_json(f"{base}/api/phone/snapshot")
+        assert code == 200 and snap["available"] is True
+
+        code, snap_raw, snap_ct, _ = _http_bytes(f"{base}/api/phone/snapshot?raw=1")
+        assert code == 200 and "image/jpeg" in snap_ct and snap_raw == b"\xff\xd8\xff\xd9"
+
         # Offline fail-soft
         monkeypatch.setenv("AWDESK_PHONE_BASE_URL", f"http://127.0.0.1:{_free_port()}")
         code, off = _http_json(f"{base}/api/phone/status")
@@ -410,6 +458,95 @@ def test_remote_desktop_anywhere_phone_routes_and_view(mock_awdesk, monkeypatch,
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_mission_control_phone_twin_routes_and_shared_ui_parity(mock_awdesk, monkeypatch, tmp_path: Path):
+    """Verify :9446 /phone-twin, /api/phone/*, launch buttons, and byte-identical shared UI across :9446/:9444/:9449."""
+    base_url, _ = mock_awdesk
+    canonical_html = "<!doctype html><html><head><title>Canonical Phone Twin</title></head><body>SHARED_CANONICAL_UI_OK</body></html>"
+    canonical_file = tmp_path / "phone_twin.html"
+    canonical_file.write_text(canonical_html, encoding="utf-8")
+    monkeypatch.setenv("AWDESK_PHONE_BASE_URL", base_url)
+    monkeypatch.setenv("AWDK_PHONE_TWIN_HTML", str(canonical_file))
+
+    mc = _load_script("awnix_mc_phone_test", LINUX_DIR / "awnix-mission-control-server")
+    cu = _load_script("awnix_cu_parity_test", LINUX_DIR / "awnix-console-ui")
+    rm = _load_script("awnix_rm_parity_test", LINUX_DIR / "awnix-remote")
+
+    pl = mc._phonelink()
+    orig_pin = pl.pin_desktop
+    monkeypatch.setattr(pl, "pin_desktop", lambda pkg, label="", icon_b64=None, **kw: orig_pin(pkg, label, icon_b64, home=tmp_path, **kw))
+
+    srv_mc = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc.MCHandler)
+    srv_cu = cu.ThreadingHTTPServer(("127.0.0.1", 0), cu._Handler)
+    srv_rm = rm.ThreadingHTTPServer(("127.0.0.1", 0), rm.RemoteHandler)
+    for s in (srv_mc, srv_cu, srv_rm):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        base_mc = f"http://127.0.0.1:{srv_mc.server_address[1]}"
+        base_cu = f"http://127.0.0.1:{srv_cu.server_address[1]}"
+        base_rm = f"http://127.0.0.1:{srv_rm.server_address[1]}"
+
+        # Launch buttons in Mission Control main page & threads (right beside Copilot ↗)
+        code, home_html = _http_text(f"{base_mc}/")
+        assert code == 200 and 'href="/phone-twin"' in home_html
+        code, threads_html = _http_text(f"{base_mc}/threads")
+        assert code == 200 and 'id="lnkCopilot"' in threads_html and 'id="lnkPhoneTwin"' in threads_html
+
+        # Exact byte-for-byte parity on /phone-twin across :9446, :9444, and :9449
+        c1, b1, ct1, h1 = _http_bytes(f"{base_mc}/phone-twin")
+        c2, b2, ct2, h2 = _http_bytes(f"{base_cu}/phone-twin")
+        c3, b3, ct3, h3 = _http_bytes(f"{base_rm}/phone-twin")
+        assert (c1, c2, c3) == (200, 200, 200)
+        assert "text/html" in ct1 and "text/html" in ct2 and "text/html" in ct3
+        assert b1 == b2 == b3 == canonical_html.encode("utf-8")
+        assert h1.get("x-frame-options", "").upper() != "DENY"
+        assert h2.get("x-frame-options", "").upper() != "DENY"
+        assert h3.get("x-frame-options", "").upper() != "DENY"
+
+        # Full :9446 /api/phone/* contract
+        code, st = _http_json(f"{base_mc}/api/phone/status")
+        assert code == 200 and st["ok"] is True and st["model"] == "Pixel 9 Pro"
+
+        code, qr = _http_json(f"{base_mc}/api/phone/qr")
+        assert code == 200 and qr["ok"] is True and qr["qrDataUrl"].startswith("data:image/svg+xml;base64,")
+
+        code, qr2 = _http_json(f"{base_mc}/api/phone/qr", method="POST", payload={})
+        assert code == 200 and qr2["code"] == "NEWQ-1122"
+
+        code, op = _http_json(f"{base_mc}/api/phone/open", method="POST", payload={})
+        assert code == 200 and op["ok"] is True
+
+        code, apps = _http_json(f"{base_mc}/api/phone/apps")
+        assert code == 200 and len(apps["apps"]) == 2
+
+        code, ao = _http_json(f"{base_mc}/api/phone/app/open", method="POST", payload={"pkg": "com.whatsapp", "openPanel": True})
+        assert code == 200 and ao["ok"] is True and ao["pkg"] == "com.whatsapp"
+
+        code, notifs = _http_json(f"{base_mc}/api/phone/notifications")
+        assert code == 200 and len(notifs["notifications"]) == 2
+
+        code, act = _http_json(f"{base_mc}/api/phone/action", method="POST", payload={"action": "mirror-start"})
+        assert code == 200 and act["ok"] is True and act["action"] == "mirror-start"
+
+        code, pin = _http_json(f"{base_mc}/api/phone/pin-desktop", method="POST", payload={"pkg": "com.whatsapp", "label": "WhatsApp"})
+        assert code == 200 and pin["ok"] is True
+        assert (tmp_path / ".local/share/applications/aither-phone-com-whatsapp.desktop").is_file()
+
+        code, snap = _http_json(f"{base_mc}/api/phone/snapshot")
+        assert code == 200 and snap["available"] is True
+
+        code, snap_raw, snap_ct, _ = _http_bytes(f"{base_mc}/api/phone/snapshot?raw=1")
+        assert code == 200 and "image/jpeg" in snap_ct and snap_raw == b"\xff\xd8\xff\xd9"
+
+        # Fail-soft offline check
+        monkeypatch.setenv("AWDESK_PHONE_BASE_URL", f"http://127.0.0.1:{_free_port()}")
+        code, off = _http_json(f"{base_mc}/api/phone/status")
+        assert code == 200 and off["ok"] is False and off["status"] == "offline"
+    finally:
+        for s in (srv_mc, srv_cu, srv_rm):
+            s.shutdown()
+            s.server_close()
 
 
 def test_shell_mode_init_gtk_display_wait_guard_and_phone_pill(monkeypatch, tmp_path: Path):

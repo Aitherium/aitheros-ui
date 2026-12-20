@@ -70,6 +70,112 @@ def _phonelink() -> Any:
     _PHONELINK_MOD = mod
     return mod
 
+
+_PHONE_TWIN_FALLBACK_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Virtual Phone Twin</title>
+<style>
+  body{margin:0;background:#07080B;color:#E2E8F0;font-family:Inter,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
+  .card{max-width:420px;background:#0C0E13;border:1px solid #1E2532;border-radius:12px;padding:18px 20px;text-align:center}
+  h2{margin:0 0 8px;font-size:16px}
+  p{margin:0 0 14px;font-size:12.5px;color:#94A3B8;line-height:1.5}
+  .row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .btn{background:#10141D;border:1px solid #1E2532;color:#E2E8F0;border-radius:7px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
+  .btn.primary{border-color:rgba(34,211,238,.55);background:rgba(34,211,238,.14);color:#22D3EE}
+</style></head><body><div class="card">
+  <h2>📱 Virtual Phone Twin</h2>
+  <p>Canonical shared UI (<code>awdk/adk/webui/phone_twin.html</code>) is starting up or unavailable right now.</p>
+  <div class="row">
+    <button class="btn primary" onclick="location.reload()">↻ Retry</button>
+    <button class="btn" onclick="fetch('/api/phone/open',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})">Open Desktop Window</button>
+    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer">Open :8362 ↗</a>
+  </div>
+</div></body></html>"""
+
+
+def _load_shared_phone_twin_html() -> bytes:
+    """Load the ONE canonical shared Virtual Phone Twin UI from awdk disk or :8362/phone-twin."""
+    candidates: List[Path] = []
+    env_override = str(os.environ.get("AWDK_PHONE_TWIN_HTML") or "").strip()
+    if env_override:
+        candidates.append(Path(env_override))
+    home = Path.home()
+    candidates.append(home / "dev" / "AitherOS" / "awdk" / "adk" / "webui" / "phone_twin.html")
+    uv_lib = home / ".local" / "share" / "uv" / "tools" / "awdk" / "lib"
+    if uv_lib.is_dir():
+        for p in sorted(uv_lib.glob("python*/site-packages/adk/webui/phone_twin.html"), reverse=True):
+            candidates.append(p)
+    candidates.append(home / ".local" / "share" / "awnix" / "phone_twin.html")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                raw = cand.read_bytes()
+                if raw.strip():
+                    return raw
+        except Exception:
+            continue
+    harness_url = str(os.environ.get("AWDK_HARNESS_URL") or "http://127.0.0.1:8362").strip().rstrip("/")
+    if harness_url:
+        try:
+            req = urllib.request.Request(
+                f"{harness_url}/phone-twin",
+                headers={"Accept": "text/html,*/*", "User-Agent": "awnix-phone-twin-loader/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=1.2) as resp:
+                if 200 <= resp.status < 300:
+                    raw = resp.read()
+                    if raw.strip():
+                        return raw
+        except Exception:
+            pass
+    return _PHONE_TWIN_FALLBACK_HTML.encode("utf-8")
+
+
+def _proxy_phone_snapshot(query: str = "") -> Tuple[int, bytes, str]:
+    """Proxy GET /phone/snapshot (including ?raw=1 JPEG/PNG bytes) to awdesk loopback without foreign Origin."""
+    pl = _phonelink()
+    base = (
+        pl._resolve_base_url()
+        if hasattr(pl, "_resolve_base_url")
+        else os.environ.get("AWDESK_PHONE_BASE_URL", "http://127.0.0.1:47931").rstrip("/")
+    )
+    qs = query.lstrip("?")
+    url = f"{base}/phone/snapshot" + (f"?{qs}" if qs else "")
+    is_raw = "raw=1" in qs or "raw=true" in qs
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "image/jpeg,image/png,application/json,*/*" if is_raw else "application/json,*/*",
+            "User-Agent": "awnix-phone-proxy/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type") or ("image/jpeg" if is_raw else "application/json")
+            return int(resp.status), raw, ctype
+    except urllib.error.HTTPError as exc:
+        body = b""
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        if body:
+            ctype = exc.headers.get("Content-Type") or "application/json"
+            return int(exc.code), body, ctype
+        payload = {"ok": False, "available": False, "status": "offline", "error": f"HTTP {exc.code}"}
+        return (int(exc.code) if is_raw else 200), json.dumps(payload).encode("utf-8"), "application/json"
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "available": False,
+            "status": "offline",
+            "streamPath": "/phone/stream",
+            "error": str(exc)[:180] or type(exc).__name__,
+        }
+        return (503 if is_raw else 200), json.dumps(payload).encode("utf-8"), "application/json"
+
 _SECRET_RE = re.compile(
     r"(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._-]{12,})"
 )
@@ -452,26 +558,15 @@ REMOTE_HTML = """<!doctype html>
   main{flex:1;display:flex;overflow:hidden;position:relative;background:#030406}
   #desktop-pane{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;min-width:0}
   #screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;border:1px solid #151A24;user-select:none}
-  #phone-pane{display:none;flex:1;overflow-y:auto;padding:16px 18px;background:var(--bg);border-left:1px solid var(--bd)}
+  #phone-pane{display:none;flex:1;flex-direction:column;overflow:hidden;background:var(--bg);border-left:1px solid var(--bd);min-width:0}
   body.mode-phone #desktop-pane{display:none}
-  body.mode-phone #phone-pane{display:block;border-left:none}
+  body.mode-phone #phone-pane{display:flex;border-left:none}
   body.mode-split #desktop-pane{display:flex;flex:1.15}
-  body.mode-split #phone-pane{display:block;flex:0.85;max-width:560px}
-  .pgrid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
-  .pcard{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:13px 15px}
-  .pk{font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700}
-  .pv{font-size:18px;font-weight:700;margin:4px 0 2px;color:#F8FAFC}
-  .psub{font-size:11.5px;color:#94A3B8}
+  body.mode-split #phone-pane{display:flex;flex:0.85;max-width:560px}
+  .phone-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap;flex:none}
+  #phone-twin-frame{flex:1;width:100%;height:100%;border:0;background:#050609;display:block;min-height:0}
   .mono{font-family:"JetBrains Mono",monospace}
-  .row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
   .wrap{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-  .app-grid{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));margin-top:10px}
-  .app-tile{background:var(--card2);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;display:flex;align-items:center;gap:8px}
-  .app-tile:hover{border-color:rgba(34,211,238,.45)}
-  .app-ic{width:28px;height:28px;border-radius:7px;background:#161C28;border:1px solid var(--bd);display:grid;place-items:center;font-size:11px;font-weight:700;flex-shrink:0;overflow:hidden}
-  .app-ic img{width:100%;height:100%;object-fit:cover}
-  .nav-bar{display:flex;gap:8px;justify-content:center;padding:8px;background:var(--card2);border:1px solid var(--bd);border-radius:9px;margin-top:10px}
-  .nav-bar .btn{min-width:92px}
   footer{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-top:1px solid var(--bd);flex-wrap:wrap}
   input[type=text]{background:#07080B;border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:6px 10px;font-size:12px;font-family:"JetBrains Mono",monospace;flex:1;min-width:160px}
   input[type=text]:focus{outline:none;border-color:var(--cyan)}
@@ -501,75 +596,24 @@ REMOTE_HTML = """<!doctype html>
     <img id="screen" src="/stream.mjpeg?fps=4&q=70" alt="Live screen"/>
   </section>
   <section id="phone-pane">
-    <div class="pgrid">
-      <div class="pcard">
-        <div class="row">
-          <div>
-            <div class="pk">Virtual Phone Twin · Desktop Anywhere</div>
-            <div class="pv" id="ph-title">Checking Phone Twin…</div>
-            <div class="psub mono" id="ph-meta">—</div>
-          </div>
-          <span class="pill" id="ph-state-pill">○ offline</span>
-        </div>
-        <div class="wrap" style="margin-top:10px;">
-          <button class="btn primary" onclick="phOpenNative()">📱 Open on Desktop</button>
-          <button class="btn" onclick="phAction('mirror-start')">▶ Mirror</button>
-          <button class="btn" onclick="phAction('virtual-start')">▣ Virtual</button>
-          <button class="btn" onclick="phAction('mirror-stop')">■ Stop</button>
-          <button class="btn" onclick="setMode(currentMode==='split'?'phone':'split')" id="ph-desk-toggle">◫ Toggle Desktop View</button>
-          <button class="btn" onclick="refreshPhone(false)">↻</button>
-        </div>
-        <div class="nav-bar">
-          <button class="btn" onclick="phNav('back')">◀ Back</button>
-          <button class="btn" onclick="phNav('home')">● Home</button>
-          <button class="btn" onclick="phNav('recents')">▢ Recents</button>
-        </div>
-        <div class="row" style="margin-top:10px;">
-          <input type="text" id="ph-clip" placeholder="Push clipboard text directly to phone…" onkeydown="if(event.key==='Enter')phPushClip()"/>
-          <button class="btn" onclick="phPushClip()">Push to Phone</button>
-        </div>
+    <div class="phone-bar">
+      <div class="wrap">
+        <span class="brand">📱 Virtual Phone Twin</span>
+        <span class="pill" id="ph-state-pill">○ checking</span>
       </div>
-
-      <div class="pcard">
-        <div class="row">
-          <div>
-            <div class="pk">Zero-ADB QR Pairing · LAN :47938</div>
-            <div class="psub mono" id="ph-qr-sub">Scan from Android Aither Companion</div>
-          </div>
-          <button class="btn primary" onclick="loadPhoneQr(true)">↻ New QR</button>
-        </div>
-        <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-          <div id="ph-qr-box" style="width:142px;height:142px;border-radius:8px;border:1px solid var(--bd);background:#07080B;display:grid;place-items:center;overflow:hidden;flex-shrink:0;">
-            <span class="psub">Loading…</span>
-          </div>
-          <div style="flex:1;min-width:140px;">
-            <div class="pk">Pair Code</div>
-            <div class="pv mono" id="ph-qr-code" style="letter-spacing:2px;">—</div>
-            <div class="psub mono" id="ph-qr-addrs" style="word-break:break-all;">—</div>
-          </div>
-        </div>
+      <div class="wrap">
+        <button class="btn" onclick="setMode(currentMode==='split'?'phone':'split')" id="ph-desk-toggle">◫ Toggle Desktop View</button>
+        <button class="btn primary" onclick="phOpenNative()">📱 Pop-out Desktop</button>
+        <a class="btn" href="/phone-twin?apiBase=/api/phone&amp;wsBase=ws://127.0.0.1:8362/desk/phone" target="_blank" rel="noreferrer">↗ Full Tab</a>
+        <button class="btn" onclick="reloadPhoneFrame()">↻</button>
       </div>
     </div>
-
-    <div class="pcard" style="margin-top:12px;">
-      <div class="row">
-        <div class="pk">Phone App Drawer · Click to Open on Desktop/Phone</div>
-        <div class="wrap">
-          <input type="text" id="ph-search" style="min-width:180px;flex:0 1 240px;" placeholder="Filter phone apps…" oninput="renderPhApps()"/>
-          <span class="pill mono" id="ph-apps-cnt">0 apps</span>
-          <button class="btn" onclick="loadPhoneApps()">↻</button>
-        </div>
-      </div>
-      <div class="app-grid" id="ph-apps-grid"></div>
-    </div>
-
-    <div class="pcard" style="margin-top:12px;">
-      <div class="row" style="margin-bottom:8px;">
-        <div class="pk">Live Phone Notifications</div>
-        <button class="btn" onclick="loadPhoneNotifs()">↻ Refresh</button>
-      </div>
-      <div id="ph-notifs-box" style="display:flex;flex-direction:column;gap:8px;"></div>
-    </div>
+    <iframe
+      id="phone-twin-frame"
+      data-src="/phone-twin?apiBase=/api/phone&amp;wsBase=ws://127.0.0.1:8362/desk/phone"
+      title="Virtual Phone Twin"
+      allow="clipboard-read; clipboard-write"
+    ></iframe>
   </section>
 </main>
 <footer>
@@ -584,16 +628,23 @@ const img = document.getElementById('screen');
 const msg = document.getElementById('status-msg');
 let streaming = true;
 let currentMode = (location.pathname.startsWith('/phone') || new URLSearchParams(location.search).get('mode') === 'phone') ? 'phone' : 'desktop';
-let phApps = [];
-let phAppsFiltered = [];
-let phNotifs = [];
 
-function esc(s){
-  return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
 async function post(url, body){
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{})});
   return r.json();
+}
+function ensurePhoneFrame(){
+  const f = document.getElementById('phone-twin-frame');
+  if (f && !f.getAttribute('src') && f.dataset.src) {
+    f.setAttribute('src', f.dataset.src);
+  }
+}
+function reloadPhoneFrame(){
+  const f = document.getElementById('phone-twin-frame');
+  if (f && f.dataset.src) {
+    f.setAttribute('src', f.dataset.src + '&t=' + Date.now());
+  }
+  loadPhoneStatus();
 }
 function setMode(mode){
   currentMode = (mode === 'phone' || mode === 'split') ? mode : 'desktop';
@@ -607,7 +658,10 @@ function setMode(mode){
   if (location.pathname !== nextPath && !location.search.includes('assist=')) {
     try { history.replaceState(null, '', nextPath); } catch(e){}
   }
-  if (currentMode !== 'desktop') refreshPhone(false);
+  if (currentMode !== 'desktop') {
+    ensurePhoneFrame();
+    loadPhoneStatus();
+  }
 }
 function renderPhoneStatus(p){
   const st = String((p && p.status) || 'offline').toLowerCase();
@@ -615,16 +669,14 @@ function renderPhoneStatus(p){
   const conn = ok && ['connected','linked','mirroring','virtual','online','paired'].includes(st);
   const hp = document.getElementById('phone-hdr-pill');
   const nc = Number((p && p.notificationsCount) || 0);
-  hp.textContent = conn ? `📱 ${p.model || 'Phone'}${nc ? ' · ' + nc : ''}` : (ok ? '📱 Phone: ready' : '📱 Phone: offline');
+  const niceModel = (conn && p && p.model && p.model.toLowerCase() !== 'your phone') ? p.model : 'Phone';
+  hp.textContent = conn ? `📱 ${niceModel}${nc ? ' · ' + nc : ''}` : (ok ? '📱 Phone: ready' : '📱 Phone: offline');
   hp.className = 'pill ' + (conn ? 'ok' : (ok ? 'cyan' : ''));
-  const niceModel = (conn && p && p.model && p.model.toLowerCase() !== 'your phone') ? p.model : '';
-  document.getElementById('ph-title').textContent = niceModel || (p && p.headline) || (ok ? 'Ready to pair' : 'Virtual Phone Twin offline');
-  const lan = (p && p.lanAddrs && p.lanAddrs[0]) ? `${p.lanAddrs[0]}:${p.port || 47938}` : `:${(p && p.port) || 47938}`;
-  const mesh = (p && p.meshAddr) ? ` · Mesh ${p.meshAddr}` : '';
-  document.getElementById('ph-meta').textContent = `LAN ${lan}${mesh} · mirror=${(p && p.mirrorState) || 'idle'} · ${nc} notifs · ${(p && p.appsCount) || 0} apps`;
   const sp = document.getElementById('ph-state-pill');
-  sp.textContent = (conn ? '● ' : '○ ') + st.toUpperCase();
-  sp.className = 'pill ' + (conn ? 'ok' : (ok ? 'cyan' : 'warn'));
+  if (sp) {
+    sp.textContent = (conn ? '● ' : '○ ') + st.toUpperCase();
+    sp.className = 'pill ' + (conn ? 'ok' : (ok ? 'cyan' : 'warn'));
+  }
 }
 async function loadPhoneStatus(){
   try{
@@ -632,131 +684,9 @@ async function loadPhoneStatus(){
     renderPhoneStatus(p);
   }catch(e){}
 }
-async function loadPhoneQr(refresh=false){
-  try{
-    const r = await fetch('/api/phone/qr', refresh ? {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'} : undefined);
-    const d = await r.json();
-    const box = document.getElementById('ph-qr-box');
-    if (d.ok && d.qrDataUrl) {
-      box.innerHTML = `<img src="${esc(d.qrDataUrl)}" alt="Pair QR" style="width:136px;height:136px;object-fit:contain;background:#fff;border-radius:6px;padding:3px;"/>`;
-    } else {
-      box.innerHTML = `<span class="psub" style="padding:8px;text-align:center;">${esc(d.error || 'Offline')}</span>`;
-    }
-    document.getElementById('ph-qr-code').textContent = d.code || '—';
-    const addrs = (d.lanAddrs || []).map(a => `${a}:${d.port || 47938}`);
-    if (d.meshAddr) addrs.push(`Mesh ${d.meshAddr}:${d.port || 47938}`);
-    document.getElementById('ph-qr-addrs').textContent = addrs.join(' · ') || '—';
-    document.getElementById('ph-qr-sub').textContent = d.deskName ? `${d.deskName} · zero-ADB pair` : 'Scan from Android Aither Companion';
-  }catch(e){}
-}
-function renderPhApps(){
-  const q = String((document.getElementById('ph-search')||{}).value||'').trim().toLowerCase();
-  phAppsFiltered = (q ? phApps.filter(a => (a.label||'').toLowerCase().includes(q) || (a.pkg||'').toLowerCase().includes(q)) : phApps).slice(0, 60);
-  document.getElementById('ph-apps-cnt').textContent = `${phAppsFiltered.length} / ${phApps.length} apps`;
-  const grid = document.getElementById('ph-apps-grid');
-  if (!phAppsFiltered.length) {
-    grid.innerHTML = `<div class="psub">${phApps.length ? 'No matching phone apps.' : 'No synced phone apps yet — pair via QR above.'}</div>`;
-    return;
-  }
-  grid.innerHTML = phAppsFiltered.map((a, i) => {
-    const ic = a.iconB64
-      ? `<img src="${esc(a.iconB64.startsWith('data:') ? a.iconB64 : ('data:image/png;base64,' + a.iconB64))}"/>`
-      : esc((a.label || a.pkg || '?').slice(0,2).toUpperCase());
-    return `<div class="app-tile">
-      <div class="app-ic">${ic}</div>
-      <div style="flex:1;min-width:0;">
-        <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(a.label || a.pkg)}</div>
-        <div class="psub mono" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(a.pkg || '')}</div>
-      </div>
-      <button class="btn primary" style="padding:4px 7px;font-size:11px;" onclick="phOpenApp(${i})">Open</button>
-      <button class="btn" style="padding:4px 7px;font-size:11px;" onclick="phPinApp(${i})" title="Pin to Desktop">Pin</button>
-    </div>`;
-  }).join('');
-}
-async function loadPhoneApps(){
-  try{
-    const d = await fetch('/api/phone/apps').then(r=>r.json());
-    phApps = Array.isArray(d.apps) ? d.apps : [];
-    renderPhApps();
-  }catch(e){}
-}
-async function loadPhoneNotifs(){
-  try{
-    const d = await fetch('/api/phone/notifications').then(r=>r.json());
-    phNotifs = Array.isArray(d.notifications) ? d.notifications : [];
-    const box = document.getElementById('ph-notifs-box');
-    if (!phNotifs.length) {
-      box.innerHTML = `<div class="psub">${d.ok ? 'No active phone notifications.' : esc(d.error || 'Phone Twin offline')}</div>`;
-      return;
-    }
-    box.innerHTML = phNotifs.map((n, i) => {
-      const app = n.appLabel || n.appName || n.pkg || 'Phone';
-      return `<div class="pcard" style="padding:9px 11px;background:var(--card2);">
-        <div class="row">
-          <div style="flex:1;min-width:0;">
-            <div class="pk">${esc(app)}</div>
-            <div style="font-weight:600;font-size:12.5px;">${esc(n.title || app)}</div>
-            ${(n.text||n.body) ? `<div class="psub">${esc(n.text||n.body)}</div>` : ''}
-          </div>
-          <div class="wrap">
-            <button class="btn primary" style="padding:3px 8px;font-size:11px;" onclick="phNotifAct('notif-open',${i})">Open</button>
-            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="phNotifAct('notif-dismiss',${i})">Dismiss</button>
-          </div>
-        </div>
-        <div class="row" style="margin-top:6px;">
-          <input type="text" id="ph-r-${i}" placeholder="Reply…" onkeydown="if(event.key==='Enter')phNotifReply(${i})"/>
-          <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="phNotifReply(${i})">Reply</button>
-        </div>
-      </div>`;
-    }).join('');
-  }catch(e){}
-}
 async function phOpenNative(){
   const r = await post('/api/phone/open', {});
   msg.textContent = r.ok ? 'opened Virtual Phone Twin' : ('phone open: ' + (r.error || 'offline'));
-}
-async function phAction(action, extra){
-  const r = await post('/api/phone/action', Object.assign({action}, extra || {}));
-  msg.textContent = r.ok ? ('phone: ' + action) : ('phone error: ' + (r.error || 'offline'));
-  setTimeout(loadPhoneStatus, 350);
-}
-async function phNav(key){
-  await phAction('input', {type:'nav', key});
-}
-async function phPushClip(){
-  const el = document.getElementById('ph-clip');
-  if (!el || !el.value) return;
-  await phAction('clipboard-push', {text: el.value});
-  el.value = '';
-}
-async function phOpenApp(i){
-  const a = phAppsFiltered[i];
-  if (!a || !a.pkg) return;
-  const r = await post('/api/phone/app/open', {pkg: a.pkg, openPanel: true});
-  msg.textContent = r.ok ? ('launched ' + (a.label || a.pkg)) : ('launch failed: ' + (r.error || 'offline'));
-  if (r.ok && currentMode === 'phone') setMode('split');
-}
-async function phPinApp(i){
-  const a = phAppsFiltered[i];
-  if (!a || !a.pkg) return;
-  const r = await post('/api/phone/pin-desktop', {pkg: a.pkg, label: a.label || a.pkg, iconB64: a.iconB64 || ''});
-  msg.textContent = r.ok ? ('pinned ' + (a.label || a.pkg)) : ('pin failed: ' + (r.error || 'error'));
-}
-async function phNotifAct(action, i){
-  const n = phNotifs[i] || {};
-  await phAction(action, {id: n.id || n.key || '', key: n.key || n.id || '', pkg: n.pkg || ''});
-  setTimeout(loadPhoneNotifs, 350);
-}
-async function phNotifReply(i){
-  const el = document.getElementById('ph-r-' + i);
-  if (!el || !el.value.trim()) return;
-  const n = phNotifs[i] || {};
-  await phAction('notif-reply', {id: n.id || n.key || '', key: n.key || n.id || '', text: el.value.trim(), reply: el.value.trim()});
-  el.value = '';
-  setTimeout(loadPhoneNotifs, 350);
-}
-async function refreshPhone(refreshQr=false){
-  await Promise.all([loadPhoneStatus(), loadPhoneQr(refreshQr), loadPhoneApps(), loadPhoneNotifs()]);
 }
 async function refreshStatus(){
   try{
@@ -873,6 +803,17 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        if parsed.path in ("/phone-twin", "/phone-twin/"):
+            raw = _load_shared_phone_twin_html()
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         if parsed.path in ("/health", "/api/status"):
             self._send_json(collect_status())
             return
@@ -892,6 +833,17 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/api/phone/notifications":
             self._send_json(_phonelink().get_notifications())
+            return
+
+        if parsed.path == "/api/phone/snapshot":
+            code, body, ctype = _proxy_phone_snapshot(parsed.query)
+            self.send_response(code)
+            self._send_cors_headers()
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if parsed.path == "/api/assist/status":

@@ -2076,6 +2076,7 @@ HTML_PAGE = r"""<!doctype html>
     <a class="btn" style="text-decoration:none" href="/decisions">✓ Decisions</a>
     <a class="btn" style="text-decoration:none" href="/fleet">◈ Fleet Drift</a>
     <a class="btn" style="text-decoration:none" href="/security">◈ Security</a>
+    <a class="btn" style="text-decoration:none" href="/phone-twin" target="_blank">📱 Phone Twin</a>
     <button class="btn live-on" id="btn-mic" onclick="toggleMic()">🎙 Live Room Mic: ON</button>
     <button class="btn primary" id="btn-tts" onclick="toggleTts()">🔊 Voices: ON</button>
     <button class="btn danger" id="btn-stop" onclick="stopSpeaking()" style="display:none">■ Interrupt</button>
@@ -3799,6 +3800,165 @@ def _native_studio_state() -> Dict[str, Any]:
         }
 
 
+_MESH_CTRL_MOD = None
+
+
+def _get_mesh_ctrl():
+    global _MESH_CTRL_MOD
+    if _MESH_CTRL_MOD is not None:
+        return _MESH_CTRL_MOD
+    import importlib.util as _ilu
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_mesh_controller.py",
+        Path.home() / ".local/bin/awnix_mesh_controller.py",
+        Path.home() / ".local/share/awnix/awnix_mesh_controller.py",
+        Path("/usr/share/awnix/desktop/awnix_mesh_controller.py"),
+    ):
+        if cand.is_file():
+            try:
+                sp = _ilu.spec_from_file_location("awnix_mesh_controller_mc", str(cand))
+                if sp and sp.loader:
+                    mod = _ilu.module_from_spec(sp)
+                    sp.loader.exec_module(mod)
+                    _MESH_CTRL_MOD = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+_PHONELINK_MOD: Optional[Any] = None
+
+_PHONE_TWIN_FALLBACK_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Virtual Phone Twin</title>
+<style>
+  body{margin:0;background:#07080B;color:#E2E8F0;font-family:Inter,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
+  .card{max-width:420px;background:#0C0E13;border:1px solid #1E2532;border-radius:12px;padding:18px 20px;text-align:center}
+  h2{margin:0 0 8px;font-size:16px}
+  p{margin:0 0 14px;font-size:12.5px;color:#94A3B8;line-height:1.5}
+  .row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .btn{background:#10141D;border:1px solid #1E2532;color:#E2E8F0;border-radius:7px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
+  .btn.primary{border-color:rgba(34,211,238,.55);background:rgba(34,211,238,.14);color:#22D3EE}
+</style></head><body><div class="card">
+  <h2>📱 Virtual Phone Twin</h2>
+  <p>Canonical shared UI (<code>awdk/adk/webui/phone_twin.html</code>) is starting up or unavailable right now.</p>
+  <div class="row">
+    <button class="btn primary" onclick="location.reload()">↻ Retry</button>
+    <button class="btn" onclick="fetch('/api/phone/open',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})">Open Desktop Window</button>
+    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer">Open :8362 ↗</a>
+  </div>
+</div></body></html>"""
+
+
+def _phonelink() -> Any:
+    """Lazy-load shared awnix_phonelink_client (stdlib, fail-soft)."""
+    global _PHONELINK_MOD
+    if _PHONELINK_MOD is not None:
+        return _PHONELINK_MOD
+    import importlib.util as _ilu
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "bin" / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "share" / "awnix" / "awnix_phonelink_client.py",
+    ):
+        if cand.is_file():
+            spec = _ilu.spec_from_file_location("awnix_phonelink_client_mc", str(cand))
+            if spec and spec.loader:
+                mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _PHONELINK_MOD = mod
+                return mod
+    import awnix_phonelink_client as mod  # type: ignore
+    _PHONELINK_MOD = mod
+    return mod
+
+
+def _load_shared_phone_twin_html() -> bytes:
+    """Load the ONE canonical shared Virtual Phone Twin UI from awdk disk or :8362/phone-twin."""
+    candidates: List[Path] = []
+    env_override = str(os.environ.get("AWDK_PHONE_TWIN_HTML") or "").strip()
+    if env_override:
+        candidates.append(Path(env_override))
+    home = Path.home()
+    candidates.append(home / "dev" / "AitherOS" / "awdk" / "adk" / "webui" / "phone_twin.html")
+    uv_lib = home / ".local" / "share" / "uv" / "tools" / "awdk" / "lib"
+    if uv_lib.is_dir():
+        for p in sorted(uv_lib.glob("python*/site-packages/adk/webui/phone_twin.html"), reverse=True):
+            candidates.append(p)
+    candidates.append(home / ".local" / "share" / "awnix" / "phone_twin.html")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                raw = cand.read_bytes()
+                if raw.strip():
+                    return raw
+        except Exception:
+            continue
+    harness_url = str(os.environ.get("AWDK_HARNESS_URL") or "http://127.0.0.1:8362").strip().rstrip("/")
+    if harness_url:
+        try:
+            req = urllib.request.Request(
+                f"{harness_url}/phone-twin",
+                headers={"Accept": "text/html,*/*", "User-Agent": "awnix-phone-twin-loader/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=1.2) as resp:
+                if 200 <= resp.status < 300:
+                    raw = resp.read()
+                    if raw.strip():
+                        return raw
+        except Exception:
+            pass
+    return _PHONE_TWIN_FALLBACK_HTML.encode("utf-8")
+
+
+def _proxy_phone_snapshot(query: str = "") -> Tuple[int, bytes, str]:
+    """Proxy GET /phone/snapshot (including ?raw=1 JPEG/PNG bytes) to awdesk loopback without foreign Origin."""
+    pl = _phonelink()
+    base = (
+        pl._resolve_base_url()
+        if hasattr(pl, "_resolve_base_url")
+        else os.environ.get("AWDESK_PHONE_BASE_URL", "http://127.0.0.1:47931").rstrip("/")
+    )
+    qs = query.lstrip("?")
+    url = f"{base}/phone/snapshot" + (f"?{qs}" if qs else "")
+    is_raw = "raw=1" in qs or "raw=true" in qs
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "image/jpeg,image/png,application/json,*/*" if is_raw else "application/json,*/*",
+            "User-Agent": "awnix-phone-proxy/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type") or ("image/jpeg" if is_raw else "application/json")
+            return int(resp.status), raw, ctype
+    except urllib.error.HTTPError as exc:
+        body = b""
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        if body:
+            ctype = exc.headers.get("Content-Type") or "application/json"
+            return int(exc.code), body, ctype
+        payload = {"ok": False, "available": False, "status": "offline", "error": f"HTTP {exc.code}"}
+        return (int(exc.code) if is_raw else 200), json.dumps(payload).encode("utf-8"), "application/json"
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "available": False,
+            "status": "offline",
+            "streamPath": "/phone/stream",
+            "error": str(exc)[:180] or type(exc).__name__,
+        }
+        return (503 if is_raw else 200), json.dumps(payload).encode("utf-8"), "application/json"
+
+
 def _find_tailscale_bin() -> str:
     import shutil
     for cand in (shutil.which("tailscale"), "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/var/usrlocal/bin/tailscale"):
@@ -4036,6 +4196,52 @@ MESH_NETWORK_HTML = """<!DOCTYPE html>
     <div class="chdr" style="margin-top:4px"><span>Interfaces</span></div>
     <div id="ifaceBox" class="if-grid"></div>
   </div>
+  <div class="card full" id="meshCtrlCard">
+    <div class="chdr">
+      <span>Mesh Controller Policy (Auto-Recovery &amp; Failover)</span>
+      <span id="mcStatusBadge" class="pill mono">Loading…</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:end">
+      <div class="if-box">
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">TAILSCALE AUTO-REJOIN</div>
+        <select id="mcRejoin" style="background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:600 12px Inter,sans-serif">
+          <option value="true">Enabled (auto tailscale up)</option>
+          <option value="false">Disabled (manual)</option>
+        </select>
+      </div>
+      <div class="if-box">
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">RPC POOL (:50054)</div>
+        <select id="mcRpc" style="background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:600 12px Inter,sans-serif">
+          <option value="auto">Auto (mesh online + VRAM free)</option>
+          <option value="on">Always On</option>
+          <option value="off">Off (save RAM/VRAM)</option>
+        </select>
+      </div>
+      <div class="if-box">
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">FAILOVER STANDBY (5 CLONES)</div>
+        <select id="mcStandby" style="background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:600 12px Inter,sans-serif">
+          <option value="auto">Auto (failover + grace return)</option>
+          <option value="force_on">Force On (pinned failover)</option>
+          <option value="off">Off (Mail :8205 untouched)</option>
+        </select>
+      </div>
+      <div class="if-box">
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">PRIMARY PEERS / GRACE / VRAM%</div>
+        <div style="display:flex;gap:6px">
+          <input id="mcPeers" type="text" placeholder="100.64.0.1,100.64.0.2" style="flex:1;min-width:110px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:11.5px 'JetBrains Mono',monospace"/>
+          <input id="mcGrace" type="number" min="0" max="3600" title="Return grace (s)" style="width:62px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px;font:11.5px 'JetBrains Mono',monospace"/>
+          <input id="mcVram" type="number" min="10" max="98" title="RPC VRAM ceiling (%)" style="width:56px;background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px;font:11.5px 'JetBrains Mono',monospace"/>
+        </div>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <div id="mcSummary" class="mono" style="font-size:11.5px;color:var(--dim)">Policy: ~/.aither/mesh-controller.json</div>
+      <div style="display:flex;gap:8px">
+        <button class="primary" onclick="saveMeshController(true)">✓ Save &amp; Reconcile</button>
+        <button onclick="reconcileMeshController()">↻ Reconcile Now</button>
+      </div>
+    </div>
+  </div>
   <div class="card full">
     <div class="chdr"><span>AitherMesh Peers</span><span class="mono">Click Ping for live RTT</span></div>
     <div style="overflow-x:auto">
@@ -4158,6 +4364,50 @@ async function refresh() {
       <div style="display:flex;justify-content:space-between"><b class="mono">${i.name}</b><span class="pill ${i.state==='UP'?'good':''}">${i.state}</span></div>
       <div class="mono" style="font-size:11px;color:var(--dim)">${(i.addrs || []).join(", ") || "no IP"}</div>
     </div>`).join("");
+  await refreshMeshController();
+}
+async function refreshMeshController() {
+  try {
+    const mc = await fetch("/api/mesh/controller").then(x => x.json());
+    if (!mc || !mc.ok || !mc.policy) return;
+    const p = mc.policy, o = mc.observation || {}, des = mc.desired || {};
+    const active = document.activeElement;
+    if (active !== document.getElementById("mcRejoin")) document.getElementById("mcRejoin").value = String(!!p.tailscale_auto_rejoin);
+    if (active !== document.getElementById("mcRpc")) document.getElementById("mcRpc").value = p.rpc_pool_mode || "auto";
+    if (active !== document.getElementById("mcStandby")) document.getElementById("mcStandby").value = p.standby_failover_mode || "auto";
+    if (active !== document.getElementById("mcPeers")) document.getElementById("mcPeers").value = (p.primary_peers || []).join(",");
+    if (active !== document.getElementById("mcGrace")) document.getElementById("mcGrace").value = p.standby_return_grace_s ?? 90;
+    if (active !== document.getElementById("mcVram")) document.getElementById("mcVram").value = p.rpc_max_vram_pct ?? 60;
+    const b = document.getElementById("mcStatusBadge");
+    b.textContent = p.enabled ? `ACTIVE · RPC:${o.rpc_active ? "ON" : "OFF"} · STANDBY:${o.standby_active_count || 0}/${o.standby_total || 5}` : "PAUSED";
+    b.className = "pill mono " + (p.enabled ? "good" : "warn");
+    document.getElementById("mcSummary").textContent =
+      `Headscale: ${o.headscale_reachable ? "reachable" : "offline"} · Primaries: ${(o.healthy_primaries || []).length}/${(p.primary_peers || []).length} · GPU VRAM: ${o.gpu_vram_pct != null ? o.gpu_vram_pct + "%" : "n/a"} · Desired: rpc=${des.rpc_active ? "on" : "off"} (${des.rpc_reason || ""}), standby=${des.standby_active ? "on" : "off"} (${des.standby_reason || ""})`;
+  } catch (e) {}
+}
+async function saveMeshController(reconcile) {
+  const payload = {
+    enabled: true,
+    tailscale_auto_rejoin: document.getElementById("mcRejoin").value === "true",
+    rpc_pool_mode: document.getElementById("mcRpc").value,
+    standby_failover_mode: document.getElementById("mcStandby").value,
+    primary_peers: document.getElementById("mcPeers").value,
+    standby_return_grace_s: parseInt(document.getElementById("mcGrace").value || "90", 10),
+    rpc_max_vram_pct: parseInt(document.getElementById("mcVram").value || "60", 10),
+    reconcile: !!reconcile,
+  };
+  const r = await fetch("/api/mesh/controller", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+  }).then(x => x.json());
+  showToast(r.ok ? `Mesh Controller policy saved (${(r.executed_actions || []).length} actions applied)` : (r.error || "Save failed"));
+  await refreshMeshController();
+}
+async function reconcileMeshController() {
+  const r = await fetch("/api/mesh/controller/reconcile", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({}),
+  }).then(x => x.json());
+  showToast(r.ok ? `Reconcile complete: ${(r.executed_actions || []).length} actions (${JSON.stringify(r.desired || {})})` : (r.error || "Reconcile failed"));
+  await refresh();
 }
 refresh();
 setInterval(refresh, 10000);
@@ -6215,6 +6465,7 @@ HTML_THREADS = r"""<!doctype html>
     <div class="links">
       <a id="lnkOpenAW" class="btn" target="_blank" style="display:none">openAW ↗</a>
       <a id="lnkCopilot" class="btn" href="/copilot/sidepanel.html" target="_blank">Copilot ↗</a>
+      <a id="lnkPhoneTwin" class="btn" href="/phone-twin" target="_blank">📱 Phone Twin ↗</a>
       <button class="btn accent" onclick="escalate('antigravity')">Escalate → Antigravity</button>
       <button class="btn violet" onclick="escalate('openrouter')">Escalate → OpenRouter</button>
       <button class="btn" onclick="syncNow()">Sync Now</button>
@@ -9310,6 +9561,13 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/mesh/status":
             self._json(200, _native_mesh_status())
             return
+        if p == "/api/mesh/controller":
+            mc = _get_mesh_ctrl()
+            if mc is None:
+                self._json(503, {"ok": False, "error": "awnix_mesh_controller_unavailable"})
+                return
+            self._json(200, mc.get_controller_status(probe_hs=False))
+            return
         if p == "/api/workspace":
             ws = _load_workspace_record()
             self._json(200, {"ok": True, "workspace": ws, **ws})
@@ -9455,6 +9713,27 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/copilot-session":
             resp = _copilot_session_response(self.headers, expected_nonce=_COPILOT_SESSION_NONCE)
             self._json(200, resp)
+            return
+        if p in ("/phone-twin", "/phone-twin/"):
+            self._send(200, _load_shared_phone_twin_html(), "text/html; charset=utf-8")
+            return
+        if p == "/api/phone/status":
+            self._json(200, _phonelink().get_status())
+            return
+        if p == "/api/phone/qr":
+            qs_p = urllib.parse.parse_qs(parsed_u.query)
+            refresh = ((qs_p.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+            self._json(200, _phonelink().get_qr(refresh=refresh))
+            return
+        if p == "/api/phone/apps":
+            self._json(200, _phonelink().get_apps())
+            return
+        if p == "/api/phone/notifications":
+            self._json(200, _phonelink().get_notifications())
+            return
+        if p == "/api/phone/snapshot":
+            code, body, ctype = _proxy_phone_snapshot(parsed_u.query)
+            self._send(code, body, ctype)
             return
         if p == "/copilot" or p.startswith("/copilot/"):
             sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -9708,6 +9987,55 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
         if p == "/api/mesh/action":
             action = str((data or {}).get("action") or "").strip()
             self._json(200, _native_mesh_action(action))
+            return
+        if p == "/api/mesh/controller":
+            mc = _get_mesh_ctrl()
+            if mc is None:
+                self._json(503, {"ok": False, "error": "awnix_mesh_controller_unavailable"})
+                return
+            body_d = data if isinstance(data, dict) else {}
+            do_rec = bool(body_d.pop("reconcile", True))
+            dry_r = bool(body_d.pop("dry_run", False))
+            pol = mc.save_policy(body_d)
+            if do_rec:
+                res = mc.reconcile_mesh_controller(dry_run=dry_r)
+            else:
+                res = {"ok": True, "policy_path": str(mc.policy_path()), "policy": pol}
+            self._json(200 if res.get("ok") else 400, res)
+            return
+        if p == "/api/mesh/controller/reconcile":
+            mc = _get_mesh_ctrl()
+            if mc is None:
+                self._json(503, {"ok": False, "error": "awnix_mesh_controller_unavailable"})
+                return
+            body_d = data if isinstance(data, dict) else {}
+            res = mc.reconcile_mesh_controller(dry_run=bool(body_d.get("dry_run", False)))
+            self._json(200 if res.get("ok") else 400, res)
+            return
+        if p == "/api/phone/open":
+            self._json(200, _phonelink().open_phone_twin(data if isinstance(data, dict) else {}))
+            return
+        if p == "/api/phone/qr":
+            self._json(200, _phonelink().get_qr(refresh=True))
+            return
+        if p == "/api/phone/app/open":
+            body_d = data if isinstance(data, dict) else {}
+            pkg = str(body_d.get("pkg") or "").strip()
+            open_panel = bool(body_d.get("openPanel", True))
+            self._json(200, _phonelink().open_app(pkg, open_panel=open_panel))
+            return
+        if p == "/api/phone/action":
+            body_d = data if isinstance(data, dict) else {}
+            act = str(body_d.get("action") or "").strip()
+            extra = {k: v for k, v in body_d.items() if k != "action"}
+            self._json(200, _phonelink().send_action(act, extra))
+            return
+        if p == "/api/phone/pin-desktop":
+            body_d = data if isinstance(data, dict) else {}
+            pkg = str(body_d.get("pkg") or "").strip()
+            label = str(body_d.get("label") or "").strip() or pkg
+            icon_b64 = body_d.get("iconB64") or body_d.get("icon_b64")
+            self._json(200, _phonelink().pin_desktop(pkg, label, icon_b64))
             return
         if p == "/api/share/create":
             code, res = _share_vault_create(data if isinstance(data, dict) else {})
@@ -10222,6 +10550,13 @@ def main() -> None:
         _get_calendar_store()
     except Exception as exc:
         print(f"[awnix-mission-control] Calendar alert daemon init skipped: {exc}", flush=True)
+    try:
+        _mc = _get_mesh_ctrl()
+        if _mc is not None:
+            _mc.start_background_reconciler()
+            print("[awnix-mission-control] Declarative AitherMesh Controller background reconciler active", flush=True)
+    except Exception as exc:
+        print(f"[awnix-mission-control] Mesh controller init skipped: {exc}", flush=True)
     for bridge_ip in _detect_sana_bridge_ips():
         if bridge_ip and bridge_ip != HOST:
             try:
