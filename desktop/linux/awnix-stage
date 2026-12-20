@@ -375,11 +375,15 @@ _FILE_CHOOSER_PREFIXES = (
     "open folder",
     "select file",
     "select files",
+    "select folder",
     "save file",
     "save as",
     "choose file",
     "choose files",
     "file upload",
+    "upload file",
+    "attach file",
+    "export file",
     "all files",
 )
 
@@ -422,7 +426,64 @@ def is_portal_or_modal(c: Dict[str, Any]) -> bool:
         or cls in ("zenity", "kdialog")
     ):
         return True
+    for key in ("title", "initialTitle"):
+        tlow = str(c.get(key) or "").strip().lower()
+        if tlow and any(tlow.startswith(p) for p in _FILE_CHOOSER_PREFIXES):
+            return True
     return bool(c.get("modal"))
+
+
+def _open_portal_dialogs_for_ws(
+    clients: List[Dict[str, Any]],
+    ws_id: int,
+    exclude_addr: str = "",
+) -> List[Dict[str, Any]]:
+    """Find all active file-chooser / portal / modal dialogs on ws_id or trapped in special:stage-<ws_id>."""
+    sw_name = stage_ws_name(ws_id)
+    out: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("mapped", True):
+            continue
+        addr = str(c.get("address") or "")
+        if not addr or addr == exclude_addr:
+            continue
+        if not is_portal_or_modal(c):
+            continue
+        ws = c.get("workspace") or {}
+        c_ws_id = int(ws.get("id") or 0)
+        c_ws_name = str(ws.get("name") or "")
+        if c_ws_id == ws_id or c_ws_name == sw_name or c.get("pinned"):
+            out.append(c)
+    return out
+
+
+def _keep_portals_on_top_cmds(
+    portals: List[Dict[str, Any]],
+    ws_id: int,
+    wa: Tuple[int, int, int, int],
+    *,
+    focus_top: bool = False,
+) -> List[str]:
+    """Generate Hyprland batch commands to keep file selectors un-parked, pinned, clamped, and strictly on top."""
+    cmds: List[str] = []
+    for p in portals:
+        paddr = str(p.get("address") or "")
+        if not paddr:
+            continue
+        p_ws = p.get("workspace") or {}
+        if int(p_ws.get("id") or 0) != ws_id and not p.get("pinned"):
+            cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{paddr}")
+        if not p.get("floating"):
+            cmds.append(f"dispatch setfloating address:{paddr}")
+        if not p.get("pinned"):
+            cmds.append(f"dispatch pin address:{paddr}")
+        cmds.extend(_clamp_floating_window_cmds(p, wa))
+        cmds.append(f"dispatch alterzorder top,address:{paddr}")
+    if focus_top and portals:
+        top_addr = str(portals[-1].get("address") or "")
+        if top_addr:
+            cmds.append(f"dispatch focuswindow address:{top_addr}")
+    return cmds
 
 
 def is_shell_ignored_class(cls: str) -> bool:
@@ -1071,23 +1132,21 @@ def auto_raise_window(addr: str) -> None:
     if not target:
         return
 
-    open_portals = [c for c in ws_clients if is_portal_or_modal(c) and str(c["address"]) != addr]
+    open_portals = _open_portal_dialogs_for_ws(clients, ws_id, exclude_addr=addr)
     wa = work_area(include_strip=False)
 
-    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS raise + clamp!
+    # 1. Clicked a portal / modal dialog directly (e.g. Open Files picker): ALWAYS pin + raise + clamp!
     if is_portal_or_modal(target):
-        cmds = _clamp_floating_window_cmds(target, wa)
-        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        cmds = _keep_portals_on_top_cmds([target], ws_id, wa, focus_top=False)
         hypr_batch(cmds)
         return
 
-    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open portal on TOP!
+    # 2. Clicked a floating app window: clamp into work_area, raise it, then keep any open file picker pinned & on TOP!
     if target.get("floating"):
         cmds = _clamp_floating_window_cmds(target, wa)
         cmds.append(f"dispatch alterzorder top,address:{addr}")
-        for p in open_portals:
-            cmds.extend(_clamp_floating_window_cmds(p, wa))
-            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        if open_portals:
+            cmds.extend(_keep_portals_on_top_cmds(open_portals, ws_id, wa, focus_top=True))
         hypr_batch(cmds)
         return
 
@@ -1120,14 +1179,14 @@ def auto_raise_window(addr: str) -> None:
                 cmds.append(f"dispatch alterzorder top,address:{p['address']}")
             hypr_batch(cmds)
     elif open_portals:
-        cmds = [f"dispatch alterzorder top,address:{p['address']}" for p in open_portals]
+        cmds = _keep_portals_on_top_cmds(open_portals, ws_id, wa, focus_top=True)
         hypr_batch(cmds)
 
 
 def enforce_stage_on_focus(addr: str) -> None:
     """Enforce Stage Manager discipline whenever focus changes in `cascade` mode.
 
-    - Portal/modal dialogs stay raised & clamped on top (never park their parent!).
+    - Portal/modal dialogs stay pinned, raised & clamped on top (never park their parent!).
     - Focusing a staged window or one of >=2 overlapping unpaired stageable windows parks background
       windows cleanly into `special:stage-<ws>` via `stage_workspace`.
     - Clean non-overlapping 2-window side-by-side pairs stay paired without being broken apart.
@@ -1143,26 +1202,16 @@ def enforce_stage_on_focus(addr: str) -> None:
 
     wa_no_strip = work_area(include_strip=False)
     if is_portal_or_modal(target):
-        cmds = _clamp_floating_window_cmds(target, wa_no_strip)
-        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        cmds = _keep_portals_on_top_cmds([target], ws_id, wa_no_strip, focus_top=False)
         hypr_batch(cmds)
         return
 
-    open_portals = [
-        c for c in clients
-        if isinstance(c, dict)
-        and c.get("mapped", True)
-        and is_portal_or_modal(c)
-        and int((c.get("workspace") or {}).get("id") or 0) == ws_id
-        and c.get("address")
-    ]
+    open_portals = _open_portal_dialogs_for_ws(clients, ws_id, exclude_addr=addr)
     if open_portals:
-        # Never park windows while a modal/file-chooser is open, but clamp & keep portal on top!
+        # Never park windows while a modal/file-chooser is open — keep file picker pinned, on top, and focused!
         cmds = _clamp_floating_window_cmds(target, wa_no_strip)
         cmds.append(f"dispatch alterzorder top,address:{addr}")
-        for p in open_portals:
-            cmds.extend(_clamp_floating_window_cmds(p, wa_no_strip))
-            cmds.append(f"dispatch alterzorder top,address:{p['address']}")
+        cmds.extend(_keep_portals_on_top_cmds(open_portals, ws_id, wa_no_strip, focus_top=True))
         hypr_batch(cmds)
         return
 
@@ -1974,21 +2023,28 @@ def _run_daemon() -> int:
                                                     sz = cur.get("size") or [rw, rh]
                                                     cw, ch = int(sz[0] or rw), int(sz[1] or rh)
                                                     cx, cy = int(at[0] or rx), int(at[1] or ry)
-                                                    # Clamp oversized or offscreen/under-hotbar dialogs cleanly back to center
+                                                    # Ensure dialog stays pinned above its parent window and clamped inside work_area
+                                                    need_pin = not bool(cur.get("pinned"))
                                                     too_big = cw > rw + 40 or ch > rh + 40
                                                     off_bot = (cy + ch) > (ay + ah) or cy < ay
                                                     off_side = (cx + cw) > (ax + aw) or cx < ax
-                                                    if too_big or off_bot or off_side:
+                                                    if need_pin or too_big or off_bot or off_side:
                                                         _touch_self()
-                                                        fw = min(cw, rw) if not too_big else rw
-                                                        fh = min(ch, rh) if not too_big else rh
-                                                        fx = ax + max(0, (aw - fw) // 2)
-                                                        fy = ay + max(0, (ah - fh) // 2)
-                                                        hypr_batch([
-                                                            f"dispatch resizewindowpixel exact {fw} {fh},address:{a}",
-                                                            f"dispatch movewindowpixel exact {fx} {fy},address:{a}",
-                                                            f"dispatch alterzorder top,address:{a}",
-                                                        ])
+                                                        rcmds = []
+                                                        if not cur.get("floating"):
+                                                            rcmds.append(f"dispatch setfloating address:{a}")
+                                                        if need_pin:
+                                                            rcmds.append(f"dispatch pin address:{a}")
+                                                        if too_big or off_bot or off_side:
+                                                            fw = min(cw, rw) if not too_big else rw
+                                                            fh = min(ch, rh) if not too_big else rh
+                                                            fx = ax + max(0, (aw - fw) // 2)
+                                                            fy = ay + max(0, (ah - fh) // 2)
+                                                            rcmds.append(f"dispatch resizewindowpixel exact {fw} {fh},address:{a}")
+                                                            rcmds.append(f"dispatch movewindowpixel exact {fx} {fy},address:{a}")
+                                                        rcmds.append(f"dispatch alterzorder top,address:{a}")
+                                                        rcmds.append(f"dispatch focuswindow address:{a}")
+                                                        hypr_batch(rcmds)
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
