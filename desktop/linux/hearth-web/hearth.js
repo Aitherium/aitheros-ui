@@ -404,7 +404,7 @@
           highlight: "#67f0ff",
         },
       });
-      setTemporaryHeadline("Expanding into AitherOS Pro…", 2600);
+      setTemporaryHeadline("Expanding into AitherOS…", 2600);
     } else if (t === "uprizeos") {
       spawnShockwave(origin.x, origin.y, 280, STAGE_THEMES.uprizeos.pri);
       spawnShockwave(origin.x, origin.y, 180, STAGE_THEMES.uprizeos.sec);
@@ -449,7 +449,7 @@
     const sc = effectiveScene();
     const isPro = state.activeTheme === "aitheros";
     let title = isPro
-      ? "AitherOS Pro. Expanded from your seed."
+      ? "AitherOS. Expanded from your seed."
       : "An empty canvas. Nothing here until you ask.";
     let sub = "";
 
@@ -461,7 +461,7 @@
     } else if (sc === "cards") {
       const n = state.cards.length;
       if (isPro) {
-        title = "AitherOS Pro. Your seed, expanded.";
+        title = "AitherOS. Your seed, expanded.";
       } else if (n <= 2) {
         title = "No apps inside. Agents build what you ask for.";
       } else if (n <= 4) {
