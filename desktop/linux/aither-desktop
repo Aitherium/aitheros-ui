@@ -4694,8 +4694,11 @@ def apply_layout_command(
             cfg["modules"]["left_rail"] = False
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
-            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["bottom_dock"] = True
             cfg["modules"]["canvas"] = False
+            cfg["bottom_dock_user_enabled"] = True
+            cfg.pop("bottom_dock_user_disabled", None)
+            cfg["allow_web_overlay"] = False
         elif is_hearth_l:
             # Hearth is a full-screen edge-to-edge living seed desktop (no enterprise MMO hotbar or side rails)
             cfg["modules"]["left_rail"] = False
@@ -4763,19 +4766,18 @@ def apply_layout_command(
                 for d_exe, d_req in (
                     ("awnix-shell-mode", ("--left-rail",)),
                     ("awnix-shell-mode", ("--right-handle",)),
-                    ("awnix-shell-mode", ("--bottom-dock",)),
                     ("awnix-mmo-hotbar", ()),
                     ("awnix-hearth-desktop", ()),
                     ("awnix-uprize-desktop", ()),
                 ):
                     _terminate_daemon_procs(d_exe, required_args=d_req)
-            _close_embed_taskbar_windows()
-            # Zen Mode IS distraction-free single Waybar + real transparent https://aitherium.com/os/?mode=overlay
-            apply_monitor_reserved(True, hotbar_reserves_native=False, bottom_dock_active=False)
+                _close_web_overlay_windows()
+            # Zen Mode = clean single Waybar + crisp 56px native Wayland Aither taskbar bottom overlay (zero XWayland focus stealing)
+            apply_monitor_reserved(False, hotbar_reserves_native=False, bottom_dock_active=True)
             if is_real_home:
-                apply_overlay_command("web", cfg_path=cfg_path, home=eff_home, live=True)
+                apply_overlay_command("taskbar-on", cfg_path=cfg_path, home=eff_home, live=True)
             if shutil.which("notify-send"):
-                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Distraction-free single bar + aitherium.com/os/?mode=overlay · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "2000", "-h", "string:x-canonical-private-synchronous:layout-theme", "✦ Zen Mode Active", "Clean bar + native 56px Aither taskbar · Super+Shift+A to return"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
             if is_real_home:
