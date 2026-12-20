@@ -6395,9 +6395,94 @@ def _read_mem_pressure_brief() -> Dict[str, Any]:
     }
 
 
+def _read_cpu_usage() -> Tuple[int, float]:
+    """Return (cpu_pct, load_1m) via fast /proc/stat delta (zero sleep)."""
+    load1 = 0.0
+    try:
+        load1 = float(Path("/proc/loadavg").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        pass
+    cpu_pct = 0
+    try:
+        fields = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]]
+        idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
+        total = sum(fields)
+        cache_p = Path("/tmp/awnix-cpu-stat.json")
+        prev = _read_json_dict(cache_p)
+        pt = int(prev.get("t") or 0)
+        pi = int(prev.get("i") or 0)
+        try:
+            cache_p.write_text(json.dumps({"t": total, "i": idle}), encoding="utf-8")
+        except OSError:
+            pass
+        dt = total - pt
+        di = idle - pi
+        if pt > 0 and dt > 0:
+            cpu_pct = max(0, min(100, int(round(100.0 * (dt - di) / dt))))
+    except Exception:
+        pass
+    return (cpu_pct, load1)
+
+
+def _read_gpu_vram() -> Tuple[str, int, float, float, int]:
+    """Return (gpu_name, gpu_util_pct, vram_used_gib, vram_total_gib, gpu_temp_c)."""
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True, stderr=subprocess.DEVNULL, timeout=0.6,
+            ).strip().splitlines()
+            if out:
+                parts = [p.strip() for p in out[0].split(",")]
+                if len(parts) >= 5:
+                    name = parts[0].replace("NVIDIA GeForce ", "").replace("Laptop GPU", "").strip()
+                    util = int(float(parts[1])) if parts[1].replace(".", "", 1).isdigit() else 0
+                    u_gib = float(parts[2]) / 1024.0
+                    t_gib = float(parts[3]) / 1024.0
+                    g_tmp = int(float(parts[4])) if parts[4].replace(".", "", 1).isdigit() else 0
+                    return (name, util, u_gib, t_gib, g_tmp)
+        except Exception:
+            pass
+    # Fallback for AMD / sysfs DRM
+    try:
+        for card in sorted(Path("/sys/class/drm").glob("card*/device")):
+            u_f = card / "mem_info_vram_used"
+            t_f = card / "mem_info_vram_total"
+            if u_f.is_file() and t_f.is_file():
+                u_gib = int(u_f.read_text().strip()) / (1024 ** 3)
+                t_gib = int(t_f.read_text().strip()) / (1024 ** 3)
+                busy_f = card / "gpu_busy_percent"
+                util = int(busy_f.read_text().strip()) if busy_f.is_file() else 0
+                return ("GPU", util, u_gib, t_gib, 0)
+    except Exception:
+        pass
+    return ("", 0, 0.0, 0.0, 0)
+
+
+def _read_calm_brief() -> Tuple[bool, str]:
+    """Read Calm Mode state from awnix-calm state file if present."""
+    for p in (
+        Path.home() / ".local/state/awnix/calm-mode.json",
+        Path.home() / ".local/state/awnix/calm.json",
+    ):
+        d = _read_json_dict(p)
+        if d:
+            on = bool(d.get("enabled") or d.get("active") or d.get("calm"))
+            reason = str(d.get("reason") or ("smooth" if on else "off"))
+            return (on, reason)
+    return (False, "off")
+
+
 def sysops_pill_payload() -> Dict[str, str]:
-    """Unified Model Posture + Agent Stack + HW + Memory Guard + Pulse pill."""
+    """Unified CPU + RAM + GPU VRAM + Thermal + Calm Mode + aw* Living OS Spine pill."""
     used, tot, pct, temp_c = _read_hw_telemetry()
+    cpu_pct, load1 = _read_cpu_usage()
+    gpu_name, gpu_util, vram_u, vram_t, gpu_temp = _read_gpu_vram()
+    calm_on, calm_reason = _read_calm_brief()
     mem_p = _read_mem_pressure_brief()
     posture = _read_active_posture()
     m_up = _probe_tcp_port(10000)
@@ -6409,39 +6494,58 @@ def sysops_pill_payload() -> Dict[str, str]:
     pulse_ok, pulse_lbl = _probe_pulse_health()
     ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
 
-    hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
-    heart = "♡" if pulse_ok else "♥"
+    peak_temp = max(int(temp_c or 0), int(gpu_temp or 0))
+    zram_pct = float(mem_p.get("zram_pct") or 0.0)
     p_lvl = str(mem_p.get("level") or "normal")
-    if pct >= 90 or temp_c >= 88 or (not a_up) or p_lvl == "hard":
+    vram_pct = int(round((vram_u / vram_t) * 100.0)) if vram_t > 0 else 0
+
+    if pct >= 90 or peak_temp >= 88 or (not a_up) or p_lvl == "hard" or vram_pct >= 94:
         cls = "crit"
-    elif pct >= 75 or temp_c >= 75 or (not m_up) or (not pulse_ok) or p_lvl == "soft":
+    elif pct >= 75 or peak_temp >= 75 or (not m_up) or (not pulse_ok) or p_lvl == "soft" or calm_on or zram_pct >= 85:
         cls = "warn"
     else:
         cls = "ok"
+
+    segs = [f"C {cpu_pct}%", f"R {used:.0f}G"]
+    if vram_t > 0:
+        segs.append(f"G {vram_u:.1f}G")
+    if peak_temp > 0:
+        segs[-1] = f"{segs[-1]} {peak_temp}°"
+    lead = "⚡" if calm_on else "󰚩"
+    z_tag = f" · z{zram_pct:.0f}%" if zram_pct >= 85 else ""
+
     h_lbl = f":{h_port}" if h_port else ":8362/:10002"
     ts_line = (
         f"AitherMesh (Tailscale): {ts_ip} ({ts_on}/{ts_tot} peers online)\n"
         if ts_up
         else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
     )
+    gpu_line = (
+        f"GPU ({gpu_name}): {gpu_util}% · VRAM {vram_u:.1f}/{vram_t:.1f} GiB ({vram_pct}%) · {gpu_temp}°C\n"
+        if vram_t > 0
+        else ""
+    )
+    calm_line = f"Calm Mode: {'on' if calm_on else 'off'} ({calm_reason}) · Load: {load1:.2f}\n"
     mem_guard_line = (
         f"MemGuard: {p_lvl.upper()} · Avail {mem_p['avail_pct']:.0f}% · "
-        f"zram {mem_p['zram_pct']:.0f}% · PSI {mem_p['psi_some']:.1f}/{mem_p['psi_full']:.1f} "
+        f"zram {zram_pct:.0f}% · PSI {mem_p['psi_some']:.1f}/{mem_p['psi_full']:.1f} "
         "(Super+Ctrl+Shift+Bksp: Hard Relief)\n"
     )
     tip = (
         f"aw* Living OS Spine · Posture: {posture} · Pulse: {pulse_lbl}\n"
-        f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
+        f"CPU: {cpu_pct}% (load {load1:.2f}) · RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {peak_temp}°C\n"
+        f"{gpu_line}"
+        f"{calm_line}"
         f"{mem_guard_line}"
         f"{ts_line}"
         f"awzeal (:10000): {'UP' if m_up else 'DOWN'} · awdk/Agent (:10001): {'UP' if a_up else 'DOWN'} · "
         f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
         f"awdive (:9452): {'UP' if dive_up else 'DOWN'} · Voice STT/TTS (:10004): {'UP' if stt_up else 'DOWN'} · "
         f"Mission Control (:9446): {'UP' if mc_up else 'DOWN'}\n"
-        "Left: aw* Spine & Launchers | Right: Open Mission Control"
+        "Left: Spine & System Care | Middle: Toggle Calm Mode | Right: Mission Control"
     )
     return {
-        "text": f"󰚩 {hw_s} · {heart}",
+        "text": f"{lead} {' · '.join(segs)}{z_tag}",
         "class": cls,
         "tooltip": _pango_escape(tip),
     }
