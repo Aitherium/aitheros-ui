@@ -594,10 +594,14 @@ class AdaptiveDeckController:
         title = str(win_title or "").strip()
         if cls == self.last_win_class and title == self.last_win_title:
             return False
+        same_app = bool(cls) and (cls == self.last_win_class)
         self.last_win_class = cls
         self.last_win_title = title
         detected = classify_focused_app_context(cls, title)
         self.detected_context = detected
+        # Preserve explicit manual cycling while the user stays in the same app (title ticks must not snap back).
+        if same_app and self.manual_override:
+            return False
         if detected != self.active_context or self.manual_override:
             self.active_context = detected
             self.manual_override = False
@@ -3375,6 +3379,11 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             _render()
 
         def _switch_category(step: int) -> None:
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_horizontal(step)
+                _render()
+                return
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
             if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
                 nav = _activity_nav_from_state()
@@ -3382,11 +3391,6 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     nav.rotate(step)
                     _commit_activity_nav(nav, active=True)
                     return
-            if bool(state.get("adaptive_context_deck")):
-                ctrl = state["adaptive_deck_ctrl"]
-                ctrl.cycle_horizontal(step)
-                _render()
-                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             state["cat_last_page"][c_idx] = state["layer"]
@@ -3397,6 +3401,11 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             _set_layer(target_layer)
 
         def _switch_page_in_category(step: int) -> None:
+            if bool(state.get("adaptive_context_deck")):
+                ctrl = state["adaptive_deck_ctrl"]
+                ctrl.cycle_vertical(step)
+                _render()
+                return
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
             if bool(act_st.get("active")) and not bool(state.get("activity_deck_bypass")):
                 nav = _activity_nav_from_state()
@@ -3404,11 +3413,6 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     nav.flip_deck(step)
                     _commit_activity_nav(nav, active=True)
                     return
-            if bool(state.get("adaptive_context_deck")):
-                ctrl = state["adaptive_deck_ctrl"]
-                ctrl.cycle_vertical(step)
-                _render()
-                return
             meta_cur = LEVEL_META[state["layer"] - 1]
             c_idx = int(meta_cur["cat_idx"])
             pages = CATEGORY_LAYERS[c_idx]
