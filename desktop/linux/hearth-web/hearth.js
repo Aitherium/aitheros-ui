@@ -4256,6 +4256,202 @@
     bumpActivity();
   });
 
+  // ── Full Desktop Right-Click Context Menu (Hearth + AitherOS) ──
+  const ctxMenuEl = document.getElementById("hearth-ctx-menu");
+  let ctxTargetInput = null;
+  let ctxTargetCardId = "";
+
+  function closeDesktopContextMenu() {
+    if (ctxMenuEl) ctxMenuEl.hidden = true;
+    ctxTargetInput = null;
+    ctxTargetCardId = "";
+  }
+
+  function renderDesktopContextMenu(e) {
+    if (!ctxMenuEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const target = e.target;
+    const editable = target && target.closest ? target.closest("input, textarea, [contenteditable='true']") : null;
+    const cardEl = target && target.closest ? target.closest("[data-card-id], .space-card") : null;
+    const selText = (window.getSelection ? String(window.getSelection() || "") : "").trim();
+    const inputSel = editable && typeof editable.selectionStart === "number" && editable.selectionEnd > editable.selectionStart
+      ? editable.value.slice(editable.selectionStart, editable.selectionEnd)
+      : "";
+    const hasSel = Boolean(selText || inputSel);
+    ctxTargetInput = editable || null;
+    ctxTargetCardId = cardEl ? String(cardEl.dataset.cardId || cardEl.getAttribute("data-id") || "") : "";
+
+    const curStage = String((state.shellProfile && state.shellProfile.stage) || "hearth").toLowerCase();
+    const parts = [];
+
+    if (editable || hasSel) {
+      parts.push(`<div class="hearth-ctx-sec">Edit &amp; Clipboard</div>`);
+      if (editable && hasSel) {
+        parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="cut"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✂</span>Cut</span><span class="hearth-ctx-kbd">Ctrl+X</span></button>`);
+      }
+      if (hasSel) {
+        parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="copy"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⎘</span>Copy</span><span class="hearth-ctx-kbd">Ctrl+C</span></button>`);
+      }
+      if (editable) {
+        parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="paste"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">📋</span>Paste</span><span class="hearth-ctx-kbd">Ctrl+V</span></button>`);
+        parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="select-all"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Select All</span><span class="hearth-ctx-kbd">Ctrl+A</span></button>`);
+      }
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
+    }
+
+    if (ctxTargetCardId) {
+      parts.push(`<div class="hearth-ctx-sec">Space</div>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="card-open"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">↗</span>Open Space</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="card-popout"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⧉</span>Pop Out App</span></button>`);
+      parts.push(`<button type="button" class="hearth-ctx-item danger" data-ctx="card-remove"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✕</span>Remove Space</span></button>`);
+      parts.push(`<div class="hearth-ctx-sep"></div>`);
+    }
+
+    parts.push(`<div class="hearth-ctx-sec">Launch &amp; Create</div>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="terminal"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">&gt;_</span>New Terminal</span><span class="hearth-ctx-kbd">Super+↵</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="browser"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◎</span>New Browser</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="files"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▤</span>Open Files (Strata)</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="palette"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✦</span>Ask Aither / Palette</span><span class="hearth-ctx-kbd">Super+␣</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="new-seed"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✿</span>Grow New Space</span></button>`);
+    parts.push(`<div class="hearth-ctx-sep"></div>`);
+
+    parts.push(`<div class="hearth-ctx-sec">Capture &amp; Screen Agent</div>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="screenshot"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Screenshot</span><span class="hearth-ctx-kbd">Print</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="record"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">●</span>Screen Record</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="drive"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◈</span>AitherDrive (Screen Agent)</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="brain"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✧</span>Aither Brain &amp; Search</span></button>`);
+    parts.push(`<div class="hearth-ctx-sep"></div>`);
+
+    parts.push(`<div class="hearth-ctx-sec">Desktop Mode</div>`);
+    parts.push(`<div class="hearth-ctx-modes">
+      <button type="button" class="hearth-ctx-mode${curStage === "hearth" ? " active" : ""}" data-ctx-mode="hearth">Hearth</button>
+      <button type="button" class="hearth-ctx-mode${curStage === "aitheros" ? " active" : ""}" data-ctx-mode="aitheros">AitherOS</button>
+      <button type="button" class="hearth-ctx-mode${curStage === "uprizeos" ? " active" : ""}" data-ctx-mode="uprizeos">UprizeOS</button>
+      <button type="button" class="hearth-ctx-mode" data-ctx-mode="zen">Zen</button>
+    </div>`);
+    parts.push(`<div class="hearth-ctx-sep"></div>`);
+
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="theme"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◐</span>Theme Studio &amp; Wallpaper</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="stage-toggle"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◧</span>Toggle Stage Manager</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="control-center"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">⚙</span>Display &amp; Control Center</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="system-care"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">♥</span>System Care &amp; Ops</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="refresh"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">↻</span>Refresh Desktop</span></button>`);
+
+    ctxMenuEl.innerHTML = parts.join("");
+    ctxMenuEl.hidden = false;
+
+    const vw = window.innerWidth || 1920;
+    const vh = window.innerHeight || 1200;
+    const rect = ctxMenuEl.getBoundingClientRect();
+    const mw = rect.width || 260;
+    const mh = rect.height || 420;
+    const left = Math.max(8, Math.min(e.clientX, vw - mw - 8));
+    const top = Math.max(40, Math.min(e.clientY, vh - mh - 12));
+    ctxMenuEl.style.left = `${Math.round(left)}px`;
+    ctxMenuEl.style.top = `${Math.round(top)}px`;
+  }
+
+  document.addEventListener("contextmenu", renderDesktopContextMenu);
+  document.addEventListener("pointerdown", (e) => {
+    if (ctxMenuEl && !ctxMenuEl.hidden && !ctxMenuEl.contains(e.target)) {
+      closeDesktopContextMenu();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && ctxMenuEl && !ctxMenuEl.hidden) {
+      closeDesktopContextMenu();
+    }
+  });
+  if (ctxMenuEl) {
+    ctxMenuEl.addEventListener("click", async (e) => {
+      const modeBtn = e.target.closest("[data-ctx-mode]");
+      if (modeBtn) {
+        const m = modeBtn.dataset.ctxMode;
+        closeDesktopContextMenu();
+        switchWorkspaceMode(m);
+        return;
+      }
+      const btn = e.target.closest("[data-ctx]");
+      if (!btn) return;
+      const act = btn.dataset.ctx;
+      const inp = ctxTargetInput;
+      const cid = ctxTargetCardId;
+      closeDesktopContextMenu();
+
+      if (act === "copy") {
+        const text = (inp && typeof inp.selectionStart === "number" && inp.selectionEnd > inp.selectionStart)
+          ? inp.value.slice(inp.selectionStart, inp.selectionEnd)
+          : String(window.getSelection ? window.getSelection() : "");
+        if (text && navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); showToast("Copied to clipboard"); } catch (_) {}
+        }
+      } else if (act === "cut" && inp) {
+        const s = inp.selectionStart, en = inp.selectionEnd;
+        const text = inp.value.slice(s, en);
+        if (text && navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); } catch (_) {}
+        }
+        inp.setRangeText("", s, en, "start");
+        inp.focus();
+      } else if (act === "paste" && inp) {
+        try {
+          const clip = navigator.clipboard && navigator.clipboard.readText ? await navigator.clipboard.readText() : "";
+          if (clip) {
+            const s = inp.selectionStart || 0, en = inp.selectionEnd || s;
+            inp.setRangeText(clip, s, en, "end");
+          }
+        } catch (_) {}
+        inp.focus();
+      } else if (act === "select-all" && inp) {
+        inp.focus();
+        if (typeof inp.select === "function") inp.select();
+      } else if (act === "card-open" && cid) {
+        const card = (state.cards || []).find((c) => String(c.id) === cid);
+        if (card) openCardWorkspace(card);
+      } else if (act === "card-popout" && cid) {
+        const card = (state.cards || []).find((c) => String(c.id) === cid);
+        if (card) invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title || "" });
+      } else if (act === "card-remove" && cid) {
+        if (typeof removeCard === "function") removeCard(cid);
+      } else if (act === "terminal") {
+        invokeNativeAction("app.open", { app: "terminal" });
+      } else if (act === "browser") {
+        invokeNativeAction("app.open", { app: "browser" });
+      } else if (act === "files") {
+        invokeNativeAction("app.open", { app: "files" });
+      } else if (act === "palette") {
+        invokeNativeAction("app.open", { app: "palette" });
+      } else if (act === "new-seed") {
+        if (dom.promptInput) {
+          setComposerMode("grow");
+          dom.promptInput.focus();
+        }
+      } else if (act === "screenshot") {
+        invokeNativeAction("app.open", { app: "screenshot" });
+      } else if (act === "record") {
+        invokeNativeAction("app.open", { app: "record" });
+      } else if (act === "drive") {
+        dispatchDriveAction("toggle");
+      } else if (act === "brain") {
+        openBrainDrawer();
+      } else if (act === "theme") {
+        invokeNativeAction("app.open", { app: "theme-studio" });
+      } else if (act === "stage-toggle") {
+        invokeNativeAction("app.open", { app: "stage-toggle" });
+      } else if (act === "control-center") {
+        invokeNativeAction("control-center", {});
+      } else if (act === "system-care") {
+        invokeNativeAction("app.open", { app: "system-care" });
+      } else if (act === "refresh") {
+        hydrateFromServer(true);
+        refreshTelemetry();
+        showToast("Desktop refreshed");
+      }
+    });
+  }
+
   // Boot
   resizeCanvas();
   initSwarmMotes(48);

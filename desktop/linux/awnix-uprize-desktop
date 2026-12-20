@@ -3697,6 +3697,67 @@ if _WEBKIT_AVAILABLE:
 
             webview.connect("permission-request", _on_permission)
 
+            def _on_context_menu(wv: Any, menu: Any, hit: Any, *_extra: Any) -> bool:
+                """Replace bare WebKit browser menu with full AitherOS / UprizeOS desktop context menu."""
+                try:
+                    lbin = Path.home() / ".local" / "bin"
+                    term_bin = lbin / "awnix-terminal"
+                    term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
+                    is_editable = bool(hit and hit.context_is_editable())
+                    has_sel = bool(hit and hit.context_is_selection())
+
+                    # Keep only native Edit items (Cut/Copy/Paste/Select All) when right-clicking text/input.
+                    kept: List[Any] = []
+                    if is_editable or has_sel:
+                        edit_actions = {
+                            WebKit.ContextMenuAction.CUT,
+                            WebKit.ContextMenuAction.COPY,
+                            WebKit.ContextMenuAction.PASTE,
+                            WebKit.ContextMenuAction.SELECT_ALL,
+                        }
+                        for it in list(menu.get_items() or []):
+                            try:
+                                if it.get_stock_action() in edit_actions:
+                                    kept.append(it)
+                            except Exception:
+                                pass
+                    menu.remove_all()
+                    for it in kept:
+                        menu.append(it)
+                    if kept:
+                        menu.append(WebKit.ContextMenuItem.new_separator())
+
+                    def _add_cmd(name: str, label: str, argv: List[str]) -> None:
+                        act = Gio.SimpleAction.new(name, None)
+                        act.connect("activate", lambda *_a, c=argv: _spawn_detached(c))
+                        menu.append(WebKit.ContextMenuItem.new_from_gaction(act, label, None))
+
+                    _add_cmd("ctx-term", "New Terminal", term_cmd)
+                    _add_cmd("ctx-browser", "New Browser", [str(lbin / "awnix-browser")])
+                    _add_cmd("ctx-files", "Open Files (Strata)", [str(lbin / "awnix-strata-files")])
+                    _add_cmd("ctx-palette", "Ask Aither / Command Palette", [str(lbin / "awnix-palette")])
+                    menu.append(WebKit.ContextMenuItem.new_separator())
+                    _add_cmd("ctx-shot", "Screenshot", [str(lbin / "awnix-capture")])
+                    _add_cmd("ctx-rec", "Screen Record", [str(lbin / "awnix-record")])
+                    _add_cmd("ctx-drive", "AitherDrive (Screen Agent)", [str(lbin / "awnix-shell-mode"), "awdive-toggle"])
+                    menu.append(WebKit.ContextMenuItem.new_separator())
+                    _add_cmd("ctx-hearth", "Switch Mode: Hearth", [str(lbin / "aither-desktop"), "set-ui", "hearth", "--open"])
+                    _add_cmd("ctx-aitheros", "Switch Mode: AitherOS", [str(lbin / "aither-desktop"), "set-ui", "aitheros", "--open"])
+                    _add_cmd("ctx-zen", "Switch Mode: Zen", [str(lbin / "aither-desktop"), "set-layout", "zen"])
+                    menu.append(WebKit.ContextMenuItem.new_separator())
+                    _add_cmd("ctx-theme", "Theme Studio & Wallpaper", [str(lbin / "awnix-theme-studio")])
+                    _add_cmd("ctx-stage", "Toggle Stage Manager", [str(lbin / "awnix-stage"), "toggle"])
+                    _add_cmd("ctx-cc", "Display & Control Center", [str(lbin / "awnix-control-center")])
+                    _add_cmd("ctx-care", "System Care & Ops", [str(lbin / "awnix-settings"), "--tab", "care"])
+                    act_rel = Gio.SimpleAction.new("ctx-reload", None)
+                    act_rel.connect("activate", lambda *_a: wv.reload())
+                    menu.append(WebKit.ContextMenuItem.new_from_gaction(act_rel, "Reload Desktop", None))
+                    return False
+                except Exception:
+                    return True
+
+            webview.connect("context-menu", _on_context_menu)
+
             def _on_decide_policy(_wv: Any, decision: Any, decision_type: Any) -> bool:
                 if decision_type == WebKit.PolicyDecisionType.RESPONSE:
                     try:
