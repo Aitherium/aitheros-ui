@@ -3398,6 +3398,20 @@ if _WEBKIT_AVAILABLE:
                     lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND),
                 )
                 webview.add_controller(_kb_click)
+                _ctx_click = Gtk.GestureClick()
+                _ctx_click.set_button(3)
+                _ctx_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                def _on_rclick(_g: Any, _n: int, rx: float, ry: float) -> None:
+                    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+                    try:
+                        webview.evaluate_javascript(
+                            f"window.__hearthOpenCtxMenu && window.__hearthOpenCtxMenu({int(rx)}, {int(ry)});",
+                            -1, None, None, None, None, None,
+                        )
+                    except Exception:
+                        pass
+                _ctx_click.connect("pressed", _on_rclick)
+                webview.add_controller(_ctx_click)
                 _kb_focus = Gtk.EventControllerFocus()
                 _kb_focus.connect(
                     "leave",

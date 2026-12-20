@@ -6510,15 +6510,21 @@ def sysops_pill_payload() -> Dict[str, str]:
 
     peak_temp = max(int(temp_c or 0), int(gpu_temp or 0))
     zram_pct = float(mem_p.get("zram_pct") or 0.0)
+    avail_pct = float(mem_p.get("avail_pct") or 100.0)
+    psi_full = float(mem_p.get("psi_full") or 0.0)
     p_lvl = str(mem_p.get("level") or "normal")
     vram_pct = int(round((vram_u / vram_t) * 100.0)) if vram_t > 0 else 0
 
-    if pct >= 90 or peak_temp >= 88 or (not a_up) or p_lvl == "hard" or vram_pct >= 94:
+    # Only go RED (crit) on genuine danger — zram 100% alone with healthy free RAM & 0 PSI is amber (warn).
+    if pct >= 90 or peak_temp >= 88 or (not a_up) or vram_pct >= 94 or psi_full >= 5.0 or avail_pct < 12.0:
         cls = "crit"
-    elif pct >= 75 or peak_temp >= 75 or (not m_up) or (not pulse_ok) or p_lvl == "soft" or calm_on or zram_pct >= 85:
+    elif pct >= 75 or peak_temp >= 75 or (not m_up) or (not pulse_ok) or p_lvl in ("soft", "hard") or calm_on or zram_pct >= 85:
         cls = "warn"
     else:
         cls = "ok"
+
+    exp_file = Path.home() / ".cache/awnix/sysops-expanded"
+    expanded = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
 
     segs = [f"C {cpu_pct}%", f"R {used:.0f}G"]
     if vram_t > 0:
@@ -6527,6 +6533,7 @@ def sysops_pill_payload() -> Dict[str, str]:
         segs[-1] = f"{segs[-1]} {peak_temp}°"
     lead = "⚡" if calm_on else "󰚩"
     z_tag = f" · z{zram_pct:.0f}%" if zram_pct >= 85 else ""
+    pill_text = f"{lead} {' · '.join(segs)}{z_tag}" if expanded else lead
 
     h_lbl = f":{h_port}" if h_port else ":8362/:10002"
     ts_line = (
@@ -6556,10 +6563,10 @@ def sysops_pill_payload() -> Dict[str, str]:
         f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
         f"awdive (:9452): {'UP' if dive_up else 'DOWN'} · Voice STT/TTS (:10004): {'UP' if stt_up else 'DOWN'} · "
         f"Mission Control (:9446): {'UP' if mc_up else 'DOWN'}\n"
-        "Left: Spine & System Care | Middle: Toggle Calm Mode | Right: Mission Control"
+        "Left: Expand/Collapse | Middle: Toggle Calm Mode | Right: Spine & Mission Control"
     )
     return {
-        "text": f"{lead} {' · '.join(segs)}{z_tag}",
+        "text": pill_text,
         "class": cls,
         "tooltip": _pango_escape(tip),
     }
@@ -9342,6 +9349,230 @@ def _run_workspace_menu_popup() -> int:
     return 0
 
 
+def _run_inbox_dropdown_popup() -> int:
+    """Anchored Dark Glass Notifications & Decisions dropdown right under the Waybar bell (1-click inline handling)."""
+    Gtk, Gdk, _GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    inbox_pid_file = Path.home() / ".local/state/awnix/inbox-popup.pid"
+    inbox_pid_file.parent.mkdir(parents=True, exist_ok=True)
+    inbox_pid_file.write_text(str(os.getpid()))
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.inbox.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _fetch_cards() -> List[Dict[str, Any]]:
+        for url in (
+            "http://127.0.0.1:9446/api/decisions",
+            "http://127.0.0.1:47931/decisions",
+        ):
+            try:
+                with urllib.request.urlopen(url, timeout=1.2) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                    items = data.get("decisions") if isinstance(data, dict) else data
+                    if isinstance(items, list):
+                        return [c for c in items if isinstance(c, dict)]
+            except Exception:
+                continue
+        return []
+
+    def _post_answer(cid: str, choice_key: str) -> bool:
+        qcid = urllib.parse.quote(str(cid), safe="")
+        payload = json.dumps({"key": choice_key, "choice": choice_key, "answer": choice_key}).encode("utf-8")
+        ok_any = False
+        for url in (
+            f"http://127.0.0.1:9446/api/decisions/{qcid}/answer",
+            f"http://127.0.0.1:47931/decisions/{qcid}/answer",
+        ):
+            try:
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=1.8) as resp:
+                    if 200 <= resp.status < 300:
+                        ok_any = True
+                        break
+            except Exception:
+                continue
+        subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return ok_any
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("AitherOS Notifications & Decisions")
+        win.set_decorated(False)
+        win.add_css_class("popup-transparent")
+
+        mon_name, mx, _my, mw, _mh = _get_monitor_rect()
+        top_r = max(32, _get_top_reserved(mon_name))
+        cx = None
+        try:
+            pos = _hyprctl("cursorpos").strip()
+            if "," in pos:
+                cx = int(pos.split(",")[0].strip())
+        except Exception:
+            pass
+        pop_w = 408
+        rmargin = compute_popup_right_margin(cx, mx, mw, pop_w, default=320)
+
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-inbox-dropdown")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, top_r)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("dark-card")
+        card.set_size_request(pop_w, -1)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(6)
+        card.set_margin_end(rmargin)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_lbl = Gtk.Label(label="🔔 Notifications & Decisions")
+        title_lbl.add_css_class("section-title")
+        title_lbl.set_halign(Gtk.Align.START)
+        title_lbl.set_hexpand(True)
+        hdr.append(title_lbl)
+
+        btn_mute = Gtk.Button(label="Mute")
+        btn_mute.add_css_class("pill-btn")
+        btn_mute.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --toggle-mute"))
+        hdr.append(btn_mute)
+
+        btn_full = Gtk.Button(label="Full ↗")
+        btn_full.add_css_class("pill-btn")
+        btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+        hdr.append(btn_full)
+
+        btn_close = Gtk.Button(label="×")
+        btn_close.add_css_class("pill-btn")
+        btn_close.connect("clicked", lambda *_: a.quit())
+        hdr.append(btn_close)
+        card.append(hdr)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_max_content_height(460)
+        sc.set_propagate_natural_height(True)
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sc.set_child(list_box)
+        card.append(sc)
+
+        def _render_cards(cards: List[Dict[str, Any]]) -> None:
+            child = list_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                list_box.remove(child)
+                child = nxt
+            title_lbl.set_text(f"🔔 Notifications & Decisions ({len(cards)})")
+            if not cards:
+                empty = Gtk.Label(label="All clear — no pending decisions.")
+                empty.add_css_class("muted-lbl")
+                empty.set_margin_top(14)
+                empty.set_margin_bottom(14)
+                list_box.append(empty)
+                return
+            for c in cards[:12]:
+                cid = str(c.get("id") or "")
+                ttl = str(c.get("title") or "Pending Decision")
+                summary = str(c.get("summary") or c.get("detail") or "").strip()
+                urg = str(c.get("urgency") or "normal").upper()
+                agent = str(c.get("agent") or c.get("source") or "aither")
+
+                item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                item.add_css_class("row-card")
+
+                meta = Gtk.Label(label=f"{urg} · {agent}")
+                meta.add_css_class("muted-lbl")
+                meta.set_halign(Gtk.Align.START)
+                item.append(meta)
+
+                t_lbl = Gtk.Label(label=ttl)
+                t_lbl.set_wrap(True)
+                t_lbl.set_xalign(0.0)
+                t_lbl.set_max_width_chars(44)
+                item.append(t_lbl)
+
+                if summary:
+                    s_lbl = Gtk.Label(label=summary[:180])
+                    s_lbl.add_css_class("muted-lbl")
+                    s_lbl.set_wrap(True)
+                    s_lbl.set_xalign(0.0)
+                    s_lbl.set_max_width_chars(46)
+                    item.append(s_lbl)
+
+                btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                opts = c.get("options") if isinstance(c.get("options"), list) else []
+                if opts:
+                    for opt in opts[:3]:
+                        if not isinstance(opt, dict):
+                            continue
+                        okey = str(opt.get("key") or opt.get("label") or "").strip()
+                        olbl = str(opt.get("label") or okey).strip()
+                        if len(olbl) > 20:
+                            olbl = olbl[:19] + "…"
+                        b = Gtk.Button(label=olbl)
+                        b.add_css_class("accent-btn" if opt.get("recommended") else "pill-btn")
+
+                        def _on_pick(_btn, _cid=cid, _k=okey):
+                            _btn.set_sensitive(False)
+                            def _bg():
+                                _post_answer(_cid, _k)
+                                fresh = _fetch_cards()
+                                GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                            threading.Thread(target=_bg, daemon=True).start()
+
+                        b.connect("clicked", _on_pick)
+                        btn_row.append(b)
+                else:
+                    b_open = Gtk.Button(label="Handle in Decision Center ↗")
+                    b_open.add_css_class("accent-btn")
+                    b_open.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+                    btn_row.append(b_open)
+                item.append(btn_row)
+                list_box.append(item)
+
+        _render_cards(_fetch_cards())
+
+        def _on_bg_click(_g, _n, x, y):
+            alloc = card.get_allocation()
+            if not (alloc.x <= x <= alloc.x + alloc.width and alloc.y <= y <= alloc.y + alloc.height):
+                a.quit()
+
+        bg_click = Gtk.GestureClick()
+        bg_click.connect("pressed", _on_bg_click)
+        backdrop.add_controller(bg_click)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", lambda _c, kv, _kc, _st: (a.quit(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        backdrop.append(card)
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        return int(app.run([]))
+    finally:
+        try:
+            if inbox_pid_file.is_file() and inbox_pid_file.read_text().strip() == str(os.getpid()):
+                inbox_pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+
 def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
@@ -9497,8 +9728,21 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd in ("fleet", "fleet-drop", "pulse"):
         return _toggle_pulse_dropdown()
+    if cmd == "sysops-toggle":
+        exp_file = Path.home() / ".cache/awnix/sysops-expanded"
+        exp_file.parent.mkdir(parents=True, exist_ok=True)
+        cur = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
+        exp_file.write_text("0" if cur else "1", encoding="utf-8")
+        subprocess.run(["pkill", "-RTMIN+9", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return 0
+    if cmd == "--inbox-dropdown":
+        return _run_inbox_dropdown_popup()
     if cmd in ("decisions", "inbox"):
-        _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions")
+        inbox_pid_file = Path.home() / ".local/state/awnix/inbox-popup.pid"
+        if _pid_alive(inbox_pid_file):
+            _kill_pidfile(inbox_pid_file)
+            return 0
+        _spawn_self("--inbox-dropdown")
         return 0
     if cmd == "left-mode":
         sub = (argv[2] if len(argv) > 2 else "toggle").strip().lower()
