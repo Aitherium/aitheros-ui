@@ -253,15 +253,25 @@ def release_minimized_homes(
     return homes
 
 
+VALID_LAYERS = ("ws", "stage", "all")
+
+
 def _load_state() -> Dict[str, Any]:
     try:
         if STATE_FILE.exists():
             d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if isinstance(d, dict):
-                return {"offset": max(0, int(d.get("offset", 0))), "compact": bool(d.get("compact", False))}
+                lyr = str(d.get("layer") or "ws").strip().lower()
+                if lyr not in VALID_LAYERS:
+                    lyr = "ws"
+                return {
+                    "offset": max(0, int(d.get("offset", 0))),
+                    "compact": bool(d.get("compact", False)),
+                    "layer": lyr,
+                }
     except Exception:
         pass
-    return {"offset": 0, "compact": False}
+    return {"offset": 0, "compact": False, "layer": "ws"}
 
 
 def _save_state(st: Dict[str, Any]) -> None:
@@ -729,17 +739,42 @@ def main(argv: List[str]) -> int:
     st = _load_state()
     aws = _hypr_json("activeworkspace") or {}
     cur_ws = int(aws.get("id") or 0)
-    wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
+    layer = str(st.get("layer") or "ws")
+    if layer not in VALID_LAYERS:
+        layer = "ws"
+    if layer == "all":
+        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
+    elif layer == "stage":
+        all_ws_wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=False)
+        wins = [w for w in all_ws_wins if str(w.get("ws_name") or "").startswith("special:stage-") or int(w.get("ws_id") or 0) == cur_ws]
+    else:
+        wins = _sorted_windows(active_ws=cur_ws, scope_active_ws=unified)
     max_slots = VISIBLE_SLOTS_UNIFIED if unified else (VISIBLE_SLOTS_COMPACT if st["compact"] else VISIBLE_SLOTS_NORMAL)
     sliced, off, max_off, _cap = _clamped_window_slice(wins, st, max_slots=max_slots)
 
+    if action == "layer-next":
+        idx_l = VALID_LAYERS.index(layer)
+        st["layer"] = VALID_LAYERS[(idx_l + 1) % len(VALID_LAYERS)]
+        st["offset"] = 0
+        _save_state(st)
+        _notify_waybar_strip()
+        return 0
+    if action == "layer-prev":
+        idx_l = VALID_LAYERS.index(layer)
+        st["layer"] = VALID_LAYERS[(idx_l - 1) % len(VALID_LAYERS)]
+        st["offset"] = 0
+        _save_state(st)
+        _notify_waybar_strip()
+        return 0
     if action == "scroll-left":
-        st["offset"] = max(0, off - 1)
+        step = max_slots if unified else 1
+        st["offset"] = max(0, off - step) if off > 0 else max_off
         _save_state(st)
         _notify_waybar_strip()
         return 0
     if action == "scroll-right":
-        st["offset"] = min(max_off, off + 1)
+        step = max_slots if unified else 1
+        st["offset"] = (off + step) if (off + step) <= max_off else 0
         _save_state(st)
         _notify_waybar_strip()
         return 0
@@ -750,15 +785,24 @@ def main(argv: List[str]) -> int:
         _notify_waybar_strip()
         return 0
     if action == "nav-left":
-        if off > 0:
-            print(json.dumps({"text": f"◀ {off}", "tooltip": f"Scroll left ({off} hidden)", "class": "nav"}))
-        else:
-            print(json.dumps({"text": "", "class": "empty"}))
+        total_pages = max(1, (len(wins) + max_slots - 1) // max_slots)
+        cur_page = min(total_pages, (off // max_slots) + 1)
+        stage_on = _stage_mode_active()
+        lyr_badge = {"ws": "◫ WS", "stage": "◧ STG", "all": "◎ ALL"}.get(layer, "◫ WS")
+        pg_s = f" {cur_page}/{total_pages}" if total_pages > 1 else ""
+        cls = ["nav", "active"] if (layer != "ws" or stage_on) else ["nav"]
+        tip = (
+            f"Window Action Bar · Layer: {layer.upper()} · Page {cur_page}/{total_pages} ({len(wins)} windows)\n"
+            f"Stage Manager: {'ON' if stage_on else 'OFF'}\n"
+            "Left-click: Cycle Layer (WS → STAGE → ALL)\n"
+            "Scroll: Flip Window Page · Right-click: Toggle Stage Manager"
+        )
+        print(json.dumps({"text": f"{lyr_badge}{pg_s}", "tooltip": tip, "class": cls}))
         return 0
     if action == "nav-right":
         rem = len(wins) - (off + len(sliced))
         if rem > 0:
-            print(json.dumps({"text": f"+{rem} ▶", "tooltip": f"Scroll right ({rem} more windows)", "class": "nav"}))
+            print(json.dumps({"text": f"+{rem} ▶", "tooltip": f"Next page ({rem} more windows) · Right-click: Previous Layer", "class": "nav"}))
         else:
             print(json.dumps({"text": "", "class": "empty"}))
         return 0
