@@ -4661,6 +4661,101 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     pos_row.append(pb)
                 body_box.append(pos_row)
 
+                # Declarative Mesh Controller (Tailscale Auto-Rejoin · RPC Pool :50054 · Failover Standby)
+                _mc_mod = None
+                for _mc_cand in (
+                    Path(__file__).resolve().parent / "awnix_mesh_controller.py",
+                    Path.home() / ".local/bin/awnix_mesh_controller.py",
+                    Path.home() / ".local/share/awnix/awnix_mesh_controller.py",
+                    Path("/usr/share/awnix/desktop/awnix_mesh_controller.py"),
+                ):
+                    if _mc_cand.is_file():
+                        try:
+                            import importlib.util as _ilu_mc
+                            _sp_mc = _ilu_mc.spec_from_file_location("awnix_mesh_controller_cc", str(_mc_cand))
+                            if _sp_mc and _sp_mc.loader:
+                                _m_mc = _ilu_mc.module_from_spec(_sp_mc)
+                                _sp_mc.loader.exec_module(_m_mc)
+                                _mc_mod = _m_mc
+                                break
+                        except Exception:
+                            continue
+                if _mc_mod is not None:
+                    mc_pol = _mc_mod.load_policy()
+                    mc_st = _mc_mod.load_state()
+                    _section_lbl("MESH CONTROLLER (AUTO-RECOVERY)")
+
+                    def _apply_mc(upd: Dict[str, Any], do_reconcile: bool = True) -> None:
+                        _mc_mod.save_policy(upd)
+                        if do_reconcile:
+                            threading.Thread(
+                                target=lambda: (
+                                    _mc_mod.reconcile_mesh_controller(dry_run=False),
+                                    cache.refresh_async(),
+                                    GLib.idle_add(lambda: (_render_tab(), False)[1]),
+                                ),
+                                daemon=True,
+                            ).start()
+                        _render_tab()
+
+                    # Row 1: Auto-Rejoin + Reconcile Now
+                    mc_r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    rejoin_on = bool(mc_pol.get("tailscale_auto_rejoin", True))
+                    b_rej = Gtk.Button(label=f"Auto-Rejoin: {'ON' if rejoin_on else 'OFF'}")
+                    b_rej.add_css_class("cc-pill")
+                    if rejoin_on:
+                        b_rej.add_css_class("accent")
+                    b_rej.set_hexpand(True)
+                    b_rej.set_sensitive(not child_restricted)
+                    b_rej.set_tooltip_text("Automatically rejoin Tailscale when Headscale (hs.aitherium.com) returns")
+                    b_rej.connect("clicked", lambda _b, _cur=rejoin_on: _apply_mc({"tailscale_auto_rejoin": not _cur}))
+                    mc_r1.append(b_rej)
+
+                    b_rec = Gtk.Button(label="↻ Reconcile")
+                    b_rec.add_css_class("cc-pill")
+                    b_rec.set_sensitive(not child_restricted)
+                    b_rec.set_tooltip_text("Run one Mesh Controller reconcile pass now")
+                    b_rec.connect("clicked", lambda _b: _apply_mc({}, do_reconcile=True))
+                    mc_r1.append(b_rec)
+                    body_box.append(mc_r1)
+
+                    # Row 2: RPC Pool (:50054) Auto | On | Off
+                    mc_r2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    mc_r2.set_homogeneous(True)
+                    cur_rpc = str(mc_pol.get("rpc_pool_mode") or "auto")
+                    for r_id, r_lbl in (("auto", "RPC: Auto"), ("on", "RPC: On"), ("off", "RPC: Off")):
+                        rb = Gtk.Button(label=("● " if cur_rpc == r_id else "") + r_lbl)
+                        rb.add_css_class("cc-pill")
+                        if cur_rpc == r_id:
+                            rb.add_css_class("accent")
+                        rb.set_sensitive(not child_restricted)
+                        rb.set_tooltip_text("Manage awnix-rpc.service (:50054) automatically by mesh + VRAM headroom")
+                        rb.connect("clicked", lambda _b, _m=r_id: _apply_mc({"rpc_pool_mode": _m}))
+                        mc_r2.append(rb)
+                    body_box.append(mc_r2)
+
+                    # Row 3: Failover Standby (5 clones) Auto | Force On | Off
+                    mc_r3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    mc_r3.set_homogeneous(True)
+                    cur_sb = str(mc_pol.get("standby_failover_mode") or "auto")
+                    for s_id, s_lbl in (("auto", "Standby: Auto"), ("force_on", "Standby: Lock"), ("off", "Standby: Off")):
+                        sb_b = Gtk.Button(label=("● " if cur_sb == s_id else "") + s_lbl)
+                        sb_b.add_css_class("cc-pill")
+                        if cur_sb == s_id:
+                            sb_b.add_css_class("accent")
+                        sb_b.set_sensitive(not child_restricted)
+                        sb_b.set_tooltip_text("Auto fails over when primaries drop & sheds after grace; Lock pins standby ON (Mail :8205 untouched)")
+                        sb_b.connect("clicked", lambda _b, _m=s_id: _apply_mc({"standby_failover_mode": _m}))
+                        mc_r3.append(sb_b)
+                    body_box.append(mc_r3)
+
+                    last_ts = mc_st.get("last_reconcile_at")
+                    last_note = f"Last reconcile: {int(max(0, time.time() - float(last_ts)))}s ago" if last_ts else "Policy: ~/.aither/mesh-controller.json"
+                    mc_sub = Gtk.Label(label=f"Grace: {mc_pol.get('standby_return_grace_s', 90)}s · VRAM<{mc_pol.get('rpc_max_vram_pct', 60)}% · {last_note}")
+                    mc_sub.add_css_class("cc-sub")
+                    mc_sub.set_xalign(0.0)
+                    body_box.append(mc_sub)
+
                 _section_lbl("LINK DEVICE / PAIR CODE & PC LINK")
                 pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 pair_entry = Gtk.Entry()

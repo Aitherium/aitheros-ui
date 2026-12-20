@@ -6181,6 +6181,19 @@ def main(argv: List[str]) -> int:
     p_bk.add_argument("--fallback", default="", help="Optional fallback backend id")
     p_bk.add_argument("--probe", action="store_true", help="Probe backend reachability when listing")
     p_bk.add_argument("--dry-run", action="store_true", help="Preview switch without mutating config")
+    p_mc = sub.add_parser("mesh", help="Inspect, configure, or reconcile the AitherMesh node controller (Tailscale rejoin, RPC pool, failover standby)")
+    p_mc.add_argument("action", nargs="?", default="status", choices=["status", "set", "reconcile"])
+    p_mc.add_argument("--enabled", choices=["on", "off"], default=None, help="Enable or disable automated mesh reconciliation")
+    p_mc.add_argument("--auto-rejoin", choices=["on", "off"], default=None, help="Auto-run tailscale up when Headscale becomes reachable again")
+    p_mc.add_argument("--rpc", choices=["auto", "on", "off"], default=None, help="Multi-node llama.cpp RPC pool (:50054) mode")
+    p_mc.add_argument("--standby", choices=["auto", "force_on", "off"], default=None, help="Failover standby 5-service stack mode (mail :8205 is never touched)")
+    p_mc.add_argument("--primary-peers", default=None, help="Comma-separated primary mesh peer IPs/hostnames (e.g. 100.64.0.1,100.64.0.2)")
+    p_mc.add_argument("--headscale", default=None, help="Headscale coordination URL (default https://hs.aitherium.com)")
+    p_mc.add_argument("--grace", type=int, default=None, help="Anti-flap grace seconds before shedding standby after primary returns")
+    p_mc.add_argument("--vram-ceiling", type=int, default=None, help="GPU VRAM percent ceiling above which auto RPC pool yields")
+    p_mc.add_argument("--interval", type=int, default=None, help="Background reconcile interval in seconds (10..600)")
+    p_mc.add_argument("--reconcile", action="store_true", help="Run an immediate reconcile pass after saving policy")
+    p_mc.add_argument("--dry-run", action="store_true", help="Preview reconcile actions without changing services")
     args = ap.parse_args(argv)
 
     if args.cmd == "daemon":
@@ -6407,6 +6420,64 @@ def main(argv: List[str]) -> int:
                 st = _bk_mod.list_backends(probe=False)
                 tgt = str((st or {}).get("active_backend_id") or "awzeal-local")
             res = _bk_mod.probe_backend(tgt)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+    if args.cmd == "mesh":
+        _mc_mod = None
+        for _cand in (
+            Path(__file__).resolve().parent / "awnix_mesh_controller.py",
+            HOME / ".local/bin/awnix_mesh_controller.py",
+            HOME / ".local/share/awnix/awnix_mesh_controller.py",
+            Path("/usr/share/awnix/desktop/awnix_mesh_controller.py"),
+        ):
+            if _cand.is_file():
+                try:
+                    import importlib.util as _ilu
+                    _sp = _ilu.spec_from_file_location("awnix_mesh_controller", str(_cand))
+                    if _sp and _sp.loader:
+                        _m = _ilu.module_from_spec(_sp)
+                        _sp.loader.exec_module(_m)
+                        _mc_mod = _m
+                        break
+                except Exception:
+                    continue
+        if _mc_mod is None:
+            print(json.dumps({"ok": False, "error": "awnix_mesh_controller_unavailable"}, indent=2))
+            return 1
+        act = str(args.action or "status").strip().lower()
+        if act == "status":
+            res = _mc_mod.get_controller_status()
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "reconcile":
+            res = _mc_mod.reconcile_mesh_controller(dry_run=bool(getattr(args, "dry_run", False)))
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if act == "set":
+            upd: Dict[str, Any] = {}
+            if getattr(args, "enabled", None) is not None:
+                upd["enabled"] = args.enabled == "on"
+            if getattr(args, "auto_rejoin", None) is not None:
+                upd["tailscale_auto_rejoin"] = args.auto_rejoin == "on"
+            if getattr(args, "rpc", None) is not None:
+                upd["rpc_pool_mode"] = args.rpc
+            if getattr(args, "standby", None) is not None:
+                upd["standby_failover_mode"] = args.standby
+            if getattr(args, "primary_peers", None) is not None:
+                upd["primary_peers"] = args.primary_peers
+            if getattr(args, "headscale", None) is not None:
+                upd["headscale_url"] = args.headscale
+            if getattr(args, "grace", None) is not None:
+                upd["standby_return_grace_s"] = int(args.grace)
+            if getattr(args, "vram_ceiling", None) is not None:
+                upd["rpc_max_vram_pct"] = int(args.vram_ceiling)
+            if getattr(args, "interval", None) is not None:
+                upd["reconcile_interval_s"] = int(args.interval)
+            pol = _mc_mod.save_policy(upd)
+            if getattr(args, "reconcile", False):
+                res = _mc_mod.reconcile_mesh_controller(dry_run=bool(getattr(args, "dry_run", False)))
+            else:
+                res = {"ok": True, "policy_path": str(_mc_mod.policy_path()), "policy": pol}
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
     if args.cmd in ("enable", "disable"):
