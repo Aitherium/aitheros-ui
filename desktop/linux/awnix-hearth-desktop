@@ -1076,7 +1076,11 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return cli_map.get(sub)
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
+        term_bin = lbin / "awnix-terminal"
+        term_cmd = [str(term_bin)] if term_bin.exists() else ["kitty"]
         mapping = {
+            "terminal": term_cmd,
+            "browser": [str(lbin / "awnix-browser")],
             "files": [str(lbin / "awnix-strata-files")],
             "aitherone": [str(lbin / "awnix-aitherone")],
             "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
@@ -1084,7 +1088,13 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "chat": [str(lbin / "awnix-chat")],
             "decisions": [str(lbin / "awnix-decisions")],
             "theme-studio": [str(lbin / "awnix-theme-studio")],
+            "wallpaper": [str(lbin / "awnix-theme-studio")],
             "palette": [str(lbin / "awnix-palette")],
+            "screenshot": [str(lbin / "awnix-capture")],
+            "record": [str(lbin / "awnix-record")],
+            "system-care": [str(lbin / "awnix-settings"), "--tab", "care"],
+            "stage-toggle": [str(lbin / "awnix-stage"), "toggle"],
+            "lock": ["hyprlock"],
         }
         return mapping.get(app)
     return None
@@ -3372,6 +3382,8 @@ if _WEBKIT_AVAILABLE:
 
             webview.connect("load-failed", _on_load_failed)
             webview.connect("web-process-terminated", _on_terminated)
+            # Suppress WebKit's bare browser context menu; hearth.js renders the full desktop context menu.
+            webview.connect("context-menu", lambda *_a: True)
 
             win.set_child(webview)
             self.win = win
