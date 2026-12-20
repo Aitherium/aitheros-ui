@@ -8893,6 +8893,9 @@ function startPhoneLink() {
 }
 
 function createTray() {
+  if (process.env.AWDESK_DISABLE_TRAY === "1") {
+    return;
+  }
   const iconPath = path.join(__dirname, "..", "build", "icon.png");
   const icon = nativeImage.createFromPath(iconPath).resize({ width: 20, height: 20 });
   trayBaseIcon = icon;

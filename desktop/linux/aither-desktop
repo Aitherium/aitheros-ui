@@ -3116,6 +3116,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
     _wa_e, _wf_e = _desk_display_prefs()
     env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
+    env["AWDESK_DISABLE_TRAY"] = "1"
     env["AWKIT_UNIFIED_SHELL"] = "0"
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
@@ -4682,6 +4683,7 @@ def apply_layout_command(
     src_dir: Optional[Path] = None,
     home: Optional[Path] = None,
     live: bool = True,
+    sync_daemon: bool = True,
 ) -> Dict[str, Any]:
     """Switch between Zen (minimal) and Command (desktop) preserving active theme."""
     norm = target_layout.strip().lower()
@@ -4827,9 +4829,10 @@ def apply_layout_command(
                 if shutil.which("notify-send"):
                     subprocess.Popen(["notify-send", "-a", "AitherLayout", "-t", "1800", "-h", "string:x-canonical-private-synchronous:layout-theme", "◫ Command Cockpit", "Left sidebar + MMO hotbar restored"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
-        if res is None:
-            apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
+        if sync_daemon:
+            res = _api("POST", "/config", {"layout_mode": target, "modules": cfg["modules"]})
+            if res is None:
+                apply_theme(resolve_theme_dict(cfg), sync_live_file=False)
         if theme_dir is None and (eff_home is None or eff_home.resolve() == HOME.resolve()):
             _sync_awdive_theme(resolve_theme_dict(cfg), cfg=cfg, home=eff_home)
         subprocess.run(["pkill", "-RTMIN+11", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -5658,7 +5661,8 @@ def apply_ui_shell(
         }
         if preset in PRESETS:
             cfg_patch["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}
-        _api("POST", "/config", cfg_patch)
+        # Sync daemon config asynchronously so the HTTP reconcile never stalls the visual transition (~1.8s saved).
+        threading.Thread(target=_api, args=("POST", "/config", cfg_patch), daemon=True).start()
         apply_layout_command(
             layout,
             cfg_path=cfg_path,
@@ -5666,6 +5670,7 @@ def apply_ui_shell(
             theme_dir=theme_dir,
             src_dir=src_dir,
             live=True,
+            sync_daemon=False,
         )
         want_activity_bar = (target == "uprizeos") or bool(cfg.get("activity_verbs_in_aitheros", False))
         _sync_activity_hotbar_state(want_activity_bar, home=h, lbin=lbin)
