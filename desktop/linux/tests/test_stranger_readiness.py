@@ -268,5 +268,18 @@ def test_bootc_containerfile_bakes_webkit_and_oomd_hardening_and_public_hygiene(
             "10-awnix-oom-defaults.conf",
             "10-awnix-nocore-storm.conf",
             "99-awnix-mem-responsiveness.conf",
+            "app.slice.d/10-awnix-oomd.conf",
+            "background.slice.d/10-awnix-oomd.conf",
+            "app-antigravity-.scope.d/10-awnix-protect.conf",
+            "app-org.chromium.Chromium-.scope.d/10-awnix-protect.conf",
         ):
             assert expected_dropin in cf_txt, f"Missing {expected_dropin} in Containerfile.awnix-hypr"
+        assert "zram-size = min(ram, 24576)" in cf_txt, "zram0 must scale up to 24G instead of 8G cap"
+        oomd_resp = bootc_dir / "desktop-hypr" / "systemd" / "oomd.conf.d" / "10-awnix-responsive.conf"
+        assert oomd_resp.is_file()
+        oomd_txt = oomd_resp.read_text(encoding="utf-8")
+        assert "SwapUsedLimit=95%" in oomd_txt
+        assert "DefaultMemoryPressureLimit=75%" in oomd_txt
+        sysctl_mem = bootc_dir / "desktop-hypr" / "sysctl" / "99-awnix-mem-responsiveness.conf"
+        assert sysctl_mem.is_file()
+        assert "vm.swappiness = 60" in sysctl_mem.read_text(encoding="utf-8")

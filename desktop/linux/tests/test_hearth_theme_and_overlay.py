@@ -1147,6 +1147,21 @@ def test_memory_pressure_guard_relief_and_hearth_cpu_limits(tmp_path: Path):
     addon_txt = addon_drop.read_text(encoding="utf-8")
     assert "MemoryHigh=" in addon_txt and "MemoryMax=" in addon_txt and "ManagedOOMMemoryPressure=kill" in addon_txt
 
+    app_slice_drop = tmp_path / ".config" / "systemd" / "user" / "app.slice.d" / "10-awnix-oomd.conf"
+    assert app_slice_drop.is_file()
+    app_slice_txt = app_slice_drop.read_text(encoding="utf-8")
+    assert "ManagedOOMSwap=auto" in app_slice_txt
+    assert "ManagedOOMMemoryPressureLimit=80%" in app_slice_txt
+
+    bg_slice_drop = tmp_path / ".config" / "systemd" / "user" / "background.slice.d" / "10-awnix-oomd.conf"
+    assert bg_slice_drop.is_file()
+    assert "ManagedOOMSwap=kill" in bg_slice_drop.read_text(encoding="utf-8")
+
+    for scope_prefix in ("app-antigravity-.scope", "app-org.chromium.Chromium-.scope"):
+        sc_drop = tmp_path / ".config" / "systemd" / "user" / f"{scope_prefix}.d" / "10-awnix-protect.conf"
+        assert sc_drop.is_file(), f"Missing interactive scope guard {sc_drop}"
+        assert "ManagedOOMPreference=avoid" in sc_drop.read_text(encoding="utf-8")
+
     # 4. Emergency hotkey in awnix-user.conf + Hearth service CPU/RAM guardrails & occlusion pause
     uc_txt = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "SUPER CTRL SHIFT, BackSpace, exec, $HOME/.local/bin/aither-desktop mem-relief --hard" in uc_txt
