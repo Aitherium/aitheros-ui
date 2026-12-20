@@ -48,6 +48,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 HOST = os.environ.get("AWNIX_A2UI_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("AWNIX_A2UI_PORT", "9454"))
 AWSH_CHAT_URL = os.environ.get("AWNIX_A2UI_CHAT_URL", "http://127.0.0.1:10001/chat")
+LOCAL_MODEL_URL = os.environ.get("AWNIX_A2UI_LOCAL_URL", "http://127.0.0.1:10000/v1/chat/completions")
+LOCAL_MODEL_ID = os.environ.get("AWNIX_A2UI_LOCAL_MODEL", "bonsai-selfhost")
 ROUTER_CHAT_URL = os.environ.get("AWNIX_A2UI_ROUTER_URL", "http://127.0.0.1:8150/v1/chat/completions")
 MCP_GATEWAY_URL = os.environ.get("AITHER_MCP_GATEWAY_URL", "http://127.0.0.1:8182").rstrip("/")
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-a2ui"
@@ -452,31 +454,75 @@ def _post_json(
         return None
 
 
+def _discover_local_model_id(chat_completions_url: str, fallback: str = LOCAL_MODEL_ID) -> str:
+    """Query /v1/models on the local OpenAI-compatible server so A2UI tracks whichever model is active."""
+    try:
+        base = chat_completions_url.split("/v1/", 1)[0].rstrip("/")
+        req = urllib.request.Request(f"{base}/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        rows = data.get("data") if isinstance(data, dict) else None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            mid = str(rows[0].get("id") or "").strip()
+            if mid:
+                return mid
+    except Exception:
+        pass
+    return fallback
+
+
 def query_local_ai_backend(
     prompt: str,
     *,
     chat_url: str = AWSH_CHAT_URL,
     router_url: str = ROUTER_CHAT_URL,
+    local_url: str = LOCAL_MODEL_URL,
     token: Optional[str] = None,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
-    timeout: float = 12.0,
+    timeout: float = 20.0,
 ) -> Tuple[str, str]:
-    """Query local :10001/chat then :8150/v1/chat/completions, returning (reply_text, backend_name)."""
+    """Query local :10000 (active awzeal model), :8150 (router), then :10001/chat."""
     do_post = poster or _post_json
     tok = _read_local_token() if token is None else token
     sys_prompt = (
         "You are UprizeOS A2UI Host running locally on AitherOS. "
-        "Produce a concise, actionable plain-text response (3-6 bullet lines) for a native OS window."
+        "Reply directly with 3 concise plain-text bullet lines for a native OS window. No preamble, no thinking."
     )
 
-    # 1. Local awsh-agent (:10001/chat)
+    # 1. Direct local awzeal (:10000/v1/chat/completions — auto-discovers active model ID)
+    if local_url and poster is None:
+        active_model = _discover_local_model_id(local_url)
+        res_local = do_post(
+            local_url,
+            {
+                "model": active_model,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                "max_tokens": 128,
+                "temperature": 0.2,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            headers={},
+            timeout=timeout,
+        )
+        if isinstance(res_local, dict):
+            choices = res_local.get("choices")
+            if isinstance(choices, list) and choices:
+                msg = (choices[0] or {}).get("message") or {}
+                txt = msg.get("content") or (choices[0] or {}).get("text") or ""
+                if isinstance(txt, str) and txt.strip():
+                    return txt.strip(), f"local:10000 ({active_model})"
+
+    # 2. Local awsh-agent (:10001/chat)
     if chat_url:
         hdrs = {"X-Aither-Local-Token": tok} if tok else {}
         res = do_post(
             chat_url,
             {"message": prompt, "prompt": prompt, "system": sys_prompt, "source": "awnix-a2ui-host"},
             headers=hdrs,
-            timeout=timeout,
+            timeout=min(timeout, 6.0),
         )
         if isinstance(res, dict):
             for key in ("reply", "response", "text", "content", "output"):
@@ -484,38 +530,39 @@ def query_local_ai_backend(
                 if isinstance(val, str) and val.strip():
                     return val.strip(), "local:10001"
 
-    # 2. Local Aither Router / Fusion (:8150/v1/chat/completions)
+    # 3. Local Aither Router / Fusion (:8150/v1/chat/completions)
     if router_url:
-        res2 = do_post(
-            router_url,
-            {
-                "model": "auto",
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                "max_tokens": 256,
-                "temperature": 0.3,
-            },
-            headers={},
-            timeout=timeout,
-        )
-        if isinstance(res2, dict):
-            choices = res2.get("choices")
-            if isinstance(choices, list) and choices:
-                msg = (choices[0] or {}).get("message") or {}
-                txt = msg.get("content") or (choices[0] or {}).get("text") or ""
-                if isinstance(txt, str) and txt.strip():
-                    return txt.strip(), "router:8150"
+        for mdl in (LOCAL_MODEL_ID, "auto"):
+            res2 = do_post(
+                router_url,
+                {
+                    "model": mdl,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "max_tokens": 192,
+                    "temperature": 0.3,
+                },
+                headers={},
+                timeout=timeout,
+            )
+            if isinstance(res2, dict):
+                choices = res2.get("choices")
+                if isinstance(choices, list) and choices:
+                    msg = (choices[0] or {}).get("message") or {}
+                    txt = msg.get("content") or (choices[0] or {}).get("text") or ""
+                    if isinstance(txt, str) and txt.strip():
+                        return txt.strip(), f"router:8150 ({mdl})"
 
-    # 3. Clean offline deterministic synthesizer (zero failure when daemons are offline)
+    # 4. Clean offline deterministic synthesizer (zero failure when daemons are offline)
     kind = _infer_window_kind(prompt)
     clean_p = " ".join(str(prompt or "").split())[:240]
     skin = _read_active_brand_skin()
     offline_lines = [
         f"Native {skin['brand']} {kind.upper()} window ready (offline local synthesis).",
         f"Prompt: {clean_p}",
-        "Local AI backends (:10001/chat, :8150) are currently offline — window stays live and editable locally.",
+        "Local AI backends (:10000, :8150, :10001/chat) are currently offline — window stays live and editable locally.",
         "Use the follow-up bar below once local inference is online to refresh this window in place.",
     ]
     return "\n".join(offline_lines), "offline-fallback"
@@ -531,7 +578,7 @@ def build_window_spec(
     chat_url: str = AWSH_CHAT_URL,
     router_url: str = ROUTER_CHAT_URL,
     poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
-    timeout: float = 12.0,
+    timeout: float = 35.0,
 ) -> Dict[str, Any]:
     """Synthesize a complete native Dynamic AI Window specification dict inheriting active OS skin (AitherOS/UprizeOS/GargBot)."""
     wid = f"a2ui-{uuid.uuid4().hex[:8]}"
@@ -1124,25 +1171,66 @@ class A2UIWindowManager:
         app: str = "",
         spawn_os_window: bool = True,
     ) -> Dict[str, Any]:
-        spec = build_window_spec(
-            prompt,
-            title=title,
-            kind=kind,
-            app=app,
-            chat_url=self.chat_url,
-            router_url=self.router_url,
-            poster=self.poster,
-        )
-        spec_file = self._spec_path(spec["id"])
-        spec["spec_path"] = str(spec_file)
-        spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-        pid = self._spawn_native_os_window(spec, spec_file) if spawn_os_window else None
-        spec["pid"] = pid
-        spec["status"] = "open" if pid else "synthesized"
-        spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        # Coalesce duplicate / rapid-fire clicks for the same (app, prompt) so one click
+        # never spawns a storm of identical Dynamic AI Windows while synthesis is running.
+        norm_key = (str(app or "").strip().lower(), " ".join(str(prompt or "").split()).lower())
+        now = time.time()
+        if not hasattr(self, "_in_flight"):
+            self._in_flight: Dict[Tuple[str, str], float] = {}
         with self._lock:
-            self._windows[spec["id"]] = spec
-        return dict(spec)
+            inflight_ts = self._in_flight.get(norm_key, 0.0)
+            if inflight_ts and (now - inflight_ts) < 30.0:
+                return {
+                    "id": "deduped-in-flight",
+                    "prompt": prompt,
+                    "app": app,
+                    "status": "in_flight",
+                    "deduped": True,
+                }
+            for existing in self._windows.values():
+                ex_key = (
+                    str(existing.get("app") or "").strip().lower(),
+                    " ".join(str(existing.get("prompt") or "").split()).lower(),
+                )
+                if ex_key != norm_key:
+                    continue
+                ex_pid = existing.get("pid")
+                ex_alive = False
+                if isinstance(ex_pid, int) and ex_pid > 1:
+                    try:
+                        os.kill(ex_pid, 0)
+                        ex_alive = True
+                    except OSError:
+                        ex_alive = False
+                if ex_alive or (now - float(existing.get("created_at") or 0.0)) < 30.0:
+                    out = dict(existing)
+                    out["deduped"] = True
+                    return out
+            self._in_flight[norm_key] = now
+
+        try:
+            spec = build_window_spec(
+                prompt,
+                title=title,
+                kind=kind,
+                app=app,
+                chat_url=self.chat_url,
+                router_url=self.router_url,
+                poster=self.poster,
+            )
+            spec_file = self._spec_path(spec["id"])
+            spec["spec_path"] = str(spec_file)
+            spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+            pid = self._spawn_native_os_window(spec, spec_file) if spawn_os_window else None
+            spec["pid"] = pid
+            spec["status"] = "open" if pid else "synthesized"
+            spec_file.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+            with self._lock:
+                self._windows[spec["id"]] = spec
+            return dict(spec)
+        finally:
+            with self._lock:
+                self._in_flight.pop(norm_key, None)
 
     def project_mcp_ui(
         self,
