@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from email.policy import default as _email_default_policy
 import html
 import http.server
+import importlib.util
 import io
 import json
 import math
@@ -28,6 +29,7 @@ import ssl
 import statistics
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,7 +49,7 @@ FUSION_API_BASE = os.environ.get("AITHER_FUSION_BASE", "https://127.0.0.1:8150")
 RELAY_API_BASE = os.environ.get("AITHER_RELAY_BASE", "https://127.0.0.1:8088").rstrip("/")
 VEIL_API_BASE = os.environ.get("AITHER_VEIL_URL", "https://127.0.0.1:3000").rstrip("/")
 AITHER_APP_URL = os.environ.get("AITHER_APP_URL", "https://app.aitherium.com").rstrip("/")
-STRATA_API_BASE = os.environ.get("AITHER_STRATA_URL", "https://127.0.0.1:8084").rstrip("/")
+STRATA_API_BASE = os.environ.get("AITHER_STRATA_URL", "http://127.0.0.1:9445").rstrip("/")
 
 
 def _resolve_iris_url() -> str:
@@ -74,6 +76,72 @@ UI_ASSETS_DIR = Path(os.environ.get("AITHERONE_UI_DIR", str(Path.home() / ".loca
 
 _DB_LOCK = threading.RLock()
 _SSL_UNVERIFIED = ssl._create_unverified_context()
+_CORE8_SYNC_LOCK = threading.Lock()
+_CORE8_SYNC_MOD: Any = None
+_CORE8_BG_STATE: Dict[str, Any] = {"running": False, "pending": False, "last_run_ts": 0.0, "last_reason": ""}
+
+
+def _load_core8_sync() -> Any:
+    global _CORE8_SYNC_MOD
+    if _CORE8_SYNC_MOD is not None:
+        return _CORE8_SYNC_MOD
+    here = Path(__file__).resolve().parent
+    cand = here / "awnix_core8_sync.py"
+    if cand.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("awnix_core8_sync_local", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _CORE8_SYNC_MOD = mod
+                return mod
+        except Exception:
+            pass
+    try:
+        import awnix_core8_sync  # type: ignore
+        _CORE8_SYNC_MOD = awnix_core8_sync
+        return _CORE8_SYNC_MOD
+    except Exception:
+        return None
+
+
+def _trigger_core8_background_sync(reason: str = "mutation") -> None:
+    """Best-effort async mirror + Nexus ontology ingest when a doc/notebook/sheet/slides changes."""
+    if os.environ.get("AITHERONE_DISABLE_AUTO_SYNC") == "1":
+        return
+    if os.environ.get("PYTEST_CURRENT_TEST") and not (
+        os.environ.get("AITHER_NEXUS_URL") or os.environ.get("AITHERONE_ENABLE_AUTO_SYNC") == "1"
+    ):
+        return
+    with _CORE8_SYNC_LOCK:
+        _CORE8_BG_STATE["last_reason"] = reason
+        if _CORE8_BG_STATE["running"]:
+            _CORE8_BG_STATE["pending"] = True
+            return
+        _CORE8_BG_STATE["running"] = True
+
+    def _worker() -> None:
+        try:
+            while True:
+                mod = _load_core8_sync()
+                if mod is not None:
+                    try:
+                        mod.run_sync_all(aitherone_db=DB_PATH)
+                    except Exception:
+                        pass
+                with _CORE8_SYNC_LOCK:
+                    _CORE8_BG_STATE["last_run_ts"] = time.time()
+                    if _CORE8_BG_STATE["pending"]:
+                        _CORE8_BG_STATE["pending"] = False
+                        continue
+                    _CORE8_BG_STATE["running"] = False
+                    break
+        except Exception:
+            with _CORE8_SYNC_LOCK:
+                _CORE8_BG_STATE["running"] = False
+                _CORE8_BG_STATE["pending"] = False
+
+    threading.Thread(target=_worker, name="aitherone-core8-sync", daemon=True).start()
 
 
 def now_iso() -> str:
@@ -5710,7 +5778,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         proj = slugify((qs.get("project") or ["aitherium"])[0])
 
-        if p == "/health":
+        if p in ("/health", "/api/health"):
             self._json({
                 "ok": True,
                 "service": "AitherOne-Local",
@@ -5718,8 +5786,32 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 "port": PORT,
                 "db": str(DB_PATH),
                 "fusion_base": FUSION_API_BASE,
+                "strata_base": (os.environ.get("AITHER_STRATA_URL") or STRATA_API_BASE).rstrip("/"),
                 "agent_url": _resolve_agent_url(),
             })
+            return
+
+        if p == "/api/sync/status":
+            mod = _load_core8_sync()
+            req_drive = (qs.get("drive_dir") or [""])[0].strip()
+            drive_override = Path(req_drive).expanduser() if req_drive else None
+            if mod is not None:
+                st = mod.get_sync_status(aitherone_db=DB_PATH, drive_dir=drive_override)
+            else:
+                st = {"ok": True, "drive_dir": str(Path.home() / "AitherDrive"), "core8_sync_loaded": False}
+            with _DB_LOCK:
+                c = db()
+                openaw_sync = _get_sync_status_unlocked(c, proj)
+            st["service"] = "AitherOne-Local"
+            st["strata_base"] = (os.environ.get("AITHER_STRATA_URL") or STRATA_API_BASE).rstrip("/")
+            st["openaw_sync"] = {
+                "dirty_total": openaw_sync.get("dirty_total", 0),
+                "conflict_total": openaw_sync.get("conflict_total", 0),
+                "has_openaw_token": openaw_sync.get("has_openaw_token", False),
+            }
+            with _CORE8_SYNC_LOCK:
+                st["background_sync"] = dict(_CORE8_BG_STATE)
+            self._json(st)
             return
 
         if self._serve_ui(p, qs):
@@ -6263,6 +6355,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (make_id("rev"), did, 1, doc_title, md, actor, f"Imported from {Path(fname).name}", ts),
                 )
                 c.commit()
+            _trigger_core8_background_sync("doc_import_docx")
             self._json({"ok": True, "doc": {"id": did, "project_slug": proj, "slug": sl, "title": doc_title, "content_md": md, "version": 1, "local_dirty": 1, "sync_state": "local_only"}}, 201)
             return
 
@@ -6297,6 +6390,32 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
             return
 
         body = self._read_json()
+
+        if p == "/api/sync/run":
+            mod = _load_core8_sync()
+            if mod is None:
+                self._json({"ok": False, "error": {"message": "awnix_core8_sync module unavailable"}}, 500)
+                return
+            drive_raw = str(body.get("drive_dir") or "").strip()
+            state_raw = str(body.get("state_dir") or "").strip()
+            cal_raw = str(body.get("calendar_db") or "").strip()
+            nexus_raw = str(body.get("nexus_url") or "").strip() or None
+            mail_raw = body.get("mail_url") if "mail_url" in body else None
+            scope_raw = str(body.get("scope") or "").strip() or None
+            res = mod.run_sync_all(
+                aitherone_db=DB_PATH,
+                drive_dir=Path(drive_raw).expanduser() if drive_raw else None,
+                calendar_db=Path(cal_raw).expanduser() if cal_raw else None,
+                mail_url=str(mail_raw).strip() if mail_raw is not None else None,
+                nexus_url=nexus_raw,
+                state_dir=Path(state_raw).expanduser() if state_raw else None,
+                force=bool(body.get("force", False)),
+                create_bundle=bool(body.get("bundle", body.get("create_bundle", False))),
+                scope_override=scope_raw,
+            )
+            res["service"] = "AitherOne-Local"
+            self._json(res, 200)
+            return
 
         if p in ("/api/one/sync/openaw", "/api/one/sync/pull"):
             proj = slugify(body.get("project") or (qs.get("project") or ["aitherium"])[0])
@@ -6416,6 +6535,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (nid, proj, title, str(body.get("description") or ""), str(body.get("icon") or "📓"), str(body.get("color") or "#5FA8FF"), actor, ts, ts),
                 )
                 c.commit()
+                _trigger_core8_background_sync("notebook_create")
                 self._json({"ok": True, "notebook": {"id": nid, "project_slug": proj, "title": title, "owner_id": actor, "local_dirty": 1, "sync_state": "local_only"}}, 201)
                 return
 
@@ -6436,6 +6556,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (make_id("rev"), did, 1, title, md, actor, "Created locally", ts),
                 )
                 c.commit()
+                _trigger_core8_background_sync("doc_create")
                 self._json({"ok": True, "doc": {"id": did, "project_slug": proj, "slug": sl, "title": title, "content_md": md, "version": 1, "local_dirty": 1, "sync_state": "local_only"}}, 201)
                 return
 
@@ -6517,6 +6638,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), doc["id"], nv, doc["title"], prop["proposed_md"], actor, f"Accepted ({prop['proposer']}): {prop['summary']}", ts))
                     c.execute("UPDATE doc_proposals SET status='accepted', reviewer=?, reviewed_at=? WHERE id=?", (actor, ts, pid))
                     c.commit()
+                    _trigger_core8_background_sync("doc_proposal_accept")
                     self._json({"ok": True, "status": "accepted", "new_version": nv})
                     return
                 c.execute("UPDATE doc_proposals SET status='rejected', reviewer=?, reviewed_at=? WHERE id=?", (actor, ts, pid))
@@ -6541,6 +6663,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (sid, proj, title, str(body.get("description") or ""), "▦", primary["rows"], primary["cols"], json.dumps(primary["cells"]), actor, actor, ts, ts, json.dumps(tabs), json.dumps(primary["styles"])),
                 )
                 c.commit()
+                _trigger_core8_background_sync("sheet_create")
                 created_row = c.execute("SELECT * FROM sheets WHERE id=?", (sid,)).fetchone()
                 self._json({"ok": True, "sheet": _sheet_row_to_dict(created_row, include_cells=True)}, 201)
                 return
@@ -6558,6 +6681,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (did, proj, title, str(body.get("description") or ""), theme, json.dumps(sl), actor, actor, ts, ts),
                 )
                 c.commit()
+                _trigger_core8_background_sync("slides_create")
                 self._json({"ok": True, "deck": {"id": did, "project_slug": proj, "title": title, "theme": theme, "slides": sl, "slide_count": len(sl), "local_dirty": 1, "sync_state": "local_only"}}, 201)
                 return
 
@@ -6649,6 +6773,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 c.execute("UPDATE docs SET title=?, content_md=?, version=?, updated_by=?, updated_at=?, local_dirty=1, sync_state=? WHERE id=?", (title, md, nv, actor, ts, next_state, r["id"]))
                 c.execute("INSERT INTO doc_revisions (id, doc_id, version, title, content_md, edited_by, summary, created_at) VALUES (?,?,?,?,?,?,?,?)", (make_id("rev"), r["id"], nv, title, md, actor, str(body.get("summary") or "Edited locally"), ts))
                 c.commit()
+                _trigger_core8_background_sync("doc_update")
                 self._json({"ok": True, "doc": {"id": r["id"], "title": title, "content_md": md, "version": nv, "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
                 return
 
@@ -6705,6 +6830,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                     (title, desc, primary["rows"], primary["cols"], json.dumps(primary["cells"]), json.dumps(tabs), json.dumps(primary["styles"]), actor, ts, next_state, sid),
                 )
                 c.commit()
+                _trigger_core8_background_sync("sheet_update")
                 updated = c.execute("SELECT * FROM sheets WHERE id=?", (sid,)).fetchone()
                 self._json({"ok": True, "sheet": _sheet_row_to_dict(updated, include_cells=True)})
                 return
@@ -6722,6 +6848,7 @@ class AitherOneHandler(http.server.BaseHTTPRequestHandler):
                 next_state = "local_only" if str(r["sync_state"] or "") == "local_only" else "dirty"
                 c.execute("UPDATE slides SET title=?, description=?, theme=?, slides_json=?, updated_by=?, updated_at=?, local_dirty=1, sync_state=? WHERE id=?", (title, desc, theme, json.dumps(sl), actor, ts, next_state, did))
                 c.commit()
+                _trigger_core8_background_sync("slides_update")
                 self._json({"ok": True, "deck": {"id": did, "project_slug": r["project_slug"], "title": title, "description": desc, "theme": theme, "slides": sl, "slide_count": len(sl), "updated_by": actor, "updated_at": ts, "local_dirty": 1, "sync_state": next_state}})
                 return
 

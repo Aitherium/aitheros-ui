@@ -94,6 +94,7 @@ VALID_MODALITIES = {"vector", "fts", "graph", "memory", "local-fts5"}
 # personal: private to this box, NEVER forwarded to any upstream (local or fleet).
 # company:  shared Company Brain; may be forwarded to nexus_upstreams.
 VALID_SCOPES: Tuple[str, ...] = ("personal", "company")
+CORE8_PILLARS: Tuple[str, ...] = ("docs", "files", "calendar", "mail", "messenger")
 VALID_VISIBILITY = {"private", "team", "org"}
 COMPANY_VISIBILITY = {"team", "org"}
 PROMOTE_TOKEN_TTL_S = 300
@@ -168,12 +169,25 @@ def _fts5_query(raw: str) -> str:
     return " OR ".join(f'"{t}"*' for t in tokens[:16])
 
 
-def normalize_scope(raw: Optional[str]) -> Optional[str]:
-    """'personal' | 'company' | None (invalid). Empty means the default 'personal'."""
-    val = str(raw or "").strip().lower()
+def parse_scope_and_tenant(raw: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Parse 'personal', 'company', or 'company:<tenant>' -> (scope, tenant_or_none)."""
+    val = str(raw or "").strip()
     if not val:
-        return "personal"
-    return val if val in VALID_SCOPES else None
+        return "personal", None
+    low = val.lower()
+    if low in VALID_SCOPES:
+        return low, None
+    if low.startswith("company:"):
+        tenant = val.split(":", 1)[1].strip()
+        if tenant and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tenant):
+            return "company", normalize_workspace(tenant)
+    return None, None
+
+
+def normalize_scope(raw: Optional[str]) -> Optional[str]:
+    """'personal' | 'company' (accepting 'company:<tenant>') | None (invalid). Empty -> 'personal'."""
+    scope, _tenant = parse_scope_and_tenant(raw)
+    return scope
 
 
 def normalize_visibility(scope: str, raw: Optional[str]) -> str:
@@ -194,20 +208,43 @@ def parse_scopes(raw: Any) -> Tuple[List[str], bool]:
         items = list(raw)
     else:
         return [], True
-    wanted = {str(s).strip().lower() for s in items if isinstance(s, str)}
+    wanted = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        sc, _ = parse_scope_and_tenant(item)
+        if sc in VALID_SCOPES:
+            wanted.add(sc)
     return [s for s in VALID_SCOPES if s in wanted], True
 
 
 def hit_provenance(hit: Dict[str, Any], metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     meta = metadata if isinstance(metadata, dict) else {}
     scope = hit.get("scope") if hit.get("scope") in VALID_SCOPES else "personal"
-    return {
+    wsid = str(hit.get("workspace_id") or hit.get("workspace") or "")
+    scope_label = str(
+        meta.get("scope_label")
+        or hit.get("scope_label")
+        or (f"company:{wsid}" if scope == "company" and wsid else scope)
+    )
+    source_pillar = str(meta.get("source_pillar") or hit.get("source_pillar") or "")
+    source_app = str(meta.get("source_app") or hit.get("source_app") or hit.get("source") or "")
+    out: Dict[str, Any] = {
         "scope": scope,
-        "workspace_id": str(hit.get("workspace_id") or hit.get("workspace") or ""),
-        "source_app": str(meta.get("source_app") or hit.get("source_app") or hit.get("source") or ""),
+        "scope_label": scope_label,
+        "workspace_id": wsid,
+        "source_app": source_app,
+        "source_pillar": source_pillar,
         "visibility": str(hit.get("visibility") or normalize_visibility(scope, None)),
         "author_sub": str(hit.get("author_sub") or ""),
     }
+    if meta.get("source_id") or hit.get("source_id"):
+        out["source_id"] = str(meta.get("source_id") or hit.get("source_id"))
+    if meta.get("mirror_path") or hit.get("mirror_path"):
+        out["mirror_path"] = str(meta.get("mirror_path") or hit.get("mirror_path"))
+    elif meta.get("rel_path") or hit.get("rel_path"):
+        out["mirror_path"] = str(meta.get("rel_path") or hit.get("rel_path"))
+    return out
 
 
 class NexusStore:
@@ -418,6 +455,7 @@ class NexusStore:
         author_sub: str = "",
         visibility: Optional[str] = None,
         upsert_key: Optional[str] = None,
+        relations: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         norm_tier = normalize_tier(tier, "L1")
         norm_col = normalize_collection(collection)
@@ -436,6 +474,51 @@ class NexusStore:
         clean_upsert = str(upsert_key or "").strip()[:200]
         if clean_upsert:
             clean_meta["upsert_key"] = clean_upsert
+        raw_rels = relations if isinstance(relations, list) else (
+            clean_meta.get("relations") if isinstance(clean_meta.get("relations"), list) else []
+        )
+        clean_relations: List[Dict[str, Any]] = []
+        for rel in raw_rels[:64]:
+            if not isinstance(rel, dict):
+                continue
+            r_sub = str(rel.get("subject") or "").strip()
+            r_pred = str(rel.get("predicate") or "").strip()
+            r_obj = str(rel.get("object") or "").strip()
+            if r_sub and r_pred and r_obj:
+                try:
+                    r_conf = max(0.0, min(1.0, float(rel.get("confidence", 0.9))))
+                except Exception:
+                    r_conf = 0.9
+                clean_relations.append(
+                    {"subject": r_sub, "predicate": r_pred, "object": r_obj, "confidence": r_conf}
+                )
+
+        def _sync_relation_facts(conn_obj: sqlite3.Connection, mem_id: str, ts_now: str) -> int:
+            if not clean_relations:
+                return 0
+            conn_obj.execute("DELETE FROM brain_facts WHERE source_memory_id = ?", (mem_id,))
+            inserted = 0
+            for rel in clean_relations:
+                fid = make_id("fact")
+                conn_obj.execute(
+                    """
+                    INSERT INTO brain_facts (
+                        id, workspace, subject, predicate, object, confidence, source_memory_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fid,
+                        norm_ws,
+                        rel["subject"],
+                        rel["predicate"],
+                        rel["object"],
+                        rel["confidence"],
+                        mem_id,
+                        ts_now,
+                    ),
+                )
+                inserted += 1
+            return inserted
 
         mid = make_id("mem")
         now = now_iso()
@@ -505,6 +588,7 @@ class NexusStore:
                             """,
                             (mid, clean_title, clean_content, " ".join(clean_tags), norm_col, norm_ws, norm_tier),
                         )
+                    _sync_relation_facts(conn, mid, now)
                     conn.commit()
                     return {
                         "id": mid,
@@ -603,6 +687,8 @@ class NexusStore:
                         "source_memory_id": mid,
                         "created_at": now,
                     }
+                elif clean_relations:
+                    _sync_relation_facts(conn, mid, now)
                 conn.commit()
             finally:
                 conn.close()
@@ -813,6 +899,7 @@ class NexusStore:
         limit: int = 20,
         scopes: Optional[List[str]] = None,
         workspace_id: Optional[str] = None,
+        source_pillar: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         q = str(query or "").strip()
         if not q:
@@ -822,6 +909,9 @@ class NexusStore:
         if not scope_list:
             return []
         scope_sql = f"m.scope IN ({','.join('?' for _ in scope_list)})"
+        pillar_filter = str(source_pillar or "").strip().lower()
+        if pillar_filter in {"all", "*"}:
+            pillar_filter = ""
 
         def _common_filters(clauses: List[str], params: List[Any]) -> None:
             clauses.append(scope_sql)
@@ -838,6 +928,9 @@ class NexusStore:
             if workspace_id:
                 clauses.append("m.workspace_id = ?")
                 params.append(normalize_workspace(workspace_id))
+            if pillar_filter:
+                clauses.append("json_extract(m.metadata_json, '$.source_pillar') = ?")
+                params.append(pillar_filter)
 
         def _hit(mem: Dict[str, Any], score: float) -> Dict[str, Any]:
             hit = {
@@ -1001,6 +1094,157 @@ class NexusStore:
             "edges": edges,
             "memory_count": len(mem_rows),
             "fact_count": len(facts),
+        }
+
+    def ontology_summary(
+        self,
+        *,
+        workspace: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate entity, relation, pillar, and scope counts across ingested memories and brain facts."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        ws_filter = normalize_workspace(workspace) if str(workspace or "").strip() else None
+        sc_filter: Optional[str] = None
+        if scope and str(scope).strip().lower() not in {"all", "*"}:
+            sc_parsed, sc_tenant = parse_scope_and_tenant(scope)
+            if sc_parsed in VALID_SCOPES:
+                sc_filter = sc_parsed
+                if sc_tenant and not ws_filter:
+                    ws_filter = sc_tenant
+        if sc_filter:
+            clauses.append("scope = ?")
+            params.append(sc_filter)
+        if ws_filter:
+            clauses.append("(workspace = ? OR workspace_id = ?)")
+            params.extend([ws_filter, ws_filter])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                mem_rows = conn.execute(
+                    f"SELECT * FROM memories {where_sql} ORDER BY updated_at DESC",
+                    tuple(params),
+                ).fetchall()
+                if ws_filter:
+                    fact_rows = conn.execute(
+                        "SELECT * FROM brain_facts WHERE workspace = ?",
+                        (ws_filter,),
+                    ).fetchall()
+                else:
+                    fact_rows = conn.execute("SELECT * FROM brain_facts").fetchall()
+            finally:
+                conn.close()
+
+        by_pillar: Dict[str, int] = {p: 0 for p in CORE8_PILLARS}
+        by_pillar["other"] = 0
+        by_scope: Dict[str, int] = {s: 0 for s in VALID_SCOPES}
+        by_scope_label: Dict[str, int] = {}
+        by_source_app: Dict[str, int] = {}
+        by_entity_type: Dict[str, int] = {}
+        by_relation: Dict[str, int] = {}
+        entity_weights: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        rel_keys: set[Tuple[str, str, str]] = set()
+        workspaces: set[str] = set()
+
+        seen_entity_values: set[str] = set()
+
+        def _count_entity(etype: str, val: str, label: str = "") -> None:
+            et = str(etype or "Entity").strip() or "Entity"
+            v = str(val or "").strip()
+            if not v:
+                return
+            seen_entity_values.add(v.lower())
+            ekey = (et, v.lower())
+            if ekey not in entity_weights:
+                entity_weights[ekey] = {
+                    "type": et,
+                    "value": v,
+                    "label": str(label or v).strip(),
+                    "mentions": 0,
+                }
+                by_entity_type[et] = by_entity_type.get(et, 0) + 1
+            entity_weights[ekey]["mentions"] += 1
+
+        for r in mem_rows:
+            mem = self._row_to_memory(r)
+            meta = mem.get("metadata") if isinstance(mem.get("metadata"), dict) else {}
+            sc = mem["scope"]
+            wsid = mem["workspace_id"] or mem["workspace"]
+            if wsid:
+                workspaces.add(wsid)
+            by_scope[sc] = by_scope.get(sc, 0) + 1
+            slabel = str(meta.get("scope_label") or (f"company:{wsid}" if sc == "company" and wsid else sc))
+            by_scope_label[slabel] = by_scope_label.get(slabel, 0) + 1
+
+            pillar = str(meta.get("source_pillar") or "").strip().lower()
+            if pillar in CORE8_PILLARS:
+                by_pillar[pillar] += 1
+            else:
+                by_pillar["other"] += 1
+
+            sapp = str(meta.get("source_app") or mem.get("source") or "local-sqlite").strip().lower()
+            by_source_app[sapp] = by_source_app.get(sapp, 0) + 1
+
+            ents = meta.get("entities")
+            if isinstance(ents, list):
+                for ent in ents:
+                    if isinstance(ent, dict):
+                        _count_entity(
+                            str(ent.get("type") or "Entity"),
+                            str(ent.get("value") or ent.get("label") or ent.get("id") or ""),
+                            str(ent.get("label") or ent.get("value") or ""),
+                        )
+
+            rels = meta.get("relations")
+            if isinstance(rels, list):
+                for rel in rels:
+                    if isinstance(rel, dict):
+                        s = str(rel.get("subject") or "").strip()
+                        p = str(rel.get("predicate") or "").strip()
+                        o = str(rel.get("object") or "").strip()
+                        if s and p and o:
+                            rkey = (s.lower(), p.lower(), o.lower())
+                            if rkey not in rel_keys:
+                                rel_keys.add(rkey)
+                                by_relation[p] = by_relation.get(p, 0) + 1
+
+        for f in fact_rows:
+            s = str(f["subject"] or "").strip()
+            p = str(f["predicate"] or "").strip()
+            o = str(f["object"] or "").strip()
+            if s and p and o:
+                rkey = (s.lower(), p.lower(), o.lower())
+                if rkey not in rel_keys:
+                    rel_keys.add(rkey)
+                    by_relation[p] = by_relation.get(p, 0) + 1
+                if s.lower() not in seen_entity_values:
+                    _count_entity("Entity", s, s)
+                if o.lower() not in seen_entity_values:
+                    _count_entity("Entity", o, o)
+
+        top_entities = sorted(
+            entity_weights.values(),
+            key=lambda x: (-int(x["mentions"]), x["type"], x["label"].lower()),
+        )[:25]
+
+        return {
+            "ok": True,
+            "source": "local-sqlite",
+            "total_memories": len(mem_rows),
+            "entity_count": len(entity_weights),
+            "relation_count": len(rel_keys),
+            "fact_count": len(fact_rows),
+            "by_pillar": by_pillar,
+            "by_scope": by_scope,
+            "by_scope_label": by_scope_label,
+            "by_source_app": by_source_app,
+            "by_entity_type": by_entity_type,
+            "by_relation": by_relation,
+            "top_entities": top_entities,
+            "workspaces": sorted(workspaces),
         }
 
     @staticmethod
@@ -3558,16 +3802,37 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
 
         def _run_nexus() -> Tuple[bool, List[Dict[str, Any]]]:
             # Internal local FTS5 only: honors scopes & workspace_id; personal-only never hits remote upstreams.
+            pillar_q = str(body.get("source_pillar") or body.get("pillar") or "").strip() or None
             hits = self.server.store.search_fts(
                 query,
                 limit=limit,
                 scopes=scopes,
                 workspace_id=workspace_id,
+                source_pillar=pillar_q,
             )
             items: List[Dict[str, Any]] = []
             for h in hits:
                 sc = h.get("scope") or "personal"
                 wsid = h.get("workspace_id") or h.get("workspace") or ""
+                sapp = h.get("source_app") or h.get("source") or "local-sqlite"
+                spillar = h.get("source_pillar") or ""
+                slabel = h.get("scope_label") or (f"company:{wsid}" if sc == "company" and wsid else sc)
+                prov: Dict[str, Any] = {
+                    "kind": "nexus",
+                    "label": f"Nexus · {sapp}" if sapp and sapp != "local-sqlite" else f"Nexus · {sc}",
+                    "scope": sc,
+                    "scope_label": slabel,
+                    "workspace_id": wsid,
+                    "collection": h.get("collection") or "general",
+                    "tier": h.get("tier") or "L1",
+                    "visibility": h.get("visibility") or normalize_visibility(sc, None),
+                    "source_app": sapp,
+                    "source_pillar": spillar,
+                }
+                if h.get("source_id"):
+                    prov["source_id"] = h["source_id"]
+                if h.get("mirror_path"):
+                    prov["mirror_path"] = h["mirror_path"]
                 items.append(
                     {
                         "id": str(h.get("id") or make_id("nx")),
@@ -3575,17 +3840,11 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                         "snippet": str(h.get("snippet") or h.get("content") or "")[:320],
                         "score": round(float(h.get("score") or 0.7), 4),
                         "source_kind": "nexus",
+                        "source_app": sapp,
+                        "source_pillar": spillar,
                         "scope": sc,
-                        "provenance": {
-                            "kind": "nexus",
-                            "label": f"Nexus · {sc}",
-                            "scope": sc,
-                            "workspace_id": wsid,
-                            "collection": h.get("collection") or "general",
-                            "tier": h.get("tier") or "L1",
-                            "visibility": h.get("visibility") or normalize_visibility(sc, None),
-                            "source_app": h.get("source_app") or h.get("source") or "local-sqlite",
-                        },
+                        "scope_label": slabel,
+                        "provenance": prov,
                     }
                 )
             return True, items
@@ -3911,12 +4170,140 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             receipt["decision_id"] = decision_id
         self._send_json({"ok": True, "scope": "company", "memory": mem, "receipt": receipt}, status=200)
 
+    def _handle_nexus_search(self, body: Dict[str, Any], qs: Dict[str, List[str]]) -> None:
+        query = str(body.get("query") or body.get("q") or "").strip()
+        if not query:
+            self._send_json({"ok": False, "error": "query is required"}, status=400)
+            return
+        raw_scopes = body.get("scopes") if body.get("scopes") is not None else body.get("scope")
+        scopes, _explicit = parse_scopes(raw_scopes)
+        if not scopes:
+            self._send_json(
+                {"ok": False, "error": "scopes must include 'personal' and/or 'company'"}, status=400
+            )
+            return
+        ws = self._workspace_from_request(qs, body)
+        workspace_id = normalize_workspace(body.get("workspace_id")) if str(body.get("workspace_id") or "").strip() else None
+        if workspace_id is None and isinstance(raw_scopes, str) and raw_scopes.strip().lower().startswith("company:"):
+            _, sc_tenant = parse_scope_and_tenant(raw_scopes)
+            if sc_tenant:
+                workspace_id = sc_tenant
+        tier = body.get("tier")
+        collection = body.get("collection")
+        source_pillar = str(body.get("source_pillar") or body.get("pillar") or "").strip() or None
+        limit = max(1, min(100, int(body.get("limit") or 20)))
+        headers = {"X-Aither-Workspace": ws}
+
+        fused: List[Dict[str, Any]] = []
+        sources_used: List[str] = []
+
+        def _tag_company(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            for h in hits:
+                h["scope"] = "company"
+                h["workspace_id"] = h.get("workspace") or ""
+                h["visibility"] = "team"
+                h["author_sub"] = ""
+                h["source_app"] = h.get("source") or ""
+            return hits
+
+        # Upstreams only see the query when the caller asked for company scope:
+        # personal-only searches never leave this box.
+        if "company" in scopes:
+            upstream_payload: Dict[str, Any] = {
+                "query": query,
+                "workspace": ws,
+                "tier": tier,
+                "limit": limit,
+                "scope": "company",
+            }
+            if workspace_id:
+                upstream_payload["workspace_id"] = workspace_id
+            # 1. Live AitherNexus (:8122)
+            nx_base, nx_body = _probe_upstreams(
+                self.server.nexus_upstreams,
+                ["/api/nexus/search", "/v1/search", "/search"],
+                method="POST",
+                payload=upstream_payload,
+                headers=headers,
+            )
+            if nx_base and nx_body is not None:
+                nx_hits = _normalize_upstream_hits(nx_body, default_source="live-nexus", default_modality="memory")
+                if nx_hits:
+                    fused.extend(_tag_company(nx_hits))
+                    sources_used.append("live-nexus")
+
+            # 2. Live AitherRetrieval (:8171)
+            ret_payload: Dict[str, Any] = {"query": query, "workspace": ws, "limit": limit, "scope": "company"}
+            if workspace_id:
+                ret_payload["workspace_id"] = workspace_id
+            ret_base, ret_body = _probe_upstreams(
+                self.server.retrieval_upstreams,
+                ["/api/search", "/v1/retrieve", "/search"],
+                method="POST",
+                payload=ret_payload,
+                headers=headers,
+            )
+            if ret_base and ret_body is not None:
+                ret_hits = _normalize_upstream_hits(ret_body, default_source="live-retrieval", default_modality="vector")
+                if ret_hits:
+                    fused.extend(_tag_company(ret_hits))
+                    sources_used.append("live-retrieval")
+
+        # 3. Local SQLite FTS5 (always available), filtered by scope / workspace_id / source_pillar
+        local_hits = self.server.store.search_fts(
+            query,
+            tier=tier,
+            collection=collection,
+            workspace=ws if body.get("workspace") or self.headers.get("X-Aither-Workspace") else None,
+            limit=limit,
+            scopes=scopes,
+            workspace_id=workspace_id,
+            source_pillar=source_pillar,
+        )
+        if local_hits:
+            fused.extend(local_hits)
+            sources_used.append("local-sqlite")
+
+        # Deduplicate by (title, snippet) keeping highest score, then sort descending
+        dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for hit in fused:
+            key = (hit["title"].lower(), hit["snippet"][:120].lower())
+            if key not in dedup or float(hit["score"]) > float(dedup[key]["score"]):
+                dedup[key] = hit
+        ranked = sorted(dedup.values(), key=lambda x: float(x.get("score", 0.0)), reverse=True)[:limit]
+        for hit in ranked:
+            prov = hit_provenance(hit)
+            hit.update(prov)
+            hit["provenance"] = prov
+
+        if "live-nexus" in sources_used:
+            primary_source = "live-nexus"
+        elif "live-retrieval" in sources_used:
+            primary_source = "live-retrieval"
+        else:
+            primary_source = "local-sqlite"
+
+        self._send_json(
+            {
+                "ok": True,
+                "query": query,
+                "workspace": ws,
+                "workspace_id": workspace_id,
+                "scopes": scopes,
+                "source_pillar": source_pillar,
+                "source": primary_source,
+                "sources_used": sources_used or ["local-sqlite"],
+                "count": len(ranked),
+                "results": ranked,
+            }
+        )
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/health":
+        if path in {"/health", "/api/health"}:
             self._send_json(
                 {
                     "ok": True,
@@ -3926,6 +4313,33 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                     "fts5": self.server.store.fts5_enabled,
                 }
             )
+            return
+
+        if path == "/api/ontology/summary":
+            ws_filter = self.headers.get("X-Aither-Workspace") or (qs.get("workspace") or qs.get("workspace_id") or [None])[0]
+            scope_filter = (qs.get("scope") or [None])[0]
+            self._send_json(
+                self.server.store.ontology_summary(workspace=ws_filter, scope=scope_filter),
+                status=200,
+            )
+            return
+
+        if path == "/api/search":
+            query = str((qs.get("q") or qs.get("query") or [""])[0]).strip()
+            if not query:
+                self._send_json({"ok": False, "error": "q (or query) is required"}, status=400)
+                return
+            body_like: Dict[str, Any] = {
+                "query": query,
+                "scopes": (qs.get("scopes") or qs.get("scope") or [None])[0],
+                "workspace": (qs.get("workspace") or [None])[0],
+                "workspace_id": (qs.get("workspace_id") or [None])[0],
+                "tier": (qs.get("tier") or [None])[0],
+                "collection": (qs.get("collection") or [None])[0],
+                "source_pillar": (qs.get("pillar") or qs.get("source_pillar") or [None])[0],
+                "limit": int((qs.get("limit") or ["20"])[0]),
+            }
+            self._handle_nexus_search(body_like, qs)
             return
 
         if path in {"/", "/nexus"}:
@@ -4099,14 +4513,21 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             if not content and not title:
                 self._send_json({"ok": False, "error": "content or title is required"}, status=400)
                 return
-            scope = normalize_scope(body.get("scope"))
+            raw_scope = str(body.get("scope") or "").strip()
+            scope, scope_tenant = parse_scope_and_tenant(raw_scope)
             if scope is None:
                 self._send_json(
-                    {"ok": False, "error": "invalid scope (expected 'personal' or 'company')"}, status=400
+                    {"ok": False, "error": "invalid scope (expected 'personal', 'company', or 'company:<tenant>')"}, status=400
                 )
                 return
             ws = self._workspace_from_request(qs, body)
-            workspace_id = normalize_workspace(body.get("workspace_id")) if str(body.get("workspace_id") or "").strip() else ws
+            if scope_tenant and not (str(body.get("workspace") or "").strip() or self.headers.get("X-Aither-Workspace")):
+                ws = scope_tenant
+            workspace_id = (
+                normalize_workspace(body.get("workspace_id"))
+                if str(body.get("workspace_id") or "").strip()
+                else (scope_tenant or ws)
+            )
             visibility = normalize_visibility(scope, body.get("visibility"))
             author_sub = str(body.get("author_sub") or "").strip()[:200]
             upsert_key = str(body.get("upsert_key") or "").strip()[:200]
@@ -4117,6 +4538,22 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 tags = [t.strip() for t in tags.split(",") if t.strip()]
             elif not isinstance(tags, list):
                 tags = []
+
+            meta = dict(body.get("metadata")) if isinstance(body.get("metadata"), dict) else {}
+            source_pillar = str(body.get("source_pillar") or meta.get("source_pillar") or "").strip().lower()
+            source_app = str(body.get("source_app") or meta.get("source_app") or "").strip().lower()
+            if source_pillar:
+                meta["source_pillar"] = source_pillar
+            if source_app:
+                meta["source_app"] = source_app
+            scope_label = raw_scope if raw_scope else (f"company:{workspace_id}" if scope == "company" else "personal")
+            meta.setdefault("scope_label", scope_label)
+            entities = body.get("entities") if isinstance(body.get("entities"), list) else meta.get("entities")
+            relations = body.get("relations") if isinstance(body.get("relations"), list) else meta.get("relations")
+            if isinstance(entities, list):
+                meta["entities"] = entities[:64]
+            if isinstance(relations, list):
+                meta["relations"] = relations[:64]
 
             # PRIVACY: personal-scope memories NEVER leave this box. Only company-scope
             # ingests are forwarded (best-effort) to live AitherNexus upstreams.
@@ -4138,10 +4575,12 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                         "visibility": visibility,
                         "author_sub": author_sub,
                         "upsert_key": upsert_key,
+                        "source_pillar": source_pillar,
+                        "metadata": meta,
                     },
                     headers={"X-Aither-Workspace": ws},
                 )
-            source = "live-nexus" if upstream_base else "local-sqlite"
+            source = "live-nexus" if upstream_base else (source_app or "local-sqlite")
             mem = self.server.store.ingest_memory(
                 title=title,
                 content=content,
@@ -4150,7 +4589,7 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 workspace=ws,
                 kind=str(body.get("kind") or "memory"),
                 tags=tags,
-                metadata=body.get("metadata") if isinstance(body.get("metadata"), dict) else {},
+                metadata=meta,
                 source=source,
                 subject=str(body.get("subject") or "").strip(),
                 predicate=str(body.get("predicate") or "").strip(),
@@ -4160,6 +4599,7 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                 author_sub=author_sub,
                 visibility=visibility,
                 upsert_key=upsert_key or None,
+                relations=relations if isinstance(relations, list) else None,
             )
             upserted = bool(mem.pop("upserted", False))
             mem.pop("changed", None)
@@ -4168,6 +4608,10 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
                     "ok": True,
                     "source": source,
                     "scope": scope,
+                    "scope_label": scope_label,
+                    "source_pillar": source_pillar,
+                    "entity_count": len(meta.get("entities") or []),
+                    "relation_count": len(meta.get("relations") or []),
                     "forwarded": bool(upstream_base),
                     "upserted": upserted,
                     "memory": mem,
@@ -4176,118 +4620,8 @@ class NexusRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/nexus/search":
-            query = str(body.get("query") or body.get("q") or "").strip()
-            if not query:
-                self._send_json({"ok": False, "error": "query is required"}, status=400)
-                return
-            scopes, explicit = parse_scopes(body.get("scopes"))
-            if not scopes:
-                self._send_json(
-                    {"ok": False, "error": "scopes must include 'personal' and/or 'company'"}, status=400
-                )
-                return
-            ws = self._workspace_from_request(qs, body)
-            workspace_id = normalize_workspace(body.get("workspace_id")) if str(body.get("workspace_id") or "").strip() else None
-            tier = body.get("tier")
-            collection = body.get("collection")
-            limit = max(1, min(100, int(body.get("limit") or 20)))
-            headers = {"X-Aither-Workspace": ws}
-
-            fused: List[Dict[str, Any]] = []
-            sources_used: List[str] = []
-
-            def _tag_company(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-                for h in hits:
-                    h["scope"] = "company"
-                    h["workspace_id"] = h.get("workspace") or ""
-                    h["visibility"] = "team"
-                    h["author_sub"] = ""
-                    h["source_app"] = h.get("source") or ""
-                return hits
-
-            # Upstreams only see the query when the caller asked for company scope:
-            # personal-only searches never leave this box.
-            if "company" in scopes:
-                upstream_payload: Dict[str, Any] = {"query": query, "workspace": ws, "tier": tier, "limit": limit,
-                                                    "scope": "company"}
-                if workspace_id:
-                    upstream_payload["workspace_id"] = workspace_id
-                # 1. Live AitherNexus (:8122)
-                nx_base, nx_body = _probe_upstreams(
-                    self.server.nexus_upstreams,
-                    ["/api/nexus/search", "/v1/search", "/search"],
-                    method="POST",
-                    payload=upstream_payload,
-                    headers=headers,
-                )
-                if nx_base and nx_body is not None:
-                    nx_hits = _normalize_upstream_hits(nx_body, default_source="live-nexus", default_modality="memory")
-                    if nx_hits:
-                        fused.extend(_tag_company(nx_hits))
-                        sources_used.append("live-nexus")
-
-                # 2. Live AitherRetrieval (:8171)
-                ret_payload: Dict[str, Any] = {"query": query, "workspace": ws, "limit": limit, "scope": "company"}
-                if workspace_id:
-                    ret_payload["workspace_id"] = workspace_id
-                ret_base, ret_body = _probe_upstreams(
-                    self.server.retrieval_upstreams,
-                    ["/api/search", "/v1/retrieve", "/search"],
-                    method="POST",
-                    payload=ret_payload,
-                    headers=headers,
-                )
-                if ret_base and ret_body is not None:
-                    ret_hits = _normalize_upstream_hits(ret_body, default_source="live-retrieval", default_modality="vector")
-                    if ret_hits:
-                        fused.extend(_tag_company(ret_hits))
-                        sources_used.append("live-retrieval")
-
-            # 3. Local SQLite FTS5 (always available), filtered by scope / workspace_id
-            local_hits = self.server.store.search_fts(
-                query,
-                tier=tier,
-                collection=collection,
-                workspace=ws if body.get("workspace") or self.headers.get("X-Aither-Workspace") else None,
-                limit=limit,
-                scopes=scopes,
-                workspace_id=workspace_id,
-            )
-            if local_hits:
-                fused.extend(local_hits)
-                sources_used.append("local-sqlite")
-
-            # Deduplicate by (title, snippet) keeping highest score, then sort descending
-            dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
-            for hit in fused:
-                key = (hit["title"].lower(), hit["snippet"][:120].lower())
-                if key not in dedup or float(hit["score"]) > float(dedup[key]["score"]):
-                    dedup[key] = hit
-            ranked = sorted(dedup.values(), key=lambda x: float(x.get("score", 0.0)), reverse=True)[:limit]
-            for hit in ranked:
-                hit.update(hit_provenance(hit))
-
-            if "live-nexus" in sources_used:
-                primary_source = "live-nexus"
-            elif "live-retrieval" in sources_used:
-                primary_source = "live-retrieval"
-            else:
-                primary_source = "local-sqlite"
-
-            self._send_json(
-                {
-                    "ok": True,
-                    "query": query,
-                    "workspace": ws,
-                    "workspace_id": workspace_id,
-                    "scopes": scopes,
-                    "source": primary_source,
-                    "sources_used": sources_used or ["local-sqlite"],
-                    "count": len(ranked),
-                    "results": ranked,
-                }
-            )
+        if path in {"/api/nexus/search", "/api/search"}:
+            self._handle_nexus_search(body, qs)
             return
 
         if path == "/api/nexus/promote":

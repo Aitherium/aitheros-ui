@@ -17,6 +17,7 @@ import datetime
 import gzip
 import html
 import http.server
+import importlib.util
 import json
 import mimetypes
 import os
@@ -42,6 +43,35 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("AWNIX_STRATA_PORT", "9445"))
 HOME = Path.home()
 INBOX_DIR = HOME / "Downloads" / "StrataInbox"
+_CORE8_SYNC_MOD: Any = None
+
+
+def _drive_dir() -> Path:
+    env = (os.environ.get("AITHER_DRIVE_DIR") or "").strip()
+    return Path(env).expanduser() if env else (Path.home() / "AitherDrive")
+
+
+def _load_core8_sync() -> Any:
+    global _CORE8_SYNC_MOD
+    if _CORE8_SYNC_MOD is not None:
+        return _CORE8_SYNC_MOD
+    cand = Path(__file__).resolve().parent / "awnix_core8_sync.py"
+    if cand.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("awnix_core8_sync_local", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _CORE8_SYNC_MOD = mod
+                return mod
+        except Exception:
+            pass
+    try:
+        import awnix_core8_sync  # type: ignore
+        _CORE8_SYNC_MOD = awnix_core8_sync
+        return _CORE8_SYNC_MOD
+    except Exception:
+        return None
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
@@ -478,8 +508,10 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
         label = "/" if str(anc) == "/" else anc.name
         parts.append({"label": label, "path": str(anc)})
 
+    drive_root = _drive_dir()
     places = [
         {"label": "Home", "icon": "⌂", "path": str(HOME)},
+        {"label": "AitherDrive", "icon": "❖", "path": str(drive_root), "pinned": True},
         {"label": "Screenshots", "icon": "◫", "path": str(HOME / "Screenshots")},
         {"label": "Videos", "icon": "▶", "path": str(HOME / "Videos")},
         {"label": "Downloads", "icon": "↓", "path": str(HOME / "Downloads")},
@@ -490,7 +522,7 @@ def list_directory(path_str: str, show_hidden: bool = False, query: str = "", so
         {"label": "awzeal-omni", "icon": "⚡", "path": str(HOME / "awzeal-omni")},
         {"label": "Filesystem /", "icon": "/", "path": "/"},
     ]
-    places = [pl for pl in places if Path(pl["path"]).exists()]
+    places = [pl for pl in places if pl.get("pinned") or Path(pl["path"]).exists()]
 
     return {
         "ok": True,
@@ -751,7 +783,11 @@ def get_strata_tiers(force: bool = False) -> Dict[str, Any]:
 
 
 def _allowed_tokengate_roots() -> List[Path]:
-    roots = [HOME.resolve(strict=False), Path(tempfile.gettempdir()).resolve(strict=False)]
+    roots = [
+        HOME.resolve(strict=False),
+        _drive_dir().resolve(strict=False),
+        Path(tempfile.gettempdir()).resolve(strict=False),
+    ]
     extra = os.environ.get("AWNIX_STRATA_ROOT", "").strip()
     if extra:
         roots.append(Path(extra).expanduser().resolve(strict=False))
@@ -2449,8 +2485,77 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
             return
 
-        if parsed.path == "/health":
-            self._send_json(200, {"ok": True, "service": "awnix-strata-server", "port": PORT})
+        if parsed.path in ("/health", "/api/health"):
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "awnix-strata-server",
+                    "port": PORT,
+                    "drive_dir": str(_drive_dir()),
+                },
+            )
+            return
+
+        if parsed.path == "/api/sync/status":
+            drive_root = _drive_dir()
+            drive_root.mkdir(parents=True, exist_ok=True)
+            req_state = (qs.get("state_dir") or [""])[0].strip()
+            mod = _load_core8_sync()
+            if mod is not None:
+                st = mod.get_sync_status(
+                    drive_dir=drive_root,
+                    state_dir=Path(req_state).expanduser() if req_state else None,
+                )
+            else:
+                files = []
+                total_b = 0
+                for fp in sorted(drive_root.rglob("*")):
+                    if fp.is_file() and not fp.name.startswith("."):
+                        sz = fp.stat().st_size
+                        total_b += sz
+                        if len(files) < 50:
+                            files.append({"path": fp.relative_to(drive_root).as_posix(), "size": sz})
+                st = {
+                    "ok": True,
+                    "drive_dir": str(drive_root),
+                    "drive_exists": True,
+                    "file_count": len(files),
+                    "total_bytes": total_b,
+                    "files": files,
+                }
+            st["service"] = "awnix-strata-server"
+            st["pinned_drive_root"] = str(drive_root)
+            self._send_json(200, st)
+            return
+
+        if parsed.path == "/api/objects":
+            ws = (qs.get("workspace") or ["aitherium"])[0].strip()
+            drive_root = _drive_dir()
+            drive_root.mkdir(parents=True, exist_ok=True)
+            objs: List[Dict[str, Any]] = []
+            for fp in sorted(drive_root.rglob("*")):
+                if fp.is_file() and not fp.name.startswith(".") and not fp.is_symlink():
+                    rel = fp.relative_to(drive_root).as_posix()
+                    try:
+                        st_stat = fp.stat()
+                    except OSError:
+                        continue
+                    objs.append(
+                        {
+                            "key": rel,
+                            "name": fp.name,
+                            "size": st_stat.st_size,
+                            "path": str(fp),
+                            "updated_at": datetime.datetime.fromtimestamp(
+                                st_stat.st_mtime, datetime.timezone.utc
+                            ).isoformat().replace("+00:00", "Z"),
+                            "source": "aitherdrive",
+                        }
+                    )
+                    if len(objs) >= 500:
+                        break
+            self._send_json(200, {"ok": True, "workspace": ws, "drive_dir": str(drive_root), "objects": objs})
             return
 
         if parsed.path == "/api/strata/tiers":
@@ -2569,6 +2674,49 @@ class StrataHandler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
+        if parsed.path == "/api/sync/bundle":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            mod = _load_core8_sync()
+            if mod is None:
+                self._send_json(500, {"ok": False, "error": "awnix_core8_sync module unavailable"})
+                return
+            drive_raw = str(data.get("drive_dir") or "").strip()
+            out_raw = str(data.get("out_dir") or "").strip()
+            state_raw = str(data.get("state_dir") or "").strip()
+            if drive_raw:
+                drive_root, err_d = _resolve_tokengate_path(drive_raw)
+                if err_d or drive_root is None:
+                    self._send_json(400, {"ok": False, "error": err_d or "Invalid drive_dir"})
+                    return
+            else:
+                drive_root = _drive_dir()
+            drive_root.mkdir(parents=True, exist_ok=True)
+            state_dir = Path(state_raw).expanduser() if state_raw else None
+            if out_raw:
+                out_dir, err_o = _resolve_tokengate_path(out_raw)
+                if err_o or out_dir is None:
+                    self._send_json(400, {"ok": False, "error": err_o or "Invalid out_dir"})
+                    return
+            else:
+                out_dir = mod.default_bundle_dir(state_dir)
+            res = mod.build_sync_bundle(
+                drive_root,
+                out_dir,
+                bundle_name=str(data.get("bundle_name") or "").strip() or None,
+                seal=bool(data.get("seal", True)),
+                key_path=mod.default_seal_key_path(state_dir),
+                use_awshare=bool(data.get("use_awshare", True)),
+                state_file=mod.default_state_file(state_dir),
+            )
+            res["service"] = "awnix-strata-server"
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
         if parsed.path == "/api/strata/tokengate/ask":
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -2755,6 +2903,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def main() -> None:
     INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    _drive_dir().mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((HOST, PORT), StrataHandler)
     print(f"[awnix-strata-server] listening on http://{HOST}:{PORT}", flush=True)
     srv.serve_forever()

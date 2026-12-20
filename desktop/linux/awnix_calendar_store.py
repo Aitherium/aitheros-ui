@@ -664,6 +664,96 @@ class CalendarStore:
             "alerts": self.active_alerts(),
         }
 
+    def export_sync_items(self) -> List[Dict[str, Any]]:
+        """Export normalized event & task records for Core-8 sync and AitherNexus ingest."""
+        items: List[Dict[str, Any]] = []
+        for ev in self.list_events():
+            when_parts = [str(ev.get("date") or "")]
+            st = str(ev.get("start_time") or "").strip()
+            et = str(ev.get("end_time") or "").strip()
+            if st and et:
+                when_parts.append(f"{st}-{et}")
+            elif st:
+                when_parts.append(st)
+            when_str = " ".join(p for p in when_parts if p).strip()
+            notes = str(ev.get("notes") or "").strip()
+            content_lines = [f"Event: {ev['title']}"]
+            if when_str:
+                content_lines.append(f"When: {when_str}")
+            if notes:
+                content_lines.append(notes)
+            items.append(
+                {
+                    "id": str(ev["id"]),
+                    "kind": "event",
+                    "title": str(ev["title"]),
+                    "date": str(ev.get("date") or ""),
+                    "start_time": st,
+                    "end_time": et,
+                    "notes": notes,
+                    "updated_at": str(ev.get("created_at") or ""),
+                    "content": "\n".join(content_lines),
+                    "tags": ["calendar", "event"],
+                }
+            )
+        for tsk in self.list_tasks():
+            done = bool(tsk.get("done"))
+            prio = str(tsk.get("priority") or "med")
+            due = str(tsk.get("due_date") or "").strip()
+            notes = str(tsk.get("notes") or "").strip()
+            content_lines = [f"Task: {tsk['title']}", f"Status: {'done' if done else 'open'} | Priority: {prio}"]
+            if due:
+                content_lines.append(f"Due: {due}")
+            if notes:
+                content_lines.append(notes)
+            items.append(
+                {
+                    "id": str(tsk["id"]),
+                    "kind": "task",
+                    "title": str(tsk["title"]),
+                    "due_date": due,
+                    "priority": prio,
+                    "done": done,
+                    "notes": notes,
+                    "updated_at": str(tsk.get("completed_at") or tsk.get("created_at") or ""),
+                    "content": "\n".join(content_lines),
+                    "tags": ["calendar", "task", f"priority-{prio}", "done" if done else "open"],
+                }
+            )
+        return items
+
+
+def export_calendar_json(
+    db_path: Optional[Path] = None,
+    *,
+    create_if_missing: bool = False,
+) -> Dict[str, Any]:
+    """Read-safe JSON export of events, tasks, and normalized sync items from CalendarStore."""
+    target = Path(db_path) if db_path is not None else default_db_path()
+    if not create_if_missing and not target.is_file():
+        return {
+            "ok": True,
+            "exists": False,
+            "db_path": str(target),
+            "events": [],
+            "tasks": [],
+            "items": [],
+            "count": 0,
+        }
+    store = CalendarStore(target)
+    events = store.list_events()
+    tasks = store.list_tasks()
+    items = store.export_sync_items()
+    return {
+        "ok": True,
+        "exists": True,
+        "db_path": str(target),
+        "events": events,
+        "tasks": tasks,
+        "items": items,
+        "count": len(items),
+    }
+
 
 class CalendarAlertDaemon:
     """1-second background thread firing timers, alarms, and event reminders even when UI is closed."""
