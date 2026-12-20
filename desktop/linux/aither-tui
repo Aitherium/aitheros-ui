@@ -15,7 +15,6 @@ Features:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,14 +23,12 @@ import socket
 import ssl
 import subprocess
 import sys
-import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_URL = os.environ.get("AITHER_TUI_REPO", "https://github.com/Aitherium/awsh.git")
 REPO_BRANCH = os.environ.get("AITHER_TUI_BRANCH", "main")
-UPDATE_TTL_SECONDS = 86400  # auto-pull at most once per 24h unless --update is passed
 
 
 def _home(override: Optional[Path] = None) -> Path:
@@ -42,13 +39,13 @@ def _install_dir(home: Path) -> Path:
     env_dir = os.environ.get("AITHER_TUI_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
-    return home / ".local" / "share" / "awsh-tui"
+    return home / ".local" / "share" / "uv" / "tools" / "awsh-tui"
 
 
-def _hermes_home(home: Path) -> Path:
+def _tui_home(home: Path) -> Path:
     default_home = Path.home().expanduser().resolve()
     if home.expanduser().resolve() == default_home:
-        for env_k in ("AITHER_TUI_HOME", "HERMES_HOME"):
+        for env_k in ("AITHER_TUI_HOME", "AWSH_HOME", "HERMES_HOME"):
             env_h = os.environ.get(env_k, "").strip()
             if env_h:
                 return Path(env_h).expanduser().resolve()
@@ -57,6 +54,61 @@ def _hermes_home(home: Path) -> Path:
     if (aither_tui / "config.yaml").is_file() or not (legacy / "config.yaml").is_file():
         return aither_tui
     return legacy
+
+
+def _is_valid_awsh_launcher(path: Path, *, self_path: Optional[Path] = None) -> bool:
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    raw = str(path)
+    if "/.local/share/awsh-tui/" in raw or "\\.local\\share\\awsh-tui\\" in raw:
+        return False
+    try:
+        resolved = path.resolve()
+        resolved_s = str(resolved)
+        if "/.local/share/awsh-tui/" in resolved_s or "\\.local\\share\\awsh-tui\\" in resolved_s:
+            return False
+        if "/uv/tools/awdk/" in resolved_s or "\\uv\\tools\\awdk\\" in resolved_s:
+            return False
+        if self_path is not None and resolved == self_path.resolve():
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def find_installed_awsh(home: Path) -> Optional[Tuple[Path, Path]]:
+    """Locate the installed ``awsh-tui`` uv tool / ``awsh`` executable (never stale clones)."""
+    self_path = Path(__file__).resolve()
+
+    env_bin = (os.environ.get("AWSH_BIN") or "").strip()
+    if env_bin:
+        cand = Path(env_bin).expanduser()
+        if _is_valid_awsh_launcher(cand, self_path=self_path):
+            return cand.parent.parent, cand
+
+    uv_root = home / ".local" / "share" / "uv" / "tools" / "awsh-tui"
+    for name in ("awsh", "aither", "aither-tui"):
+        cand = uv_root / "bin" / name
+        if _is_valid_awsh_launcher(cand, self_path=self_path):
+            return uv_root, cand
+
+    for cmd_name in ("awsh", "aither"):
+        which = shutil.which(cmd_name)
+        if which:
+            cand = Path(which)
+            if _is_valid_awsh_launcher(cand, self_path=self_path):
+                return cand.resolve().parent.parent, cand
+
+    local_bin = home / ".local" / "bin"
+    for name in ("awsh",):
+        cand = local_bin / name
+        if _is_valid_awsh_launcher(cand, self_path=self_path):
+            return cand.resolve().parent.parent, cand
+
+    return None
 
 
 def _read_json(path: Path) -> Dict[str, Any]:
@@ -298,8 +350,8 @@ def ensure_config(
     skin_override: str = "",
     reset: bool = False,
 ) -> Path:
-    """Create or safely reconcile ~/.hermes/config.yaml with zero personal credentials."""
-    hdir = _hermes_home(home)
+    """Create or safely reconcile ~/.aither/tui/config.yaml with zero personal credentials."""
+    hdir = _tui_home(home)
     hdir.mkdir(parents=True, exist_ok=True)
     cfg_path = hdir / "config.yaml"
     skin = (skin_override or tenant["skin"]).strip()
@@ -506,142 +558,32 @@ def _run(argv: List[str], *, cwd: Optional[Path] = None, timeout: int = 300) -> 
 
 
 def ensure_awsh_tui_install(home: Path, *, force_update: bool = False) -> Tuple[Path, Path]:
-    """Clone/update Aitherium/awsh-tui and ensure its isolated venv is ready."""
-    repo_dir = _install_dir(home)
-    stamp_file = repo_dir / ".last-sync"
-    need_sync = force_update or not (repo_dir / ".git").exists()
-    if not need_sync and stamp_file.is_file():
-        try:
-            if (time.time() - stamp_file.stat().st_mtime) > UPDATE_TTL_SECONDS:
-                need_sync = True
-        except OSError:
-            pass
+    """Resolve the installed ``uv`` ``awsh-tui`` tool, installing/upgrading via ``uv tool`` if needed."""
+    existing = find_installed_awsh(home)
+    if existing is not None and not force_update:
+        return existing
 
-    if not (repo_dir / ".git").exists():
-        repo_dir.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[aither-tui] Installing Aitherium/awsh-tui -> {repo_dir}", flush=True)
-        rc = _run(["git", "clone", "--depth", "1", "--branch", REPO_BRANCH, REPO_URL, str(repo_dir)], timeout=120)
+    uv = shutil.which("uv")
+    if uv:
+        action = "Upgrading" if force_update else "Installing"
+        print(f"[aither-tui] {action} awsh-tui via uv tool...", flush=True)
+        install_cmd = [uv, "tool", "install", "--force"]
+        if force_update:
+            install_cmd.append("--reinstall")
+        rc = _run([*install_cmd, "awsh-tui"], timeout=300)
         if rc != 0:
-            raise RuntimeError(f"git clone {REPO_URL} failed (rc={rc})")
-        stamp_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
-    elif need_sync:
-        rc = _run(["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", REPO_BRANCH], timeout=45)
+            rc = _run([*install_cmd, "--from", f"git+{REPO_URL}@{REPO_BRANCH}", "awsh-tui"], timeout=300)
         if rc == 0:
-            stamp_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
-        elif force_update:
-            print("[aither-tui] Warning: git pull failed (offline?); launching existing install.", file=sys.stderr)
+            installed = find_installed_awsh(home)
+            if installed is not None:
+                return installed
 
-    venv_dir = repo_dir / ".venv"
-    venv_py = venv_dir / "bin" / "python"
-    venv_awsh = venv_dir / "bin" / "awsh"
-    deps_marker = venv_dir / ".awsh-tui-installed"
+    if existing is not None:
+        if force_update:
+            print("[aither-tui] Warning: uv tool upgrade failed (offline?); launching existing install.", file=sys.stderr)
+        return existing
 
-    head_sha = ""
-    try:
-        head_sha = subprocess.check_output(
-            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
-            text=True, stderr=subprocess.DEVNULL, timeout=5,
-        ).strip()
-    except Exception:
-        head_sha = ""
-
-    installed_sha = ""
-    if deps_marker.is_file():
-        try:
-            installed_sha = deps_marker.read_text(encoding="utf-8", errors="ignore").strip()
-        except OSError:
-            installed_sha = ""
-
-    pkg_ok = False
-    if venv_py.is_file():
-        try:
-            probe = subprocess.run(
-                [str(venv_py), "-c", "import aither_cli, hermes_cli"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False,
-            )
-            pkg_ok = probe.returncode == 0
-        except Exception:
-            pkg_ok = False
-
-    need_install = (
-        force_update
-        or not venv_py.is_file()
-        or not deps_marker.is_file()
-        or not pkg_ok
-        or (bool(head_sha) and installed_sha != head_sha)
-    )
-    if need_install:
-        uv = shutil.which("uv")
-        if uv:
-            print("[aither-tui] Syncing awsh-tui + plugins via uv sync...", flush=True)
-            rc = _run([uv, "sync", "--frozen", "--no-dev"], cwd=repo_dir, timeout=300)
-            if rc != 0:
-                rc = _run([uv, "sync", "--no-dev"], cwd=repo_dir, timeout=300)
-            if rc != 0:
-                rc = _run([uv, "pip", "install", "--python", str(venv_py), "--no-deps", "-e", str(repo_dir)], cwd=repo_dir, timeout=180)
-            if rc != 0:
-                raise RuntimeError(f"uv sync failed (rc={rc})")
-        else:
-            if not venv_py.is_file():
-                print(f"[aither-tui] Creating venv at {venv_dir}", flush=True)
-                rc = _run([sys.executable, "-m", "venv", str(venv_dir)], timeout=90)
-                if rc != 0:
-                    raise RuntimeError(f"python -m venv failed (rc={rc})")
-            print("[aither-tui] Installing awsh-tui + plugins...", flush=True)
-            rc = _run([str(venv_py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"], timeout=180)
-            rc = _run([str(venv_py), "-m", "pip", "install", "-e", str(repo_dir)], timeout=300)
-            if rc != 0:
-                raise RuntimeError(f"pip install failed (rc={rc})")
-        deps_marker.write_text((head_sha or str(int(time.time()))) + "\n", encoding="utf-8")
-
-    # Prevent pm.environments from stripping .venv and injecting an older generation
-    # cached in ~/.aither/tui/installs/<sha256(repo_dir)[:16]>/facts.json.
-    try:
-        pm_key = hashlib.sha256(str(repo_dir.resolve()).encode("utf-8")).hexdigest()[:16]
-        ref_files = (
-            repo_dir / "pyproject.toml",
-            repo_dir / "uv.lock",
-            deps_marker,
-        )
-        ref_mtime = max(
-            (p.stat().st_mtime for p in ref_files if p.is_file()),
-            default=0.0,
-        )
-        candidate_facts = {
-            (_hermes_home(home) / "installs" / pm_key / "facts.json"),
-            (home / ".aither" / "tui" / "installs" / pm_key / "facts.json"),
-        }
-        for facts_file in candidate_facts:
-            if not facts_file.is_file():
-                continue
-            if need_install or (ref_mtime and facts_file.stat().st_mtime < ref_mtime):
-                facts_file.unlink()
-    except OSError:
-        pass
-
-    # Keep ~/.local/bin/awsh on an existing uv tool install if present; otherwise
-    # pin it to the live awsh-tui checkout venv so desktop launchers never fall back
-    # to legacy non-uv binaries.
-    if venv_awsh.is_file():
-        local_bin = home / ".local" / "bin"
-        try:
-            local_bin.mkdir(parents=True, exist_ok=True)
-            awsh_link = local_bin / "awsh"
-            has_uv_tool = False
-            if awsh_link.exists() or awsh_link.is_symlink():
-                try:
-                    if "/.local/share/uv/tools/awsh-tui/" in str(awsh_link.resolve()):
-                        has_uv_tool = True
-                except OSError:
-                    has_uv_tool = False
-            if not has_uv_tool and not (awsh_link.is_symlink() and awsh_link.resolve() == venv_awsh.resolve()):
-                if awsh_link.exists() or awsh_link.is_symlink():
-                    awsh_link.unlink()
-                awsh_link.symlink_to(venv_awsh)
-        except OSError:
-            pass
-
-    return repo_dir, (venv_awsh if venv_awsh.is_file() else venv_py)
+    raise RuntimeError("awsh-tui is not installed. Run: uv tool install awsh-tui")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -649,9 +591,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="aither-tui",
         description="Launch the portable AitherOS / Wesyn TUI (Aitherium/awsh-tui).",
     )
-    parser.add_argument("--update", action="store_true", help="Pull latest Aitherium/awsh-tui and refresh venv.")
+    parser.add_argument("--update", action="store_true", help="Upgrade Aitherium/awsh-tui via uv tool.")
     parser.add_argument("--setup-only", action="store_true", help="Bootstrap install + config without launching TUI.")
-    parser.add_argument("--reset-config", action="store_true", help="Regenerate ~/.hermes/config.yaml cleanly.")
+    parser.add_argument("--reset-config", action="store_true", help="Regenerate ~/.aither/tui/config.yaml cleanly.")
     parser.add_argument("--skin", default="", help="Override TUI skin (e.g. garg, aither).")
     parser.add_argument("--print-config", action="store_true", help="Print resolved tenant/endpoint JSON and exit.")
     known, passthrough = parser.parse_known_args(argv)
@@ -674,7 +616,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ensure_fleet_nodes_config(home)
 
     try:
-        repo_dir, launcher = ensure_awsh_tui_install(home, force_update=known.update)
+        install_dir, launcher = ensure_awsh_tui_install(home, force_update=known.update)
     except Exception as exc:
         print(f"[aither-tui] Bootstrap error: {exc}", file=sys.stderr)
         return 1
@@ -687,7 +629,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "endpoint": endpoint["base_url"],
             "model": endpoint["model"],
             "config": str(cfg_path),
-            "repo_dir": str(repo_dir),
+            "install_dir": str(install_dir),
+            "repo_dir": str(install_dir),
             "launcher": str(launcher),
         }))
         return 0
@@ -696,17 +639,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     env.setdefault("WESYN_TENANT", tenant["tenant_id"])
     env.setdefault("WESYN_ZEAL_URL", endpoint["root_url"])
     env.setdefault("AITHER_AWZEAL_URL", endpoint["root_url"])
-    env.setdefault("HERMES_BUNDLED_PLUGINS", str(repo_dir / "plugins"))
+    bundled_plugins = install_dir / "plugins"
+    if bundled_plugins.is_dir():
+        env.setdefault("AITHER_BUNDLED_PLUGINS", str(bundled_plugins))
     bearer = _read_aither_bearer(home)
     if bearer:
         env.setdefault("AITHER_AUTH_TOKEN", bearer)
     if endpoint["root_url"].endswith(":8150"):
         env.setdefault("AITHER_ROUTER_URL", endpoint["root_url"])
 
-    if launcher.name == "awsh":
-        cmd = [str(launcher), *passthrough]
+    if launcher.name.startswith("python"):
+        cmd = [str(launcher), "-m", "aither_cli.main", *passthrough]
     else:
-        cmd = [str(launcher), "-m", "hermes_cli.main", *passthrough]
+        cmd = [str(launcher), *passthrough]
 
     os.execvpe(cmd[0], cmd, env)
     return 0
