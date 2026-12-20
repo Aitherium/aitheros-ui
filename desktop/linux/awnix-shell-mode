@@ -162,7 +162,7 @@ AWCONNECT_EXT_DIR = (
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
 TASKBAR_CLASS = "chrome-aitherium.com__os_-Default"
-TASKBAR_URL = "https://aitherium.com/os/?mode=overlay&desk=1"
+TASKBAR_URL = "https://aitherium.com/os/?mode=overlay&desk=1&host=awnix"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
@@ -2679,7 +2679,7 @@ def resolve_taskbar_url(cfg_path: Optional[Path] = None, home: Optional[Path] = 
         portal = str(brand.get("portal_url") or "").strip().rstrip("/")
         m = re.match(r"^(https://[a-z0-9-]+\.aitherium\.com)(?:/|$)", portal, flags=re.IGNORECASE)
         if m:
-            return f"{m.group(1)}/os/?mode=overlay&desk=1"
+            return f"{m.group(1)}/os/?mode=overlay&desk=1&host=awnix"
     return TASKBAR_URL
 
 
@@ -3120,6 +3120,21 @@ def _init_gtk():
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
     )
+    dg_live = Path.home() / ".config/awnix/theme/darkglass-live.json"
+    _last_css_mtime = [dg_live.stat().st_mtime_ns if dg_live.is_file() else 0]
+
+    def _watch_shell_css() -> bool:
+        try:
+            mt = dg_live.stat().st_mtime_ns if dg_live.is_file() else 0
+            if mt and mt != _last_css_mtime[0]:
+                _last_css_mtime[0] = mt
+                bp = load_brand_profile()
+                css.load_from_data(SHELL_CSS + render_darkglass_live_css(bp) + render_brand_css_override(bp))
+        except Exception:
+            pass
+        return True
+
+    GLib.timeout_add(1200, _watch_shell_css)
     return Gtk, Gdk, GdkPixbuf, Gio, GLib, ls
 
 
@@ -4908,7 +4923,12 @@ def _run_bottom_dock() -> int:
         info = _taskbar_client_info()
         if not info:
             subprocess.Popen(
-                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
+                _detached_launch_cmd([
+                    *_chromium_base_cmd(for_awconnect=False),
+                    "--force-dark-mode",
+                    "--enable-transparent-visuals",
+                    f"--app={taskbar_url}",
+                ]),
                 env=_hypr_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -5008,7 +5028,12 @@ def _run_bottom_dock() -> int:
                     info = None
             if not info:
                 subprocess.Popen(
-                    _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
+                    _detached_launch_cmd([
+                        *_chromium_base_cmd(for_awconnect=False),
+                        "--force-dark-mode",
+                        "--enable-transparent-visuals",
+                        f"--app={taskbar_url}",
+                    ]),
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -5021,10 +5046,22 @@ def _run_bottom_dock() -> int:
             title = str(info.get("title") or "").strip()
             mon_name, mx, my, mw, mh = _get_monitor_rect()
 
-            is_open = (title == "Aither taskbar · open")
+            active_addr = ""
+            try:
+                aw_info = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                active_addr = str(aw_info.get("address") or "")
+            except Exception:
+                pass
+            is_os_overlay = "aitherium.com__os" in str(info.get("class") or "").lower()
+            is_open = (title == "Aither taskbar · open") or (is_os_overlay and bool(addr) and active_addr == addr)
             left_r, top_h, _right_r, _bot_r = _get_monitor_reserved(mon_name)
             if is_open:
-                if not last_open or open_box[2] == 0:
+                if is_os_overlay:
+                    # Keep full width & flush bottom anchor so taskbar buttons NEVER jump away from cursor,
+                    # while giving Ai / Chat / Apps drawers 580px+ of headroom above the 52px bar.
+                    exp_h = min(640, max(380, mh - max(32, top_h) - 16))
+                    open_box = (mx, my + mh - exp_h, mw, exp_h)
+                elif not last_open or open_box[2] == 0:
                     cx: Optional[int] = None
                     try:
                         pos = _hyprctl("cursorpos").strip()
@@ -9449,6 +9486,27 @@ def _run_inbox_dropdown_popup() -> int:
         btn_mute.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --toggle-mute"))
         hdr.append(btn_mute)
 
+        btn_clear = Gtk.Button(label="Clear Stale")
+        btn_clear.add_css_class("pill-btn")
+        def _on_clear_stale(*_):
+            def _bg():
+                try:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:9446/api/decisions/clear-stale",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=2.0).close()
+                except Exception:
+                    pass
+                subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                fresh = _fetch_cards()
+                GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+            threading.Thread(target=_bg, daemon=True).start()
+        btn_clear.connect("clicked", _on_clear_stale)
+        hdr.append(btn_clear)
+
         btn_full = Gtk.Button(label="Full ↗")
         btn_full.add_css_class("pill-btn")
         btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
@@ -9492,10 +9550,25 @@ def _run_inbox_dropdown_popup() -> int:
                 item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
                 item.add_css_class("row-card")
 
+                meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 meta = Gtk.Label(label=f"{urg} · {agent}")
                 meta.add_css_class("muted-lbl")
                 meta.set_halign(Gtk.Align.START)
-                item.append(meta)
+                meta.set_hexpand(True)
+                meta_row.append(meta)
+
+                b_dis = Gtk.Button(label="Dismiss")
+                b_dis.add_css_class("pill-btn")
+                def _on_dismiss(_btn, _cid=cid):
+                    _btn.set_sensitive(False)
+                    def _bg():
+                        _post_answer(_cid, "dismiss")
+                        fresh = _fetch_cards()
+                        GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                    threading.Thread(target=_bg, daemon=True).start()
+                b_dis.connect("clicked", _on_dismiss)
+                meta_row.append(b_dis)
+                item.append(meta_row)
 
                 t_lbl = Gtk.Label(label=ttl)
                 t_lbl.set_wrap(True)
@@ -9510,6 +9583,36 @@ def _run_inbox_dropdown_popup() -> int:
                     s_lbl.set_xalign(0.0)
                     s_lbl.set_max_width_chars(46)
                     item.append(s_lbl)
+
+                is_secret = (str(c.get("kind") or "").lower() == "secret") or bool(c.get("secret_key"))
+                if is_secret:
+                    sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    pw_ent = Gtk.PasswordEntry()
+                    pw_ent.set_show_peek_icon(True)
+                    pw_ent.set_hexpand(True)
+                    pw_ent.set_property("placeholder-text", f"Enter {c.get('secret_key') or 'secret'}…")
+                    b_store = Gtk.Button(label="Store")
+                    b_store.add_css_class("accent-btn")
+
+                    def _on_store(_btn, _cid=cid, _ent=pw_ent):
+                        val = _ent.get_text().strip()
+                        if not val:
+                            return
+                        _btn.set_sensitive(False)
+                        _ent.set_text("")
+                        def _bg():
+                            _post_answer(_cid, val)
+                            fresh = _fetch_cards()
+                            GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                        threading.Thread(target=_bg, daemon=True).start()
+
+                    b_store.connect("clicked", _on_store)
+                    pw_ent.connect("activate", lambda _e, _b=b_store: _b.emit("clicked"))
+                    sec_row.append(pw_ent)
+                    sec_row.append(b_store)
+                    item.append(sec_row)
+                    list_box.append(item)
+                    continue
 
                 btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 opts = c.get("options") if isinstance(c.get("options"), list) else []

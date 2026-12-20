@@ -5367,21 +5367,11 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
         if pat == "awnix-shell-mode --right-handle" and "awnix-right-handle.service" in restarted:
             continue
         pid = _proc_running(pat)
-        if pat == "awnix-mmo-hotbar":
-            # Never tear down & respawn an already-running bottom hotbar during mode switch (stops multi-flicker!)
-            if not pid and Path(argv[0]).is_file():
-                _ensure_spawn(argv, log_p)
-                restarted.append(pat)
-            continue
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                time.sleep(0.08)
-            except OSError:
-                pass
-            if Path(argv[0]).is_file():
-                _ensure_spawn(argv, log_p)
-                restarted.append(pat)
+        # All three bars/rails watch darkglass-live.json and hot-reload GTK4 CSS live in <10ms:
+        # only spawn if missing so mode transitions have ZERO teardown/respawn flicker!
+        if not pid and Path(argv[0]).is_file():
+            _ensure_spawn(argv, log_p)
+            restarted.append(pat)
     return restarted
 
 

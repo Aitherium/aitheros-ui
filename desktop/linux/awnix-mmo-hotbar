@@ -2836,7 +2836,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
     _init_edge = _init_dock_mode if _init_dock_mode in ("bottom", "top", "left", "right") else "bottom"
     _init_adaptive = bool(cfg.get("adaptive_mode", True))
     state: Dict[str, Any] = {
-        "layer": DOCK_LAYER_1,  # Default to DOCK 1/2 (live + minimized/docked windows first)
+        "layer": SMART_APPS_LAYER,  # Default to APPS 1/2 (top Waybar owns live windows; DOCK 1/2 is 1 scroll away)
         "cat_last_page": {0: 1, 1: 3, 2: 5, 3: 7, 4: 9, 5: 10},
         "selected": -1,
         "active_win_addr": "",
@@ -2876,33 +2876,51 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
 
     def _on_activate(a: Gtk.Application) -> None:
-        live_acc = "#00E5FF"
-        live_bg = "#07080B"
-        try:
-            dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
-            if dg_p.is_file():
-                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
-                if isinstance(dg, dict):
-                    raw_a = str(dg.get("accent") or "").strip()
-                    if raw_a.startswith("#") and len(raw_a) == 7:
-                        live_acc = raw_a.upper()
-                    raw_b = str(dg.get("bg_deep") or "").strip()
-                    if raw_b.startswith("#") and len(raw_b) == 7:
-                        live_bg = raw_b.upper()
-        except Exception:
-            pass
-        h_a = live_acc.lstrip("#")
-        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
-        dyn_css = CSS.decode("utf-8")
-        if live_acc != "#00E5FF":
-            dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
-        if live_bg != "#07080B":
-            dyn_css = dyn_css.replace("#07080B", live_bg)
+        dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
         prov = Gtk.CssProvider()
-        prov.load_from_data(dyn_css.encode("utf-8"))
+        last_dg_sig = [""]
+
+        def _apply_hotbar_theme_css(force: bool = False) -> bool:
+            live_acc = "#00E5FF"
+            live_bg = "#07080B"
+            mtime_tag = "none"
+            try:
+                if dg_p.is_file():
+                    st_f = dg_p.stat()
+                    mtime_tag = f"{st_f.st_mtime_ns}:{st_f.st_size}"
+                    if not force and mtime_tag == last_dg_sig[0]:
+                        return True
+                    dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(dg, dict):
+                        raw_a = str(dg.get("accent") or "").strip()
+                        if raw_a.startswith("#") and len(raw_a) == 7:
+                            live_acc = raw_a.upper()
+                        raw_b = str(dg.get("bg_deep") or "").strip()
+                        if raw_b.startswith("#") and len(raw_b) == 7:
+                            live_bg = raw_b.upper()
+                elif not force and mtime_tag == last_dg_sig[0]:
+                    return True
+            except Exception:
+                return True
+            last_dg_sig[0] = mtime_tag
+            h_a = live_acc.lstrip("#")
+            ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+            dyn_css = CSS.decode("utf-8")
+            if live_acc != "#00E5FF":
+                dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+            if live_bg != "#07080B":
+                dyn_css = dyn_css.replace("#07080B", live_bg)
+            try:
+                prov.load_from_data(dyn_css.encode("utf-8"))
+            except Exception:
+                pass
+            return True
+
+        _apply_hotbar_theme_css(force=True)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
+        GLib.timeout_add(1000, _apply_hotbar_theme_css)
 
         win = Gtk.ApplicationWindow(application=a)
         win.set_title("AitherOS MMO Hotbar")
@@ -3100,11 +3118,11 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         left_scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
         def _on_left_scroll(_ctrl, dx: float, dy: float) -> bool:
             now = time.monotonic()
-            if now - float(state.get("left_last_scroll") or 0.0) > 0.35:
+            if now - float(state.get("left_last_scroll") or 0.0) > 0.45:
                 state["left_scroll_acc"] = 0.0
             delta = dx if abs(dx) > abs(dy) else dy
             state["left_scroll_acc"] = float(state.get("left_scroll_acc") or 0.0) + delta
-            if abs(state["left_scroll_acc"]) >= 0.75 and (now - float(state.get("left_last_scroll") or 0.0)) >= 0.16:
+            if abs(state["left_scroll_acc"]) >= 0.95 and (now - float(state.get("left_last_scroll") or 0.0)) >= 0.28:
                 _step_left_wing(1 if state["left_scroll_acc"] > 0 else -1)
                 state["left_scroll_acc"] = 0.0
                 state["left_last_scroll"] = now
@@ -3115,18 +3133,18 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         right_scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
         def _on_right_scroll(_ctrl, dx: float, dy: float) -> bool:
             now = time.monotonic()
-            if now - float(state.get("right_last_scroll") or 0.0) > 0.35:
+            if now - float(state.get("right_last_scroll") or 0.0) > 0.45:
                 state["right_scroll_acc_x"] = 0.0
                 state["right_scroll_acc_y"] = 0.0
             if abs(dx) > abs(dy) * 1.15:
                 state["right_scroll_acc_x"] = float(state.get("right_scroll_acc_x") or 0.0) + dx
-                if abs(state["right_scroll_acc_x"]) >= 0.75 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.18:
+                if abs(state["right_scroll_acc_x"]) >= 0.95 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.28:
                     _step_right_domain(1 if state["right_scroll_acc_x"] > 0 else -1)
                     state["right_scroll_acc_x"] = 0.0
                     state["right_last_scroll"] = now
             else:
                 state["right_scroll_acc_y"] = float(state.get("right_scroll_acc_y") or 0.0) + dy
-                if abs(state["right_scroll_acc_y"]) >= 0.75 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.16:
+                if abs(state["right_scroll_acc_y"]) >= 0.95 and (now - float(state.get("right_last_scroll") or 0.0)) >= 0.28:
                     _step_right_page(1 if state["right_scroll_acc_y"] > 0 else -1)
                     state["right_scroll_acc_y"] = 0.0
                     state["right_last_scroll"] = now
@@ -3235,9 +3253,43 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         prev_btn = Gtk.Button(label="◀")
         prev_btn.add_css_class("layer-arrow")
         prev_btn.set_tooltip_text("Previous level (Super+F11 or Scroll Up)")
-        layer_lbl = Gtk.Label(label="DOCK 1/2")
+        layer_lbl = Gtk.Label(label="APPS 1/2")
         layer_lbl.add_css_class("layer-badge")
         layer_lbl.set_hexpand(True)
+        layer_pop = Gtk.Popover()
+        layer_pop.set_parent(ltop)
+        layer_pop.set_position(Gtk.PositionType.TOP)
+        _lp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        _lp_box.set_margin_top(6)
+        _lp_box.set_margin_bottom(6)
+        _lp_box.set_margin_start(6)
+        _lp_box.set_margin_end(6)
+        for _cat_lbl, _cat_lv in (
+            ("⚡ APPS (Smart Launchers)", 3),
+            ("◧ DOCK (Shelved Windows)", 1),
+            ("⌨ INPUT & NAV Keys", 5),
+            ("✦ SKILLS & Packs", 7),
+            ("◈ 6-PILLARS Brain", 9),
+            ("✧ SPIRITS & Crew", 10),
+        ):
+            _cb = Gtk.Button(label=_cat_lbl)
+            _cb.connect("clicked", lambda *_, lv=_cat_lv: (layer_pop.popdown(), _set_layer(lv)))
+            _lp_box.append(_cb)
+        _adp_btn = Gtk.Button(label="◎ Toggle App-Adaptive Deck")
+        _adp_btn.connect(
+            "clicked",
+            lambda *_: (
+                layer_pop.popdown(),
+                state.update({"adaptive_context_deck": not bool(state.get("adaptive_context_deck"))}),
+                _render(),
+            ),
+        )
+        _lp_box.append(_adp_btn)
+        layer_pop.set_child(_lp_box)
+        _lbl_click = Gtk.GestureClick()
+        _lbl_click.connect("pressed", lambda *_: layer_pop.popup())
+        layer_lbl.add_controller(_lbl_click)
+        layer_lbl.set_tooltip_text("Click to jump directly to any Action Bar category or toggle App-Adaptive Deck")
         next_btn = Gtk.Button(label="▶")
         next_btn.add_css_class("layer-arrow")
         next_btn.set_tooltip_text("Next level (Super+F12 or Scroll Down)")
@@ -3427,12 +3479,15 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
 
         def _on_scroll(_ctrl, dx: float, dy: float) -> bool:
             now = time.monotonic()
-            if now - state["last_scroll"] < 0.14:
+            if now - state["last_scroll"] > 0.45:
+                state["scroll_acc_x"] = 0.0
+                state["scroll_acc_y"] = 0.0
+            if now - state["last_scroll"] < 0.28:
                 return True
             if abs(dx) > abs(dy) * 1.15 and abs(dx) > 0.02:
                 state["scroll_acc_x"] += dx
                 state["scroll_acc_y"] = 0.0
-                if abs(state["scroll_acc_x"]) >= 0.32:
+                if abs(state["scroll_acc_x"]) >= 0.85:
                     step = 1 if state["scroll_acc_x"] > 0 else -1
                     state["scroll_acc_x"] = 0.0
                     state["last_scroll"] = now
@@ -3440,7 +3495,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             elif abs(dy) > 0.02:
                 state["scroll_acc_y"] += dy
                 state["scroll_acc_x"] = 0.0
-                if abs(state["scroll_acc_y"]) >= 0.32:
+                if abs(state["scroll_acc_y"]) >= 0.85:
                     step = 1 if state["scroll_acc_y"] > 0 else -1
                     state["scroll_acc_y"] = 0.0
                     state["last_scroll"] = now
