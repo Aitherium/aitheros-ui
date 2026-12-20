@@ -1642,10 +1642,24 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
 
 
 def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
-    """Close pinned floating local (:9446) or tenant embed/taskbar Chromium windows when bottom_dock is disabled."""
+    """Close pinned floating AitherOS overlay (/os/?mode=overlay) or legacy embed/taskbar Chromium windows when bottom_dock is disabled."""
+    # Stop the dock daemon FIRST so its 180ms loop does not respawn the window while we close it.
+    for proc_pat in (
+        r"awnix-shell-mode --bottom-dock",
+        r"aitherium\.com/os/\?mode=overlay",
+        r"/embed/taskbar",
+    ):
+        pid = _proc_running(proc_pat)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
     if shutil.which("hyprctl"):
         h_env = env or _hypr_env()
         for pat in (
+            r"class:^(chrome-aitherium\.com__os.*-Default)$",
+            r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__os.*-Default)$",
             r"class:^(chrome-127\.0\.0\.1__embed_taskbar.*-Default)$",
             r"class:^(chrome-[a-z0-9.-]+\.aitherium\.com__embed_taskbar.*-Default)$",
         ):
@@ -1656,13 +1670,6 @@ def _close_embed_taskbar_windows(env: Optional[Dict[str, str]] = None) -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-    for proc_pat in (r"awnix-shell-mode --bottom-dock", r"/embed/taskbar"):
-        pid = _proc_running(proc_pat)
-        if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
 
 
 def render_hyprland_conf(theme: Dict[str, Any]) -> str:
@@ -4705,12 +4712,14 @@ def apply_layout_command(
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = False
             cfg["modules"]["bottom_dock"] = False
+            cfg["bottom_dock_user_enabled"] = False
             cfg["modules"]["canvas"] = True
         else:
             cfg["modules"]["left_rail"] = True
             cfg["modules"]["right_rail"] = False
             cfg["modules"]["mmo_hotbar"] = True
             cfg["modules"]["bottom_dock"] = False
+            cfg["bottom_dock_user_enabled"] = False
             cfg["modules"]["canvas"] = True
 
         save_config(cfg, cfg_path)
