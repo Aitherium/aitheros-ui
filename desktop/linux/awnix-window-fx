@@ -1331,8 +1331,20 @@ def _run_daemon() -> int:
         win.present()
         GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
 
+    def _is_transient_popup(cls: str, title: str, w: int = 0, h: int = 0) -> bool:
+        cl = str(cls or "").strip().lower()
+        tl = str(title or "").strip()
+        # Context menus, tooltips, dropdowns, and unnamed XWayland/Electron popups must never materialize/disintegrate.
+        if not cl or not tl:
+            return True
+        if "aitherium.com__os" in cl or "__embed_taskbar" in cl:
+            return True
+        if w > 0 and h > 0 and w < 220 and h < 180:
+            return True
+        return False
+
     def _handle_open(addr: str, cls: str, title: str, ws_name: str = "") -> None:
-        if cls in IGNORED_CLASSES or title in IGNORED_TITLES:
+        if cls in IGNORED_CLASSES or title in IGNORED_TITLES or _is_transient_popup(cls, title):
             return
         if ws_name.startswith("special:") and ws_name != "special:awnix-right":
             # Never play a phantom materialize animation for a window born on a hidden special workspace
@@ -1348,9 +1360,12 @@ def _run_daemon() -> int:
                 c_ws = str((c.get("workspace") or {}).get("name") or "")
                 if c_ws.startswith("special:") and c_ws != "special:awnix-right":
                     return
+                c_sz = c.get("size") or [0, 0]
+                if _is_transient_popup(str(c.get("class") or ""), str(c.get("title") or ""), int(c_sz[0] or 0), int(c_sz[1] or 0)):
+                    return
                 break
         box = cache.get(addr)
-        if box is not None:
+        if box is not None and not _is_transient_popup(box.cls, box.title, box.w, box.h):
             engine.spawn_in(box.x, box.y, box.w, box.h)
 
     def _socket2_loop() -> None:
@@ -1406,6 +1421,7 @@ def _run_daemon() -> int:
                                         not is_hidden_special
                                         and box.cls not in IGNORED_CLASSES
                                         and box.title not in IGNORED_TITLES
+                                        and not _is_transient_popup(box.cls, box.title, box.w, box.h)
                                     ):
                                         engine.spawn_out(box.x, box.y, box.w, box.h)
                             elif ev == "movewindowv2":

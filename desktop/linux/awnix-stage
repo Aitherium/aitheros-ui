@@ -427,14 +427,31 @@ def is_portal_or_modal(c: Dict[str, Any]) -> bool:
 
 def is_shell_ignored_class(cls: str) -> bool:
     cl = str(cls or "").strip().lower()
+    if not cl:
+        return True
     return (
         cls in IGNORED_CLASSES
         or cl in IGNORED_CLASSES
         or cl.startswith("com.aitherium.awnix.osd")
+        or "aitherium.com__os" in cl
         or "__embed_taskbar" in cl
         or "__copilot_sidepanel" in cl
         or "__sidepanel.html" in cl
     )
+
+
+def is_transient_popup(c: Dict[str, Any]) -> bool:
+    """True for right-click context menus, tooltips, dropdowns, and unnamed XWayland popups."""
+    cls = str(c.get("class") or "").strip()
+    title = str(c.get("title") or "").strip()
+    init_title = str(c.get("initialTitle") or "").strip()
+    if not cls or (not title and not init_title):
+        return True
+    sz = c.get("size") or [0, 0]
+    w, h = int(sz[0] or 0), int(sz[1] or 0)
+    if c.get("xwayland") and (not title or (c.get("floating") and 0 < w < 260 and 0 < h < 220)):
+        return True
+    return False
 
 
 def is_stageable_window(c: Dict[str, Any]) -> bool:
@@ -445,6 +462,8 @@ def is_stageable_window(c: Dict[str, Any]) -> bool:
     if c.get("pinned"):
         return False
     if is_portal_or_modal(c):
+        return False
+    if is_transient_popup(c):
         return False
     cls = str(c.get("class") or "")
     if is_shell_ignored_class(cls):
@@ -1973,10 +1992,14 @@ def _run_daemon() -> int:
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
-                                    elif load_layout_mode() == "cascade" and not is_shell_ignored_class(ocls):
+                                    elif load_layout_mode() == "cascade" and ocls.strip() and otitle.strip() and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
                                                 time.sleep(0.10)
+                                                cls_list = hypr_json(["clients"]) or []
+                                                cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                if not cur or not is_stageable_window(cur):
+                                                    return
                                                 stage_workspace(focus_addr=a)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                             threading.Thread(target=_stage_new, daemon=True).start()
