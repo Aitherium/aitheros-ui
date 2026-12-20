@@ -5268,6 +5268,47 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     pal_row.append(pb)
                 body_box.append(pal_row)
 
+                _section_lbl("GAMING & STEAMOS MODE")
+                ntsync_ok = os.path.exists("/dev/ntsync")
+                gpu_ok = os.path.exists("/dev/nvidiactl")
+                gm_ref = 0
+                try:
+                    _gm_p = Path.home() / ".aither" / "gaming-gpu-handoff.json"
+                    if _gm_p.exists():
+                        gm_ref = int(json.loads(_gm_p.read_text(encoding="utf-8")).get("refcount", 0))
+                except Exception:
+                    gm_ref = 0
+                gm_status = (
+                    f"dGPU: {'NVIDIA Ready' if gpu_ok else 'iGPU'} · "
+                    f"ntsync: {'ON' if ntsync_ok else 'OFF'} · "
+                    f"VRAM Handoff: {'ACTIVE' if gm_ref > 0 else 'Ready'}"
+                )
+                gm_lbl = Gtk.Label(label=gm_status)
+                gm_lbl.set_xalign(0.0)
+                gm_lbl.add_css_class("cc-sub")
+                body_box.append(gm_lbl)
+
+                gm_launch_btn = Gtk.Button(label="󰊗  Launch SteamOS Game Mode (Gamescope)")
+                gm_launch_btn.add_css_class("cc-pill")
+                gm_launch_btn.add_css_class("accent")
+                gm_launch_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-gamemode")]), _hide_window()))
+                body_box.append(gm_launch_btn)
+
+                gm_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+                gm_grid.set_column_homogeneous(True)
+                gm_apps = [
+                    ("Steam", [_resolve_bin("awnix-apps"), "launch", "com.valvesoftware.Steam"]),
+                    ("Heroic (Epic/GOG)", [_resolve_bin("awnix-apps"), "launch", "com.heroicgameslauncher.hgl"]),
+                    ("Moonlight (5090)", [_resolve_bin("awnix-apps"), "launch", "com.moonlight_stream.Moonlight"]),
+                    ("ProtonUp-Qt", [_resolve_bin("awnix-apps"), "launch", "net.davidotek.pupgui2"]),
+                ]
+                for gi, (glbl, gcmd) in enumerate(gm_apps):
+                    gb = Gtk.Button(label=glbl)
+                    gb.add_css_class("cc-pill")
+                    gb.connect("clicked", lambda _b, _c=gcmd: (_launch_detached(_c), _hide_window()))
+                    gm_grid.attach(gb, gi % 2, gi // 2, 1, 1)
+                body_box.append(gm_grid)
+
                 _section_lbl("MICROSEC SHIELD")
                 ms = hw.get("microsec") or read_microsec_shield_fast()
                 ms_lbl = Gtk.Label(label=str(ms.get("label") or "Pending · 0 rules"))
