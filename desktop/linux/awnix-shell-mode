@@ -161,15 +161,15 @@ AWCONNECT_EXT_DIR = (
     else Path("/usr/share/awnix/awconnect")
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
-TASKBAR_CLASS = "chrome-127.0.0.1__embed_taskbar-Default"
-TASKBAR_URL = "http://127.0.0.1:9446/embed/taskbar?host=awnix"
+TASKBAR_CLASS = "chrome-aitherium.com__os_-Default"
+TASKBAR_URL = "https://aitherium.com/os/?mode=overlay&desk=1"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
 RIGHT_HDR_H = 30
 EDGE_STRIP_W = 8
 TOP_BAR_H = 30
-BOTTOM_DOCK_H = 56
+BOTTOM_DOCK_H = 52
 _LOCAL_BIN = Path.home() / ".local/bin"
 DESKTOP_JSON = Path.home() / ".config/awnix/desktop.json"
 LEFT_CMD_FILE = Path.home() / ".local/state/awnix/left-rail-cmd"
@@ -2659,13 +2659,13 @@ def _awconnect_client_info() -> Optional[Dict[str, Any]]:
 
 
 def resolve_taskbar_url(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> str:
-    """Return the active tenant's real Living OS bottom Taskbar URL (?host=awnix)."""
+    """Return the active tenant's real AitherOS overlay URL (?mode=overlay)."""
     brand = load_brand_profile(cfg_path=cfg_path, home=home)
     if brand.get("is_branded"):
         portal = str(brand.get("portal_url") or "").strip().rstrip("/")
         m = re.match(r"^(https://[a-z0-9-]+\.aitherium\.com)(?:/|$)", portal, flags=re.IGNORECASE)
         if m:
-            return f"{m.group(1)}/embed/taskbar/?host=awnix"
+            return f"{m.group(1)}/os/?mode=overlay&desk=1"
     return TASKBAR_URL
 
 
@@ -2675,6 +2675,7 @@ def _is_taskbar_class(cls_name: str) -> bool:
         return False
     return (
         cl == TASKBAR_CLASS.lower()
+        or ("aitherium.com__os" in cl)
         or ("127.0.0.1" in cl and "embed_taskbar" in cl)
         or ("aitherium.com" in cl and "embed_taskbar" in cl)
     )
@@ -4988,7 +4989,7 @@ def _run_bottom_dock() -> int:
             want_host = (urllib.parse.urlparse(taskbar_url).hostname or "127.0.0.1").lower()
             if info:
                 cur_cls = str(info.get("class") or "").lower()
-                if "embed_taskbar" in cur_cls and want_host not in cur_cls:
+                if "embed_taskbar" in cur_cls or (want_host and want_host not in cur_cls):
                     _hyprctl("dispatch", "closewindow", f"address:{info.get('address') or ''}")
                     info = None
             if not info:
