@@ -125,7 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_3f_fallback_min_dist": 115.0,
     "swipe_3f_down_commit_dist": 62.0,
     "swipe_3f_up": "fullscreen-isolate", # "fullscreen-isolate" | "maximize" | "overview"
-    "swipe_4f_lr_mode": "layers",        # "layers" (cycle window layers & Stage) | "carry" (move window to prev/next desktop)
+    "swipe_4f_lr_mode": "carry",         # "carry" (move active app to prev/next desktop) | "layers" (cycle window layers)
     "hold_2f_drag": True,                # Hold 2 fingers steady (~280ms) then slide to drag window around
     "hold_2f_drag_delay_s": 0.28,
     "hold_2f_drag_still_px": 55.0,
@@ -2497,16 +2497,12 @@ def trigger_swipe(
             if not _stage_ipc({"cmd": "toggle"}):
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} toggle")
         elif d in ("L", "R"):
-            mode_4f_lr = str(cfg.get("swipe_4f_lr_mode") or "layers").strip().lower()
-            if mode_4f_lr != "carry":
+            mode_4f_lr = str(cfg.get("swipe_4f_lr_mode") or "carry").strip().lower()
+            if mode_4f_lr == "layers":
                 cycle_window_layer(1 if d == "R" else -1)
                 return
-            if _load_layout_mode() == "cascade" and STAGE_SOCK.exists():
-                cmd = "next" if d == "R" else "prev"
-                resp = _stage_ipc({"cmd": cmd})
-                if resp and resp.get("ok"):
-                    return
-            _osd("→ Carry Window Next Desktop" if d == "R" else "← Carry Window Prev Desktop")
+            # Carry active app/window to Next / Previous numbered desktop (even when Stage Manager is ON!)
+            _osd("→ Carry App Next Desktop" if d == "R" else "← Carry App Prev Desktop")
             hypr_dispatch("movetoworkspace", "r+1" if d == "R" else "r-1")
         elif d == "UR":
             _snap_active_half("right")

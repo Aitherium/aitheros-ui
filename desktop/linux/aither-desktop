@@ -4404,24 +4404,26 @@ def run_daemon() -> int:
                     if theme_changed:
                         _merge_theme_patch(state["config"], data["theme"])
                     save_config(state["config"])
-                    if theme_changed or ui_shell_changed:
-                        apply_theme(
-                            resolve_theme_dict(state["config"]),
-                            sync_live_file=True,
-                            brand_info=resolve_brand_info(state["config"]),
-                        )
-                    if topbar_changed or ui_shell_changed:
-                        apply_topbar_mode(state["config"], reload_services=True)
-                    if layout_changed or ui_shell_changed or isinstance(data.get("modules"), dict):
-                        apply_monitor_reserved_for_cfg(state["config"])
-                    if theme_changed or ui_shell_changed or layout_changed:
-                        _cfg_snap = copy.deepcopy(state["config"])
-                        threading.Thread(
-                            target=lambda _c=_cfg_snap: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
-                            daemon=True,
-                            name="aither-awdive-theme-sync",
-                        ).start()
-                    state["modules"] = reconcile_modules(state["config"])
+                    if not bool(data.get("skip_reload", False)):
+                        if theme_changed or ui_shell_changed:
+                            apply_theme(
+                                resolve_theme_dict(state["config"]),
+                                sync_live_file=True,
+                                reload_waybar=False,
+                                brand_info=resolve_brand_info(state["config"]),
+                            )
+                        if topbar_changed or ui_shell_changed:
+                            apply_topbar_mode(state["config"], reload_services=True)
+                        if layout_changed or ui_shell_changed or isinstance(data.get("modules"), dict):
+                            apply_monitor_reserved_for_cfg(state["config"])
+                        if theme_changed or ui_shell_changed or layout_changed:
+                            _cfg_snap = copy.deepcopy(state["config"])
+                            threading.Thread(
+                                target=lambda _c=_cfg_snap: _sync_awdive_theme(resolve_theme_dict(_c), cfg=_c),
+                                daemon=True,
+                                name="aither-awdive-theme-sync",
+                            ).start()
+                        state["modules"] = reconcile_modules(state["config"])
                     watch_mtimes[DESKTOP_CFG] = DESKTOP_CFG.stat().st_mtime
                     if DARKGLASS_LIVE_JSON.is_file():
                         watch_mtimes[DARKGLASS_LIVE_JSON] = DARKGLASS_LIVE_JSON.stat().st_mtime
@@ -4748,7 +4750,8 @@ def apply_layout_command(
 
     if live:
         if shutil.which("systemctl"):
-            _reload_waybar_smooth(force_restart=wb_changed)
+            # Waybar reloads both config.jsonc and style.css live on SIGUSR2 (~20ms, zero top-bar teardown)
+            _reload_waybar_smooth(force_restart=False)
         if zen:
             # Keep Stage Manager (awnix-stage.service) intact — do NOT tear down or re-tile user windows.
             if shutil.which("systemctl"):
@@ -5364,10 +5367,16 @@ def _restart_live_theme_surfaces(lbin: Path, *, ui_shell: str = "aitheros") -> L
         if pat == "awnix-shell-mode --right-handle" and "awnix-right-handle.service" in restarted:
             continue
         pid = _proc_running(pat)
+        if pat == "awnix-mmo-hotbar":
+            # Never tear down & respawn an already-running bottom hotbar during mode switch (stops multi-flicker!)
+            if not pid and Path(argv[0]).is_file():
+                _ensure_spawn(argv, log_p)
+                restarted.append(pat)
+            continue
         if pid:
             try:
                 os.kill(pid, signal.SIGTERM)
-                time.sleep(0.12)
+                time.sleep(0.08)
             except OSError:
                 pass
             if Path(argv[0]).is_file():
@@ -5659,6 +5668,7 @@ def apply_ui_shell(
             "ui_mode": ui_mode,
             "layout_mode": layout,
             "modules": dict(cfg["modules"]),
+            "skip_reload": True,
         }
         if preset in PRESETS:
             cfg_patch["theme"] = {"preset": preset, **copy.deepcopy(PRESETS[preset])}

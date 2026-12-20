@@ -766,6 +766,14 @@ def main(argv: List[str]) -> int:
         _save_state(st)
         _notify_waybar_strip()
         return 0
+    if action in ("cycle-up", "cycle-down"):
+        # Vertical scroll on workspaces: cycle Stage Manager / apps on current desktop
+        stage_bin = Path.home() / ".local/bin/awnix-stage"
+        if _stage_mode_active() and stage_bin.exists():
+            subprocess.run([str(stage_bin), "prev" if action == "cycle-up" else "next"], check=False)
+            return 0
+        subprocess.run(["hyprctl", "dispatch", "cyclenext", "prev" if action == "cycle-up" else ""], check=False)
+        return 0
     if action == "scroll-left":
         step = max_slots if unified else 1
         st["offset"] = max(0, off - step) if off > 0 else max_off
@@ -829,6 +837,12 @@ def main(argv: List[str]) -> int:
 
     w = sliced[idx]
     addr = w["address"]
+
+    if action in ("move-prev", "move-next") and addr:
+        target_ws = max(1, (cur_ws if cur_ws > 0 else 1) + (-1 if action == "move-prev" else 1))
+        subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{target_ws},address:{addr}"], check=False)
+        _notify_waybar_strip()
+        return 0
 
     if action == "slot":
         aw = _hypr_json("activewindow") or {}
