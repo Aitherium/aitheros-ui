@@ -766,7 +766,32 @@ def main(argv: List[str]) -> int:
         _save_state(st)
         _notify_waybar_strip()
         return 0
+
+    def _scroll_debounced(tag: str, cooldown_s: float = 0.34) -> bool:
+        """Prevent 2-finger touchpad smooth scroll from flying through 10 desktops/apps at once."""
+        cd_file = Path.home() / ".cache/awnix/window-strip-scroll.ts"
+        now = time.time()
+        try:
+            d = json.loads(cd_file.read_text(encoding="utf-8")) if cd_file.exists() else {}
+            if not isinstance(d, dict):
+                d = {}
+            if (now - float(d.get(tag, 0.0))) < cooldown_s:
+                return True
+            d[tag] = now
+            cd_file.parent.mkdir(parents=True, exist_ok=True)
+            cd_file.write_text(json.dumps(d), encoding="utf-8")
+        except Exception:
+            pass
+        return False
+
+    if action in ("ws-prev", "ws-next"):
+        if _scroll_debounced("ws", 0.36):
+            return 0
+        subprocess.run(["hyprctl", "dispatch", "workspace", "r-1" if action == "ws-prev" else "r+1"], check=False)
+        return 0
     if action in ("cycle-up", "cycle-down"):
+        if _scroll_debounced("cycle", 0.34):
+            return 0
         # Vertical scroll on workspaces: cycle Stage Manager / apps on current desktop
         stage_bin = Path.home() / ".local/bin/awnix-stage"
         if _stage_mode_active() and stage_bin.exists():
@@ -775,12 +800,16 @@ def main(argv: List[str]) -> int:
         subprocess.run(["hyprctl", "dispatch", "cyclenext", "prev" if action == "cycle-up" else ""], check=False)
         return 0
     if action == "scroll-left":
+        if _scroll_debounced("page", 0.30):
+            return 0
         step = max_slots if unified else 1
         st["offset"] = max(0, off - step) if off > 0 else max_off
         _save_state(st)
         _notify_waybar_strip()
         return 0
     if action == "scroll-right":
+        if _scroll_debounced("page", 0.30):
+            return 0
         step = max_slots if unified else 1
         st["offset"] = (off + step) if (off + step) <= max_off else 0
         _save_state(st)
@@ -839,6 +868,8 @@ def main(argv: List[str]) -> int:
     addr = w["address"]
 
     if action in ("move-prev", "move-next") and addr:
+        if _scroll_debounced("move", 0.42):
+            return 0
         target_ws = max(1, (cur_ws if cur_ws > 0 else 1) + (-1 if action == "move-prev" else 1))
         subprocess.run(["hyprctl", "dispatch", "movetoworkspace", f"{target_ws},address:{addr}"], check=False)
         _notify_waybar_strip()

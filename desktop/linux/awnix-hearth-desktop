@@ -3105,7 +3105,9 @@ def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> No
     LayerShell.set_layer(win, LayerShell.Layer.BOTTOM)
     # -1 ignores Waybar/bar exclusive zones so Hearth extends 100% edge-to-edge (0, 0, W, H)!
     LayerShell.set_exclusive_zone(win, -1)
-    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+    # Start NONE so Layer.BOTTOM never steals XWayland/app keyboard focus under Hyprland follow_mouse=2;
+    # click-on-desktop temporarily enables ON_DEMAND and occlusion/focus-leave immediately drops back to NONE.
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
     for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
         LayerShell.set_anchor(win, edge, True)
     if top_margin > 0:
@@ -3384,6 +3386,24 @@ if _WEBKIT_AVAILABLE:
             webview.connect("web-process-terminated", _on_terminated)
             # Suppress WebKit's bare browser context menu; hearth.js renders the full desktop context menu.
             webview.connect("context-menu", lambda *_a: True)
+
+            # Dynamic LayerShell keyboard focus: NONE by default so XWayland/Wayland apps NEVER lose
+            # keyboard input on click under follow_mouse=2; only grant ON_DEMAND when clicking directly
+            # on the desktop itself, and immediately drop back to NONE on focus-leave.
+            if LayerShell is not None:
+                _kb_click = Gtk.GestureClick()
+                _kb_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                _kb_click.connect(
+                    "pressed",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND),
+                )
+                webview.add_controller(_kb_click)
+                _kb_focus = Gtk.EventControllerFocus()
+                _kb_focus.connect(
+                    "leave",
+                    lambda *_a: LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE),
+                )
+                win.add_controller(_kb_focus)
 
             win.set_child(webview)
             self.win = win

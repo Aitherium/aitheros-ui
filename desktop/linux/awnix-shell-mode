@@ -1235,18 +1235,31 @@ def _invoke_awdive(action: str, prompt: str = "") -> int:
 
 
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Return Waybar JSON payload for custom/workspace ('◫ On This PC ▾' standalone, '◫ Aitherium ▾' / '◫ GargBot ▾' when signed in)."""
+    """Unified top-left OS Mode + Workspace button ('✿ HomeOS ▾' / '◈ AitherOS ▾' / '▲ UprizeOS ▾' / '✦ Zen ▾')."""
+    h = home or Path.home()
+    d_cfg = _read_json_dict(cfg_path or (h / ".config/awnix/desktop.json"))
+    raw_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
+    raw_layout = str(d_cfg.get("layout_mode") or "command").strip().lower()
+    if raw_layout == "zen":
+        mode_glyph, mode_name = "✦", "Zen"
+    elif raw_shell in ("hearth", "family", "seed", "aither-hearth", "homeos"):
+        mode_glyph, mode_name = "✿", "HomeOS"
+    elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
+        mode_glyph, mode_name = "▲", "UprizeOS"
+    else:
+        mode_glyph, mode_name = "◈", "AitherOS"
+
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
     slug = str(ws.get("slug") or "local").strip().lower()
     tid = str(ws.get("tenant_id") or "").strip()
     is_standalone = bool(ws.get("standalone")) or (slug == "local" and not tid)
     if is_standalone:
         return {
-            "text": "◫ On This PC ▾",
+            "text": f"{mode_glyph} {mode_name} ▾",
             "class": "local",
             "tooltip": _pango_escape(
-                "Active Workspace: On This PC · Standalone (No cloud account)\n"
-                "Left-click: Switch Mode & Layout · Right-click: Control Center"
+                f"{mode_name} · On This PC (Standalone)\n"
+                "Left-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
             ),
             "workspace": "On This PC",
             "slug": "local",
@@ -1265,12 +1278,13 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     display = "Aitherium" if is_platform else brand
     is_garg = slug == "garg" or "garg" in tid.lower() or display.lower() == "gargbot"
     cls = "garg" if is_garg else ("branded" if not is_platform else "ws")
+    label = mode_name if is_platform else f"{display}"
     return {
-        "text": f"◫ {display} ▾",
+        "text": f"{mode_glyph} {label} ▾",
         "class": cls,
         "tooltip": _pango_escape(
-            f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
-            "Left-click: Switch Workspace & Layout · Right-click: Control Center"
+            f"{mode_name} · Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
+            "Left-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
         ),
         "workspace": display,
         "slug": slug,
@@ -6602,7 +6616,7 @@ def device_pill_payload() -> Dict[str, str]:
     bt_on, bt_cnt = _read_bt_summary()
     cap, st = _read_battery_info()
 
-    mesh_seg = f"◈ {ts_ip.split('.')[-1]}" if ts_up else ("◈ Off" if ts_inst else "")
+    mesh_seg = f"Mesh .{ts_ip.split('.')[-1]}" if ts_up else ("Mesh Off" if ts_inst else "")
     bt_seg = f"{(' ' + str(bt_cnt)) if bt_cnt else ''}" if bt_on else ""
     if cap >= 0:
         if st.lower() in ("charging", "full"):
