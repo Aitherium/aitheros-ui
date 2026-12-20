@@ -6671,7 +6671,7 @@ def sysops_pill_payload() -> Dict[str, str]:
     else:
         cls = "ok"
 
-    exp_file = Path.home() / ".cache/awnix/sysops-expanded"
+    exp_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix/sysops-expanded"
     expanded = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
 
     segs = [f"C {cpu_pct}%", f"R {used:.0f}G"]
@@ -9326,7 +9326,7 @@ def _run_workspace_menu_popup() -> int:
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ ZEN</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ ZEN</span>")
         card.append(ui_hdr)
 
         ui_grid = Gtk.Grid()
@@ -10066,7 +10066,7 @@ def main(argv: List[str]) -> int:
     if cmd in ("fleet", "fleet-drop", "pulse"):
         return _toggle_pulse_dropdown()
     if cmd == "sysops-toggle":
-        exp_file = Path.home() / ".cache/awnix/sysops-expanded"
+        exp_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix/sysops-expanded"
         exp_file.parent.mkdir(parents=True, exist_ok=True)
         cur = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
         exp_file.write_text("0" if cur else "1", encoding="utf-8")
