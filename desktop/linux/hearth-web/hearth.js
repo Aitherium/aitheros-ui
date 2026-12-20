@@ -217,6 +217,7 @@
     occluded: false,
     rafId: 0,
     idleTimer: 0,
+    supernova: null,
     dotCache: null,
     stemGrow: 0,
     stemTarget: 0,
@@ -406,8 +407,10 @@
       });
       setTemporaryHeadline("Expanding into AitherOS…", 2600);
     } else if (t === "uprizeos") {
-      spawnShockwave(origin.x, origin.y, 280, STAGE_THEMES.uprizeos.pri);
-      spawnShockwave(origin.x, origin.y, 180, STAGE_THEMES.uprizeos.sec);
+      spawnSupernova(origin.x, origin.y);
+      spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.uprizeos.pri);
+      spawnShockwave(origin.x, origin.y, 240, [0, 229, 255]);
+      spawnShockwave(origin.x, origin.y, 160, [244, 114, 182]);
       applyShellProfile({
         stage: "uprizeos",
         bottom_pad: 64,
@@ -420,7 +423,7 @@
           highlight: "#6ee7b7",
         },
       });
-      setTemporaryHeadline("Growing into UprizeOS Spatial…", 2600);
+      setTemporaryHeadline("Igniting UprizeOS Universe…", 2600);
     } else if (t === "hearth") {
       spawnShockwave(origin.x, origin.y, 220, STAGE_THEMES.hearth.hi);
       spawnShockwave(origin.x, origin.y, 140, STAGE_THEMES.hearth.pri);
@@ -2056,8 +2059,218 @@
   }
 
   // --- Theme-Adaptive Canvas Drawing Routines ---
+  function drawAnimatedFlame(cx, cy, t, mode) {
+    // Organic multi-layered flame: warm amber/gold for HomeOS (hearth),
+    // electric cyan-blue + neon pink/magenta plasma for AitherOS.
+    const isAither = mode === "aitheros";
+    const sway1 = Math.sin(t * 3.1) * 4.2 + Math.sin(t * 5.7) * 1.8;
+    const sway2 = Math.cos(t * 3.9 + 0.8) * 3.0 + Math.sin(t * 6.9) * 1.2;
+    const stretch = 1.0 + Math.sin(t * 4.4) * 0.08 + Math.cos(t * 7.2) * 0.04;
+    const baseY = cy + 20;
+
+    // Helper for a sculpted organic flame teardrop tongue
+    const flamePath = (w, h, tipDx, bulge) => {
+      ctx.beginPath();
+      ctx.moveTo(cx, baseY);
+      ctx.bezierCurveTo(
+        cx - w * bulge, baseY - h * 0.14,
+        cx - w * 0.92, baseY - h * 0.62,
+        cx + tipDx, baseY - h
+      );
+      ctx.bezierCurveTo(
+        cx + w * 0.92, baseY - h * 0.62,
+        cx + w * bulge, baseY - h * 0.14,
+        cx, baseY
+      );
+      ctx.closePath();
+    };
+
+    ctx.save();
+    // 1. Soft hearth/plasma corona behind the flame
+    const haloR = isAither ? 92 : 84;
+    const halo = ctx.createRadialGradient(cx, cy - 4, 2, cx, cy - 4, haloR);
+    if (isAither) {
+      halo.addColorStop(0.0, "rgba(244, 114, 182, 0.34)");
+      halo.addColorStop(0.42, "rgba(0, 229, 255, 0.22)");
+      halo.addColorStop(0.75, "rgba(139, 92, 246, 0.08)");
+      halo.addColorStop(1.0, "rgba(5, 7, 12, 0)");
+    } else {
+      halo.addColorStop(0.0, "rgba(255, 214, 122, 0.42)");
+      halo.addColorStop(0.42, "rgba(244, 162, 97, 0.22)");
+      halo.addColorStop(0.75, "rgba(224, 122, 95, 0.08)");
+      halo.addColorStop(1.0, "rgba(4, 3, 3, 0)");
+    }
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 4, haloR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. Outer flame mantle
+    const outerH = 62 * stretch;
+    const gOuter = ctx.createLinearGradient(cx, baseY, cx + sway1, baseY - outerH);
+    if (isAither) {
+      gOuter.addColorStop(0.0, "rgba(0, 180, 255, 0.92)");
+      gOuter.addColorStop(0.45, "rgba(0, 229, 255, 0.86)");
+      gOuter.addColorStop(0.82, "rgba(236, 72, 153, 0.64)");
+      gOuter.addColorStop(1.0, "rgba(244, 114, 182, 0.0)");
+    } else {
+      gOuter.addColorStop(0.0, "rgba(224, 98, 62, 0.92)");
+      gOuter.addColorStop(0.48, "rgba(244, 162, 97, 0.88)");
+      gOuter.addColorStop(0.84, "rgba(255, 209, 102, 0.52)");
+      gOuter.addColorStop(1.0, "rgba(255, 232, 163, 0.0)");
+    }
+    ctx.fillStyle = gOuter;
+    flamePath(26, outerH, sway1, 1.18);
+    ctx.fill();
+
+    // 3. Secondary side flicker lick (gives lively organic motion)
+    const lickH = 44 * (0.94 + 0.1 * Math.sin(t * 5.2 + 1.4));
+    const lickDx = -sway2 * 1.15 + Math.sin(t * 4.8) * 5.5;
+    const gLick = ctx.createLinearGradient(cx, baseY - 2, cx + lickDx, baseY - lickH);
+    if (isAither) {
+      gLick.addColorStop(0.0, "rgba(236, 72, 153, 0.82)");
+      gLick.addColorStop(0.6, "rgba(244, 114, 182, 0.62)");
+      gLick.addColorStop(1.0, "rgba(0, 229, 255, 0.0)");
+    } else {
+      gLick.addColorStop(0.0, "rgba(244, 140, 72, 0.78)");
+      gLick.addColorStop(0.6, "rgba(255, 196, 92, 0.56)");
+      gLick.addColorStop(1.0, "rgba(255, 235, 170, 0.0)");
+    }
+    ctx.fillStyle = gLick;
+    flamePath(18, lickH, lickDx, 1.08);
+    ctx.fill();
+
+    // 4. Mid vibrant flame body (pink-magenta in AitherOS, warm gold in HomeOS)
+    const midH = 46 * (0.96 + 0.08 * Math.cos(t * 5.1));
+    const gMid = ctx.createLinearGradient(cx, baseY - 2, cx + sway2 * 0.7, baseY - midH);
+    if (isAither) {
+      gMid.addColorStop(0.0, "rgba(56, 189, 248, 0.96)");
+      gMid.addColorStop(0.45, "rgba(244, 114, 182, 0.95)");
+      gMid.addColorStop(0.85, "rgba(251, 182, 206, 0.65)");
+      gMid.addColorStop(1.0, "rgba(255, 240, 248, 0.0)");
+    } else {
+      gMid.addColorStop(0.0, "rgba(255, 179, 87, 0.96)");
+      gMid.addColorStop(0.55, "rgba(255, 218, 128, 0.94)");
+      gMid.addColorStop(1.0, "rgba(255, 248, 224, 0.0)");
+    }
+    ctx.fillStyle = gMid;
+    flamePath(16.5, midH, sway2 * 0.7, 1.05);
+    ctx.fill();
+
+    // 5. White-hot inner heart
+    const coreH = 26 * (0.95 + 0.07 * Math.sin(t * 6.4));
+    const gCore = ctx.createLinearGradient(cx, baseY - 4, cx + sway2 * 0.3, baseY - coreH);
+    gCore.addColorStop(0.0, isAither ? "rgba(235, 252, 255, 0.98)" : "rgba(255, 253, 245, 0.98)");
+    gCore.addColorStop(0.65, isAither ? "rgba(255, 214, 238, 0.88)" : "rgba(255, 238, 188, 0.86)");
+    gCore.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
+    ctx.fillStyle = gCore;
+    flamePath(8.5, coreH, sway2 * 0.3, 0.96);
+    ctx.fill();
+
+    // 6. Rising ember / plasma sparks
+    const sparkCount = isAither ? 14 : 11;
+    for (let i = 0; i < sparkCount; i++) {
+      const phase = ((t * (0.42 + (i % 4) * 0.09) + i * 0.173) % 1);
+      const lift = phase * (isAither ? 108 : 92);
+      const driftX = Math.sin(t * 2.2 + i * 1.9 + phase * 4.5) * (8 + phase * 18);
+      const sx = cx + driftX + ((i % 3) - 1) * 5;
+      const sy = baseY - 22 - lift;
+      const alpha = Math.sin(phase * Math.PI) * 0.85;
+      const r = (1 - phase * 0.6) * (isAither ? 2.1 : 1.9);
+      const col = isAither
+        ? (i % 2 === 0 ? [0, 229, 255] : [244, 114, 182])
+        : (i % 2 === 0 ? [255, 214, 122] : [244, 162, 97]);
+      ctx.fillStyle = rgbaStr(col, alpha);
+      ctx.beginPath();
+      ctx.arc(sx, sy, Math.max(0.5, r), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function spawnSupernova(cx, cy) {
+    const particles = [];
+    const palette = [
+      [52, 211, 153],  // Uprize emerald
+      [0, 229, 255],   // Aither cyan
+      [244, 114, 182], // Aither pink
+      [255, 245, 220], // starlight white
+      [139, 92, 246],  // nebula violet
+    ];
+    for (let i = 0; i < 120; i++) {
+      const arm = i % 3;
+      const baseAng = (arm * Math.PI * 2) / 3 + (i / 120) * Math.PI * 2.6 + (Math.random() - 0.5) * 0.55;
+      const speed = 130 + Math.random() * 480;
+      particles.push({
+        ang: baseAng,
+        swirl: (Math.random() > 0.2 ? 1 : -1) * (0.45 + Math.random() * 0.9),
+        dist: 4 + Math.random() * 14,
+        speed,
+        size: 1.0 + Math.random() * 2.6,
+        col: palette[i % palette.length],
+      });
+    }
+    anim.supernova = { cx, cy, age: 0, dur: 2.2, particles };
+  }
+
+  function drawSupernova(dt) {
+    const sn = anim.supernova;
+    if (!sn) return;
+    sn.age += dt;
+    const p = sn.age / sn.dur;
+    if (p >= 1) {
+      anim.supernova = null;
+      return;
+    }
+    const flashAlpha = Math.max(0, 1 - p * 2.6);
+    if (flashAlpha > 0.01) {
+      const fg = ctx.createRadialGradient(sn.cx, sn.cy, 2, sn.cx, sn.cy, 60 + p * 460);
+      fg.addColorStop(0.0, `rgba(255, 255, 255, ${flashAlpha * 0.9})`);
+      fg.addColorStop(0.3, `rgba(52, 211, 153, ${flashAlpha * 0.55})`);
+      fg.addColorStop(0.65, `rgba(0, 229, 255, ${flashAlpha * 0.28})`);
+      fg.addColorStop(1.0, "rgba(3, 5, 8, 0)");
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.arc(sn.cx, sn.cy, 60 + p * 460, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const fade = Math.max(0, 1 - Math.pow(p, 1.4));
+    for (const pt of sn.particles) {
+      pt.dist += pt.speed * dt * (1.15 - p * 0.65);
+      pt.ang += pt.swirl * dt * (1.2 - p * 0.5);
+      const px = sn.cx + Math.cos(pt.ang) * pt.dist;
+      const py = sn.cy + Math.sin(pt.ang) * pt.dist * 0.78;
+      ctx.fillStyle = rgbaStr(pt.col, fade * 0.92);
+      ctx.beginPath();
+      ctx.arc(px, py, Math.max(0.6, pt.size * (1 - p * 0.35)), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
   function drawSeedCore(cx, cy, t) {
     const th = anim.theme;
+    const stage = String(state.activeTheme || "hearth").toLowerCase();
+    const isAither = stage === "aitheros";
+    const isUprize = stage === "uprizeos";
+
+    // Subtle deep-space starfield nod for AitherOS & UprizeOS
+    if (isAither || isUprize) {
+      for (let i = 0; i < 42; i++) {
+        const ang = i * 2.399963229728653;
+        const rad = 95 + ((i * 73) % 340);
+        const sx = cx + Math.cos(ang + t * 0.015) * rad;
+        const sy = cy + Math.sin(ang + t * 0.015) * rad * 0.68;
+        const tw = 0.22 + 0.55 * (0.5 + 0.5 * Math.sin(t * (1.4 + (i % 5) * 0.4) + i));
+        const col = isAither
+          ? (i % 3 === 0 ? [244, 114, 182] : [165, 243, 252])
+          : (i % 2 === 0 ? [110, 231, 183] : [165, 243, 252]);
+        ctx.fillStyle = rgbaStr(col, tw);
+        ctx.beginPath();
+        ctx.arc(sx, sy, (i % 4 === 0) ? 1.5 : 0.95, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     const rings = [
       [368, 0.048],
       [236, 0.078],
@@ -2066,46 +2279,150 @@
     for (const [rr, alpha] of rings) {
       ctx.beginPath();
       ctx.arc(cx, cy, rr + Math.sin(t * 0.6 + rr * 0.01) * 1.6, 0, Math.PI * 2);
-      ctx.strokeStyle = rgbaStr(th.pri, alpha);
+      ctx.strokeStyle = isAither
+        ? rgbaStr(rr === 236 ? [244, 114, 182] : [0, 229, 255], alpha * 1.15)
+        : rgbaStr(th.pri, alpha);
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
     const pulse = 0.06 * Math.sin(t * 1.4);
     const outer = ctx.createRadialGradient(cx, cy, 4, cx, cy, 195);
-    outer.addColorStop(0.0, rgbaStr(th.hi, 0.38 + pulse));
-    outer.addColorStop(0.28, rgbaStr(th.pri, 0.19));
-    outer.addColorStop(0.64, rgbaStr(th.sec, 0.07));
-    outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
+    if (isAither) {
+      outer.addColorStop(0.0, `rgba(244, 114, 182, ${0.26 + pulse})`);
+      outer.addColorStop(0.32, "rgba(0, 229, 255, 0.18)");
+      outer.addColorStop(0.66, "rgba(139, 92, 246, 0.08)");
+      outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
+    } else {
+      outer.addColorStop(0.0, rgbaStr(th.hi, 0.38 + pulse));
+      outer.addColorStop(0.28, rgbaStr(th.pri, 0.19));
+      outer.addColorStop(0.64, rgbaStr(th.sec, 0.07));
+      outer.addColorStop(1.0, "rgba(4, 3, 5, 0)");
+    }
     ctx.fillStyle = outer;
     ctx.beginPath();
     ctx.arc(cx, cy, 195, 0, Math.PI * 2);
     ctx.fill();
 
-    const orbAng = t * 0.85;
-    const rx = 72;
-    const ry = 28;
-    const tilt = -0.34;
+    // AitherOS nod to Planet / Space: subtle obsidian crescent planet + dual cyan/pink rings behind the plasma flame
+    if (isAither) {
+      const orbAng = t * 0.72;
+      const rx = 86;
+      const ry = 30;
+      const tilt = -0.32;
+      const moonX = Math.cos(orbAng) * rx;
+      const moonY = Math.sin(orbAng) * ry;
+      const moonFront = Math.sin(orbAng) >= 0;
+
+      const drawMoon = () => {
+        ctx.save();
+        ctx.translate(cx, cy + 6);
+        ctx.rotate(tilt);
+        const mg = ctx.createRadialGradient(moonX, moonY, 0.5, moonX, moonY, 14);
+        mg.addColorStop(0, "rgba(255, 245, 252, 0.98)");
+        mg.addColorStop(0.4, "rgba(244, 114, 182, 0.72)");
+        mg.addColorStop(1, "rgba(0, 229, 255, 0)");
+        ctx.fillStyle = mg;
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255, 255, 255, 0.98)";
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      };
+
+      if (!moonFront) drawMoon();
+
+      // Back half of planetary rings
+      ctx.save();
+      ctx.translate(cx, cy + 6);
+      ctx.rotate(tilt);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, Math.PI, Math.PI * 2);
+      ctx.strokeStyle = "rgba(0, 229, 255, 0.52)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, Math.PI, Math.PI * 2);
+      ctx.strokeStyle = "rgba(244, 114, 182, 0.42)";
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.restore();
+
+      // Planet silhouette with cyan/pink atmospheric rim-light
+      const pR = 38;
+      const pGrad = ctx.createRadialGradient(cx - 14, cy - 8, 4, cx, cy + 6, pR);
+      pGrad.addColorStop(0.0, "rgba(18, 36, 58, 0.82)");
+      pGrad.addColorStop(0.65, "rgba(10, 14, 28, 0.92)");
+      pGrad.addColorStop(1.0, "rgba(236, 72, 153, 0.34)");
+      ctx.fillStyle = pGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy + 6, pR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle cyan crescent highlight on planet rim
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy + 6, pR, Math.PI * 0.92, Math.PI * 1.68);
+      ctx.strokeStyle = "rgba(103, 240, 255, 0.72)";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy + 6, pR, -Math.PI * 0.18, Math.PI * 0.42);
+      ctx.strokeStyle = "rgba(244, 114, 182, 0.52)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+
+      // Pink & Blue Plasma Flame burning at the planet's heart
+      drawAnimatedFlame(cx, cy - 4, t, "aitheros");
+
+      // Front half of planetary rings
+      ctx.save();
+      ctx.translate(cx, cy + 6);
+      ctx.rotate(tilt);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI);
+      ctx.strokeStyle = "rgba(0, 229, 255, 0.68)";
+      ctx.lineWidth = 1.7;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx - 11, ry - 4.5, 0, 0, Math.PI);
+      ctx.strokeStyle = "rgba(244, 114, 182, 0.54)";
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
+      ctx.restore();
+
+      if (moonFront) drawMoon();
+      return;
+    }
+
+    // HomeOS (Hearth): warm subtle orbit ring + animated hearth flame + ember sparks
+    const orbAng = t * 0.82;
+    const rx = 68;
+    const ry = 24;
+    const tilt = -0.26;
     const pearlLocalX = Math.cos(orbAng) * rx;
     const pearlLocalY = Math.sin(orbAng) * ry;
     const pearlFront = Math.sin(orbAng) >= 0;
 
     const drawPearl = () => {
       ctx.save();
-      ctx.translate(cx, cy);
+      ctx.translate(cx, cy + 12);
       ctx.rotate(tilt);
-      const pg = ctx.createRadialGradient(pearlLocalX, pearlLocalY, 0.5, pearlLocalX, pearlLocalY, 15);
+      const pg = ctx.createRadialGradient(pearlLocalX, pearlLocalY, 0.5, pearlLocalX, pearlLocalY, 13);
       pg.addColorStop(0, rgbaStr(th.coreWhite, 0.98));
-      pg.addColorStop(0.38, rgbaStr(th.hi, 0.72));
+      pg.addColorStop(0.4, rgbaStr(th.hi, 0.68));
       pg.addColorStop(1, rgbaStr(th.pri, 0));
       ctx.fillStyle = pg;
       ctx.beginPath();
-      ctx.arc(pearlLocalX, pearlLocalY, 15, 0, Math.PI * 2);
+      ctx.arc(pearlLocalX, pearlLocalY, 13, 0, Math.PI * 2);
       ctx.fill();
-
       ctx.fillStyle = rgbaStr(th.coreWhite, 1);
       ctx.beginPath();
-      ctx.arc(pearlLocalX, pearlLocalY, 4.4, 0, Math.PI * 2);
+      ctx.arc(pearlLocalX, pearlLocalY, 3.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     };
@@ -2113,24 +2430,16 @@
     if (!pearlFront) drawPearl();
 
     ctx.save();
-    ctx.translate(cx, cy);
+    ctx.translate(cx, cy + 12);
     ctx.rotate(tilt);
     ctx.beginPath();
     ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.strokeStyle = rgbaStr(th.hi, 0.66);
-    ctx.lineWidth = 1.65;
+    ctx.strokeStyle = rgbaStr(th.hi, 0.44);
+    ctx.lineWidth = 1.3;
     ctx.stroke();
     ctx.restore();
 
-    const core = ctx.createRadialGradient(cx - 3, cy - 3, 1, cx, cy, 27);
-    core.addColorStop(0.0, rgbaStr(th.coreWhite, 1.0));
-    core.addColorStop(0.36, rgbaStr(th.hi, 0.98));
-    core.addColorStop(0.75, rgbaStr(th.pri, 0.76));
-    core.addColorStop(1.0, rgbaStr(th.sec, 0));
-    ctx.fillStyle = core;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 27, 0, Math.PI * 2);
-    ctx.fill();
+    drawAnimatedFlame(cx, cy, t, "hearth");
 
     if (pearlFront) drawPearl();
   }
@@ -2706,6 +3015,7 @@
     }
 
     drawShockwaves(dt);
+    drawSupernova(dt);
     ctx.restore();
     scheduleNextFrame(now);
   }
