@@ -2093,6 +2093,117 @@ button.pd-close-btn:hover {
 .pd-active-card.offline {
     border-left-color: rgba(245, 158, 11, 0.65);
 }
+.inbox-popover {
+    background-color: rgba(8, 11, 17, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 2px solid rgba(245, 158, 11, 0.85);
+    border-radius: 14px;
+    padding: 14px 15px 13px 15px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+}
+.inbox-item-card {
+    background-color: rgba(15, 19, 28, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-left: 3px solid rgba(0, 229, 255, 0.72);
+    border-radius: 10px;
+    padding: 10px 11px;
+}
+.inbox-item-card.urg-high {
+    border-left-color: rgba(245, 158, 11, 0.92);
+}
+.inbox-item-card.urg-crit {
+    border-left-color: rgba(248, 113, 113, 0.95);
+}
+.inbox-card-title {
+    color: #F8FAFC;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 12.5px;
+    font-weight: 700;
+}
+.inbox-card-summary {
+    color: #CBD5E1;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 400;
+}
+.inbox-meta-lbl {
+    color: #94A3B8;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+}
+button.inbox-toolbar-btn {
+    background-color: rgba(20, 25, 36, 0.96);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #CBD5E1;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.inbox-toolbar-btn:hover {
+    background-color: rgba(30, 38, 54, 0.98);
+    border-color: rgba(0, 229, 255, 0.48);
+    color: #FFFFFF;
+}
+button.inbox-dismiss-btn {
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 1px 7px;
+    min-height: 22px;
+    color: #94A3B8;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+}
+button.inbox-dismiss-btn:hover {
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.50);
+    color: #FCA5A5;
+}
+button.inbox-opt-btn {
+    background-color: rgba(24, 30, 44, 0.96);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #E2E8F0;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.inbox-opt-btn:hover {
+    background-color: rgba(34, 43, 62, 0.98);
+    border-color: rgba(0, 229, 255, 0.52);
+    color: #FFFFFF;
+}
+button.inbox-opt-primary {
+    background-color: rgba(0, 229, 255, 0.16);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #67E8F9;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+}
+button.inbox-opt-primary:hover {
+    background-color: rgba(0, 229, 255, 0.28);
+    border-color: #00E5FF;
+    color: #FFFFFF;
+}
 .pd-search-row {
     background-color: rgba(12, 14, 19, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.11);
@@ -9386,9 +9497,54 @@ def _run_workspace_menu_popup() -> int:
     return 0
 
 
+def _format_decision_source(card: Dict[str, Any]) -> str:
+    """Extract a clean short 'agent · host' label from a decision card (never dump raw Python dicts)."""
+    src = card.get("source")
+    agent = ""
+    host = ""
+    if isinstance(src, dict):
+        agent = str(src.get("agent") or src.get("name") or "").strip()
+        host = str(src.get("host") or "").strip()
+    elif isinstance(src, str):
+        agent = src.strip()
+    if not agent:
+        raw_a = card.get("agent")
+        if isinstance(raw_a, str):
+            agent = raw_a.strip()
+    parts = [p for p in (agent or "aither", host) if p]
+    created = card.get("created_at")
+    if isinstance(created, (int, float)) and created > 1e9:
+        age = max(0, int(time.time() - float(created)))
+        if age < 60:
+            parts.append("now")
+        elif age < 3600:
+            parts.append(f"{age // 60}m")
+        elif age < 86400:
+            parts.append(f"{age // 3600}h")
+        else:
+            parts.append(f"{age // 86400}d")
+    return " · ".join(parts)
+
+
+def _clean_decision_text(text: str, max_len: int = 165) -> str:
+    """Normalize whitespace and clamp runaway float/token strings so card copy stays crisp."""
+    if not text:
+        return ""
+    s = re.sub(r"~?\$\d{10,}(?:\.\d+)?", "~est. cost", str(text))
+    s = re.sub(r"\d{18,}", "…", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
 def _run_inbox_dropdown_popup() -> int:
-    """Anchored Dark Glass Notifications & Decisions dropdown right under the Waybar bell (1-click inline handling)."""
+    """Anchored Engineering Dark Glass Notifications & Decisions dropdown right under the Waybar bell."""
     Gtk, Gdk, _GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
     inbox_pid_file = Path.home() / ".local/state/awnix/inbox-popup.pid"
     inbox_pid_file.parent.mkdir(parents=True, exist_ok=True)
     inbox_pid_file.write_text(str(os.getpid()))
@@ -9438,17 +9594,20 @@ def _run_inbox_dropdown_popup() -> int:
         win.set_decorated(False)
         win.add_css_class("popup-transparent")
 
-        mon_name, mx, _my, mw, _mh = _get_monitor_rect()
+        mon_name, mx, _my, mw, mh = _get_monitor_rect()
         top_r = max(32, _get_top_reserved(mon_name))
         cx = None
         try:
             pos = _hyprctl("cursorpos").strip()
             if "," in pos:
-                cx = int(pos.split(",")[0].strip())
+                px, py = [int(p.strip()) for p in pos.split(",", 1)]
+                if py <= top_r + 80:
+                    cx = px
         except Exception:
             pass
-        pop_w = 408
-        rmargin = compute_popup_right_margin(cx, mx, mw, pop_w, default=320)
+        pop_w = min(444, max(360, mw - 32))
+        rmargin = compute_popup_right_margin(cx, mx, mw, pop_w, default=340)
+        rmargin = max(12, min(rmargin, max(12, mw - pop_w - 12)))
 
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
@@ -9466,29 +9625,54 @@ def _run_inbox_dropdown_popup() -> int:
         backdrop.set_hexpand(True)
         backdrop.set_vexpand(True)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        card.add_css_class("dark-card")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        card.add_css_class("user-card")
+        card.add_css_class("inbox-popover")
         card.set_size_request(pop_w, -1)
         card.set_halign(Gtk.Align.END)
         card.set_valign(Gtk.Align.START)
         card.set_margin_top(6)
         card.set_margin_end(rmargin)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title_lbl = Gtk.Label(label="🔔 Notifications & Decisions")
-        title_lbl.add_css_class("section-title")
-        title_lbl.set_halign(Gtk.Align.START)
-        title_lbl.set_hexpand(True)
-        hdr.append(title_lbl)
+        # Engineering Dark Glass Header
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        tl.set_hexpand(True)
+        kicker = Gtk.Label(label="◈ AITHER // INBOX")
+        kicker.add_css_class("pd-kicker")
+        kicker.set_xalign(0.0)
+        title_lbl = Gtk.Label(label="Notifications & Decisions")
+        title_lbl.add_css_class("pd-title")
+        title_lbl.set_xalign(0.0)
+        tl.append(kicker)
+        tl.append(title_lbl)
+        top_row.append(tl)
 
-        btn_mute = Gtk.Button(label="Mute")
-        btn_mute.add_css_class("pill-btn")
+        tr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tr.set_valign(Gtk.Align.START)
+        count_pill = Gtk.Label(label="0 OPEN")
+        count_pill.add_css_class("pd-status-pill")
+        btn_close = Gtk.Button(label="×")
+        btn_close.add_css_class("pd-close-btn")
+        btn_close.connect("clicked", lambda *_: a.quit())
+        tr.append(count_pill)
+        tr.append(btn_close)
+        top_row.append(tr)
+        card.append(top_row)
+
+        # Compact action bar
+        tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_mute = Gtk.Button(label="🔇 Mute Voice")
+        btn_mute.add_css_class("inbox-toolbar-btn")
+        btn_mute.set_hexpand(True)
         btn_mute.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --toggle-mute"))
-        hdr.append(btn_mute)
+        tools.append(btn_mute)
 
-        btn_clear = Gtk.Button(label="Clear Stale")
-        btn_clear.add_css_class("pill-btn")
+        btn_clear = Gtk.Button(label="🧹 Clear Stale")
+        btn_clear.add_css_class("inbox-toolbar-btn")
+        btn_clear.set_hexpand(True)
         def _on_clear_stale(*_):
+            btn_clear.set_sensitive(False)
             def _bg():
                 try:
                     req = urllib.request.Request(
@@ -9502,27 +9686,32 @@ def _run_inbox_dropdown_popup() -> int:
                     pass
                 subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 fresh = _fetch_cards()
-                GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                GLib.idle_add(lambda: (btn_clear.set_sensitive(True), _render_cards(fresh), False)[2])
             threading.Thread(target=_bg, daemon=True).start()
         btn_clear.connect("clicked", _on_clear_stale)
-        hdr.append(btn_clear)
+        tools.append(btn_clear)
 
-        btn_full = Gtk.Button(label="Full ↗")
-        btn_full.add_css_class("pill-btn")
+        btn_full = Gtk.Button(label="Open Full ↗")
+        btn_full.add_css_class("inbox-toolbar-btn")
+        btn_full.set_hexpand(True)
         btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
-        hdr.append(btn_full)
+        tools.append(btn_full)
+        card.append(tools)
 
-        btn_close = Gtk.Button(label="×")
-        btn_close.add_css_class("pill-btn")
-        btn_close.connect("clicked", lambda *_: a.quit())
-        hdr.append(btn_close)
-        card.append(hdr)
+        div = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div.add_css_class("pd-divider")
+        card.append(div)
 
         sc = Gtk.ScrolledWindow()
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sc.set_max_content_height(460)
+        inner_w = pop_w - 32
+        sc.set_min_content_width(inner_w)
+        sc.set_max_content_width(inner_w)
+        sc.set_propagate_natural_width(False)
+        sc.set_max_content_height(min(620, max(340, mh - top_r - 150)))
         sc.set_propagate_natural_height(True)
         list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        list_box.set_size_request(inner_w, -1)
         sc.set_child(list_box)
         card.append(sc)
 
@@ -9532,33 +9721,60 @@ def _run_inbox_dropdown_popup() -> int:
                 nxt = child.get_next_sibling()
                 list_box.remove(child)
                 child = nxt
-            title_lbl.set_text(f"🔔 Notifications & Decisions ({len(cards)})")
+
+            for cls in ("warn", "danger", "muted"):
+                count_pill.remove_css_class(cls)
             if not cards:
+                count_pill.set_text("✓ CLEAR")
                 empty = Gtk.Label(label="All clear — no pending decisions.")
-                empty.add_css_class("muted-lbl")
-                empty.set_margin_top(14)
-                empty.set_margin_bottom(14)
+                empty.add_css_class("inbox-card-summary")
+                empty.set_margin_top(16)
+                empty.set_margin_bottom(16)
                 list_box.append(empty)
                 return
+
+            has_crit = any(str(c.get("urgency") or "").lower() in ("critical", "urgent") for c in cards)
+            count_pill.set_text(f"● {len(cards)} OPEN")
+            count_pill.add_css_class("danger" if has_crit else "warn")
+
             for c in cards[:12]:
                 cid = str(c.get("id") or "")
-                ttl = str(c.get("title") or "Pending Decision")
-                summary = str(c.get("summary") or c.get("detail") or "").strip()
-                urg = str(c.get("urgency") or "normal").upper()
-                agent = str(c.get("agent") or c.get("source") or "aither")
+                ttl = _clean_decision_text(str(c.get("title") or "Pending Decision"), max_len=96)
+                summary = _clean_decision_text(str(c.get("summary") or c.get("detail") or ""), max_len=165)
+                urg_low = str(c.get("urgency") or "normal").strip().lower()
+                urg_txt = urg_low.upper()
+                src_txt = _format_decision_source(c)
+                default_key = str(c.get("default_key") or "").strip()
 
-                item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-                item.add_css_class("row-card")
+                item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                item.add_css_class("inbox-item-card")
+                if urg_low in ("critical", "urgent"):
+                    item.add_css_class("urg-crit")
+                elif urg_low == "high":
+                    item.add_css_class("urg-high")
 
+                # Card top metadata row: urgency pill + clean agent/host + Dismiss button
                 meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                meta = Gtk.Label(label=f"{urg} · {agent}")
-                meta.add_css_class("muted-lbl")
+                urg_pill = Gtk.Label(label=urg_txt)
+                urg_pill.add_css_class("pd-status-pill")
+                if urg_low in ("critical", "urgent"):
+                    urg_pill.add_css_class("danger")
+                elif urg_low == "high":
+                    urg_pill.add_css_class("warn")
+                else:
+                    urg_pill.add_css_class("muted")
+                meta_row.append(urg_pill)
+
+                meta = Gtk.Label(label=src_txt)
+                meta.add_css_class("inbox-meta-lbl")
                 meta.set_halign(Gtk.Align.START)
                 meta.set_hexpand(True)
+                meta.set_ellipsize(Pango.EllipsizeMode.END)
+                meta.set_max_width_chars(28)
                 meta_row.append(meta)
 
                 b_dis = Gtk.Button(label="Dismiss")
-                b_dis.add_css_class("pill-btn")
+                b_dis.add_css_class("inbox-dismiss-btn")
                 def _on_dismiss(_btn, _cid=cid):
                     _btn.set_sensitive(False)
                     def _bg():
@@ -9571,28 +9787,33 @@ def _run_inbox_dropdown_popup() -> int:
                 item.append(meta_row)
 
                 t_lbl = Gtk.Label(label=ttl)
+                t_lbl.add_css_class("inbox-card-title")
                 t_lbl.set_wrap(True)
+                t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                 t_lbl.set_xalign(0.0)
-                t_lbl.set_max_width_chars(44)
+                t_lbl.set_max_width_chars(46)
                 item.append(t_lbl)
 
                 if summary:
-                    s_lbl = Gtk.Label(label=summary[:180])
-                    s_lbl.add_css_class("muted-lbl")
+                    s_lbl = Gtk.Label(label=summary)
+                    s_lbl.add_css_class("inbox-card-summary")
                     s_lbl.set_wrap(True)
+                    s_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
                     s_lbl.set_xalign(0.0)
-                    s_lbl.set_max_width_chars(46)
+                    s_lbl.set_max_width_chars(50)
                     item.append(s_lbl)
 
-                is_secret = (str(c.get("kind") or "").lower() == "secret") or bool(c.get("secret_key"))
+                sec_key = str(c.get("secret_key") or c.get("secret_name") or "").strip()
+                is_secret = (str(c.get("kind") or "").lower() == "secret") or bool(sec_key)
                 if is_secret:
                     sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                     pw_ent = Gtk.PasswordEntry()
+                    pw_ent.add_css_class("pd-entry")
                     pw_ent.set_show_peek_icon(True)
                     pw_ent.set_hexpand(True)
-                    pw_ent.set_property("placeholder-text", f"Enter {c.get('secret_key') or 'secret'}…")
+                    pw_ent.set_property("placeholder-text", f"Enter {sec_key or 'secret'}…")
                     b_store = Gtk.Button(label="Store")
-                    b_store.add_css_class("accent-btn")
+                    b_store.add_css_class("inbox-opt-primary")
 
                     def _on_store(_btn, _cid=cid, _ent=pw_ent):
                         val = _ent.get_text().strip()
@@ -9614,18 +9835,26 @@ def _run_inbox_dropdown_popup() -> int:
                     list_box.append(item)
                     continue
 
-                btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                opts = c.get("options") if isinstance(c.get("options"), list) else []
+                opts = [o for o in (c.get("options") if isinstance(c.get("options"), list) else []) if isinstance(o, dict)]
                 if opts:
-                    for opt in opts[:3]:
-                        if not isinstance(opt, dict):
-                            continue
+                    fb = Gtk.FlowBox()
+                    fb.set_selection_mode(Gtk.SelectionMode.NONE)
+                    fb.set_column_spacing(6)
+                    fb.set_row_spacing(6)
+                    fb.set_min_children_per_line(1)
+                    fb.set_max_children_per_line(3)
+                    fb.set_homogeneous(False)
+                    for opt in opts[:4]:
                         okey = str(opt.get("key") or opt.get("label") or "").strip()
                         olbl = str(opt.get("label") or okey).strip()
-                        if len(olbl) > 20:
-                            olbl = olbl[:19] + "…"
+                        if len(olbl) > 22:
+                            olbl = olbl[:21] + "…"
                         b = Gtk.Button(label=olbl)
-                        b.add_css_class("accent-btn" if opt.get("recommended") else "pill-btn")
+                        is_rec = bool(opt.get("recommended")) or (bool(default_key) and okey == default_key)
+                        b.add_css_class("inbox-opt-primary" if is_rec else "inbox-opt-btn")
+                        conseq = str(opt.get("consequence") or "").strip()
+                        if conseq:
+                            b.set_tooltip_text(conseq)
 
                         def _on_pick(_btn, _cid=cid, _k=okey):
                             _btn.set_sensitive(False)
@@ -9636,23 +9865,28 @@ def _run_inbox_dropdown_popup() -> int:
                             threading.Thread(target=_bg, daemon=True).start()
 
                         b.connect("clicked", _on_pick)
-                        btn_row.append(b)
+                        fb.append(b)
+                    item.append(fb)
                 else:
                     b_open = Gtk.Button(label="Handle in Decision Center ↗")
-                    b_open.add_css_class("accent-btn")
+                    b_open.add_css_class("inbox-opt-primary")
+                    b_open.set_halign(Gtk.Align.START)
                     b_open.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
-                    btn_row.append(b_open)
-                item.append(btn_row)
+                    item.append(b_open)
                 list_box.append(item)
 
         _render_cards(_fetch_cards())
 
         def _on_bg_click(_g, _n, x, y):
-            alloc = card.get_allocation()
-            if not (alloc.x <= x <= alloc.x + alloc.width and alloc.y <= y <= alloc.y + alloc.height):
-                a.quit()
+            ok, rect = card.compute_bounds(backdrop)
+            if ok:
+                bx, by = rect.origin.x, rect.origin.y
+                bw, bh = rect.size.width, rect.size.height
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return
+            a.quit()
 
-        bg_click = Gtk.GestureClick()
+        bg_click = Gtk.GestureClick.new()
         bg_click.connect("pressed", _on_bg_click)
         backdrop.add_controller(bg_click)
 

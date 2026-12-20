@@ -275,7 +275,7 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
     assert "set-ui hearth --open" in sm_txt
     assert "✿ Hearth" in sm_txt and "◈ AitherOS" in sm_txt and "▲ UprizeOS" in sm_txt and "✦ Zen Mode" in sm_txt
     assert "aitherium.com/os/?mode=overlay" in sm_txt
-    assert '"✿ Hearth"' in cc_txt and "✦ Zen Mode" in cc_txt
+    assert '"✿ HomeOS"' in cc_txt and "✦ Zen Mode" in cc_txt
     for surface_txt in (sm_txt, cc_txt, hw_html):
         assert "Living Overlay" not in surface_txt
         assert "Full aitherium.com/os Hologram" not in surface_txt
@@ -616,11 +616,11 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     assert prof_h["palette"]["primary"].lower() == "#f4a261"
     assert prof_h["bottom_pad"] == 0
 
-    # Stage 2: AitherOS (Pro · Expanded from Seed) — cyan #00e5ff, bottom_pad 64 clearing MMO hotbar
+    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 64 clearing MMO hotbar
     ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
-    assert prof_a["tier"] == "Pro"
+    assert prof_a["tier"] == "Command"
     assert prof_a["palette"]["primary"].lower() == "#00e5ff"
     assert prof_a["bottom_pad"] == 64
 
@@ -854,12 +854,12 @@ def test_drive_four_mode_shell_parity_and_self_heal(tmp_path: Path, monkeypatch)
     cfg_dir.mkdir(parents=True)
     (cfg_dir / "desktop.json").write_text(json.dumps({"ui_shell": "hearth", "layout_mode": "desktop"}), encoding="utf-8")
 
-    # Even if status reports stale os_brand="AitherOS", Hearth desktop.json overrides to ✿ Hearth!
+    # Even if status reports stale os_brand="AitherOS", Hearth desktop.json overrides to ✿ HomeOS!
     p_hearth = sm.awdive_pill_payload(
         status_data={"ok": True, "active": False, "os_brand": "AitherOS", "ui_shell": "hearth", "mode": "drive"},
         home=tmp_path,
     )
-    assert "Hearth" in p_hearth["brand"]
+    assert "HomeOS" in p_hearth["brand"]
     assert p_hearth["ui_shell"] == "hearth"
     assert p_hearth["class"] == "ready"
 
@@ -888,7 +888,7 @@ def test_drive_four_mode_shell_parity_and_self_heal(tmp_path: Path, monkeypatch)
     assert p_paused["class"] == "paused"
 
     p_off = sm.awdive_pill_payload(status_data={}, home=tmp_path)
-    assert p_off["class"] == "offline" and "Hearth" in p_off["brand"]
+    assert p_off["class"] == "offline" and "HomeOS" in p_off["brand"]
 
     # 2. aither-desktop build_awdive_theme_payload + _sync_awdive_theme + _check_and_heal_awdive
     ad = _load_mod("aither_desktop_drive_test", AITHER_DESKTOP)
