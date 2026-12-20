@@ -427,14 +427,31 @@ def is_portal_or_modal(c: Dict[str, Any]) -> bool:
 
 def is_shell_ignored_class(cls: str) -> bool:
     cl = str(cls or "").strip().lower()
+    if not cl:
+        return True
     return (
         cls in IGNORED_CLASSES
         or cl in IGNORED_CLASSES
         or cl.startswith("com.aitherium.awnix.osd")
+        or "aitherium.com__os" in cl
         or "__embed_taskbar" in cl
         or "__copilot_sidepanel" in cl
         or "__sidepanel.html" in cl
     )
+
+
+def is_transient_popup(c: Dict[str, Any]) -> bool:
+    """True for right-click context menus, tooltips, dropdowns, and unnamed XWayland popups."""
+    cls = str(c.get("class") or "").strip()
+    title = str(c.get("title") or "").strip()
+    init_title = str(c.get("initialTitle") or "").strip()
+    if not cls or (not title and not init_title):
+        return True
+    sz = c.get("size") or [0, 0]
+    w, h = int(sz[0] or 0), int(sz[1] or 0)
+    if c.get("xwayland") and (not title or (c.get("floating") and 0 < w < 260 and 0 < h < 220)):
+        return True
+    return False
 
 
 def is_stageable_window(c: Dict[str, Any]) -> bool:
@@ -445,6 +462,8 @@ def is_stageable_window(c: Dict[str, Any]) -> bool:
     if c.get("pinned"):
         return False
     if is_portal_or_modal(c):
+        return False
+    if is_transient_popup(c):
         return False
     cls = str(c.get("class") or "")
     if is_shell_ignored_class(cls):
@@ -887,12 +906,31 @@ def pair_window_onto_stage(addr: str) -> Dict[str, Any]:
 
 
 def cycle_staged_window(direction: int = 1) -> Dict[str, Any]:
-    """Swap active stage window with next (+1) or prev (-1) staged window on current workspace."""
+    """Swap active stage window with next (+1) or prev (-1) staged window on current workspace.
+
+    If no windows are parked in `special:stage-<ws>` but >=2 windows are active on stage
+    (e.g. a 2-up side-by-side pair), rotates focus & top z-order between them cleanly.
+    """
     aw_ws = hypr_json(["activeworkspace"]) or {}
     ws_id = int(aw_ws.get("id") or 1)
     clients = hypr_json(["clients"]) or []
-    _, staged_wins = collect_workspace_stage_state(ws_id, clients)
+    active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
     if not staged_wins:
+        if len(active_wins) >= 2:
+            aw = hypr_json(["activewindow"]) or {}
+            cur_addr = str(aw.get("address") or "")
+            addrs = [str(c["address"]) for c in active_wins]
+            idx = addrs.index(cur_addr) if cur_addr in addrs else 0
+            nxt_idx = (idx + (1 if direction >= 0 else -1)) % len(active_wins)
+            target = active_wins[nxt_idx]
+            taddr = str(target["address"])
+            hypr_batch([
+                f"dispatch focuswindow address:{taddr}",
+                f"dispatch alterzorder top,address:{taddr}",
+            ])
+            _, title = clean_app_label(str(target.get("class") or ""), str(target.get("title") or ""))
+            _osd("⇄ Stage Focus", title)
+            return {"ok": True, "active": [taddr], "staged_count": 0}
         return {"ok": False, "reason": "no_staged_windows"}
     target = staged_wins[0] if direction >= 0 else staged_wins[-1]
     res = stage_workspace(ws_id, focus_addr=str(target["address"]))
@@ -1410,6 +1448,21 @@ def _run_daemon() -> int:
     lock_fh.write(f"{os.getpid()}\n")
     lock_fh.flush()
 
+    # Wait briefly for Wayland compositor socket on early graphical-session boot so Gdk.Display never returns None
+    for _ in range(30):
+        wd = os.environ.get("WAYLAND_DISPLAY") or ""
+        if wd and (RUNTIME_DIR / wd).exists():
+            break
+        found_wd = ""
+        for cand in sorted(RUNTIME_DIR.glob("wayland-*")):
+            if not cand.name.endswith(".lock") and cand.is_socket():
+                found_wd = cand.name
+                break
+        if found_wd:
+            os.environ["WAYLAND_DISPLAY"] = found_wd
+            break
+        time.sleep(0.5)
+
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -1461,8 +1514,12 @@ def _run_daemon() -> int:
             stage_css = stage_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
         css = Gtk.CssProvider()
         css.load_from_data(stage_css.encode("utf-8"))
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            print("[awnix-stage] Gdk.Display.get_default() is None — exiting for systemd retry", flush=True)
+            os._exit(1)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            disp, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
         win = Gtk.ApplicationWindow(application=a)
@@ -1935,10 +1992,14 @@ def _run_daemon() -> int:
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
-                                    elif load_layout_mode() == "cascade" and not is_shell_ignored_class(ocls):
+                                    elif load_layout_mode() == "cascade" and ocls.strip() and otitle.strip() and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
                                                 time.sleep(0.10)
+                                                cls_list = hypr_json(["clients"]) or []
+                                                cur = next((c for c in cls_list if str(c.get("address") or "") == a), None)
+                                                if not cur or not is_stageable_window(cur):
+                                                    return
                                                 stage_workspace(focus_addr=a)
                                                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                                             threading.Thread(target=_stage_new, daemon=True).start()
