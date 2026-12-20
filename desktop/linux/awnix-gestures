@@ -3005,6 +3005,8 @@ def main() -> int:
     scrub_accum = 0.0
     layer_scrub_active = False
     layer_scrub_accum = 0.0
+    carry_4f_active = False
+    carry_4f_accum = 0.0
     hold_3f_ts = 0.0
     hold_3f_end_ts = 0.0
     hold_3f_dur = 0.0
@@ -3089,6 +3091,27 @@ def main() -> int:
                         _enqueue(lambda d=step_dir: cycle_window_layer(d))
                 elif not dwell_ok and not _is_mt_pinch_suppressed() and not _is_2f_drag_active():
                     swipe_minimizer.update(dx, dy, step_dy)
+            elif fingers >= 4 and not swipe_super_held:
+                # Continuous 4-finger horizontal drag: carry active app fluidly across desktops (1 -> 2 -> 3 -> 4)
+                mode_4f = str(load_config().get("swipe_4f_lr_mode") or "carry").strip().lower()
+                if mode_4f != "layers":
+                    if not carry_4f_active and abs(dx) >= 65.0 and abs(dx) > abs(dy) * 1.45:
+                        carry_4f_active = True
+                        step_d = 1 if dx > 0 else -1
+                        carry_4f_accum = 0.0
+                        _enqueue(lambda d=step_d: (
+                            _osd("→ Carry App Next Desktop" if d > 0 else "← Carry App Prev Desktop"),
+                            hypr_dispatch("movetoworkspace", "r+1" if d > 0 else "r-1"),
+                        ))
+                    elif carry_4f_active:
+                        carry_4f_accum += step_dx
+                        while abs(carry_4f_accum) >= 95.0:
+                            step_d = 1 if carry_4f_accum > 0 else -1
+                            carry_4f_accum -= step_d * 95.0
+                            _enqueue(lambda d=step_d: (
+                                _osd("→ Carry App Next Desktop" if d > 0 else "← Carry App Prev Desktop"),
+                                hypr_dispatch("movetoworkspace", "r+1" if d > 0 else "r-1"),
+                            ))
             continue
 
         m = SWIPE_END_RE.search(line)
@@ -3115,6 +3138,10 @@ def main() -> int:
                 hold_3f_ts = 0.0
                 hold_3f_end_ts = 0.0
                 hold_3f_dur = 0.0
+                last_fire = now
+            elif carry_4f_active:
+                carry_4f_active = False
+                carry_4f_accum = 0.0
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
                 swipe_minimizer.reset()
