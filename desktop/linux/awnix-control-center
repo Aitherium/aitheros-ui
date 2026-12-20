@@ -45,6 +45,9 @@ ANDROID_DOMAINS = ("fleet", "fairies", "local_ai", "system", "gaming")
 DOMAIN_TAB_MAP = {
     "fleet": "wifi",
     "network": "wifi",
+    "phone": "wifi",
+    "phonelink": "wifi",
+    "phone_link": "wifi",
     "fairies": "bluetooth",
     "local_ai": "audio",
     "local-ai": "audio",
@@ -2384,6 +2387,99 @@ def read_microsec_shield_fast(
     }
 
 
+_PHONELINK_MOD_CACHE: Optional[Any] = None
+
+
+def _load_phonelink_client() -> Optional[Any]:
+    global _PHONELINK_MOD_CACHE
+    if _PHONELINK_MOD_CACHE is not None:
+        return _PHONELINK_MOD_CACHE
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "bin" / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "share" / "awnix" / "awnix_phonelink_client.py",
+        Path("/usr/share/awnix/desktop/awnix_phonelink_client.py"),
+    ):
+        if cand.is_file():
+            try:
+                import importlib.util as _ilu_pl
+
+                spec = _ilu_pl.spec_from_file_location("awnix_phonelink_client_cc", str(cand))
+                if spec and spec.loader:
+                    mod = _ilu_pl.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _PHONELINK_MOD_CACHE = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _default_phone_link() -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "status": "offline",
+        "headline": "Virtual Phone Twin offline",
+        "model": "",
+        "deviceId": "",
+        "transport": "",
+        "lanAddrs": [],
+        "meshAddr": "",
+        "port": 47938,
+        "meshListening": False,
+        "mirrorState": "idle",
+        "capabilities": [],
+        "pinnedPhones": [],
+        "notificationsCount": 0,
+        "appsCount": 0,
+        "apps": [],
+    }
+
+
+def probe_phone_link_status() -> Dict[str, Any]:
+    """Fetch live Phone Link / Virtual Phone Twin status (+ synced apps when online)."""
+    pl = _load_phonelink_client()
+    if pl is None:
+        return _default_phone_link()
+    try:
+        st = pl.get_status(timeout=1.5)
+    except Exception:
+        return _default_phone_link()
+    out = dict(_default_phone_link())
+    if isinstance(st, dict):
+        out.update(st)
+    apps: List[Dict[str, Any]] = []
+    if out.get("ok"):
+        try:
+            ares = pl.get_apps(timeout=1.5)
+            if isinstance(ares, dict) and isinstance(ares.get("apps"), list):
+                apps = [a for a in ares["apps"] if isinstance(a, dict)]
+        except Exception:
+            apps = []
+    out["apps"] = apps
+    if apps and not out.get("appsCount"):
+        out["appsCount"] = len(apps)
+    return out
+
+
+def _decode_data_url_bytes(data_url: str) -> Optional[bytes]:
+    """Decode a data:image/*;base64,... or data:image/svg+xml,... URI into raw bytes."""
+    s = str(data_url or "").strip()
+    if not s.startswith("data:") or "," not in s:
+        return None
+    hdr, payload = s.split(",", 1)
+    try:
+        if ";base64" in hdr.lower():
+            import base64
+
+            return base64.b64decode(payload, validate=False)
+        import urllib.parse
+
+        return urllib.parse.unquote_to_bytes(payload)
+    except Exception:
+        return None
+
+
 def collect_live_telemetry() -> Dict[str, Any]:
     """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
     _ensure_wayland_hypr_env()
@@ -2548,6 +2644,7 @@ def collect_live_telemetry() -> Dict[str, Any]:
             "microsec": microsec,
         },
         "awdive": probe_awdive_status(),
+        "phone_link": probe_phone_link_status(),
         "mdm": mdm,
     }
 
@@ -2580,6 +2677,7 @@ def _default_telemetry() -> Dict[str, Any]:
             "os_brand": "",
             "port": 9452,
         },
+        "phone_link": _default_phone_link(),
         "mdm": {
             "policy": read_device_policy(),
             "mesh_target": read_mesh_target(),
@@ -3607,6 +3705,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "tz_status": "",
         "tz_busy": False,
         "tz_list": list_available_timezones(),
+        "phone_qr_open": False,
+        "phone_qr_data": None,
+        "phone_status_msg": "",
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -4661,6 +4762,311 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     pos_row.append(pb)
                 body_box.append(pos_row)
 
+                # Declarative Mesh Controller (Tailscale Auto-Rejoin · RPC Pool :50054 · Failover Standby)
+                _mc_mod = None
+                for _mc_cand in (
+                    Path(__file__).resolve().parent / "awnix_mesh_controller.py",
+                    Path.home() / ".local/bin/awnix_mesh_controller.py",
+                    Path.home() / ".local/share/awnix/awnix_mesh_controller.py",
+                    Path("/usr/share/awnix/desktop/awnix_mesh_controller.py"),
+                ):
+                    if _mc_cand.is_file():
+                        try:
+                            import importlib.util as _ilu_mc
+                            _sp_mc = _ilu_mc.spec_from_file_location("awnix_mesh_controller_cc", str(_mc_cand))
+                            if _sp_mc and _sp_mc.loader:
+                                _m_mc = _ilu_mc.module_from_spec(_sp_mc)
+                                _sp_mc.loader.exec_module(_m_mc)
+                                _mc_mod = _m_mc
+                                break
+                        except Exception:
+                            continue
+                if _mc_mod is not None:
+                    mc_pol = _mc_mod.load_policy()
+                    mc_st = _mc_mod.load_state()
+                    _section_lbl("MESH CONTROLLER (AUTO-RECOVERY)")
+
+                    def _apply_mc(upd: Dict[str, Any], do_reconcile: bool = True) -> None:
+                        _mc_mod.save_policy(upd)
+                        if do_reconcile:
+                            threading.Thread(
+                                target=lambda: (
+                                    _mc_mod.reconcile_mesh_controller(dry_run=False),
+                                    cache.refresh_async(),
+                                    GLib.idle_add(lambda: (_render_tab(), False)[1]),
+                                ),
+                                daemon=True,
+                            ).start()
+                        _render_tab()
+
+                    # Row 1: Auto-Rejoin + Reconcile Now
+                    mc_r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    rejoin_on = bool(mc_pol.get("tailscale_auto_rejoin", True))
+                    b_rej = Gtk.Button(label=f"Auto-Rejoin: {'ON' if rejoin_on else 'OFF'}")
+                    b_rej.add_css_class("cc-pill")
+                    if rejoin_on:
+                        b_rej.add_css_class("accent")
+                    b_rej.set_hexpand(True)
+                    b_rej.set_sensitive(not child_restricted)
+                    b_rej.set_tooltip_text("Automatically rejoin Tailscale when Headscale (hs.aitherium.com) returns")
+                    b_rej.connect("clicked", lambda _b, _cur=rejoin_on: _apply_mc({"tailscale_auto_rejoin": not _cur}))
+                    mc_r1.append(b_rej)
+
+                    b_rec = Gtk.Button(label="↻ Reconcile")
+                    b_rec.add_css_class("cc-pill")
+                    b_rec.set_sensitive(not child_restricted)
+                    b_rec.set_tooltip_text("Run one Mesh Controller reconcile pass now")
+                    b_rec.connect("clicked", lambda _b: _apply_mc({}, do_reconcile=True))
+                    mc_r1.append(b_rec)
+                    body_box.append(mc_r1)
+
+                    # Row 2: RPC Pool (:50054) Auto | On | Off
+                    mc_r2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    mc_r2.set_homogeneous(True)
+                    cur_rpc = str(mc_pol.get("rpc_pool_mode") or "auto")
+                    for r_id, r_lbl in (("auto", "RPC: Auto"), ("on", "RPC: On"), ("off", "RPC: Off")):
+                        rb = Gtk.Button(label=("● " if cur_rpc == r_id else "") + r_lbl)
+                        rb.add_css_class("cc-pill")
+                        if cur_rpc == r_id:
+                            rb.add_css_class("accent")
+                        rb.set_sensitive(not child_restricted)
+                        rb.set_tooltip_text("Manage awnix-rpc.service (:50054) automatically by mesh + VRAM headroom")
+                        rb.connect("clicked", lambda _b, _m=r_id: _apply_mc({"rpc_pool_mode": _m}))
+                        mc_r2.append(rb)
+                    body_box.append(mc_r2)
+
+                    # Row 3: Failover Standby (5 clones) Auto | Force On | Off
+                    mc_r3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    mc_r3.set_homogeneous(True)
+                    cur_sb = str(mc_pol.get("standby_failover_mode") or "auto")
+                    for s_id, s_lbl in (("auto", "Standby: Auto"), ("force_on", "Standby: Lock"), ("off", "Standby: Off")):
+                        sb_b = Gtk.Button(label=("● " if cur_sb == s_id else "") + s_lbl)
+                        sb_b.add_css_class("cc-pill")
+                        if cur_sb == s_id:
+                            sb_b.add_css_class("accent")
+                        sb_b.set_sensitive(not child_restricted)
+                        sb_b.set_tooltip_text("Auto fails over when primaries drop & sheds after grace; Lock pins standby ON (Mail :8205 untouched)")
+                        sb_b.connect("clicked", lambda _b, _m=s_id: _apply_mc({"standby_failover_mode": _m}))
+                        mc_r3.append(sb_b)
+                    body_box.append(mc_r3)
+
+                    last_ts = mc_st.get("last_reconcile_at")
+                    last_note = f"Last reconcile: {int(max(0, time.time() - float(last_ts)))}s ago" if last_ts else "Policy: ~/.aither/mesh-controller.json"
+                    mc_sub = Gtk.Label(label=f"Grace: {mc_pol.get('standby_return_grace_s', 90)}s · VRAM<{mc_pol.get('rpc_max_vram_pct', 60)}% · {last_note}")
+                    mc_sub.add_css_class("cc-sub")
+                    mc_sub.set_xalign(0.0)
+                    body_box.append(mc_sub)
+
+                # Phone Link / Virtual Phone Twin interactive quick card
+                pl_snap = snap.get("phone_link") if isinstance(snap.get("phone_link"), dict) else _default_phone_link()
+                pl_ok = bool(pl_snap.get("ok"))
+                pl_state = str(pl_snap.get("status") or "offline").strip().lower()
+                pl_connected = pl_ok and pl_state in ("connected", "linked", "mirroring", "virtual", "online", "paired")
+                pl_model = str(pl_snap.get("model") or "").strip()
+                pl_headline = str(pl_snap.get("headline") or "").strip() or (pl_model or ("Ready to Pair" if pl_ok else "Virtual Phone Twin Offline"))
+                pl_lan_addrs = [str(x) for x in (pl_snap.get("lanAddrs") or []) if str(x).strip()]
+                pl_mesh_addr = str(pl_snap.get("meshAddr") or "").strip()
+                pl_port = int(pl_snap.get("port") or 47938)
+                pl_endpoint = f"{pl_lan_addrs[0]}:{pl_port}" if pl_lan_addrs else (f"{pl_mesh_addr}:{pl_port}" if pl_mesh_addr else f":{pl_port}")
+                pl_notif_cnt = int(pl_snap.get("notificationsCount") or 0)
+                pl_apps = [a for a in (pl_snap.get("apps") or []) if isinstance(a, dict)]
+                pl_apps_cnt = int(pl_snap.get("appsCount") or len(pl_apps))
+
+                _section_lbl("PHONE LINK · VIRTUAL PHONE TWIN")
+                pl_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                pl_card.add_css_class("cc-active-card")
+                if not pl_connected:
+                    pl_card.add_css_class("offline")
+
+                pl_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                pl_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                pl_info.set_hexpand(True)
+                pl_title_txt = (
+                    pl_model if (pl_connected and pl_model and pl_model.lower() != "your phone")
+                    else pl_headline
+                )
+                pl_title = Gtk.Label(
+                    label=f"{'● ' if pl_connected else '○ '}{pl_title_txt}"
+                )
+                pl_title.add_css_class("cc-net-title")
+                pl_title.set_xalign(0.0)
+                pl_title.set_ellipsize(Pango.EllipsizeMode.END)
+                pl_meta_bits = [pl_state.upper(), pl_endpoint]
+                if pl_snap.get("meshListening") and pl_mesh_addr:
+                    pl_meta_bits.append(f"Mesh {pl_mesh_addr}")
+                pl_meta_bits.append(f"{pl_notif_cnt} notif" if pl_notif_cnt == 1 else f"{pl_notif_cnt} notifs")
+                if pl_apps_cnt:
+                    pl_meta_bits.append(f"{pl_apps_cnt} apps")
+                pl_sub = Gtk.Label(label=" · ".join(pl_meta_bits))
+                pl_sub.add_css_class("cc-net-meta")
+                pl_sub.set_xalign(0.0)
+                pl_sub.set_ellipsize(Pango.EllipsizeMode.END)
+                pl_info.append(pl_title)
+                pl_info.append(pl_sub)
+                pl_top.append(pl_info)
+
+                pl_notif_pill = Gtk.Label(label=f"🔔 {pl_notif_cnt}" if pl_notif_cnt else ("LIVE" if pl_connected else "PAIR"))
+                pl_notif_pill.add_css_class("cc-status-pill")
+                if not pl_connected:
+                    pl_notif_pill.add_css_class("warn" if pl_ok else "muted")
+                pl_notif_pill.set_valign(Gtk.Align.CENTER)
+                pl_top.append(pl_notif_pill)
+                pl_card.append(pl_top)
+
+                pl_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                b_open_twin = Gtk.Button(label="Open Virtual Phone Twin")
+                b_open_twin.add_css_class("cc-pill")
+                b_open_twin.add_css_class("accent")
+                b_open_twin.set_hexpand(True)
+
+                def _on_open_phone_twin(*_a: Any) -> None:
+                    def _bg() -> None:
+                        pl_mod = _load_phonelink_client()
+                        ok_open = False
+                        if pl_mod is not None:
+                            res = pl_mod.open_phone_twin()
+                            ok_open = bool(res.get("ok"))
+                        if not ok_open:
+                            _launch_detached([_resolve_bin("awdesk"), "phone", "open"])
+                    threading.Thread(target=_bg, daemon=True).start()
+                    _hide_window()
+
+                b_open_twin.connect("clicked", _on_open_phone_twin)
+                pl_btn_row.append(b_open_twin)
+
+                b_qr = Gtk.Button(label="Hide Pair QR" if state.get("phone_qr_open") else "Show Pair QR")
+                b_qr.add_css_class("cc-pill")
+                if state.get("phone_qr_open"):
+                    b_qr.add_css_class("accent")
+
+                def _fetch_qr_bg(refresh: bool = False) -> None:
+                    def _bg() -> None:
+                        pl_mod = _load_phonelink_client()
+                        qr = pl_mod.get_qr(refresh=refresh) if pl_mod is not None else {"ok": False, "error": "client unavailable"}
+                        GLib.idle_add(lambda: (state.update({"phone_qr_data": qr}), _render_tab(), False)[2])
+                    threading.Thread(target=_bg, daemon=True).start()
+
+                def _on_toggle_qr(*_a: Any) -> None:
+                    want = not bool(state.get("phone_qr_open"))
+                    state["phone_qr_open"] = want
+                    if want:
+                        _fetch_qr_bg(refresh=False)
+                    _render_tab()
+
+                b_qr.connect("clicked", _on_toggle_qr)
+                pl_btn_row.append(b_qr)
+                pl_card.append(pl_btn_row)
+
+                if state.get("phone_qr_open"):
+                    qr_data = state.get("phone_qr_data") if isinstance(state.get("phone_qr_data"), dict) else {}
+                    qr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                    qr_box.set_margin_top(4)
+                    qr_url = str(qr_data.get("qrDataUrl") or "")
+                    qr_bytes = _decode_data_url_bytes(qr_url) if qr_url else None
+                    if qr_bytes:
+                        try:
+                            import gi as _gi_qr
+                            _gi_qr.require_version("GdkPixbuf", "2.0")
+                            from gi.repository import GdkPixbuf as _GdkPixbuf
+                            ldr = _GdkPixbuf.PixbufLoader()
+                            ldr.write(qr_bytes)
+                            ldr.close()
+                            pb = ldr.get_pixbuf()
+                            if pb is not None:
+                                tex = Gdk.Texture.new_for_pixbuf(pb)
+                                pic = Gtk.Picture.new_for_paintable(tex)
+                                pic.set_size_request(156, 156)
+                                pic.set_halign(Gtk.Align.CENTER)
+                                pic.set_can_shrink(True)
+                                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                                qr_box.append(pic)
+                        except Exception:
+                            pass
+                    qr_code = str(qr_data.get("code") or "")
+                    qr_uri = str(qr_data.get("uri") or "")
+                    if qr_data.get("ok") and (qr_code or qr_uri):
+                        ql_code = Gtk.Label(label=f"Pair Code: {qr_code or 'Scan QR'} · {pl_endpoint}")
+                        ql_code.add_css_class("cc-net-title")
+                        ql_code.set_selectable(True)
+                        ql_code.set_xalign(0.0)
+                        qr_box.append(ql_code)
+                        if qr_uri:
+                            ql_uri = Gtk.Label(label=qr_uri)
+                            ql_uri.add_css_class("cc-sub")
+                            ql_uri.set_xalign(0.0)
+                            ql_uri.set_ellipsize(Pango.EllipsizeMode.END)
+                            ql_uri.set_selectable(True)
+                            qr_box.append(ql_uri)
+                    else:
+                        ql_err = Gtk.Label(label=str(qr_data.get("error") or "Fetching live pair QR from awdesk (:47931)…"))
+                        ql_err.add_css_class("cc-sub")
+                        ql_err.set_xalign(0.0)
+                        qr_box.append(ql_err)
+                    b_qr_ref = Gtk.Button(label="↻ Refresh Pair QR")
+                    b_qr_ref.add_css_class("cc-pill")
+                    b_qr_ref.connect("clicked", lambda *_: _fetch_qr_bg(refresh=True))
+                    qr_box.append(b_qr_ref)
+                    pl_card.append(qr_box)
+
+                if pl_apps:
+                    apps_hdr = Gtk.Label(label="SYNCED PHONE APPS (CLICK TO LAUNCH · RIGHT-CLICK TO PIN)")
+                    apps_hdr.add_css_class("cc-sub")
+                    apps_hdr.set_xalign(0.0)
+                    apps_hdr.set_margin_top(2)
+                    pl_card.append(apps_hdr)
+                    apps_fb = Gtk.FlowBox()
+                    apps_fb.set_selection_mode(Gtk.SelectionMode.NONE)
+                    apps_fb.set_column_spacing(5)
+                    apps_fb.set_row_spacing(5)
+                    apps_fb.set_min_children_per_line(2)
+                    apps_fb.set_max_children_per_line(3)
+                    apps_fb.set_homogeneous(True)
+                    for app_item in pl_apps[:6]:
+                        pkg = str(app_item.get("pkg") or "").strip()
+                        lbl = str(app_item.get("label") or pkg).strip()
+                        if not pkg:
+                            continue
+                        ab = Gtk.Button(label=lbl[:18] + ("…" if len(lbl) > 18 else ""))
+                        ab.add_css_class("cc-pill")
+                        ab.set_tooltip_text(f"Launch {lbl} ({pkg}) in Virtual Phone Twin · Right-click: Pin to Desktop")
+
+                        def _on_launch_papp(_b: Any, _pkg: str = pkg, _lbl: str = lbl) -> None:
+                            def _bg() -> None:
+                                pl_mod = _load_phonelink_client()
+                                if pl_mod is not None:
+                                    res = pl_mod.open_app(_pkg, open_panel=True)
+                                    if not res.get("ok"):
+                                        _launch_detached([_resolve_bin("awdesk"), "phone", "launch", _pkg])
+                                else:
+                                    _launch_detached([_resolve_bin("awdesk"), "phone", "launch", _pkg])
+                            threading.Thread(target=_bg, daemon=True).start()
+                            _hide_window()
+
+                        def _on_pin_papp(_g: Any, _n: int, _x: float, _y: float, _pkg: str = pkg, _lbl: str = lbl, _ico: str = str(app_item.get("iconB64") or "")) -> None:
+                            def _bg() -> None:
+                                pl_mod = _load_phonelink_client()
+                                if pl_mod is not None:
+                                    res = pl_mod.pin_desktop(_pkg, _lbl, _ico or None)
+                                    msg = f"Pinned {_lbl} to Desktop Launcher" if res.get("ok") else str(res.get("error") or "Pin failed")
+                                    GLib.idle_add(lambda: (state.update({"phone_status_msg": msg}), _render_tab(), False)[2])
+                            threading.Thread(target=_bg, daemon=True).start()
+
+                        ab.connect("clicked", _on_launch_papp)
+                        rc_pin = Gtk.GestureClick.new()
+                        rc_pin.set_button(3)
+                        rc_pin.connect("pressed", _on_pin_papp)
+                        ab.add_controller(rc_pin)
+                        apps_fb.append(ab)
+                    pl_card.append(apps_fb)
+
+                if state.get("phone_status_msg"):
+                    pl_msg_lbl = Gtk.Label(label=str(state["phone_status_msg"]))
+                    pl_msg_lbl.add_css_class("cc-sub")
+                    pl_msg_lbl.set_xalign(0.0)
+                    pl_card.append(pl_msg_lbl)
+
+                body_box.append(pl_card)
+
                 _section_lbl("LINK DEVICE / PAIR CODE & PC LINK")
                 pair_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 pair_entry = Gtk.Entry()
@@ -5165,7 +5571,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 ui_m_grid.set_column_spacing(6)
                 ui_m_grid.set_row_spacing(6)
                 for idx_m, (lbl_m, tip_m, is_act_m, cmd_m) in enumerate((
-                    ("✿ Hearth", "Home · Start with a seed — empty warm OLED canvas that grows only what you ask", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
+                    ("✿ HomeOS", "Hearth · Start with a seed — empty warm OLED canvas that grows only what you ask", cc_is_hearth and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]),
                     ("◈ AitherOS", "Expanded Command — same living seed shifting to cyan with MMO hotbar & rails", (not cc_is_uprize) and (not cc_is_hearth) and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]),
                     ("▲ UprizeOS", "Spatial · 3D Workspace — grows into UprizeOS 3D BeadSpace, Globe & Activity Rings", cc_is_uprize and (not cc_is_zen), [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]),
                     ("✦ Zen Mode", "Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay", cc_is_zen, [_resolve_bin("aither-desktop"), "set-layout", "zen"]),

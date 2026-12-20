@@ -44,6 +44,31 @@ AUTH_JSON = Path.home() / ".aither" / "auth.json"
 
 _ASSIST_LOCK = threading.Lock()
 _ACTIVE_ASSIST: Optional[Dict[str, Any]] = None
+_PHONELINK_MOD: Optional[Any] = None
+
+
+def _phonelink() -> Any:
+    """Lazy-load shared awnix_phonelink_client (stdlib, fail-soft)."""
+    global _PHONELINK_MOD
+    if _PHONELINK_MOD is not None:
+        return _PHONELINK_MOD
+    import importlib.util as _ilu
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "bin" / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "share" / "awnix" / "awnix_phonelink_client.py",
+    ):
+        if cand.is_file():
+            spec = _ilu.spec_from_file_location("awnix_phonelink_client_remote", str(cand))
+            if spec and spec.loader:
+                mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _PHONELINK_MOD = mod
+                return mod
+    import awnix_phonelink_client as mod  # type: ignore
+    _PHONELINK_MOD = mod
+    return mod
 
 _SECRET_RE = re.compile(
     r"(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._-]{12,})"
@@ -332,6 +357,7 @@ def collect_status() -> Dict[str, Any]:
             "port": 5900,
         },
         "support_assist": get_active_assist(),
+        "phone": _phonelink().get_status(),
     }
 
 
@@ -408,23 +434,47 @@ REMOTE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>◈ Aither Remote — Live Screen & Control</title>
+<title>◈ Aither Remote — Desktop Anywhere &amp; Virtual Phone Twin</title>
 <style>
-  :root{--bg:#07080B;--card:#0C0E13;--bd:#1E2532;--fg:#E2E8F0;--muted:#64748B;--cyan:#22D3EE;--red:#FB7185;--green:#4ADE80}
+  :root{--bg:#07080B;--card:#0C0E13;--card2:#10141D;--bd:#1E2532;--fg:#E2E8F0;--muted:#64748B;--cyan:#22D3EE;--red:#FB7185;--green:#4ADE80;--amber:#FBBF24}
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:var(--bg);color:var(--fg);font-family:Inter,system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
-  header{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap}
+  header{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap}
   .brand{font-weight:700;font-size:13px;letter-spacing:.4px;color:#F8FAFC}
-  .pill{font-family:"JetBrains Mono",monospace;font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--bd);background:#10141D;color:var(--muted)}
+  .pill{font-family:"JetBrains Mono",monospace;font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--bd);background:var(--card2);color:var(--muted)}
   .pill.ok{border-color:rgba(74,222,128,.4);color:var(--green)}
   .pill.cyan{border-color:rgba(34,211,238,.4);color:var(--cyan)}
-  .btn{background:#10141D;border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
+  .pill.warn{border-color:rgba(251,191,36,.4);color:var(--amber)}
+  .btn{background:var(--card2);border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
   .btn:hover{border-color:var(--cyan);color:#fff}
+  .btn.active,.btn.primary{border-color:rgba(34,211,238,.55);background:rgba(34,211,238,.14);color:var(--cyan)}
   .spacer{flex:1}
-  main{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;background:#030406}
+  main{flex:1;display:flex;overflow:hidden;position:relative;background:#030406}
+  #desktop-pane{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;min-width:0}
   #screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;border:1px solid #151A24;user-select:none}
+  #phone-pane{display:none;flex:1;overflow-y:auto;padding:16px 18px;background:var(--bg);border-left:1px solid var(--bd)}
+  body.mode-phone #desktop-pane{display:none}
+  body.mode-phone #phone-pane{display:block;border-left:none}
+  body.mode-split #desktop-pane{display:flex;flex:1.15}
+  body.mode-split #phone-pane{display:block;flex:0.85;max-width:560px}
+  .pgrid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .pcard{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:13px 15px}
+  .pk{font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);font-weight:700}
+  .pv{font-size:18px;font-weight:700;margin:4px 0 2px;color:#F8FAFC}
+  .psub{font-size:11.5px;color:#94A3B8}
+  .mono{font-family:"JetBrains Mono",monospace}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .wrap{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .app-grid{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));margin-top:10px}
+  .app-tile{background:var(--card2);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;display:flex;align-items:center;gap:8px}
+  .app-tile:hover{border-color:rgba(34,211,238,.45)}
+  .app-ic{width:28px;height:28px;border-radius:7px;background:#161C28;border:1px solid var(--bd);display:grid;place-items:center;font-size:11px;font-weight:700;flex-shrink:0;overflow:hidden}
+  .app-ic img{width:100%;height:100%;object-fit:cover}
+  .nav-bar{display:flex;gap:8px;justify-content:center;padding:8px;background:var(--card2);border:1px solid var(--bd);border-radius:9px;margin-top:10px}
+  .nav-bar .btn{min-width:92px}
   footer{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-top:1px solid var(--bd);flex-wrap:wrap}
-  input[type=text]{background:#07080B;border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:6px 10px;font-size:12px;font-family:"JetBrains Mono",monospace;flex:1;min-width:180px}
+  input[type=text]{background:#07080B;border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:6px 10px;font-size:12px;font-family:"JetBrains Mono",monospace;flex:1;min-width:160px}
+  input[type=text]:focus{outline:none;border-color:var(--cyan)}
 </style>
 </head>
 <body>
@@ -432,7 +482,11 @@ REMOTE_HTML = """<!doctype html>
   <span class="brand">◈ AITHER REMOTE</span>
   <span id="host-pill" class="pill cyan">connecting…</span>
   <span id="sun-pill" class="pill">Sunshine: …</span>
-  <a id="sun-link" class="btn" target="_blank" rel="noreferrer" href="#">Sunshine Web UI ↗</a>
+  <span id="phone-hdr-pill" class="pill">📱 Phone: …</span>
+  <button class="btn active" id="mode-desktop-btn" onclick="setMode('desktop')">◈ Desktop</button>
+  <button class="btn" id="mode-phone-btn" onclick="setMode('phone')">📱 Phone Twin</button>
+  <button class="btn" id="mode-split-btn" onclick="setMode('split')">◫ Split</button>
+  <a id="sun-link" class="btn" target="_blank" rel="noreferrer" href="#">Sunshine ↗</a>
   <span class="spacer"></span>
   <button class="btn" onclick="ws(1)">WS 1</button>
   <button class="btn" onclick="ws(2)">WS 2</button>
@@ -443,7 +497,80 @@ REMOTE_HTML = """<!doctype html>
   <button class="btn" onclick="toggleStream()" id="stream-btn">Pause Stream</button>
 </header>
 <main>
-  <img id="screen" src="/stream.mjpeg?fps=4&q=70" alt="Live screen"/>
+  <section id="desktop-pane">
+    <img id="screen" src="/stream.mjpeg?fps=4&q=70" alt="Live screen"/>
+  </section>
+  <section id="phone-pane">
+    <div class="pgrid">
+      <div class="pcard">
+        <div class="row">
+          <div>
+            <div class="pk">Virtual Phone Twin · Desktop Anywhere</div>
+            <div class="pv" id="ph-title">Checking Phone Twin…</div>
+            <div class="psub mono" id="ph-meta">—</div>
+          </div>
+          <span class="pill" id="ph-state-pill">○ offline</span>
+        </div>
+        <div class="wrap" style="margin-top:10px;">
+          <button class="btn primary" onclick="phOpenNative()">📱 Open on Desktop</button>
+          <button class="btn" onclick="phAction('mirror-start')">▶ Mirror</button>
+          <button class="btn" onclick="phAction('virtual-start')">▣ Virtual</button>
+          <button class="btn" onclick="phAction('mirror-stop')">■ Stop</button>
+          <button class="btn" onclick="setMode(currentMode==='split'?'phone':'split')" id="ph-desk-toggle">◫ Toggle Desktop View</button>
+          <button class="btn" onclick="refreshPhone(false)">↻</button>
+        </div>
+        <div class="nav-bar">
+          <button class="btn" onclick="phNav('back')">◀ Back</button>
+          <button class="btn" onclick="phNav('home')">● Home</button>
+          <button class="btn" onclick="phNav('recents')">▢ Recents</button>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <input type="text" id="ph-clip" placeholder="Push clipboard text directly to phone…" onkeydown="if(event.key==='Enter')phPushClip()"/>
+          <button class="btn" onclick="phPushClip()">Push to Phone</button>
+        </div>
+      </div>
+
+      <div class="pcard">
+        <div class="row">
+          <div>
+            <div class="pk">Zero-ADB QR Pairing · LAN :47938</div>
+            <div class="psub mono" id="ph-qr-sub">Scan from Android Aither Companion</div>
+          </div>
+          <button class="btn primary" onclick="loadPhoneQr(true)">↻ New QR</button>
+        </div>
+        <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+          <div id="ph-qr-box" style="width:142px;height:142px;border-radius:8px;border:1px solid var(--bd);background:#07080B;display:grid;place-items:center;overflow:hidden;flex-shrink:0;">
+            <span class="psub">Loading…</span>
+          </div>
+          <div style="flex:1;min-width:140px;">
+            <div class="pk">Pair Code</div>
+            <div class="pv mono" id="ph-qr-code" style="letter-spacing:2px;">—</div>
+            <div class="psub mono" id="ph-qr-addrs" style="word-break:break-all;">—</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="pcard" style="margin-top:12px;">
+      <div class="row">
+        <div class="pk">Phone App Drawer · Click to Open on Desktop/Phone</div>
+        <div class="wrap">
+          <input type="text" id="ph-search" style="min-width:180px;flex:0 1 240px;" placeholder="Filter phone apps…" oninput="renderPhApps()"/>
+          <span class="pill mono" id="ph-apps-cnt">0 apps</span>
+          <button class="btn" onclick="loadPhoneApps()">↻</button>
+        </div>
+      </div>
+      <div class="app-grid" id="ph-apps-grid"></div>
+    </div>
+
+    <div class="pcard" style="margin-top:12px;">
+      <div class="row" style="margin-bottom:8px;">
+        <div class="pk">Live Phone Notifications</div>
+        <button class="btn" onclick="loadPhoneNotifs()">↻ Refresh</button>
+      </div>
+      <div id="ph-notifs-box" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </section>
 </main>
 <footer>
   <input id="txt" type="text" placeholder="Type text or paste clipboard to remote active window (Enter to send)…" onkeydown="if(event.key==='Enter')sendText()"/>
@@ -456,10 +583,180 @@ REMOTE_HTML = """<!doctype html>
 const img = document.getElementById('screen');
 const msg = document.getElementById('status-msg');
 let streaming = true;
+let currentMode = (location.pathname.startsWith('/phone') || new URLSearchParams(location.search).get('mode') === 'phone') ? 'phone' : 'desktop';
+let phApps = [];
+let phAppsFiltered = [];
+let phNotifs = [];
 
+function esc(s){
+  return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
 async function post(url, body){
-  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{})});
   return r.json();
+}
+function setMode(mode){
+  currentMode = (mode === 'phone' || mode === 'split') ? mode : 'desktop';
+  document.body.classList.remove('mode-phone', 'mode-split');
+  if (currentMode === 'phone') document.body.classList.add('mode-phone');
+  if (currentMode === 'split') document.body.classList.add('mode-split');
+  document.getElementById('mode-desktop-btn').classList.toggle('active', currentMode === 'desktop');
+  document.getElementById('mode-phone-btn').classList.toggle('active', currentMode === 'phone');
+  document.getElementById('mode-split-btn').classList.toggle('active', currentMode === 'split');
+  const nextPath = currentMode === 'phone' ? '/phone' : '/';
+  if (location.pathname !== nextPath && !location.search.includes('assist=')) {
+    try { history.replaceState(null, '', nextPath); } catch(e){}
+  }
+  if (currentMode !== 'desktop') refreshPhone(false);
+}
+function renderPhoneStatus(p){
+  const st = String((p && p.status) || 'offline').toLowerCase();
+  const ok = !!(p && p.ok);
+  const conn = ok && ['connected','linked','mirroring','virtual','online','paired'].includes(st);
+  const hp = document.getElementById('phone-hdr-pill');
+  const nc = Number((p && p.notificationsCount) || 0);
+  hp.textContent = conn ? `📱 ${p.model || 'Phone'}${nc ? ' · ' + nc : ''}` : (ok ? '📱 Phone: ready' : '📱 Phone: offline');
+  hp.className = 'pill ' + (conn ? 'ok' : (ok ? 'cyan' : ''));
+  const niceModel = (conn && p && p.model && p.model.toLowerCase() !== 'your phone') ? p.model : '';
+  document.getElementById('ph-title').textContent = niceModel || (p && p.headline) || (ok ? 'Ready to pair' : 'Virtual Phone Twin offline');
+  const lan = (p && p.lanAddrs && p.lanAddrs[0]) ? `${p.lanAddrs[0]}:${p.port || 47938}` : `:${(p && p.port) || 47938}`;
+  const mesh = (p && p.meshAddr) ? ` · Mesh ${p.meshAddr}` : '';
+  document.getElementById('ph-meta').textContent = `LAN ${lan}${mesh} · mirror=${(p && p.mirrorState) || 'idle'} · ${nc} notifs · ${(p && p.appsCount) || 0} apps`;
+  const sp = document.getElementById('ph-state-pill');
+  sp.textContent = (conn ? '● ' : '○ ') + st.toUpperCase();
+  sp.className = 'pill ' + (conn ? 'ok' : (ok ? 'cyan' : 'warn'));
+}
+async function loadPhoneStatus(){
+  try{
+    const p = await fetch('/api/phone/status').then(r=>r.json());
+    renderPhoneStatus(p);
+  }catch(e){}
+}
+async function loadPhoneQr(refresh=false){
+  try{
+    const r = await fetch('/api/phone/qr', refresh ? {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'} : undefined);
+    const d = await r.json();
+    const box = document.getElementById('ph-qr-box');
+    if (d.ok && d.qrDataUrl) {
+      box.innerHTML = `<img src="${esc(d.qrDataUrl)}" alt="Pair QR" style="width:136px;height:136px;object-fit:contain;background:#fff;border-radius:6px;padding:3px;"/>`;
+    } else {
+      box.innerHTML = `<span class="psub" style="padding:8px;text-align:center;">${esc(d.error || 'Offline')}</span>`;
+    }
+    document.getElementById('ph-qr-code').textContent = d.code || '—';
+    const addrs = (d.lanAddrs || []).map(a => `${a}:${d.port || 47938}`);
+    if (d.meshAddr) addrs.push(`Mesh ${d.meshAddr}:${d.port || 47938}`);
+    document.getElementById('ph-qr-addrs').textContent = addrs.join(' · ') || '—';
+    document.getElementById('ph-qr-sub').textContent = d.deskName ? `${d.deskName} · zero-ADB pair` : 'Scan from Android Aither Companion';
+  }catch(e){}
+}
+function renderPhApps(){
+  const q = String((document.getElementById('ph-search')||{}).value||'').trim().toLowerCase();
+  phAppsFiltered = (q ? phApps.filter(a => (a.label||'').toLowerCase().includes(q) || (a.pkg||'').toLowerCase().includes(q)) : phApps).slice(0, 60);
+  document.getElementById('ph-apps-cnt').textContent = `${phAppsFiltered.length} / ${phApps.length} apps`;
+  const grid = document.getElementById('ph-apps-grid');
+  if (!phAppsFiltered.length) {
+    grid.innerHTML = `<div class="psub">${phApps.length ? 'No matching phone apps.' : 'No synced phone apps yet — pair via QR above.'}</div>`;
+    return;
+  }
+  grid.innerHTML = phAppsFiltered.map((a, i) => {
+    const ic = a.iconB64
+      ? `<img src="${esc(a.iconB64.startsWith('data:') ? a.iconB64 : ('data:image/png;base64,' + a.iconB64))}"/>`
+      : esc((a.label || a.pkg || '?').slice(0,2).toUpperCase());
+    return `<div class="app-tile">
+      <div class="app-ic">${ic}</div>
+      <div style="flex:1;min-width:0;">
+        <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(a.label || a.pkg)}</div>
+        <div class="psub mono" style="font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(a.pkg || '')}</div>
+      </div>
+      <button class="btn primary" style="padding:4px 7px;font-size:11px;" onclick="phOpenApp(${i})">Open</button>
+      <button class="btn" style="padding:4px 7px;font-size:11px;" onclick="phPinApp(${i})" title="Pin to Desktop">Pin</button>
+    </div>`;
+  }).join('');
+}
+async function loadPhoneApps(){
+  try{
+    const d = await fetch('/api/phone/apps').then(r=>r.json());
+    phApps = Array.isArray(d.apps) ? d.apps : [];
+    renderPhApps();
+  }catch(e){}
+}
+async function loadPhoneNotifs(){
+  try{
+    const d = await fetch('/api/phone/notifications').then(r=>r.json());
+    phNotifs = Array.isArray(d.notifications) ? d.notifications : [];
+    const box = document.getElementById('ph-notifs-box');
+    if (!phNotifs.length) {
+      box.innerHTML = `<div class="psub">${d.ok ? 'No active phone notifications.' : esc(d.error || 'Phone Twin offline')}</div>`;
+      return;
+    }
+    box.innerHTML = phNotifs.map((n, i) => {
+      const app = n.appLabel || n.appName || n.pkg || 'Phone';
+      return `<div class="pcard" style="padding:9px 11px;background:var(--card2);">
+        <div class="row">
+          <div style="flex:1;min-width:0;">
+            <div class="pk">${esc(app)}</div>
+            <div style="font-weight:600;font-size:12.5px;">${esc(n.title || app)}</div>
+            ${(n.text||n.body) ? `<div class="psub">${esc(n.text||n.body)}</div>` : ''}
+          </div>
+          <div class="wrap">
+            <button class="btn primary" style="padding:3px 8px;font-size:11px;" onclick="phNotifAct('notif-open',${i})">Open</button>
+            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="phNotifAct('notif-dismiss',${i})">Dismiss</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <input type="text" id="ph-r-${i}" placeholder="Reply…" onkeydown="if(event.key==='Enter')phNotifReply(${i})"/>
+          <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="phNotifReply(${i})">Reply</button>
+        </div>
+      </div>`;
+    }).join('');
+  }catch(e){}
+}
+async function phOpenNative(){
+  const r = await post('/api/phone/open', {});
+  msg.textContent = r.ok ? 'opened Virtual Phone Twin' : ('phone open: ' + (r.error || 'offline'));
+}
+async function phAction(action, extra){
+  const r = await post('/api/phone/action', Object.assign({action}, extra || {}));
+  msg.textContent = r.ok ? ('phone: ' + action) : ('phone error: ' + (r.error || 'offline'));
+  setTimeout(loadPhoneStatus, 350);
+}
+async function phNav(key){
+  await phAction('input', {type:'nav', key});
+}
+async function phPushClip(){
+  const el = document.getElementById('ph-clip');
+  if (!el || !el.value) return;
+  await phAction('clipboard-push', {text: el.value});
+  el.value = '';
+}
+async function phOpenApp(i){
+  const a = phAppsFiltered[i];
+  if (!a || !a.pkg) return;
+  const r = await post('/api/phone/app/open', {pkg: a.pkg, openPanel: true});
+  msg.textContent = r.ok ? ('launched ' + (a.label || a.pkg)) : ('launch failed: ' + (r.error || 'offline'));
+  if (r.ok && currentMode === 'phone') setMode('split');
+}
+async function phPinApp(i){
+  const a = phAppsFiltered[i];
+  if (!a || !a.pkg) return;
+  const r = await post('/api/phone/pin-desktop', {pkg: a.pkg, label: a.label || a.pkg, iconB64: a.iconB64 || ''});
+  msg.textContent = r.ok ? ('pinned ' + (a.label || a.pkg)) : ('pin failed: ' + (r.error || 'error'));
+}
+async function phNotifAct(action, i){
+  const n = phNotifs[i] || {};
+  await phAction(action, {id: n.id || n.key || '', key: n.key || n.id || '', pkg: n.pkg || ''});
+  setTimeout(loadPhoneNotifs, 350);
+}
+async function phNotifReply(i){
+  const el = document.getElementById('ph-r-' + i);
+  if (!el || !el.value.trim()) return;
+  const n = phNotifs[i] || {};
+  await phAction('notif-reply', {id: n.id || n.key || '', key: n.key || n.id || '', text: el.value.trim(), reply: el.value.trim()});
+  el.value = '';
+  setTimeout(loadPhoneNotifs, 350);
+}
+async function refreshPhone(refreshQr=false){
+  await Promise.all([loadPhoneStatus(), loadPhoneQr(refreshQr), loadPhoneApps(), loadPhoneNotifs()]);
 }
 async function refreshStatus(){
   try{
@@ -469,6 +766,7 @@ async function refreshStatus(){
     sp.textContent = s.sunshine.running ? 'Sunshine NVENC: LIVE (:47989)' : 'Sunshine: stopped';
     sp.className = 'pill ' + (s.sunshine.running ? 'ok' : '');
     document.getElementById('sun-link').href = s.sunshine.webui_url;
+    if (s.phone) renderPhoneStatus(s.phone);
   }catch(e){}
 }
 img.addEventListener('click', async (e)=>{
@@ -506,6 +804,7 @@ function toggleStream(){
   img.src = streaming ? '/stream.mjpeg?fps=4&q=70&t='+Date.now() : '/frame.jpg?q=80&t='+Date.now();
   document.getElementById('stream-btn').textContent = streaming ? 'Pause Stream' : 'Resume Stream';
 }
+setMode(currentMode);
 refreshStatus();
 setInterval(refreshStatus, 8000);
 </script>
@@ -565,7 +864,7 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if parsed.path in ("/", "/remote"):
+        if parsed.path in ("/", "/remote", "/phone"):
             raw = REMOTE_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -576,6 +875,23 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path in ("/health", "/api/status"):
             self._send_json(collect_status())
+            return
+
+        if parsed.path == "/api/phone/status":
+            self._send_json(_phonelink().get_status())
+            return
+
+        if parsed.path == "/api/phone/qr":
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            self._send_json(_phonelink().get_qr(refresh=refresh))
+            return
+
+        if parsed.path == "/api/phone/apps":
+            self._send_json(_phonelink().get_apps())
+            return
+
+        if parsed.path == "/api/phone/notifications":
+            self._send_json(_phonelink().get_notifications())
             return
 
         if parsed.path == "/api/assist/status":
@@ -680,6 +996,35 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
                 )
                 ok = r.returncode == 0
             self._send_json({"ok": ok, "length": len(text)})
+            return
+
+        if parsed.path == "/api/phone/qr":
+            self._send_json(_phonelink().get_qr(refresh=True))
+            return
+
+        if parsed.path == "/api/phone/open":
+            self._send_json(_phonelink().open_phone_twin(body if isinstance(body, dict) else {}))
+            return
+
+        if parsed.path == "/api/phone/app/open":
+            pkg = str((body if isinstance(body, dict) else {}).get("pkg") or "").strip()
+            open_panel = bool((body if isinstance(body, dict) else {}).get("openPanel", True))
+            self._send_json(_phonelink().open_app(pkg, open_panel=open_panel))
+            return
+
+        if parsed.path == "/api/phone/action":
+            bdict = body if isinstance(body, dict) else {}
+            act = str(bdict.get("action") or "").strip()
+            extra = {k: v for k, v in bdict.items() if k != "action"}
+            self._send_json(_phonelink().send_action(act, extra))
+            return
+
+        if parsed.path == "/api/phone/pin-desktop":
+            bdict = body if isinstance(body, dict) else {}
+            pkg = str(bdict.get("pkg") or "").strip()
+            label = str(bdict.get("label") or "").strip() or pkg
+            icon_b64 = bdict.get("iconB64") or bdict.get("icon_b64")
+            self._send_json(_phonelink().pin_desktop(pkg, label, icon_b64))
             return
 
         self._send_json({"ok": False, "error": "not found"}, 404)

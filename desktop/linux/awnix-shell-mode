@@ -162,7 +162,7 @@ AWCONNECT_EXT_DIR = (
 )
 AWCONNECT_PROFILE_DIR = Path.home() / ".config/chromium-awconnect"
 TASKBAR_CLASS = "chrome-aitherium.com__os_-Default"
-TASKBAR_URL = "https://aitherium.com/os/?mode=overlay&desk=1"
+TASKBAR_URL = "https://aitherium.com/os/?mode=overlay&desk=1&host=awnix"
 WIN_BRIDGE_PORT = 47935
 DEFAULT_LEFT_W = 248
 DEFAULT_RIGHT_W = 416
@@ -1008,7 +1008,7 @@ def _resolve_awdive_brand(
         else:
             brand = "✦ Zen Mode"
     elif ui_shell == "hearth":
-        brand = "✿ Hearth"
+        brand = "✿ HomeOS"
     elif ui_shell == "uprizeos":
         brand = "▲ UprizeOS"
     else:
@@ -1235,18 +1235,31 @@ def _invoke_awdive(action: str, prompt: str = "") -> int:
 
 
 def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    """Return Waybar JSON payload for custom/workspace ('◫ On This PC ▾' standalone, '◫ Aitherium ▾' / '◫ GargBot ▾' when signed in)."""
+    """Unified top-left OS Mode + Workspace button ('✿ HomeOS ▾' / '◈ AitherOS ▾' / '▲ UprizeOS ▾' / '✦ Zen ▾')."""
+    h = home or Path.home()
+    d_cfg = _read_json_dict(cfg_path or (h / ".config/awnix/desktop.json"))
+    raw_shell = str(d_cfg.get("ui_shell") or "aitheros").strip().lower()
+    raw_layout = str(d_cfg.get("layout_mode") or "command").strip().lower()
+    if raw_layout == "zen":
+        mode_glyph, mode_name = "✦", "Zen"
+    elif raw_shell in ("hearth", "family", "seed", "aither-hearth", "homeos"):
+        mode_glyph, mode_name = "✿", "HomeOS"
+    elif raw_shell in ("uprizeos", "uprize", "activity", "spatial"):
+        mode_glyph, mode_name = "▲", "UprizeOS"
+    else:
+        mode_glyph, mode_name = "◈", "AitherOS"
+
     ws = load_workspace_record(cfg_path=cfg_path, home=home)
     slug = str(ws.get("slug") or "local").strip().lower()
     tid = str(ws.get("tenant_id") or "").strip()
     is_standalone = bool(ws.get("standalone")) or (slug == "local" and not tid)
     if is_standalone:
         return {
-            "text": "◫ On This PC ▾",
+            "text": f"{mode_glyph} {mode_name} ▾",
             "class": "local",
             "tooltip": _pango_escape(
-                "Active Workspace: On This PC · Standalone (No cloud account)\n"
-                "Left-click: Switch Mode & Layout · Right-click: Control Center"
+                f"{mode_name} · On This PC (Standalone)\n"
+                "Left-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
             ),
             "workspace": "On This PC",
             "slug": "local",
@@ -1265,12 +1278,13 @@ def workspace_pill_payload(cfg_path: Optional[Path] = None, home: Optional[Path]
     display = "Aitherium" if is_platform else brand
     is_garg = slug == "garg" or "garg" in tid.lower() or display.lower() == "gargbot"
     cls = "garg" if is_garg else ("branded" if not is_platform else "ws")
+    label = mode_name if is_platform else f"{display}"
     return {
-        "text": f"◫ {display} ▾",
+        "text": f"{mode_glyph} {label} ▾",
         "class": cls,
         "tooltip": _pango_escape(
-            f"Active Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
-            "Left-click: Switch Workspace & Layout · Right-click: Control Center"
+            f"{mode_name} · Workspace: {display} ({tid}) · {portal.replace('https://', '')}\n"
+            "Left-click: Switch Mode & Workspace · Right-click: Palette · Middle: Radial"
         ),
         "workspace": display,
         "slug": slug,
@@ -2079,6 +2093,117 @@ button.pd-close-btn:hover {
 .pd-active-card.offline {
     border-left-color: rgba(245, 158, 11, 0.65);
 }
+.inbox-popover {
+    background-color: rgba(8, 11, 17, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 2px solid rgba(245, 158, 11, 0.85);
+    border-radius: 14px;
+    padding: 14px 15px 13px 15px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+}
+.inbox-item-card {
+    background-color: rgba(15, 19, 28, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-left: 3px solid rgba(0, 229, 255, 0.72);
+    border-radius: 10px;
+    padding: 10px 11px;
+}
+.inbox-item-card.urg-high {
+    border-left-color: rgba(245, 158, 11, 0.92);
+}
+.inbox-item-card.urg-crit {
+    border-left-color: rgba(248, 113, 113, 0.95);
+}
+.inbox-card-title {
+    color: #F8FAFC;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 12.5px;
+    font-weight: 700;
+}
+.inbox-card-summary {
+    color: #CBD5E1;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 400;
+}
+.inbox-meta-lbl {
+    color: #94A3B8;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+}
+button.inbox-toolbar-btn {
+    background-color: rgba(20, 25, 36, 0.96);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #CBD5E1;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.inbox-toolbar-btn:hover {
+    background-color: rgba(30, 38, 54, 0.98);
+    border-color: rgba(0, 229, 255, 0.48);
+    color: #FFFFFF;
+}
+button.inbox-dismiss-btn {
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 1px 7px;
+    min-height: 22px;
+    color: #94A3B8;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+}
+button.inbox-dismiss-btn:hover {
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.50);
+    color: #FCA5A5;
+}
+button.inbox-opt-btn {
+    background-color: rgba(24, 30, 44, 0.96);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #E2E8F0;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+}
+button.inbox-opt-btn:hover {
+    background-color: rgba(34, 43, 62, 0.98);
+    border-color: rgba(0, 229, 255, 0.52);
+    color: #FFFFFF;
+}
+button.inbox-opt-primary {
+    background-color: rgba(0, 229, 255, 0.16);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 26px;
+    color: #67E8F9;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+}
+button.inbox-opt-primary:hover {
+    background-color: rgba(0, 229, 255, 0.28);
+    border-color: #00E5FF;
+    color: #FFFFFF;
+}
 .pd-search-row {
     background-color: rgba(12, 14, 19, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.11);
@@ -2333,6 +2458,30 @@ button.mini-btn.pinned {
     color: #00E5FF;
     border-color: rgba(0, 229, 255, 0.55);
     background: rgba(0, 229, 255, 0.12);
+}
+button.phone-pill {
+    background: rgba(12, 16, 24, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    padding: 2px 8px;
+    color: #94A3B8;
+    font-size: 10px;
+    font-weight: 600;
+}
+button.phone-pill:hover {
+    background: rgba(0, 229, 255, 0.14);
+    border-color: rgba(0, 229, 255, 0.50);
+    color: #E0F2FE;
+}
+button.phone-pill.connected {
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.48);
+    color: #6EE7B7;
+}
+.phone-pop-box {
+    padding: 8px 10px;
+    background: rgba(9, 12, 18, 0.97);
+    border-radius: 10px;
 }
 button.primary-pill-legacy {
     background-color: rgba(255, 255, 255, 0.11);
@@ -2665,7 +2814,7 @@ def resolve_taskbar_url(cfg_path: Optional[Path] = None, home: Optional[Path] = 
         portal = str(brand.get("portal_url") or "").strip().rstrip("/")
         m = re.match(r"^(https://[a-z0-9-]+\.aitherium\.com)(?:/|$)", portal, flags=re.IGNORECASE)
         if m:
-            return f"{m.group(1)}/os/?mode=overlay&desk=1"
+            return f"{m.group(1)}/os/?mode=overlay&desk=1&host=awnix"
     return TASKBAR_URL
 
 
@@ -3080,13 +3229,175 @@ def _fetch_fleet_pulse() -> Dict[str, Any]:
     return {"error": "mission control offline", "hosts": []}
 
 
-def _init_gtk():
+_PHONELINK_MOD: Optional[Any] = None
+
+
+def _load_phonelink_client() -> Optional[Any]:
+    global _PHONELINK_MOD
+    if _PHONELINK_MOD is not None:
+        return _PHONELINK_MOD
+    import importlib.util as _ilu_pl
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "bin" / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "share" / "awnix" / "awnix_phonelink_client.py",
+        Path("/usr/share/awnix/desktop/awnix_phonelink_client.py"),
+    ):
+        if cand.is_file():
+            try:
+                spec = _ilu_pl.spec_from_file_location("awnix_phonelink_client_shell", str(cand))
+                if spec and spec.loader:
+                    mod = _ilu_pl.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _PHONELINK_MOD = mod
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def phone_twin_pill_payload(status: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return compact Phone Twin status pill payload for awcopilot right-rail & Waybar."""
+    pl = _load_phonelink_client()
+    st = status
+    if st is None:
+        st = pl.get_status(timeout=1.5) if pl is not None else {"ok": False, "status": "offline"}
+    if pl is not None and hasattr(pl, "format_phone_pill"):
+        pill = pl.format_phone_pill(st)
+    else:
+        nc = int((st or {}).get("notificationsCount") or 0)
+        connected = bool((st or {}).get("ok")) and str((st or {}).get("status") or "").lower() in (
+            "connected", "linked", "mirroring", "virtual", "online", "paired"
+        )
+        pill = {
+            "label": f"📱 Phone · {nc}" if (connected and nc > 0) else "📱 Phone",
+            "state": "connected" if connected else ("ready" if (st or {}).get("ok") else "offline"),
+            "tooltip": f"Virtual Phone Twin: {(st or {}).get('model') or (st or {}).get('headline') or 'offline'}\nNotifications: {nc}",
+            "addr": f":{(st or {}).get('port') or 47938}",
+            "connected": "true" if connected else "false",
+        }
+    return {
+        "text": pill["label"],
+        "label": pill["label"],
+        "class": pill["state"],
+        "state": pill["state"],
+        "tooltip": pill["tooltip"],
+        "addr": pill.get("addr", ""),
+        "connected": pill.get("connected") == "true",
+        "status": st,
+    }
+
+
+def _open_phone_twin_action(show_qr: bool = False) -> None:
+    """Open native Virtual Phone Twin via awdesk loopback bridge, with safe fallbacks."""
+    def _bg() -> None:
+        pl = _load_phonelink_client()
+        if show_qr:
+            _launch(f"{_lbin('awnix-control-center')} --show --tab wifi")
+            return
+        if pl is not None:
+            res = pl.open_phone_twin(timeout=1.5)
+            if res.get("ok"):
+                return
+        _launch(f"{_lbin('awdesk')} phone open")
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def _sync_wayland_display_env(runtime_dir: Optional[Path] = None) -> str:
+    """Discover active WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE sockets in XDG_RUNTIME_DIR."""
+    rt = runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    os.environ.setdefault("XDG_RUNTIME_DIR", str(rt))
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p for p in hypr_dir.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    cur_wd = str(os.environ.get("WAYLAND_DISPLAY") or "").strip()
+    if cur_wd:
+        if cur_wd.startswith("/") or (rt / cur_wd).exists():
+            return cur_wd
+    if rt.is_dir():
+        for cand in sorted(rt.glob("wayland-*")):
+            if cand.name.endswith(".lock"):
+                continue
+            if cand.exists():
+                os.environ["WAYLAND_DISPLAY"] = cand.name
+                return cand.name
+    return str(os.environ.get("DISPLAY") or "").strip()
+
+
+def _wait_for_gdk_display(
+    gdk_mod: Any,
+    gtk_mod: Optional[Any] = None,
+    *,
+    timeout_s: float = 30.0,
+    poll_s: float = 0.25,
+    sleep_fn: Any = time.sleep,
+    monotonic_fn: Any = time.monotonic,
+    runtime_dir: Optional[Path] = None,
+) -> Any:
+    """Wait cleanly up to timeout_s for Gdk.Display.get_default() to become non-None at boot."""
+    deadline = float(monotonic_fn()) + max(0.0, float(timeout_s))
+    while True:
+        _sync_wayland_display_env(runtime_dir=runtime_dir)
+        disp = gdk_mod.Display.get_default()
+        if disp is not None:
+            return disp
+        if gtk_mod is not None and hasattr(gtk_mod, "init_check"):
+            try:
+                gtk_mod.init_check()
+            except Exception:
+                pass
+            disp = gdk_mod.Display.get_default()
+            if disp is not None:
+                return disp
+        if hasattr(gdk_mod, "Display") and hasattr(gdk_mod.Display, "open"):
+            disp_name = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY") or None
+            if disp_name:
+                try:
+                    opened = gdk_mod.Display.open(disp_name)
+                    if opened is not None:
+                        return opened
+                except Exception:
+                    pass
+                disp = gdk_mod.Display.get_default()
+                if disp is not None:
+                    return disp
+        now = float(monotonic_fn())
+        if now >= deadline:
+            break
+        step = min(float(poll_s), max(0.0, deadline - now))
+        if step > 0:
+            sleep_fn(step)
+    raise RuntimeError(
+        f"GDK display unavailable after {timeout_s:.1f}s "
+        f"(WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY')!r}, DISPLAY={os.environ.get('DISPLAY')!r})"
+    )
+
+
+def _init_gtk(display_timeout_s: float = 30.0):
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
         pass
+
+    # At boot (systemd default.target before Hyprland binds wayland-*), wait cleanly for a live display socket.
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(display_timeout_s))
+    while not _sync_wayland_display_env():
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
@@ -3100,12 +3411,30 @@ def _init_gtk():
     except Exception:
         ls = None
 
+    remaining = max(0.0, deadline - time.monotonic())
+    display = _wait_for_gdk_display(Gdk, Gtk, timeout_s=remaining)
+
     brand_prof = load_brand_profile()
     css = Gtk.CssProvider()
     css.load_from_data(SHELL_CSS + render_darkglass_live_css(brand_prof) + render_brand_css_override(brand_prof))
     Gtk.StyleContext.add_provider_for_display(
-        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER
     )
+    dg_live = Path.home() / ".config/awnix/theme/darkglass-live.json"
+    _last_css_mtime = [dg_live.stat().st_mtime_ns if dg_live.is_file() else 0]
+
+    def _watch_shell_css() -> bool:
+        try:
+            mt = dg_live.stat().st_mtime_ns if dg_live.is_file() else 0
+            if mt and mt != _last_css_mtime[0]:
+                _last_css_mtime[0] = mt
+                bp = load_brand_profile()
+                css.load_from_data(SHELL_CSS + render_darkglass_live_css(bp) + render_brand_css_override(bp))
+        except Exception:
+            pass
+        return True
+
+    GLib.timeout_add(1200, _watch_shell_css)
     return Gtk, Gdk, GdkPixbuf, Gio, GLib, ls
 
 
@@ -3586,6 +3915,35 @@ def _run_left_rail() -> int:
             btn_row.append(cop_btn)
             btn_row.append(rol_btn)
         av_card.append(btn_row)
+
+        left_phone_btn = Gtk.Button(label="📱 Phone")
+        left_phone_btn.set_hexpand(True)
+        left_phone_btn.add_css_class("phone-pill")
+        left_phone_btn.set_tooltip_text("Virtual Phone Twin — Left-click: Open · Right-click: Pair QR")
+        left_phone_btn.connect("clicked", lambda *_: _open_phone_twin_action(show_qr=False))
+        left_phone_rc = Gtk.GestureClick.new()
+        left_phone_rc.set_button(3)
+        left_phone_rc.connect("pressed", lambda *_a: _open_phone_twin_action(show_qr=True))
+        left_phone_btn.add_controller(left_phone_rc)
+        av_card.append(left_phone_btn)
+
+        def _refresh_left_phone_pill() -> bool:
+            def _bg() -> None:
+                pill = phone_twin_pill_payload()
+                def _apply() -> bool:
+                    left_phone_btn.set_label(str(pill.get("label") or "📱 Phone"))
+                    left_phone_btn.set_tooltip_text(str(pill.get("tooltip") or "Virtual Phone Twin"))
+                    if pill.get("connected"):
+                        left_phone_btn.add_css_class("connected")
+                    else:
+                        left_phone_btn.remove_css_class("connected")
+                    return False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+            return True
+
+        GLib.idle_add(lambda: (_refresh_left_phone_pill(), False)[1])
+        GLib.timeout_add_seconds(12, _refresh_left_phone_pill)
         root.append(av_card)
 
         # User Hub (Account · Posture · Profile/Settings/Telemetry/Command) lives as a popup above the bottom-right user taskbar button (`awnix-shell-mode user-hub`).
@@ -4417,6 +4775,64 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         dot.set_xalign(0.0)
         dot.set_hexpand(True)
 
+        phone_btn = Gtk.Button(label="📱 Phone")
+        phone_btn.add_css_class("phone-pill")
+        phone_btn.set_tooltip_text("Virtual Phone Twin — Left-click: Open · Right-click: Phone Quick Menu")
+
+        phone_pop = Gtk.Popover()
+        phone_pop.set_parent(phone_btn)
+        phone_pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        phone_pop_box.add_css_class("phone-pop-box")
+        phone_pop_hdr = Gtk.Label(label="Virtual Phone Twin")
+        phone_pop_hdr.set_xalign(0.0)
+        phone_pop_box.append(phone_pop_hdr)
+        phone_pop_open = Gtk.Button(label="📱 Open Virtual Phone Twin")
+        phone_pop_open.add_css_class("mini-btn")
+        phone_pop_open.connect("clicked", lambda *_: (phone_pop.popdown(), _open_phone_twin_action(show_qr=False)))
+        phone_pop_box.append(phone_pop_open)
+        phone_pop_qr = Gtk.Button(label="⊞ Show Pair QR")
+        phone_pop_qr.add_css_class("mini-btn")
+        phone_pop_qr.connect("clicked", lambda *_: (phone_pop.popdown(), _open_phone_twin_action(show_qr=True)))
+        phone_pop_box.append(phone_pop_qr)
+        phone_pop_console = Gtk.Button(label="◈ Open Phone Console (:9444)")
+        phone_pop_console.add_css_class("mini-btn")
+        phone_pop_console.connect("clicked", lambda *_: (phone_pop.popdown(), _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9444/")))
+        phone_pop_box.append(phone_pop_console)
+        phone_pop_remote = Gtk.Button(label="↗ Desktop Anywhere Phone (:9449)")
+        phone_pop_remote.add_css_class("mini-btn")
+        phone_pop_remote.connect("clicked", lambda *_: (phone_pop.popdown(), _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9449/phone")))
+        phone_pop_box.append(phone_pop_remote)
+        phone_pop.set_child(phone_pop_box)
+
+        phone_btn.connect("clicked", lambda *_: _open_phone_twin_action(show_qr=False))
+        phone_rc = Gtk.GestureClick.new()
+        phone_rc.set_button(3)
+        phone_rc.connect("pressed", lambda *_a: phone_pop.popup())
+        phone_btn.add_controller(phone_rc)
+
+        def _refresh_right_phone_pill() -> bool:
+            def _bg() -> None:
+                pill = phone_twin_pill_payload()
+                def _apply() -> bool:
+                    phone_btn.set_label(str(pill.get("label") or "📱 Phone"))
+                    tip = str(pill.get("tooltip") or "Virtual Phone Twin")
+                    phone_btn.set_tooltip_text(tip)
+                    st_raw = pill.get("status") if isinstance(pill.get("status"), dict) else {}
+                    model = str(st_raw.get("model") or st_raw.get("headline") or pill.get("state") or "offline")
+                    nc = int(st_raw.get("notificationsCount") or 0)
+                    phone_pop_hdr.set_text(f"{model} · {nc} notif" if nc == 1 else f"{model} · {nc} notifs")
+                    if pill.get("connected"):
+                        phone_btn.add_css_class("connected")
+                    else:
+                        phone_btn.remove_css_class("connected")
+                    return False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True).start()
+            return True
+
+        GLib.idle_add(lambda: (_refresh_right_phone_pill(), False)[1])
+        GLib.timeout_add_seconds(10, _refresh_right_phone_pill)
+
         w_btn = Gtk.Button(label="⇔")
         w_btn.add_css_class("mini-btn")
         w_btn.set_tooltip_text("Cycle awcopilot width: 416px → 480px → 560px")
@@ -4431,6 +4847,7 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
         min_btn.set_tooltip_text("Minimize awcopilot to right edge (Super+Shift+C to reveal)")
 
         hdr.append(dot)
+        hdr.append(phone_btn)
         hdr.append(w_btn)
         hdr.append(pin_btn)
         hdr.append(min_btn)
@@ -4565,8 +4982,13 @@ def _run_right_awconnect_handle(start_open: bool = False) -> int:
             _cancel_right_hover_open()
 
         eclick = Gtk.GestureClick.new()
+        eclick.set_button(1)
         eclick.connect("pressed", _reveal_from_edge)
         edge_strip.add_controller(eclick)
+        erc = Gtk.GestureClick.new()
+        erc.set_button(3)
+        erc.connect("pressed", lambda *_a: _open_phone_twin_action(show_qr=False))
+        edge_strip.add_controller(erc)
         emotion = Gtk.EventControllerMotion.new()
         emotion.connect("enter", _on_edge_enter)
         emotion.connect("motion", _on_edge_motion)
@@ -4894,7 +5316,12 @@ def _run_bottom_dock() -> int:
         info = _taskbar_client_info()
         if not info:
             subprocess.Popen(
-                _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
+                _detached_launch_cmd([
+                    *_chromium_base_cmd(for_awconnect=False),
+                    "--force-dark-mode",
+                    "--enable-transparent-visuals",
+                    f"--app={taskbar_url}",
+                ]),
                 env=_hypr_env(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -4994,7 +5421,12 @@ def _run_bottom_dock() -> int:
                     info = None
             if not info:
                 subprocess.Popen(
-                    _detached_launch_cmd([*_chromium_base_cmd(for_awconnect=False), "--force-dark-mode", f"--app={taskbar_url}"]),
+                    _detached_launch_cmd([
+                        *_chromium_base_cmd(for_awconnect=False),
+                        "--force-dark-mode",
+                        "--enable-transparent-visuals",
+                        f"--app={taskbar_url}",
+                    ]),
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -5007,10 +5439,22 @@ def _run_bottom_dock() -> int:
             title = str(info.get("title") or "").strip()
             mon_name, mx, my, mw, mh = _get_monitor_rect()
 
-            is_open = (title == "Aither taskbar · open")
+            active_addr = ""
+            try:
+                aw_info = json.loads(_hyprctl("activewindow", "-j") or "{}")
+                active_addr = str(aw_info.get("address") or "")
+            except Exception:
+                pass
+            is_os_overlay = "aitherium.com__os" in str(info.get("class") or "").lower()
+            is_open = (title == "Aither taskbar · open") or (is_os_overlay and bool(addr) and active_addr == addr)
             left_r, top_h, _right_r, _bot_r = _get_monitor_reserved(mon_name)
             if is_open:
-                if not last_open or open_box[2] == 0:
+                if is_os_overlay:
+                    # Keep full width & flush bottom anchor so taskbar buttons NEVER jump away from cursor,
+                    # while giving Ai / Chat / Apps drawers 580px+ of headroom above the 52px bar.
+                    exp_h = min(640, max(380, mh - max(32, top_h) - 16))
+                    open_box = (mx, my + mh - exp_h, mw, exp_h)
+                elif not last_open or open_box[2] == 0:
                     cx: Optional[int] = None
                     try:
                         pos = _hyprctl("cursorpos").strip()
@@ -6395,9 +6839,94 @@ def _read_mem_pressure_brief() -> Dict[str, Any]:
     }
 
 
+def _read_cpu_usage() -> Tuple[int, float]:
+    """Return (cpu_pct, load_1m) via fast /proc/stat delta (zero sleep)."""
+    load1 = 0.0
+    try:
+        load1 = float(Path("/proc/loadavg").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        pass
+    cpu_pct = 0
+    try:
+        fields = [int(x) for x in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]]
+        idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
+        total = sum(fields)
+        cache_p = Path("/tmp/awnix-cpu-stat.json")
+        prev = _read_json_dict(cache_p)
+        pt = int(prev.get("t") or 0)
+        pi = int(prev.get("i") or 0)
+        try:
+            cache_p.write_text(json.dumps({"t": total, "i": idle}), encoding="utf-8")
+        except OSError:
+            pass
+        dt = total - pt
+        di = idle - pi
+        if pt > 0 and dt > 0:
+            cpu_pct = max(0, min(100, int(round(100.0 * (dt - di) / dt))))
+    except Exception:
+        pass
+    return (cpu_pct, load1)
+
+
+def _read_gpu_vram() -> Tuple[str, int, float, float, int]:
+    """Return (gpu_name, gpu_util_pct, vram_used_gib, vram_total_gib, gpu_temp_c)."""
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True, stderr=subprocess.DEVNULL, timeout=0.6,
+            ).strip().splitlines()
+            if out:
+                parts = [p.strip() for p in out[0].split(",")]
+                if len(parts) >= 5:
+                    name = parts[0].replace("NVIDIA GeForce ", "").replace("Laptop GPU", "").strip()
+                    util = int(float(parts[1])) if parts[1].replace(".", "", 1).isdigit() else 0
+                    u_gib = float(parts[2]) / 1024.0
+                    t_gib = float(parts[3]) / 1024.0
+                    g_tmp = int(float(parts[4])) if parts[4].replace(".", "", 1).isdigit() else 0
+                    return (name, util, u_gib, t_gib, g_tmp)
+        except Exception:
+            pass
+    # Fallback for AMD / sysfs DRM
+    try:
+        for card in sorted(Path("/sys/class/drm").glob("card*/device")):
+            u_f = card / "mem_info_vram_used"
+            t_f = card / "mem_info_vram_total"
+            if u_f.is_file() and t_f.is_file():
+                u_gib = int(u_f.read_text().strip()) / (1024 ** 3)
+                t_gib = int(t_f.read_text().strip()) / (1024 ** 3)
+                busy_f = card / "gpu_busy_percent"
+                util = int(busy_f.read_text().strip()) if busy_f.is_file() else 0
+                return ("GPU", util, u_gib, t_gib, 0)
+    except Exception:
+        pass
+    return ("", 0, 0.0, 0.0, 0)
+
+
+def _read_calm_brief() -> Tuple[bool, str]:
+    """Read Calm Mode state from awnix-calm state file if present."""
+    for p in (
+        Path.home() / ".local/state/awnix/calm-mode.json",
+        Path.home() / ".local/state/awnix/calm.json",
+    ):
+        d = _read_json_dict(p)
+        if d:
+            on = bool(d.get("enabled") or d.get("active") or d.get("calm"))
+            reason = str(d.get("reason") or ("smooth" if on else "off"))
+            return (on, reason)
+    return (False, "off")
+
+
 def sysops_pill_payload() -> Dict[str, str]:
-    """Unified Model Posture + Agent Stack + HW + Memory Guard + Pulse pill."""
+    """Unified CPU + RAM + GPU VRAM + Thermal + Calm Mode + aw* Living OS Spine pill."""
     used, tot, pct, temp_c = _read_hw_telemetry()
+    cpu_pct, load1 = _read_cpu_usage()
+    gpu_name, gpu_util, vram_u, vram_t, gpu_temp = _read_gpu_vram()
+    calm_on, calm_reason = _read_calm_brief()
     mem_p = _read_mem_pressure_brief()
     posture = _read_active_posture()
     m_up = _probe_tcp_port(10000)
@@ -6409,39 +6938,65 @@ def sysops_pill_payload() -> Dict[str, str]:
     pulse_ok, pulse_lbl = _probe_pulse_health()
     ts_inst, ts_up, ts_ip, ts_on, ts_tot = _read_tailscale_summary()
 
-    hw_s = f"{used:.1f}G {temp_c}°" if temp_c else f"{used:.1f}G"
-    heart = "♡" if pulse_ok else "♥"
+    peak_temp = max(int(temp_c or 0), int(gpu_temp or 0))
+    zram_pct = float(mem_p.get("zram_pct") or 0.0)
+    avail_pct = float(mem_p.get("avail_pct") or 100.0)
+    psi_full = float(mem_p.get("psi_full") or 0.0)
     p_lvl = str(mem_p.get("level") or "normal")
-    if pct >= 90 or temp_c >= 88 or (not a_up) or p_lvl == "hard":
+    vram_pct = int(round((vram_u / vram_t) * 100.0)) if vram_t > 0 else 0
+
+    # Only go RED (crit) on genuine danger — zram 100% alone with healthy free RAM & 0 PSI is amber (warn).
+    if pct >= 90 or peak_temp >= 88 or (not a_up) or vram_pct >= 94 or psi_full >= 5.0 or avail_pct < 12.0:
         cls = "crit"
-    elif pct >= 75 or temp_c >= 75 or (not m_up) or (not pulse_ok) or p_lvl == "soft":
+    elif pct >= 75 or peak_temp >= 75 or (not m_up) or (not pulse_ok) or p_lvl in ("soft", "hard") or calm_on or zram_pct >= 85:
         cls = "warn"
     else:
         cls = "ok"
+
+    exp_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix/sysops-expanded"
+    expanded = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
+
+    segs = [f"C {cpu_pct}%", f"R {used:.0f}G"]
+    if vram_t > 0:
+        segs.append(f"G {vram_u:.1f}G")
+    if peak_temp > 0:
+        segs[-1] = f"{segs[-1]} {peak_temp}°"
+    lead = "⚡" if calm_on else "󰚩"
+    z_tag = f" · z{zram_pct:.0f}%" if zram_pct >= 85 else ""
+    pill_text = f"{lead} {' · '.join(segs)}{z_tag}" if expanded else lead
+
     h_lbl = f":{h_port}" if h_port else ":8362/:10002"
     ts_line = (
         f"AitherMesh (Tailscale): {ts_ip} ({ts_on}/{ts_tot} peers online)\n"
         if ts_up
         else ("AitherMesh (Tailscale): Disconnected\n" if ts_inst else "")
     )
+    gpu_line = (
+        f"GPU ({gpu_name}): {gpu_util}% · VRAM {vram_u:.1f}/{vram_t:.1f} GiB ({vram_pct}%) · {gpu_temp}°C\n"
+        if vram_t > 0
+        else ""
+    )
+    calm_line = f"Calm Mode: {'on' if calm_on else 'off'} ({calm_reason}) · Load: {load1:.2f}\n"
     mem_guard_line = (
         f"MemGuard: {p_lvl.upper()} · Avail {mem_p['avail_pct']:.0f}% · "
-        f"zram {mem_p['zram_pct']:.0f}% · PSI {mem_p['psi_some']:.1f}/{mem_p['psi_full']:.1f} "
+        f"zram {zram_pct:.0f}% · PSI {mem_p['psi_some']:.1f}/{mem_p['psi_full']:.1f} "
         "(Super+Ctrl+Shift+Bksp: Hard Relief)\n"
     )
     tip = (
         f"aw* Living OS Spine · Posture: {posture} · Pulse: {pulse_lbl}\n"
-        f"RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {temp_c}°C\n"
+        f"CPU: {cpu_pct}% (load {load1:.2f}) · RAM: {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal: {peak_temp}°C\n"
+        f"{gpu_line}"
+        f"{calm_line}"
         f"{mem_guard_line}"
         f"{ts_line}"
         f"awzeal (:10000): {'UP' if m_up else 'DOWN'} · awdk/Agent (:10001): {'UP' if a_up else 'DOWN'} · "
         f"awharness ({h_lbl}): {'UP' if h_up else 'DOWN'}\n"
         f"awdive (:9452): {'UP' if dive_up else 'DOWN'} · Voice STT/TTS (:10004): {'UP' if stt_up else 'DOWN'} · "
         f"Mission Control (:9446): {'UP' if mc_up else 'DOWN'}\n"
-        "Left: aw* Spine & Launchers | Right: Open Mission Control"
+        "Left: Expand/Collapse | Middle: Toggle Calm Mode | Right: Spine & Mission Control"
     )
     return {
-        "text": f"󰚩 {hw_s} · {heart}",
+        "text": pill_text,
         "class": cls,
         "tooltip": _pango_escape(tip),
     }
@@ -6498,7 +7053,7 @@ def device_pill_payload() -> Dict[str, str]:
     bt_on, bt_cnt = _read_bt_summary()
     cap, st = _read_battery_info()
 
-    mesh_seg = f"◈ {ts_ip.split('.')[-1]}" if ts_up else ("◈ Off" if ts_inst else "")
+    mesh_seg = f"Mesh .{ts_ip.split('.')[-1]}" if ts_up else ("Mesh Off" if ts_inst else "")
     bt_seg = f"{(' ' + str(bt_cnt)) if bt_cnt else ''}" if bt_on else ""
     if cap >= 0:
         if st.lower() in ("charging", "full"):
@@ -9053,7 +9608,7 @@ def _run_workspace_menu_popup() -> int:
         act_verbs_opt = bool(d_cfg.get("activity_verbs_in_aitheros", False))
         ui_hdr = Gtk.Label()
         ui_hdr.set_xalign(0.0)
-        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ ZEN</span>")
+        ui_hdr.set_markup("<span foreground='#64748B' size='x-small' weight='bold'>DESKTOP MODES · HOME ↔ COMMAND ↔ SPATIAL ↔ ZEN</span>")
         card.append(ui_hdr)
 
         ui_grid = Gtk.Grid()
@@ -9064,7 +9619,7 @@ def _run_workspace_menu_popup() -> int:
         is_hearth_active = is_hearth_ui and (not is_zen)
         is_uprize_active = is_uprize_ui and (not is_zen)
 
-        btn_ui_hearth = Gtk.Button(label=("✓ " if is_hearth_active else "") + "✿ Hearth")
+        btn_ui_hearth = Gtk.Button(label=("✓ " if is_hearth_active else "") + "✿ HomeOS")
         btn_ui_hearth.set_tooltip_text("Home · Start with a seed — empty warm OLED canvas that grows only what you ask")
         btn_ui_hearth.add_css_class("primary-pill" if is_hearth_active else "user-action-btn")
         btn_ui_hearth.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui hearth --open"), a.quit()))
@@ -9224,6 +9779,419 @@ def _run_workspace_menu_popup() -> int:
     return 0
 
 
+def _format_decision_source(card: Dict[str, Any]) -> str:
+    """Extract a clean short 'agent · host' label from a decision card (never dump raw Python dicts)."""
+    src = card.get("source")
+    agent = ""
+    host = ""
+    if isinstance(src, dict):
+        agent = str(src.get("agent") or src.get("name") or "").strip()
+        host = str(src.get("host") or "").strip()
+    elif isinstance(src, str):
+        agent = src.strip()
+    if not agent:
+        raw_a = card.get("agent")
+        if isinstance(raw_a, str):
+            agent = raw_a.strip()
+    parts = [p for p in (agent or "aither", host) if p]
+    created = card.get("created_at")
+    if isinstance(created, (int, float)) and created > 1e9:
+        age = max(0, int(time.time() - float(created)))
+        if age < 60:
+            parts.append("now")
+        elif age < 3600:
+            parts.append(f"{age // 60}m")
+        elif age < 86400:
+            parts.append(f"{age // 3600}h")
+        else:
+            parts.append(f"{age // 86400}d")
+    return " · ".join(parts)
+
+
+def _clean_decision_text(text: str, max_len: int = 165) -> str:
+    """Normalize whitespace and clamp runaway float/token strings so card copy stays crisp."""
+    if not text:
+        return ""
+    s = re.sub(r"~?\$\d{10,}(?:\.\d+)?", "~est. cost", str(text))
+    s = re.sub(r"\d{18,}", "…", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def _run_inbox_dropdown_popup() -> int:
+    """Anchored Engineering Dark Glass Notifications & Decisions dropdown right under the Waybar bell."""
+    Gtk, Gdk, _GdkPixbuf, Gio, GLib, ls = _init_gtk()
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango  # type: ignore
+
+    inbox_pid_file = Path.home() / ".local/state/awnix/inbox-popup.pid"
+    inbox_pid_file.parent.mkdir(parents=True, exist_ok=True)
+    inbox_pid_file.write_text(str(os.getpid()))
+
+    app = Gtk.Application(
+        application_id=f"com.aitherium.awnix.shell.inbox.p{os.getpid()}",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _fetch_cards() -> List[Dict[str, Any]]:
+        for url in (
+            "http://127.0.0.1:9446/api/decisions",
+            "http://127.0.0.1:47931/decisions",
+        ):
+            try:
+                with urllib.request.urlopen(url, timeout=1.2) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                    items = data.get("decisions") if isinstance(data, dict) else data
+                    if isinstance(items, list):
+                        return [c for c in items if isinstance(c, dict)]
+            except Exception:
+                continue
+        return []
+
+    def _post_answer(cid: str, choice_key: str) -> bool:
+        qcid = urllib.parse.quote(str(cid), safe="")
+        payload = json.dumps({"key": choice_key, "choice": choice_key, "answer": choice_key}).encode("utf-8")
+        ok_any = False
+        for url in (
+            f"http://127.0.0.1:9446/api/decisions/{qcid}/answer",
+            f"http://127.0.0.1:47931/decisions/{qcid}/answer",
+        ):
+            try:
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=1.8) as resp:
+                    if 200 <= resp.status < 300:
+                        ok_any = True
+                        break
+            except Exception:
+                continue
+        subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return ok_any
+
+    def _on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title("AitherOS Notifications & Decisions")
+        win.set_decorated(False)
+        win.add_css_class("popup-transparent")
+
+        mon_name, mx, _my, mw, mh = _get_monitor_rect()
+        top_r = max(32, _get_top_reserved(mon_name))
+        cx = None
+        try:
+            pos = _hyprctl("cursorpos").strip()
+            if "," in pos:
+                px, py = [int(p.strip()) for p in pos.split(",", 1)]
+                if py <= top_r + 80:
+                    cx = px
+        except Exception:
+            pass
+        pop_w = min(444, max(360, mw - 32))
+        rmargin = compute_popup_right_margin(cx, mx, mw, pop_w, default=340)
+        rmargin = max(12, min(rmargin, max(12, mw - pop_w - 12)))
+
+        if ls is not None and ls.is_supported():
+            ls.init_for_window(win)
+            ls.set_namespace(win, "awnix-inbox-dropdown")
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_anchor(win, ls.Edge.TOP, True)
+            ls.set_anchor(win, ls.Edge.BOTTOM, True)
+            ls.set_anchor(win, ls.Edge.LEFT, True)
+            ls.set_anchor(win, ls.Edge.RIGHT, True)
+            ls.set_margin(win, ls.Edge.TOP, top_r)
+            ls.set_exclusive_zone(win, -1)
+            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        card.add_css_class("user-card")
+        card.add_css_class("inbox-popover")
+        card.set_size_request(pop_w, -1)
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.START)
+        card.set_margin_top(6)
+        card.set_margin_end(rmargin)
+
+        # Engineering Dark Glass Header
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        tl.set_hexpand(True)
+        kicker = Gtk.Label(label="◈ AITHER // INBOX")
+        kicker.add_css_class("pd-kicker")
+        kicker.set_xalign(0.0)
+        title_lbl = Gtk.Label(label="Notifications & Decisions")
+        title_lbl.add_css_class("pd-title")
+        title_lbl.set_xalign(0.0)
+        tl.append(kicker)
+        tl.append(title_lbl)
+        top_row.append(tl)
+
+        tr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tr.set_valign(Gtk.Align.START)
+        count_pill = Gtk.Label(label="0 OPEN")
+        count_pill.add_css_class("pd-status-pill")
+        btn_close = Gtk.Button(label="×")
+        btn_close.add_css_class("pd-close-btn")
+        btn_close.connect("clicked", lambda *_: a.quit())
+        tr.append(count_pill)
+        tr.append(btn_close)
+        top_row.append(tr)
+        card.append(top_row)
+
+        # Compact action bar
+        tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_mute = Gtk.Button(label="🔇 Mute Voice")
+        btn_mute.add_css_class("inbox-toolbar-btn")
+        btn_mute.set_hexpand(True)
+        btn_mute.connect("clicked", lambda *_: _launch(f"{_lbin('awnix-fairy-voice')} --toggle-mute"))
+        tools.append(btn_mute)
+
+        btn_clear = Gtk.Button(label="🧹 Clear Stale")
+        btn_clear.add_css_class("inbox-toolbar-btn")
+        btn_clear.set_hexpand(True)
+        def _on_clear_stale(*_):
+            btn_clear.set_sensitive(False)
+            def _bg():
+                try:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:9446/api/decisions/clear-stale",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=2.0).close()
+                except Exception:
+                    pass
+                subprocess.run(["pkill", "-RTMIN+12", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                fresh = _fetch_cards()
+                GLib.idle_add(lambda: (btn_clear.set_sensitive(True), _render_cards(fresh), False)[2])
+            threading.Thread(target=_bg, daemon=True).start()
+        btn_clear.connect("clicked", _on_clear_stale)
+        tools.append(btn_clear)
+
+        btn_full = Gtk.Button(label="Open Full ↗")
+        btn_full.add_css_class("inbox-toolbar-btn")
+        btn_full.set_hexpand(True)
+        btn_full.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+        tools.append(btn_full)
+        card.append(tools)
+
+        div = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        div.add_css_class("pd-divider")
+        card.append(div)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        inner_w = pop_w - 32
+        sc.set_min_content_width(inner_w)
+        sc.set_max_content_width(inner_w)
+        sc.set_propagate_natural_width(False)
+        sc.set_max_content_height(min(620, max(340, mh - top_r - 150)))
+        sc.set_propagate_natural_height(True)
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        list_box.set_size_request(inner_w, -1)
+        sc.set_child(list_box)
+        card.append(sc)
+
+        def _render_cards(cards: List[Dict[str, Any]]) -> None:
+            child = list_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                list_box.remove(child)
+                child = nxt
+
+            for cls in ("warn", "danger", "muted"):
+                count_pill.remove_css_class(cls)
+            if not cards:
+                count_pill.set_text("✓ CLEAR")
+                empty = Gtk.Label(label="All clear — no pending decisions.")
+                empty.add_css_class("inbox-card-summary")
+                empty.set_margin_top(16)
+                empty.set_margin_bottom(16)
+                list_box.append(empty)
+                return
+
+            has_crit = any(str(c.get("urgency") or "").lower() in ("critical", "urgent") for c in cards)
+            count_pill.set_text(f"● {len(cards)} OPEN")
+            count_pill.add_css_class("danger" if has_crit else "warn")
+
+            for c in cards[:12]:
+                cid = str(c.get("id") or "")
+                ttl = _clean_decision_text(str(c.get("title") or "Pending Decision"), max_len=96)
+                summary = _clean_decision_text(str(c.get("summary") or c.get("detail") or ""), max_len=165)
+                urg_low = str(c.get("urgency") or "normal").strip().lower()
+                urg_txt = urg_low.upper()
+                src_txt = _format_decision_source(c)
+                default_key = str(c.get("default_key") or "").strip()
+
+                item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                item.add_css_class("inbox-item-card")
+                if urg_low in ("critical", "urgent"):
+                    item.add_css_class("urg-crit")
+                elif urg_low == "high":
+                    item.add_css_class("urg-high")
+
+                # Card top metadata row: urgency pill + clean agent/host + Dismiss button
+                meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                urg_pill = Gtk.Label(label=urg_txt)
+                urg_pill.add_css_class("pd-status-pill")
+                if urg_low in ("critical", "urgent"):
+                    urg_pill.add_css_class("danger")
+                elif urg_low == "high":
+                    urg_pill.add_css_class("warn")
+                else:
+                    urg_pill.add_css_class("muted")
+                meta_row.append(urg_pill)
+
+                meta = Gtk.Label(label=src_txt)
+                meta.add_css_class("inbox-meta-lbl")
+                meta.set_halign(Gtk.Align.START)
+                meta.set_hexpand(True)
+                meta.set_ellipsize(Pango.EllipsizeMode.END)
+                meta.set_max_width_chars(28)
+                meta_row.append(meta)
+
+                b_dis = Gtk.Button(label="Dismiss")
+                b_dis.add_css_class("inbox-dismiss-btn")
+                def _on_dismiss(_btn, _cid=cid):
+                    _btn.set_sensitive(False)
+                    def _bg():
+                        _post_answer(_cid, "dismiss")
+                        fresh = _fetch_cards()
+                        GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                    threading.Thread(target=_bg, daemon=True).start()
+                b_dis.connect("clicked", _on_dismiss)
+                meta_row.append(b_dis)
+                item.append(meta_row)
+
+                t_lbl = Gtk.Label(label=ttl)
+                t_lbl.add_css_class("inbox-card-title")
+                t_lbl.set_wrap(True)
+                t_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                t_lbl.set_xalign(0.0)
+                t_lbl.set_max_width_chars(46)
+                item.append(t_lbl)
+
+                if summary:
+                    s_lbl = Gtk.Label(label=summary)
+                    s_lbl.add_css_class("inbox-card-summary")
+                    s_lbl.set_wrap(True)
+                    s_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    s_lbl.set_xalign(0.0)
+                    s_lbl.set_max_width_chars(50)
+                    item.append(s_lbl)
+
+                sec_key = str(c.get("secret_key") or c.get("secret_name") or "").strip()
+                is_secret = (str(c.get("kind") or "").lower() == "secret") or bool(sec_key)
+                if is_secret:
+                    sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    pw_ent = Gtk.PasswordEntry()
+                    pw_ent.add_css_class("pd-entry")
+                    pw_ent.set_show_peek_icon(True)
+                    pw_ent.set_hexpand(True)
+                    pw_ent.set_property("placeholder-text", f"Enter {sec_key or 'secret'}…")
+                    b_store = Gtk.Button(label="Store")
+                    b_store.add_css_class("inbox-opt-primary")
+
+                    def _on_store(_btn, _cid=cid, _ent=pw_ent):
+                        val = _ent.get_text().strip()
+                        if not val:
+                            return
+                        _btn.set_sensitive(False)
+                        _ent.set_text("")
+                        def _bg():
+                            _post_answer(_cid, val)
+                            fresh = _fetch_cards()
+                            GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                        threading.Thread(target=_bg, daemon=True).start()
+
+                    b_store.connect("clicked", _on_store)
+                    pw_ent.connect("activate", lambda _e, _b=b_store: _b.emit("clicked"))
+                    sec_row.append(pw_ent)
+                    sec_row.append(b_store)
+                    item.append(sec_row)
+                    list_box.append(item)
+                    continue
+
+                opts = [o for o in (c.get("options") if isinstance(c.get("options"), list) else []) if isinstance(o, dict)]
+                if opts:
+                    fb = Gtk.FlowBox()
+                    fb.set_selection_mode(Gtk.SelectionMode.NONE)
+                    fb.set_column_spacing(6)
+                    fb.set_row_spacing(6)
+                    fb.set_min_children_per_line(1)
+                    fb.set_max_children_per_line(3)
+                    fb.set_homogeneous(False)
+                    for opt in opts[:4]:
+                        okey = str(opt.get("key") or opt.get("label") or "").strip()
+                        olbl = str(opt.get("label") or okey).strip()
+                        if len(olbl) > 22:
+                            olbl = olbl[:21] + "…"
+                        b = Gtk.Button(label=olbl)
+                        is_rec = bool(opt.get("recommended")) or (bool(default_key) and okey == default_key)
+                        b.add_css_class("inbox-opt-primary" if is_rec else "inbox-opt-btn")
+                        conseq = str(opt.get("consequence") or "").strip()
+                        if conseq:
+                            b.set_tooltip_text(conseq)
+
+                        def _on_pick(_btn, _cid=cid, _k=okey):
+                            _btn.set_sensitive(False)
+                            def _bg():
+                                _post_answer(_cid, _k)
+                                fresh = _fetch_cards()
+                                GLib.idle_add(lambda: (_render_cards(fresh), False)[1])
+                            threading.Thread(target=_bg, daemon=True).start()
+
+                        b.connect("clicked", _on_pick)
+                        fb.append(b)
+                    item.append(fb)
+                else:
+                    b_open = Gtk.Button(label="Handle in Decision Center ↗")
+                    b_open.add_css_class("inbox-opt-primary")
+                    b_open.set_halign(Gtk.Align.START)
+                    b_open.connect("clicked", lambda *_: (_launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions"), a.quit()))
+                    item.append(b_open)
+                list_box.append(item)
+
+        _render_cards(_fetch_cards())
+
+        def _on_bg_click(_g, _n, x, y):
+            ok, rect = card.compute_bounds(backdrop)
+            if ok:
+                bx, by = rect.origin.x, rect.origin.y
+                bw, bh = rect.size.width, rect.size.height
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    return
+            a.quit()
+
+        bg_click = Gtk.GestureClick.new()
+        bg_click.connect("pressed", _on_bg_click)
+        backdrop.add_controller(bg_click)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", lambda _c, kv, _kc, _st: (a.quit(), True)[1] if kv == Gdk.KEY_Escape else False)
+        win.add_controller(key_ctrl)
+
+        backdrop.append(card)
+        win.set_child(backdrop)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        return int(app.run([]))
+    finally:
+        try:
+            if inbox_pid_file.is_file() and inbox_pid_file.read_text().strip() == str(os.getpid()):
+                inbox_pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+
 def main(argv: List[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else "toggle"
     if cmd == "--self-test":
@@ -9304,6 +10272,15 @@ def main(argv: List[str]) -> int:
     if cmd == "awdive-pill":
         print(json.dumps(awdive_pill_payload()))
         return 0
+    if cmd == "phone-pill":
+        print(json.dumps(phone_twin_pill_payload()))
+        return 0
+    if cmd == "phone-open":
+        pl = _load_phonelink_client()
+        if pl is not None and pl.open_phone_twin(timeout=1.5).get("ok"):
+            return 0
+        _launch(f"{_lbin('awdesk')} phone open")
+        return 0
     if cmd == "recording-pill":
         print(json.dumps(recording_pill_payload()))
         return 0
@@ -9379,8 +10356,21 @@ def main(argv: List[str]) -> int:
         return 0
     if cmd in ("fleet", "fleet-drop", "pulse"):
         return _toggle_pulse_dropdown()
+    if cmd == "sysops-toggle":
+        exp_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix/sysops-expanded"
+        exp_file.parent.mkdir(parents=True, exist_ok=True)
+        cur = exp_file.is_file() and exp_file.read_text(encoding="utf-8").strip() == "1"
+        exp_file.write_text("0" if cur else "1", encoding="utf-8")
+        subprocess.run(["pkill", "-RTMIN+9", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return 0
+    if cmd == "--inbox-dropdown":
+        return _run_inbox_dropdown_popup()
     if cmd in ("decisions", "inbox"):
-        _launch(f"{_lbin('awnix-open-app')} http://127.0.0.1:9446/decisions")
+        inbox_pid_file = Path.home() / ".local/state/awnix/inbox-popup.pid"
+        if _pid_alive(inbox_pid_file):
+            _kill_pidfile(inbox_pid_file)
+            return 0
+        _spawn_self("--inbox-dropdown")
         return 0
     if cmd == "left-mode":
         sub = (argv[2] if len(argv) > 2 else "toggle").strip().lower()

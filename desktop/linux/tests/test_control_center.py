@@ -581,6 +581,57 @@ def test_dark_glass_theme_wifi_recovery_and_no_gtk4_password_entry_bug(tmp_path)
     assert kms == ["wpa-psk", "sae"]
 
 
+def test_phone_link_telemetry_and_ui_sync():
+    cc = _load_cc()
+    assert cc.DOMAIN_TAB_MAP["phone"] == "wifi"
+    assert cc.DOMAIN_TAB_MAP["phonelink"] == "wifi"
+
+    default_snap = cc._default_telemetry()
+    assert "phone_link" in default_snap
+    assert default_snap["phone_link"]["status"] == "offline"
+    assert default_snap["phone_link"]["port"] == 47938
+
+    class FakePL:
+        def get_status(self, timeout=1.5):
+            return {
+                "ok": True,
+                "status": "connected",
+                "headline": "Pixel 9 Pro",
+                "model": "Pixel 9 Pro",
+                "lanAddrs": ["192.168.1.44"],
+                "meshAddr": "100.64.0.3",
+                "port": 47938,
+                "meshListening": True,
+                "notificationsCount": 2,
+                "appsCount": 2,
+            }
+
+        def get_apps(self, timeout=1.5):
+            return {
+                "ok": True,
+                "apps": [
+                    {"pkg": "com.whatsapp", "label": "WhatsApp", "category": "social"},
+                    {"pkg": "com.spotify.music", "label": "Spotify", "category": "media"},
+                ],
+            }
+
+    with mock.patch.object(cc, "_load_phonelink_client", return_value=FakePL()):
+        pl = cc.probe_phone_link_status()
+    assert pl["ok"] is True
+    assert pl["model"] == "Pixel 9 Pro"
+    assert pl["notificationsCount"] == 2
+    assert len(pl["apps"]) == 2
+
+    raw_svg = cc._decode_data_url_bytes("data:image/svg+xml;base64,PHN2Zy8+")
+    assert raw_svg == b"<svg/>"
+
+    src = CC_BIN.read_text(encoding="utf-8")
+    assert "PHONE LINK · VIRTUAL PHONE TWIN" in src
+    assert "Open Virtual Phone Twin" in src
+    assert "Show Pair QR" in src
+
+
+
 
 
 

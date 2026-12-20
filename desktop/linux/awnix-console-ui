@@ -91,6 +91,31 @@ TRACKED_USER_UNITS = [
 ]
 
 SSL_NO_VERIFY = ssl._create_unverified_context()
+_PHONELINK_CLIENT: Optional[Any] = None
+
+
+def _phonelink() -> Any:
+    """Lazy-load shared awnix_phonelink_client (stdlib, fail-soft)."""
+    global _PHONELINK_CLIENT
+    if _PHONELINK_CLIENT is not None:
+        return _PHONELINK_CLIENT
+    import importlib.util as _ilu
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "bin" / "awnix_phonelink_client.py",
+        Path.home() / ".local" / "share" / "awnix" / "awnix_phonelink_client.py",
+    ):
+        if cand.is_file():
+            spec = _ilu.spec_from_file_location("awnix_phonelink_client_console", str(cand))
+            if spec and spec.loader:
+                mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _PHONELINK_CLIENT = mod
+                return mod
+    import awnix_phonelink_client as mod  # type: ignore
+    _PHONELINK_CLIENT = mod
+    return mod
 
 
 def _read_token() -> str:
@@ -617,6 +642,7 @@ pre.json {
       </div>
     </div>
     <button class="nav-btn active" data-tab="overview"><span class="ni">◈</span> Overview</button>
+    <button class="nav-btn" data-tab="phone"><span class="ni">📱</span> Phone Twin <span class="pill" id="nav-phone-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;">—</span></button>
     <button class="nav-btn" data-tab="pulse"><span class="ni">●</span> Fleet Pulse</button>
     <button class="nav-btn" data-tab="tunnel"><span class="ni">⇄</span> Tunnel &amp; Mesh</button>
     <button class="nav-btn" data-tab="services"><span class="ni">⚙</span> Services &amp; Voice</button>
@@ -662,7 +688,77 @@ pre.json {
             <button class="btn" onclick="triggerAction('shell-toggle')">⇄ Toggle Shell / Desktop</button>
             <button class="btn" onclick="triggerAction('power')">⚡ Power &amp; Wake-on-LAN</button>
             <button class="btn" onclick="triggerAction('voice-remote-qr')">📱 Voice Remote QR (:9448)</button>
+            <button class="btn primary" onclick="openPhoneTwinTab()">📱 Virtual Phone Twin</button>
           </div>
+        </div>
+      </section>
+
+      <!-- PHONE TWIN -->
+      <section class="tab-pane" id="tab-phone">
+        <div class="grid g-2">
+          <div class="card">
+            <div class="row" style="align-items:flex-start;flex-wrap:wrap;">
+              <div>
+                <div class="k">Virtual Phone Twin · Zero-ADB Phone Link</div>
+                <div class="v" id="ph-headline">Checking awdesk (:47931)…</div>
+                <div class="sub mono" id="ph-meta">—</div>
+              </div>
+              <span class="pill" id="ph-status-pill">○ checking</span>
+            </div>
+            <div class="wrap" id="ph-caps" style="margin-top:10px;"></div>
+            <div class="wrap" style="margin-top:12px;">
+              <button class="btn primary" onclick="phoneOpenNative()">📱 Open Virtual Phone Twin</button>
+              <button class="btn" onclick="phoneAction('mirror-start')">▶ Mirror Screen</button>
+              <button class="btn" onclick="phoneAction('virtual-start')">▣ Virtual Display</button>
+              <button class="btn" onclick="phoneAction('mirror-stop')">■ Stop</button>
+              <button class="btn" onclick="phoneRefresh(false)">↻ Refresh</button>
+              <button class="btn" onclick="phoneAction('forget')">✕ Forget</button>
+            </div>
+            <div class="row" style="margin-top:12px;">
+              <input class="inp" id="ph-clip-input" style="flex:1;width:auto;" placeholder="Push text to phone clipboard…" onkeydown="if(event.key==='Enter')phonePushClipboard()" />
+              <button class="btn" onclick="phonePushClipboard()">Push Clipboard</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="k">Zero-ADB Pair QR · LAN :47938</div>
+                <div class="sub mono" id="ph-qr-meta">Scan from Aither Android Companion</div>
+              </div>
+              <button class="btn primary" onclick="phoneLoadQr(true)">↻ New QR</button>
+            </div>
+            <div style="display:flex;gap:14px;align-items:center;margin-top:12px;flex-wrap:wrap;">
+              <div id="ph-qr-wrap" style="width:156px;height:156px;border-radius:10px;border:1px solid var(--border-strong);background:#0B0E14;display:grid;place-items:center;overflow:hidden;flex-shrink:0;">
+                <span class="sub">Loading QR…</span>
+              </div>
+              <div style="flex:1;min-width:160px;">
+                <div class="k">Pairing Code</div>
+                <div class="v mono" id="ph-qr-code" style="font-size:22px;letter-spacing:2px;">—</div>
+                <div class="sub mono" id="ph-qr-addrs" style="margin-top:4px;word-break:break-all;">—</div>
+                <div class="sub mono" id="ph-qr-uri" style="margin-top:6px;font-size:10.5px;word-break:break-all;opacity:0.75;">—</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-title">Phone App Drawer · Launch in Virtual Phone Twin or Pin to Desktop</div>
+        <div class="card">
+          <div class="row" style="margin-bottom:12px;flex-wrap:wrap;">
+            <input class="inp" id="ph-app-search" style="flex:1;min-width:220px;" placeholder="Search synced phone apps (name, package, category)…" oninput="renderPhoneApps()" />
+            <span class="pill mono" id="ph-apps-count">0 apps</span>
+            <button class="btn" onclick="phoneLoadApps()">↻ Reload Apps</button>
+          </div>
+          <div class="grid g-3" id="ph-apps-grid"></div>
+        </div>
+
+        <div class="section-title">Live Phone Notifications</div>
+        <div class="card">
+          <div class="row" style="margin-bottom:10px;">
+            <div class="sub" id="ph-notifs-sub">Synced live notifications from paired Android phone</div>
+            <button class="btn" onclick="phoneLoadNotifications()">↻ Refresh Notifications</button>
+          </div>
+          <div class="grid" id="ph-notifs-list" style="gap:8px;"></div>
         </div>
       </section>
 
@@ -789,7 +885,7 @@ pre.json {
 
 <script>
 const titles = {
-  overview: 'Overview', pulse: 'AitherMesh Fleet Pulse', tunnel: 'Tunnel & AitherMesh',
+  overview: 'Overview', phone: 'Virtual Phone Twin', pulse: 'AitherMesh Fleet Pulse', tunnel: 'Tunnel & AitherMesh',
   services: 'Services & Voice Stack', appliance: 'Appliance Console (:9443)', hotkeys: 'MMO Bar, Hotkeys & Gestures'
 };
 document.querySelectorAll('.nav-btn').forEach(b => {
@@ -801,8 +897,16 @@ document.querySelectorAll('.nav-btn').forEach(b => {
     document.getElementById('tab-' + t).classList.add('active');
     document.getElementById('page-hdr').textContent = titles[t] || t;
     if (t === 'appliance') loadAppliance();
+    if (t === 'phone') phoneRefresh(false);
   });
 });
+function openPhoneTwinTab() {
+  const b = document.querySelector('.nav-btn[data-tab="phone"]');
+  if (b) b.click();
+}
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 async function refreshAll(liveProbe = false) {
   try {
@@ -997,6 +1101,238 @@ function renderSnapshot(d) {
       <td>${act}</td>
     </tr>`;
   }).join('');
+
+  if (d.phone) renderPhoneStatus(d.phone);
+}
+
+window._phoneAppsCache = [];
+function renderPhoneStatus(ph) {
+  const st = String(ph.status || 'offline').toLowerCase();
+  const connected = !!ph.ok && ['connected', 'linked', 'mirroring', 'virtual', 'online', 'paired'].includes(st);
+  const badge = document.getElementById('nav-phone-badge');
+  if (badge) {
+    const nc = Number(ph.notificationsCount || 0);
+    badge.textContent = connected ? (nc > 0 ? String(nc) : 'LIVE') : (ph.ok ? 'PAIR' : 'OFF');
+    badge.className = 'pill ' + (connected ? 'ok' : (ph.ok ? 'cyan' : ''));
+  }
+  const hl = document.getElementById('ph-headline');
+  const niceModel = (connected && ph.model && ph.model.toLowerCase() !== 'your phone') ? ph.model : '';
+  if (hl) hl.textContent = niceModel || ph.headline || (ph.ok ? 'Ready to pair phone' : 'Virtual Phone Twin offline');
+  const meta = document.getElementById('ph-meta');
+  if (meta) {
+    const lan = (ph.lanAddrs || [])[0] ? `${ph.lanAddrs[0]}:${ph.port || 47938}` : `:${ph.port || 47938}`;
+    const mesh = ph.meshAddr ? ` · Mesh ${ph.meshAddr}:${ph.port || 47938}` : '';
+    const tr = ph.transport ? ` · ${ph.transport}` : '';
+    meta.textContent = `LAN ${lan}${mesh}${tr} · mirror=${ph.mirrorState || 'idle'} · ${ph.notificationsCount || 0} notifs · ${ph.appsCount || 0} apps`;
+  }
+  const sp = document.getElementById('ph-status-pill');
+  if (sp) {
+    sp.textContent = (connected ? '● ' : '○ ') + st.toUpperCase();
+    sp.className = 'pill ' + (connected ? 'ok' : (ph.ok ? 'cyan' : 'warn'));
+  }
+  const caps = document.getElementById('ph-caps');
+  if (caps) {
+    const items = Array.isArray(ph.capabilities) ? ph.capabilities : [];
+    caps.innerHTML = items.length
+      ? items.map(c => {
+          const lbl = (typeof c === 'string') ? c : (c.label || c.id || '');
+          const tip = (c && typeof c === 'object' && c.detail) ? ` title="${escHtml(c.detail)}"` : '';
+          return `<span class="pill cyan"${tip}>${escHtml(lbl)}</span>`;
+        }).join('')
+      : `<span class="sub">${ph.ok ? 'Zero-ADB LAN/Mesh bridge ready' : escHtml(ph.error || 'Start awdesk to enable Virtual Phone Twin')}</span>`;
+  }
+}
+
+async function phoneLoadStatus() {
+  try {
+    const r = await fetch('/api/phone/status');
+    const d = await r.json();
+    renderPhoneStatus(d);
+  } catch (e) {}
+}
+
+async function phoneLoadQr(refresh = false) {
+  try {
+    const r = await fetch('/api/phone/qr', refresh ? {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'} : undefined);
+    const d = await r.json();
+    const wrap = document.getElementById('ph-qr-wrap');
+    const code = document.getElementById('ph-qr-code');
+    const addrs = document.getElementById('ph-qr-addrs');
+    const uri = document.getElementById('ph-qr-uri');
+    const qmeta = document.getElementById('ph-qr-meta');
+    if (d.ok && d.qrDataUrl && wrap) {
+      wrap.innerHTML = `<img src="${escHtml(d.qrDataUrl)}" alt="Pair QR" style="width:148px;height:148px;object-fit:contain;background:#fff;border-radius:6px;padding:4px;" />`;
+    } else if (wrap) {
+      wrap.innerHTML = `<span class="sub" style="padding:10px;text-align:center;">${escHtml(d.error || 'QR unavailable (awdesk offline)')}</span>`;
+    }
+    if (code) code.textContent = d.code || '—';
+    if (addrs) {
+      const l = (d.lanAddrs || []).map(a => `${a}:${d.port || 47938}`);
+      if (d.meshAddr) l.push(`Mesh ${d.meshAddr}:${d.port || 47938}`);
+      addrs.textContent = l.join(' · ') || 'No LAN/Mesh addresses reported';
+    }
+    if (uri) uri.textContent = d.uri || '';
+    if (qmeta) {
+      const exp = d.expiresAt ? (' · expires ' + new Date(d.expiresAt).toLocaleTimeString()) : '';
+      qmeta.textContent = `${d.deskName || 'awnix0'}${exp}`;
+    }
+  } catch (e) {}
+}
+
+function renderPhoneApps() {
+  const q = String((document.getElementById('ph-app-search') || {}).value || '').trim().toLowerCase();
+  const all = Array.isArray(window._phoneAppsCache) ? window._phoneAppsCache : [];
+  const filtered = q
+    ? all.filter(a => (a.label || '').toLowerCase().includes(q) || (a.pkg || '').toLowerCase().includes(q) || (a.category || '').toLowerCase().includes(q))
+    : all;
+  const cnt = document.getElementById('ph-apps-count');
+  if (cnt) cnt.textContent = `${filtered.length} / ${all.length} apps`;
+  const grid = document.getElementById('ph-apps-grid');
+  if (!grid) return;
+  if (!filtered.length) {
+    grid.innerHTML = `<div class="sub">${all.length ? 'No apps match your search.' : 'No synced phone apps yet — pair your Android phone via QR above.'}</div>`;
+    return;
+  }
+  grid.innerHTML = filtered.slice(0, 60).map((a, idx) => {
+    const icon = a.iconB64
+      ? `<img src="${escHtml(a.iconB64.startsWith('data:') ? a.iconB64 : ('data:image/png;base64,' + a.iconB64))}" style="width:28px;height:28px;border-radius:7px;object-fit:cover;flex-shrink:0;" />`
+      : `<div class="orb" style="width:28px;height:28px;font-size:11px;flex-shrink:0;">${escHtml((a.label || a.pkg || '?').slice(0,2).toUpperCase())}</div>`;
+    return `
+      <div class="card" style="padding:10px 12px;">
+        <div class="row" style="gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+            ${icon}
+            <div style="min-width:0;">
+              <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(a.label || a.pkg)}</div>
+              <div class="sub mono" style="font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(a.pkg || '')}</div>
+            </div>
+          </div>
+          <div class="wrap" style="gap:5px;flex-shrink:0;">
+            <button class="btn primary" style="padding:4px 8px;font-size:11px;" onclick="phoneOpenAppByIdx(${idx})">Open</button>
+            <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="phonePinAppByIdx(${idx})" title="Create desktop launcher shortcut">Pin</button>
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+  window._phoneAppsFiltered = filtered.slice(0, 60);
+}
+
+async function phoneLoadApps() {
+  try {
+    const r = await fetch('/api/phone/apps');
+    const d = await r.json();
+    window._phoneAppsCache = Array.isArray(d.apps) ? d.apps : [];
+    renderPhoneApps();
+  } catch (e) {}
+}
+
+async function phoneOpenAppByIdx(idx) {
+  const a = (window._phoneAppsFiltered || [])[idx];
+  if (!a || !a.pkg) return;
+  const r = await fetch('/api/phone/app/open', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pkg: a.pkg, openPanel: true})});
+  const d = await r.json().catch(() => ({}));
+  showToast(d.ok ? ('Launching ' + (a.label || a.pkg)) : ('Launch failed: ' + (d.error || 'offline')), d.ok ? 'ok' : 'err');
+}
+
+async function phonePinAppByIdx(idx) {
+  const a = (window._phoneAppsFiltered || [])[idx];
+  if (!a || !a.pkg) return;
+  const r = await fetch('/api/phone/pin-desktop', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pkg: a.pkg, label: a.label || a.pkg, iconB64: a.iconB64 || ''})});
+  const d = await r.json().catch(() => ({}));
+  showToast(d.ok ? ('Pinned ' + (a.label || a.pkg) + ' to Desktop Launcher') : ('Pin failed: ' + (d.error || 'error')), d.ok ? 'ok' : 'err');
+}
+
+async function phoneLoadNotifications() {
+  try {
+    const r = await fetch('/api/phone/notifications');
+    const d = await r.json();
+    const list = Array.isArray(d.notifications) ? d.notifications : [];
+    window._phoneNotifsCache = list;
+    const box = document.getElementById('ph-notifs-list');
+    const sub = document.getElementById('ph-notifs-sub');
+    if (sub) sub.textContent = `${list.length} live notification(s) from paired phone`;
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = `<div class="sub">${d.ok ? 'No active phone notifications.' : escHtml(d.error || 'Phone Twin offline')}</div>`;
+      return;
+    }
+    box.innerHTML = list.map((n, idx) => {
+      const appName = n.appLabel || n.appName || n.pkg || n.packageName || 'Phone';
+      const title = n.title || appName;
+      const body = n.text || n.body || n.message || '';
+      const nid = n.id || n.key || String(idx);
+      return `
+        <div class="card" style="padding:10px 12px;">
+          <div class="row" style="align-items:flex-start;">
+            <div style="min-width:0;flex:1;">
+              <div class="k">${escHtml(appName)}</div>
+              <div style="font-weight:600;margin-top:2px;">${escHtml(title)}</div>
+              ${body ? `<div class="sub" style="margin-top:2px;">${escHtml(body)}</div>` : ''}
+            </div>
+            <div class="wrap" style="gap:5px;flex-shrink:0;">
+              <button class="btn primary" style="padding:4px 8px;font-size:11px;" onclick="phoneNotifAction('notif-open', ${idx})">Open</button>
+              <button class="btn" style="padding:4px 8px;font-size:11px;" onclick="phoneNotifAction('notif-dismiss', ${idx})">Dismiss</button>
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <input class="inp" id="ph-reply-${idx}" style="flex:1;width:auto;padding:5px 8px;font-size:11.5px;" placeholder="Quick reply to ${escHtml(appName)}…" onkeydown="if(event.key==='Enter')phoneNotifReply(${idx})" />
+            <button class="btn" style="padding:4px 9px;font-size:11px;" onclick="phoneNotifReply(${idx})">Reply</button>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (e) {}
+}
+
+async function phoneNotifAction(action, idx) {
+  const n = (window._phoneNotifsCache || [])[idx] || {};
+  const payload = {action, id: n.id || n.key || '', key: n.key || n.id || '', pkg: n.pkg || n.packageName || ''};
+  const r = await fetch('/api/phone/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json().catch(() => ({}));
+  showToast(d.ok ? (action + ' sent') : ('Failed: ' + (d.error || 'offline')), d.ok ? 'ok' : 'err');
+  setTimeout(phoneLoadNotifications, 350);
+}
+
+async function phoneNotifReply(idx) {
+  const inp = document.getElementById('ph-reply-' + idx);
+  const text = inp ? inp.value.trim() : '';
+  if (!text) return;
+  const n = (window._phoneNotifsCache || [])[idx] || {};
+  const payload = {action: 'notif-reply', id: n.id || n.key || '', key: n.key || n.id || '', text, reply: text};
+  const r = await fetch('/api/phone/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json().catch(() => ({}));
+  if (d.ok && inp) inp.value = '';
+  showToast(d.ok ? 'Reply sent to phone' : ('Reply failed: ' + (d.error || 'offline')), d.ok ? 'ok' : 'err');
+  setTimeout(phoneLoadNotifications, 400);
+}
+
+async function phoneOpenNative() {
+  const r = await fetch('/api/phone/open', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const d = await r.json().catch(() => ({}));
+  showToast(d.ok ? 'Opened Virtual Phone Twin' : ('Open failed: ' + (d.error || 'offline')), d.ok ? 'ok' : 'err');
+}
+
+async function phoneAction(action, extra = {}) {
+  const r = await fetch('/api/phone/action', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action, ...extra})});
+  const d = await r.json().catch(() => ({}));
+  showToast(d.ok ? ('Phone action: ' + action) : ('Action failed: ' + (d.error || 'offline')), d.ok ? 'ok' : 'err');
+  setTimeout(() => phoneRefresh(false), 450);
+}
+
+async function phonePushClipboard() {
+  const inp = document.getElementById('ph-clip-input');
+  const text = inp ? inp.value : '';
+  if (!text) return;
+  await phoneAction('clipboard-push', {text});
+  if (inp) inp.value = '';
+}
+
+async function phoneRefresh(refreshQr = false) {
+  await Promise.all([
+    phoneLoadStatus(),
+    phoneLoadQr(refreshQr),
+    phoneLoadApps(),
+    phoneLoadNotifications(),
+  ]);
 }
 
 async function loadModelLanes() {
@@ -1175,6 +1511,19 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/postures":
             self._send(200, json.dumps(_read_postures()).encode("utf-8"), "application/json")
             return
+        if path == "/api/phone/status":
+            self._send(200, json.dumps(_phonelink().get_status()).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/qr":
+            refresh = "refresh=1" in self.path
+            self._send(200, json.dumps(_phonelink().get_qr(refresh=refresh)).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/apps":
+            self._send(200, json.dumps(_phonelink().get_apps()).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/notifications":
+            self._send(200, json.dumps(_phonelink().get_notifications()).encode("utf-8"), "application/json")
+            return
         if path == "/api/snapshot":
             live_probe = "probe=1" in self.path
             _, pulse = _http_get_json(PULSE_URL, timeout=3.5)
@@ -1188,6 +1537,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "decisions": decisions if isinstance(decisions, dict) else {},
                 "mesh": _read_mesh_and_tunnel(live_probe=live_probe),
                 "services": _read_services(),
+                "phone": _phonelink().get_status(),
             }
             self._send(200, json.dumps(snap).encode("utf-8"), "application/json")
             return
@@ -1202,11 +1552,37 @@ class _Handler(BaseHTTPRequestHandler):
             self._proxy_console("POST")
             return
         ln = int(self.headers.get("Content-Length") or "0")
-        raw = self.rfile.read(min(ln, 8192)) if ln > 0 else b"{}"
+        max_len = 262144 if path.startswith("/api/phone/") else 8192
+        raw = self.rfile.read(min(ln, max_len)) if ln > 0 else b"{}"
         try:
             data = json.loads(raw.decode("utf-8", errors="replace"))
         except Exception:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
+
+        if path == "/api/phone/qr":
+            self._send(200, json.dumps(_phonelink().get_qr(refresh=True)).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/open":
+            self._send(200, json.dumps(_phonelink().open_phone_twin(data)).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/app/open":
+            pkg = str(data.get("pkg") or "").strip()
+            open_panel = bool(data.get("openPanel", True))
+            self._send(200, json.dumps(_phonelink().open_app(pkg, open_panel=open_panel)).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/action":
+            act = str(data.get("action") or "").strip()
+            extra = {k: v for k, v in data.items() if k != "action"}
+            self._send(200, json.dumps(_phonelink().send_action(act, extra)).encode("utf-8"), "application/json")
+            return
+        if path == "/api/phone/pin-desktop":
+            pkg = str(data.get("pkg") or "").strip()
+            label = str(data.get("label") or "").strip() or pkg
+            icon_b64 = data.get("iconB64") or data.get("icon_b64")
+            self._send(200, json.dumps(_phonelink().pin_desktop(pkg, label, icon_b64)).encode("utf-8"), "application/json")
+            return
 
         if path == "/api/model-lane":
             lane = str(data.get("lane") or "").strip()
